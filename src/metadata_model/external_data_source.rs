@@ -262,6 +262,14 @@ mod tests {
                     ),
                 ),
                 config.replace("Source436", "Source437"),
+                config.replace(
+                    "<ChildObjects>",
+                    r#"<x:ChildObjects xmlns:x="urn:foreign"/><ChildObjects>"#,
+                ),
+                config.replace(
+                    "</ChildObjects>",
+                    r#"</ChildObjects><x:ChildObjects xmlns:x="urn:foreign"/>"#,
+                ),
             ] {
                 assert!(verify(&bad, &b).is_err());
             }
@@ -271,6 +279,79 @@ mod tests {
                     let bad = b.replace(&previous.replace("435", "436"), existing);
                     assert_ne!(b, bad);
                     assert!(verify(&config, &bad).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_external_source_uses_one_configuration_snapshot() -> Result<()> {
+        use std::sync::Arc;
+        for dialect in ["2.20", "2.21"] {
+            let root = Path::new("input");
+            let config = fixture::configuration(dialect);
+            let source = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]);
+            let files = [
+                ("Configuration.xml", &config),
+                ("ExternalDataSources/Source435.xml", &source),
+            ]
+            .map(|(path, xml)| (root.join(path), Arc::new(xml.as_bytes().to_vec())));
+            let verify = |snapshot: &[_]| {
+                DescriptorContext::with_initial_files(root, dialect, snapshot, config.as_bytes())
+            };
+            verify(&files)?;
+            let mut other = files.to_vec();
+            other[0].1 = Arc::new(config.replace("Source435", "Source436").into_bytes());
+            assert!(verify(&other).is_err());
+            assert!(verify(&files[1..]).is_err());
+            other.push(files[0].clone());
+            assert!(verify(&other).is_err());
+            other.reverse();
+            assert!(verify(&other).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_external_source_checks_explicit_and_derived_section_ids() -> Result<()> {
+        use std::sync::Arc;
+        for dialect in ["2.20", "2.21"] {
+            let root = Path::new("input");
+            let config = fixture::configuration(dialect);
+            let source = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]);
+            let verify = |configuration: &str, descriptor: &str| {
+                let files = [
+                    ("Configuration.xml", configuration),
+                    ("ExternalDataSources/Source435.xml", descriptor),
+                ]
+                .map(|(path, xml)| (root.join(path), Arc::new(xml.as_bytes().to_vec())));
+                DescriptorContext::with_initial_files(
+                    root,
+                    dialect,
+                    &files,
+                    configuration.as_bytes(),
+                )
+            };
+            let (prefix, info) = config.split_once("<InternalInfo>").unwrap();
+            let (_, suffix) = info.split_once("</InternalInfo>").unwrap();
+            let minimal = format!("{prefix}{suffix}");
+            verify(&minimal, &source)?;
+            let (ty, value) = fixture::PAIRS[0];
+            let declared = info
+                .split("<xr:ObjectId>")
+                .skip(1)
+                .map(|s| s.split_once("</xr:ObjectId>").unwrap().0);
+            for (id, class) in declared.zip(crate::metadata_model::root::section_class_ids()) {
+                let derived =
+                    ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
+                        b"configuration-contained-object",
+                        &[fixture::CONFIGURATION_UUID.as_bytes(), class.as_bytes()],
+                    )
+                    .to_string();
+                for old in [fixture::OBJECT_UUID, ty, value] {
+                    assert!(verify(&config, &source.replace(old, id)).is_err());
+                    assert!(verify(&minimal, &source.replace(old, &derived)).is_err());
                 }
             }
         }

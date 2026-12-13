@@ -327,6 +327,15 @@ impl DescriptorContext {
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         configuration: &[u8],
     ) -> Result<Self> {
+        let path = root.join("Configuration.xml");
+        let mut snapshots = files.iter().filter(|(p, _)| *p == path);
+        anyhow::ensure!(
+            snapshots
+                .next()
+                .is_some_and(|(_, bytes)| bytes.as_slice() == configuration)
+                && snapshots.next().is_none(),
+            "initial descriptors require one matching Configuration.xml snapshot"
+        );
         Self::from_inventory(root, version, files, Some(configuration))
     }
 

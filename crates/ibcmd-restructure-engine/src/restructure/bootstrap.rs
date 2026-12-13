@@ -40,7 +40,7 @@ use ibcmd_metadata_model::metadata_model::{
     common::Header,
     export::{ExportContext, NameIndex, decode_object, object_names, write_document},
     objects::parts::Compat,
-    root::export::configuration_service_facts,
+    root::export::{configuration_section_ids, configuration_service_facts},
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
@@ -386,11 +386,11 @@ fn plan_with(
         .context("ConfigSave.versions")?;
     let staged_versions = parse_versions_plain(&versions)?;
     staged_versions.validate_initial_inventory(&staged.keys().cloned().collect())?;
-    if root_facts
+    let has_external_sources = root_facts
         .children
         .iter()
-        .any(|(kind, objects)| kind == external_layout::KIND && !objects.is_empty())
-    {
+        .any(|(kind, objects)| kind == external_layout::KIND && !objects.is_empty());
+    if has_external_sources {
         let (_, measured_compatibility) = options.profile.version_and_newest();
         ensure!(
             root_facts.compatibility == measured_compatibility,
@@ -451,6 +451,11 @@ fn plan_with(
     }
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
+    if has_external_sources && external_source_scope == NestedExternalSources::Initial {
+        for section in configuration_section_ids(&root)? {
+            identities.insert(wire_uuid(&section)?);
+        }
+    }
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {

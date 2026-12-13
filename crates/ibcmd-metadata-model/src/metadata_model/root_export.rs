@@ -64,6 +64,16 @@ pub fn root_configuration_uuid(row: &Brace) -> Result<String> {
     Ok(atom(item(items, 1)?)?.to_ascii_lowercase())
 }
 
+/// Identities reserved by the configuration sections, including the module group.
+#[doc(hidden)]
+pub fn configuration_section_ids(row: &Brace) -> Result<Vec<String>> {
+    Ok(read_row(row)?
+        .contained
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect())
+}
+
 /// Bind the module-group owner to the configuration descriptor named by `root`.
 #[doc(hidden)]
 pub fn configuration_module_group(row: &Brace, configuration: &str) -> Result<String> {

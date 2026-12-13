@@ -99,10 +99,13 @@ fn one<'a>(
     let mut matches = children
         .iter()
         .copied()
-        .filter(|child| typed(child, name, Some(namespace), uris));
+        .filter(|child| child.name().local() == name);
     let value = matches
         .next()
         .ok_or(invalid("missing ExternalDataSource required field"))?;
+    if !typed(value, name, Some(namespace), uris) {
+        return Err(invalid("wrong ExternalDataSource field namespace"));
+    }
     if matches.next().is_some() {
         return Err(invalid("duplicate ExternalDataSource required field"));
     }

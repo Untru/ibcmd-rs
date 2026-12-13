@@ -205,8 +205,18 @@ impl EmptyStageContext {
         initial: bool,
     ) -> Result<Self> {
         let configuration_path = root.join("Configuration.xml");
-        let configuration = fs::read(&configuration_path)
-            .with_context(|| format!("failed to read {}", configuration_path.display()))?;
+        // The root facts and ownership checks must describe the bytes that
+        // descriptor compilation will see, even when the source tree changes.
+        let configuration = if initial
+            && let Some((_, bytes)) = files.iter().find(|(p, _)| *p == configuration_path)
+        {
+            std::sync::Arc::clone(bytes)
+        } else {
+            std::sync::Arc::new(
+                fs::read(&configuration_path)
+                    .with_context(|| format!("failed to read {}", configuration_path.display()))?,
+            )
+        };
         let declared_version = source_xml_version_from_bytes(&configuration)?;
         let version = version
             .map(str::to_owned)
@@ -2313,6 +2323,20 @@ mod tests {
         .unwrap();
 
         let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None, true);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "SQL staging does not support XML dialect 2.19"
+        );
+    }
+
+    #[test]
+    fn initial_stage_checks_the_dialect_of_the_preloaded_root() {
+        let root = Path::new("in-memory");
+        let files = [(
+            root.join("Configuration.xml"),
+            std::sync::Arc::new(br#"<MetaDataObject version="2.19"/>"#.to_vec()),
+        )];
+        let result = EmptyStageContext::for_objects(root, Some("2.20"), &files, None, true);
         assert_eq!(
             result.err().unwrap().to_string(),
             "SQL staging does not support XML dialect 2.19"

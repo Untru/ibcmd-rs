@@ -216,6 +216,20 @@ fn check_external_sources(parsed: &[Option<Parsed>], configuration: &[u8]) -> Re
         owners.is_empty(),
         "ExternalDataSource descriptor is missing"
     );
+    // Use the writer's own section allocation for both supplied InternalInfo
+    // and a minimal root whose contained identities are derived at write time.
+    let doc = MetadataXml::parse(configuration)?;
+    let element = doc.object()?;
+    let uuid = element
+        .attr("uuid")
+        .context("missing Configuration identity")?
+        .to_ascii_lowercase();
+    for (_, id) in super::root::contained_objects(element, &uuid) {
+        ensure!(
+            !ids.contains(id.as_str()),
+            "Configuration section aliases an external-source identity"
+        );
+    }
     for item in items.filter(|e| !is_external(e)) {
         ensure!(
             !identities(item).any(|id| ids.contains(id))

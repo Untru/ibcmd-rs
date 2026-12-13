@@ -165,6 +165,35 @@ fn multiple_eds_file_owners_preserve_all_native_service_rows() -> anyhow::Result
             }
             input.staged_rows.insert(object.to_string(), original);
         }
+        // A type's value ID cannot reuse a non-module section of Configuration.
+        let owner = "aec490cd-e283-58f4-817b-202c949beef1";
+        let value = "24568534-aa54-5004-8419-e1ec6bb5f702";
+        let section = match profile {
+            BootstrapProfile::Platform83 => "114a3176-e483-4480-8856-321a560e3a21",
+            BootstrapProfile::Platform85 => "e21fd8e3-f459-44c9-9fba-daf147554cc4",
+        };
+        let original = input.staged_rows[owner].clone();
+        let text = String::from_utf8(inflate_complete_row(&original)?)?;
+        let edited = text.replace(value, section);
+        assert_ne!(text, edited);
+        input
+            .staged_rows
+            .insert(owner.to_owned(), deflate(edited.as_bytes())?);
+        for plan in [
+            plan_file_exchange(&input, &opts, clock()),
+            plan_mssql_exchange(&input, &opts, clock()),
+            plan_postgres_first(&input, &opts),
+        ] {
+            let Err(failure) = plan else {
+                panic!("section alias accepted");
+            };
+            let diagnostic = format!("{failure:#}");
+            assert!(
+                diagnostic.contains("generated type identity aliases"),
+                "{diagnostic}"
+            );
+        }
+        input.staged_rows.insert(owner.to_owned(), original);
         // A missing descriptor must fail even with an internally consistent versions row.
         let omitted = "2f441b89-e78b-5f9b-9082-d752312c92bb";
         assert!(input.staged_rows.remove(omitted).is_some());
