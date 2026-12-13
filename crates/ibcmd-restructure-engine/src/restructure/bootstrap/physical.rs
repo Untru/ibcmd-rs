@@ -186,9 +186,7 @@ pub(super) fn build(
                 next,
                 names_after: names,
             };
-            for graph in external_graphs {
-                graph.allocate(&mut running)?;
-            }
+            nested_external_sources::allocate_in_owner_order(external_graphs, &mut running)?;
             if has_external_parameters {
                 external_sources::allocate_parameters(&mut running)?;
             }
@@ -363,9 +361,7 @@ pub(super) fn build(
         next,
         names_after: names,
     };
-    for graph in external_graphs {
-        graph.allocate(&mut running)?;
-    }
+    nested_external_sources::allocate_in_owner_order(external_graphs, &mut running)?;
     // First application allocates all main tables before each owner's
     // attributes and sections. Incremental creation has a different order.
     if let Some((exchange, _)) = exchange_plan {

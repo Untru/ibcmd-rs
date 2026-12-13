@@ -18,6 +18,38 @@ use super::types::{metadata_ref, typed_value};
 use super::xml::Element;
 use super::{DescriptorContext, ObjectXml, native_text};
 
+/// Dimension and Resource share the same physical column namespace. The two
+/// built-in dimension fields are implicit in XML but present in every EDB.
+fn validate_column_names<'a>(kind: &str, names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut columns = BTreeSet::new();
+    if kind == schema::DIMENSION_TABLE_KIND {
+        columns.insert(schema::DIMENSION_MEMBER_BUILTIN_NAME.to_lowercase());
+        columns.insert(schema::DIMENSION_PARENT_BUILTIN_NAME.to_lowercase());
+    }
+    for qualified in names {
+        let (_, name) = qualified
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow!("missing EDS column name"))?;
+        ensure!(
+            columns.insert(name.to_lowercase()),
+            "ambiguous EDS projected column name"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn projected_columns_have_one_namespace_per_virtual_relation() {
+    let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
+    assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
+    for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
+        assert!(
+            validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
+        );
+        assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
+    }
+}
+
 fn identity(raw: &str) -> Result<String> {
     let id = uuid::Uuid::parse_str(raw)?;
     ensure!(!id.is_nil(), "nil EDS child identity");
@@ -396,6 +428,50 @@ fn inline_identity(obj: &Obj<'_>, full: &str, child: &Element) -> Result<String>
     Ok(id)
 }
 
+/// Child descriptors in the source inventory and the owner's XML must name
+/// exactly the same objects. A descriptor left on disk after removing its
+/// reference must not create an unreachable Config row.
+pub(super) fn verify_members(
+    owner: &ObjectXml<'_>,
+    context: &DescriptorContext,
+    kinds: &[&str],
+) -> Result<()> {
+    let directory = owner.path.with_extension("");
+    let mut paths = BTreeSet::new();
+    if let Some(children) = owner.child_objects() {
+        for child in &children.children {
+            let kind = child.name.as_str();
+            if !kinds.contains(&kind) {
+                continue;
+            }
+            ensure!(
+                ibcmd_1c_text::is_source_path_segment(&child.text),
+                "invalid EDS member name"
+            );
+            let path = directory
+                .join(schema::collection(kind))
+                .join(format!("{}.xml", child.text));
+            ensure!(paths.insert(path), "duplicate EDS member path");
+        }
+    }
+    for entry in context
+        .index
+        .objects
+        .values()
+        .filter(|e| kinds.contains(&e.kind.as_str()))
+    {
+        if entry.path.parent().and_then(|p| p.parent()) == Some(directory.as_path()) {
+            ensure!(
+                paths.remove(&entry.path)
+                    && context.index.objects_by_uuid.get(&entry.uuid) == Some(&entry.full_name),
+                "unbound EDS member descriptor"
+            );
+        }
+    }
+    ensure!(paths.is_empty(), "incomplete EDS member inventory");
+    Ok(())
+}
+
 fn cube_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
     let mut forms = Vec::new();
     let mut templates = Vec::new();
@@ -754,6 +830,7 @@ fn validate_identity_graph(obj: &Obj<'_>, kind: &str, row: &Brace) -> Result<()>
         .map(|(owner, _)| owner)
         .ok_or_else(|| anyhow!("invalid EDS logical owner"))?;
     let names = owned_names(kind, row, owner)?;
+    validate_column_names(kind, names.children.iter().map(|(name, _)| name.as_str()))?;
     ensure!(
         names.full_name == full && names.uuid == obj.xml.uuid,
         "EDS descriptor identity disagrees with source graph"

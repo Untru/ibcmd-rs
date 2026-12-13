@@ -316,6 +316,35 @@ impl DescriptorContext {
         version: &str,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
     ) -> Result<Self> {
+        Self::from_inventory(root, version, files, None)
+    }
+
+    /// A full initial configuration has no retained objects to satisfy
+    /// missing declarations. Patches and extensions use their separate index.
+    pub fn with_initial_files(
+        root: &Path,
+        version: &str,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        configuration: &[u8],
+    ) -> Result<Self> {
+        let path = root.join("Configuration.xml");
+        let mut snapshots = files.iter().filter(|(p, _)| *p == path);
+        anyhow::ensure!(
+            snapshots
+                .next()
+                .is_some_and(|(_, bytes)| bytes.as_slice() == configuration)
+                && snapshots.next().is_none(),
+            "initial descriptors require one matching Configuration.xml snapshot"
+        );
+        Self::from_inventory(root, version, files, Some(configuration))
+    }
+
+    fn from_inventory(
+        root: &Path,
+        version: &str,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        initial: Option<&[u8]>,
+    ) -> Result<Self> {
         let preloaded = std::sync::Arc::new(
             files
                 .iter()
@@ -324,7 +353,7 @@ impl DescriptorContext {
         );
         Ok(Self {
             root: root.to_path_buf(),
-            index: ConfigIndex::build_from_files(root, files)
+            index: ConfigIndex::build_from_files_with(root, files, false, initial)
                 .context("failed to index the source tree")?,
             source: MetadataSourceContext::with_preloaded(root.to_path_buf(), preloaded),
             version: version.to_string(),
@@ -630,7 +659,7 @@ pub fn compile_descriptor(
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<Vec<u8>> {
-    compile_descriptor_with_layout(kind, xml_path, xml, context, false)
+    compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::Normal)
 }
 
 /// Compiles a descriptor for an import over an existing main configuration.
@@ -644,7 +673,47 @@ pub fn compile_patch_descriptor(
 ) -> Result<Vec<u8>> {
     const PATCH_DESCRIPTOR_FAMILIES: &[&str] = &["Catalog", "Document"];
     let writer_layout = !context.is_xml_2_21() && PATCH_DESCRIPTOR_FAMILIES.contains(&kind);
-    compile_descriptor_with_layout(kind, xml_path, xml, context, writer_layout)
+    compile_descriptor_with_layout(
+        kind,
+        xml_path,
+        xml,
+        context,
+        if writer_layout {
+            Layout::Writer
+        } else {
+            Layout::Normal
+        },
+    )
+}
+
+enum Layout {
+    Normal,
+    Writer,
+    InitialExternalSource { dimension_ids: Option<[String; 2]> },
+}
+
+/// Only a new configuration can allocate the unexposed member/parent identities.
+/// Retained tables use the identifiers in their own held descriptors.
+pub fn compile_initial_external_source(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+    dimension_ids: Option<[String; 2]>,
+) -> Result<Vec<u8>> {
+    use ibcmd_schema::external_data_source_children as child;
+    if (kind != ibcmd_schema::external_data_source::KIND && !child::is_child_kind(kind))
+        || (kind == child::DIMENSION_TABLE_KIND) != dimension_ids.is_some()
+    {
+        bail!("invalid initial external-source descriptor kind or hidden identities");
+    }
+    compile_descriptor_with_layout(
+        kind,
+        xml_path,
+        xml,
+        context,
+        Layout::InitialExternalSource { dimension_ids },
+    )
 }
 
 fn compile_descriptor_with_layout(
@@ -652,7 +721,7 @@ fn compile_descriptor_with_layout(
     xml_path: &Path,
     xml: &[u8],
     context: &DescriptorContext,
-    writer_layout: bool,
+    layout: Layout,
 ) -> Result<Vec<u8>> {
     validate_orphan_characteristics_source(kind, xml, context)?;
     let configuration_document = if kind == "Configuration" {
@@ -667,10 +736,11 @@ fn compile_descriptor_with_layout(
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
     }
     let external_data_source = if kind == "ExternalDataSource" {
-        Some(external_data_source::validate_source(
-            xml,
-            &context.version,
-        )?)
+        Some(if matches!(&layout, Layout::InitialExternalSource { .. }) {
+            external_data_source::validate_initial_graph(xml, &context.version)?
+        } else {
+            external_data_source::validate_source(xml, &context.version)?
+        })
     } else {
         None
     };
@@ -717,8 +787,39 @@ fn compile_descriptor_with_layout(
         ibcmd_xml::metadata::validate_older_configuration_v85_defaults(document, &context.version)?;
     }
     let tree = if let Some(canonical) = external_data_source.as_ref() {
+        if matches!(&layout, Layout::InitialExternalSource { .. }) {
+            use ibcmd_schema::external_data_source_children as child;
+            external_data_source_children_compile::verify_members(
+                &object,
+                context,
+                &[child::TABLE_KIND, child::CUBE_KIND],
+            )?;
+        }
         external_data_source::compile_admitted(&object, canonical, context)?
-    } else if writer_layout {
+    } else if let Layout::InitialExternalSource { dimension_ids } = layout {
+        use external_data_source_children_compile as inverse;
+        use ibcmd_schema::external_data_source_children as child;
+        let export = export::ExportContext {
+            names: export::NameIndex::from_bindings(&context.index),
+            version: context.version.clone(),
+            compat: objects::parts::compatibility(context),
+        };
+        match kind {
+            child::TABLE_KIND => inverse::compile_table(&object, xml, context, &export)?,
+            child::CUBE_KIND => {
+                inverse::verify_members(&object, context, &[child::DIMENSION_TABLE_KIND])?;
+                inverse::compile_cube(&object, xml, context, &export)?
+            }
+            child::DIMENSION_TABLE_KIND => inverse::compile_dimension_table(
+                &object,
+                xml,
+                context,
+                &export,
+                dimension_ids.context("missing initial DimensionTable identities")?,
+            )?,
+            _ => bail!("unsupported initial external-source child"),
+        }
+    } else if matches!(layout, Layout::Writer) {
         objects::compile_in_writer_layout(&object, context)?
     } else {
         compile_object(&object, context)?

@@ -226,6 +226,215 @@ mod tests {
     }
 
     #[test]
+    fn initial_external_source_inventory_rejects_cross_owner_aliases_and_unbound_roots()
+    -> Result<()> {
+        use std::sync::Arc;
+        for dialect in ["2.20", "2.21"] {
+            let root = Path::new("input");
+            let item = "<ExternalDataSource>Source436</ExternalDataSource>";
+            let config = fixture::configuration(dialect)
+                .replace("</ChildObjects>", &format!("{item}</ChildObjects>"));
+            let a = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]);
+            let b = a.replace("435", "436");
+            let verify = |configuration: &str, other: &str| {
+                let files = [
+                    ("Configuration.xml", configuration),
+                    ("ExternalDataSources/Source435.xml", &a),
+                    ("ExternalDataSources/Source436.xml", other),
+                ]
+                .map(|(path, xml)| (root.join(path), Arc::new(xml.as_bytes().to_vec())));
+                DescriptorContext::with_initial_files(
+                    root,
+                    dialect,
+                    &files,
+                    configuration.as_bytes(),
+                )
+            };
+            verify(&config, &b)?;
+            for bad in [
+                config.replace(item, ""),
+                config.replace(item, &item.repeat(2)),
+                config.replace(
+                    item,
+                    &item.replace(
+                        "<ExternalDataSource>",
+                        "<ExternalDataSource xmlns=\"urn:foreign\">",
+                    ),
+                ),
+                config.replace("Source436", "Source437"),
+                config.replace(
+                    "<ChildObjects>",
+                    r#"<x:ChildObjects xmlns:x="urn:foreign"/><ChildObjects>"#,
+                ),
+                config.replace(
+                    "</ChildObjects>",
+                    r#"</ChildObjects><x:ChildObjects xmlns:x="urn:foreign"/>"#,
+                ),
+            ] {
+                assert!(verify(&bad, &b).is_err());
+            }
+            let (ty, value) = fixture::PAIRS[0];
+            for previous in [ty, value, fixture::OBJECT_UUID] {
+                for existing in [ty, value, fixture::OBJECT_UUID, fixture::CONFIGURATION_UUID] {
+                    let bad = b.replace(&previous.replace("435", "436"), existing);
+                    assert_ne!(b, bad);
+                    assert!(verify(&config, &bad).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_external_source_uses_one_configuration_snapshot() -> Result<()> {
+        use std::sync::Arc;
+        for dialect in ["2.20", "2.21"] {
+            let root = Path::new("input");
+            let config = fixture::configuration(dialect);
+            let source = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]);
+            let files = [
+                ("Configuration.xml", &config),
+                ("ExternalDataSources/Source435.xml", &source),
+            ]
+            .map(|(path, xml)| (root.join(path), Arc::new(xml.as_bytes().to_vec())));
+            let verify = |snapshot: &[_]| {
+                DescriptorContext::with_initial_files(root, dialect, snapshot, config.as_bytes())
+            };
+            verify(&files)?;
+            let mut other = files.to_vec();
+            other[0].1 = Arc::new(config.replace("Source435", "Source436").into_bytes());
+            assert!(verify(&other).is_err());
+            assert!(verify(&files[1..]).is_err());
+            other.push(files[0].clone());
+            assert!(verify(&other).is_err());
+            other.reverse();
+            assert!(verify(&other).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_external_source_checks_explicit_and_derived_section_ids() -> Result<()> {
+        use std::sync::Arc;
+        for dialect in ["2.20", "2.21"] {
+            let root = Path::new("input");
+            let config = fixture::configuration(dialect);
+            let source = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]);
+            let verify = |configuration: &str, descriptor: &str| {
+                let files = [
+                    ("Configuration.xml", configuration),
+                    ("ExternalDataSources/Source435.xml", descriptor),
+                ]
+                .map(|(path, xml)| (root.join(path), Arc::new(xml.as_bytes().to_vec())));
+                DescriptorContext::with_initial_files(
+                    root,
+                    dialect,
+                    &files,
+                    configuration.as_bytes(),
+                )
+            };
+            let (prefix, info) = config.split_once("<InternalInfo>").unwrap();
+            let (_, suffix) = info.split_once("</InternalInfo>").unwrap();
+            let minimal = format!("{prefix}{suffix}");
+            verify(&minimal, &source)?;
+            let (ty, value) = fixture::PAIRS[0];
+            let declared = info
+                .split("<xr:ObjectId>")
+                .skip(1)
+                .map(|s| s.split_once("</xr:ObjectId>").unwrap().0);
+            for (id, class) in declared.zip(crate::metadata_model::root::section_class_ids()) {
+                let derived =
+                    ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
+                        b"configuration-contained-object",
+                        &[fixture::CONFIGURATION_UUID.as_bytes(), class.as_bytes()],
+                    )
+                    .to_string();
+                for old in [fixture::OBJECT_UUID, ty, value] {
+                    assert!(verify(&config, &source.replace(old, id)).is_err());
+                    assert!(verify(&minimal, &source.replace(old, &derived)).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_children_bind_to_the_declared_eds_and_preserve_collection_identity() -> Result<()> {
+        use ibcmd_metadata_model::metadata_model::index::ObjectEntry;
+        let root = Path::new("ExternalDataSources/Source435.xml");
+        for dialect in ["2.20", "2.21"] {
+            let mut cx = context(dialect);
+            let mut names = NameIndex::default();
+            for (kind, name, uuid) in [
+                ("Table", "Rows", "43500000-0000-4000-8000-000000000021"),
+                ("Cube", "Balances", "43500000-0000-4000-8000-000000000022"),
+            ] {
+                let full_name = format!("ExternalDataSource.Source435.{kind}.{name}");
+                names.add_named_child(&full_name, uuid);
+                cx.index
+                    .objects_by_uuid
+                    .insert(uuid.into(), full_name.clone());
+                cx.index.objects.insert(
+                    full_name.clone(),
+                    ObjectEntry {
+                        name: name.into(),
+                        uuid: uuid.into(),
+                        kind: kind.into(),
+                        full_name,
+                        path: root.with_extension("").join(format!("{kind}s/{name}.xml")),
+                    },
+                );
+            }
+            let source = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]).replace(
+                "<ChildObjects/>",
+                "<ChildObjects><Table>Rows</Table><Cube>Balances</Cube></ChildObjects>",
+            );
+            let build = |xml: &str, ctx: &DescriptorContext| {
+                crate::metadata_model::compile_initial_external_source(
+                    schema::KIND,
+                    root,
+                    xml.as_bytes(),
+                    ctx,
+                    None,
+                )
+            };
+            assert!(compile_descriptor(schema::KIND, root, source.as_bytes(), &cx).is_err());
+            let bytes = build(&source, &cx)?;
+            let row = parse_row(&bytes)?;
+            let decoded = decode(&row, &names)?;
+            let children = &decoded.child("ChildObjects").unwrap().children;
+            assert_eq!(
+                children
+                    .iter()
+                    .map(|v| (v.name.as_str(), v.text.as_str()))
+                    .collect::<Vec<_>>(),
+                [("Table", "Rows"), ("Cube", "Balances")]
+            );
+            for bad in [
+                source.replace(
+                    "<Table>Rows</Table>",
+                    "<Table>Rows</Table><Table>Rows</Table>",
+                ),
+                source.replace("<Table>", "<Table extra=\"ignored\">"),
+                source.replace("<Table>", "<Table xmlns=\"urn:other\">"),
+                source.replace("<Table>Rows</Table>", ""),
+                source.replace("Rows", "Missing"),
+                source.replace("Rows", "../Rows"),
+                source.replace("<Table>Rows</Table>", "<Cube>Rows</Cube>"),
+            ] {
+                assert!(build(&bad, &cx).is_err());
+            }
+            cx.index
+                .objects
+                .get_mut("ExternalDataSource.Source435.Table.Rows")
+                .unwrap()
+                .path = "ExternalDataSources/Other/Tables/Rows.xml".into();
+            assert!(build(&source, &cx).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn original_xml_namespace_identity_presence_and_unknown_fields_are_not_lost() {
         let source = fixture::external_data_source("2.20", "Automatic", [0, 1, 2]);
         let variants = [

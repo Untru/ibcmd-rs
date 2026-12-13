@@ -93,9 +93,9 @@ impl NameIndex {
         }
         Ok(())
     }
-    /// The reverse of the load direction's index, plus the predefined items
-    /// of every `Ext/Predefined.xml` of the tree.
-    pub fn from_config_index(index: &ConfigIndex) -> Self {
+    /// Only use names and type identities held by this inventory. Descriptor
+    /// verification must not open host files outside the supplied graph.
+    pub(super) fn from_bindings(index: &ConfigIndex) -> Self {
         let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
         for (full_name, entry) in &index.objects {
             names.insert(entry.uuid.clone(), full_name.clone());
@@ -109,6 +109,21 @@ impl NameIndex {
         for generated in index.generated_types.values() {
             types.insert(generated.type_id.clone(), generated.name.clone());
         }
+        Self {
+            names,
+            types,
+            type_definitions: index
+                .type_definitions
+                .iter()
+                .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The reverse of the load direction's index, plus the predefined items
+    /// of every `Ext/Predefined.xml` of the tree.
+    pub fn from_config_index(index: &ConfigIndex) -> Self {
         // A defined type over a string is answered by its own XML: an
         // attribute typed by it writes an empty string fill value as
         // `xs:string`, and the name index has to know which types those are.
@@ -159,22 +174,9 @@ impl NameIndex {
             }
         }
         Self {
-            names,
-            types,
-            type_overrides: HashMap::new(),
             string_types,
             predefined,
-            type_definitions: index
-                .type_definitions
-                .iter()
-                .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
-                .collect(),
-            raw_unresolved_refs: false,
-            inherited_tabular_line_lengths: HashSet::new(),
-            base_design_time_owners: HashMap::new(),
-            base_enum_types: HashMap::new(),
-            base_enum_values: HashMap::new(),
-            base_known_ids: HashSet::new(),
+            ..Self::from_bindings(index)
         }
     }
 

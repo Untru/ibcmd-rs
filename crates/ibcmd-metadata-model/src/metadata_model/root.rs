@@ -396,7 +396,7 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
 /// hand-authored `Configuration.xml` omits `<InternalInfo>`, deterministic
 /// section identities are derived from the configuration UUID and section class
 /// UUID so base-free bootstrap remains reproducible.
-fn contained_objects(element: &Element, config_uuid: &str) -> Vec<(String, String)> {
+pub(super) fn contained_objects(element: &Element, config_uuid: &str) -> Vec<(String, String)> {
     if let Some(info) = element.child("InternalInfo") {
         return info
             .children_named("ContainedObject")

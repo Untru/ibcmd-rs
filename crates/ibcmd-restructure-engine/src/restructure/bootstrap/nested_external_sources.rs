@@ -171,9 +171,64 @@ fn staged_child_text(staged: &BTreeMap<String, &Vec<u8>>, id: &str) -> Result<Ve
     inflate_complete_row(bytes)
 }
 
-/// Index the complete retained owner tree before any descriptor is decoded
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerShape {
+    Table,
+    Cube,
+    TableCubeFunction,
+}
+
+impl OwnerShape {
+    fn admit(
+        scope: super::NestedExternalSources,
+        tables: usize,
+        cubes: usize,
+        functions: usize,
+    ) -> Result<Self> {
+        use super::NestedExternalSources::{Initial, RetainedRecovery};
+        match (scope, tables, cubes, functions) {
+            (Initial, 1, 0, 0) => Ok(Self::Table),
+            (Initial, 0, 1, 0) => Ok(Self::Cube),
+            (Initial | RetainedRecovery, 1, 1, 1) => Ok(Self::TableCubeFunction),
+            _ => bail!("unmeasured retained external-source child census"),
+        }
+    }
+
+    fn admits_cube_dimensions(self, count: usize) -> bool {
+        matches!(
+            (self, count),
+            (Self::Cube, 0 | 1) | (Self::TableCubeFunction, 1)
+        )
+    }
+}
+
+#[test]
+fn staged_shapes_keep_retained_updates_distinct_from_new_owners() {
+    use super::NestedExternalSources::{Disabled, Initial, RetainedRecovery};
+    assert_eq!(
+        OwnerShape::admit(Initial, 1, 0, 0).unwrap(),
+        OwnerShape::Table
+    );
+    let cube = OwnerShape::admit(Initial, 0, 1, 0).unwrap();
+    assert!(cube.admits_cube_dimensions(0) && cube.admits_cube_dimensions(1));
+    assert!(!cube.admits_cube_dimensions(2));
+    for scope in [Initial, RetainedRecovery] {
+        let full = OwnerShape::admit(scope, 1, 1, 1).unwrap();
+        assert!(full.admits_cube_dimensions(1));
+        assert!(!full.admits_cube_dimensions(0) && !full.admits_cube_dimensions(2));
+        for (tables, cubes, functions) in [(2, 0, 0), (1, 1, 0), (0, 0, 1), (0, 1, 1), (1, 1, 2)] {
+            assert!(OwnerShape::admit(scope, tables, cubes, functions).is_err());
+        }
+    }
+    assert!(OwnerShape::admit(Disabled, 1, 1, 1).is_err());
+    assert!(OwnerShape::admit(RetainedRecovery, 0, 1, 0).is_err());
+    assert!(OwnerShape::admit(RetainedRecovery, 1, 0, 0).is_err());
+}
+
+/// Index the complete staged owner tree before any descriptor is decoded
 /// back to XML. Hidden IDs share the complete first-publication UUID census.
 pub(super) fn index_staged_graph(
+    scope: super::NestedExternalSources,
     owner_text: &[u8],
     owner: &ObjectNames,
     staged: &BTreeMap<String, &Vec<u8>>,
@@ -186,10 +241,7 @@ pub(super) fn index_staged_graph(
     if cubes.is_empty() && tables.is_empty() && owner.children.is_empty() {
         return Ok(None);
     }
-    ensure!(
-        cubes.len() == 1 && tables.len() == 1 && owner.children.len() == 1,
-        "unmeasured retained external-source child census"
-    );
+    let shape = OwnerShape::admit(scope, tables.len(), cubes.len(), owner.children.len())?;
     let owner_name = owner
         .full_name
         .strip_prefix(root::FULL_NAME_PREFIX)
@@ -237,7 +289,7 @@ pub(super) fn index_staged_graph(
         let dimensions =
             external_data_source_children::dimension_table_refs(std::str::from_utf8(&text)?)?;
         ensure!(
-            dimensions.len() == 1,
+            shape.admits_cube_dimensions(dimensions.len()),
             "unmeasured retained external-source DimensionTable census"
         );
         for id in dimensions {
@@ -713,7 +765,7 @@ impl Graph {
     pub(super) fn allocation_count(&self) -> usize {
         self.nodes().len() - 1
     }
-    pub(super) fn allocate(&self, running: &mut Running) -> Result<()> {
+    fn allocate(&self, running: &mut Running) -> Result<()> {
         for n in &self.root.children {
             for d in &n.children {
                 running.allocate(&d.descriptor.header.uuid, root::VIRTUAL_TABLE_KIND)?;
@@ -731,6 +783,24 @@ impl Graph {
             .map(|n| &n.descriptor)
             .find(|d| d.ref_id().ok() == Some(id))
     }
+}
+
+/// DBNames follows owner UUID order, unlike the declaration order used by
+/// NamesTables. Each graph allocates dimension tables immediately before
+/// the cube that owns them.
+pub(super) fn allocate_in_owner_order(graphs: &[Graph], running: &mut Running) -> Result<()> {
+    let mut owners = BTreeMap::new();
+    for graph in graphs {
+        let id = uuid::Uuid::parse_str(&graph.root.descriptor.header.uuid)?;
+        ensure!(
+            !id.is_nil() && owners.insert(id, graph).is_none(),
+            "invalid or repeated EDS owner"
+        );
+    }
+    for graph in owners.into_values() {
+        graph.allocate(running)?;
+    }
+    Ok(())
 }
 
 pub(super) fn append_types(graphs: &[Graph], sections: &mut Vec<Section>) -> Result<()> {
@@ -1342,6 +1412,7 @@ fn bind_retained_graph(
                     "retained owner is not an external source"
                 );
                 let graph = index_staged_graph(
+                    super::NestedExternalSources::RetainedRecovery,
                     &text,
                     &names,
                     &staged,
@@ -1767,7 +1838,6 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
             .iter()
             .filter(|n| n.descriptor.kind == eds::CUBE_KIND)
         {
-            let d = &n.descriptor;
             for t in &n.children {
                 let dim = &t.descriptor;
                 content.push_str(&block(
@@ -1782,6 +1852,17 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
                         .collect::<Result<Vec<_>>>()?,
                 ));
             }
+        }
+    }
+    // All dimensions precede the first cube, including across owners.
+    for g in graphs {
+        for n in g
+            .root
+            .children
+            .iter()
+            .filter(|n| n.descriptor.kind == eds::CUBE_KIND)
+        {
+            let d = &n.descriptor;
             content.push_str(&block(
                 &xdto_name(d, "RecordKey")?,
                 d.members

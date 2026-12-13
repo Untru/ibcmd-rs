@@ -369,3 +369,16 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
+
+- [x] 9b. #817. Verify the standalone nested ExternalDataSource descriptor
+  route on both fixture profiles, including refusal before publication.
+  The existing apply and retained-source gates stay independent.
+  See the [round-trip results](evidence/bootstrap-eds-children-20261213.md).
+
+- [x] 9c. #817. Verify a first standalone File application with multiple nested
+  external sources against the independent service snapshots on both builds.
+  See the [File service results](evidence/first-multiple-eds-file-20261213.md).
+
+- [x] 9d. #817. Check the shared first-publication plan on disposable SQL
+  targets and verify SQL service readback and repeat behavior.
+  See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).

@@ -9,7 +9,8 @@ use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_schema::external_data_source as schema;
 use ibcmd_xml::{
-    XmlReader, decode_external_data_source_with_functions, metadata::MetadataEnvelope,
+    XmlReader, decode_external_data_source_graph, decode_external_data_source_with_functions,
+    metadata::MetadataEnvelope,
 };
 
 use super::brace::{Brace, NIL_UUID, parse_row};
@@ -38,6 +39,15 @@ struct Record {
 pub(crate) fn validate_source(xml: &[u8], version: &str) -> Result<MetadataEnvelope> {
     let document = XmlReader::from_slice(xml)?;
     Ok(decode_external_data_source_with_functions(
+        &document,
+        ProfileId::parse(&format!("xml-{version}"))?,
+        ObjectPath::root(),
+    )?)
+}
+
+pub(super) fn validate_initial_graph(xml: &[u8], version: &str) -> Result<MetadataEnvelope> {
+    let document = XmlReader::from_slice(xml)?;
+    Ok(decode_external_data_source_graph(
         &document,
         ProfileId::parse(&format!("xml-{version}"))?,
         ObjectPath::root(),
@@ -104,9 +114,52 @@ pub(crate) fn compile_admitted(
         .iter()
         .map(|function| function.identity().uuid().to_string())
         .collect();
+    let mut reserved = unclaimed.clone();
+    reserved.insert(head.uuid.clone());
+    for (type_id, value_id) in &generated {
+        reserved.insert(type_id.clone());
+        reserved.insert(value_id.clone());
+    }
+    let mut tables = Vec::new();
+    let mut cubes = Vec::new();
     let mut functions = Vec::new();
     if let Some(children) = object.child_objects() {
         for child in &children.children {
+            let kind = child.name.as_str();
+            if matches!(kind, child_schema::TABLE_KIND | child_schema::CUBE_KIND) {
+                let name = &child.text;
+                ensure!(
+                    ibcmd_1c_text::is_source_path_segment(name),
+                    "invalid EDS child name"
+                );
+                let full = format!("{}.{}.{kind}.{name}", schema::KIND, head.name);
+                let child_entry = context
+                    .index
+                    .objects
+                    .get(&full)
+                    .context("unbound EDS child")?;
+                let path = object
+                    .path
+                    .with_extension("")
+                    .join(child_schema::collection(kind))
+                    .join(format!("{name}.xml"));
+                let id = uuid(&child_entry.uuid)?;
+                ensure!(
+                    child_entry.kind == kind
+                        && child_entry.name == *name
+                        && child_entry.full_name == full
+                        && child_entry.path == path
+                        && context.index.objects_by_uuid.get(&id) == Some(&full)
+                        && reserved.insert(id.clone()),
+                    "inconsistent EDS child identity or owner"
+                );
+                if kind == child_schema::TABLE_KIND {
+                    tables.push(id);
+                } else {
+                    cubes.push(id);
+                }
+                continue;
+            }
             ensure!(
                 child.name == schema::function::KIND,
                 "unsupported ExternalDataSource child {}",
@@ -135,8 +188,8 @@ pub(crate) fn compile_admitted(
         head,
         generated,
         lock_mode,
-        cubes: Vec::new(),
-        tables: Vec::new(),
+        cubes,
+        tables,
         functions,
     }
     .to_brace())
