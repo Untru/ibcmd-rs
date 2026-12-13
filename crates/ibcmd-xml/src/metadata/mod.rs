@@ -51,7 +51,8 @@ pub use configuration_v85_projection::validate_older_configuration_v85_defaults;
 pub use constant::{bundled_metadata_registry, register_constant_codec};
 pub use defined_type::register_defined_type_codec;
 pub use external_data_source::{
-    decode_empty_external_data_source, decode_external_data_source_with_functions,
+    configuration_external_sources, decode_empty_external_data_source,
+    decode_external_data_source_graph, decode_external_data_source_with_functions,
 };
 pub use external_objects::{
     decode_external_root, encode_external_root, register_external_data_processor_codec,

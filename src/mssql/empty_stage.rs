@@ -127,7 +127,7 @@ impl EmptyStageContext {
                 "IBCMD_RS_ALWAYS_USED_CONSTANTS is ignored: it names a target database's flags, and an empty infobase's constants carry none"
             );
         }
-        Self::for_objects(root, version, files, listing)
+        Self::for_objects(root, version, files, listing, true)
     }
 
     /// The context for compiling single objects inside a patch stage
@@ -142,9 +142,7 @@ impl EmptyStageContext {
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
     ) -> Result<Self> {
-        let mut context = Self::for_objects(root, version, files, listing)?;
-        context.patch = true;
-        Ok(context)
+        Self::for_objects(root, version, files, listing, false)
     }
 
     /// Context for incremental single-object compilation where `Configuration.xml`
@@ -204,10 +202,21 @@ impl EmptyStageContext {
         version: Option<&str>,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
+        initial: bool,
     ) -> Result<Self> {
         let configuration_path = root.join("Configuration.xml");
-        let configuration = fs::read(&configuration_path)
-            .with_context(|| format!("failed to read {}", configuration_path.display()))?;
+        // The root facts and ownership checks must describe the bytes that
+        // descriptor compilation will see, even when the source tree changes.
+        let configuration = if initial
+            && let Some((_, bytes)) = files.iter().find(|(p, _)| *p == configuration_path)
+        {
+            std::sync::Arc::clone(bytes)
+        } else {
+            std::sync::Arc::new(
+                fs::read(&configuration_path)
+                    .with_context(|| format!("failed to read {}", configuration_path.display()))?,
+            )
+        };
         let declared_version = source_xml_version_from_bytes(&configuration)?;
         let version = version
             .map(str::to_owned)
@@ -234,11 +243,15 @@ impl EmptyStageContext {
         if layout_8_5_1 {
             facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
         }
-        let descriptors = DescriptorContext::with_files(root, &version, files)?;
+        let descriptors = if initial && !extension {
+            DescriptorContext::with_initial_files(root, &version, files, &configuration)?
+        } else {
+            DescriptorContext::with_files(root, &version, files)?
+        };
         let module_group = module_group_of(&configuration);
         Ok(Self {
             extension,
-            patch: false,
+            patch: !initial,
             root: root.to_path_buf(),
             version,
             facts,
@@ -255,6 +268,21 @@ impl EmptyStageContext {
         path: &Path,
         xml: &[u8],
     ) -> Result<Vec<u8>> {
+        use ibcmd_schema::external_data_source_children as child;
+        if !self.patch
+            && !self.extension
+            && (kind == ibcmd_schema::external_data_source::KIND || child::is_child_kind(kind))
+        {
+            let dimension_ids = (kind == child::DIMENSION_TABLE_KIND)
+                .then(|| std::array::from_fn(|_| uuid::Uuid::new_v4().to_string()));
+            return crate::metadata_model::compile_initial_external_source(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+                dimension_ids,
+            );
+        }
         if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
         } else {
@@ -2294,7 +2322,21 @@ mod tests {
         )
         .unwrap();
 
-        let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None);
+        let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None, true);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "SQL staging does not support XML dialect 2.19"
+        );
+    }
+
+    #[test]
+    fn initial_stage_checks_the_dialect_of_the_preloaded_root() {
+        let root = Path::new("in-memory");
+        let files = [(
+            root.join("Configuration.xml"),
+            std::sync::Arc::new(br#"<MetaDataObject version="2.19"/>"#.to_vec()),
+        )];
+        let result = EmptyStageContext::for_objects(root, Some("2.20"), &files, None, true);
         assert_eq!(
             result.err().unwrap().to_string(),
             "SQL staging does not support XML dialect 2.19"
