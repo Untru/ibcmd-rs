@@ -28,7 +28,7 @@ pub(crate) fn fields(text: &str) -> Result<Vec<&str>> {
 pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Result<()> {
     let plain = plain.trim_start_matches('\u{feff}').trim();
     let envelope = fields(plain)?;
-    let body = crate::parse_form_body_plain(plain)?;
+    let body = crate::blob::parse_declared_form_body(plain)?;
     let schema = FormBodyEnvelopeSchema::from_raw(body.revision.declared_marker(), envelope.len())
         .context("unknown or incomplete managed-form envelope")?;
     let root = fields(&body.layout)?;
@@ -61,19 +61,13 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
                 let span = form_body_section_records(role, &entries)
                     .context("form section has an unknown header or count")?;
                 for record in &entries[span] {
-                    fields(record)?;
+                    let members = fields(record)?;
                     let valid = match role {
-                        Attributes => {
-                            form_body::form_attribute_raw_view(record).is_some_and(|view| {
-                                view.pattern().is_some_and(|pattern| {
-                                    form_body::parse_form_type_pattern(pattern, type_refs, false)
-                                        .is_some()
-                                })
-                            })
-                        }
-                        Parameters => {
-                            form_body::parse_form_parameter(record, type_refs, false).is_some()
-                        }
+                        Attributes => validate_attribute(&members, type_refs)?,
+                        Parameters => ibcmd_form_schema::initial_form_parameter(&members)
+                            .is_some_and(|(name, pattern)| {
+                                valid_name_and_type(name, pattern, type_refs)
+                            }),
                         Commands => {
                             form_body::parse_initial_form_command(record, type_refs).is_some()
                         }
@@ -91,6 +85,39 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
         }
     }
     Ok(())
+}
+
+fn valid_name_and_type(name: &str, pattern: &str, type_refs: &BTreeMap<String, String>) -> bool {
+    parse_1c_quoted_string(name).is_ok_and(|name| !name.trim().is_empty())
+        && fields(pattern).is_ok()
+        && form_body::parse_form_type_pattern(pattern, type_refs, false).is_some()
+}
+
+fn validate_attribute(members: &[&str], type_refs: &BTreeMap<String, String>) -> Result<bool> {
+    let Some(attribute) = ibcmd_form_schema::InitialFormAttribute::from_raw(members) else {
+        return Ok(false);
+    };
+    let identity = fields(attribute.identity)?;
+    if !matches!(identity.as_slice(), [id] if is_integer(id.trim()))
+        || !valid_name_and_type(attribute.name, attribute.pattern, type_refs)
+        || form_body::parse_form_localized_strings_complete(attribute.title).is_none()
+        || attribute.rights.iter().any(|field| {
+            fields(field).is_err()
+                || form_body::form_command_interface_visibility_schema(field).is_none()
+        })
+    {
+        return Ok(false);
+    }
+    for record in attribute.records {
+        fields(record)?;
+    }
+    for column in attribute.columns {
+        let column = fields(column)?;
+        if ibcmd_form_schema::FormAttributeColumnSchema::from_raw_layout(&column).is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn root_prefix_schema(root: &[&str]) -> Option<FormRootPrefixSchema> {

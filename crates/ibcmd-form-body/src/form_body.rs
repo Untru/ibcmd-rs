@@ -10957,6 +10957,17 @@ pub(super) fn parse_initial_form_command(
 ) -> Option<FormCommand> {
     let raw = split_1c_braced_fields(field.trim(), 0)?;
     let fields = FormCommandSchema::initial_members(&raw)?;
+    let code = fields
+        .get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    crate::CALL_TYPES.get(code)?;
+    FormCommandSchema::initial_strings_are_valid(fields, |field, allow_empty| {
+        crate::record_text::parse_1c_quoted_string(field)
+            .is_ok_and(|text| allow_empty || !text.trim().is_empty())
+    })
+    .then_some(())?;
     parse_form_command_members(fields, object_refs, &BTreeMap::new())
 }
 

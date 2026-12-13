@@ -9533,6 +9533,16 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     let refs = BTreeMap::new();
     let admitted = |raw: &str| parse_initial_form_command(raw, &refs).is_some();
     assert!(admitted(classic));
+    for (from, to) in [
+        (r#",2,0,"AfterHandler""#, r#",2,999,"AfterHandler""#),
+        (r#""AfterHandler""#, r#""AfterHandler" "extra""#),
+        (r#""RunHandler""#, r#""RunHandler" "extra""#),
+        (r#""Run""#, r#""Run" "extra""#),
+    ] {
+        let invalid = classic.replacen(from, to, 1);
+        assert_ne!(invalid, classic);
+        assert!(!admitted(&invalid), "{to}");
+    }
     assert!(parse_form_command(&format!("{prefix}}}"), &refs).is_some());
     let command = parse_initial_form_command(&modern, &refs).unwrap();
     assert_eq!(command.extra_actions, ["AfterHandler"]);

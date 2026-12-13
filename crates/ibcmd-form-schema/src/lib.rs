@@ -27,8 +27,8 @@ pub use root_records::{
 };
 mod root_prefix;
 pub use body_envelope::{
-    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
-    form_body_section_records,
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, InitialFormAttribute,
+    form_body_initial_footer, form_body_section_records, initial_form_parameter,
 };
 pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
@@ -2079,6 +2079,28 @@ impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
+
+    /// Full tokens for the initial command, before projection to the export
+    /// model can discard a malformed handler or an unknown call type.
+    pub fn initial_strings_are_valid(
+        fields: &[&str],
+        mut string: impl FnMut(&str, bool) -> bool,
+    ) -> bool {
+        const NAME: usize = 2;
+        const PRIMARY: usize = 8;
+        let Some(extra) = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..) else {
+            return false;
+        };
+        let [bindings @ .., _, _] = extra else {
+            return false;
+        };
+        string(fields[NAME], false)
+            && string(fields[PRIMARY], true)
+            && bindings.len().is_multiple_of(2)
+            && bindings
+                .chunks_exact(2)
+                .all(|binding| string(binding[0], false))
+    }
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {

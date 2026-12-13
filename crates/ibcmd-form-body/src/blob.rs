@@ -67,7 +67,11 @@ impl FormBodyRevision {
 pub fn parse_form_body_plain(plain: &str) -> Result<ParsedFormBodyBlob> {
     // An older platform's root-`42` form is read as 8.3.27 re-saves it.
     let upgraded = form_root_42::upgrade_root_42_body(plain);
-    let plain = upgraded.as_deref().unwrap_or(plain);
+    parse_declared_form_body(upgraded.as_deref().unwrap_or(plain))
+}
+
+/// Publication validates the exact stored envelope before any export upgrade.
+pub(crate) fn parse_declared_form_body(plain: &str) -> Result<ParsedFormBodyBlob> {
     let container = FormBodyContainer::parse(plain)?;
     let layout = plain[container.layout_range.clone()].trim().to_string();
     let module_text = parse_1c_quoted_string(plain[container.module_range.clone()].trim())

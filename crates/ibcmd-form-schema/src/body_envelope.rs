@@ -118,6 +118,71 @@ pub fn form_body_section_records(role: FormBodyFieldRole, fields: &[&str]) -> Op
     }
 }
 
+/// Complete parameter record emitted by format_form_body_new_parameter.
+pub fn initial_form_parameter<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let [marker, name, pattern, key] = fields else {
+        return None;
+    };
+    (marker.trim() == "0" && matches!(key.trim(), "0" | "1")).then_some((name, pattern))
+}
+
+/// Revision 9 has a variable column block between the fixed header and
+/// the settings/functional-options pair. See format_form_body_new_attribute
+/// and the populated column records in the form attribute reader tests.
+pub struct InitialFormAttribute<'a> {
+    pub identity: &'a str,
+    pub name: &'a str,
+    pub title: &'a str,
+    pub pattern: &'a str,
+    pub rights: [&'a str; 2],
+    pub records: [&'a str; 4],
+    pub columns: &'a [&'a str],
+}
+impl<'a> InitialFormAttribute<'a> {
+    pub fn from_raw(fields: &'a [&'a str]) -> Option<Self> {
+        let [
+            marker,
+            identity,
+            reserved,
+            name,
+            title,
+            pattern,
+            view,
+            edit,
+            usage,
+            save,
+            main,
+            saved,
+            check,
+            count,
+            columns @ ..,
+            settings,
+            options,
+        ] = fields
+        else {
+            return None;
+        };
+        if marker.trim() != "9"
+            || reserved.trim() != "0"
+            || ![main, saved, check]
+                .iter()
+                .all(|v| matches!(v.trim(), "0" | "1"))
+            || count.trim().parse::<usize>().ok()? != columns.len()
+        {
+            return None;
+        }
+        Some(Self {
+            identity,
+            name,
+            title,
+            pattern,
+            rights: [view, edit],
+            records: [usage, save, settings, options],
+            columns,
+        })
+    }
+}
+
 /// Initial configurations are not extensions or adopted forms.
 pub fn form_body_initial_footer(role: FormBodyFieldRole, value: &str) -> bool {
     matches!(role, AdoptionFlag | BaseForm) && value.trim() == "0"

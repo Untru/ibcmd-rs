@@ -402,10 +402,10 @@ impl FormControlFramingSchema {
             _ => false,
         }
     }
-    /// Root navigators use the native group title/tooltip fields. A declared
-    /// functional-options prefix shifts both fields together.
-    pub fn navigator_localized_members(&self) -> Option<[(usize, FormGroupLocalizedTextRole); 2]> {
-        self.navigator.then_some([
+    /// All native groups, including root navigators and auto command bars,
+    /// share the two localized fields. A functional prefix shifts both.
+    pub fn group_localized_members(&self) -> Option<[(usize, FormGroupLocalizedTextRole); 2]> {
+        (self.family == 22 && !self.source).then_some([
             (
                 Self::GROUP_TITLE_SLOT + self.offset,
                 FormGroupLocalizedTextRole::Title,

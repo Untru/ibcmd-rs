@@ -248,6 +248,21 @@ fn the_source_writer_form_envelope_is_admitted_unchanged() {
     let result = plan(&reference.input, &BootstrapOptions::default()).unwrap();
     assert!(result.asset_rows.contains(&reference.body));
     assert_eq!(reference.input.staged_rows[&reference.body], stored);
+    for replacement in [
+        r#""FormCommandBar",{999},{1,0}"#,
+        r#""FormCommandBar",{1,0},{1,1}"#,
+    ] {
+        let broken = text.replacen(r#""FormCommandBar",{1,0},{1,0}"#, replacement, 1);
+        assert_ne!(broken, text);
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        assert!(
+            plan(&reference.input, &BootstrapOptions::default()).is_err(),
+            "{replacement}"
+        );
+    }
 }
 
 #[test]
@@ -264,8 +279,61 @@ fn native_envelope_counts_and_footer_are_checked_before_output() {
         .map(|field| field.to_string())
         .collect::<Vec<_>>();
     let schema = FormBodyEnvelopeSchema::from_raw("4", fields.len()).unwrap();
+    // Counted columns move both settings records; neither can satisfy the count.
+    let attribute = r#"{4,1,{9,{1},0,"A",{1,0},{"Pattern",{"S"}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},{0,0},0,0,0,1,{5,13,0,"Col",{1,0},{"Pattern",{"S"}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0},{0,0},{0,0}}}"#;
+    let mut complete = fields.clone();
+    for (role, value) in [
+        (FormBodyFieldRole::Attributes, attribute),
+        (
+            FormBodyFieldRole::Parameters,
+            r#"{0,1,{0,"P",{"Pattern"},0}}"#,
+        ),
+    ] {
+        let slot = schema.roles().iter().position(|r| *r == role).unwrap();
+        complete[slot] = value.to_owned();
+    }
+    let complete = format!("{{{}}}", complete.join(","));
+    for (value, expected) in [
+        (complete.clone(), true),
+        (complete.replacen(",1,{5,13,", ",2,{5,13,", 1), false),
+        (complete.replacen(",1,{5,13,", ",0,{5,13,", 1), false),
+        (complete.replacen(",1,{5,13,", ",1,{99,13,", 1), false),
+        (
+            complete.replacen(",1,{5,13,", ",18446744073709551615,{5,13,", 1),
+            false,
+        ),
+    ] {
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(value.as_bytes()).unwrap());
+        assert_eq!(
+            plan(&reference.input, &BootstrapOptions::default()).is_ok(),
+            expected
+        );
+    }
     for (role, value) in [
         (FormBodyFieldRole::Parameters, "{0,1}"),
+        (
+            FormBodyFieldRole::Parameters,
+            r#"{0,1,{999,"P",{"Pattern"},0,{999}}}"#,
+        ),
+        (
+            FormBodyFieldRole::Parameters,
+            r#"{0,1,{999,"P",{"Pattern"},0}}"#,
+        ),
+        (
+            FormBodyFieldRole::Parameters,
+            r#"{0,1,{0,"P",{"Pattern"}}}"#,
+        ),
+        (
+            FormBodyFieldRole::Parameters,
+            r#"{0,1,{0,"P",{"Pattern"},0,{999}}}"#,
+        ),
+        (
+            FormBodyFieldRole::Attributes,
+            r#"{4,1,{9,{1},0,"A",{1,0},{"Pattern"}}}"#,
+        ),
         (FormBodyFieldRole::Commands, "{0,0,{0}}"),
         (FormBodyFieldRole::Attributes, "{4,999}"),
         (FormBodyFieldRole::AdoptionFlag, "99"),
@@ -422,6 +490,20 @@ fn the_source_writer_root_without_an_auto_command_bar_remains_admissible() {
         .staged_rows
         .insert(reference.body.clone(), packed.blob);
     assert!(plan(&reference.input, &BootstrapOptions::default()).is_ok());
+    let raw = std::str::from_utf8(&plain).unwrap();
+    for head in ["{3,{42,", "{4,{42,"] {
+        let legacy = raw.replacen("{4,{50,", head, 1);
+        assert_ne!(legacy, raw);
+        assert!(ibcmd_form_body::parse_form_body_plain(&legacy).is_ok());
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(legacy.as_bytes()).unwrap());
+        assert!(
+            plan(&reference.input, &BootstrapOptions::default()).is_err(),
+            "{head}"
+        );
+    }
 }
 
 #[test]
@@ -1215,7 +1297,7 @@ fn navigator_localized_records_are_complete_in_native_and_source_envelopes() {
                 root_candidate(&env, &changed)
             };
             assert_root_admission(&mut reference, &candidate(&nav), true);
-            for (slot, role) in frame.navigator_localized_members().unwrap() {
+            for (slot, role) in frame.group_localized_members().unwrap() {
                 for valid in [
                     r#"{1,0}"#,
                     r#"{1,1,{"ru","Title"}}"#,
