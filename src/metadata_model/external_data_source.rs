@@ -226,6 +226,82 @@ mod tests {
     }
 
     #[test]
+    fn source_children_bind_to_the_declared_eds_and_preserve_collection_identity() -> Result<()> {
+        use ibcmd_metadata_model::metadata_model::index::ObjectEntry;
+        let root = Path::new("ExternalDataSources/Source435.xml");
+        for dialect in ["2.20", "2.21"] {
+            let mut cx = context(dialect);
+            let mut names = NameIndex::default();
+            for (kind, name, uuid) in [
+                ("Table", "Rows", "43500000-0000-4000-8000-000000000021"),
+                ("Cube", "Balances", "43500000-0000-4000-8000-000000000022"),
+            ] {
+                let full_name = format!("ExternalDataSource.Source435.{kind}.{name}");
+                names.add_named_child(&full_name, uuid);
+                cx.index
+                    .objects_by_uuid
+                    .insert(uuid.into(), full_name.clone());
+                cx.index.objects.insert(
+                    full_name.clone(),
+                    ObjectEntry {
+                        name: name.into(),
+                        uuid: uuid.into(),
+                        kind: kind.into(),
+                        full_name,
+                        path: root.with_extension("").join(format!("{kind}s/{name}.xml")),
+                    },
+                );
+            }
+            let source = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]).replace(
+                "<ChildObjects/>",
+                "<ChildObjects><Table>Rows</Table><Cube>Balances</Cube></ChildObjects>",
+            );
+            let build = |xml: &str, ctx: &DescriptorContext| {
+                crate::metadata_model::compile_initial_external_source(
+                    schema::KIND,
+                    root,
+                    xml.as_bytes(),
+                    ctx,
+                    None,
+                )
+            };
+            assert!(compile_descriptor(schema::KIND, root, source.as_bytes(), &cx).is_err());
+            let bytes = build(&source, &cx)?;
+            let row = parse_row(&bytes)?;
+            let decoded = decode(&row, &names)?;
+            let children = &decoded.child("ChildObjects").unwrap().children;
+            assert_eq!(
+                children
+                    .iter()
+                    .map(|v| (v.name.as_str(), v.text.as_str()))
+                    .collect::<Vec<_>>(),
+                [("Table", "Rows"), ("Cube", "Balances")]
+            );
+            for bad in [
+                source.replace(
+                    "<Table>Rows</Table>",
+                    "<Table>Rows</Table><Table>Rows</Table>",
+                ),
+                source.replace("<Table>", "<Table extra=\"ignored\">"),
+                source.replace("<Table>", "<Table xmlns=\"urn:other\">"),
+                source.replace("<Table>Rows</Table>", ""),
+                source.replace("Rows", "Missing"),
+                source.replace("Rows", "../Rows"),
+                source.replace("<Table>Rows</Table>", "<Cube>Rows</Cube>"),
+            ] {
+                assert!(build(&bad, &cx).is_err());
+            }
+            cx.index
+                .objects
+                .get_mut("ExternalDataSource.Source435.Table.Rows")
+                .unwrap()
+                .path = "ExternalDataSources/Other/Tables/Rows.xml".into();
+            assert!(build(&source, &cx).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn original_xml_namespace_identity_presence_and_unknown_fields_are_not_lost() {
         let source = fixture::external_data_source("2.20", "Automatic", [0, 1, 2]);
         let variants = [

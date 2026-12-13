@@ -369,3 +369,8 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
+
+- [x] 9b. #817. Verify the standalone nested ExternalDataSource descriptor
+  route on both fixture profiles, including refusal before publication.
+  The existing apply and retained-source gates stay independent.
+  See the [round-trip results](evidence/bootstrap-eds-children-20261213.md).

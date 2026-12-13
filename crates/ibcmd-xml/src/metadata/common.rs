@@ -535,7 +535,7 @@ pub fn decode_source_metadata_envelope_with_policy(
     }
     let references: &[&str] = match family.as_str() {
         "Subsystem" => &["Subsystem"],
-        "ExternalDataSource" => &["Table"],
+        "ExternalDataSource" => &["Table", "Cube"],
         "FilterCriterion" => &["Form"],
         "CalculationRegister" => &["Form", "Template", "Recalculation"],
         "Catalog"
@@ -3148,6 +3148,7 @@ mod tests {
             ("Subsystem", "Subsystem"),
             ("CalculationRegister", "Recalculation"),
             ("ExternalDataSource", "Table"),
+            ("ExternalDataSource", "Cube"),
             ("FilterCriterion", "Form"),
         ] {
             let source = format!(

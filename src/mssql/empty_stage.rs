@@ -255,6 +255,21 @@ impl EmptyStageContext {
         path: &Path,
         xml: &[u8],
     ) -> Result<Vec<u8>> {
+        use ibcmd_schema::external_data_source_children as child;
+        if !self.patch
+            && !self.extension
+            && (kind == ibcmd_schema::external_data_source::KIND || child::is_child_kind(kind))
+        {
+            let dimension_ids = (kind == child::DIMENSION_TABLE_KIND)
+                .then(|| std::array::from_fn(|_| uuid::Uuid::new_v4().to_string()));
+            return crate::metadata_model::compile_initial_external_source(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+                dimension_ids,
+            );
+        }
         if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
         } else {

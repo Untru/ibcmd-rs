@@ -196,7 +196,7 @@ pub fn decode_empty_external_data_source(
     profile: ProfileId,
     path: ObjectPath,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
-    decode_external_data_source(document, profile, path, false)
+    decode_external_data_source(document, profile, path, Children::Empty)
 }
 
 /// Admit an ordinary EDS owner with the measured inline Function records.
@@ -205,14 +205,31 @@ pub fn decode_external_data_source_with_functions(
     profile: ProfileId,
     path: ObjectPath,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
-    decode_external_data_source(document, profile, path, true)
+    decode_external_data_source(document, profile, path, Children::Functions)
+}
+
+/// Validate references to separately indexed Table and Cube descriptors.
+/// Only the complete source compiler can resolve the references to their owners.
+pub fn decode_external_data_source_graph(
+    document: &XmlDocument,
+    profile: ProfileId,
+    path: ObjectPath,
+) -> Result<MetadataEnvelope, MetadataDecodeError> {
+    decode_external_data_source(document, profile, path, Children::Graph)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Children {
+    Empty,
+    Functions,
+    Graph,
 }
 
 fn decode_external_data_source(
     document: &XmlDocument,
     profile: ProfileId,
     path: ObjectPath,
-    admit_functions: bool,
+    admission: Children,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
     let uris = resolve_namespaces(document.root())?;
     let root = document.root();
@@ -251,12 +268,29 @@ fn decode_external_data_source(
     attributes(props, &[])?;
     attributes(child_objects, &[])?;
     let children = elements(child_objects)?;
-    if !admit_functions && !children.is_empty() {
+    if admission == Children::Empty && !children.is_empty() {
         return Err(invalid(
             "nonempty ExternalDataSource requires a child codec",
         ));
     }
-    functions(&children, &uris)?;
+    let mut inline = Vec::new();
+    let mut named = BTreeSet::new();
+    for child in children {
+        let kind = child.name().local();
+        if admission == Children::Graph && matches!(kind, "Table" | "Cube") {
+            if !typed(child, kind, Some(MD_NAMESPACE), &uris) {
+                return Err(invalid("wrong external-source reference namespace"));
+            }
+            let name = scalar(child)?;
+            if name.is_empty() || name.trim() != name || !named.insert((kind, name.to_lowercase()))
+            {
+                return Err(invalid("empty or duplicate external-source reference"));
+            }
+        } else {
+            inline.push(child);
+        }
+    }
+    functions(&inline, &uris)?;
     let values = elements(props)?;
     if values.len() != 4 {
         return Err(invalid("unsupported ExternalDataSource properties"));
@@ -347,7 +381,7 @@ fn decode_external_data_source(
             return Err(invalid("duplicate ExternalDataSource generated identity"));
         }
     }
-    if envelope.descendants().len() != children.len() {
+    if envelope.descendants().len() != inline.len() {
         return Err(invalid("ExternalDataSource Function inventory differs"));
     }
     for function in envelope.descendants() {
