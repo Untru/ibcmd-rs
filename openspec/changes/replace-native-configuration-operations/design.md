@@ -117,7 +117,8 @@ and the correspondence between direct settings variants and their documents.
 Keep the source compatibility decoder separate. Publish the original bytes
 under the exact declared template owner. No new service rows or SQL structures
 are inferred. This path does not add style resolution, report-owned templates,
-standalone appearance documents, nested settings variants, or updates of
-existing schemas. External settings bind only to direct variants with
-content and no inline settings. The terminal area-template reader checks
+standalone appearance documents or updates of existing schemas.
+Root variants require a name and bind external settings in order. Variants
+in a nested schema keep their settings inline and consume no external
+document. The terminal area-template reader checks
 the completeness of the appearance references before publication.

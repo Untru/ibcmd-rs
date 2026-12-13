@@ -249,6 +249,100 @@ pub fn analyze_dcs_schema_template_documents_with_references<'a>(
     })
 }
 
+// Only root variants receive a separate document. A nested schema retains
+// settings inline and must never consume the next root variant's document.
+#[derive(Clone, Copy)]
+enum StoredNode {
+    Schema,
+    Nested,
+    Variant { external: bool, state: VariantState },
+    Name { nonblank: bool },
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum VariantState {
+    NeedName,
+    Named,
+    Presented,
+    Inline,
+}
+
+impl StoredNode {
+    fn enter(
+        stack: &mut [Self],
+        primary: bool,
+        schema: bool,
+        settings: bool,
+        local: &[u8],
+        attributes: bool,
+    ) -> Result<Self, DcsSchemaTemplateError> {
+        use DcsSchemaTemplateError::UnsupportedSource;
+        use VariantState::*;
+        let depth = stack.len();
+        let parent = stack.last_mut();
+        if local == b"settingsVariant" {
+            if !primary || !schema || attributes || !matches!(parent, Some(Self::Schema)) {
+                return Err(UnsupportedSource(
+                    "invalid stored settingsVariant owner or attributes",
+                ));
+            }
+            return Ok(Self::Variant {
+                external: depth == 2,
+                state: NeedName,
+            });
+        }
+        match parent {
+            Some(Self::Variant { external, state }) => {
+                if !settings {
+                    return Err(UnsupportedSource("wrong namespace for variant child"));
+                }
+                match (*state, local) {
+                    (NeedName, b"name") if !attributes => {
+                        *state = Named;
+                        return Ok(Self::Name { nonblank: false });
+                    }
+                    (Named, b"presentation") => *state = Presented,
+                    (Named | Presented, b"settings") if !*external => *state = Inline,
+                    _ => {
+                        return Err(UnsupportedSource(
+                            "unexpected stored variant child or order",
+                        ));
+                    }
+                }
+            }
+            Some(Self::Name { .. }) => return Err(UnsupportedSource("variant name must be text")),
+            Some(Self::Schema) if schema && local == b"nestedSchema" => return Ok(Self::Nested),
+            Some(Self::Nested) if schema && local == b"schema" => return Ok(Self::Schema),
+            _ if primary && depth == 1 && schema && local == b"dataCompositionSchema" => {
+                return Ok(Self::Schema);
+            }
+            _ => {}
+        }
+        Ok(Self::Other)
+    }
+
+    fn finish(self) -> Result<usize, DcsSchemaTemplateError> {
+        use VariantState::*;
+        match self {
+            Self::Variant {
+                external: true,
+                state: Named | Presented,
+            } => Ok(1),
+            Self::Variant {
+                external: false,
+                state: Inline,
+            } => Ok(0),
+            Self::Variant { .. } | Self::Name { nonblank: false } => {
+                Err(DcsSchemaTemplateError::UnsupportedSource(
+                    "missing variant name or settings binding",
+                ))
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
 /// Publication requires a complete XML document in each frame, including
 /// settings outside the typed cohort that the source reader can transliterate.
 pub fn verify_stored_dcs_schema_documents(
@@ -264,10 +358,7 @@ pub fn verify_stored_dcs_schema_documents(
         let settings = !primary && index + 1 < documents.len();
         let mut reader = NsReader::from_reader(*bytes);
         reader.config_mut().expand_empty_elements = true;
-        let mut depth = 0usize;
-        // A direct stored variant needs a real child so that the exporter
-        // can insert its external Settings before the closing tag.
-        let mut variant_has_child = None;
+        let mut stack = Vec::new();
         loop {
             match reader
                 .read_event()
@@ -295,7 +386,7 @@ pub fn verify_stored_dcs_schema_documents(
                             ));
                         }
                     }
-                    if depth == 0
+                    if stack.is_empty()
                         && settings
                         && (local.as_ref() != b"Settings"
                             || uri != Some(policy.settings_namespace_uri().as_bytes()))
@@ -304,50 +395,41 @@ pub fn verify_stored_dcs_schema_documents(
                             "native DCS settings frame requires a Settings root",
                         ));
                     }
-                    if local.as_ref() == b"settingsVariant" {
-                        if !primary
-                            || depth != 2
-                            || uri != Some(policy.schema_namespace_uri().as_bytes())
-                        {
-                            return Err(DcsSchemaTemplateError::UnsupportedSource(
-                                "native DCS settings variant must belong to the primary schema",
-                            ));
-                        }
-                        if !attributes.is_empty() {
-                            return Err(DcsSchemaTemplateError::UnsupportedSource(
-                                "a stored settingsVariant carries attributes",
-                            ));
-                        }
-                        variant_has_child = Some(false);
-                    } else if depth == 3
-                        && let Some(child) = &mut variant_has_child
-                    {
-                        if matches!(local.as_ref(), b"settings" | b"Settings") {
-                            return Err(DcsSchemaTemplateError::UnsupportedSource(
-                                "a stored settingsVariant already contains inline settings",
-                            ));
-                        }
-                        *child = true;
-                    }
-                    depth += 1;
-                    if depth > MAX_XML_DEPTH {
+                    let node = StoredNode::enter(
+                        &mut stack,
+                        primary,
+                        uri == Some(policy.schema_namespace_uri().as_bytes()),
+                        uri == Some(policy.settings_namespace_uri().as_bytes()),
+                        local.as_ref(),
+                        !attributes.is_empty(),
+                    )?;
+                    stack.push(node);
+                    if stack.len() > MAX_XML_DEPTH {
                         return Err(DcsSchemaTemplateError::UnsupportedSource(
                             "native DCS document exceeds the bounded envelope depth",
                         ));
                     }
                 }
-                Event::End(_) => {
-                    if depth == 3
-                        && let Some(has_child) = variant_has_child.take()
-                    {
-                        if !has_child {
-                            return Err(DcsSchemaTemplateError::UnsupportedSource(
-                                "empty stored settingsVariant cannot bind an external document",
-                            ));
-                        }
-                        variants += 1;
+                Event::Text(text) => {
+                    if let Some(StoredNode::Name { nonblank }) = stack.last_mut() {
+                        *nonblank |= !text.as_ref().trim_ascii().is_empty();
                     }
-                    depth -= 1;
+                }
+                Event::CData(text) => {
+                    if let Some(StoredNode::Name { nonblank }) = stack.last_mut() {
+                        *nonblank |= !text.as_ref().trim_ascii().is_empty();
+                    }
+                }
+                Event::GeneralRef(_) => {
+                    if let Some(StoredNode::Name { nonblank }) = stack.last_mut() {
+                        *nonblank = true;
+                    }
+                }
+                Event::End(_) => {
+                    let node = stack.pop().ok_or_else(|| {
+                        DcsSchemaTemplateError::Malformed("unexpected end of DCS element".into())
+                    })?;
+                    variants += node.finish()?;
                 }
                 Event::DocType(_) => {
                     return Err(DcsSchemaTemplateError::UnsupportedSource(
@@ -1389,9 +1471,35 @@ mod tests {
             r#"<settingsVariant xmlns="urn:unrelated">"#,
         );
         let mut admitted = Vec::new();
+        let with_nested = |body: &str| {
+            let mut text = primary.to_owned();
+            text.insert_str(
+                start,
+                &format!("<nestedSchema><schema>{body}</schema></nestedSchema>"),
+            );
+            verify_stored_dcs_schema_documents(&[text.as_bytes(), documents[1], documents[2]])
+        };
+        with_nested(&with_inline).expect("nested variants keep their own inline settings");
+        assert!(with_nested(variant).is_err());
         for (case, invalid) in [
             ("self-closing", "<settingsVariant/>"),
             ("empty", "<settingsVariant></settingsVariant>"),
+            (
+                "dropped-only",
+                "<settingsVariant><appearance/></settingsVariant>",
+            ),
+            (
+                "unqualified name",
+                "<settingsVariant><name>Main</name></settingsVariant>",
+            ),
+            (
+                "empty name",
+                r#"<settingsVariant><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings"/></settingsVariant>"#,
+            ),
+            (
+                "two names",
+                r#"<settingsVariant><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">a</name><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">b</name></settingsVariant>"#,
+            ),
             ("inline", with_inline.as_str()),
             ("foreign", foreign.as_str()),
         ] {
