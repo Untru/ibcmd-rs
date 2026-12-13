@@ -13,6 +13,7 @@ use ibcmd_core::version::PlatformBuild;
 
 pub mod command_interface;
 pub mod interface_assets;
+pub mod mxl;
 
 const SUPPORTED_STORAGE_PROFILE: &str = "storage:mssql-config-configsave";
 

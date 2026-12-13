@@ -685,3 +685,12 @@ in native.rs and `e44af924030fd82991b2ac48d9fb6d35e2d4a29eac39a70e417e53713077f0
 in the platform profile. Like the two inventory entries above, these
 would be newly stale allowances and are not added. The four superseded
 merge-base entries actually removed by the PR remain removed.
+
+## Common spreadsheet publication (#817)
+
+The strict spreadsheet reader moved from the compiler into the shared
+compiler families. Its new module
+`crates/ibcmd-compiler-families/src/compiler/bodies/mxl.rs` joins the
+inventory with zero occurrences. The binary signature now belongs to
+`ibcmd_schema::common_resource::SpreadsheetTemplate`. No routing literal or
+exception was added. All existing file records are preserved.

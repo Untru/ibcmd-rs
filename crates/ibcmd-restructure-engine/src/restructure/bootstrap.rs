@@ -96,15 +96,12 @@ impl BootstrapProfile {
     }
 }
 
-/// The shared measured decoder for an already retained ordinary scalar
-/// CommonTemplate descriptor. Callers must independently bind the root's
-/// owner graph and the exact old/effective descriptor preimages.
-pub fn retained_scalar_template_kind(
+fn retained_template(
     profile: BootstrapProfile,
     compatibility: u32,
     owner: &str,
     descriptor: &[u8],
-) -> Result<protocol::ScalarTemplateKind> {
+) -> Result<resources::Body> {
     let (header, body) = resources::decode(
         COMMON_TEMPLATE_KIND,
         descriptor,
@@ -114,6 +111,34 @@ pub fn retained_scalar_template_kind(
         header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
         "retained CommonTemplate descriptor identity differs"
     );
+    Ok(body)
+}
+
+/// A byte-identical complete reimport still requires typed validation.
+/// The caller proves the retained owner, body, versions and physical parts
+/// are unchanged. No edit is admitted by this check.
+pub fn validate_retained_template_copy(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let body = retained_template(profile, compatibility, owner, descriptor)?;
+    resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+}
+
+/// The shared measured decoder for an already retained ordinary scalar
+/// CommonTemplate descriptor. Callers must independently bind the root's
+/// owner graph and the exact old/effective descriptor preimages.
+pub fn retained_scalar_template_kind(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+) -> Result<protocol::ScalarTemplateKind> {
+    let body = retained_template(profile, compatibility, owner, descriptor)?;
     let resources::Body::Template(kind) = body else {
         bail!("retained descriptor is not a scalar template");
     };

@@ -29,7 +29,7 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
-    validate_retained_scalar_template_body,
+    validate_retained_scalar_template_body, validate_retained_template_copy,
 };
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
@@ -394,20 +394,39 @@ impl<'a, 'r> Provider<'a, 'r> {
             .old
             .stored(owner)
             .context("missing retained CommonTemplate descriptor")?;
-        let kind =
-            retained_scalar_template_kind(self.profile, self.compatibility, owner, &descriptor)?;
         let previous = self
             .old
             .stored(name)
             .context("existing CommonTemplate route has no prior body")?;
-        let next = self
-            .staged
-            .stored(name)
-            .context("staged CommonTemplate body vanished")?;
-        validate_retained_scalar_template_body(kind, suffix, &previous)
+        if self.old.same_row_parts(self.staged, service::VERSIONS)
+            && self.old.same_row_parts(self.staged, owner)
+            && self.old.same_row_parts(self.staged, name)
+        {
+            validate_retained_template_copy(
+                self.profile,
+                self.compatibility,
+                owner,
+                &descriptor,
+                suffix,
+                &previous,
+            )
             .context("invalid retained CommonTemplate body")?;
-        validate_retained_scalar_template_body(kind, suffix, &next)
-            .context("invalid staged CommonTemplate body")?;
+        } else {
+            let kind = retained_scalar_template_kind(
+                self.profile,
+                self.compatibility,
+                owner,
+                &descriptor,
+            )?;
+            let next = self
+                .staged
+                .stored(name)
+                .context("staged CommonTemplate body vanished")?;
+            validate_retained_scalar_template_body(kind, suffix, &previous)
+                .context("invalid retained CommonTemplate body")?;
+            validate_retained_scalar_template_body(kind, suffix, &next)
+                .context("invalid staged CommonTemplate body")?;
+        }
         ensure!(
             self.template_owners
                 .borrow_mut()

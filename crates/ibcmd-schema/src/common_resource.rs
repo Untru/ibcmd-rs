@@ -52,3 +52,24 @@ impl ScalarTemplateKind {
         }
     }
 }
+
+/// Measured MOXCEL envelope and root fields. The third field is a format
+/// revision, independent of the number of spreadsheet columns.
+pub struct SpreadsheetTemplate;
+impl SpreadsheetTemplate {
+    pub const SIGNATURE: &'static [u8] = b"MOXCEL";
+    pub const HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x0c\0";
+    pub const ROOT_MARKER: usize = 0;
+    pub const ROOT_VERSION: usize = 1;
+    pub const REVISION: usize = 2;
+    pub const LANGUAGE: usize = 3;
+    pub const LANGUAGE_COUNT: usize = 3;
+    pub const HEAD: usize = Self::LANGUAGE + 1;
+    pub const TRAILER: [&'static str; 6] = ["0", "0", "1", "0", "0", "0"];
+
+    pub fn matches_native_code(code: i64) -> bool {
+        super::external_named::TEMPLATE_TYPES
+            .iter()
+            .any(|&(name, value)| value == code && name == "SpreadsheetDocument")
+    }
+}

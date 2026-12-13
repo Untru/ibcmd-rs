@@ -1,6 +1,7 @@
-//! Complete common resource descriptors and owner-bound scalar payloads.
+//! Complete common resource descriptors and owner-bound payloads.
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::mxl;
 use ibcmd_compiler_families::compiler::families::{
     assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, verify_picture_source},
     template_payload,
@@ -23,6 +24,7 @@ use std::path::Path;
 pub(super) enum Body {
     Picture,
     Template(ScalarTemplateKind),
+    Spreadsheet,
 }
 
 /// Require complete AST identity via the typed descriptor's inverse writer.
@@ -64,10 +66,14 @@ pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result
                 template.to_common_brace() == tree,
                 "common template has an unrepresented descriptor field"
             );
-            let body = ScalarTemplateKind::from_native_code(template.template_type).context(
-                "initial common template body/service generation for this kind is not implemented",
-            )?;
-            (template.header, Body::Template(body))
+            let body = if mxl::SpreadsheetTemplate::matches_native_code(template.template_type) {
+                Body::Spreadsheet
+            } else {
+                Body::Template(ScalarTemplateKind::from_native_code(template.template_type).context(
+                    "initial common template body/service generation for this kind is not implemented",
+                )?)
+            };
+            (template.header, body)
         }
         _ => bail!("not an admitted common resource"),
     };
@@ -92,6 +98,13 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
             );
             verify_picture_source(blob)?;
         }
+        Body::Spreadsheet => {
+            ensure!(
+                kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
+                "spreadsheet row has an undeclared body suffix"
+            );
+            mxl::verify_publication(inflate_complete_row(blob)?)?;
+        }
         Body::Template(template) => {
             ensure!(
                 Some(suffix) == body_row_suffix(kind),
@@ -108,4 +121,46 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_restructure::names::deflate;
+
+    #[test]
+    fn spreadsheet_publication_rejects_foreign_or_incomplete_rows() {
+        let plain = [
+            mxl::SpreadsheetTemplate::HEADER,
+            b"\xef\xbb\xbf",
+            br#"{8,1,12,{"en","en",0,1,"en","English","English",0},0,0,1,0,0,0}"#,
+        ]
+        .concat();
+        let blob = deflate(&plain).unwrap();
+        let validate_sheet =
+            |body: &[u8]| validate(COMMON_TEMPLATE_KIND, Body::Spreadsheet, "0", body);
+        validate_sheet(&blob).unwrap();
+        assert!(validate(COMMON_PICTURE_KIND, Body::Spreadsheet, "0", &blob).is_err());
+        assert!(validate(COMMON_TEMPLATE_KIND, Body::Spreadsheet, "1", &blob).is_err());
+        let mut trailing = blob.clone();
+        trailing.push(0);
+        assert!(validate_sheet(&trailing).is_err());
+        assert!(validate_sheet(&blob[..blob.len() - 1]).is_err());
+        let text = String::from_utf8(plain).unwrap();
+        for (from, to) in [
+            ("MOXCEL", "FOXCEL"),
+            ("\u{feff}", ""),
+            ("{8,1,12,", "{8,1,9,"),
+            ("0,1,\"en\"", "0,2,\"en\""),
+            ("1,0,0,0}", "1,0,0,1}"),
+            ("0}", "0}junk"),
+        ] {
+            let broken = text.replace(from, to);
+            assert_ne!(broken, text);
+            assert!(
+                validate_sheet(&deflate(broken.as_bytes()).unwrap()).is_err(),
+                "{to}"
+            );
+        }
+    }
 }

@@ -30,3 +30,9 @@ recovery states; extension routes also require the external `rac` program.
   selected-object writer rather than a separate backend format.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.
+
+### Spreadsheet publication (#817)
+
+Allow first publication and validated copies of ordinary common spreadsheet
+templates. These source fixtures already stage and export, but active
+publication currently refuses the declared template type.

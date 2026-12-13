@@ -382,3 +382,6 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [x] 9d. #817. Check the shared first-publication plan on disposable SQL
   targets and verify SQL service readback and repeat behavior.
   See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).
+
+- [x] 7-spreadsheet (#817). Validate and publish measured common spreadsheet
+  templates and verify ordinary XML and CF cycles on both dialects.

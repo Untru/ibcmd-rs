@@ -944,6 +944,17 @@ pub fn outline(input: &[u8], head: usize, tail: usize) -> Result<NativeRootOutli
             actual: input.len(),
         });
     }
+    outline_source(input, head, tail)
+}
+
+/// Full source operations already own the complete inflated payload.
+/// Keep the parser, nesting and input-derived node bounds shared with the
+/// bounded reader. Standalone calls still go through its byte limit.
+pub(crate) fn outline_source(
+    input: &[u8],
+    head: usize,
+    tail: usize,
+) -> Result<NativeRootOutline, NativeError> {
     if !input.starts_with(UTF8_BOM) {
         return Err(NativeError::MissingBom);
     }

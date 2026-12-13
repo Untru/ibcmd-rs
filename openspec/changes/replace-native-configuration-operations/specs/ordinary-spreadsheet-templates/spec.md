@@ -1,0 +1,25 @@
+## ADDED Requirements
+
+### Requirement: Publish owner-bound ordinary spreadsheet templates
+The ordinary first publisher SHALL preserve exactly framed SpreadsheetDocument
+CommonTemplate bodies bound to a declared owner and physical body suffix.
+The reader SHALL share the compiler's strict MOXCEL layout validation. The
+publisher SHALL reject a wrong descriptor, unknown suffix, damaged stream,
+foreign header, unsupported revision or noncanonical trailer before writing.
+
+#### Scenario: Load a spreadsheet from XML and CF
+- **GIVEN** the public spreadsheet fixture on either supported dialect
+- **WHEN** first application promotes XML or CF to active configuration
+- **THEN** the ordinary registry includes the template identity and name
+- **AND** the stored body remains byte-identical to the staged body
+- **AND** XML exports of staged and active configuration match
+
+#### Scenario: Unchanged spreadsheet on full reimport
+- **WHEN** both complete stored parts agree and the owner and body retain
+  their version entries
+- **THEN** validate the complete body with the same strict codec
+- **AND** leave changed spreadsheet bodies outside the scalar edit route
+
+#### Scenario: Malformed spreadsheet
+- **WHEN** the owner or suffix does not match or the stored body fails validation
+- **THEN** publication refuses without changing either configuration
