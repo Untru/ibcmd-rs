@@ -777,6 +777,59 @@ fn export_indexed_cfe(input: &Path, output: &Path) -> std::process::Output {
 }
 
 #[test]
+fn standalone_cfe_with_two_field_identity_exports_the_same_objects() {
+    let dir = common::temp_dir("cfe-compact-configinfo");
+    let original = dir.join("original.cfe");
+    build_reference_cfe(&dir, EXT_CFG_UUID, &original);
+    let text = String::from_utf8(native_descriptor(&original, "configinfo")).unwrap();
+    let long = format!("{{2,{EXT_CFG_UUID},}}");
+    let short = format!("{{2,{EXT_CFG_UUID}}}");
+    let compact = text.replacen(&long, &short, 1);
+    assert_ne!(compact, text);
+    let mut elements = Vec::new();
+    for key in [EXT_CFG_UUID, LANG_UUID, CAT_UUID, DOC_UUID] {
+        let packed = deflate(&native_descriptor(&original, key));
+        assert!(compact.contains(&sha1_base64(&packed)));
+        elements.push(Format15Element::named(key, Some(packed)));
+    }
+    elements.push(Format15Element::named(
+        "configinfo",
+        Some(deflate(compact.as_bytes())),
+    ));
+    let input = dir.join("compact.cfe");
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(5, elements)).unwrap(),
+    )
+    .unwrap();
+    for (archive, output) in [(&original, "control"), (&input, "result")] {
+        let export = run_ibcmd(&[
+            "cf",
+            "export",
+            archive.to_str().unwrap(),
+            dir.join(output).to_str().unwrap(),
+            "--platform",
+            "8.3.27.2342",
+            "--fail-on-opaque",
+        ]);
+        assert!(
+            export.status.success(),
+            "{output}: {}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+    }
+    let expected = dir.join("control");
+    for path in [
+        "Configuration.xml",
+        "Catalogs/SampleItems.xml",
+        "Documents/SampleReceipt.xml",
+    ] {
+        assert!(expected.join(path).is_file(), "{path}");
+    }
+    common::assert_tree_eq(&expected, &dir.join("result"));
+}
+
+#[test]
 fn borrowed_tabular_sections_with_inherited_precision_survive_unchanged_cfe_load() {
     let dir = common::temp_dir("cfe-adopted-tabular-inherited");
     let original = dir.join("original.cfe");
