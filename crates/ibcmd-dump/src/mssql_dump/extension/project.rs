@@ -862,7 +862,9 @@ mod tests {
         const ID: &str = "81390000-0000-4000-8000-000000000003";
         const SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
         let fields = ["1", "1", SOURCE, "4", super::super::NIL_UUID, "0"];
-        let header = super::super::parse_adopted_tail(ID, &fields, false).unwrap();
+        let header =
+            super::super::parse_adopted_tail(ID, &fields, super::super::HeaderSpelling::Current)
+                .unwrap();
         let xml = |kind| {
             format!(
                 "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>OnWrite</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Source/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"

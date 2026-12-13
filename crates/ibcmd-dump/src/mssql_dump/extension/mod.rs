@@ -104,14 +104,13 @@ pub(crate) struct NormalizedDescriptor {
     pub adopted: Vec<AdoptedHeader>,
 }
 
-/// The two spellings of an md header the platform has used: the `{3,...}` block
-/// of every kind since 8.3.24 and the older `{1,...}` block (a language of a
-/// 8.3.21 extension). Only the identity tuple and the length of an ordinary
-/// tail differ.
+/// The identity tuple and tail fields of an md header depend on its marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderSpelling {
     /// `{3,{1,0,<uuid>},name,synonym,comment,<tail of 4>}`.
     Current,
+    /// `{2,{1,0,<uuid>},name,synonym,comment,<tail of 3>}` ends at the base UUID.
+    WithoutAddedValues,
     /// `{1,{0,0,<uuid>},name,synonym,comment,<tail of 2>}`.
     Older,
 }
@@ -120,6 +119,7 @@ impl HeaderSpelling {
     fn ordinary_tail(self) -> String {
         match self {
             Self::Current => format!("0,0,{NIL_UUID},0"),
+            Self::WithoutAddedValues => format!("0,0,{NIL_UUID}"),
             Self::Older => "0,0".to_owned(),
         }
     }
@@ -127,12 +127,13 @@ impl HeaderSpelling {
     fn opening(self) -> &'static str {
         match self {
             Self::Current => "{3,",
+            Self::WithoutAddedValues => "{2,",
             Self::Older => "{1,",
         }
     }
 }
 
-/// The next `{1,0,<uuid>}` (preceded by `{3,`) or `{0,0,<uuid>}` (preceded by
+/// The next `{1,0,<uuid>}` (preceded by `{3,` or `{2,`) or `{0,0,<uuid>}` (preceded by
 /// `{1,`) at or after `from`: the index of its `{`, the spelling.
 fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
     let mut from = from;
@@ -148,11 +149,17 @@ fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
         };
         let uuid_start = start + 5;
         let bytes = text.as_bytes();
+        let before = text[..start].trim_end_matches(WHITESPACE);
+        let spelling = if spelling == HeaderSpelling::Current
+            && before.ends_with(HeaderSpelling::WithoutAddedValues.opening())
+        {
+            HeaderSpelling::WithoutAddedValues
+        } else {
+            spelling
+        };
         let shaped = bytes.get(uuid_start + 36) == Some(&b'}')
             && is_uuid(&text[uuid_start..uuid_start + 36])
-            && text[..start]
-                .trim_end_matches(WHITESPACE)
-                .ends_with(spelling.opening());
+            && before.ends_with(spelling.opening());
         if shaped {
             return Some((start, spelling));
         }
@@ -188,7 +195,7 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
             search = header_end.max(search);
             continue;
         }
-        let header = parse_adopted_tail(uuid, &fields, spelling == HeaderSpelling::Older)?;
+        let header = parse_adopted_tail(uuid, &fields, spelling)?;
         output.push_str(&text[copied..tail_start]);
         output.push_str(&spelling.ordinary_tail());
         copied = header_end - 1;
@@ -208,8 +215,11 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
     })
 }
 
-/// `short_tail`: the older spelling ends after the property entries.
-fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<AdoptedHeader> {
+fn parse_adopted_tail(
+    uuid: &str,
+    fields: &[&str],
+    spelling: HeaderSpelling,
+) -> Result<AdoptedHeader> {
     let field = |index: usize| -> Result<&str> {
         fields
             .get(index)
@@ -228,6 +238,9 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
             field(1)
         )
     })?;
+    if count > fields.len().saturating_sub(2) / 2 {
+        bail!("adopted header {uuid} ends inside its property list");
+    }
     let mut properties = Vec::with_capacity(count);
     let mut index = 2usize;
     for _ in 0..count {
@@ -249,7 +262,7 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
         properties.push((guid.to_ascii_lowercase(), state));
         index += 2;
     }
-    if short_tail && index == fields.len() {
+    if spelling == HeaderSpelling::Older && index == fields.len() {
         return Ok(AdoptedHeader {
             uuid: uuid.to_ascii_lowercase(),
             properties,
@@ -263,10 +276,18 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
     }
     index += 1;
     let extended_object = (extended != NIL_UUID).then(|| extended.to_ascii_lowercase());
-    let added: usize = field(index)?
-        .parse()
-        .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value count"))?;
-    index += 1;
+    let added: usize = if spelling == HeaderSpelling::WithoutAddedValues {
+        0
+    } else {
+        let count = field(index)?
+            .parse()
+            .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value count"))?;
+        index += 1;
+        count
+    };
+    if added > (fields.len() - index) / 3 {
+        bail!("adopted header {uuid} ends inside an added value");
+    }
     let mut added_values = Vec::with_capacity(added);
     for _ in 0..added {
         let guid = field(index)?;
@@ -2166,6 +2187,35 @@ mod tests {
             normalized.text,
             "{1,\r\n{12,\r\n{3,\r\n{1,0,eb50ccde-ac43-46b8-a693-56b559ca323a},\"Name\",\r\n{0},\"\",0,0,00000000-0000-0000-0000-000000000000,0},1,1,1,0,0,0,0,0},0}"
         );
+    }
+
+    #[test]
+    fn marker_two_ends_at_the_base_uuid_and_keeps_the_adoption() {
+        let marker_two = ADOPTED_MODULE.replacen("{3,", "{2,", 1);
+        let text = marker_two.replacen("7225a,0}", "7225a}", 1);
+        let normalized = normalize_descriptor(&text).unwrap();
+        assert_eq!(
+            normalized.adopted,
+            normalize_descriptor(ADOPTED_MODULE).unwrap().adopted
+        );
+        assert!(normalized.text.contains(&format!(",0,0,{NIL_UUID}}}")));
+        assert!(
+            normalize_descriptor(&normalized.text)
+                .unwrap()
+                .adopted
+                .is_empty()
+        );
+
+        for malformed in [
+            marker_two,
+            text.replacen("{2,", "{3,", 1),
+            text.replacen("7225a}", "bad-id}", 1),
+            text.replacen(",1,3,9595", ",1,4,9595", 1),
+            text.replacen(",1,3,9595", &format!(",1,{},9595", usize::MAX), 1),
+            ADOPTED_MODULE.replacen("7225a,0}", &format!("7225a,{}}}", usize::MAX), 1),
+        ] {
+            assert!(normalize_descriptor(&malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]
