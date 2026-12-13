@@ -385,3 +385,9 @@ additional service-cache rows.
 
 - **WHEN** the body contains an unknown object, wrong nested slot family, unknown right, malformed restriction or duplicate identity
 - **THEN** the planner refuses the staged configuration without publishing any row
+
+#### Scenario: Duplicate attributes and misplaced permissions
+
+- **WHEN** two stored codes select the same standard attribute on the same owner, a root right is bound to a metadata object or the Configuration has an incomplete launch-mode group
+- **THEN** the planner SHALL refuse the body before publishing any row
+- **AND** complete mode groups, legacy groups without the analytics client and omitted groups anchored by SaveUserData SHALL remain readable

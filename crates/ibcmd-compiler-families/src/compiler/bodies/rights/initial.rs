@@ -12,6 +12,7 @@ use ibcmd_1c_vocab::{
     role_standard_tabular_section, role_standard_tabular_section_attribute,
 };
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_schema::configuration_rights::{CONFIGURATION_RIGHT_ORDER, readable_launch_modes};
 pub use ibcmd_schema::role_rights::RoleRightsLayout as Layout;
 
 use super::validate_native;
@@ -105,9 +106,19 @@ impl Inventory {
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum BoundMember {
+    Object,
+    Attribute(&'static str),
+    Section(&'static str),
+    SectionAttribute(&'static str, &'static str),
+    Dimension(isize),
+    DimensionType(isize),
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct BoundReference {
     id: String,
-    slots: Vec<(isize, String)>,
+    member: BoundMember,
 }
 
 fn typed_slot(value: &NativeValue) -> Result<(isize, &str)> {
@@ -142,51 +153,59 @@ fn bind_reference<'a>(
                 Layout::flag(Layout::FIELD_CATEGORIES.contains(&target.kind.as_str())),
                 "Role direct reference field flag",
             )?;
-            Vec::new()
+            BoundMember::Object
         }
         [slot] => {
             exact_token(flag, Layout::ONE, "Role nested reference flag")?;
             let (code, family) = typed_slot(slot)?;
-            let valid = match family {
+            // Old and new storage dialects can use different codes for
+            // the same attribute. Its name within the owner is stable.
+            match family {
                 ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY => {
-                    role_standard_attribute_descriptor(&target.kind, code, None).is_some()
+                    role_standard_attribute_descriptor(&target.kind, code, None)
+                        .map(|(name, _)| BoundMember::Attribute(name))
                 }
                 ROLE_RIGHTS_STANDARD_TABULAR_SECTION_FAMILY => {
-                    role_standard_tabular_section(&target.kind, code).is_some()
+                    role_standard_tabular_section(&target.kind, code)
+                        .map(|(name, _)| BoundMember::Section(name))
                 }
-                _ => false,
-            };
-            ensure!(valid, "unknown standard Role slot for the declared family");
-            vec![(code, family.to_owned())]
+                _ => None,
+            }
+            .context("unknown standard Role slot for the declared family")?
         }
         [outer, inner] => {
             exact_token(flag, Layout::ONE, "Role nested reference flag")?;
             let (outer, family) = typed_slot(outer)?;
             let (inner, inner_family) = typed_slot(inner)?;
-            let valid = if family == ROLE_RIGHTS_STANDARD_TABULAR_SECTION_FAMILY
+            if family == ROLE_RIGHTS_STANDARD_TABULAR_SECTION_FAMILY
                 && inner_family == ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY
             {
-                role_standard_tabular_section(&target.kind, outer).is_some()
-                    && role_standard_tabular_section_attribute(&target.kind, inner).is_some()
+                let (section, _) = role_standard_tabular_section(&target.kind, outer)
+                    .context("unknown Role standard section")?;
+                let (field, _) = role_standard_tabular_section_attribute(&target.kind, inner)
+                    .context("unknown Role standard section attribute")?;
+                BoundMember::SectionAttribute(section, field)
             } else {
-                target.kind == Layout::ACCOUNTING_REGISTER
-                    && family == ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY
-                    && matches!(
-                        inner_family,
-                        ROLE_RIGHTS_EXT_DIMENSION_FAMILY | ROLE_RIGHTS_EXT_DIMENSION_TYPE_FAMILY
-                    )
-                    && outer == inner
-                    && usize::try_from(inner)
-                        .ok()
-                        .zip(inventory.max_dimensions(target))
-                        .is_some_and(|(index, count)| index < count)
-            };
-            ensure!(valid, "unknown nested Role slot for the declared family");
-            vec![(outer, family.to_owned()), (inner, inner_family.to_owned())]
+                ensure!(
+                    target.kind == Layout::ACCOUNTING_REGISTER
+                        && family == ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY
+                        && outer == inner
+                        && usize::try_from(inner)
+                            .ok()
+                            .zip(inventory.max_dimensions(target))
+                            .is_some_and(|(index, count)| index < count),
+                    "unknown nested Role slot for the declared family"
+                );
+                match inner_family {
+                    ROLE_RIGHTS_EXT_DIMENSION_FAMILY => BoundMember::Dimension(inner),
+                    ROLE_RIGHTS_EXT_DIMENSION_TYPE_FAMILY => BoundMember::DimensionType(inner),
+                    _ => bail!("unknown Role dimension family"),
+                }
+            }
         }
         _ => bail!("unmeasured Role reference depth"),
     };
-    Ok((BoundReference { id, slots: bound }, target))
+    Ok((BoundReference { id, member: bound }, target))
 }
 
 fn validate_field(
@@ -348,18 +367,31 @@ fn validate_bound_rights(
         )
     };
     // Counts and UUID uniqueness were already proved by the common codec.
+    let root = target.kind == Layout::CONFIGURATION;
+    let mut root_rights = BTreeSet::new();
     for pair in rights.chunks_exact(2) {
         let [id, value] = pair else { unreachable!() };
         let uuid = ObjectUuid::parse(required_token(id, "Role right UUID")?)?.to_string();
+        let name = role_right_name(&uuid).context("unrecognized Role right identity")?;
         ensure!(
-            role_right_name(&uuid).is_some(),
-            "unrecognized Role right identity"
+            CONFIGURATION_RIGHT_ORDER.contains(&name) == root,
+            "Role right {name} does not belong to {}",
+            target.kind
         );
+        if root {
+            ensure!(root_rights.insert(name), "duplicate Configuration right");
+        }
         let flag = required_token(value, "Role right value")?;
         let base_flag = matches!(flag, Layout::UNSET | Layout::ZERO | Layout::ONE);
         ensure!(
             base_flag,
             "extension-only Role right value in main configuration"
+        );
+    }
+    if root {
+        ensure!(
+            readable_launch_modes(|name| root_rights.contains(name)),
+            "unrepresented Configuration launch mode group"
         );
     }
     if let Some((count, values)) = restrictions {
@@ -569,5 +601,84 @@ mod tests {
                 validate_plaintext(plain(&invalid, &right, "{0}").as_bytes(), &inventory).is_err()
             );
         }
+    }
+
+    fn target_inventory(id: &str, kind: &str) -> Inventory {
+        let mut inventory = Inventory::default();
+        inventory
+            .insert(
+                id,
+                Target {
+                    kind: kind.to_owned(),
+                    name: "Owner".into(),
+                    full_name: format!("{kind}.Owner"),
+                    parent: None,
+                    chart: None,
+                    max_dimensions: None,
+                },
+            )
+            .unwrap();
+        inventory
+    }
+
+    #[test]
+    fn equivalent_standard_attribute_slots_identify_one_target() {
+        let inventory = target_inventory(OTHER, "InformationRegister");
+        let reference =
+            |code| format!("{{1,{OTHER},1,{{{code},{ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY}}},1}}");
+        let item = |code, flag| format!("{{{},{{0,{VIEW},{flag}}}}}", reference(code));
+        let two = |a, b| {
+            format!(
+                "{{10,{{2,{},{}}},{{0}},4294967295,1,0,4294967295}}",
+                item(a, 1),
+                item(b, 0)
+            )
+        };
+        for code in [0, -5] {
+            validate_plaintext(
+                plain(&reference(code), &format!("{{0,{VIEW},1}}"), "{0}").as_bytes(),
+                &inventory,
+            )
+            .unwrap();
+        }
+        validate_plaintext(two(0, 1).as_bytes(), &inventory).unwrap();
+        assert!(validate_plaintext(two(0, -5).as_bytes(), &inventory).is_err());
+    }
+
+    fn root_rights(names: &[&str]) -> String {
+        let mut rights = "{0".to_owned();
+        for name in names {
+            let uuid = ibcmd_1c_vocab::role_right_uuid(name).unwrap();
+            rights.push_str(&format!(",{uuid},1"));
+        }
+        rights.push('}');
+        plain(&format!("{{1,{OTHER},0,0}}"), &rights, "{0}")
+    }
+
+    #[test]
+    fn configuration_rights_belong_only_to_the_root() {
+        let root = target_inventory(OTHER, "Configuration");
+        let catalog = target_inventory(OTHER, "Catalog");
+        let admin = root_rights(&["Administration", "SaveUserData"]);
+        validate_plaintext(admin.as_bytes(), &root).unwrap();
+        assert!(validate_plaintext(root_rights(&["Administration"]).as_bytes(), &catalog).is_err());
+        assert!(
+            validate_plaintext(root_rights(&["Read", "SaveUserData"]).as_bytes(), &root).is_err()
+        );
+    }
+
+    #[test]
+    fn configuration_launch_modes_have_a_readable_group_or_anchor() {
+        use ibcmd_schema::configuration_rights::CONFIGURATION_MODE_RIGHT_NAMES;
+        let root = target_inventory(OTHER, "Configuration");
+        let valid =
+            |modes: &[&str]| validate_plaintext(root_rights(modes).as_bytes(), &root).is_ok();
+        let modes = CONFIGURATION_MODE_RIGHT_NAMES;
+        assert!(valid(&modes));
+        assert!(valid(&modes[..5]));
+        assert!(valid(&["SaveUserData"]));
+        assert!(!valid(&["MainWindowModeNormal", "SaveUserData"]));
+        assert!(!valid(&["Administration"]));
+        assert!(!valid(&modes[1..]));
     }
 }
