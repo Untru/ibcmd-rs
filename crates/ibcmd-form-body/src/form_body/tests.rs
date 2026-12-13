@@ -9531,25 +9531,17 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     let prefix = classic.trim_end_matches('}').replacen("{9,", "{11,", 1);
     let modern = format!("{prefix},1,0}}");
     let refs = BTreeMap::new();
-    assert!(validate_form_command_record(classic, &refs));
-    assert!(validate_form_command_record(&modern, &refs));
-    let command = parse_form_command(&modern, &refs).unwrap();
+    let admitted = |raw: &str| parse_initial_form_command(raw, &refs).is_some();
+    assert!(admitted(classic));
+    assert!(parse_form_command(&format!("{prefix}}}"), &refs).is_some());
+    let command = parse_initial_form_command(&modern, &refs).unwrap();
     assert_eq!(command.extra_actions, ["AfterHandler"]);
     assert!(command.current_row_use.is_none());
     for suffix in ["", ",1", ",1,0,0", ",1,3", ",3,1", ",1,{0}"] {
-        assert!(
-            !validate_form_command_record(&format!("{prefix}{suffix}}}"), &refs),
-            "{suffix}"
-        );
+        assert!(!admitted(&format!("{prefix}{suffix}}}")), "{suffix}");
     }
-    assert!(!validate_form_command_record(
-        &modern.replacen("{11,", "{9,", 1),
-        &refs
-    ));
-    assert!(!validate_form_command_record(
-        &modern.replacen("{11,", "{12,", 1),
-        &refs
-    ));
+    assert!(!admitted(&modern.replacen("{11,", "{9,", 1)));
+    assert!(!admitted(&modern.replacen("{11,", "{12,", 1)));
 }
 
 #[test]

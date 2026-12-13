@@ -10951,11 +10951,13 @@ pub(super) fn parse_form_command(
     parse_form_command_with_items(field, object_refs, &BTreeMap::new())
 }
 
-pub(super) fn validate_form_command_record(
+pub(super) fn parse_initial_form_command(
     field: &str,
     object_refs: &BTreeMap<String, String>,
-) -> bool {
-    parse_form_command_with_items(field, object_refs, &BTreeMap::new()).is_some()
+) -> Option<FormCommand> {
+    let raw = split_1c_braced_fields(field.trim(), 0)?;
+    let fields = FormCommandSchema::initial_members(&raw)?;
+    parse_form_command_members(fields, object_refs, &BTreeMap::new())
 }
 
 fn parse_form_command_with_items(
@@ -10964,9 +10966,17 @@ fn parse_form_command_with_items(
     item_name_by_id: &BTreeMap<String, String>,
 ) -> Option<FormCommand> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
+    parse_form_command_members(&fields, object_refs, item_name_by_id)
+}
+
+fn parse_form_command_members(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+    item_name_by_id: &BTreeMap<String, String>,
+) -> Option<FormCommand> {
     let picture_value = split_1c_braced_fields(fields.get(7)?.trim(), 0)?;
     let picture_reference = split_1c_braced_fields(picture_value.get(2)?.trim(), 0)?;
-    let schema = FormCommandSchema::from_raw_layout(&fields, &picture_value, &picture_reference)?;
+    let schema = FormCommandSchema::from_raw_layout(fields, &picture_value, &picture_reference)?;
     let identity = split_1c_braced_fields(fields.get(1)?.trim(), 0)?;
     let id = identity.first()?.trim();
     let reference_uuid = identity

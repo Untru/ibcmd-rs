@@ -74,7 +74,9 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
                         Parameters => {
                             form_body::parse_form_parameter(record, type_refs, false).is_some()
                         }
-                        Commands => form_body::validate_form_command_record(record, type_refs),
+                        Commands => {
+                            form_body::parse_initial_form_command(record, type_refs).is_some()
+                        }
                         NavigationPanel | CommandBar => {
                             form_body::form_command_interface_item_schema(record).is_some()
                         }
