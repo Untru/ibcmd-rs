@@ -383,5 +383,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   targets and verify SQL service readback and repeat behavior.
   See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).
 
-- [ ] 7-reimport (#817). Prove complete unchanged ordinary reimports,
+- [x] 7-reimport (#817). Prove complete unchanged ordinary reimports,
   reject modified or incomplete stages, verify active readback and retry.
+  `file_snapshot`, `catalog_existing_file` and `postgres_existing_protocol`
+  check full reimports, repeated apply and preservation on refusal.
+  `ordinary_service_refresh_` covers SQL service-only plans, including
+  the initial CF placeholder pair. The wider apply matrix remains open.

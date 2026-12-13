@@ -44,3 +44,11 @@ template version checks even when all stored bytes are equal.
 #### Scenario: Retained scalar template is damaged
 - **WHEN** both active and staged copies carry the same invalid template
 - **THEN** apply refuses without changing the database, backup or stage
+
+#### Scenario: Refresh service stamps from an imported CF archive
+- **GIVEN** a complete active map with the CF converter's zero root and
+  version identities and a populated versions identity
+- **WHEN** the ordinary service stage supplies a new generation and three
+  distinct fresh nonzero identities without changing content
+- **THEN** publish the refresh, refusing a single zero placeholder,
+  a zero versions identity or any reused service stamp

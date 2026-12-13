@@ -1599,3 +1599,73 @@ fn ordinary_service_refresh_rejects_unaccounted_changes() {
         );
     }
 }
+
+#[test]
+fn ordinary_service_refresh_recognizes_only_the_cf_placeholder_pair() {
+    use ibcmd_restructure::configuration_service::{
+        convert_cf_versions_for_database, parse_versions_plain,
+    };
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    for fault in ["one-nil", "nil-map", "cf"] {
+        let mut source = ordinary_service_refresh_85();
+        let names = source
+            .active
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<BTreeSet<_>>();
+        let regular = names
+            .iter()
+            .filter(|name| !matches!(name.as_str(), "root" | "version" | "versions"))
+            .collect::<Vec<_>>();
+        let mut archive = format!("{{1,{},\"\",{}", regular.len() + 1, Uuid::new_v4());
+        for name in regular {
+            archive.push_str(&format!(",\"{name}\",{}", Uuid::new_v4()));
+        }
+        archive.push('}');
+        let converted = convert_cf_versions_for_database(
+            archive.as_bytes(),
+            &names,
+            &Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        let map = parse_versions_plain(&converted).unwrap();
+        assert_eq!(map.entries["root"], Uuid::nil().to_string());
+        assert_eq!(map.entries["version"], Uuid::nil().to_string());
+        let active = source
+            .active
+            .iter_mut()
+            .find(|r| r.name == "versions")
+            .unwrap();
+        let mut text = String::from_utf8(converted).unwrap();
+        if fault == "nil-map" {
+            text = text.replace(&map.entries["versions"], &Uuid::nil().to_string());
+        } else if fault == "one-nil" {
+            text = text.replacen(&Uuid::nil().to_string(), &Uuid::new_v4().to_string(), 1);
+        }
+        active.bytes = deflate(text.as_bytes()).unwrap();
+        active.data_size = active.bytes.len() as u64;
+        let next = source
+            .staged
+            .iter_mut()
+            .find(|r| r.name == "versions")
+            .unwrap();
+        next.bytes = ibcmd_module_blob::patch_versions_blob_bytes(&active.bytes, &[], true)
+            .unwrap()
+            .blob;
+        next.data_size = next.bytes.len() as u64;
+        let result = plan_with_gate(&mock(source), &options, &NeverGate);
+        if fault == "cf" {
+            let plan = result.unwrap();
+            assert!(plan.report.new_generation.is_some());
+            assert!(plan.script.unwrap().contains("DELETE FROM dbo.ConfigSave;"));
+        } else {
+            assert!(result.is_err(), "{fault}");
+        }
+    }
+}

@@ -1001,6 +1001,10 @@ fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
     let prior = std::iter::once(before.generation)
         .chain(before.entries.iter().map(|(_, id)| *id))
         .collect::<BTreeSet<_>>();
+    // The archive converter fills both omitted embedded stamps with nil.
+    // Its versions row always has a fresh, nonzero identity. A lone nil or
+    // a nil versions stamp is not a complete CF service preimage.
+    let mut placeholders = BTreeSet::new();
     let mut renewed = BTreeSet::from([after.generation]);
     if prior.contains(&after.generation) {
         return Ok(false);
@@ -1011,14 +1015,19 @@ fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
             return Ok(false);
         }
         if services.contains(&name.as_str()) {
-            if previous.is_nil() || id.is_nil() || prior.contains(id) || !renewed.insert(*id) {
+            if previous.is_nil() {
+                placeholders.insert(name.as_str());
+            }
+            if id.is_nil() || prior.contains(id) || !renewed.insert(*id) {
                 return Ok(false);
             }
         } else if previous != id {
             return Ok(false);
         }
     }
-    Ok(renewed.len() == services.len() + 1)
+    Ok(renewed.len() == services.len() + 1
+        && (placeholders.is_empty()
+            || placeholders == BTreeSet::from([service::ROOT, service::VERSION])))
 }
 
 pub(super) fn check_change(
