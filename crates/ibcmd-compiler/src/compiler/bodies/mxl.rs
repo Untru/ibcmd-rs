@@ -81,6 +81,41 @@ mod tests {
     }
 
     #[test]
+    fn publication_checks_the_whole_document() {
+        use ibcmd_compiler_families::compiler::bodies::mxl::verify_publication;
+        let compiled =
+            compile_mxl(&MxlCodecProfile::fixture(), SIMPLE_SPREADSHEET, None, None).unwrap();
+        let bytes = inflate(&compiled).unwrap();
+        verify_publication(bytes.clone()).unwrap();
+        let plain = String::from_utf8(bytes).unwrap();
+        let root = plain.find("{8,1,12,").unwrap();
+        let early = plain[root..].find('}').unwrap() + root + 1;
+        let mut errors = vec![];
+        for (key, doc) in [
+            ("empty", format!("{},0,0,1,0,0,0}}", &plain[..early])),
+            (
+                "opaque",
+                format!("{},garbage,0,0,1,0,0,0}}", &plain[..early]),
+            ),
+            (
+                "row count",
+                plain.replacen(",0,2,1,0,0,2,0,", ",0,2,2,0,0,2,0,", 1),
+            ),
+            (
+                "cell count",
+                plain.replacen(",0,2,1,0,0,2,0,", ",0,2,1,0,0,18446744073709551615,0,", 1),
+            ),
+            ("prefix", plain.replacen("{8,1,12,", "{ 8,1,12,", 1)),
+        ] {
+            assert_ne!(doc, plain);
+            if verify_publication(doc.into_bytes()).is_ok() {
+                errors.push(key);
+            }
+        }
+        assert!(errors.is_empty(), "accepted {errors:?}");
+    }
+
+    #[test]
     fn unknown_header_and_root_are_hard_blockers() {
         let profile = MxlCodecProfile::fixture();
         let unknown_header = deflate_bytes(

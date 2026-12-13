@@ -136,6 +136,20 @@ mod tests {
             br#"{8,1,12,{"en","en",0,1,"en","English","English",0},0,0,1,0,0,0}"#,
         ]
         .concat();
+        assert!(mxl::verify_publication(plain).is_err());
+        // Synthetic one-row sheet with two cells, a column set and two palette entries.
+        let plain = [
+            mxl::SpreadsheetTemplate::HEADER, b"\xef\xbb\xbf",
+            concat!(
+               r#"{8,1,12,{"en","en",0,1,"en","English","English",0},{128,72},{0},0,"#,
+               "{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},0,2,1,0,0,2,0,",
+               r#"{16,0,{1,1,{"en","Hello"}},0},2,{16,0,{1,1,{"","Name"}},0},"#,
+               "{3,0,00000000-0000-0000-0000-000000000000,0},0,0,0,0,0,0,0,0,0,",
+               r#"{0},{0},{0},{0},"",{{0,0}},{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000},"#,
+               r#"0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,2,{3,3,{-1}},{3,3,{-3}},0,0,0,"",0,"#,
+               r#"{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,"",0,0,0,0,0,0,0},{0},0,0,0,1,0,0,0}"#
+            ).as_bytes(),
+        ].concat();
         let blob = deflate(&plain).unwrap();
         let validate_sheet =
             |body: &[u8]| validate(COMMON_TEMPLATE_KIND, Body::Spreadsheet, "0", body);
@@ -148,6 +162,8 @@ mod tests {
         assert!(validate_sheet(&blob[..blob.len() - 1]).is_err());
         let text = String::from_utf8(plain).unwrap();
         for (from, to) in [
+            (r#"{0},{0},{0},{0},"""#, r#"{0},{0},{0},{1},"""#),
+            ("{0},0,0,0,1,0,0,0}", "{1},0,0,0,1,0,0,0}"),
             ("MOXCEL", "FOXCEL"),
             ("\u{feff}", ""),
             ("{8,1,12,", "{8,1,9,"),

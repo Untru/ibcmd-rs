@@ -65,6 +65,13 @@ impl SpreadsheetTemplate {
     pub const LANGUAGE: usize = 3;
     pub const LANGUAGE_COUNT: usize = 3;
     pub const HEAD: usize = Self::LANGUAGE + 1;
+    pub const HEADER_FOOTERS: usize = 6;
+    pub const AXES: usize = 2;
+    pub const MERGE_TABLES: usize = 3;
+    pub const PRINT_SCALARS: usize = 10;
+    /// Formats, fonts, number formats, value types, controls, palette, pictures.
+    pub const STYLE_TABLES: usize = 7;
+    pub const FIXED_PRINT_FIELDS: [&'static str; 4] = ["0", "0", "\"\"", "0"];
     pub const TRAILER: [&'static str; 6] = ["0", "0", "1", "0", "0", "0"];
 
     pub fn matches_native_code(code: i64) -> bool {

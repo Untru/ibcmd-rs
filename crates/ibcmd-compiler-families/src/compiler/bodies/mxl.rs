@@ -253,12 +253,194 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
 
     let plain = String::from_utf8(plain)
         .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
+    if layout == Layout::Publication {
+        let text = &plain[body_start..];
+        if !text.as_bytes().starts_with(ROOT_PREFIX) || document_sections(text).is_none() {
+            return Err(MxlCodecError::InvalidShape(
+                "invalid MOXCEL document sections".to_string(),
+            ));
+        }
+    }
     Ok(MxlBody {
         plain,
         body_start,
         declared_columns,
         native_fields: field_count,
     })
+}
+
+/// Walk the compiler's revision-12 root after the generic grammar has
+/// checked the complete input. Keep records borrowed: counts from the
+/// document never determine allocations or unchecked offsets.
+struct Fields<'a>(&'a str);
+
+impl<'a> Fields<'a> {
+    fn new(record: &'a str) -> Option<Self> {
+        Some(Self(
+            record
+                .trim()
+                .strip_prefix('{')?
+                .strip_suffix('}')?
+                .trim_start(),
+        ))
+    }
+
+    fn take(&mut self) -> Option<&'a str> {
+        let end = if self.0.starts_with('{') {
+            ibcmd_1c_text::scan_1c_braced_value(self.0, 0)?
+        } else {
+            self.0.find(',').unwrap_or(self.0.len())
+        };
+        let (value, rest) = self.0.split_at(end);
+        let rest = rest.trim_start();
+        self.0 = if rest.is_empty() {
+            rest
+        } else {
+            let next = rest.strip_prefix(',')?.trim_start();
+            if next.is_empty() {
+                return None;
+            }
+            next
+        };
+        (!value.is_empty()).then(|| value.trim_end())
+    }
+
+    fn record(&mut self) -> Option<Self> {
+        let record = Self::new(self.take()?)?;
+        (!record.0.is_empty()).then_some(record)
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        self.take()?.parse().ok()
+    }
+
+    fn exact(&mut self, expected: &str) -> Option<()> {
+        (self.take()? == expected).then_some(())
+    }
+
+    fn counted(&mut self, mut read: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
+        let count = self.number()?;
+        if count > self.0.len() {
+            return None;
+        }
+        for _ in 0..count {
+            read(self)?;
+        }
+        Some(())
+    }
+
+    /// Count key/value pairs using the quote-aware scanner. Item names
+    /// and palette style records can themselves contain commas.
+    fn pairs(&mut self) -> Option<()> {
+        let mut declared = None;
+        let mut members = 0usize;
+        ibcmd_1c_text::for_each_1c_braced_field(self.take()?, 0, |value, _| {
+            let value = value.trim();
+            if declared.is_none() {
+                declared = value.parse::<usize>().ok().and_then(|n| n.checked_mul(2));
+                return declared.is_some();
+            }
+            members += 1;
+            !value.is_empty() && declared.is_some_and(|limit| members <= limit)
+        })?;
+        (declared == Some(members)).then_some(())
+    }
+
+    fn done(&self) -> Option<()> {
+        self.0.is_empty().then_some(())
+    }
+}
+
+fn columns(fields: &mut Fields<'_>) -> Option<()> {
+    let mut set = fields.record()?;
+    set.number()?;
+    set.number()?;
+    set.take()?; // column set UUID
+    set.counted(|s| {
+        s.take()?.parse::<i64>().ok()?;
+        s.number()?;
+        Some(())
+    })?;
+    set.done()
+}
+
+/// The row, column, drawing, group and style tables are adjacent counted
+/// runs, not individually wrapped lists. Require every boundary including
+/// the final trailer; a well-formed prefix and trailer alone are insufficient.
+fn document_sections(text: &str) -> Option<()> {
+    let mut fields = Fields::new(text)?;
+    for _ in 0..SpreadsheetTemplate::HEAD {
+        fields.take()?;
+    }
+    fields.record()?.number()?; // default format mask
+    let mut lines = fields.record()?;
+    lines.counted(|row| {
+        row.exact("1")?;
+        row.record()?;
+        row.exact("0")
+    })?;
+    lines.done()?;
+    fields.exact("0")?;
+    for _ in 0..SpreadsheetTemplate::HEADER_FOOTERS {
+        fields.record()?.number()?;
+    }
+    fields.number()?; // template mode
+    fields.number()?; // step direction
+    fields.counted(|row| {
+        row.number()?;
+        row.number()?;
+        row.counted(|cell| {
+            cell.number()?;
+            cell.record()?.number()?;
+            Some(())
+        })
+    })?;
+    columns(&mut fields)?;
+    fields.number()?; // height
+    fields.counted(columns)?;
+    fields.counted(|binding| {
+        binding.number()?;
+        binding.number()?;
+        Some(())
+    })?;
+    fields.number()?; // last drawing ID
+    fields.counted(|drawing| drawing.record().map(|_| ()))?;
+    for _ in 0..SpreadsheetTemplate::AXES {
+        fields.counted(|group| {
+            group.record()?;
+            group.exact("-1")
+        })?;
+    }
+    fields.counted(|page| page.number().map(|_| ()))?;
+    fields.counted(|page| {
+        page.number()?;
+        page.exact("-1")
+    })?;
+    for _ in 0..SpreadsheetTemplate::MERGE_TABLES {
+        let mut merges = fields.record()?;
+        merges.counted(|region| region.record().map(|_| ()))?;
+        merges.done()?;
+    }
+    fields.pairs()?; // named items
+    fields.exact("\"\"")?;
+    fields.record()?.record()?; // printer settings
+    fields.record()?.number()?; // print area
+    for _ in 0..SpreadsheetTemplate::PRINT_SCALARS {
+        fields.take()?.parse::<i64>().ok()?;
+    }
+    for _ in 0..SpreadsheetTemplate::STYLE_TABLES {
+        fields.counted(|table| table.record().map(|_| ()))?;
+    }
+    for expected in SpreadsheetTemplate::FIXED_PRINT_FIELDS {
+        fields.exact(expected)?;
+    }
+    fields.record()?.number()?; // print record
+    fields.pairs()?; // palette overrides
+    fields.counted(|mask| mask.record().map(|_| ()))?;
+    for expected in SpreadsheetTemplate::TRAILER {
+        fields.exact(expected)?;
+    }
+    fields.done()
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

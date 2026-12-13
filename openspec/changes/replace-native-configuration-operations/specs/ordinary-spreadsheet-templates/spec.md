@@ -3,7 +3,8 @@
 ### Requirement: Publish owner-bound ordinary spreadsheet templates
 The ordinary first publisher SHALL preserve exactly framed SpreadsheetDocument
 CommonTemplate bodies bound to a declared owner and physical body suffix.
-The reader SHALL share the compiler's strict MOXCEL layout validation. The
+The reader SHALL share the compiler's strict MOXCEL layout validation,
+check the literal export prefix and require the document's counted sections. The
 publisher SHALL reject a wrong descriptor, unknown suffix, damaged stream,
 foreign header, unsupported revision or noncanonical trailer before writing.
 

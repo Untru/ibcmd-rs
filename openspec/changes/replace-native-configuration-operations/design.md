@@ -95,5 +95,7 @@ Share the reader below the compiler and restructure engine so that XML and CF
 use the same grammar. Preserve bounded standalone and compatible decode APIs.
 Validate the complete compressed storage stream in the source publication
 path. Retain the common resource descriptor, registry order and service
-invariants. Scalar template edits keep their existing admission boundary.
+invariants. A module edit may advance the generation but must
+preserve both template version entries and all parts of its descriptor and
+body. Scalar template edits keep their existing admission boundary.
 No schema change or extra table is associated with a spreadsheet.
