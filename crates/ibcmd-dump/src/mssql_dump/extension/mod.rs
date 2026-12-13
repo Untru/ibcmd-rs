@@ -1894,6 +1894,29 @@ pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
     Ok(normalize_descriptor(body)?.text)
 }
 
+/// Decode a reference row once, retaining the base identities that have
+/// no XML property. A printed property may be deliberately removed in XML.
+#[doc(hidden)]
+pub fn normalize_reference_descriptor(text: &str) -> Result<(String, BTreeMap<String, String>)> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = normalize_descriptor(body)?;
+    let mut implicit = BTreeMap::new();
+    for header in normalized.adopted {
+        let Some(base) = header.extended_object else {
+            continue;
+        };
+        if header.properties.iter().any(|(guid, _)| {
+            guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)
+        }) {
+            continue;
+        }
+        if implicit.insert(header.uuid, base).is_some() {
+            bail!("duplicate implicit base mapping in reference descriptor");
+        }
+    }
+    Ok((normalized.text, implicit))
+}
+
 /// Check the standalone CFE configuration root before using its manifest.
 pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
     let root = normalize_row(packed)
