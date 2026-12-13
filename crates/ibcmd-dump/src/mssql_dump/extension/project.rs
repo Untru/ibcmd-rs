@@ -246,12 +246,7 @@ impl Projector<'_> {
                 if !matches!(
                     meaning,
                     Meaning::Property(_) | Meaning::PropertyWithState(_)
-                ) || header.added_values.iter().any(|(id, _, _)| id == guid)
-                    || header
-                        .properties
-                        .iter()
-                        .any(|(id, other)| id == guid && other != state)
-                {
+                ) {
                     bail!(
                         "adopted {element} {}: unexpected uncontrolled property {guid}",
                         header.uuid
@@ -671,12 +666,11 @@ mod tests {
         assert!(project(REUSE, "7").is_err());
         assert!(project("00000000-1111-2222-3333-444444444444", "0").is_err());
         assert!(project("d5963243-262e-4398-b4d7-fb16d06484f6", "0").is_err());
-        let mut conflict = parse(REUSE, "0").unwrap();
-        conflict.properties.push((REUSE.to_owned(), 2));
-        assert!(project_object_xml(&xml, &context(conflict)).is_err());
-        let mut added = parse(REUSE, "0").unwrap();
-        added.added_values.push((REUSE.to_owned(), 3, "1".into()));
-        assert!(project_object_xml(&xml, &context(added)).is_err());
+        let conflict = |fields: &[&str]| {
+            super::super::parse_adopted_tail(id, fields, super::super::HeaderSpelling::Current)
+        };
+        assert!(conflict(&["1", "2", REUSE, "0", REUSE, "2", base, "0"]).is_err());
+        assert!(conflict(&["1", "1", REUSE, "0", base, "1", REUSE, "3", "1"]).is_err());
     }
 
     #[test]

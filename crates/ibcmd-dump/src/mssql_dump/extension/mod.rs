@@ -98,6 +98,14 @@ pub(crate) struct AdoptedHeader {
     pub added_values: Vec<(String, u8, String)>,
 }
 
+impl AdoptedHeader {
+    pub(super) fn controls(&self, guid: &str) -> bool {
+        self.properties.iter().any(|(id, state)| {
+            id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
+        })
+    }
+}
+
 /// A descriptor row with its adoption headers normalized.
 #[derive(Debug)]
 pub(crate) struct NormalizedDescriptor {
@@ -264,6 +272,19 @@ fn parse_adopted_tail(
         properties.push((guid.to_ascii_lowercase(), state));
         index += 2;
     }
+    // Root and object projection use different UUIDs and can run separately.
+    // Reject contradictory states before either path can use the header.
+    let uncontrolled: std::collections::BTreeSet<&str> = properties
+        .iter()
+        .filter(|(_, state)| *state == STATE_NOT_CONTROLLED)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if let Some((guid, _)) = properties
+        .iter()
+        .find(|(id, state)| *state != STATE_NOT_CONTROLLED && uncontrolled.contains(id.as_str()))
+    {
+        bail!("adopted header {uuid} has conflicting states for property {guid}");
+    }
     if spelling == HeaderSpelling::Older && index == fields.len() {
         return Ok(AdoptedHeader {
             uuid: uuid.to_ascii_lowercase(),
@@ -292,7 +313,10 @@ fn parse_adopted_tail(
     }
     let mut added_values = Vec::with_capacity(added);
     for _ in 0..added {
-        let guid = field(index)?;
+        let guid = field(index)?.to_ascii_lowercase();
+        if uncontrolled.contains(guid.as_str()) {
+            bail!("adopted header {uuid} adds a value for uncontrolled property {guid}");
+        }
         let state: u8 = field(index + 1)?
             .parse()
             .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value state"))?;
@@ -300,7 +324,7 @@ fn parse_adopted_tail(
             .get(index + 2)
             .ok_or_else(|| anyhow!("adopted header {uuid} ends inside an added value"))?
             .trim();
-        added_values.push((guid.to_ascii_lowercase(), state, value.to_owned()));
+        added_values.push((guid, state, value.to_owned()));
         index += 3;
     }
     if index != fields.len() {
@@ -611,10 +635,7 @@ impl ExtensionContext {
 
     pub(crate) fn inherited_common_form_type(&self, uuid: &str) -> Option<super::DeclaredFormType> {
         let form = self.adopted(uuid)?;
-        if form.properties.iter().any(|(id, state)| {
-            id == ibcmd_schema::metadata_kind::COMMON_FORM_TYPE_PROPERTY_ID
-                && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
-        }) {
+        if form.controls(ibcmd_schema::metadata_kind::COMMON_FORM_TYPE_PROPERTY_ID) {
             return None;
         }
         let main_uuid = form
@@ -797,9 +818,7 @@ fn effective_catalog_fields(
     let controlled = |property: &str| -> Result<bool> {
         let guid = properties::guid_for("Catalog", property)
             .with_context(|| format!("unknown adopted catalogue property {property}"))?;
-        Ok(header.properties.iter().any(|(id, state)| {
-            id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
-        }))
+        Ok(header.controls(guid))
     };
     Ok(ibcmd_form_body::MetadataTableStandardAttributes {
         code_length: if controlled("CodeLength")? {
@@ -2156,6 +2175,26 @@ fn project_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_uncontrolled_properties_are_rejected_before_root_projection() {
+        let guid = properties::guid_for("Configuration", "DefaultRunMode").unwrap();
+        let parse = |fields: &[&str]| parse_adopted_tail(NIL_UUID, fields, HeaderSpelling::Current);
+        assert!(parse(&["1", "1", guid, "0", NIL_UUID, "0"]).is_ok());
+        assert!(parse(&["1", "1", guid, "2", NIL_UUID, "0"]).is_ok());
+        for (first, second) in [("0", "2"), ("3", "0")] {
+            assert!(parse(&["1", "2", guid, first, guid, second, NIL_UUID, "0"]).is_err());
+        }
+        assert!(parse(&["1", "1", guid, "0", NIL_UUID, "1", guid, "3", "1"]).is_err());
+        assert!(
+            parse_adopted_tail(
+                NIL_UUID,
+                &["1", "2", guid, "0", guid, "2"],
+                HeaderSpelling::Older
+            )
+            .is_err()
+        );
+    }
 
     const ADOPTED_MODULE: &str = "{1,\r\n{12,\r\n{3,\r\n{1,0,eb50ccde-ac43-46b8-a693-56b559ca323a},\"Name\",\r\n{0},\"\",1,3,9595ddd6-e72c-47ad-a156-672db811628c,2,d5963243-262e-4398-b4d7-fb16d06484f6,3,c474bab9-d13a-4fbd-bfb0-9214d6dc2fde,2,640d7486-8abd-40aa-a244-2ed899b7225a,0},1,1,1,0,0,0,0,0},0}";
 

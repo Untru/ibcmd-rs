@@ -445,7 +445,7 @@ fn field_declarations_of_row(
     let controls = |property| {
         adopted.is_none_or(|adopted| {
             super::extension::properties::guid_for(kind, property)
-                .is_some_and(|id| adopted.properties.iter().any(|(guid, _)| guid == id))
+                .is_some_and(|id| adopted.controls(id))
         })
     };
     out.declared = match kind {
@@ -574,6 +574,43 @@ fn metadata_child_declares_password_mode(
         }
     }
     None
+}
+
+#[test]
+fn adopted_catalogue_without_base_distinguishes_inherited_and_explicit_zero_length() {
+    use super::extension::{AdoptedHeader, ExtensionContext, properties};
+
+    let uuid = "04c1ab92-f4fc-40e9-b0d6-a1c57a5a8b47";
+    let packed = super::decode_base64_mime(include_str!(concat!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/",
+        "catalog-mdm-use-standard-commands/catalog-false-packed.bin.b64"
+    )))
+    .unwrap();
+    let row = super::metadata_text_row_from_blob(uuid, &packed).unwrap();
+    let guid = properties::guid_for("Catalog", "CodeLength").unwrap();
+    let declarations = |state: Option<u8>| {
+        let context = ExtensionContext::new([AdoptedHeader {
+            uuid: uuid.to_owned(),
+            properties: state.into_iter().map(|s| (guid.to_owned(), s)).collect(),
+            extended_object: None,
+            added_values: Vec::new(),
+        }]);
+        let fields =
+            field_declarations_of_row(&row, &BTreeMap::new(), &BTreeMap::new(), Some(&context));
+        let Some(RowFieldDeclaration::Table(_, fields)) = fields.declared else {
+            panic!("missing catalogue declarations");
+        };
+        fields
+    };
+    let inherited = MetadataTableStandardAttributes::default();
+    assert_eq!(declarations(None), inherited);
+    assert_eq!(declarations(Some(0)), inherited);
+    let controlled = MetadataTableStandardAttributes {
+        code_length: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(declarations(Some(2)), controlled);
+    assert_eq!(declarations(Some(3)), controlled);
 }
 
 /// Catalog properties read off the very slots
