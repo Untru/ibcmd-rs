@@ -179,6 +179,16 @@ fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
 /// Every adopted header of `text` rewritten to the ordinary tail of its
 /// spelling. Text without an adopted header comes back unchanged.
 pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
+    normalize_headers(text, HeaderTarget::Original)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderTarget {
+    Original,
+    ReferenceDecoder,
+}
+
+fn normalize_headers(text: &str, target: HeaderTarget) -> Result<NormalizedDescriptor> {
     let mut adopted = Vec::new();
     let mut output = String::with_capacity(text.len());
     let mut copied = 0usize;
@@ -187,7 +197,7 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
         search = identity_start + 5;
         let uuid = &text[identity_start + 5..identity_start + 41];
         let before = text[..identity_start].trim_end_matches(WHITESPACE);
-        let open = before.len() - 3;
+        let open = before.len() - spelling.opening().len();
         let Some(header_end) = scan_braced_end(text, open) else {
             continue;
         };
@@ -205,8 +215,20 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
             continue;
         }
         let header = parse_adopted_tail(uuid, &fields, spelling)?;
-        output.push_str(&text[copied..tail_start]);
-        output.push_str(&spelling.ordinary_tail());
+        // The reference name index and ordinary metadata decoder both require
+        // the current header. A validated compact adoption has no added values,
+        // so its ordinary projection can supply the empty count losslessly.
+        let projection = if target == HeaderTarget::ReferenceDecoder
+            && spelling == HeaderSpelling::WithoutAddedValues
+        {
+            HeaderSpelling::Current
+        } else {
+            spelling
+        };
+        output.push_str(&text[copied..open]);
+        output.push_str(projection.opening());
+        output.push_str(&text[before.len()..tail_start]);
+        output.push_str(&projection.ordinary_tail());
         copied = header_end - 1;
         adopted.push(header);
         search = search.max(header_end);
@@ -1885,13 +1907,11 @@ struct NormalizedRow {
     root_identity: Option<String>,
 }
 
-/// Rewrites every adopted metadata header in an inflated descriptor text to its
-/// ordinary 9-field tail so standard metadata decoders can read full native
-/// properties from a reference `.cfe` container.
+/// Project adopted headers for the name index of a reference `.cfe`.
 #[doc(hidden)]
 pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    Ok(normalize_descriptor(body)?.text)
+    Ok(normalize_headers(body, HeaderTarget::ReferenceDecoder)?.text)
 }
 
 /// Decode a reference row once, retaining the base identities that have
@@ -1899,7 +1919,7 @@ pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
 #[doc(hidden)]
 pub fn normalize_reference_descriptor(text: &str) -> Result<(String, BTreeMap<String, String>)> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = normalize_descriptor(body)?;
+    let normalized = normalize_headers(body, HeaderTarget::ReferenceDecoder)?;
     let mut implicit = BTreeMap::new();
     for header in normalized.adopted {
         let Some(base) = header.extended_object else {
@@ -2267,6 +2287,9 @@ mod tests {
             normalize_descriptor(ADOPTED_MODULE).unwrap().adopted
         );
         assert!(normalized.text.contains(&format!(",0,0,{NIL_UUID}}}")));
+        let current = normalize_descriptor(ADOPTED_MODULE).unwrap().text;
+        assert_eq!(normalize_adopted_descriptor_text(&text).unwrap(), current);
+        assert_eq!(normalize_reference_descriptor(&text).unwrap().0, current);
         assert!(
             normalize_descriptor(&normalized.text)
                 .unwrap()
@@ -2283,6 +2306,7 @@ mod tests {
             ADOPTED_MODULE.replacen("7225a,0}", &format!("7225a,{}}}", usize::MAX), 1),
         ] {
             assert!(normalize_descriptor(&malformed).is_err(), "{malformed}");
+            assert!(normalize_reference_descriptor(&malformed).is_err());
         }
     }
 

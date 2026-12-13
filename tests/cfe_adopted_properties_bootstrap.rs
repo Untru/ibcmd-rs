@@ -936,46 +936,58 @@ fn source_cfe_preserves_implicit_module_mapping() {
     let hidden = row
         .replacen(",1,9,07ddee68-", ",1,8,07ddee68-", 1)
         .replacen("9595ddd6-e72c-47ad-a156-672db811628c,2,", "", 1);
-    write_compact_cfe(&original, CFG, &input, Some((MODULE, hidden.as_bytes())));
-    for platform in ["8.3.27.2214", "8.5.1.1150"] {
-        let root = dir.join(platform);
-        fs::create_dir(&root).unwrap();
-        let export = root.join("result");
-        let rebuilt = root.join("rebuilt.cfe");
-        export_strict_pair(&original, &input, &root, platform);
-        let declaration = export.join("CommonModules/ОбщийМодуль.xml");
-        assert!(
-            !fs::read_to_string(declaration)
-                .unwrap()
-                .contains("ExtendedConfigurationObject")
+    let short = hidden.replacen("{3,", "{2,", 1).replacen(
+        "b0000000-0000-4000-8000-000000000001,0}",
+        "b0000000-0000-4000-8000-000000000001}",
+        1,
+    );
+    for (spelling, descriptor) in [("current", hidden), ("compact", short)] {
+        write_compact_cfe(
+            &original,
+            CFG,
+            &input,
+            Some((MODULE, descriptor.as_bytes())),
         );
-        let build = bootstrap_with_reference(&export, &input, &rebuilt, platform);
-        assert!(
-            build.status.success(),
-            "{} {}",
-            String::from_utf8_lossy(&build.stdout),
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let text = String::from_utf8(native_descriptor(&rebuilt, MODULE)).unwrap();
-        let header = adoption::parse(adoption::header_of(&text, MODULE).unwrap()).unwrap();
-        assert_eq!(header.extended_object, BASE);
-        assert_eq!(header.state(EXTENDED_OBJECT_PROP_GUID), None);
-        let repeated = root.join("repeated");
-        let reexport = run_ibcmd(&[
-            "cf",
-            "export",
-            rebuilt.to_str().unwrap(),
-            repeated.to_str().unwrap(),
-            "--platform",
-            platform,
-            "--fail-on-opaque",
-        ]);
-        assert!(
-            reexport.status.success(),
-            "{}",
-            String::from_utf8_lossy(&reexport.stderr)
-        );
-        common::assert_tree_eq(&export, &repeated);
+        for platform in ["8.3.27.2214", "8.5.1.1150"] {
+            let root = dir.join(format!("{platform}-{spelling}"));
+            fs::create_dir(&root).unwrap();
+            let export = root.join("result");
+            let rebuilt = root.join("rebuilt.cfe");
+            export_strict_pair(&original, &input, &root, platform);
+            let declaration = export.join("CommonModules/ОбщийМодуль.xml");
+            assert!(
+                !fs::read_to_string(declaration)
+                    .unwrap()
+                    .contains("ExtendedConfigurationObject")
+            );
+            let build = bootstrap_with_reference(&export, &input, &rebuilt, platform);
+            assert!(
+                build.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&build.stdout),
+                String::from_utf8_lossy(&build.stderr)
+            );
+            let text = String::from_utf8(native_descriptor(&rebuilt, MODULE)).unwrap();
+            let header = adoption::parse(adoption::header_of(&text, MODULE).unwrap()).unwrap();
+            assert_eq!(header.extended_object, BASE);
+            assert_eq!(header.state(EXTENDED_OBJECT_PROP_GUID), None);
+            let repeated = root.join("repeated");
+            let reexport = run_ibcmd(&[
+                "cf",
+                "export",
+                rebuilt.to_str().unwrap(),
+                repeated.to_str().unwrap(),
+                "--platform",
+                platform,
+                "--fail-on-opaque",
+            ]);
+            assert!(
+                reexport.status.success(),
+                "{}",
+                String::from_utf8_lossy(&reexport.stderr)
+            );
+            common::assert_tree_eq(&export, &repeated);
+        }
     }
 }
 
