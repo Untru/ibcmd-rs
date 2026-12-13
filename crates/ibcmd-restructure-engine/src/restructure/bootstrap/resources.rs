@@ -8,6 +8,9 @@ use ibcmd_compiler_families::compiler::families::{
 };
 use ibcmd_metadata_model::metadata_model::{
     ObjectXml,
+    bodies_flowchart::{
+        GraphicalLayout, is_graphical_schema_template, validate_graphical_template,
+    },
     bodies_rows::body_row_suffix,
     brace::parse_row_strict,
     common::{CommonPicture, Header, Template, validate_registry_identity},
@@ -16,7 +19,9 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    service_cache::{COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, ScalarTemplateKind},
+    service_cache::{
+        self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, ScalarTemplateKind,
+    },
 };
 use std::path::Path;
 
@@ -26,6 +31,8 @@ pub(super) enum Body {
     Template(ScalarTemplateKind),
     Spreadsheet,
     CompositionSchema,
+    GraphicalSchema(GraphicalLayout),
+    DescriptorOnly,
 }
 
 /// Require complete AST identity via the typed descriptor's inverse writer.
@@ -73,6 +80,11 @@ pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result
                 template.template_type,
             ) {
                 Body::CompositionSchema
+            } else if is_graphical_schema_template(element) {
+                Body::GraphicalSchema(GraphicalLayout::for_target(context))
+            } else if protocol::DescriptorOnlyTemplate::matches_native_code(template.template_type)
+            {
+                Body::DescriptorOnly
             } else {
                 Body::Template(ScalarTemplateKind::from_native_code(template.template_type).context(
                     "initial common template body/service generation for this kind is not implemented",
@@ -102,6 +114,14 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
                 "initial picture asset role is unsupported"
             );
             verify_picture_source(blob)?;
+        }
+        Body::DescriptorOnly => bail!("this template type is supported only without a body"),
+        Body::GraphicalSchema(layout) => {
+            ensure!(
+                kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
+                "graphical schema has an undeclared body suffix"
+            );
+            validate_graphical_template(&inflate_complete_row(blob)?, layout)?;
         }
         Body::CompositionSchema => {
             ensure!(
@@ -139,6 +159,122 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
 mod tests {
     use super::*;
     use ibcmd_restructure::names::deflate;
+
+    #[test]
+    fn graphical_publication_rejects_newer_color_and_font_storage_on_83() {
+        use ibcmd_metadata_model::metadata_model::{
+            brace::serialize_row, common::up_convert_primitives_8_5_1,
+        };
+        let plain = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/raw/",
+            "ШаблонЭлементаДекорация.scheme.txt"
+        ));
+        let mut converted = parse_row_strict(plain.as_bytes()).unwrap();
+        up_convert_primitives_8_5_1(&mut converted);
+        let modern = deflate(&serialize_row(&converted)).unwrap();
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND).unwrap();
+        use super::super::BootstrapProfile;
+        let verify = |target: BootstrapProfile, blob: &[u8]| {
+            let context = target.context(80327).unwrap();
+            let body = Body::GraphicalSchema(GraphicalLayout::for_target(&context));
+            validate(COMMON_TEMPLATE_KIND, body, suffix, blob)
+        };
+        assert!(verify(BootstrapProfile::Platform83, &modern).is_err());
+        verify(BootstrapProfile::Platform85, &modern).unwrap();
+        verify(
+            BootstrapProfile::Platform85,
+            &deflate(plain.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn graphical_publication_validates_only_the_declared_compressed_body() {
+        let plain = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/raw/",
+            "ШаблонЭлементаДекорация.scheme.txt"
+        ));
+        let blob = deflate(plain.as_bytes()).unwrap();
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND).unwrap();
+        let verify = |raw: &[u8]| {
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::GraphicalSchema(GraphicalLayout::Legacy),
+                suffix,
+                raw,
+            )
+        };
+        verify(&blob).unwrap();
+        assert!(
+            validate(
+                COMMON_PICTURE_KIND,
+                Body::GraphicalSchema(GraphicalLayout::Legacy),
+                suffix,
+                &blob
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::GraphicalSchema(GraphicalLayout::Legacy),
+                "1",
+                &blob
+            )
+            .is_err()
+        );
+        for bytes in [&blob, &deflate(b"").unwrap()] {
+            assert!(validate(COMMON_TEMPLATE_KIND, Body::DescriptorOnly, suffix, bytes).is_err());
+        }
+        assert!(verify(&blob[..blob.len() - 1]).is_err());
+        assert!(verify(&[blob.as_slice(), blob.as_slice()].concat()).is_err());
+        let flat = plain.replace(['\r', '\n'], "");
+        verify(&deflate(flat.as_bytes()).unwrap()).unwrap();
+        for (before, after) in [
+            ("{5,", "{6,"),
+            ("{{1,", "{{0,"),
+            ("20,20,3,6,", "20,20,3,7,"),
+            (r#"7,{"N",10}"#, r#"6,{"N",10}"#),
+            (r#"7,{"N",10}"#, r#"7,{"S","10"}"#),
+            (r#"7,{"N",10}"#, r#"30,{"N",10}"#),
+            ("},1,0,{{4,", "},2,0,{{4,"),
+            ("},1,0,{{4,", "},1,3,{{4,"),
+            ("{{4,0,", "{{4,-1,"),
+            (r#""Декорация",0}"#, r#""..",0}"#),
+            (r#"{1,1,{"ru""#, r#"{1,2,{"ru""#),
+            ("{3,4,{0}}", "{4,4,{0},4}"),
+            ("{-22}", "{-23}"),
+            ("{7,3,0,1,100}", "{7,3,0,1,99}"),
+            ("1,1,1,0,0,0,0,0}", "1,1,1,0,0,0,0,1}"),
+            ("-1,-1,1,0,", "-1,-1,0,0,"),
+            (",0,11,0,0}", ",0,11,0,1}"),
+            (",0,11,0,0}", ",1,11,0,0}"),
+            ("Декорация", "bad\0title"),
+            ("Декорация", "bad\u{fffe}title"),
+            ("}}},1}", "}}},0}"),
+            ("}}},1}", "}}},1}x"),
+            ("{0}", "{{{{{{{{0}}}}}}}}"),
+            ("{5,", "{5,,"),
+        ] {
+            let broken = flat.replacen(before, after, 1);
+            assert_ne!(broken, flat);
+            assert!(
+                verify(&deflate(broken.as_bytes()).unwrap()).is_err(),
+                "{after}"
+            );
+        }
+        let (head, tail) = flat.split_once("},1,0,{{4,").unwrap();
+        let tail = tail.strip_suffix(",1}").unwrap();
+        let pair = |second: &str| format!("{head}}},2,0,{{{{4,{tail},0,{{{{4,{second},2}}");
+        let another = tail.replace("Декорация", "Another");
+        let renumber = |tail: &str| tail.replacen("0,{1,", "1,{1,", 1);
+        verify(&deflate(pair(&renumber(&another)).as_bytes()).unwrap()).unwrap();
+        for second in [another, renumber(tail)] {
+            assert!(verify(&deflate(pair(&second).as_bytes()).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn composition_publication_checks_every_document_and_exact_deflate() {

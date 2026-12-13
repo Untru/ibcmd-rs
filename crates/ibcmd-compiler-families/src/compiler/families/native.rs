@@ -362,6 +362,17 @@ pub(super) fn inflate_source(blob: &[u8]) -> Result<Vec<u8>, NativeError> {
         .map_err(|error| NativeError::Payload(error.to_string()))
 }
 
+/// A graphical template has a bounded item depth but a variable number
+/// of decorations. Keep wrapped picture tokens intact and use the scanner's
+/// input-derived node bound for the entire row.
+pub fn parse_graphical_template(input: &[u8]) -> Result<NativeValue, NativeError> {
+    parse_source_body(
+        input,
+        ibcmd_schema::graphical_scheme::GRAPHICAL_VALUE_DEPTH,
+        node_bound(input),
+    )
+}
+
 /// Validate a complete source row against a family-proved nesting shape before
 /// materializing its tree. Uses the canonical lexical scanner, retains no body,
 /// and imposes no plaintext-byte ceiling. Default/cohort APIs stay unchanged.

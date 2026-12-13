@@ -135,3 +135,21 @@ impl CompositionSchemaTemplate {
             .any(|&(name, value)| value == code && name == "DataCompositionSchema")
     }
 }
+
+/// Families measured as declarations in the common resource registry.
+/// A present body must still be handled by a dedicated payload codec.
+pub struct DescriptorOnlyTemplate;
+
+impl DescriptorOnlyTemplate {
+    pub fn matches_native_code(code: i64) -> bool {
+        super::external_named::TEMPLATE_TYPES
+            .iter()
+            .any(|&(name, value)| {
+                value == code
+                    && matches!(
+                        name,
+                        "HTMLDocument" | "AddIn" | "DataCompositionAppearanceTemplate"
+                    )
+            })
+    }
+}

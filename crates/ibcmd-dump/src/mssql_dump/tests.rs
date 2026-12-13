@@ -17603,6 +17603,34 @@ fn platform_graphical_scheme_template_reencodes_byte_for_byte() {
     );
 }
 
+#[test]
+fn graphical_scheme_grid_and_alignment_follow_the_writer_domains() {
+    let text = include_str!(concat!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/",
+        "graphical-scheme-do/raw/ШаблонЭлементаДекорация.scheme.txt"
+    ))
+    .trim_start_matches('\u{feff}')
+    .replace(['\r', '\n'], "");
+    for (before, after, expected) in [
+        (
+            "20,20,3,6,",
+            "20,20,1,6,",
+            "<DrawGridMode>Dots</DrawGridMode>",
+        ),
+        (
+            "1,1,1,0,0,0,0,0}",
+            "1,2,1,0,0,0,0,0}",
+            "<VerticalAlign>Bottom</VerticalAlign>",
+        ),
+    ] {
+        let changed = text.replacen(before, after, 1);
+        assert_ne!(text, changed);
+        let parsed = parse_business_process_flowchart_text(&changed, &BTreeMap::new())
+            .expect("the writer supports this property");
+        assert!(format_business_process_flowchart_xml(&parsed).contains(expected));
+    }
+}
+
 /// The route map that carries the `Switch` item (code 6), which the decoder
 /// did not know at all, and activities whose addressing-attribute collection
 /// declares two members rather than the four ERP УХ writes.

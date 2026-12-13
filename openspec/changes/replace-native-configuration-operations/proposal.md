@@ -41,3 +41,9 @@ publication currently refuses the declared template type.
 
 Allow first publication and verified replay of ordinary, framed common
 data composition schemas. The existing writer already stages these bodies.
+
+### Graphical and empty common templates (#817)
+
+Promote validated graphical schemas and retain declared common templates
+that have no body. These inputs already survive staging and export on both
+supported dialects. They currently stop the entire first publication.

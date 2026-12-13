@@ -702,3 +702,12 @@ The shared frame reader in
 joins the inventory without exceptions. Length-table arithmetic comes
 from the standalone codec. The existing template enumeration selects the
 body type. All previous file records are unchanged.
+
+## Common graphical schemas (#817)
+
+The stored drawing reader and embedded picture framing in
+`crates/ibcmd-metadata-model/src/metadata_model/bodies_flowchart/`
+join the inventory without exceptions. Record shapes use named fields and
+the existing writer's enumeration domains. The shared graphical scheme
+schema owns the native revisions. The two entries preserve every prior
+file and occurrence.

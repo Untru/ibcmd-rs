@@ -1254,6 +1254,48 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
         let (sheet_body, owner, sheet_xml, template) = add("corpus-mxl-font-merge-values", sheet);
         let (schema_body, schema_owner, schema_xml, schema_source) =
             add("corpus-english-composition", schema);
+        let drawing = "CovGraphicalSchemaPng";
+        let (drawing_body, drawing_owner, drawing_xml, drawing_source) =
+            add("corpus-graphical-schema-image", drawing);
+        let drawing_image =
+            format!("CommonTemplates/{drawing}/Ext/Template/Items/Probe/Picture.png");
+        let image = fs::read(
+            fixtures()
+                .join("../1c-fixtures/coverage")
+                .join(fixture)
+                .join("corpus-graphical-schema-image/native")
+                .join(&drawing_image),
+        )
+        .unwrap();
+        fs::create_dir_all(source.join(&drawing_image).parent().unwrap()).unwrap();
+        fs::write(source.join(&drawing_image), &image).unwrap();
+        let empty_profile = if modern { "8.5.1.1150" } else { "8.3.27.2342" };
+        let mut no_bodies = Vec::new();
+        for kind in ["HTMLDocument", "AddIn", "DataCompositionAppearanceTemplate"] {
+            let name = format!("CovTemplateType_{kind}");
+            let path = format!("CommonTemplates/{name}.xml");
+            let xml = fs::read(
+                fixtures()
+                    .join("../1c-fixtures/coverage")
+                    .join(empty_profile)
+                    .join("commontemplates/native")
+                    .join(&path),
+            )
+            .unwrap();
+            let uuid = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&xml)
+                .unwrap()
+                .object()
+                .unwrap()
+                .attr("uuid")
+                .unwrap()
+                .to_owned();
+            fs::write(source.join(path), xml).unwrap();
+            configuration = configuration.replace(
+                "</ChildObjects>",
+                &format!("<CommonTemplate>{name}</CommonTemplate></ChildObjects>"),
+            );
+            no_bodies.push((name, uuid));
+        }
         fs::write(&source_root, configuration).unwrap();
         let empty_descriptor = fs::read_to_string(source.join("CommonTemplates/InitialBinary.xml"))
             .unwrap()
@@ -1333,6 +1375,10 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
             let staged_sheet = staged_rows
                 .iter()
                 .find(|r| r.file_name == sheet_body)
+                .unwrap();
+            let staged_drawing = staged_rows
+                .iter()
+                .find(|r| r.file_name == drawing_body)
                 .unwrap();
             let staged_schema = staged_rows
                 .iter()
@@ -1418,9 +1464,20 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
                 .map(|row| (row.name.clone(), inflate_complete_row(&row.bytes).unwrap()))
                 .collect::<BTreeMap<_, _>>();
             let registry = ibcmd_restructure_engine::si::parse(&params[REGISTRY]).unwrap();
+            for (name, id) in &no_bodies {
+                assert!(
+                    registry
+                        .records
+                        .iter()
+                        .any(|r| &r.uuid == id && &r.name == name)
+                );
+                assert!(snapshot.active.iter().any(|r| &r.name == id));
+                assert!(!snapshot.active.iter().any(|r| r.name == format!("{id}.0")));
+            }
             for (id, name, staged) in [
                 (&owner, sheet, staged_sheet),
                 (&schema_owner, schema, staged_schema),
+                (&drawing_owner, drawing, staged_drawing),
             ] {
                 assert!(
                     registry
@@ -1485,6 +1542,8 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
         );
         assert_eq!(fs::read(staged.join(&sheet_xml)).unwrap(), template);
         assert_eq!(fs::read(staged.join(&schema_xml)).unwrap(), schema_source);
+        assert_eq!(fs::read(staged.join(&drawing_xml)).unwrap(), drawing_source);
+        assert_eq!(fs::read(staged.join(&drawing_image)).unwrap(), image);
         let expected_service = apply(&db);
         let active = dir.join("active");
         export(&db, &active);

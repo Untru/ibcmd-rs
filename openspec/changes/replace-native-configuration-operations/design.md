@@ -122,3 +122,15 @@ Root variants require a name and bind external settings in order. Variants
 in a nested schema keep their settings inline and consume no external
 document. The terminal area-template reader checks
 the completeness of the appearance references before publication.
+
+### Graphical schemas and absent template bodies (#817)
+
+Use the existing template type domain and the same declared owner as the
+writer. The common registry records the descriptor even when the source
+has no body. An unsupported present body still requires its own codec.
+A compressed graphical schema contains a scheme, a counted set of drawings
+and an item counter. Check these structures and embedded pictures before
+publication. Reuse the stored bytes, including the original compressed
+picture data. Re-encoding from XML would lose storage details. Shape
+decorations are independent of business process route points. No route
+tables or database columns are created by this change.
