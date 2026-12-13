@@ -2085,6 +2085,7 @@ impl<'a> FormCommandSchema<'a> {
     pub const IDENTITY_SLOT: usize = 1;
     pub const TITLE_SLOT: usize = 3;
     pub const TOOLTIP_SLOT: usize = 4;
+    pub const USE_RIGHTS_SLOT: usize = 5;
 
     /// Full tokens for the initial command, before projection to the export
     /// model can discard a malformed handler or an unknown call type.

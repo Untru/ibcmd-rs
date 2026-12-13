@@ -25,6 +25,34 @@ pub(crate) fn fields(text: &str) -> Result<Vec<&str>> {
     split_1c_braced_fields(text, 0).context("form record fields are malformed")
 }
 
+/// The shared projection validates the counted layout and typed values but
+/// can stop at the closing brace of a valid prefix. Publication retains all
+/// bytes, including each role override, so check those boundaries as well.
+pub(crate) fn valid_rights(record: &str) -> bool {
+    let Ok(envelope) = fields(record) else {
+        return false;
+    };
+    let [_, scope] = envelope.as_slice() else {
+        return false;
+    };
+    let Ok(scope) = fields(scope) else {
+        return false;
+    };
+    let [_, common, _, overrides @ ..] = scope.as_slice() else {
+        return false;
+    };
+    let mut remaining = overrides;
+    while let [_, value, tail @ ..] = remaining {
+        if fields(value).is_err() {
+            return false;
+        }
+        remaining = tail;
+    }
+    remaining.is_empty()
+        && fields(common).is_ok()
+        && form_body::form_command_interface_visibility_schema(record).is_some()
+}
+
 pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Result<()> {
     let plain = plain.trim_start_matches('\u{feff}').trim();
     let envelope = fields(plain)?;
@@ -150,10 +178,7 @@ fn validate_attribute(members: &[&str], type_refs: &BTreeMap<String, String>) ->
     let valid = |name: &str, title: &str, pattern: &str, rights: [&str; 2], options: &str| {
         valid_name_and_type(name, pattern, type_refs)
             && form_body::parse_form_localized_strings_complete(title).is_some()
-            && rights.iter().all(|field| {
-                fields(field).is_ok()
-                    && form_body::form_command_interface_visibility_schema(field).is_some()
-            })
+            && rights.iter().all(|field| valid_rights(field))
             && fields(options)
                 .is_ok_and(|refs| form_body::form_reference_list_declared_members(&refs).is_some())
     };

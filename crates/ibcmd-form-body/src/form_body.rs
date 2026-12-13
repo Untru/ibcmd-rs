@@ -10980,6 +10980,9 @@ pub(super) fn parse_initial_form_command(
             .is_ok_and(|text| allow_empty || !text.trim().is_empty())
     })
     .then_some(())?;
+    // The export projection tolerates unreadable rights. Publishing the
+    // stored tuple requires a successful parse, including valid default rights.
+    crate::strict::valid_rights(fields.get(FormCommandSchema::USE_RIGHTS_SLOT)?).then_some(())?;
     parse_form_command_members(fields, object_refs, &BTreeMap::new())
 }
 
@@ -11095,7 +11098,7 @@ fn parse_form_command_members(
         // native tree carries exactly four `<Use>` blocks, on those same four
         // commands, with the same common answer and the same role override.
         use_rights: fields
-            .get(5)
+            .get(FormCommandSchema::USE_RIGHTS_SLOT)
             .and_then(|field| parse_form_rights_setting(field, object_refs))
             .flatten(),
         action,
@@ -21933,7 +21936,7 @@ pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]
         use ibcmd_form_schema::FormRootVariant;
         let Some(variant) = FormRootVariant::from_fields(&members) else {return false};
         if key == FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY {
-            return parse_form_table_settings_view_mode(schema, fields).is_some();
+            return form_table_settings_view_mode_from_members(&members).is_some();
         }
         if key == TableBagKey::ChoiceFoldersAndItems.key() {
             return parse_form_choice_folders_and_items_value(value).is_some();
@@ -22168,6 +22171,10 @@ fn parse_form_table_settings_view_mode(
     let value =
         form_table_counted_bag_value(schema, fields, FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY)?;
     let value = split_1c_braced_fields(value.trim(), 0)?;
+    form_table_settings_view_mode_from_members(&value)
+}
+
+fn form_table_settings_view_mode_from_members(value: &[&str]) -> Option<&'static str> {
     match (
         value.first().and_then(|field| parse_1c_string(field)),
         value.get(1).map(|field| field.trim()),

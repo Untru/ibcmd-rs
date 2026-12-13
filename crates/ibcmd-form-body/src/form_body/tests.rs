@@ -27793,6 +27793,48 @@ fn initial_admission_requires_complete_command_titles() {
 }
 
 #[test]
+fn initial_admission_checks_command_use_rights() {
+    let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let refs = BTreeMap::new();
+    let rights = r#"{0,{0,{"B",1},0}}"#;
+    let with = |value: &str| valid.replacen(rights, value, 1);
+    let default = parse_initial_form_command(valid, &refs).unwrap();
+    assert!(default.use_rights.is_none());
+    let override_only = with(r#"{0,{0,{"B",1},1,409b9a53-7f7e-4178-86c1-33176c7c7a7a,{"B",0}}}"#);
+    let command = parse_initial_form_command(&override_only, &refs).unwrap();
+    assert_eq!(command.use_rights.unwrap().role_values.len(), 1);
+    let malformed = [
+        r#"{0,{0,{"B",1}{999},0}}"#,
+        r#"{0,{0,{"B",1},0}{999}}"#,
+        r#"{0,{0,{"B",1},0}}{999}"#,
+        r#"{0,{0,{"B",1},1,409b9a53-7f7e-4178-86c1-33176c7c7a7a,{"B",0}{999}}}"#,
+    ];
+    let accepted: Vec<_> = malformed
+        .into_iter()
+        .filter(|bad| parse_initial_form_command(&with(bad), &refs).is_some())
+        .collect();
+    assert!(accepted.is_empty(), "unconsumed rights: {accepted:?}");
+    let denied = with(r#"{0,{0,{"B",0},0}}"#);
+    assert!(
+        !parse_initial_form_command(&denied, &refs)
+            .unwrap()
+            .use_rights
+            .unwrap()
+            .common
+    );
+    for bad in [
+        r#"{0,{0,{"B",999},0}}"#,
+        r#"{0,{0,{"B",1},1}}"#,
+        r#"{0,{0,{"B",1},1,409b9a53-7f7e-4178-86c1-33176c7c7a7a,{"B",-1}}}"#,
+    ] {
+        let raw = with(bad);
+        assert_ne!(raw, valid);
+        assert!(parse_form_command(&raw, &refs).is_some());
+        assert!(parse_initial_form_command(&raw, &refs).is_none(), "{bad}");
+    }
+}
+
+#[test]
 fn initial_admission_requires_numeric_command_identity() {
     let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
     let accepts = |s: &str| parse_initial_form_command(s, &BTreeMap::new()).is_some();

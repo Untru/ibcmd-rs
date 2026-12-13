@@ -79,7 +79,7 @@ pub(super) fn validate(
         let conditional = schema.conditional_prefix_slot();
         if let Some(slot) = conditional {
             ensure!(
-                form_body::form_command_interface_visibility_schema(view[slot]).is_some(),
+                super::valid_rights(view[slot]),
                 "control functional-options prefix is malformed"
             );
         }
