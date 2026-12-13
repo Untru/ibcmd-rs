@@ -124,3 +124,14 @@ impl SpreadsheetTemplate {
             .any(|&(name, value)| value == code && name == "SpreadsheetDocument")
     }
 }
+
+/// Common data composition schema (distinct from an appearance template).
+pub struct CompositionSchemaTemplate;
+
+impl CompositionSchemaTemplate {
+    pub fn matches_native_code(code: i64) -> bool {
+        super::external_named::TEMPLATE_TYPES
+            .iter()
+            .any(|&(name, value)| value == code && name == "DataCompositionSchema")
+    }
+}

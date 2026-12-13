@@ -385,3 +385,6 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 
 - [x] 7-spreadsheet (#817). Validate and publish measured common spreadsheet
   templates and verify ordinary XML and CF cycles on both dialects.
+
+- [x] 7-dcs (#817). Verify ordinary common DataCompositionSchema publication,
+  malformed storage rejection, unchanged replay and both XML and CF routes.

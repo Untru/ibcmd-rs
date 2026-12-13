@@ -694,3 +694,11 @@ compiler families. Its new module
 inventory with zero occurrences. The binary signature now belongs to
 `ibcmd_schema::common_resource::SpreadsheetTemplate`. No routing literal or
 exception was added. All existing file records are preserved.
+
+## Common data composition schema publication (#817)
+
+The shared frame reader in
+`crates/ibcmd-compiler-families/src/compiler/bodies/dcs_frame.rs`
+joins the inventory without exceptions. Length-table arithmetic comes
+from the standalone codec. The existing template enumeration selects the
+body type. All previous file records are unchanged.

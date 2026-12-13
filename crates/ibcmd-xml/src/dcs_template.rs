@@ -249,6 +249,76 @@ pub fn analyze_dcs_schema_template_documents_with_references<'a>(
     })
 }
 
+/// Publication requires a complete XML document in each frame, including
+/// settings outside the typed cohort that the source reader can transliterate.
+pub fn verify_stored_dcs_schema_documents(
+    documents: &[&[u8]],
+) -> Result<(), DcsSchemaTemplateError> {
+    let policy = bundled_dcs_schema_template_envelope_policy()
+        .map_err(|error| DcsSchemaTemplateError::InvalidEvidence(error.to_string()))?;
+    let mut variants = 0;
+    for (index, bytes) in documents.iter().enumerate() {
+        crate::XmlReader::inspect_slice(bytes)
+            .map_err(|error| DcsSchemaTemplateError::Malformed(error.to_string()))?;
+        let primary = index == 0;
+        let settings = !primary && index + 1 < documents.len();
+        let mut reader = NsReader::from_reader(*bytes);
+        reader.config_mut().expand_empty_elements = true;
+        let mut depth = 0usize;
+        loop {
+            match reader
+                .read_event()
+                .map_err(|error| DcsSchemaTemplateError::Malformed(error.to_string()))?
+            {
+                Event::Start(start) => {
+                    let (namespace, local) = reader.resolve_element(start.name());
+                    let uri = namespace_bytes(&namespace)?;
+                    if depth == 0
+                        && settings
+                        && (local.as_ref() != b"Settings"
+                            || uri != Some(policy.settings_namespace_uri().as_bytes()))
+                    {
+                        return Err(DcsSchemaTemplateError::UnsupportedSource(
+                            "native DCS settings frame requires a Settings root",
+                        ));
+                    }
+                    if local.as_ref() == b"settingsVariant"
+                        && uri == Some(policy.schema_namespace_uri().as_bytes())
+                    {
+                        if !primary || depth != 2 {
+                            return Err(DcsSchemaTemplateError::UnsupportedSource(
+                                "native DCS settings variant is outside the primary schema",
+                            ));
+                        }
+                        variants += 1;
+                    }
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(DcsSchemaTemplateError::UnsupportedSource(
+                            "native DCS document exceeds the bounded envelope depth",
+                        ));
+                    }
+                }
+                Event::End(_) => depth -= 1,
+                Event::DocType(_) => {
+                    return Err(DcsSchemaTemplateError::UnsupportedSource(
+                        "native DCS documents cannot declare a DTD",
+                    ));
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    let envelope = analyze_dcs_schema_template_documents(documents)?;
+    if variants != envelope.settings().len() {
+        return Err(DcsSchemaTemplateError::UnsupportedSource(
+            "native DCS settings count differs from the primary schema",
+        ));
+    }
+    Ok(())
+}
+
 /// Inserts already-rendered inline Settings blocks into direct root
 /// `settingsVariant` elements positionally. The result is re-analyzed before
 /// it is returned, so nested, duplicate, or foreign lookalikes cannot bind.

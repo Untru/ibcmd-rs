@@ -1,7 +1,7 @@
 //! Complete common resource descriptors and owner-bound payloads.
 
 use anyhow::{Context, Result, bail, ensure};
-use ibcmd_compiler_families::compiler::bodies::mxl;
+use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl};
 use ibcmd_compiler_families::compiler::families::{
     assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, verify_picture_source},
     template_payload,
@@ -25,6 +25,7 @@ pub(super) enum Body {
     Picture,
     Template(ScalarTemplateKind),
     Spreadsheet,
+    CompositionSchema,
 }
 
 /// Require complete AST identity via the typed descriptor's inverse writer.
@@ -68,6 +69,10 @@ pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result
             );
             let body = if mxl::SpreadsheetTemplate::matches_native_code(template.template_type) {
                 Body::Spreadsheet
+            } else if dcs_frame::CompositionSchemaTemplate::matches_native_code(
+                template.template_type,
+            ) {
+                Body::CompositionSchema
             } else {
                 Body::Template(ScalarTemplateKind::from_native_code(template.template_type).context(
                     "initial common template body/service generation for this kind is not implemented",
@@ -98,6 +103,13 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
             );
             verify_picture_source(blob)?;
         }
+        Body::CompositionSchema => {
+            ensure!(
+                kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
+                "data composition schema has an undeclared body suffix"
+            );
+            dcs_frame::verify_publication(&inflate_complete_row(blob)?)?;
+        }
         Body::Spreadsheet => {
             ensure!(
                 kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
@@ -127,6 +139,67 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
 mod tests {
     use super::*;
     use ibcmd_restructure::names::deflate;
+
+    #[test]
+    fn composition_publication_checks_every_document_and_exact_deflate() {
+        let plain = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/native-evidence/8.3.27.2214/dcs-core/raw/",
+            "f4db0f6c-34f4-4449-995d-6265516e5fa8.0.bin"
+        ));
+        let compressed = deflate(plain).unwrap();
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND).unwrap();
+        let verify =
+            |raw: &[u8]| validate(COMMON_TEMPLATE_KIND, Body::CompositionSchema, suffix, raw);
+        verify(&compressed).unwrap();
+        assert!(
+            validate(
+                COMMON_PICTURE_KIND,
+                Body::CompositionSchema,
+                suffix,
+                &compressed
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::CompositionSchema,
+                "other",
+                &compressed
+            )
+            .is_err()
+        );
+        assert!(verify(&[compressed.as_slice(), b"\0"].concat()).is_err());
+        assert!(verify(&compressed[..compressed.len() - 1]).is_err());
+        let refuse = |buf: &[u8]| assert!(verify(&deflate(buf).unwrap()).is_err());
+        for pos in [0, 4, 8, 16, 24] {
+            let mut changed = *plain;
+            changed[pos] ^= 1;
+            refuse(&changed);
+        }
+        let frames = dcs_frame::read_native_dcs_ranges(plain).unwrap();
+        for range in &frames {
+            let mut changed = *plain;
+            changed[range.start] = b' ';
+            refuse(&changed);
+        }
+        refuse(&plain[frames[0].clone()]);
+        refuse(&plain[..frames[2].start]);
+        refuse(&[plain.as_slice(), b"<another/>"].concat());
+        let xml = std::str::from_utf8(&plain[frames[0].start..]).unwrap();
+        for (original, other) in [
+            ("settingsVariant", "settingsVarianX"),
+            ("Settings", "Settingx"),
+            ("/settings\"", "/sEttings\""),
+            ("SchemaFile", "SchemaList"),
+        ] {
+            let altered = xml.replace(original, other);
+            assert_ne!(xml, altered);
+            let raw = [&plain[..frames[0].start], altered.as_bytes()].concat();
+            refuse(&raw);
+        }
+    }
 
     #[test]
     fn spreadsheet_publication_requires_the_legacy_envelope_and_layout_together() {

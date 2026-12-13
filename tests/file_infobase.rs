@@ -1223,29 +1223,37 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
             "<CommonTemplate>InitialEmptyBinary</CommonTemplate></ChildObjects>",
         );
         let fixture = if modern { "8.5.1.1150" } else { "8.3.27.2214" };
-        let resource = fixtures()
-            .join("../1c-fixtures/coverage")
-            .join(fixture)
-            .join("corpus-mxl-font-merge-values/native/CommonTemplates");
+        let mut configuration = configuration;
+        let mut add = |corpus: &str, name: &str| {
+            let resource = fixtures()
+                .join("../1c-fixtures/coverage")
+                .join(fixture)
+                .join(corpus)
+                .join("native/CommonTemplates");
+            let xml = fs::read(resource.join(format!("{name}.xml"))).unwrap();
+            let owner = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&xml)
+                .unwrap()
+                .object()
+                .unwrap()
+                .attr("uuid")
+                .unwrap()
+                .to_owned();
+            let body_path = format!("CommonTemplates/{name}/Ext/Template.xml");
+            fs::write(source.join(format!("CommonTemplates/{name}.xml")), &xml).unwrap();
+            fs::create_dir_all(source.join(&body_path).parent().unwrap()).unwrap();
+            let bytes = fs::read(resource.join(name).join("Ext/Template.xml")).unwrap();
+            fs::write(source.join(&body_path), &bytes).unwrap();
+            configuration = configuration.replace(
+                "</ChildObjects>",
+                &format!("<CommonTemplate>{name}</CommonTemplate></ChildObjects>"),
+            );
+            (format!("{owner}.0"), owner, body_path, bytes)
+        };
         let sheet = "CovMxlFontValue00";
-        let xml = fs::read(resource.join(format!("{sheet}.xml"))).unwrap();
-        let owner = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&xml)
-            .unwrap()
-            .object()
-            .unwrap()
-            .attr("uuid")
-            .unwrap()
-            .to_owned();
-        let sheet_body = format!("{owner}.0");
-        let sheet_xml = format!("CommonTemplates/{sheet}/Ext/Template.xml");
-        fs::write(source.join(format!("CommonTemplates/{sheet}.xml")), &xml).unwrap();
-        fs::create_dir_all(source.join(&sheet_xml).parent().unwrap()).unwrap();
-        let template = fs::read(resource.join(sheet).join("Ext/Template.xml")).unwrap();
-        fs::write(source.join(&sheet_xml), &template).unwrap();
-        let configuration = configuration.replace(
-            "</ChildObjects>",
-            &format!("<CommonTemplate>{sheet}</CommonTemplate></ChildObjects>"),
-        );
+        let schema = "CovEnglishComposition";
+        let (sheet_body, owner, sheet_xml, template) = add("corpus-mxl-font-merge-values", sheet);
+        let (schema_body, schema_owner, schema_xml, schema_source) =
+            add("corpus-english-composition", schema);
         fs::write(&source_root, configuration).unwrap();
         let empty_descriptor = fs::read_to_string(source.join("CommonTemplates/InitialBinary.xml"))
             .unwrap()
@@ -1318,12 +1326,17 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
         };
         let apply = |db: &Path| {
             let before = fs::read(db.join("1Cv8.1CD")).unwrap();
-            let staged_sheet = ibcmd_filedb::FileDb::open(db)
+            let staged_rows = ibcmd_filedb::FileDb::open(db)
                 .unwrap()
                 .config_rows("CONFIGSAVE")
-                .unwrap()
-                .into_iter()
+                .unwrap();
+            let staged_sheet = staged_rows
+                .iter()
                 .find(|r| r.file_name == sheet_body)
+                .unwrap();
+            let staged_schema = staged_rows
+                .iter()
+                .find(|r| r.file_name == schema_body)
                 .unwrap();
             assert!(
                 inflate_complete_row(&staged_sheet.binary)
@@ -1354,21 +1367,26 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
                 .map(|row| (row.name.clone(), inflate_complete_row(&row.bytes).unwrap()))
                 .collect::<BTreeMap<_, _>>();
             let registry = ibcmd_restructure_engine::si::parse(&params[REGISTRY]).unwrap();
-            assert!(
-                registry
-                    .records
-                    .iter()
-                    .any(|r| r.uuid == owner && r.name == sheet)
-            );
-            assert_eq!(
-                snapshot
-                    .active
-                    .iter()
-                    .find(|r| r.name == sheet_body)
-                    .unwrap()
-                    .bytes,
-                staged_sheet.binary
-            );
+            for (id, name, staged) in [
+                (&owner, sheet, staged_sheet),
+                (&schema_owner, schema, staged_schema),
+            ] {
+                assert!(
+                    registry
+                        .records
+                        .iter()
+                        .any(|r| &r.uuid == id && r.name == name)
+                );
+                assert_eq!(
+                    snapshot
+                        .active
+                        .iter()
+                        .find(|r| r.name == staged.file_name)
+                        .unwrap()
+                        .bytes,
+                    staged.binary
+                );
+            }
             for (_, _, name, id) in initial_resources::RESOURCES {
                 let uuid = uuid::Uuid::from_u128(id).to_string();
                 assert!(
@@ -1415,6 +1433,7 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
             Vec::<u8>::new()
         );
         assert_eq!(fs::read(staged.join(&sheet_xml)).unwrap(), template);
+        assert_eq!(fs::read(staged.join(&schema_xml)).unwrap(), schema_source);
         let expected_service = apply(&db);
         let active = dir.join("active");
         export(&db, &active);

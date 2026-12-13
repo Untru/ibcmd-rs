@@ -12,6 +12,7 @@ use ibcmd_core::profile::EffectiveProfile;
 use ibcmd_core::version::PlatformBuild;
 
 pub mod command_interface;
+pub mod dcs_frame;
 pub mod interface_assets;
 pub mod mxl;
 

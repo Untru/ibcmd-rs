@@ -108,3 +108,13 @@ They have the short language record, a revision-2 print record, and end
 after the mask table. Require these boundaries together. Do not relax the
 standalone compiler's revision-12 contract or infer a layout by dropping a
 damaged trailer.
+
+### First publication of common data composition schemas (#817)
+
+Share the existing length-table parser with the compiler. Validate the entire
+DEFLATE stream, the ordered SchemaFile, Settings and terminal SchemaFile roles,
+and the correspondence between direct settings variants and their documents.
+Keep the source compatibility decoder separate. Publish the original bytes
+under the exact declared template owner. No new service rows or SQL structures
+are inferred. This path does not add style resolution, report-owned templates,
+appearance documents, or updates of existing schemas.

@@ -36,3 +36,8 @@ recovery states; extension routes also require the external `rac` program.
 Allow first publication and validated copies of ordinary common spreadsheet
 templates. These source fixtures already stage and export, but active
 publication currently refuses the declared template type.
+
+### Common data composition schemas (#817)
+
+Allow first publication and verified replay of ordinary, framed common
+data composition schemas. The existing writer already stages these bodies.
