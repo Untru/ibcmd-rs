@@ -60,15 +60,33 @@ impl ExtensionRootEdit {
             || self.detailed_information.is_some()
     }
 }
+/// Reads a configuration's declared root membership in source order.
+pub fn configuration_child_references(xml: &[u8]) -> Result<Vec<RootChildReference>, Vec<String>> {
+    let document = XmlReader::from_slice(xml).map_err(|error| vec![error.to_string()])?;
+    let configuration = configuration(&document)?;
+    if let Some(invalid) =
+        elements(one(configuration, "ChildObjects")?).find(|element| !is_scalar_reference(element))
+    {
+        return Err(vec![format!(
+            "ChildObjects/{} is not a scalar reference",
+            invalid.name().raw()
+        )]);
+    }
+    references(configuration)
+}
+
+fn is_scalar_reference(element: &XmlElement) -> bool {
+    element
+        .children()
+        .iter()
+        .all(|node| matches!(node, XmlNode::Text(_) | XmlNode::Comment(_)))
+}
+
 fn references(configuration: &XmlElement) -> Result<Vec<RootChildReference>, Vec<String>> {
     let mut seen = BTreeSet::new();
     let mut references = Vec::new();
     for element in elements(one(configuration, "ChildObjects")?) {
-        if !element
-            .children()
-            .iter()
-            .all(|node| matches!(node, XmlNode::Text(_)))
-        {
+        if !is_scalar_reference(element) {
             continue;
         }
         let name = element
@@ -548,6 +566,28 @@ fn extension_root_edit_with_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_membership_reads_adjacent_references_in_order() {
+        let references = configuration_child_references(
+            b"<MetaDataObject><Configuration><ChildObjects><Role>A<!-- note --></Role><Role>B</Role><CommonForm>C</CommonForm></ChildObjects></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        assert_eq!(
+            references
+                .into_iter()
+                .map(|child| (child.kind, child.name))
+                .collect::<Vec<_>>(),
+            [
+                ("Role".to_owned(), "A".to_owned()),
+                ("Role".to_owned(), "B".to_owned()),
+                ("CommonForm".to_owned(), "C".to_owned()),
+            ],
+        );
+        assert!(configuration_child_references(
+            b"<Configuration><ChildObjects><Role>A<Unexpected/></Role><Role>B</Role></ChildObjects></Configuration>",
+        ).is_err());
+    }
 
     #[test]
     fn complete_verified_root_admits_only_the_scalar_version_edit() {

@@ -148,7 +148,7 @@ impl<'a> Document<'a> {
         })
     }
 
-    fn is_permutable_member_type(&self, node: &Node) -> bool {
+    fn is_permutable_member_type(&self, node: &Node, staged: bool) -> bool {
         let Some((field, owner)) = self
             .parent(node)
             .filter(|parent| parent.is(MD, b"Properties"))
@@ -164,13 +164,20 @@ impl<'a> Document<'a> {
         };
         owner.parent == Some(0)
             && ((owner.is(MD, b"Catalog") && field.is(MD, b"Attribute"))
-                || (owner.is(MD, b"InformationRegister") && field.is(MD, b"Dimension")))
+                || (owner.is(MD, b"InformationRegister")
+                    && (field.is(MD, b"Dimension") || (staged && field.is(MD, b"Resource")))))
     }
 
     /// The separators are exact lexical whitespace. No qualifiers, members
     /// with attributes, comments or mixed text may be hidden by reordering.
     fn list_separators(&self, node: &Node) -> Option<Vec<&'a [u8]>> {
-        if node.children.len() < 2 || !node.attrs.is_empty() {
+        if node.children.len() < 2
+            || !(node.attrs.is_empty()
+                || (node.is(XR, b"ExtendValue")
+                    && node.attrs.len() == 1
+                    && node.attrs[0].0 == b"xsi:type"
+                    && node.attrs[0].1 == b"v8:TypeDescription"))
+        {
             return None;
         }
         let mut separators = Vec::with_capacity(node.children.len() + 1);
@@ -362,6 +369,7 @@ fn symbolic_type_permutation(
     right: &Node,
     base: Option<&ResolvedIndexes>,
     has_own_type: &impl Fn(&str) -> bool,
+    staged: bool,
 ) -> bool {
     if left.name != right.name
         || input.bytes.get(left.start..left.open_end)
@@ -371,7 +379,9 @@ fn symbolic_type_permutation(
         || !input
             .list_separators(left)
             .zip(output.list_separators(right))
-            .is_some_and(|(left, right)| left == right)
+            // Both lists have already rejected mixed content, comments
+            // and qualifiers. Staged XML may use CRLF for source LF.
+            .is_some_and(|(left, right)| staged || left == right)
     {
         return false;
     }
@@ -422,7 +432,80 @@ pub(crate) fn native_normalization(
     base: Option<&ResolvedIndexes>,
     has_own_type: impl Fn(&str) -> bool,
 ) -> bool {
-    compare(source, exported, base, has_own_type).unwrap_or(false)
+    compare(source, exported, base, has_own_type, None).unwrap_or(false)
+}
+
+type DescriptorMatch<'a> = dyn Fn(&[u8], &[u8]) -> bool + 'a;
+
+/// Compose the exact type bindings with extension-only descriptor defaults.
+/// Do not apply this projection when choosing files to compile.
+pub(crate) fn staged_descriptor_matches(
+    source: &[u8],
+    exported: &[u8],
+    base: Option<&ResolvedIndexes>,
+    has_own_type: impl Fn(&str) -> bool,
+    matches: &DescriptorMatch<'_>,
+) -> bool {
+    compare(source, exported, base, has_own_type, Some(matches)).unwrap_or(false)
+}
+
+/// A body supplied for an adopted common form can retain the active
+/// descriptor's Form block state. Accept only that state, with no change
+/// to the rest of the descriptor. The caller also verifies the new body.
+pub(crate) fn common_form_state_preserved(source: &[u8], exported: &[u8], active: &[u8]) -> bool {
+    use ibcmd_xml::equal_ignoring_source_formatting as equal;
+
+    const EXTENDED_FORM: &[u8] = b"<InternalInfo><xr:PropertyState><xr:Property>Form</xr:Property><xr:State>Extended</xr:State></xr:PropertyState></InternalInfo>";
+    if !equal(exported, active) {
+        return false;
+    }
+    let Some(output) = Document::parse(exported) else {
+        return false;
+    };
+    let [object] = output.nodes[0].children.as_slice() else {
+        return false;
+    };
+    let object = &output.nodes[*object];
+    if !object.is(MD, b"CommonForm") {
+        return false;
+    }
+    let adopted = object
+        .children
+        .iter()
+        .map(|id| &output.nodes[*id])
+        .any(|node| {
+            node.is(MD, b"Properties")
+                && node
+                    .children
+                    .iter()
+                    .map(|id| &output.nodes[*id])
+                    .any(|prop| {
+                        prop.is(MD, b"ObjectBelonging")
+                            && prop.children.is_empty()
+                            && &exported[prop.open_end..prop.close_start] == b"Adopted"
+                    })
+        });
+    if !adopted {
+        return false;
+    }
+    let Some(info) = object
+        .children
+        .iter()
+        .map(|id| &output.nodes[*id])
+        .find(|node| node.is(MD, b"InternalInfo"))
+    else {
+        return false;
+    };
+    let [state] = info.children.as_slice() else {
+        return false;
+    };
+    if !output.nodes[*state].is(XR, b"PropertyState")
+        || !equal(&exported[info.span()], EXTENDED_FORM)
+    {
+        return false;
+    }
+    apply_replacements(exported, vec![(info.span(), b"<InternalInfo/>")])
+        .is_some_and(|projection| equal(source, &projection))
 }
 
 fn compare(
@@ -430,6 +513,7 @@ fn compare(
     exported: &[u8],
     base: Option<&ResolvedIndexes>,
     has_own_type: impl Fn(&str) -> bool,
+    readback: Option<&DescriptorMatch<'_>>,
 ) -> Option<bool> {
     let input = Document::parse(source)?;
     let output = Document::parse(exported)?;
@@ -445,8 +529,16 @@ fn compare(
         return Some(false);
     }
     for (left, right) in source_events.into_iter().zip(output_events) {
+        if readback.is_some()
+            && let (Some(a), Some(b)) = (input.scalar(left), output.scalar(right))
+            && let Some((_, name)) = input.current_qname(a)
+            && output.current_qname(b) == Some(("cfg", name))
+        {
+            source_edits.push((a.span(), &exported[b.span()]));
+            continue;
+        }
         if source[left.span()] != exported[right.span()]
-            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type, false)
         {
             source_edits.push((left.span(), &exported[right.span()]));
         }
@@ -455,9 +547,29 @@ fn compare(
         if source[left.span()] == exported[right.span()] {
             continue;
         }
-        if input.is_permutable_member_type(left)
-            && output.is_permutable_member_type(right)
-            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+        if readback.is_some()
+            && input.is_permutable_member_type(left, false)
+            && output.is_permutable_member_type(right, false)
+            && let ([_, i], [_, j]) = (left.children.as_slice(), right.children.as_slice())
+            && let (a, b) = (&input.nodes[*i], &output.nodes[*j])
+            && a.is(XR, b"ExtendValue")
+            && b.is(XR, b"ExtendValue")
+            && symbolic_type_permutation(&input, a, &output, b, base, &has_own_type, false)
+        {
+            source_edits.push((a.span(), &exported[b.span()]));
+            continue;
+        }
+        if input.is_permutable_member_type(left, readback.is_some())
+            && output.is_permutable_member_type(right, readback.is_some())
+            && symbolic_type_permutation(
+                &input,
+                left,
+                &output,
+                right,
+                base,
+                &has_own_type,
+                readback.is_some(),
+            )
         {
             source_edits.push((left.span(), &exported[right.span()]));
             continue;
@@ -469,6 +581,10 @@ fn compare(
                 let Some((_, name)) = input.current_qname(left_scalar) else {
                     continue;
                 };
+                if readback.is_some() && output.current_qname(right_scalar) == Some(("cfg", name)) {
+                    source_edits.push((left_scalar.span(), &exported[right_scalar.span()]));
+                    continue;
+                }
                 let exact_base_binding = !has_own_type(name)
                     && output.type_id(right_scalar).is_some_and(|id| {
                         base.and_then(|index| index.type_index.get(id))
@@ -675,7 +791,9 @@ fn compare(
     if source_edits.is_empty() && output_edits.is_empty() {
         return Some(false);
     }
-    Some(apply_replacements(source, source_edits)? == apply_replacements(exported, output_edits)?)
+    let left = apply_replacements(source, source_edits)?;
+    let right = apply_replacements(exported, output_edits)?;
+    Some(left == right || readback.is_some_and(|compare| compare(&left, &right)))
 }
 
 #[cfg(test)]
@@ -694,6 +812,66 @@ mod tests {
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject xmlns=\"{}\" xmlns:v8=\"{}\" xmlns:cfg=\"{}\" version=\"2.20\">{body}</MetaDataObject>", std::str::from_utf8(MD).unwrap(), std::str::from_utf8(CORE).unwrap(), std::str::from_utf8(CURRENT).unwrap()).into_bytes()
     }
 
+    #[test]
+    fn accepts_only_the_preserved_common_form_block_state() {
+        let make = |info: &str, name: &str| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.21"><CommonForm uuid="aaaaaaaa-0000-4000-8000-000000000001">{info}<Properties><Name>{name}</Name><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>"#
+            )
+        };
+        let state = "<InternalInfo><xr:PropertyState><xr:Property>Form</xr:Property><xr:State>Extended</xr:State></xr:PropertyState></InternalInfo>";
+        let authored = make("<InternalInfo/>", "Report");
+        let actual = make(state, "Report");
+        let matches = |source: &str, exported: &str, active: &str| {
+            common_form_state_preserved(source.as_bytes(), exported.as_bytes(), active.as_bytes())
+        };
+        assert!(matches(&authored, &actual, &actual));
+        assert!(!matches(&authored, &actual, &authored));
+        assert!(!matches(
+            &make("<InternalInfo/>", "Changed"),
+            &actual,
+            &actual
+        ));
+        let other = make(&state.replace("Extended", "Notify"), "Report");
+        assert!(!matches(&authored, &other, &other));
+        assert!(!matches(&other, &actual, &actual));
+        let owned = actual.replace(">Adopted<", ">Own<");
+        assert!(!matches(
+            &authored.replace(">Adopted<", ">Own<"),
+            &owned,
+            &owned
+        ));
+    }
+
+    #[test]
+    fn staged_register_resource_keeps_every_type_member() {
+        let resource = |first: &str, second: &str| {
+            doc(&format!(
+                "<InformationRegister><ChildObjects><Resource><Properties><Type>{first}{second}</Type></Properties></Resource></ChildObjects></InformationRegister>"
+            ))
+        };
+        let a = "<v8:Type>cfg:DocumentRef.First</v8:Type>";
+        let b = "<v8:Type>cfg:DocumentRef.Second</v8:Type>";
+        let matches = |result: &[u8]| {
+            compare(
+                &resource(a, b),
+                result,
+                None,
+                |_| false,
+                Some(&|x, y| x == y),
+            )
+            .unwrap_or(false)
+        };
+        assert!(matches(&resource(b, a)));
+        assert!(matches(&resource(&format!("{b}\r\n"), a)));
+        assert!(!matches(&resource(&format!("{b}<!--keep-->"), a)));
+        assert!(!matches(&resource(b, b)));
+        assert!(!native_normalization(
+            &resource(a, b),
+            &resource(b, a),
+            None
+        ));
+    }
     #[test]
     fn accepts_only_exact_symbolic_permutations_in_measured_metadata_fields() {
         let a = "<v8:Type>cfg:CatalogObject.First</v8:Type>";

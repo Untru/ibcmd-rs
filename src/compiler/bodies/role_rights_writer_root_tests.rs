@@ -53,7 +53,8 @@ mod tests {
           <object><name>Catalog.A.StandardAttribute.Description</name>
             <right><name>Edit</name><value>false</value></right></object>
           <object><name>Catalog.A.Attribute.B</name>
-            <right><name>View</name><value>false</value></right></object></Rights>"#;
+            <right><name>View</name><value>false</value></right>
+            <right><name>Edit</name><value>true</value></right></object></Rights>"#;
         let source = SourceTreeRoleRightsSource::new(temp.as_path());
         assert!(source.is_adopted_object("Catalog.A").unwrap());
         assert!(
@@ -75,20 +76,129 @@ mod tests {
             "{text}"
         );
         let written = write_role_rights(xml, &source).unwrap();
-        let out = crate::mssql_dump::role_rights_xml_from_blob(
+        let out = ibcmd_dump::mssql_dump::role_rights_xml_from_blob_with_source(
             &packed.blob,
             &written.object_refs,
             &written.field_refs,
+            &source,
         )
         .unwrap();
         assert!(!out.contains("Catalog.A.StandardAttribute.Description"));
         assert!(out.contains("Catalog.A.Attribute.B"));
+        assert!(source_input_matches(xml, out.as_bytes(), &source).unwrap());
+        let default_false = String::from_utf8_lossy(xml).replace(
+            "<setForAttributesByDefault>true</setForAttributesByDefault>",
+            "<setForAttributesByDefault>false</setForAttributesByDefault>",
+        );
+        let written = write_role_rights(default_false.as_bytes(), &source).unwrap();
+        let blob = crate::module_blob::deflate_raw(&written.plain).unwrap();
+        let false_default_export = ibcmd_dump::mssql_dump::role_rights_xml_from_blob_with_source(
+            &blob,
+            &written.object_refs,
+            &written.field_refs,
+            &source,
+        )
+        .unwrap();
+        let parsed = parse_rights_xml(false_default_export.as_bytes()).unwrap();
+        let owned = parsed
+            .objects
+            .iter()
+            .find(|object| object.name == "Catalog.A.Attribute.B")
+            .unwrap();
+        assert_eq!(owned.rights.len(), 1);
+        assert_eq!(owned.rights[0].name, "Edit");
+        assert!(owned.rights[0].value);
         let edited = String::from_utf8_lossy(xml).replace(
             "<name>Edit</name><value>false</value>",
             "<name>Edit</name><value>true</value>",
         );
         assert!(!source_input_matches(edited.as_bytes(), out.as_bytes(), &source).unwrap());
         assert!(temp.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn role_membership_changes_include_main_configuration_objects() -> anyhow::Result<()> {
+        use crate::module_blob::{
+            MetadataSourceContext, inflate_raw, pack_role_rights_blob_base_free,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("ibcmd-rights-{}", uuid::Uuid::new_v4()));
+        let catalog = root.join("Catalogs/Owned.xml");
+        let owned_id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let field_id = "aaaaaaaa-0000-4000-8000-000000000002";
+        let owned = format!(
+            r#"<MetaDataObject><Catalog uuid="{owned_id}"><Properties><Name>Owned</Name></Properties>
+              <ChildObjects><Attribute uuid="{field_id}"><Properties><Name>Scope</Name></Properties>
+              </Attribute></ChildObjects></Catalog></MetaDataObject>"#
+        );
+        let mut source = MetadataSourceContext::with_preloaded(
+            root.clone(),
+            Arc::new(HashMap::from([(catalog, Arc::new(owned.into_bytes()))])),
+        );
+        let objects = (1..=45)
+            .map(|index| {
+                (
+                    format!("Document.Main{index}"),
+                    format!("{index:08x}-0000-4000-8000-000000000001"),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let role = |count| {
+            let main_objects = (1..=count)
+                .rev()
+                .map(|index| format!(
+                    "<object><name>Document.Main{index}</name><right><name>Read</name><value>true</value></right></object>"
+                ))
+                .collect::<String>();
+            format!(
+                "<Rights><setForNewObjects>true</setForNewObjects><setForAttributesByDefault>false</setForAttributesByDefault>
+                 <independentRightsOfChildObjects>false</independentRightsOfChildObjects>{main_objects}
+                 <object><name>Catalog.Owned</name>
+                   <right><name>Read</name><value>true</value><restrictionByCondition>
+                     <condition>#Scope</condition><field>Scope</field>
+                   </restrictionByCondition></right>
+                   <right><name>Update</name><value>false</value></right>
+                 </object><restrictionTemplate><name>Scope</name><condition>TRUE</condition></restrictionTemplate></Rights>"
+            )
+        };
+        assert!(pack_role_rights_blob_base_free(role(43).as_bytes(), &source).is_err());
+        source.set_external_references(HashMap::new(), objects.clone());
+        for count in [43, 45, 43] {
+            let xml = role(count);
+            let written = write_role_rights(xml.as_bytes(), source.role_rights_source())?;
+            let blob = crate::module_blob::deflate_raw(&written.plain)?;
+            let text = String::from_utf8(inflate_raw(&blob)?)?;
+            for index in [43, 44, 45] {
+                let id = &objects[&format!("Document.Main{index}")];
+                assert_eq!(text.contains(&format!("{{1,{id},0,3}}")), index <= count);
+            }
+            let readback = crate::mssql_dump::role_rights_xml_from_blob(
+                &blob,
+                &written.object_refs,
+                &written.field_refs,
+            )
+            .unwrap();
+            assert_eq!(
+                parse_rights_xml(readback.as_bytes())?.objects.len(),
+                count + 1
+            );
+            let got = parse_rights_xml(readback.as_bytes())?;
+            let want = parse_rights_xml(xml.as_bytes())?;
+            assert_eq!(got.templates, want.templates);
+            assert_eq!(
+                got.objects
+                    .iter()
+                    .find(|object| object.name == "Catalog.Owned"),
+                want.objects
+                    .iter()
+                    .find(|object| object.name == "Catalog.Owned")
+            );
+            pack_role_rights_blob_base_free(xml.as_bytes(), &source)?;
+        }
+        assert!(pack_role_rights_blob_base_free(role(46).as_bytes(), &source).is_err());
+        Ok(())
     }
 
     #[test]
@@ -108,14 +218,23 @@ mod tests {
         ] {
             assert!(source_input_matches(source.as_bytes(), native.as_bytes(), &Fixed).is_err());
         }
-        let empty_owned = native.replace(
-            "</Rights>",
-            "<object><name>Catalog.B</name></object></Rights>",
-        );
+        // A row cannot store an empty object. A nonempty owned entry,
+        // including an explicit denial, must survive the projection.
+        let with_owned = |rights: &str| {
+            native.replace(
+                "</Rights>",
+                &format!("<object><name>Catalog.A.Attribute.B</name>{rights}</object></Rights>"),
+            )
+        };
         assert!(
-            !source_input_matches(empty_owned.as_bytes(), native.as_bytes(), &Fixed)
-                .unwrap_or(false)
+            source_input_matches(with_owned("").as_bytes(), native.as_bytes(), &Fixed).unwrap()
         );
+        for value in [false, true] {
+            let owned = with_owned(&format!(
+                "<right><name>View</name><value>{value}</value></right>"
+            ));
+            assert!(!source_input_matches(owned.as_bytes(), native.as_bytes(), &Fixed).unwrap());
+        }
     }
 
     #[test]

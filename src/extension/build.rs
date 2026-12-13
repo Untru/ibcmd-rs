@@ -374,6 +374,23 @@ pub(crate) fn compile_descriptor_with_reference(
                 merge_uncontrolled_properties(&mut element, &ref_element)?;
             }
         }
+        if kind == "CommonForm"
+            && element.path(&["Properties", "FormType"]).is_none()
+            && let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(xml)?
+            && let Some(form_type) = context.source.external_common_form_type(&main_uuid)
+        {
+            element
+                .children
+                .iter_mut()
+                .find(|field| field.name == "Properties")
+                .context("CommonForm Properties")?
+                .children
+                .push(Element {
+                    name: "FormType".into(),
+                    text: form_type.into(),
+                    ..Default::default()
+                });
+        }
         let mut synthesized = fill_uncontrolled(&mut element);
         if kind == "Language" && element.path(&["Properties", "LanguageCode"]).is_none() {
             element
@@ -1083,6 +1100,8 @@ pub(crate) fn verify_source(
                     && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
                         expected, actual,
                     ))
+                    || (n.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::dcs_template_source_equivalent(expected, actual))
                     || (n.ends_with("/Ext/Form.xml")
                         && form_source_roundtrip_matches(root, n, expected, actual, descriptors)
                             .unwrap_or(false))

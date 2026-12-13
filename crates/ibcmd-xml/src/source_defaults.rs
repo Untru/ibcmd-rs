@@ -24,6 +24,9 @@ pub use adopted_form_row_pictures::{
 mod form_choice_lists;
 mod inherited_form_bindings;
 pub use form_choice_lists::project_choice_list_readback;
+mod extension_forms;
+mod extension_readback;
+pub use extension_forms::{extension_form_equal, extension_form_with_active_equal};
 mod spreadsheet_readback;
 mod structural_forms;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;
@@ -34,6 +37,7 @@ pub use adopted_form_commands::{
 pub use adopted_form_data_paths::project_inherited_form_dynamic_list_paths;
 pub use adopted_form_layout::project_inherited_form_layout;
 pub use adopted_form_titles::project_inherited_base_form_titles;
+pub use extension_readback::extension_readback_equal;
 pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{project_form_bound_write_events, project_form_structural_readback};
 
@@ -153,8 +157,7 @@ fn normalized(
     edition: &str,
     body: bool,
     descriptor_form: bool,
-    parent: &str,
-    depth: usize,
+    (parent, depth, adopted_form): (&str, usize, bool),
 ) -> XmlElement {
     let mut children = expected
         .children()
@@ -166,8 +169,7 @@ fn normalized(
                 edition,
                 body,
                 descriptor_form,
-                expected.name().raw(),
-                depth + 1,
+                (expected.name().raw(), depth + 1, adopted_form),
             )),
             _ => n.clone(),
         })
@@ -200,6 +202,25 @@ fn normalized(
             "UseInInterfaceCompatibilityMode",
             ibcmd_schema::external_named::FORM_INTERFACE_COMPATIBILITY_DEFAULT,
         );
+    }
+    // In an adopted 2.21 form with a snapshot, the ordinary handler block
+    // reads back with code 0 spelled as Before. The handler and event order
+    // still participate in the complete comparison.
+    if edition == "2.21"
+        && adopted_form
+        && matches!(
+            (parent, expected.name().raw()),
+            ("Events", "Event") | ("Command", "Action")
+        )
+        && attr(expected, "callType").is_none()
+        && actual.and_then(|node| attr(node, "callType")) == Some("Before")
+    {
+        let mut attributes = expected.attributes().to_vec();
+        attributes.push(Attribute::ordinary(
+            QName::new("callType").expect("static XML name"),
+            "Before".to_owned(),
+        ));
+        return XmlElement::with_parts(expected.name().clone(), attributes, children);
     }
     expected.with_children(children)
 }
@@ -238,8 +259,11 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         edition,
         body,
         descriptor_form,
-        "",
-        0,
+        (
+            "",
+            0,
+            body && elements(root).any(|child| child.name().raw() == "BaseForm"),
+        ),
     );
     documents_equal(&expected.with_root(completed), &actual)
 }
@@ -247,6 +271,42 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
+}
+
+#[cfg(test)]
+#[test]
+fn adopted_form_with_snapshot_admits_only_default_before_call_types() {
+    let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+        <Events><Event name="OnCreateAtServer">Create</Event></Events>
+        <Commands><Command name="Own"><Action>ExecuteOwn</Action></Command></Commands>
+        <BaseForm version="2.21"><Events><Event name="OnOpen">Open</Event></Events>
+        <Commands><Command name="Run"><Action>Execute</Action></Command></Commands></BaseForm>
+        </Form>"#;
+    let exported = source
+        .replace("<Event ", "<Event callType=\"Before\" ")
+        .replace("<Action>", "<Action callType=\"Before\">");
+    assert!(form_source_input_equal(
+        source.as_bytes(),
+        exported.as_bytes()
+    ));
+    assert!(!form_source_input_equal(
+        source.as_bytes(),
+        exported.replace("Before", "After").as_bytes(),
+    ));
+    assert!(!form_source_input_equal(
+        source.as_bytes(),
+        exported
+            .replace(">Execute<", ">DifferentHandler<")
+            .as_bytes(),
+    ));
+    let without_snapshot = |text: &str| {
+        text.replace("<BaseForm version=\"2.21\">", "")
+            .replace("</BaseForm>", "")
+    };
+    assert!(!form_source_input_equal(
+        without_snapshot(source).as_bytes(),
+        without_snapshot(&exported).as_bytes(),
+    ));
 }
 /// Metadata descriptor equivalence; the 2.21 Form compatibility mode is the
 /// only completed property. Opaque XML resources never use this comparison.

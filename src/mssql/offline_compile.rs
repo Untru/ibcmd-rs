@@ -791,6 +791,144 @@ use ibcmd_form_writer::adopted_form;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn offline_extension_update_compiles_adopted_form_role_and_schema_together()
+    -> anyhow::Result<()> {
+        const CHILD: &str = "IBCMD_TEST_ADOPTED_FORM_WITHOUT_BODY_CHILD";
+        // The offline compiler installs a process-wide Config snapshot.
+        let Some(case) = std::env::var_os(CHILD) else {
+            const TEST: &str = concat!(
+                module_path!(),
+                "::offline_extension_update_compiles_adopted_form_role_and_schema_together"
+            );
+            for case in ["new-descriptor", "existing-descriptor"] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        TEST.trim_start_matches("ibcmd_rs::"),
+                        "--nocapture",
+                    ])
+                    .env(CHILD, case)
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                anyhow::ensure!(
+                    output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{case}: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return Ok(());
+        };
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-adopted-form-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let form = root.join("CommonForms/Report/Ext/Form.xml");
+        std::fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = root.join("CommonForms/Report.xml");
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let main_id = "aaaaaaaa-0000-4000-8000-000000000002";
+        let role_id = "aaaaaaaa-0000-4000-8000-000000000003";
+        let template_id = "aaaaaaaa-0000-4000-8000-000000000004";
+        let metadata = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21">
+              <CommonForm uuid="{id}"><Properties><Name>Report</Name><ObjectBelonging>Adopted</ObjectBelonging>
+                <ExtendedConfigurationObject>{main_id}</ExtendedConfigurationObject>
+              </Properties></CommonForm></MetaDataObject>"#
+        );
+        std::fs::write(&descriptor, &metadata)?;
+        std::fs::write(
+            root.join("Configuration.xml"),
+            include_bytes!(
+                "../../tests/fixtures/native-evidence/extension-empty/native-8.5.1/Configuration.xml"
+            ),
+        )?;
+        let main = crate::mssql_dump::extension::ResolvedIndexes {
+            common_form_types: std::collections::BTreeMap::from([(
+                main_id.to_owned(),
+                crate::mssql_dump::DeclaredFormType::Managed,
+            )]),
+            object_refs: std::collections::BTreeMap::from([(
+                "aaaaaaaa-0000-4000-8000-000000000005".to_owned(),
+                "Document.External".to_owned(),
+            )]),
+            ..Default::default()
+        };
+        let mut base = std::collections::HashMap::from([("configinfo".to_owned(), Vec::new())]);
+        if case == "existing-descriptor" {
+            let mut context = crate::metadata_model::DescriptorContext::new(&root, "2.21")?;
+            crate::extension::base_context::install_descriptor(&mut context, &main)?;
+            base.insert(
+                id.to_owned(),
+                crate::extension::build::compile_descriptor(
+                    "CommonForm",
+                    &descriptor,
+                    metadata.as_bytes(),
+                    &context,
+                )?,
+            );
+        }
+        std::fs::write(
+            &form,
+            br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+                <AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/>
+                <BaseForm version="2.21"><AutoCommandBar name="InheritedBar" id="-1"/><Attributes/></BaseForm>
+            </Form>"#,
+        )?;
+        let template = crate::module_blob::decode_base64_mime(include_str!(
+            "../../tests/fixtures/native-evidence/8.3.27.2214/dcs-typeid-reference/native-template.xml.b64"
+        )).expect("the schema fixture is valid base64");
+        let renamed = String::from_utf8(template)?.replace("d5p1", "d19p1");
+        for (kind, name, uuid, folder, properties, body, bytes) in [
+            (
+                "Role", "Access", role_id, "Roles", "", "Rights.xml",
+                b"<Rights><object><name>Document.External</name><right><name>Read</name><value>true</value></right></object></Rights>".as_slice(),
+            ),
+            (
+                "CommonTemplate", "ReportSchema", template_id, "CommonTemplates",
+                "<TemplateType>DataCompositionSchema</TemplateType>", "Template.xml", renamed.as_bytes(),
+            ),
+        ] {
+            let parent = root.join(folder);
+            let ext = parent.join(name).join("Ext");
+            std::fs::create_dir_all(&ext)?;
+            std::fs::write(parent.join(format!("{name}.xml")), format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><{kind} uuid="{uuid}"><Properties><Name>{name}</Name>{properties}</Properties></{kind}></MetaDataObject>"#,
+            ))?;
+            std::fs::write(ext.join(body), bytes)?;
+        }
+        let compiled = super::compile_source_rows_offline_with_base(
+            &root,
+            base,
+            &[
+                "CommonForms/Report",
+                "Roles/Access",
+                "CommonTemplates/ReportSchema",
+            ]
+            .map(str::to_owned),
+            &[],
+            Some(&main),
+        )?;
+        assert!(compiled.rows.iter().any(|(key, _)| key == id));
+        let body_key = format!("{id}.0");
+        let (_, packed) = compiled
+            .rows
+            .iter()
+            .find(|(key, _)| key == &body_key)
+            .expect("the update must stage the authored CommonForm body");
+        let parsed = crate::module_blob::parse_form_body_blob(packed)?;
+        assert_eq!(parsed.trailing[5].trim(), "1");
+        assert!(parsed.trailing[6].contains("InheritedBar"));
+        for uuid in [role_id, template_id] {
+            assert!(
+                compiled
+                    .rows
+                    .iter()
+                    .any(|(key, _)| key == &format!("{uuid}.0"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn noncanonical_events_containers_cannot_silently_compile_before() {
         let metadata =
             b"<MetaDataObject><ObjectBelonging>Adopted</ObjectBelonging></MetaDataObject>";

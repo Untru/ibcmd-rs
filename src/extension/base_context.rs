@@ -41,6 +41,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     let index = &context.index;
     let mut type_index = BTreeMap::new();
     let mut object_refs = BTreeMap::new();
+    let mut role_field_refs = BTreeMap::new();
     for generated in index.generated_types.values() {
         insert(
             &mut type_index,
@@ -57,13 +58,40 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     }
     for (name, id) in &index.children {
         insert(&mut object_refs, id, name.clone())?;
+        let mut parts = name.rsplit('.');
+        if let (
+            Some(field),
+            Some(
+                "Attribute"
+                | "Dimension"
+                | "Resource"
+                | "AccountingFlag"
+                | "ExtDimensionAccountingFlag"
+                | "AddressingAttribute",
+            ),
+        ) = (parts.next(), parts.next())
+        {
+            insert(&mut role_field_refs, id, field.to_owned())?;
+        }
     }
     let mut form_sources = BTreeMap::new();
+    let mut common_form_types = BTreeMap::new();
     for entry in index
         .objects
         .values()
         .filter(|entry| matches!(entry.kind.as_str(), "Form" | "CommonForm"))
     {
+        if entry.kind == "CommonForm" {
+            let descriptor = MetadataXml::parse(&std::fs::read(&entry.path)?)?;
+            let form_type = descriptor.object()?.path(&["Properties", "FormType"]);
+            if let Some(form_type) = form_type.and_then(|field| match field.text.as_str() {
+                "Managed" => Some(crate::mssql_dump::DeclaredFormType::Managed),
+                "Ordinary" => Some(crate::mssql_dump::DeclaredFormType::Ordinary),
+                _ => None,
+            }) {
+                common_form_types.insert(entry.uuid.to_ascii_lowercase(), form_type);
+            }
+        }
         let path = entry.path.with_extension("").join("Ext/Form.xml");
         let form = match std::fs::canonicalize(&path) {
             Ok(form) => form,
@@ -152,7 +180,9 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     Ok(ResolvedIndexes {
         type_index,
         object_refs,
+        role_field_refs,
         form_sources,
+        common_form_types,
         main_source_root: Some(root),
         catalog_fields,
         constant_type_patterns,
@@ -247,6 +277,12 @@ pub(crate) fn install_source(
     install(&mut lookup, base)?;
     source.set_external_references(lookup.external_types, lookup.external_objects);
     source.set_external_form_sources(base.form_sources.clone());
+    source.set_external_common_form_types(
+        base.common_form_types
+            .iter()
+            .map(|(key, kind)| (key.clone(), kind.xml_name()))
+            .collect(),
+    );
     if let Some(root) = &base.main_source_root {
         source.set_external_metadata_source(root.clone());
     }
@@ -265,6 +301,12 @@ pub(crate) fn install_descriptor(
     context
         .source
         .set_external_form_sources(base.form_sources.clone());
+    context.source.set_external_common_form_types(
+        base.common_form_types
+            .iter()
+            .map(|(key, kind)| (key.clone(), kind.xml_name()))
+            .collect(),
+    );
     if let Some(root) = &base.main_source_root {
         context.source.set_external_metadata_source(root.clone());
     }
