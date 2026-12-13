@@ -98,15 +98,24 @@ fn xml_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn full_configuration_archive() -> Vec<u8> {
+fn configuration_archive(complete: bool) -> Vec<u8> {
     let uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let zero = "00000000-0000-0000-0000-000000000000";
-    let configuration = format!(
+    let configuration = if complete {
+        crate::cf_ordinary_empty_families::configuration_record(
+            uuid,
+            "OfflineDemo",
+            "",
+            Default::default(),
+        )
+    } else {
+        format!(
         "{{2,{{{uuid}}},{{3,{{1,0,{uuid}}},\"OfflineDemo\",{{1,\"en\",\"Offline demo\"}},\"\",0,0,{zero},0}}}}"
-    );
+        ).into_bytes()
+    };
     let packed = encode_payload(
         PayloadEncoding::RawDeflate,
-        configuration.as_bytes(),
+        &configuration,
         ResourceLimits::default(),
     )
     .unwrap();
@@ -159,11 +168,24 @@ fn clean_room_cf_exports_known_families_with_an_empty_path() {
 }
 
 #[test]
+fn header_only_configuration_is_opaque_instead_of_a_published_stub() {
+    let temp = TempDirectory::new();
+    let input = temp.path().join("configuration.cf");
+    let out = temp.path().join("source");
+    fs::write(&input, configuration_archive(false)).unwrap();
+    let run = crate::common::export(&input, &out);
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert!(run.status.success());
+    assert_eq!(report["export"]["storage"]["opaque"], 1);
+    assert!(!out.join("Configuration.xml").exists());
+}
+
+#[test]
 fn complete_configuration_record_exports_through_the_same_family_decoder() {
     let temp = TempDirectory::new();
     let input = temp.path().join("configuration.cf");
     let output_dir = temp.path().join("source");
-    fs::write(&input, full_configuration_archive()).unwrap();
+    fs::write(&input, configuration_archive(true)).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["cf", "export"])

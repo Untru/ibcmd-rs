@@ -24,6 +24,7 @@ use crate::metadata_model::export::{
     Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string, xml_text,
 };
 use crate::metadata_model::xml::Element;
+use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
 
 /// The row taken apart: its identity, the seven sections' contained objects
 /// and slots, and the properties tuple.
@@ -78,6 +79,10 @@ pub fn configuration_module_group(row: &Brace, configuration: &str) -> Result<St
 }
 
 fn read_row(row: &Brace) -> Result<RootRow<'_>> {
+    read_descriptor(row, false)
+}
+
+fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<'_>> {
     let items = list(row)?;
     if atom(item(items, 0)?)? != "2" {
         bail!("the Configuration row does not open with 2");
@@ -193,6 +198,9 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
     }
     let tuple = tuple.ok_or_else(|| anyhow!("the Configuration row has no properties"))?;
     let shape = match (atom(item(tuple, 0)?)?, tuple.len()) {
+        (tag, len) if export && ConfigurationRecordLayout::export_prefix(tag, len).is_some() => {
+            ConfigurationShape::V68
+        }
         ("67", 60) => ConfigurationShape::V67,
         ("68", 61) => ConfigurationShape::V68,
         ("76", 77) => ConfigurationShape::V76,
@@ -671,7 +679,7 @@ pub fn configuration_version_and_comment(row: &Brace) -> Result<(String, String)
 /// lists are named by their own rows; `top_level_objects` says which rows
 /// those are.
 pub(crate) fn names(row: &Brace) -> Result<ObjectNames> {
-    let row = read_row(row)?;
+    let row = read_descriptor(row, true)?;
     Ok(ObjectNames {
         type_definition: None,
         uuid: row.uuid,
@@ -822,8 +830,9 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
 
 /// Decodes the Configuration row into its `<Configuration>` element.
 pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let parsed = read_row(row)?;
-    let t = parsed.tuple;
+    let parsed = read_descriptor(row, true)?;
+    let promoted = super::complete_export_prefix(parsed.tuple)?;
+    let t = promoted.as_deref().unwrap_or(parsed.tuple);
     let shape = parsed.shape;
     let xml_2_21 = context.is_xml_2_21();
     // The platform the tree is written for reads the tuple shapes up to the
@@ -884,42 +893,32 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // The header, keyed by the module group, was checked by read_row.
     let head = &parsed.properties_header;
 
-    // Compatibility: fields 26 and 43 hold the same value in every row
-    // `root.rs` writes and in every corpus; the 60-field shape is read at 43,
-    // the others at 26.
-    //
-    // The one row that differs is the one a native import stages for an older
-    // configuration: it is rewritten to the shape the platform writes, with the
-    // configuration's own compatibility in field 26 and the platform's edition
-    // in field 43 (80324 and 80327 in the stage of the БСП demo, twice). The
-    // platform prints field 26 as `CompatibilityMode` and field 43 as
-    // `ConfigurationExtensionCompatibilityMode`.
+    // A V68 row can retain an independently requested extension mode.
+    // In all three split cases in external/config_compat the platform
+    // prints the configuration's own mode and the reading edition.
     let compat_26 = stored_compatibility(t)?;
     let compat_43 = packed(t, 43)?;
-    let staged = compat_43 > compat_26
-        && shape == own_shape
-        && matches!(shape, ConfigurationShape::V68 | ConfigurationShape::V76);
-    if compat_26 != compat_43 && !staged {
-        bail!(
-            "Configuration fields 26 and 43 hold {compat_26} and {compat_43}; no corpus shows which one the platform prints"
-        );
+    if compat_26 != compat_43
+        && shape != ConfigurationShape::V68
+        && !(shape == ConfigurationShape::V76 && shape == own_shape && compat_43 > compat_26)
+    {
+        bail!("unexpected split compatibility {compat_26}/{compat_43} for {shape:?}");
     }
-    if compat_26.max(compat_43) > platform.compatibility_packed() {
+    // A V68 configuration staged by 8.5.1 for 8.3.27 retains the
+    // writer's extension mode. The complete native 2.20 root projects
+    // that mode to the reader's edition (corpus-group-behavior-combinations).
+    let retained_extension = promoted.is_none()
+        && shape == ConfigurationShape::V68
+        && (compat_26, compat_43) == (80327, 80501)
+        && compat_26 == platform.compatibility_packed();
+    if compat_26.max(compat_43) > platform.compatibility_packed() && !retained_extension {
         bail!(
             "compatibility {} is newer than the platform the tree is written for ({platform})",
             compat_26.max(compat_43)
         );
     }
     let compatibility = version_text(compat_26);
-    // The extension compatibility the platform prints: its own edition for
-    // ordinary V67/V68/V76 configurations (matching native 8.3.27.2214 and
-    // 8.5.1.1529), preserving field 43 on staged split-compatibility rows.
-    let extension_compatibility =
-        if staged && shape == own_shape && shape == ConfigurationShape::V68 {
-            version_text(compat_43)
-        } else {
-            platform.compatibility_mode()
-        };
+    let extension_compatibility = platform.compatibility_mode();
 
     // Default roles (field 39; field 12 keeps the first of them) and
     // Configuration <Content> (field 27). Both store design-time reference lists.
@@ -1609,6 +1608,55 @@ mod tests {
             "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
+        // The V68 row in corpus-group-behavior-combinations retains the
+        // extension mode of the 8.5 writer. The 8.3 reader still prints its
+        // own edition. Changing the configuration mode is not equivalent.
+        let (prefix, suffix) = text.rsplit_once("80327").unwrap();
+        let retained = format!("{prefix}80501{suffix}");
+        assert_eq!(
+            export_descriptor("Configuration", retained.as_bytes(), &context).unwrap(),
+            xml
+        );
+        for invalid in [
+            format!("{prefix}80502{suffix}"),
+            text.replacen("80327", "80501", 1),
+        ] {
+            assert!(export_descriptor("Configuration", invalid.as_bytes(), &context).is_err());
+        }
+        // A shortened V66 tuple is promoted only for reading its defaults.
+        // It cannot use the physical V68 exception for a newer writer.
+        let mut old = parse_row(&row).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        let tuple = old.as_list_mut().unwrap()[3 + index].as_list_mut().unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        tuple.truncate(59);
+        tuple[0] = Brace::num(66);
+        let index = ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::FUNCTIONALITY_TABLE_SLOT;
+        let used = std::collections::BTreeSet::from([0, 25]);
+        let permissions = super::super::permissions_of(&used);
+        tuple[40] = super::super::permission_table(&permissions);
+        tuple[51] =
+            super::super::permission_flags(&permissions, &std::collections::BTreeMap::new());
+        tuple[index] = super::super::functionality_table(&used, ConfigurationShape::V68, &[]);
+        let functions = tuple[index].as_list_mut().unwrap();
+        functions.truncate(35);
+        functions[0] = Brace::num(1);
+        functions[1] = Brace::num(33);
+        functions.push(Brace::num(0));
+        let old_bytes = crate::metadata_model::brace::serialize_row(&old);
+        let older_xml = export_descriptor("Configuration", &old_bytes, &context).unwrap();
+        assert!(older_xml.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+        let old_text = String::from_utf8(old_bytes).unwrap();
+        let (before, after) = old_text.rsplit_once("80327").unwrap();
+        let bad = format!("{before}80501{after}");
+        let error = export_descriptor("Configuration", bad.as_bytes(), &context).unwrap_err();
+        assert!(format!("{error:#}").contains("newer than"), "{error:#}");
         // A non-staged V68 row storing an older compatibility in both fields 26
         // and 43 still prints the reading platform's edition for
         // ConfigurationExtensionCompatibilityMode (matching native 8.3.27.2214).

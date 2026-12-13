@@ -331,6 +331,9 @@ pub fn standard_markers(kind: &str) -> Option<Codes> {
 pub fn line_number_marker(kind: &str) -> i64 {
     match kind {
         "Report" | "DataProcessor" => -3,
+        ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_KIND => {
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_LINE_NUMBER
+        }
         "ChartOfCalculationTypes" => -100,
         _ => -10,
     }
@@ -709,25 +712,31 @@ static CHART_OF_ACCOUNTS: Layout = Layout {
     ],
     collections: &[
         (
-            "0df30176-6865-4787-9fc8-609eb144174f",
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_COMMANDS,
             Coll::Commands(CommandWrapper::Owner),
         ),
         (TEMPLATES, Coll::Templates),
-        ("4c7fec95-d1bd-4508-8a01-f1db090d9af8", Coll::Empty),
-        ("5372e285-03db-4f8c-8565-fe56f1aea40e", Coll::Forms),
         (
-            "6e65cbf5-daa8-4d8d-bef8-59723f4e5777",
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_SECTIONS,
+            sections(TsWrapper::Bare(0), TsWrapper::Length(1)),
+        ),
+        (
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_FORMS,
+            Coll::Forms,
+        ),
+        (
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_ATTRIBUTES,
             attributes(AttributeWrapper::Plain(2), AttributeWrapper::PlainModern(3)),
         ),
         (
-            "78bd1243-c4df-46c3-8138-e147465cb9a4",
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_FLAGS,
             Coll::Children(
                 "AccountingFlag",
                 versioned(AttributeWrapper::Flag(6), AttributeWrapper::Flag(6)),
             ),
         ),
         (
-            "c70ca527-5042-4cad-a315-dcb4007e32a3",
+            ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_EXT_DIMENSION_FLAGS,
             Coll::Children(
                 "ExtDimensionAccountingFlag",
                 versioned(AttributeWrapper::Flag(6), AttributeWrapper::Flag(6)),
