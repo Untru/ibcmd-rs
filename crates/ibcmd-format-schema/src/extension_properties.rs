@@ -337,7 +337,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("MainDataCompositionSchema"),
         ),
         rule(
-            &["CommonModule"],
+            &["CommonModule", "HTTPService", "WebService"],
             "d5963243-262e-4398-b4d7-fb16d06484f6",
             Block("Module"),
         ),

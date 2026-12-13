@@ -712,6 +712,32 @@ mod tests {
     const EXTENDED_OBJECT: (&str, u8) = ("9595ddd6-e72c-47ad-a156-672db811628c", 2);
 
     #[test]
+    fn adopted_service_modules_get_a_state_and_keep_their_mapping() {
+        const MODULE: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
+        for kind in ["HTTPService", "WebService"] {
+            let id = "81390000-0000-4000-8000-000000000003";
+            let xml = format!(
+                "<MetaDataObject>\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Service</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            );
+            let plain = header(id, &[EXTENDED_OBJECT]);
+            let before = project_object_xml(&xml, &context(plain)).unwrap();
+            assert!(!before.contains("<xr:Property>Module</xr:Property>"));
+            let adopted = header(id, &[EXTENDED_OBJECT, (MODULE, STATE_EXTENDED)]);
+            let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+            assert!(projected.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(projected.contains("<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>"));
+            assert!(projected.contains(
+                "<xr:Property>Module</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>"
+            ));
+            assert_eq!(
+                super::super::properties::guid_for(kind, "Module"),
+                Some(MODULE)
+            );
+        }
+        assert_eq!(meaning("Catalog", MODULE), None);
+    }
+
+    #[test]
     fn base_mapping_is_retained_but_only_controlled_mappings_are_printed() {
         for kind in ["Catalog", "Document", "Enum", "CommonModule"] {
             let id = "81390000-0000-4000-8000-000000000003";
