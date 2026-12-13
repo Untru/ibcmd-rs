@@ -36,3 +36,11 @@ identities are renewed. No content or physical schema change is implied.
 - **WHEN** the stage lacks a service, changes a non-service identity,
   adds unrelated data or changes physical attributes
 - **THEN** the service refresh route refuses before publication
+
+### Requirement: Typed validation of retained bodies
+A full identical reimport SHALL keep the ordinary descriptor, body and
+template version checks even when all stored bytes are equal.
+
+#### Scenario: Retained scalar template is damaged
+- **WHEN** both active and staged copies carry the same invalid template
+- **THEN** apply refuses without changing the database, backup or stage

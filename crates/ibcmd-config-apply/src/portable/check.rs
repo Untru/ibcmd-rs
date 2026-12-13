@@ -512,14 +512,11 @@ impl RowProvider for Provider<'_, '_> {
     }
 }
 
-/// Raw equality covers the stage. Bind the shared active version and its
-/// descriptor to the actual target dialect before promoting its clocks.
-pub(super) fn check_identical_profile(
-    source: &ConfigurationSnapshot,
-    profile: BootstrapProfile,
-) -> Result<()> {
-    let active = Rows::new(&source.active)?;
-    inventory(&active, None, &active.versions()?, Some(profile))
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum OrdinaryStage {
+    Change,
+    IdenticalReimport,
+    SqlModuleOrRefresh,
 }
 
 fn checked_inputs(
@@ -527,6 +524,22 @@ fn checked_inputs(
     staged: &Rows<'_>,
     profile: BootstrapProfile,
     file_role_rights: Option<&str>,
+) -> Result<Inputs> {
+    checked_stage(
+        old,
+        staged,
+        profile,
+        file_role_rights,
+        OrdinaryStage::Change,
+    )
+}
+
+fn checked_stage(
+    old: &Rows<'_>,
+    staged: &Rows<'_>,
+    profile: BootstrapProfile,
+    file_role_rights: Option<&str>,
+    mode: OrdinaryStage,
 ) -> Result<Inputs> {
     let old_versions = old.versions()?;
     let new_versions = staged.versions()?;
@@ -537,7 +550,8 @@ fn checked_inputs(
     ensure!(
         !active_generation.is_nil()
             && !staged_generation.is_nil()
-            && active_generation != staged_generation,
+            && (active_generation == staged_generation)
+                == (mode == OrdinaryStage::IdenticalReimport),
         "ordinary module generation is nil or reuses the active generation"
     );
     let members = |versions: &ConfigurationVersions| {
@@ -1012,11 +1026,11 @@ pub(super) fn check_change(
     profile: BootstrapProfile,
     file_help: bool,
     file_role_rights: Option<&str>,
-    allow_service_refresh: bool,
+    mode: OrdinaryStage,
 ) -> Result<Vec<ServiceRow>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
-    let mut inputs = checked_inputs(&old, &staged, profile, file_role_rights)?;
+    let mut inputs = checked_stage(&old, &staged, profile, file_role_rights, mode)?;
     let removed_rights = if let Some(body) = file_role_rights {
         validate_file_role_rights(&old, &staged, &mut inputs, body)?
     } else {
@@ -1054,7 +1068,8 @@ pub(super) fn check_change(
     ensure!(
         !changed.is_empty()
             || removed_rights
-            || (allow_service_refresh && exact_service_refresh(&old, &staged)?),
+            || mode == OrdinaryStage::IdenticalReimport
+            || (mode == OrdinaryStage::SqlModuleOrRefresh && exact_service_refresh(&old, &staged)?),
         "existing module publication has no changed ordinary module body or admitted scalar template"
     );
     if let Some(body) = file_role_rights {

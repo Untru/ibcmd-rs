@@ -246,7 +246,6 @@ pub fn plan_change(
                 && context.retained_template_omission.is_none(),
             "identical reimport cannot carry a separate publication plan"
         );
-        super::check::check_identical_profile(source, context.profile)?;
     }
     let enum_order = match context.enum_order {
         EnumOrderBackend::File if context.structural.is_some() => {
@@ -267,8 +266,7 @@ pub fn plan_change(
             .name_allocation(context.profile)?;
     }
     let mut help = Vec::new();
-    let mut structural = if identical
-        || enum_order.is_some()
+    let mut structural = if enum_order.is_some()
         || context.has_eds_field()
         || context.file_report_schema.is_some()
         || context.retained_template_omission.is_some()
@@ -283,12 +281,20 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
+        use super::check::OrdinaryStage;
+        let mode = if identical {
+            OrdinaryStage::IdenticalReimport
+        } else if context.mssql_service_refresh && matches!(now, StoredTimestamp::SqlServer(_)) {
+            OrdinaryStage::SqlModuleOrRefresh
+        } else {
+            OrdinaryStage::Change
+        };
         help = check_change(
             source,
             context.profile,
             matches!(now, StoredTimestamp::File(_)) && context.file_role_rights.is_none(),
             context.file_role_rights.as_deref(),
-            context.mssql_service_refresh && matches!(now, StoredTimestamp::SqlServer(_)),
+            mode,
         )?;
         None
     };
