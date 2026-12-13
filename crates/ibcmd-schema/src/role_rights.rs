@@ -9,6 +9,14 @@ pub const SOURCE_SCHEMA_INSTANCE_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XML
 pub const SOURCE_ROOT: &[u8] = b"Rights";
 pub const SOURCE_TYPE_ATTRIBUTE: &[u8] = b"type";
 pub const SOURCE_VERSION_ATTRIBUTE: &[u8] = b"version";
+pub const ADOPTED_OBJECT_MARKER: &str = "3";
+pub const DECLARED_FIELD_MARKER: &str = "0";
+pub const PLAIN_OBJECT_REFERENCE: &str = "0";
+pub const OWN_FIELD_REFERENCE_MARKER: &str = "1";
+
+pub fn is_standard_member_kind(kind: &str) -> bool {
+    matches!(kind, "StandardAttribute" | "StandardTabularSection")
+}
 
 pub fn source_version_supported(version: &str) -> bool {
     matches!(version, "2.20" | "2.21")

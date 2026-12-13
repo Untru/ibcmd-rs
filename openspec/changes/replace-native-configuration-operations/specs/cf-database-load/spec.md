@@ -13,8 +13,8 @@ The database staging boundary SHALL convert a complete measured ordinary
 CF versions envelope into the strict complete database inventory. Counted
 row identities and the archive generation SHALL be retained; missing
 embedded root/version identities SHALL use the measured zero identity,
-the versions identity SHALL be fresh, and the measured two unconsumed
-serialized pairs SHALL receive zero identities. Every other packed archive
+the versions identity SHALL be fresh, and the uncounted suffix of a
+recognized native prefix SHALL receive zero identities. Every other packed archive
 row SHALL remain unchanged. An archived removal list SHALL be discarded in
 favor of the list for the actual destination. Unknown or incomplete formats,
 invalid row ownership, inconsistent counts, duplicate names, unreadable
@@ -39,6 +39,19 @@ inventory and service owner proof.
 - **THEN** the two unconsumed serialized rows receive zero identities and
   the packed row content stays unchanged
 - **AND** the generated database map has its precise complete pair count
+
+#### Scenario: One uncounted primary body in a complete descriptor inventory
+
+- **GIVEN** a native CF with the generation first, sorted canonical UUID
+  descriptors and optional immediately following primary bodies, distinct
+  nonzero version identities and no embedded service identities
+- **AND** the last pair is the sole uncounted pair and belongs to the
+  immediately preceding descriptor
+- **WHEN** physical inventory validation succeeds before database load
+- **THEN** the trailing body receives a zero version identity, while the
+  counted identities and all ordinary packed rows are preserved
+- **AND** an orphan body, unknown suffix, uncounted descriptor, duplicate
+  identity or incomplete inventory still prevents publication
 
 #### Scenario: Valid large or highly compressed source
 

@@ -109,6 +109,7 @@ mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;
 pub(crate) mod empty_stage;
 pub mod files_stage;
+mod form_representation;
 pub(crate) mod offline_compile;
 mod override_stage;
 mod patch_refusal;
@@ -5866,7 +5867,7 @@ fn prepare_metadata_kind_body_rows(
             prepare_exchange_plan_content_body_row(sql, database, xml_path, properties, source)
         }
         "Form" | "CommonForm" => {
-            prepare_form_body_row(sql, database, xml_path, properties, source, axes)
+            prepare_form_body_row(sql, database, xml_path, xml, properties, source, axes)
         }
         "Role" => prepare_role_rights_body_row(sql, database, xml_path, properties, source, axes),
         _ => Ok(Vec::new()),
@@ -7117,30 +7118,42 @@ fn prepare_form_body_row(
     sql: &SqlExec,
     database: &str,
     xml_path: &Path,
+    descriptor: &[u8],
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
-    let has_form_layout = source_listing::exists(&form_path)
-        || source.is_some_and(|source| source.has_preloaded_input(&form_path));
-    if !has_form_layout && !source_listing::exists(&module_path) {
-        // An ordinary form's body is `Ext/Form.bin`, the stored row
-        // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
-        let ordinary = form_path.with_extension("bin");
-        if source_listing::is_file(&ordinary) {
-            let bytes = read_stage_source(source, &ordinary)
-                .with_context(|| format!("failed to read {}", ordinary.display()))?;
-            let blob = crate::module_blob::deflate_raw(&bytes)?;
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id: format!("{}.0", properties.uuid),
-                path: ordinary,
-                blob_sha256: hex_sha256(&blob),
-                blob,
-            }]);
-        }
+    let ordinary = form_path.with_extension("bin");
+    let preloaded = |path: &Path| source.is_some_and(|ctx| ctx.has_preloaded_input(path));
+    let has_form_layout = source_listing::exists(&form_path) || preloaded(&form_path);
+    let has_module = source_listing::exists(&module_path) || preloaded(&module_path);
+    let has_binary = source_listing::is_file(&ordinary) || preloaded(&ordinary);
+    let form_item_assets_root = form_path.with_extension("").join("Items");
+    if !has_form_layout
+        && source_listing::exists(&form_item_assets_root)
+        && count_form_item_asset_files(&form_item_assets_root)? != 0
+    {
+        bail!("Form/Items contains resources without Form.xml");
+    }
+    let managed = has_form_layout || has_module;
+    if !managed && !has_binary {
         return Ok(Vec::new());
+    }
+
+    form_representation::validate(descriptor, source, managed, has_binary)?;
+    if has_binary {
+        // Form.bin holds the inflated stored row verbatim.
+        let bytes = read_stage_source(source, &ordinary)
+            .with_context(|| format!("failed to read {}", ordinary.display()))?;
+        let blob = crate::module_blob::deflate_raw(&bytes)?;
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id: format!("{}.0", properties.uuid),
+            path: ordinary,
+            blob_sha256: hex_sha256(&blob),
+            blob,
+        }]);
     }
     if let Some(reason) = crate::compiler::unsupported_axes_reason(axes) {
         return Err(anyhow!("unsupported Form body: {reason}"));
@@ -7152,7 +7165,7 @@ fn prepare_form_body_row(
     } else {
         crate::module_blob::SourceBytes::Owned(Vec::new())
     };
-    let module_text = if source_listing::exists(&module_path) {
+    let module_text = if has_module {
         Some(
             read_stage_source(source, &module_path)
                 .with_context(|| format!("failed to read Form module {}", module_path.display()))?,
@@ -7160,32 +7173,43 @@ fn prepare_form_body_row(
     } else {
         None
     };
-    let form_item_assets_root = form_path.with_extension("").join("Items");
-    // An extension's adopted form, compiled offline against its base row
-    // (`cf load`): the form, its interceptors' call types, the base form.
+    let base = if form_xml.is_empty() || base_free(sql) {
+        None
+    } else {
+        read_config_blob(sql, database, &body_id)
+            .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
+    };
+    // Preserve a stored inherited snapshot when patching an adopted form.
+    // A descriptor-only adoption can acquire a body during the update. In
+    // that case the native writer compiles the supplied layout and BaseForm.
     if CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
         && !base_free(sql)
-        && offline_compile::requires_adoption_adapter(
-            &form_xml,
-            &read_stage_source(source, xml_path)?,
-        )?
+        && !form_xml.is_empty()
+        && offline_compile::requires_adoption_adapter(&form_xml, descriptor)?
     {
-        let base_body = fetch_config_blob(sql, database, &body_id)?;
-        let items_root = form_path.with_file_name("Form").join("Items");
-        let blob = offline_compile::adopted_form_body(
-            &form_xml,
-            module_text.as_deref(),
-            source.map(|source| source as &dyn MetadataSource),
-            Some(items_root.as_path()),
-            &base_body,
-        )
-        .with_context(|| format!("failed to compile the adopted form {}", form_path.display()))?;
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: form_path,
-            blob_sha256: hex_sha256(&blob),
-            blob,
-        }]);
+        if let Some(base_body) = base.as_deref() {
+            let items_root = form_path.with_file_name("Form").join("Items");
+            let blob = offline_compile::adopted_form_body(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(items_root.as_path()),
+                base_body,
+            )
+            .with_context(|| {
+                format!("failed to compile the adopted form {}", form_path.display())
+            })?;
+            return Ok(vec![PreparedMetadataBodyStage {
+                body_id,
+                path: form_path,
+                blob_sha256: hex_sha256(&blob),
+                blob,
+            }]);
+        }
+        anyhow::ensure!(
+            crate::extension::inherited_form_body::adopted_form_base_uuid(descriptor)?.is_some(),
+            "Config row not found: {body_id}; the form has no valid inherited form reference"
+        );
     }
     // The native writer compiles a Form.xml from the source alone and is the
     // first choice for every form: every verified load-and-export cycle
@@ -7195,12 +7219,6 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
-    let base = if form_xml.is_empty() || base_free(sql) {
-        None
-    } else {
-        read_config_blob(sql, database, &body_id)
-            .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
-    };
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
         source.filter(|source| source.has_external_form_sources())
@@ -7435,24 +7453,22 @@ fn prepare_role_rights_body_row(
         .with_context(|| format!("failed to read Role rights XML {}", body_path.display()))?;
     // The base-free writer compiles the row from the source alone and is the
     // first choice; a role it refuses falls back to patching the active row.
-    if let Some(source) = source
-        && let Ok(packed) = pack_role_rights_blob_base_free(&xml, source)
-    {
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: body_path,
-            blob: packed.blob,
-            blob_sha256: packed.output_sha256,
-        }]);
-    }
+    let refusal = if let Some(source) = source {
+        match pack_role_rights_blob_base_free(&xml, source) {
+            Ok(packed) => {
+                return Ok(vec![PreparedMetadataBodyStage {
+                    body_id,
+                    path: body_path,
+                    blob: packed.blob,
+                    blob_sha256: packed.output_sha256,
+                }]);
+            }
+            Err(error) => format!("{error:#}"),
+        }
+    } else {
+        "no source tree to resolve names against".to_owned()
+    };
     if base_free(sql) {
-        let refusal = match source {
-            Some(source) => match pack_role_rights_blob_base_free(&xml, source) {
-                Ok(_) => "the writer accepted it on a second run".to_string(),
-                Err(error) => format!("{error:#}"),
-            },
-            None => "no source tree to resolve names against".to_string(),
-        };
         bail!(
             "{BASE_FREE_MISSING_ROW} {body_id}: the base-free rights writer refuses it: {refusal}"
         );
@@ -7461,7 +7477,12 @@ fn prepare_role_rights_body_row(
     let required = classify_required_base(axes, &body_id, &body_path, &reason, "Role Rights")?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     let packed = pack_role_rights_blob_from_xml_with_source(&base_body, &xml, source)
-        .with_context(|| format!("failed to pack Role rights {}", body_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to pack Role rights {} ({refusal})",
+                body_path.display()
+            )
+        })?;
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
         path: body_path,
@@ -12164,6 +12185,8 @@ mod tests {
         assert!(error.to_string().contains("XML dialect 2.22"));
     }
 
+    const MANAGED_FORM_DESCRIPTOR: &[u8] = b"<MetaDataObject><CommonForm><Properties><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>";
+
     #[test]
     fn unsupported_form_dialect_blocks_before_base_fetch() {
         let root = std::env::temp_dir().join(format!(
@@ -12195,6 +12218,7 @@ mod tests {
             &test_sql(),
             "missing-database",
             &metadata_xml,
+            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &axes,
@@ -12217,7 +12241,7 @@ mod tests {
         let form_path = ext.join("Form.xml");
         let module_path = ext.join("Form").join("Module.bsl");
         fs::create_dir_all(module_path.parent().unwrap()).unwrap();
-        fs::write(&metadata_xml, b"<CommonForm/>").unwrap();
+        fs::write(&metadata_xml, MANAGED_FORM_DESCRIPTOR).unwrap();
         fs::write(
             &form_path,
             br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"/></ChildItems></Form>"#,
@@ -12234,6 +12258,7 @@ mod tests {
             &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
             "missing-database",
             &metadata_xml,
+            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &test_compile_axes(),
@@ -12270,7 +12295,7 @@ mod tests {
             .join("Ext")
             .join("Form.xml");
         fs::create_dir_all(form_path.parent().unwrap()).unwrap();
-        fs::write(&metadata_xml, b"<CommonForm/>").unwrap();
+        fs::write(&metadata_xml, MANAGED_FORM_DESCRIPTOR).unwrap();
         fs::write(
             &form_path,
             br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"><CommandName>CommonCommand.Run</CommandName></Button></ChildItems></Form>"#,
@@ -12286,6 +12311,7 @@ mod tests {
             &test_sql(),
             "missing-database",
             &metadata_xml,
+            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &test_compile_axes(),

@@ -295,7 +295,7 @@ impl BootstrapJob {
         )
     }
 
-    pub fn require_empty(&self) -> Result<()> {
+    fn active_process_count(&self) -> Result<u32> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         os_result(
             unsafe {
@@ -309,7 +309,11 @@ impl BootstrapJob {
             },
             "managed Job accounting",
         )?;
-        if accounting.ActiveProcesses != 0 {
+        Ok(accounting.ActiveProcesses)
+    }
+
+    pub fn require_empty(&self) -> Result<()> {
+        if self.active_process_count()? != 0 {
             bail!("managed Job still has active processes");
         }
         Ok(())
@@ -824,10 +828,18 @@ mod tests {
         resume_assigned(&mut anchor).unwrap();
         job.seal_for_shutdown().unwrap();
         assert_eq!(job.process_ids().unwrap(), vec![anchor.id()]);
+        assert!(job.require_empty().is_err());
         anchor.stdin.take().unwrap().write_all(b"go\r\n").unwrap();
         let output = anchor.wait_with_output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "anchor-ran");
+        // Waiting for the anchor handle does not wait for Job accounting
+        // to retire the process. Only the test waits for that observation.
+        // A query error, a surviving process or a late child still fails it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while job.active_process_count().unwrap() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         job.require_empty().unwrap();
     }
 

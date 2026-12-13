@@ -30,6 +30,7 @@ pub const FORM_VALUE_TABLE_INDEX_BINDING_UUID: &str = "e67e2953-cebe-4d97-bb93-1
 pub const FORM_OBJECT_SETTINGS_COMPOSER_MEMBER_UUID: &str = "b9754f01-29e9-11d6-a3c7-0050bae0a776";
 
 pub const TABLE_ADD_AUTO_SELECTED_FIELD_UUID: &str = "eaab4e19-897e-464c-9674-262fddb1dce9";
+pub const TABLE_SELECT_ALL_UUID: &str = "51c99108-107c-43e1-8918-e48835bf2495";
 pub const TABLE_DESELECT_ALL_UUID: &str = "03022d03-1986-4dc4-93c2-03d995332357";
 
 pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -523,7 +524,7 @@ pub fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static str> {
         "403bc6e6-b98e-4181-9f43-9c75cbbf82cf" => Some("Refresh"),
         "62ff963c-9426-43af-bb23-1d2ef3a9a0c1" => Some("AddOrderItem"),
         "4a817da0-5797-4e16-906f-02fb869e1873" => Some("GroupFilterItems"),
-        "51c99108-107c-43e1-8918-e48835bf2495" => Some("SelectAll"),
+        TABLE_SELECT_ALL_UUID => Some("SelectAll"),
         "c0519548-2a9a-44de-a25e-faf01e089d4d" => Some("Find"),
         "44ad3ec9-f3c2-4913-9224-5f9fb6418743" => Some("CancelSearch"),
         "49602716-fea6-497f-8047-726404038857" => Some("OutputList"),
@@ -1595,12 +1596,8 @@ pub const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
     ),
     ("Table", false, "DeselectAll", TABLE_DESELECT_ALL_UUID),
     ("Table", true, "DeselectAll", TABLE_DESELECT_ALL_UUID),
-    (
-        "Table",
-        false,
-        "SelectAll",
-        "51c99108-107c-43e1-8918-e48835bf2495",
-    ),
+    ("Table", false, "SelectAll", TABLE_SELECT_ALL_UUID),
+    ("Table", true, "SelectAll", TABLE_SELECT_ALL_UUID),
     (
         "Table",
         false,
@@ -3099,6 +3096,20 @@ mod tests {
         assert_eq!(
             form_standard_excluded_command_name("32df4349-2607-4c2b-a4b9-bca4a1a28bd7", false),
             Some("WriteAndClose")
+        );
+    }
+
+    #[test]
+    fn select_all_has_the_same_identity_for_plain_and_dynamic_tables() {
+        for dynamic in [false, true] {
+            let uuid =
+                table_item_standard_command_uuid("Table", dynamic, None, "SelectAll").unwrap();
+            assert_eq!(uuid, "51c99108-107c-43e1-8918-e48835bf2495");
+            assert_eq!(form_table_standard_command_suffix(uuid), Some("SelectAll"));
+        }
+        assert_ne!(
+            item_standard_command_uuid("SpreadSheetDocumentField", false, "SelectAll"),
+            Some(TABLE_SELECT_ALL_UUID)
         );
     }
 

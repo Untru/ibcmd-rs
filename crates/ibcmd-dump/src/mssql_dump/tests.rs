@@ -18479,6 +18479,40 @@ fn information_register_collection_counts_fail_closed_on_overflow() {
 }
 
 #[test]
+fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
+    let child_uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(child_uuid);
+    let header = information_register_child_header_for_test(child_uuid);
+    let decode = |mode: &str| {
+        let record = format!("{{10,{common},1,0,0,1,1,1,{mode}}}");
+        let fields = split_1c_braced_fields(&record, 0).unwrap();
+        parse_information_register_child_payload_from_fields(
+            &fields,
+            &header,
+            "Rates",
+            "Dimension",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        )
+        .map(|(_, properties)| (properties.type_reduction_mode, properties.master))
+    };
+    let first = decode("2");
+    assert_eq!(first, Some((Some("Deny"), Some(true))));
+    let scan = [
+        first.map(|(_, master)| ("First".to_string(), master == Some(true))),
+        Some(("Next".to_string(), true)),
+    ];
+    assert_eq!(
+        information_register_known_master_dimension_prefix(&scan, 2, 2),
+        Some(vec!["First".to_string(), "Next".to_string()])
+    );
+    assert!(decode("3").is_none());
+    assert!(decode("02").is_none());
+}
+
+#[test]
 fn information_register_child_payload_fails_closed_on_shape_errors() {
     let child_uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(child_uuid);

@@ -587,30 +587,20 @@ fn rebuilt_image(
 /// The root's child objects in the tree: family kind -> the objects' uuids
 /// in `<ChildObjects>` order, read from their own XML files.
 fn tree_root_children(edited: &Path) -> Result<BTreeMap<String, Vec<String>>> {
-    let xml = fs::read_to_string(edited.join("Configuration.xml"))
-        .context("failed to read Configuration.xml")?;
-    let section = xml
-        .split_once("<ChildObjects>")
-        .and_then(|(_, rest)| rest.split_once("</ChildObjects>"))
-        .map_or("", |(inner, _)| inner);
+    let xml =
+        fs::read(edited.join("Configuration.xml")).context("failed to read Configuration.xml")?;
+    let references = ibcmd_xml::extension_root::configuration_child_references(&xml)
+        .map_err(|errors| anyhow::anyhow!("Configuration.xml: {}", errors.join(", ")))?;
     let mut children = BTreeMap::<String, Vec<String>>::new();
-    for line in section.lines() {
-        let line = line.trim();
-        let Some((kind, rest)) = line.strip_prefix('<').and_then(|rest| rest.split_once('>'))
-        else {
-            continue;
-        };
-        let Some(name) = rest.strip_suffix(&format!("</{kind}>")) else {
-            continue;
-        };
-        let Some(folder) = crate::mssql_dump::root_family_folder(kind) else {
+    for ibcmd_xml::extension_root::RootChildReference { kind, name } in references {
+        let Some(folder) = crate::mssql_dump::root_family_folder(&kind) else {
             anyhow::bail!("Configuration.xml names a child kind `{kind}` no family holds");
         };
         let path = edited.join(folder).join(format!("{name}.xml"));
         let bytes =
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let uuid = crate::module_blob::parse_simple_metadata_xml_properties(&bytes)?.uuid;
-        children.entry(kind.to_owned()).or_default().push(uuid);
+        children.entry(kind).or_default().push(uuid);
     }
     Ok(children)
 }

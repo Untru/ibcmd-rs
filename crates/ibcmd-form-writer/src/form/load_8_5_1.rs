@@ -31,10 +31,6 @@ use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
     Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
 };
-use ibcmd_form_schema::{
-    FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
-    FormTableMarkRequiredCompleteSchema,
-};
 use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 use ibcmd_format_schema::form_commands;
 use ibcmd_format_schema::form_v85_rules::{
@@ -333,24 +329,7 @@ fn down_convert_xml_2_21_form_as(
     items_root: Option<&Path>,
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
-    validate_strict_scalar_element_xml(
-        xml,
-        FormRootChildItemsTitleLocationSchema::FORM_XML_NAME,
-        FormRootChildItemsTitleLocationSchema::XML_NAME,
-        FormRootChildItemsTitleLocationSchema::XML_NAMESPACE,
-    )?;
-    validate_strict_scalar_element_xml(
-        xml,
-        FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME,
-        FormTableHierarchyPanelLocationSchema::XML_NAME,
-        FormTableHierarchyPanelLocationSchema::XML_NAMESPACE,
-    )?;
-    validate_strict_scalar_element_xml(
-        xml,
-        FormTableMarkRequiredCompleteSchema::TABLE_XML_NAME,
-        FormTableMarkRequiredCompleteSchema::XML_NAME,
-        FormTableMarkRequiredCompleteSchema::XML_NAMESPACE,
-    )?;
+    validate_strict_scalar_elements(xml)?;
     // Check source facets before the projection can remove an unsupported one.
     crate::validate_form_xml_document(xml.as_bytes())?;
     let mut facts = FormLoadFactsV8_5_1::default();
@@ -539,7 +518,17 @@ fn store_fact_slot(
                 .ok_or_else(|| anyhow!("missing command fact target for slot {index}"))?
                 .insert(index, value);
         }
-        FactSource::BagMember(..) | FactSource::ItemMember(..) | FactSource::ItemPair(..) => {
+        FactSource::BagMember(_, index) => {
+            item.ok_or_else(|| anyhow!("missing item fact target for bag member {index}"))?
+                .bag
+                .insert(index, value);
+        }
+        FactSource::ItemMember(_, index) => {
+            item.ok_or_else(|| anyhow!("missing item fact target for record member {index}"))?
+                .record
+                .insert(index, value);
+        }
+        FactSource::ItemPair(..) => {
             bail!("declarative load rule targeted non-tail source {source:?}");
         }
     }
@@ -870,51 +859,53 @@ fn load_field_custom(
     Ok(())
 }
 
-fn validate_strict_scalar_element_xml(
-    xml: &str,
-    parent_tag: &str,
-    xml_name: &str,
-    xml_namespace: &str,
-) -> Result<()> {
-    if !xml.contains(xml_name) {
+// Validate each scalar before removing it from the XML. Use the same rules
+// as the writer, scanning a form only once even when several facts occur.
+fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
+    use quick_xml::events::Event;
+    let rules = FACT_RULES
+        .iter()
+        .filter(|rule| rule.load == FactLoadBehavior::TakeDisallowV83 && xml.contains(rule.element))
+        .collect::<Vec<_>>();
+    if rules.is_empty() {
         return Ok(());
     }
     let mut reader = quick_xml::NsReader::from_str(xml);
-    let mut path = Vec::<String>::new();
+    let mut path = Vec::<(String, bool)>::new();
     loop {
-        match reader.read_event()? {
-            quick_xml::events::Event::Empty(event)
-                if event.local_name().as_ref() == xml_name.as_bytes()
-                    && path.last().map(String::as_str) == Some(parent_tag) =>
-            {
-                bail!("<{xml_name}> must carry a value");
-            }
-            quick_xml::events::Event::Start(event)
-                if event.local_name().as_ref() == xml_name.as_bytes()
-                    && path.last().map(String::as_str) == Some(parent_tag) =>
-            {
-                if event.name().as_ref() != xml_name.as_bytes()
-                    || !matches!(reader.resolve_element(event.name()).0,
-                        quick_xml::name::ResolveResult::Bound(namespace)
-                        if namespace.as_ref() == xml_namespace.as_bytes())
+        let event = reader.read_event()?;
+        match &event {
+            Event::Start(node) | Event::Empty(node) => {
+                let local = node.local_name();
+                let name = std::str::from_utf8(local.as_ref())?;
+                let in_form = matches!(reader.resolve_element(node.name()).0,
+                    quick_xml::name::ResolveResult::Bound(ns)
+                    if ns.as_ref() == form_schema::FORM_LOGFORM_NS.as_bytes());
+                if let Some((parent, parent_in_form)) = path.last()
+                    && rules
+                        .iter()
+                        .any(|rule| rule.element == name && rule.tags.contains(&parent.as_str()))
                 {
-                    bail!("unsupported namespace or qualified name on <{xml_name}>");
-                }
-                for attribute in event.attributes() {
-                    let attribute = attribute?;
-                    if attribute.key.as_namespace_binding().is_none() {
-                        bail!("unsupported attribute on <{xml_name}>");
+                    if !in_form || !*parent_in_form || node.name().as_ref() != name.as_bytes() {
+                        bail!("unsupported namespace or qualified name on <{name}>");
+                    }
+                    if matches!(event, Event::Empty(_)) {
+                        bail!("<{name}> must carry a value");
+                    }
+                    for attribute in node.attributes() {
+                        if attribute?.key.as_namespace_binding().is_none() {
+                            bail!("unsupported attribute on <{name}>");
+                        }
                     }
                 }
-                path.push(xml_name.to_owned());
+                if matches!(event, Event::Start(_)) {
+                    path.push((name.to_owned(), in_form));
+                }
             }
-            quick_xml::events::Event::Start(event) => {
-                path.push(String::from_utf8_lossy(event.name().as_ref()).into_owned());
-            }
-            quick_xml::events::Event::End(_) => {
+            Event::End(_) => {
                 path.pop();
             }
-            quick_xml::events::Event::Eof => return Ok(()),
+            Event::Eof => return Ok(()),
             _ => {}
         }
     }
@@ -2192,6 +2183,58 @@ mod tests {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Rows\" id=\"1\">\r\n{property}\t\t</Table>\r\n\t</ChildItems>\r\n</Form>"
         )
+    }
+
+    #[test]
+    fn extended_facts_cannot_disappear_in_legacy_storage() {
+        for (tag, element, value) in [
+            ("Button", "ShowAsCard", "true"),
+            ("CheckBoxField", "HorizontalStretch", "true"),
+            ("CheckBoxField", "TumblerRepresentation", "Text"),
+            ("InputField", "CellMark", "IconCircle"),
+            ("LabelField", "CellMark", "ShapeUnderTextOval"),
+            ("InputField", "TimeChoiceMode", "Interval60Minutes"),
+            ("LabelField", "PasswordMode", "true"),
+            ("PictureDecoration", "BackgroundShowMode", "DontShow"),
+            ("PictureField", "BackgroundShowMode", "ShowAndIncreaseSize"),
+            ("RadioButtonField", "HorizontalAlign", "Center"),
+            (
+                "SpreadSheetDocumentField",
+                "CellActionsButtonViewMode",
+                "DontShow",
+            ),
+            ("Table", "MobileDeviceTableType", "Cards"),
+        ] {
+            let form = |property: &str| {
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+    <ChildItems><{tag} name="Control" id="1">
+        {property}
+    </{tag}></ChildItems>
+</Form>"#
+                )
+            };
+            let xml = form(&format!("<{element}>{value}</{element}>"));
+            down_convert_xml_2_21_form_as(&xml, None, None, FormLayout::V8_5_1)
+                .unwrap_or_else(|error| panic!("{tag} {element}: {error:#}"));
+            down_convert_xml_2_21_form_as(&form(""), None, None, FormLayout::V8_3)
+                .unwrap_or_else(|error| panic!("empty {tag}: {error:#}"));
+            for attr in [r#"extra="x""#, r#"xmlns="urn:other""#, r#"xmlns="""#] {
+                let bad = form(&format!("<{element} {attr}>{value}</{element}>"));
+                assert!(
+                    down_convert_xml_2_21_form_as(&bad, None, None, FormLayout::V8_5_1).is_err(),
+                    "lost {tag} {element} {attr}"
+                );
+            }
+            let err = down_convert_xml_2_21_form_as(&xml, None, None, FormLayout::V8_3)
+                .err()
+                .unwrap_or_else(|| panic!("lost {tag} {element}"));
+            assert!(
+                format!("{err:#}")
+                    .contains(&format!("{tag} {element} cannot be stored losslessly")),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

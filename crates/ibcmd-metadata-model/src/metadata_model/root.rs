@@ -458,6 +458,10 @@ fn compatibility_of(properties: &Element) -> Result<u32> {
     // An extension's root has no CompatibilityMode; its objects follow its
     // own ConfigurationExtensionCompatibilityMode (`cf load` of an object
     // added to an extension).
+    if properties.child_text("CompatibilityMode").map(str::trim)
+        == Some(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::LEGACY_CONFIGURATION_MODE) {
+        return Ok(VERSION_8_1_PACKED);
+    }
     let text = properties
         .child_text("CompatibilityMode")
         .or_else(|| properties.child_text("ConfigurationExtensionCompatibilityMode"))
@@ -466,6 +470,10 @@ fn compatibility_of(properties: &Element) -> Result<u32> {
     pack_version(text)
         .ok_or_else(|| anyhow!("Configuration <CompatibilityMode> {text:?} is not VersionX_Y_Z"))
 }
+
+// The legacy compatibility mode uses a sentinel rather than a three-part
+// version. Both native 8.3.27 and 8.5.1 preserve it in the configuration.
+const VERSION_8_1_PACKED: u32 = 1;
 
 fn pack_version(text: &str) -> Option<u32> {
     let rest = text.strip_prefix("Version")?;
@@ -568,6 +576,13 @@ pub(super) fn configuration_shape(
     context: &DescriptorContext,
 ) -> Result<ConfigurationShape> {
     let compatibility = compatibility_of(object.properties()?)?;
+    // Old compatibility does not imply a legacy root layout. Both measured
+    // Version8_1 configurations use the writing platform's current shape.
+    if compatibility == VERSION_8_1_PACKED {
+        return Ok(ConfigurationShape::for_compatibility(
+            context.platform().compatibility_packed(),
+        ));
+    }
     Ok(if super::common::stores_layout_8_5_1(context) {
         ConfigurationShape::V76
     } else {
@@ -675,6 +690,11 @@ fn properties_tuple(
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let extension_compatibility = if compatibility == VERSION_8_1_PACKED {
+        context.platform().compatibility_packed()
+    } else {
+        compatibility
+    };
     let compatibility = Brace::num(compatibility as i64);
     validate_interface_edition(p, &context.version)?;
     let (interface_8_3, interface_8_5_1) = interface_compatibility(p, shape)?;
@@ -752,7 +772,7 @@ fn properties_tuple(
         reference(p, "ReportsVariantsStorage", "SettingsStorage", context)?,
         reference(p, "FormDataSettingsStorage", "SettingsStorage", context)?,
         // 26
-        compatibility.clone(),
+        compatibility,
         // 27: `<Content>` (design-time metadata object references, measured on
         // native 8.3.27.2214 and 8.5.1.1529).
         design_time_references_list(&content_refs),
@@ -795,7 +815,7 @@ fn properties_tuple(
         // 42
         Brace::str(""),
         // 43
-        compatibility,
+        Brace::num(extension_compatibility as i64),
         // 44, 45
         Brace::num(1),
         Brace::num(0),
@@ -893,6 +913,12 @@ fn interface_compatibility(p: &Element, shape: ConfigurationShape) -> Result<(Br
         text => text,
     };
     if shape == ConfigurationShape::V76 {
+        use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
+        if text == Layout::LEGACY_INTERFACE_MODE
+            && text_of(p, "CompatibilityMode") == Layout::LEGACY_CONFIGURATION_MODE
+        {
+            return Ok((Brace::num(0), Brace::num(0)));
+        }
         let mode = ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
             .ok_or_else(|| {
                 anyhow!("Configuration <InterfaceCompatibilityMode> {text:?} has no known V76 pair")
@@ -1121,6 +1147,106 @@ fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &B
         items.push(Brace::List(entry));
     }
     Brace::List(items)
+}
+
+// Only the three complete legacy prefixes proven by external/old_roots
+// can be viewed as V68. Never promote a row during a write or a shape query.
+fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
+    use ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD;
+    use ibcmd_schema::metadata_record_upgrades::{
+        ConfigurationPrefix, ConfigurationRecordLayout as Layout,
+    };
+    let tag = tuple.first().and_then(Brace::as_atom).unwrap_or_default();
+    let Some(prefix) = Layout::export_prefix(tag, tuple.len()) else {
+        return Ok(None);
+    };
+    let nil = Brace::nil_uuid;
+    let pair = || brace_list![Brace::num(0), Brace::num(0)];
+    let used = BTreeSet::from([0, 25]);
+    let permissions = permissions_of(&used);
+    let flags = permission_flags(&permissions, &BTreeMap::new());
+    let table = permission_table(&permissions);
+    let functions = functionality_table(&used, ConfigurationShape::V68, &[]);
+    let tail = [
+        // 46, 47, 48
+        nil(),
+        nil(),
+        nil(),
+        // 49, 50
+        Brace::num(1),
+        nil(),
+        // 51
+        flags.clone(),
+        // 52
+        pair(),
+        // 53
+        functions.clone(),
+        // 54 .. 58
+        brace_list![Brace::num(0)],
+        nil(),
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(1),
+        // Empty share request types, then the V68 terminal flag.
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+    ];
+    // Historical writers had shorter capability tables. Accept only
+    // their measured defaults, using the same IDs as the V68 writer.
+    let mut fields = tuple.to_vec();
+    if prefix == ConfigurationPrefix::V52 {
+        let mut entries = vec![Brace::num(13)];
+        for id in [0, 3, 11, 1, 2, 10, 4, 5, 6, 7, 8, 9, 12] {
+            entries.push(brace_list![
+                brace_list![
+                    Brace::str("#"),
+                    Brace::atom(PERMISSION_CLASS_ID),
+                    Brace::num(id)
+                ],
+                brace_list![Brace::str("B"), Brace::num(0)],
+            ]);
+        }
+        if fields[Layout::PERMISSION_TABLE_SLOT] != Brace::List(entries) {
+            bail!("unknown {prefix:?} permission or functionality table");
+        }
+        fields[Layout::PERMISSION_TABLE_SLOT] = table;
+    } else if prefix == ConfigurationPrefix::V59 {
+        let mut legacy = vec![Brace::num(1), Brace::num(24)];
+        legacy.extend(
+            flags
+                .as_list()
+                .context("missing permission flags")?
+                .iter()
+                .skip(2)
+                .take(24)
+                .cloned(),
+        );
+        if fields[LEGACY_PERMISSION_TABLE_FIELD] != Brace::List(legacy) {
+            bail!("unknown {prefix:?} permission or functionality table");
+        }
+        fields[LEGACY_PERMISSION_TABLE_FIELD] = flags;
+    } else {
+        let mut legacy = vec![Brace::num(1), Brace::num(33)];
+        legacy.extend(
+            functions
+                .as_list()
+                .context("missing functionality flags")?
+                .iter()
+                .skip(2)
+                .take(33)
+                .cloned(),
+        );
+        legacy.push(Brace::num(0));
+        if fields[Layout::FUNCTIONALITY_TABLE_SLOT] != Brace::List(legacy) {
+            bail!("unknown {prefix:?} permission or functionality table");
+        }
+        fields[Layout::FUNCTIONALITY_TABLE_SLOT] = functions;
+    }
+    *fields.first_mut().context("missing Configuration tag")? =
+        Brace::num(ConfigurationShape::V68.tag());
+    let skip = tuple.len() - (61 - tail.len());
+    fields.extend(tail.into_iter().skip(skip));
+    Ok(Some(fields))
 }
 
 /// Field 40: the same flags for ids up to 31 as a typed-value map, in the
