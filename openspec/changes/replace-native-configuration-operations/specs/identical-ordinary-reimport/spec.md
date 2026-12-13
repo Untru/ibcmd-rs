@@ -1,0 +1,38 @@
+## ADDED Requirements
+
+### Requirement: Complete identical ordinary reimport
+The File and PostgreSQL publishers SHALL admit a full ordinary staged
+configuration with the active nonzero generation only after proving exact
+physical identity except for storage clocks. The stage SHALL carry one
+explicit empty deletion marker. A generation match SHALL NOT authorize
+any content, registration, schema, extension or dynamic change.
+
+#### Scenario: Reload a direct export
+- **GIVEN** an idle applied ordinary configuration
+- **WHEN** a complete reimport stages the same parts, names, attributes,
+  sizes and bytes with refreshed clocks and an empty deletion list
+- **THEN** atomic apply consumes the stage and preserves the configuration
+  generation, application records, schema and ordinary metadata
+- **AND** another apply without an intervening import performs no writes
+
+#### Scenario: Reused generation hides a change
+- **WHEN** any ordinary part is missing, added, renamed or changed or the
+  deletion list is absent, invalid or nonempty
+- **THEN** publication refuses before mutation and retains the staged input
+
+### Requirement: SQL Server ordinary service refresh
+
+SQL Server 8.5.1.1529 SHALL admit a distinct-generation ordinary reimport
+with only the three standard service rows when both root and platform
+version are unchanged and only the generation and all three service
+identities are renewed. No content or physical schema change is implied.
+
+#### Scenario: Refresh the applied ordinary configuration
+- **WHEN** a held, registration-free snapshot has the exact sparse refresh
+- **THEN** the ordinary SQL transaction publishes its service rows and
+  clears the stage with the same recovery and postimage checks
+
+#### Scenario: Reject an unclassified version change
+- **WHEN** the stage lacks a service, changes a non-service identity,
+  adds unrelated data or changes physical attributes
+- **THEN** the service refresh route refuses before publication

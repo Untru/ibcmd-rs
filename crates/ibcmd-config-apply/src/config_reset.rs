@@ -235,8 +235,8 @@ pub(crate) fn admit_ordinary_maps(
     source: &ConfigurationSnapshot,
 ) -> Result<(Option<ConfigurationVersions>, Option<ConfigurationVersions>)> {
     crate::cancel::check()?;
-    // Apply cannot publish the already-active generation. Reset may discard
-    // even that complete ordinary stage: generation reuse is not a write.
+    // Reset can discard a coherent stage without the byte-equality proof
+    // needed to publish a reimport under the active generation.
     // The independent admission below validates both native inventories.
     source
         .fingerprint()

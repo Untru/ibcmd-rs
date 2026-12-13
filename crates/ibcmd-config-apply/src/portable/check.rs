@@ -512,6 +512,16 @@ impl RowProvider for Provider<'_, '_> {
     }
 }
 
+/// Raw equality covers the stage. Bind the shared active version and its
+/// descriptor to the actual target dialect before promoting its clocks.
+pub(super) fn check_identical_profile(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<()> {
+    let active = Rows::new(&source.active)?;
+    inventory(&active, None, &active.versions()?, Some(profile))
+}
+
 fn checked_inputs(
     old: &Rows<'_>,
     staged: &Rows<'_>,
@@ -939,11 +949,70 @@ fn require_no_removed_enum_reference(
     Ok(())
 }
 
+/// The SQL writer can stage only the generation and all three service
+/// stamps when importing an unchanged tree. This is checked *after* the
+/// ordinary inventories, owner, root, profile and semantic verdict. Compare
+/// ordered pairs as well: a normalized map alone loses spelling and order.
+fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
+    use crate::mssql_config_apply::versions::parse_versions_plain;
+    let services = [service::ROOT, service::VERSION, service::VERSIONS];
+    if staged.rows.len() != services.len()
+        || !old.same_row_parts(staged, service::ROOT)
+        || !old.same_row_parts(staged, service::VERSION)
+    {
+        return Ok(false);
+    }
+    for name in services {
+        for rows in [old, staged] {
+            let Some([part]) = rows.rows.get(name).map(Vec::as_slice) else {
+                return Ok(false);
+            };
+            if part.name != name || part.part != 0 || part.attributes != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    let versions = |rows: &Rows<'_>| {
+        parse_versions_plain(
+            &rows
+                .plain(service::VERSIONS)?
+                .context("missing service map")?,
+        )
+    };
+    let before = versions(old)?;
+    let after = versions(staged)?;
+    if before.count != after.count {
+        return Ok(false);
+    }
+    let prior = std::iter::once(before.generation)
+        .chain(before.entries.iter().map(|(_, id)| *id))
+        .collect::<BTreeSet<_>>();
+    let mut renewed = BTreeSet::from([after.generation]);
+    if prior.contains(&after.generation) {
+        return Ok(false);
+    }
+    for ((name, previous), (next, id)) in before.entries.iter().zip(&after.entries) {
+        crate::cancel::check()?;
+        if name != next {
+            return Ok(false);
+        }
+        if services.contains(&name.as_str()) {
+            if previous.is_nil() || id.is_nil() || prior.contains(id) || !renewed.insert(*id) {
+                return Ok(false);
+            }
+        } else if previous != id {
+            return Ok(false);
+        }
+    }
+    Ok(renewed.len() == services.len() + 1)
+}
+
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     file_help: bool,
     file_role_rights: Option<&str>,
+    allow_service_refresh: bool,
 ) -> Result<Vec<ServiceRow>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
@@ -983,7 +1052,9 @@ pub(super) fn check_change(
         }
     }
     ensure!(
-        !changed.is_empty() || removed_rights,
+        !changed.is_empty()
+            || removed_rights
+            || (allow_service_refresh && exact_service_refresh(&old, &staged)?),
         "existing module publication has no changed ordinary module body or admitted scalar template"
     );
     if let Some(body) = file_role_rights {

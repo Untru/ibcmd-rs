@@ -189,7 +189,7 @@ pub fn apply_with_structural_build(
         };
         let resume = crate::snapshot::repair::has_clones(transaction.snapshot());
         let existing = if resume { false } else {
-            let state = transaction.snapshot().validate_for_portable_apply()?;
+            let state = transaction.snapshot().validate_for_publication()?;
             state.staged.is_some() && !state.is_first_application()
         };
         let mut report = Report {

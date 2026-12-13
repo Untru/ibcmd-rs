@@ -87,3 +87,21 @@ must reject the whole batch. Existing Windows identity/DACL and Unix lock,
 mode and ownership tests must remain green on the single-table wrapper.
 The primitive is tested on the repository's synthetic file fixtures and
 does not require any installed platform executable.
+
+### Reimport with an existing generation
+
+Keep strict snapshot, dynamic, selected and SQL Server admission separate.
+For portable File and PostgreSQL publication, bind active and staged ordinary
+inventories, an explicit empty deletion list and each stored physical part.
+Only storage clocks may change. No comparison based on exported XML,
+object names or generation alone is sufficient. Preserve environment,
+registration, schema and publication binding checks. Publish through the
+existing atomic writer, consume the stage, and retain the ordinary
+generation while following the existing mobile service epoch transition.
+
+On SQL Server 8.5.1.1529 an unchanged reimport instead stages only root,
+version and versions. Permit this on the existing ordinary module route
+after its shared semantic verdict and registration checks, with a new
+generation and three new nonzero service stamps. Preserve the exact ordered
+non-service inventory and stamps, root and version parts and flags.
+Do not admit the reused generation or mix this with other transitions.
