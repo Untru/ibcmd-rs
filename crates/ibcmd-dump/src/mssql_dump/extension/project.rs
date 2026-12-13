@@ -337,7 +337,10 @@ impl Projector<'_> {
                 }
             }
         }
-        if extended_object != header.extended_object.is_some() {
+        // The stored UUID still identifies the base for inherited metadata.
+        // MdExtensionObjectWriter.isEnabledExtendedConfigurationObjectProperty
+        // gates the XML member on its property entry, not on that lookup key.
+        if extended_object && header.extended_object.is_none() {
             bail!(
                 "adopted {element} {}: ExtendedConfigurationObject and its property entry disagree",
                 header.uuid
@@ -436,6 +439,7 @@ impl Projector<'_> {
                 }
             }
             if tag == "Comment"
+                && extended_object
                 && let Some(base) = header.extended_object.as_deref()
             {
                 output.push(format!(
@@ -706,6 +710,33 @@ mod tests {
     }
 
     const EXTENDED_OBJECT: (&str, u8) = ("9595ddd6-e72c-47ad-a156-672db811628c", 2);
+
+    #[test]
+    fn base_mapping_is_retained_but_only_controlled_mappings_are_printed() {
+        for kind in ["Catalog", "Document", "Enum", "CommonModule"] {
+            let id = "81390000-0000-4000-8000-000000000003";
+            let xml = format!(
+                "<MetaDataObject>\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Sample</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            );
+            let mapped = header(id, &[]);
+            let ctx = context(mapped.clone());
+            let projected = project_object_xml(&xml, &ctx).unwrap();
+            assert!(projected.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(!projected.contains("ExtendedConfigurationObject"));
+            assert_eq!(
+                ctx.adopted(id).unwrap().extended_object,
+                mapped.extended_object
+            );
+            let controlled = header(id, &[EXTENDED_OBJECT]);
+            let explicit = project_object_xml(&xml, &context(controlled.clone())).unwrap();
+            assert!(explicit.contains("<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>"));
+            let missing = AdoptedHeader {
+                extended_object: None,
+                ..controlled
+            };
+            assert!(project_object_xml(&xml, &context(missing)).is_err());
+        }
+    }
 
     #[test]
     fn notify_adopted_attribute_is_projected_and_other_objects_refuse_it() {
