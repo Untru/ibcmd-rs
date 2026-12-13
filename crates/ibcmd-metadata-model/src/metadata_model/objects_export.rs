@@ -1329,7 +1329,7 @@ fn section_parts<'a>(stored: &'a Brace, expected: &str) -> Result<(&'a [Brace], 
     let [wrapped, count, collection] = list(stored)? else {
         bail!("expected a single tabular section attribute collection");
     };
-    if atom(count)? != "1" {
+    if count != &Brace::num(1) {
         bail!("invalid tabular section collection count");
     }
     let (class, attributes) = collection_members(collection)?;

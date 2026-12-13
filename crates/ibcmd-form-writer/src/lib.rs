@@ -853,10 +853,11 @@ fn root_folder_usage_is_nil(
     previous: Option<RootFolderUsage>,
 ) -> Result<bool> {
     anyhow::ensure!(previous.is_none(), "duplicate Form UseForFoldersAndItems");
+    let in_form_namespace = matches!(reader.resolve_element(event.name()).0,
+        quick_xml::name::ResolveResult::Bound(ns)
+        if ns.as_ref() == ibcmd_format_schema::form::FORM_LOGFORM_NS.as_bytes());
     anyhow::ensure!(
-        matches!(reader.resolve_element(event.name()).0,
-            quick_xml::name::ResolveResult::Bound(ns)
-            if ns.as_ref() == ibcmd_format_schema::form::FORM_LOGFORM_NS.as_bytes()),
+        in_form_namespace,
         "unsupported namespace on Form UseForFoldersAndItems"
     );
     let mut nil = false;
