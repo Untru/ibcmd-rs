@@ -1338,6 +1338,57 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
                 .iter()
                 .find(|r| r.file_name == schema_body)
                 .unwrap();
+            // Exercise the retained-body gate with the database's own packed
+            // descriptor and body. An unchanged copy is distinct from editing
+            // this schema as if it were a scalar template.
+            use ibcmd_restructure_engine::restructure::bootstrap::{
+                BootstrapProfile, retained_scalar_template_kind, validate_retained_template_copy,
+            };
+            let (profile, compat) = if modern {
+                (BootstrapProfile::Platform85, 80501)
+            } else {
+                (BootstrapProfile::Platform83, 80327)
+            };
+            let descriptor = &staged_rows
+                .iter()
+                .find(|r| r.file_name == schema_owner)
+                .unwrap()
+                .binary;
+            let suffix = schema_body.split_once('.').unwrap().1;
+            validate_retained_template_copy(
+                profile,
+                compat,
+                &schema_owner,
+                descriptor,
+                suffix,
+                &staged_schema.binary,
+            )
+            .unwrap();
+            assert!(
+                validate_retained_template_copy(
+                    profile,
+                    compat,
+                    &owner,
+                    descriptor,
+                    suffix,
+                    &staged_schema.binary
+                )
+                .is_err()
+            );
+            assert!(
+                validate_retained_template_copy(
+                    profile,
+                    compat,
+                    &schema_owner,
+                    descriptor,
+                    suffix,
+                    &staged_sheet.binary
+                )
+                .is_err()
+            );
+            assert!(
+                retained_scalar_template_kind(profile, compat, &schema_owner, descriptor).is_err()
+            );
             assert!(
                 inflate_complete_row(&staged_sheet.binary)
                     .unwrap()

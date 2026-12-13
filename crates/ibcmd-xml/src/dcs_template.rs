@@ -265,6 +265,9 @@ pub fn verify_stored_dcs_schema_documents(
         let mut reader = NsReader::from_reader(*bytes);
         reader.config_mut().expand_empty_elements = true;
         let mut depth = 0usize;
+        // A direct stored variant needs a real child so that the exporter
+        // can insert its external Settings before the closing tag.
+        let mut variant_has_child = None;
         loop {
             match reader
                 .read_event()
@@ -273,6 +276,25 @@ pub fn verify_stored_dcs_schema_documents(
                 Event::Start(start) => {
                     let (namespace, local) = reader.resolve_element(start.name());
                     let uri = namespace_bytes(&namespace)?;
+                    let mut attributes = std::collections::BTreeSet::new();
+                    for attribute in start.attributes() {
+                        let attribute = attribute.map_err(|error| {
+                            DcsSchemaTemplateError::Malformed(error.to_string())
+                        })?;
+                        if attribute.key.as_namespace_binding().is_some() {
+                            continue;
+                        }
+                        let (ns, key) = reader.resolve_attribute(attribute.key);
+                        let name = (
+                            namespace_bytes(&ns)?.map(<[u8]>::to_vec),
+                            key.as_ref().to_vec(),
+                        );
+                        if !attributes.insert(name) {
+                            return Err(DcsSchemaTemplateError::Malformed(
+                                "duplicate expanded DCS attribute name".to_string(),
+                            ));
+                        }
+                    }
                     if depth == 0
                         && settings
                         && (local.as_ref() != b"Settings"
@@ -282,15 +304,30 @@ pub fn verify_stored_dcs_schema_documents(
                             "native DCS settings frame requires a Settings root",
                         ));
                     }
-                    if local.as_ref() == b"settingsVariant"
-                        && uri == Some(policy.schema_namespace_uri().as_bytes())
-                    {
-                        if !primary || depth != 2 {
+                    if local.as_ref() == b"settingsVariant" {
+                        if !primary
+                            || depth != 2
+                            || uri != Some(policy.schema_namespace_uri().as_bytes())
+                        {
                             return Err(DcsSchemaTemplateError::UnsupportedSource(
-                                "native DCS settings variant is outside the primary schema",
+                                "native DCS settings variant must belong to the primary schema",
                             ));
                         }
-                        variants += 1;
+                        if !attributes.is_empty() {
+                            return Err(DcsSchemaTemplateError::UnsupportedSource(
+                                "a stored settingsVariant carries attributes",
+                            ));
+                        }
+                        variant_has_child = Some(false);
+                    } else if depth == 3
+                        && let Some(child) = &mut variant_has_child
+                    {
+                        if matches!(local.as_ref(), b"settings" | b"Settings") {
+                            return Err(DcsSchemaTemplateError::UnsupportedSource(
+                                "a stored settingsVariant already contains inline settings",
+                            ));
+                        }
+                        *child = true;
                     }
                     depth += 1;
                     if depth > MAX_XML_DEPTH {
@@ -299,7 +336,19 @@ pub fn verify_stored_dcs_schema_documents(
                         ));
                     }
                 }
-                Event::End(_) => depth -= 1,
+                Event::End(_) => {
+                    if depth == 3
+                        && let Some(has_child) = variant_has_child.take()
+                    {
+                        if !has_child {
+                            return Err(DcsSchemaTemplateError::UnsupportedSource(
+                                "empty stored settingsVariant cannot bind an external document",
+                            ));
+                        }
+                        variants += 1;
+                    }
+                    depth -= 1;
+                }
                 Event::DocType(_) => {
                     return Err(DcsSchemaTemplateError::UnsupportedSource(
                         "native DCS documents cannot declare a DTD",
@@ -311,6 +360,16 @@ pub fn verify_stored_dcs_schema_documents(
         }
     }
     let envelope = analyze_dcs_schema_template_documents(documents)?;
+    // Envelope discovery tolerates an unknown appearance cohort. Publication
+    // also has to prove that every appearance can be resolved on export.
+    crate::rewrite_dcs_terminal_area_template_storage_fragment(
+        envelope.terminal_schema_file(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &Default::default(),
+        &BTreeMap::new(),
+    )
+    .map_err(|error| DcsSchemaTemplateError::Malformed(error.to_string()))?;
     if variants != envelope.settings().len() {
         return Err(DcsSchemaTemplateError::UnsupportedSource(
             "native DCS settings count differs from the primary schema",
@@ -1316,6 +1375,64 @@ mod tests {
         ];
         let analysis = analyze_dcs_schema_template_documents(&documents).unwrap();
         assert_eq!(analysis.settings().len(), 1);
+        verify_stored_dcs_schema_documents(&documents).unwrap();
+        let primary = std::str::from_utf8(documents[0]).unwrap();
+        let start = primary.find("<settingsVariant>").unwrap();
+        let end = primary.find("</settingsVariant>").unwrap() + "</settingsVariant>".len();
+        let variant = &primary[start..end];
+        let with_inline = variant.replace(
+            "</settingsVariant>",
+            r#"<settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings"/></settingsVariant>"#,
+        );
+        let foreign = variant.replace(
+            "<settingsVariant>",
+            r#"<settingsVariant xmlns="urn:unrelated">"#,
+        );
+        let mut admitted = Vec::new();
+        for (case, invalid) in [
+            ("self-closing", "<settingsVariant/>"),
+            ("empty", "<settingsVariant></settingsVariant>"),
+            ("inline", with_inline.as_str()),
+            ("foreign", foreign.as_str()),
+        ] {
+            let mut damaged = primary.to_owned();
+            damaged.replace_range(start..end, invalid);
+            if verify_stored_dcs_schema_documents(&[damaged.as_bytes(), documents[1], documents[2]])
+                .is_ok()
+            {
+                admitted.push(case);
+            }
+        }
+        let unknown = primary.replacen("<dataSet xsi:type=", "<dataSet zzz:type=", 1);
+        assert_ne!(primary, unknown);
+        if verify_stored_dcs_schema_documents(&[unknown.as_bytes(), documents[1], documents[2]])
+            .is_ok()
+        {
+            admitted.push("unknown attribute prefix");
+        }
+        let duplicate = primary.replacen(
+            "<dataSet xsi:type=",
+            r#"<dataSet xmlns:alias="http://www.w3.org/2001/XMLSchema-instance" alias:type="X" xsi:type="#,
+            1,
+        );
+        if verify_stored_dcs_schema_documents(&[duplicate.as_bytes(), documents[1], documents[2]])
+            .is_ok()
+        {
+            admitted.push("duplicate expanded attribute");
+        }
+        let dangling = std::str::from_utf8(documents[2]).unwrap().replace(
+            "</SchemaFile>",
+            r#"<appearance xmlns="http://v8.1c.ru/8.1/data-composition-system/area-template"/></SchemaFile>"#,
+        );
+        if verify_stored_dcs_schema_documents(&[documents[0], documents[1], dangling.as_bytes()])
+            .is_ok()
+        {
+            admitted.push("unreferenced appearance");
+        }
+        assert!(
+            admitted.is_empty(),
+            "invalid bindings accepted: {admitted:?}"
+        );
 
         let empty_end = |terminal: &[u8]| {
             let schema_start = terminal
