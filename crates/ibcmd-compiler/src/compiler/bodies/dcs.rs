@@ -1412,10 +1412,11 @@ mod tests {
             .unwrap();
         let exported_text = std::str::from_utf8(&exported).unwrap();
         assert!(exported_text.contains("d5p1:CatalogRef.FilterProbe"));
+        let renumbered = exported_text.replace("d5p1", "d19p1");
         let recompiled = compile_dcs(
             &DcsCodecProfile::fixture(),
             DcsTemplateKind::Schema,
-            &exported,
+            renumbered.as_bytes(),
         )
         .unwrap();
         let redecoded = decode_dcs(

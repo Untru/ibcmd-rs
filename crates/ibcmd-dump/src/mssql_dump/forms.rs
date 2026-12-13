@@ -172,6 +172,15 @@ pub enum DeclaredFormType {
     Ordinary,
 }
 
+impl DeclaredFormType {
+    pub fn xml_name(self) -> &'static str {
+        match self {
+            Self::Managed => "Managed",
+            Self::Ordinary => "Ordinary",
+        }
+    }
+}
+
 /// Reads slot 3 of the form's own metadata block. `None` means the record
 /// declared no form type this reader can name, which the callers turn into a
 /// typed refusal rather than into an assumed `Managed`.

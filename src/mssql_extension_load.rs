@@ -152,7 +152,15 @@ pub fn require_publishable_extension_registry(args: &MssqlLoadExtensionArgs) -> 
 }
 
 pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLoadReport> {
-    args.platform_profile.require_extension_write_supported()?;
+    if args.dry_run {
+        args.platform_profile
+            .require_extension_preview_supported()?;
+    } else {
+        args.platform_profile.require_extension_write_supported()?;
+        if !args.allow_non_lab {
+            bail!("direct extension writes require explicit --allow-non-lab");
+        }
+    }
     let profile_verification = verify_mssql_native_profile_for_extension_write(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
@@ -171,9 +179,6 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             sqlcmd_trust_cert: args.sqlcmd_trust_cert,
         },
     )?;
-    if !args.allow_non_lab {
-        bail!("direct extension writes require explicit --allow-non-lab");
-    }
     let password = resolve_password(args)?;
     let sql = SqlExec::from_options(SqlOptions {
         sqlcmd: args.sqlcmd.as_deref(),
@@ -224,8 +229,14 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             root,
         )
         .with_context(|| format!("failed to fetch active extension {:?}", extension.name))?;
-        args.platform_profile
-            .require_extension_storage_format(manifest.identity().storage_format)?;
+        let format = manifest.identity().storage_format;
+        if args.dry_run {
+            args.platform_profile
+                .require_extension_preview_storage_format(format)?;
+        } else {
+            args.platform_profile
+                .require_extension_storage_format(format)?;
+        }
         // A bounded selection of module bodies (`--path-prefix`, which
         // `mssql-apply-source-change --extension` always passes) is overlaid
         // on the active rows without comparing anything. Anything else -- or
@@ -1765,9 +1776,8 @@ mod tests {
         StorageOrigin, StoragePayloads, StorageProvenance,
     };
 
-    #[test]
-    fn unadmitted_platform_fails_before_extension_registry_read() {
-        let args = MssqlLoadExtensionArgs {
+    fn disconnected_load() -> MssqlLoadExtensionArgs {
+        MssqlLoadExtensionArgs {
             platform_profile: MssqlNativePlatformProfile::Platform8_3_27_1989,
             rac: PathBuf::from("must-not-run-rac"),
             ras_endpoint: "must-not-connect".to_owned(),
@@ -1792,7 +1802,55 @@ mod tests {
             sqlcmd_trust_cert: true,
             platform: None,
             source_version: crate::cli::InfobaseConfigSourceVersion::V2_20,
-        };
+        }
+    }
+
+    #[test]
+    fn extension_preview_checks_ras_without_write_consent() {
+        let mut args = disconnected_load();
+        args.allow_non_lab = false;
+        args.dry_run = true;
+        for profile in [
+            MssqlNativePlatformProfile::Platform8_5_1_1150,
+            MssqlNativePlatformProfile::Platform8_5_1_1529,
+        ] {
+            args.platform_profile = profile;
+            let error = load_extensions(&args).unwrap_err().to_string();
+            assert!(error.contains("failed to launch rac"), "{error}");
+        }
+        args.platform_profile = MssqlNativePlatformProfile::Platform8_3_27_1989;
+        assert!(
+            load_extensions(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("not declared")
+        );
+    }
+
+    #[test]
+    fn extension_load_refuses_mutation_without_admission_before_connecting() {
+        let mut args = disconnected_load();
+        args.platform_profile = MssqlNativePlatformProfile::Platform8_5_1_1150;
+        args.allow_non_lab = false;
+        assert!(
+            load_extensions(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--allow-non-lab")
+        );
+        args.platform_profile = MssqlNativePlatformProfile::Platform8_5_1_1529;
+        args.allow_non_lab = true;
+        assert!(
+            load_extensions(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("not declared")
+        );
+    }
+
+    #[test]
+    fn unadmitted_platform_fails_before_extension_registry_read() {
+        let args = disconnected_load();
         let error = load_extensions(&args).expect_err("unadmitted build must fail closed");
         assert!(error.to_string().contains("not declared"));
     }
