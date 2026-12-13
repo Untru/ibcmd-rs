@@ -374,3 +374,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   route on both fixture profiles, including refusal before publication.
   The existing apply and retained-source gates stay independent.
   See the [round-trip results](evidence/bootstrap-eds-children-20261213.md).
+
+- [x] 9c. #817. Verify a first standalone File application with multiple nested
+  external sources against the independent service snapshots on both builds.
+  See the [File service results](evidence/first-multiple-eds-file-20261213.md).

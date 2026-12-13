@@ -225,7 +225,8 @@ pub fn plan_postgres_first(
     plan_with(input, options, NestedExternalSources::CompactFirst, None)
 }
 
-/// Plan the measured empty ExchangePlan on a File target with an exact build.
+/// First File publication with the measured exchange seed and nested source layouts.
+/// The File executor requires an exact build before entering this planner.
 pub fn plan_file_exchange(
     input: &BootstrapInput,
     options: &BootstrapOptions,
@@ -234,7 +235,7 @@ pub fn plan_file_exchange(
     plan_with(
         input,
         options,
-        NestedExternalSources::Disabled,
+        NestedExternalSources::FileFirst,
         Some(exchange_plan::Seed::File(clock)),
     )
 }
@@ -272,6 +273,7 @@ pub fn plan_postgres_recovery(
 enum NestedExternalSources {
     Disabled,
     CompactFirst,
+    FileFirst,
     RetainedRecovery,
 }
 
@@ -595,6 +597,7 @@ fn plan_with(
             } else if kind == external_layout::KIND {
                 if external_source_scope != NestedExternalSources::Disabled
                     && let Some(graph) = nested_external_sources::index_staged_graph(
+                        external_source_scope,
                         &row,
                         &names,
                         &staged,
@@ -645,14 +648,19 @@ fn plan_with(
         }
     }
     if !staged_external_graphs.is_empty() {
-        ensure!(
-            root_facts
-                .children
-                .iter()
-                .any(|(kind, owners)| { kind == external_layout::KIND && owners.len() == 1 }),
-            "unmeasured retained external-source owner census"
-        );
-        if external_source_scope == NestedExternalSources::CompactFirst {
+        if external_source_scope != NestedExternalSources::FileFirst {
+            ensure!(
+                root_facts
+                    .children
+                    .iter()
+                    .any(|(kind, owners)| kind == external_layout::KIND && owners.len() == 1),
+                "unmeasured retained external-source owner census"
+            );
+        }
+        if matches!(
+            external_source_scope,
+            NestedExternalSources::CompactFirst | NestedExternalSources::FileFirst
+        ) {
             let standalone = root_facts.children.iter().all(|(kind, objects)| {
                 objects.is_empty() || matches!(kind.as_str(), LANGUAGE_KIND | external_layout::KIND)
             });
@@ -662,7 +670,7 @@ fn plan_with(
                 .any(|(kind, objects)| kind == LANGUAGE_KIND && objects.len() == 1);
             ensure!(
                 standalone && has_one_language,
-                "first PostgreSQL nested external source requires its measured standalone cohort"
+                "first nested external source requires the measured standalone cohort"
             );
         }
     }
@@ -1055,7 +1063,11 @@ fn plan_with(
         generated_owners,
     )?;
     validate_schema_census(&physical.schema)?;
-    if external_source_scope == NestedExternalSources::CompactFirst && !external_graphs.is_empty() {
+    if matches!(
+        external_source_scope,
+        NestedExternalSources::CompactFirst | NestedExternalSources::FileFirst
+    ) && !external_graphs.is_empty()
+    {
         let help = physical::order_compact_external_help(&service[protocol::rows::HELP_PROPS])?;
         service.insert(protocol::rows::HELP_PROPS, help);
     }

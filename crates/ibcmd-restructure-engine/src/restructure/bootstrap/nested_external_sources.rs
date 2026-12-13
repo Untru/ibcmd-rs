@@ -174,6 +174,7 @@ fn staged_child_text(staged: &BTreeMap<String, &Vec<u8>>, id: &str) -> Result<Ve
 /// Index the complete retained owner tree before any descriptor is decoded
 /// back to XML. Hidden IDs share the complete first-publication UUID census.
 pub(super) fn index_staged_graph(
+    scope: super::NestedExternalSources,
     owner_text: &[u8],
     owner: &ObjectNames,
     staged: &BTreeMap<String, &Vec<u8>>,
@@ -186,8 +187,11 @@ pub(super) fn index_staged_graph(
     if cubes.is_empty() && tables.is_empty() && owner.children.is_empty() {
         return Ok(None);
     }
+    let single_kind = scope == super::NestedExternalSources::FileFirst
+        && owner.children.is_empty()
+        && matches!((tables.len(), cubes.len()), (1, 0) | (0, 1));
     ensure!(
-        cubes.len() == 1 && tables.len() == 1 && owner.children.len() == 1,
+        single_kind || (cubes.len() == 1 && tables.len() == 1 && owner.children.len() == 1),
         "unmeasured retained external-source child census"
     );
     let owner_name = owner
@@ -237,7 +241,7 @@ pub(super) fn index_staged_graph(
         let dimensions =
             external_data_source_children::dimension_table_refs(std::str::from_utf8(&text)?)?;
         ensure!(
-            dimensions.len() == 1,
+            dimensions.len() == 1 || (single_kind && dimensions.is_empty()),
             "unmeasured retained external-source DimensionTable census"
         );
         for id in dimensions {
@@ -713,7 +717,7 @@ impl Graph {
     pub(super) fn allocation_count(&self) -> usize {
         self.nodes().len() - 1
     }
-    pub(super) fn allocate(&self, running: &mut Running) -> Result<()> {
+    fn allocate(&self, running: &mut Running) -> Result<()> {
         for n in &self.root.children {
             for d in &n.children {
                 running.allocate(&d.descriptor.header.uuid, root::VIRTUAL_TABLE_KIND)?;
@@ -731,6 +735,24 @@ impl Graph {
             .map(|n| &n.descriptor)
             .find(|d| d.ref_id().ok() == Some(id))
     }
+}
+
+/// DBNames follows owner UUID order, unlike the declaration order used by
+/// NamesTables. Each graph allocates dimension tables immediately before
+/// the cube that owns them.
+pub(super) fn allocate_in_owner_order(graphs: &[Graph], running: &mut Running) -> Result<()> {
+    let mut owners = BTreeMap::new();
+    for graph in graphs {
+        let id = uuid::Uuid::parse_str(&graph.root.descriptor.header.uuid)?;
+        ensure!(
+            !id.is_nil() && owners.insert(id, graph).is_none(),
+            "invalid or repeated EDS owner"
+        );
+    }
+    for graph in owners.into_values() {
+        graph.allocate(running)?;
+    }
+    Ok(())
 }
 
 pub(super) fn append_types(graphs: &[Graph], sections: &mut Vec<Section>) -> Result<()> {
@@ -1342,6 +1364,7 @@ fn bind_retained_graph(
                     "retained owner is not an external source"
                 );
                 let graph = index_staged_graph(
+                    super::NestedExternalSources::RetainedRecovery,
                     &text,
                     &names,
                     &staged,
@@ -1767,7 +1790,6 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
             .iter()
             .filter(|n| n.descriptor.kind == eds::CUBE_KIND)
         {
-            let d = &n.descriptor;
             for t in &n.children {
                 let dim = &t.descriptor;
                 content.push_str(&block(
@@ -1782,6 +1804,17 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
                         .collect::<Result<Vec<_>>>()?,
                 ));
             }
+        }
+    }
+    // All dimensions precede the first cube, including across owners.
+    for g in graphs {
+        for n in g
+            .root
+            .children
+            .iter()
+            .filter(|n| n.descriptor.kind == eds::CUBE_KIND)
+        {
+            let d = &n.descriptor;
             content.push_str(&block(
                 &xdto_name(d, "RecordKey")?,
                 d.members

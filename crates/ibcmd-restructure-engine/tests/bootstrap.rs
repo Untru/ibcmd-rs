@@ -28,6 +28,8 @@ mod defined_type_source;
 mod defined_types;
 #[path = "bootstrap/empty_external_sources.rs"]
 mod empty_external_sources;
+#[path = "bootstrap/file_eds.rs"]
+mod file_eds;
 #[path = "../../../tests/support/information_register_source.rs"]
 mod information_register_source;
 #[path = "bootstrap/information_registers.rs"]
