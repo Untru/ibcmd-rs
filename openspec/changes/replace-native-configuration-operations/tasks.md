@@ -378,3 +378,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [x] 9c. #817. Verify a first standalone File application with multiple nested
   external sources against the independent service snapshots on both builds.
   See the [File service results](evidence/first-multiple-eds-file-20261213.md).
+
+- [x] 9d. #817. Check the shared first-publication plan on disposable SQL
+  targets and verify SQL service readback and repeat behavior.
+  See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).

@@ -21,4 +21,4 @@ declaration and type phases.
 - **GIVEN** a missing descriptor, duplicate identity, mixed unmeasured cohort or unsupported service shape
 - **WHEN** the planner examines the first stage
 - **THEN** it refuses publication without modifying the File database
-- **AND** the generic, recovery and SQL routes retain their separate admission rules
+- **AND** the generic and recovery routes keep their narrower admission rules

@@ -89,34 +89,43 @@ fn multiple_eds_file_owners_preserve_all_native_service_rows() -> anyhow::Result
             ..options()
         };
         assert!(plan(&input, &opts).is_err());
-        assert!(plan_mssql_exchange(&input, &opts, clock()).is_err());
-        assert!(plan_postgres_first(&input, &opts).is_err());
-        let actual = plan_file_exchange(&input, &opts, clock())?;
-        let mut comparisons = 0;
-        for (target, rows) in [
-            (&mut expected, &actual.params),
-            (&mut owners, &actual.files),
+        assert!(
+            ibcmd_restructure_engine::restructure::bootstrap::plan_postgres_recovery(&input, &opts)
+                .is_err()
+        );
+        for actual in [
+            plan_file_exchange(&input, &opts, clock())?,
+            plan_mssql_exchange(&input, &opts, clock())?,
+            plan_postgres_first(&input, &opts)?,
         ] {
-            for row in rows {
-                if let Some(bytes) = target.remove(&row.name) {
-                    assert_eq!(
-                        Sha256::digest(inflate_complete_row(&row.bytes)?),
-                        Sha256::digest(inflate_complete_row(&bytes)?),
-                        "{build} {}",
-                        row.name
-                    );
-                    comparisons += 1;
-                } else {
-                    assert!(
-                        !row.name.starts_with(EDS_FILE_OWNER_PREFIX)
-                            && !row.name.ends_with(SI_SUFFIX)
-                            && row.name != DB_NAMES
-                    );
+            let mut expected = expected.clone();
+            let mut owners = owners.clone();
+            let mut comparisons = 0;
+            for (target, rows) in [
+                (&mut expected, &actual.params),
+                (&mut owners, &actual.files),
+            ] {
+                for row in rows {
+                    if let Some(bytes) = target.remove(&row.name) {
+                        assert_eq!(
+                            Sha256::digest(inflate_complete_row(&row.bytes)?),
+                            Sha256::digest(inflate_complete_row(&bytes)?),
+                            "{build} {}",
+                            row.name
+                        );
+                        comparisons += 1;
+                    } else {
+                        assert!(
+                            !row.name.starts_with(EDS_FILE_OWNER_PREFIX)
+                                && !row.name.ends_with(SI_SUFFIX)
+                                && row.name != DB_NAMES
+                        );
+                    }
                 }
+                assert!(target.is_empty());
             }
-            assert!(target.is_empty());
+            assert_eq!(comparisons, 29);
         }
-        assert_eq!(comparisons, 29);
         // A missing descriptor must fail even with an internally consistent versions row.
         let omitted = "2f441b89-e78b-5f9b-9082-d752312c92bb";
         assert!(input.staged_rows.remove(omitted).is_some());
@@ -129,6 +138,8 @@ fn multiple_eds_file_owners_preserve_all_native_service_rows() -> anyhow::Result
             }))?,
         );
         assert!(plan_file_exchange(&input, &opts, clock()).is_err());
+        assert!(plan_mssql_exchange(&input, &opts, clock()).is_err());
+        assert!(plan_postgres_first(&input, &opts).is_err());
     }
     Ok(())
 }

@@ -216,13 +216,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     plan_with(input, options, NestedExternalSources::Disabled, None)
 }
 
-/// Plan the measured compact first PostgreSQL external-source cohort.
+/// Plan first PostgreSQL publication with the measured external-source layouts.
 /// The executor owns the empty physical preimage and exact target build.
 pub fn plan_postgres_first(
     input: &BootstrapInput,
     options: &BootstrapOptions,
 ) -> Result<BootstrapPlan> {
-    plan_with(input, options, NestedExternalSources::CompactFirst, None)
+    plan_with(input, options, NestedExternalSources::Initial, None)
 }
 
 /// First File publication with the measured exchange seed and nested source layouts.
@@ -235,12 +235,12 @@ pub fn plan_file_exchange(
     plan_with(
         input,
         options,
-        NestedExternalSources::FileFirst,
+        NestedExternalSources::Initial,
         Some(exchange_plan::Seed::File(clock)),
     )
 }
 
-/// Plan the measured empty ExchangePlan on an exact SQL Server target.
+/// Plan first SQL Server publication on an exact build, including exchange and nested sources.
 pub fn plan_mssql_exchange(
     input: &BootstrapInput,
     options: &BootstrapOptions,
@@ -249,7 +249,7 @@ pub fn plan_mssql_exchange(
     plan_with(
         input,
         options,
-        NestedExternalSources::Disabled,
+        NestedExternalSources::Initial,
         Some(exchange_plan::Seed::SqlServer(clock)),
     )
 }
@@ -272,8 +272,7 @@ pub fn plan_postgres_recovery(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NestedExternalSources {
     Disabled,
-    CompactFirst,
-    FileFirst,
+    Initial,
     RetainedRecovery,
 }
 
@@ -648,7 +647,7 @@ fn plan_with(
         }
     }
     if !staged_external_graphs.is_empty() {
-        if external_source_scope != NestedExternalSources::FileFirst {
+        if external_source_scope == NestedExternalSources::RetainedRecovery {
             ensure!(
                 root_facts
                     .children
@@ -657,10 +656,7 @@ fn plan_with(
                 "unmeasured retained external-source owner census"
             );
         }
-        if matches!(
-            external_source_scope,
-            NestedExternalSources::CompactFirst | NestedExternalSources::FileFirst
-        ) {
+        if external_source_scope == NestedExternalSources::Initial {
             let standalone = root_facts.children.iter().all(|(kind, objects)| {
                 objects.is_empty() || matches!(kind.as_str(), LANGUAGE_KIND | external_layout::KIND)
             });
@@ -1063,11 +1059,7 @@ fn plan_with(
         generated_owners,
     )?;
     validate_schema_census(&physical.schema)?;
-    if matches!(
-        external_source_scope,
-        NestedExternalSources::CompactFirst | NestedExternalSources::FileFirst
-    ) && !external_graphs.is_empty()
-    {
+    if external_source_scope == NestedExternalSources::Initial && !external_graphs.is_empty() {
         let help = physical::order_compact_external_help(&service[protocol::rows::HELP_PROPS])?;
         service.insert(protocol::rows::HELP_PROPS, help);
     }
