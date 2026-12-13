@@ -93,27 +93,89 @@ fn valid_name_and_type(name: &str, pattern: &str, type_refs: &BTreeMap<String, S
         && form_body::parse_form_type_pattern(pattern, type_refs, false).is_some()
 }
 
+fn valid_attribute_paths(record: &str) -> Result<bool> {
+    let list = fields(record)?;
+    let Some(entries) = ibcmd_form_schema::initial_attribute_entries(&list) else {
+        return Ok(false);
+    };
+    for entry in entries {
+        let path = fields(entry)?;
+        let Some(components) = ibcmd_form_schema::initial_attribute_path(&path) else {
+            return Ok(false);
+        };
+        for component in components {
+            let valid = match fields(component)?.as_slice() {
+                [index] => index.trim().parse::<i64>().is_ok(),
+                [index, id] => {
+                    index.trim().parse::<i64>().is_ok() && uuid::Uuid::parse_str(id.trim()).is_ok()
+                }
+                _ => false,
+            };
+            if !valid {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn valid_attribute_settings(record: &str) -> Result<bool> {
+    let settings = fields(record)?;
+    let Some(entries) = ibcmd_form_schema::initial_attribute_settings(&settings) else {
+        return Ok(false);
+    };
+    for pair in entries.chunks_exact(2) {
+        let [key, value] = pair else {
+            return Ok(false);
+        };
+        if !parse_1c_quoted_string(key).is_ok_and(|name| !name.trim().is_empty()) {
+            return Ok(false);
+        }
+        fields(value)?;
+    }
+    Ok(true)
+}
+
 fn validate_attribute(members: &[&str], type_refs: &BTreeMap<String, String>) -> Result<bool> {
     let Some(attribute) = ibcmd_form_schema::InitialFormAttribute::from_raw(members) else {
         return Ok(false);
     };
+    let valid = |name: &str, title: &str, pattern: &str, rights: [&str; 2], options: &str| {
+        valid_name_and_type(name, pattern, type_refs)
+            && form_body::parse_form_localized_strings_complete(title).is_some()
+            && rights.iter().all(|field| {
+                fields(field).is_ok()
+                    && form_body::form_command_interface_visibility_schema(field).is_some()
+            })
+            && fields(options)
+                .is_ok_and(|refs| form_body::form_reference_list_declared_members(&refs).is_some())
+    };
     let identity = fields(attribute.identity)?;
-    if !matches!(identity.as_slice(), [id] if is_integer(id.trim()))
-        || !valid_name_and_type(attribute.name, attribute.pattern, type_refs)
-        || form_body::parse_form_localized_strings_complete(attribute.title).is_none()
-        || attribute.rights.iter().any(|field| {
-            fields(field).is_err()
-                || form_body::form_command_interface_visibility_schema(field).is_none()
-        })
+    if !matches!(identity.as_slice(), [id] if id.trim().parse::<i64>().is_ok())
+        || !valid(
+            attribute.name,
+            attribute.title,
+            attribute.pattern,
+            attribute.rights,
+            attribute.options,
+        )
+        || !valid_attribute_settings(attribute.settings)?
     {
         return Ok(false);
     }
-    for record in attribute.records {
-        fields(record)?;
+    for record in attribute.paths {
+        if !valid_attribute_paths(record)? {
+            return Ok(false);
+        }
     }
     for column in attribute.columns {
         let column = fields(column)?;
-        if ibcmd_form_schema::FormAttributeColumnSchema::from_raw_layout(&column).is_none() {
+        let Some(col) = ibcmd_form_schema::InitialFormColumn::from_raw(&column) else {
+            return Ok(false);
+        };
+        if col.id.trim().parse::<i64>().is_err()
+            || !valid(col.name, col.title, col.pattern, col.rights, col.options)
+        {
             return Ok(false);
         }
     }

@@ -5361,7 +5361,7 @@ fn parse_form_attribute_save_entries(field: &str) -> Option<Vec<FormAttributeSav
         return None;
     }
     let count = fields.get(1)?.trim().parse::<usize>().ok()?;
-    if fields.len() != 2 + count {
+    if Some(fields.len()) != count.checked_add(2) {
         return None;
     }
     fields
@@ -5374,7 +5374,7 @@ fn parse_form_attribute_save_entries(field: &str) -> Option<Vec<FormAttributeSav
             // walks the platform writes, and refusing one entry threw the whole
             // list away.
             let components = entry.first()?.trim().parse::<usize>().ok()?;
-            if entry.len() != 1 + components {
+            if Some(entry.len()) != components.checked_add(1) {
                 return None;
             }
             if components == 0 {
@@ -11208,7 +11208,9 @@ pub(super) fn parse_form_reference_list(
 
 /// The declared members of a `{0, <count>, <uuid>…}` reference collection, or
 /// `None` when the slot does not state that shape.
-fn form_reference_list_declared_members<'a>(fields: &'a [&'a str]) -> Option<&'a [&'a str]> {
+pub(super) fn form_reference_list_declared_members<'a>(
+    fields: &'a [&'a str],
+) -> Option<&'a [&'a str]> {
     if fields.first().map(|field| field.trim()) != Some("0") {
         return None;
     }

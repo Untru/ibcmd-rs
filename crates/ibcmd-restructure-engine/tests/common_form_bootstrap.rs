@@ -295,6 +295,64 @@ fn native_envelope_counts_and_footer_are_checked_before_output() {
     let complete = format!("{{{}}}", complete.join(","));
     for (value, expected) in [
         (complete.clone(), true),
+        (complete.replacen(r#""Col""#, "{999}", 1), false),
+        (complete.replacen(r#""Col""#, r#""Col" "extra""#, 1), false),
+        (
+            complete.replacen(r#""Col",{1,0}"#, r#""Col",{1,1}"#, 1),
+            false,
+        ),
+        (
+            complete.replacen(
+                "{0,0},{0,0},0,0,0,1,{5,13,",
+                "{0,0},{0,1},0,0,0,1,{5,13,",
+                1,
+            ),
+            false,
+        ),
+        (
+            complete.replacen(
+                "{0,0},{0,0},0,0,0,1,{5,13,",
+                "{0,0},{0,1,{0}},0,0,0,1,{5,13,",
+                1,
+            ),
+            true,
+        ),
+        (
+            complete.replacen(
+                "{0,0},{0,0},0,0,0,1,{5,13,",
+                "{0,1},{0,0},0,0,0,1,{5,13,",
+                1,
+            ),
+            false,
+        ),
+        (
+            complete.replacen(
+                "{0,0},{0,0},0,0,0,1,{5,13,",
+                "{0,0},{0,1,{18446744073709551615}},0,0,0,1,{5,13,",
+                1,
+            ),
+            false,
+        ),
+        (
+            complete.replacen(
+                "{0,0},{0,0},0,0,0,1,{5,13,",
+                "{0,0},{0,18446744073709551615},0,0,0,1,{5,13,",
+                1,
+            ),
+            false,
+        ),
+        (
+            complete.replacen("{0,0},0},{0,0},{0,0}}}", "{0,1},0},{0,0},{0,0}}}", 1),
+            false,
+        ),
+        (
+            complete.replacen("{0,0},0},{0,0},{0,0}}}", "{0,0},0},{0,1},{0,0}}}", 1),
+            false,
+        ),
+        (
+            complete.replacen("{0,0},0},{0,0},{0,0}}}", "{0,0},0},{0,0},{0,1}}}", 1),
+            false,
+        ),
         (complete.replacen(",1,{5,13,", ",2,{5,13,", 1), false),
         (complete.replacen(",1,{5,13,", ",0,{5,13,", 1), false),
         (complete.replacen(",1,{5,13,", ",1,{99,13,", 1), false),

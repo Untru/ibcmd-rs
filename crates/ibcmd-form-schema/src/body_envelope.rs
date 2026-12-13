@@ -135,7 +135,9 @@ pub struct InitialFormAttribute<'a> {
     pub title: &'a str,
     pub pattern: &'a str,
     pub rights: [&'a str; 2],
-    pub records: [&'a str; 4],
+    pub paths: [&'a str; 2],
+    pub settings: &'a str,
+    pub options: &'a str,
     pub columns: &'a [&'a str],
 }
 impl<'a> InitialFormAttribute<'a> {
@@ -177,8 +179,71 @@ impl<'a> InitialFormAttribute<'a> {
             title,
             pattern,
             rights: [view, edit],
-            records: [usage, save, settings, options],
+            paths: [usage, save],
+            settings,
+            options,
             columns,
+        })
+    }
+}
+
+/// Both UseAlways and Save use the path lists emitted by format_form_attribute_save.
+pub fn initial_attribute_entries<'a>(values: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let [revision, count, entries @ ..] = values else {
+        return None;
+    };
+    (revision.trim() == "0" && count.trim().parse::<usize>().ok()? == entries.len())
+        .then_some(entries)
+}
+
+pub fn initial_attribute_path<'a>(path: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let (count, components) = path.split_first()?;
+    (count.trim().parse::<usize>().ok()? == components.len()).then_some(components)
+}
+
+/// Attribute settings are key/value pairs, not one member per item.
+pub fn initial_attribute_settings<'a>(values: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let [revision, count, entries @ ..] = values else {
+        return None;
+    };
+    (revision.trim() == "0" && count.trim().parse::<usize>().ok()?.checked_mul(2)? == entries.len())
+        .then_some(entries)
+}
+
+/// Member roles of format_form_attribute_column, shared by all column-bearing attributes.
+pub struct InitialFormColumn<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub title: &'a str,
+    pub pattern: &'a str,
+    pub rights: [&'a str; 2],
+    pub options: &'a str,
+}
+impl<'a> InitialFormColumn<'a> {
+    pub fn from_raw(fields: &[&'a str]) -> Option<Self> {
+        crate::FormAttributeColumnSchema::from_raw_layout(fields)?;
+        let [
+            _,
+            id,
+            reserved,
+            name,
+            title,
+            pattern,
+            view,
+            edit,
+            options,
+            check,
+        ] = fields
+        else {
+            return None;
+        };
+        (reserved.trim() == "0" && matches!(check.trim(), "0" | "1")).then_some(Self {
+            id,
+            name,
+            title,
+            pattern,
+            rights: [view, edit],
+            options,
         })
     }
 }

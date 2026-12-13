@@ -28,7 +28,9 @@ pub use root_records::{
 mod root_prefix;
 pub use body_envelope::{
     FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, InitialFormAttribute,
-    form_body_initial_footer, form_body_section_records, initial_form_parameter,
+    InitialFormColumn, form_body_initial_footer, form_body_section_records,
+    initial_attribute_entries, initial_attribute_path, initial_attribute_settings,
+    initial_form_parameter,
 };
 pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
