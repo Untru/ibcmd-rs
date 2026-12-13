@@ -23,10 +23,34 @@ jobs:
         shell: pwsh
         working-directory: ibcmd-rs-lab/repos/issue-380-sql
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the controls under test
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: ibcmd-rs-lab/repos/issue-380-sql
           persist-credentials: false
+          sparse-checkout: scripts/status-lab
+      # This fixture exercises the archived protocol 1.4 contract. The three
+      # Rust inputs are read as evidence only. Never substitute current sources.
+      - name: Check out the reviewed API base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6ca6ade04ceee151f056e29acb5cd6deaaa9fbc4
+          path: ibcmd-rs-lab/api-base
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/server/mod.rs
+            /src/server/rpc.rs
+            /src/stored_objects.rs
+      - name: Materialize the three API witnesses without line ending conversion
+        run: |
+          $api = Join-Path $env:GITHUB_WORKSPACE 'ibcmd-rs-lab/api-base'
+          $revision = git -C $api rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $revision -ne '6ca6ade04ceee151f056e29acb5cd6deaaa9fbc4') { throw 'API revision' }
+          if (Test-Path -LiteralPath 'src') { throw 'unexpected source tree in fixture' }
+          $prefix = $PWD.Path.Replace('\', '/') + '/'
+          git -C $api -c core.autocrlf=false -c core.eol=lf checkout-index "--prefix=$prefix" -- src/server/mod.rs src/server/rpc.rs src/stored_objects.rs
+          if ($LASTEXITCODE -ne 0) { throw 'API fixture checkout' }
       - name: Windows kernel controls (exact seven tests, no skips)
         id: gate
         run: |
