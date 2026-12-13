@@ -38,6 +38,7 @@ const CONFIG_DUMP_INFO: &str = "ConfigDumpInfo.xml";
 const TABLELESS_FAMILIES: &[(&str, &str)] = &[
     ("CommonForms", "CommonForm"),
     ("DataProcessors", "DataProcessor"),
+    ("Reports", "Report"),
     ("HTTPServices", "HTTPService"),
     ("Subsystems", "Subsystem"),
     ("CommonModules", "CommonModule"),
@@ -1116,7 +1117,7 @@ pub(crate) fn structural_refusals(diff: &TreeDiff, root_edit_supported: bool) ->
     refused
 }
 
-fn is_tableless_family(family: &str) -> bool {
+pub(crate) fn is_tableless_family(family: &str) -> bool {
     TABLELESS_FAMILIES.iter().any(|(dir, _)| *dir == family)
 }
 
@@ -1844,6 +1845,26 @@ mod tests {
             false,
         );
         assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    #[test]
+    fn report_updates_keep_descriptor_and_storage_guards() {
+        assert!(is_tableless_root_child("Report"));
+        let changes = diff(
+            &["Reports/Summary.xml", "Reports/Summary/Forms/Main.xml"],
+            &[
+                "Reports/Extra.xml",
+                "Reports/Extra/Templates/Data/Ext/Template.xml",
+            ],
+            &[],
+        );
+        assert!(structural_refusals(&changes, true).is_empty());
+        let unsupported = diff(
+            &["InformationRegisters/Sales.xml"],
+            &["Reports/Extra/Unknown/Unexpected.xml"],
+            &[],
+        );
+        assert_eq!(structural_refusals(&unsupported, true).len(), 2);
     }
 
     #[test]

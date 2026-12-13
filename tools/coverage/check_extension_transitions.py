@@ -120,6 +120,19 @@ def run(exe, platform, work):
             fields = ["DontIndex"] * 7
             fields[position - 1] = mode
             cases[key] = fields
+    # A tableless Report and a stored register can enter the same update.
+    from extension_transitions import add_member, read, replace, write
+    from model_trials import extension_controls
+    combined = work / "indexed-report"
+    shutil.copytree(work / "indexed", combined)
+    report = next(tree for name, tree in extension_controls(platform) if name == "minimal-Report")
+    (combined / "Reports").mkdir(exist_ok=True)
+    (combined / "Reports/Cov_Summary.xml").write_bytes(
+        report["Reports/CovTemplate.xml"].replace(b"CovTemplate", b"Cov_Summary"))
+    conf = combined / "Configuration.xml"
+    add_member(combined, "<Enum>Cov_Provider</Enum>", "Report", "Cov_Summary")
+    write(conf, replace(read(conf), "<Version>1.2.0.7</Version>", f"<Version>1.2.0.{revision}</Version>"))
+    cases["indexed-report"] = cases["indexed"]
     identity, versions = set(), set()
     for case, expected in cases.items():
         conf = ET.parse(work / case / "Configuration.xml").getroot()
