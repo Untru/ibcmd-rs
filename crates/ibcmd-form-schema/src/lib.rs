@@ -2077,12 +2077,39 @@ pub struct FormCommandSchema<'a> {
 
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
+    pub const LEGACY_REVISION: &'static str = "9";
+    pub const MODERN_REVISION: &'static str = "11";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
         19usize.checked_add(bindings.checked_sub(1)?.checked_mul(2)?)
+    }
+
+    /// Validate the revision-specific command length and modern trailing
+    /// ActionPurpose/SelectedRowsUse without accepting the truncated layout.
+    pub fn exact_member_layout(fields: &[&str], bindings: usize) -> bool {
+        let Some(member_count) = Self::member_count_8_3_27(bindings) else {
+            return false;
+        };
+        if fields
+            .get(Self::ACTION_BINDING_COUNT_SLOT)
+            .and_then(|field| field.trim().parse::<usize>().ok())
+            != Some(bindings)
+        {
+            return false;
+        }
+        match fields.first().map(|field| field.trim()) {
+            Some(Self::LEGACY_REVISION) => fields.len() == member_count,
+            Some(Self::MODERN_REVISION) => {
+                member_count.checked_add(2) == Some(fields.len())
+                    && fields[member_count..]
+                        .iter()
+                        .all(|field| matches!(field.trim(), "0" | "1" | "2"))
+            }
+            _ => false,
+        }
     }
 
     /// Slot 15 is the command's action-binding count, and each binding past
@@ -2104,15 +2131,12 @@ impl<'a> FormCommandSchema<'a> {
         picture_value: &[&str],
         picture_reference: &[&str],
     ) -> Option<Self> {
-        if !matches!(fields.first().map(|field| field.trim()), Some("9" | "11")) {
-            return None;
-        }
         let bindings = fields
             .get(Self::ACTION_BINDING_COUNT_SLOT)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
         let member_count = Self::member_count_8_3_27(bindings)?;
-        if fields.len() != member_count {
+        if !Self::exact_member_layout(fields, bindings) {
             return None;
         }
         for index in 0..bindings.checked_sub(1)? {
@@ -2149,7 +2173,10 @@ impl<'a> FormCommandSchema<'a> {
             return None;
         }
 
-        let current_row_use = match fields.last().map(|field| field.trim()) {
+        let current_row_use = match fields
+            .get(member_count.checked_sub(1)?)
+            .map(|field| field.trim())
+        {
             Some("0") => Some(FormCommandCurrentRowUse::Use),
             Some("1") => Some(FormCommandCurrentRowUse::DontUse),
             Some("2") => None,

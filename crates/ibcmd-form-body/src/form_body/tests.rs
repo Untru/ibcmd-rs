@@ -9526,6 +9526,33 @@ fn extracts_a_form_command_whose_only_action_is_a_later_binding() {
 }
 
 #[test]
+fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
+    let classic = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let prefix = classic.trim_end_matches('}').replacen("{9,", "{11,", 1);
+    let modern = format!("{prefix},1,0}}");
+    let refs = BTreeMap::new();
+    assert!(validate_form_command_record(classic, &refs));
+    assert!(validate_form_command_record(&modern, &refs));
+    let command = parse_form_command(&modern, &refs).unwrap();
+    assert_eq!(command.extra_actions, ["AfterHandler"]);
+    assert!(command.current_row_use.is_none());
+    for suffix in ["", ",1", ",1,0,0", ",1,3", ",3,1", ",1,{0}"] {
+        assert!(
+            !validate_form_command_record(&format!("{prefix}{suffix}}}"), &refs),
+            "{suffix}"
+        );
+    }
+    assert!(!validate_form_command_record(
+        &modern.replacen("{11,", "{9,", 1),
+        &refs
+    ));
+    assert!(!validate_form_command_record(
+        &modern.replacen("{11,", "{12,", 1),
+        &refs
+    ));
+}
+
+#[test]
 fn extracts_primary_and_later_form_command_actions() {
     let command = parse_form_command(
         r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#,

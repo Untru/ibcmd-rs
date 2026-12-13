@@ -5,7 +5,10 @@ use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, S
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::{Brace, parse_row_strict},
-    common::{Header, style_item_uses_modern_palette, validate_registry_identity},
+    common::{
+        Header, style_item_uses_modern_palette, validate_registry_identity,
+        validate_registry_synonyms,
+    },
     compile_descriptor,
     export::{
         ExportContext, ObjectNames, decode_object, names::owned_objects_strict, object_names,
@@ -263,16 +266,7 @@ pub(super) fn verify(
                 header.uuid == *object,
                 "descriptor identity differs from staged owner"
             );
-            // Common attributes' native registry names are not BSL identifiers.
-            // An applying field is checked against the XML NCName domain by the
-            // XDTO writer. Preserve the independent synonym-language checks.
-            let registry_name = if kind == ibcmd_restructure::schema::common_attribute_layout::KIND
-            {
-                kind
-            } else {
-                &header.name
-            };
-            validate_registry_identity(registry_name, &header.synonym)?;
+            validate_identity(Some(kind), &header.name, &header.synonym)?;
             ensure!(
                 ibcmd_1c_text::is_source_path_segment(&header.name),
                 "descriptor has an unrepresentable source name"
@@ -604,4 +598,27 @@ pub(super) fn verify(
         }
     }
     Ok(headers)
+}
+
+/// Stored common form names have a source-path domain, including punctuation
+/// written by both platform families. Common attribute fields have their own
+/// NCName check in the XDTO writer. All share the same synonym language rules.
+pub(super) fn validate_identity(
+    kind: Option<&str>,
+    name: &str,
+    synonyms: &[(String, String)],
+) -> Result<()> {
+    match kind {
+        Some(COMMON_FORM_KIND) => {
+            ensure!(
+                ibcmd_1c_text::is_source_path_segment(name),
+                "common form name is not a portable source path segment"
+            );
+            validate_registry_synonyms(synonyms)
+        }
+        Some(ibcmd_restructure::schema::common_attribute_layout::KIND) => {
+            validate_registry_synonyms(synonyms)
+        }
+        _ => validate_registry_identity(name, synonyms),
+    }
 }

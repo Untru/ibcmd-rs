@@ -102,6 +102,12 @@ pub fn validate_registry_identity(name: &str, synonyms: &[(String, String)]) -> 
             && chars.all(|ch| ch.is_alphanumeric() || ch == '_'),
         "metadata name is not a 1C identifier"
     );
+    validate_registry_synonyms(synonyms)
+}
+
+/// Validate the registry's shared language keys independently of each
+/// metadata family's name domain.
+pub fn validate_registry_synonyms(synonyms: &[(String, String)]) -> Result<()> {
     let mut languages = std::collections::BTreeSet::new();
     anyhow::ensure!(
         synonyms.iter().all(|(language, _)| {

@@ -1010,16 +1010,9 @@ fn plan_with(
     }
     let mut service = seeds::cache_rows();
     for record in &records {
-        let registry_name = if kinds
-            .get(&record.uuid)
-            .is_some_and(|kind| kind == ibcmd_restructure::schema::common_attribute_layout::KIND)
-        {
-            ibcmd_restructure::schema::common_attribute_layout::KIND
-        } else {
-            &record.name
-        };
-        ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
-            registry_name,
+        registry_only::validate_identity(
+            kinds.get(&record.uuid).map(String::as_str),
+            &record.name,
             &record.synonyms,
         )?;
     }

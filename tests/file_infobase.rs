@@ -5041,10 +5041,8 @@ fn create_and_apply_retains_created_stage_when_first_plan_refuses() {
     let dir = scratch("create-apply-refusal");
     let db = dir.join("base");
     let report = dir.join("create.json");
-    // Use the retained fixture's exact stored CF, not a new XML compiler
-    // roundtrip: the refusal under test must occur after successful staging.
     let donor = infobase(&dir, "default-button");
-    let cf = dir.join("unsupported.cf");
+    let cf = dir.join("default-button.cf");
     ok(&run_without_platform(&[
         "infobase".into(),
         "config".into(),
@@ -5054,25 +5052,75 @@ fn create_and_apply_retains_created_stage_when_first_plan_refuses() {
         "--db".into(),
         cf.clone().into_os_string(),
     ]));
-    let mut load = std::ffi::OsString::from("--load=");
-    load.push(cf);
-    let mut reportarg = std::ffi::OsString::from("--report=");
-    reportarg.push(&report);
-    let result = run_without_platform(&[
-        "infobase".into(),
-        "create".into(),
-        db_path(&db),
-        "--platform=8.5.1.1529".into(),
-        "--create-database".into(),
-        "--locale=en_US".into(),
-        load,
-        "--apply".into(),
-        reportarg,
-    ]);
-    assert!(
-        !result.status.success(),
-        "unadmitted CommonForm was applied"
-    );
+    let create = |db: &Path, cf: &Path, report: &Path| {
+        let mut load = std::ffi::OsString::from("--load=");
+        load.push(cf);
+        let mut reportarg = std::ffi::OsString::from("--report=");
+        reportarg.push(report);
+        run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(db),
+            "--platform=8.5.1.1529".into(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+            load,
+            "--apply".into(),
+            reportarg,
+        ])
+    };
+
+    let valid = dir.join("valid");
+    ok(&create(&valid, &cf, &dir.join("valid.json")));
+    let mut applied = ibcmd_filedb::FileDb::open(&valid).unwrap();
+    assert!(!applied.config_rows("CONFIG").unwrap().is_empty());
+    assert!(applied.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(applied);
+
+    // Preserve CF framing, the owner and its inventory. Only the managed
+    // body is invalid, so it reaches the first planner after staging.
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let (version, mut entries) = packed_cf_rows(&cf);
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::COMMON_FORM_KIND,
+    };
+    let identity =
+        ibcmd_restructure_engine::restructure::plan::configuration_uuid(&entries["root"]).unwrap();
+    let root = ibcmd_metadata_model::metadata_model::brace::parse_row(
+        &inflate_complete_row(&entries[&identity]).unwrap(),
+    )
+    .unwrap();
+    let facts =
+        ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts(&root)
+            .unwrap();
+    let form = &facts
+        .children
+        .iter()
+        .find(|(kind, _)| kind == COMMON_FORM_KIND)
+        .unwrap()
+        .1[0];
+    let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+        .route(
+            COMMON_FORM_KIND,
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::FormModule,
+        )
+        .unwrap();
+    let body = &format!("{form}{}", route.suffix());
+    assert!(entries.contains_key(body));
+    let invalid = ibcmd_module_blob::deflate_raw(br#"{4,{50},"",{0}}"#).unwrap();
+    entries.insert(body.clone(), invalid.clone());
+    let packed = write_format15_to_vec(&Format15Document::new(
+        version,
+        entries
+            .into_iter()
+            .map(|(key, bytes)| Format15Element::named(&key, Some(bytes)))
+            .collect(),
+    ))
+    .unwrap();
+    let damaged = dir.join("invalid-form.cf");
+    fs::write(&damaged, packed).unwrap();
+    let result = create(&db, &damaged, &report);
+    assert!(!result.status.success(), "damaged CommonForm was applied");
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(value["ok"], false);
     assert_eq!(
@@ -5084,7 +5132,13 @@ fn create_and_apply_retains_created_stage_when_first_plan_refuses() {
     assert_eq!(value["apply"]["ok"], false);
     let mut file = ibcmd_filedb::FileDb::open(&db).unwrap();
     assert!(file.config_rows("CONFIG").unwrap().is_empty());
-    assert!(!file.config_rows("CONFIGSAVE").unwrap().is_empty());
+    let staged = file.config_rows("CONFIGSAVE").unwrap();
+    assert!(!staged.is_empty());
+    assert!(
+        staged
+            .iter()
+            .any(|row| &row.file_name == body && row.binary == invalid)
+    );
     assert!(ibcmd_filedb::backup_file(&db).exists());
 }
 

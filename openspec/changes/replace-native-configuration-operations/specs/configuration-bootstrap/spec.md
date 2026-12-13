@@ -387,3 +387,24 @@ the tolerant reader used for standalone export.
 - **GIVEN** an inconsistent inventory, an ordinary form body, an unaccounted asset or an unmeasured managed form record
 - **WHEN** the planner inspects the stage
 - **THEN** it SHALL refuse before returning a publication plan and leave active data untouched
+
+### Requirement: Preserve portable common form names and complete command revisions
+
+Initial CommonForm publication SHALL preserve each stored name as a single
+verbatim portable source path segment. It SHALL reject path substitution,
+ambiguous or duplicate names and malformed synonym language keys. This rule
+does not change identifier requirements for other metadata families.
+
+#### Scenario: A stored form name includes a colour value
+
+- **GIVEN** a stored common form name with an embedded number sign
+- **WHEN** a configuration is first applied on either supported family
+- **THEN** the initial registry SHALL retain the entire name
+- **AND** names containing path separators or device aliases SHALL be refused.
+
+#### Scenario: A modern command declares multiple action bindings
+
+- **GIVEN** a modern form command with its declared action bindings
+- **WHEN** the initial planner checks the command
+- **THEN** it SHALL check the revision-specific length and both appended option values
+- **AND** it SHALL read the current row setting before the appended options and reject truncated or extended records.

@@ -146,3 +146,101 @@ fn native_bodyless_common_forms_publish_registry_and_presentation_caches() {
         }
     }
 }
+
+#[test]
+fn common_form_stored_names_round_trip_verbatim() {
+    use ibcmd_restructure::service_cache::rows;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let baseline = input(profile, false, true);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = plan(&baseline, &opts).unwrap();
+        let registry =
+            |result: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+                inflate(
+                    &result
+                        .params
+                        .iter()
+                        .find(|row| row.name == rows::REGISTRY)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap()
+            };
+        let old_registry = registry(&original);
+        let parsed = ibcmd_restructure_engine::si::parse(&old_registry).unwrap();
+        let entry = parsed
+            .records
+            .iter()
+            .find(|x| x.name == "CovFormType_Managed")
+            .unwrap();
+        let source =
+            String::from_utf8(inflate(&baseline.staged_rows[&entry.uuid]).unwrap()).unwrap();
+        let marker = format!(r#""{}""#, entry.name);
+        assert_eq!(source.matches(&marker).count(), 1);
+        for invalid in [
+            "..",
+            ".",
+            "NUL",
+            "COM1",
+            "bad:drive",
+            "bad/name",
+            r"bad\name",
+            "bad.",
+            "bad ",
+        ] {
+            let mut changed = baseline.clone();
+            changed.staged_rows.insert(
+                entry.uuid.clone(),
+                deflate(
+                    source
+                        .replace(&marker, &format!(r#""{invalid}""#))
+                        .as_bytes(),
+                )
+                .unwrap(),
+            );
+            assert!(plan(&changed, &opts).is_err(), "{invalid}");
+        }
+        for (prefix, suffix) in [
+            ("", "_#162779"),
+            ("#", ""),
+            ("1", ""),
+            ("", " WithSpace"),
+            ("", ".Dot"),
+            ("", "-Dash"),
+        ] {
+            let mut changed = baseline.clone();
+            let mut expected = old_registry.clone();
+            let name = format!("{prefix}{}{suffix}", entry.name);
+            let replacement = format!("\"{name}\"");
+            changed.staged_rows.insert(
+                entry.uuid.clone(),
+                deflate(source.replace(&marker, &replacement).as_bytes()).unwrap(),
+            );
+            let record = String::from_utf8(old_registry[entry.start..entry.end].to_vec()).unwrap();
+            expected.splice(
+                entry.start..entry.end,
+                record.replacen(&marker, &replacement, 1).into_bytes(),
+            );
+            let result =
+                plan(&changed, &opts).expect("native stored names need not be BSL identifiers");
+            assert_eq!(registry(&result), expected);
+            assert_eq!(result.schema.to_text(), original.schema.to_text());
+            assert_eq!(result.names.to_text(), original.names.to_text());
+            for row in result
+                .params
+                .iter()
+                .filter(|r| r.name.ends_with(".si") && r.name != rows::REGISTRY)
+            {
+                let old = original
+                    .params
+                    .iter()
+                    .find(|other| other.name == row.name)
+                    .unwrap();
+                assert_eq!(inflate(&row.bytes).unwrap(), inflate(&old.bytes).unwrap());
+            }
+        }
+    }
+}
