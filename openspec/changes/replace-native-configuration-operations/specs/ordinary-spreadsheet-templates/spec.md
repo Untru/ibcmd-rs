@@ -24,3 +24,10 @@ foreign header, unsupported revision or noncanonical trailer before writing.
 #### Scenario: Malformed spreadsheet
 - **WHEN** the owner or suffix does not match or the stored body fails validation
 - **THEN** publication refuses without changing either configuration
+
+#### Scenario: Retain an earlier spreadsheet body from CF
+- **GIVEN** a stored revision-6 spreadsheet in a saved CF fixture
+- **WHEN** first publication verifies its complete record
+- **THEN** require its own header, matching root revision, short language record and print layout
+- **AND** preserve the original bytes without adding the revision-12 trailer
+- **AND** standalone strict compilation continues to require revision 12

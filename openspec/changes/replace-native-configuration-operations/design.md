@@ -99,3 +99,12 @@ invariants. A module edit may advance the generation but must
 preserve both template version entries and all parts of its descriptor and
 body. Scalar template edits keep their existing admission boundary.
 No schema change or extra table is associated with a spreadsheet.
+
+### Earlier spreadsheet records retained from CF
+
+The legacy font and merge corpora for both platform dialects contain
+revision-6 MOXCEL streams. The binary header agrees with the root revision.
+They have the short language record, a revision-2 print record, and end
+after the mask table. Require these boundaries together. Do not relax the
+standalone compiler's revision-12 contract or infer a layout by dropping a
+damaged trailer.

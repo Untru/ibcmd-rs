@@ -129,6 +129,43 @@ mod tests {
     use ibcmd_restructure::names::deflate;
 
     #[test]
+    fn spreadsheet_publication_requires_the_legacy_envelope_and_layout_together() {
+        let header = b"MOXCEL\0\x08\0\x01\0\x06\0";
+        let text = concat!(
+            r#"{8,1,6,{"en","en",0,1,"en","English","English"},{1,0},{0},0,"#,
+            "{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},1,2,0,",
+            "{2,0,00000000-0000-0000-0000-000000000000,0},1,0,0,5,0,0,0,0,0,",
+            r#"{0},{0},{0},{0},"",{{0,1,6,{"N",1000}}},"#,
+            "{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000},",
+            r#"0,0,0,0,0,0,0,1,0,1,0,1,{6,0,0,100,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1},"#,
+            r#"0,0,0,2,{3,3,{-1}},{3,3,{-3}},0,0,0,"",0,"#,
+            r#"{2,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,"",0,0,0,0,0,0},{0},0}"#
+        );
+        let verify = |head: &[u8], value: &str| {
+            let bytes = [head, b"\xef\xbb\xbf", value.as_bytes()].concat();
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::Spreadsheet,
+                "0",
+                &deflate(&bytes).unwrap(),
+            )
+        };
+        verify(header, text).unwrap();
+        assert!(verify(mxl::SpreadsheetTemplate::HEADER, text).is_err());
+        for (before, after) in [
+            ("{8,1,6,", "{8,1,12,"),
+            (r#""English"}"#, r#""English",0}"#),
+            ("{2,0,0,100,", "{3,0,0,100,"),
+            ("{0},0}", "{0},0,0,0,1,0,0,0}"),
+            ("{0},0}", "{0}}"),
+        ] {
+            let broken = text.replacen(before, after, 1);
+            assert_ne!(broken, text);
+            assert!(verify(header, &broken).is_err(), "{before}");
+        }
+    }
+
+    #[test]
     fn spreadsheet_publication_rejects_foreign_or_incomplete_rows() {
         let plain = [
             mxl::SpreadsheetTemplate::HEADER,
@@ -161,6 +198,48 @@ mod tests {
         assert!(validate_sheet(&trailing).is_err());
         assert!(validate_sheet(&blob[..blob.len() - 1]).is_err());
         let text = String::from_utf8(plain).unwrap();
+        let columns = "{3,0,00000000-0000-0000-0000-000000000000,0},0,0,0";
+        let cell = r#"{16,0,{1,1,{"en","Hello"}},0}"#;
+        let mut accepted = Vec::new();
+        for (key, from, to) in [
+            ("printer count", "{{0,0}}", "{{0,1}}"),
+            (
+                "printer duplicate",
+                "{{0,0}}",
+                r#"{{0,2,6,{"N",1000},6,{"N",600}}}"#,
+            ),
+            ("printer outer", "{{0,0}}", "{{0,0},1}"),
+            ("UUID", columns, "{3,0,garbage,0},0,0,0"),
+            (
+                "default set",
+                columns,
+                "{3,0,11111111-1111-1111-1111-111111111111,0},0,0,0",
+            ),
+            (
+                "columns index",
+                columns,
+                "{3,0,00000000-0000-0000-0000-000000000000,0},0,0,1,0,0",
+            ),
+            (
+                "extra set",
+                columns,
+                "{3,0,00000000-0000-0000-0000-000000000000,0},0,1,{3,0,00000000-0000-0000-0000-000000000000,0},0",
+            ),
+            ("mask", cell, "{128,0}"),
+            ("missing text", cell, "{16,0}"),
+            ("text count", cell, r#"{16,0,{1,2,{"en","Hello"}},0}"#),
+            ("extra member", cell, r#"{16,0,{1,1,{"en","Hello"}},0,0}"#),
+        ] {
+            let broken = text.replacen(from, to, 1);
+            assert_ne!(broken, text);
+            if validate_sheet(&deflate(broken.as_bytes()).unwrap()).is_ok() {
+                accepted.push(key);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+        let valid=text.replace(columns, "{3,0,00000000-0000-0000-0000-000000000000,0},0,1,{3,0,11111111-1111-1111-1111-111111111111,0},1,0,0")
+               .replace("{{0,0}}",r#"{{0,1,6,{"N",1000}}}"#);
+        validate_sheet(&deflate(valid.as_bytes()).unwrap()).unwrap();
         for (from, to) in [
             (r#"{0},{0},{0},{0},"""#, r#"{0},{0},{0},{1},"""#),
             ("{0},0,0,0,1,0,0,0}", "{1},0,0,0,1,0,0,0}"),

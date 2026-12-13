@@ -129,8 +129,12 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
         ));
     }
 
+    // Only full publication may preserve an evidenced legacy envelope.
+    // Never infer an older revision from a missing or malformed trailer.
+    let legacy =
+        layout == Layout::Publication && plain.starts_with(SpreadsheetTemplate::LEGACY_HEADER);
     let body_start = if layout != Layout::Compatible {
-        if !plain.starts_with(SpreadsheetTemplate::HEADER) {
+        if !legacy && !plain.starts_with(SpreadsheetTemplate::HEADER) {
             return Err(MxlCodecError::UnsupportedLayout(
                 "unknown MOXCEL binary header".to_string(),
             ));
@@ -148,8 +152,8 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
         })?
     };
 
-    // Only the root's first four and last six fields are read below, so the
-    // body is checked the way the full parse checks it without building the
+    // The envelope only needs the head and trailer. Its nested syntax is
+    // checked the way the full parse checks it without building the
     // tree of the rest.
     let head = SpreadsheetTemplate::HEAD;
     let tail = SpreadsheetTemplate::TRAILER.len();
@@ -224,7 +228,7 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
         .and_then(|token| token.parse::<usize>().ok())
         .is_some_and(|count| {
             count <= 64
-                && (language.len() == count * 3 + 5
+                && ((!legacy && language.len() == count * 3 + 5)
                     || (short_language_record && language.len() == count * 3 + 4))
         });
     if !language_shape_ok {
@@ -232,7 +236,13 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
             "MOXCEL language descriptor has an unknown layout".to_string(),
         ));
     }
-    if strict {
+    if legacy {
+        exact_token(
+            &fields[SpreadsheetTemplate::REVISION],
+            "6",
+            "MOXCEL legacy revision",
+        )?;
+    } else if strict {
         // Every stored spreadsheet row of both corpora (14 046 ERP УХ, 61
         // БСП) opens `{8,1,12,`: the third member is a constant of the
         // format, not a column count.
@@ -255,7 +265,7 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
         .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
     if layout == Layout::Publication {
         let text = &plain[body_start..];
-        if !text.as_bytes().starts_with(ROOT_PREFIX) || document_sections(text).is_none() {
+        if !text.as_bytes().starts_with(ROOT_PREFIX) || document_sections(text, legacy).is_none() {
             return Err(MxlCodecError::InvalidShape(
                 "invalid MOXCEL document sections".to_string(),
             ));
@@ -269,7 +279,7 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
     })
 }
 
-/// Walk the compiler's revision-12 root after the generic grammar has
+/// Walk the stored document root after the generic grammar has
 /// checked the complete input. Keep records borrowed: counts from the
 /// document never determine allocations or unchecked offsets.
 struct Fields<'a>(&'a str);
@@ -286,7 +296,17 @@ impl<'a> Fields<'a> {
     }
 
     fn take(&mut self) -> Option<&'a str> {
-        let end = if self.0.starts_with('{') {
+        let end = if self.0.starts_with('"') {
+            // Quoted parameter names may contain commas and doubled quotes.
+            let mut pos = 1;
+            loop {
+                pos += self.0.get(pos..)?.find('"')? + 1;
+                if self.0.as_bytes().get(pos) != Some(&b'"') {
+                    break pos;
+                }
+                pos += 1;
+            }
+        } else if self.0.starts_with('{') {
             ibcmd_1c_text::scan_1c_braced_value(self.0, 0)?
         } else {
             self.0.find(',').unwrap_or(self.0.len())
@@ -337,7 +357,10 @@ impl<'a> Fields<'a> {
         ibcmd_1c_text::for_each_1c_braced_field(self.take()?, 0, |value, _| {
             let value = value.trim();
             if declared.is_none() {
-                declared = value.parse::<usize>().ok().and_then(|n| n.checked_mul(2));
+                declared = value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(SpreadsheetTemplate::PAIR_WIDTH));
                 return declared.is_some();
             }
             members += 1;
@@ -351,23 +374,108 @@ impl<'a> Fields<'a> {
     }
 }
 
-fn columns(fields: &mut Fields<'_>) -> Option<()> {
+fn localized(mut data: Fields<'_>) -> Option<()> {
+    data.exact("1")?;
+    data.counted(|values| {
+        let mut entry = values.record()?;
+        quoted(entry.take()?)?;
+        quoted(entry.take()?)?;
+        entry.done()
+    })?;
+    data.done()
+}
+
+fn quoted(value: &str) -> Option<()> {
+    value.strip_prefix('"')?.strip_suffix('"').map(|_| ())
+}
+
+fn cell(mut data: Fields<'_>, header: bool) -> Option<()> {
+    use SpreadsheetTemplate as S;
+    let mask = data.number()?;
+    let allowed = if header { S::TEXT } else { S::CELL_MASK };
+    if mask & !allowed != 0 {
+        return None;
+    }
+    data.number()?.checked_add(1)?;
+    let has = |flag| mask & flag != 0;
+    if has(S::CONTROL) {
+        data.exact("1")?;
+        data.record()?;
+    }
+    for flag in [S::VALUE, S::DETAIL] {
+        if has(flag) {
+            data.record()?;
+        }
+    }
+    for flag in [S::DETAIL_PARAMETER, S::PICTURE_PARAMETER] {
+        if has(flag) {
+            quoted(data.take()?)?;
+        }
+    }
+    if has(S::TEXT) {
+        localized(data.record()?)?;
+    }
+    if has(S::NOTE) {
+        localized(data.record()?)?;
+        data.exact("1")?;
+        data.record()?;
+    }
+    if has(S::TEXT) && ibcmd_1c_text::parse_1c_bool_field(Some(data.take()?))? {
+        let mut formatted = data.record()?;
+        formatted.exact("1")?;
+        localized(formatted.record()?)?;
+        formatted.exact("1")?;
+        formatted.done()?;
+    }
+    data.done()
+}
+
+fn printer(mut wrapper: Fields<'_>) -> Option<()> {
+    let mut settings = wrapper.record()?;
+    wrapper.done()?;
+    settings.exact("0")?;
+    let mut keys = std::collections::BTreeSet::new();
+    settings.counted(|item| {
+        let key = item.number()?;
+        if !SpreadsheetTemplate::printer_key(key) || !keys.insert(key) {
+            return None;
+        }
+        let mut value = item.record()?;
+        let tag = value.take()?;
+        let content = value.take()?;
+        value.done()?;
+        if SpreadsheetTemplate::printer_kind(tag)? {
+            quoted(content)
+        } else {
+            content.parse::<f64>().ok()?.is_finite().then_some(())
+        }
+    })?;
+    settings.done()
+}
+
+fn columns(fields: &mut Fields<'_>, default: bool) -> Option<String> {
     let mut set = fields.record()?;
     set.number()?;
     set.number()?;
-    set.take()?; // column set UUID
+    let id = set.take()?;
+    if !ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
+        || default != ibcmd_1c_text::parse_non_zero_uuid(id).is_none()
+    {
+        return None;
+    }
     set.counted(|s| {
         s.take()?.parse::<i64>().ok()?;
         s.number()?;
         Some(())
     })?;
-    set.done()
+    set.done()?;
+    Some(id.to_ascii_lowercase())
 }
 
 /// The row, column, drawing, group and style tables are adjacent counted
 /// runs, not individually wrapped lists. Require every boundary including
 /// the final trailer; a well-formed prefix and trailer alone are insufficient.
-fn document_sections(text: &str) -> Option<()> {
+fn document_sections(text: &str, legacy: bool) -> Option<()> {
     let mut fields = Fields::new(text)?;
     for _ in 0..SpreadsheetTemplate::HEAD {
         fields.take()?;
@@ -382,26 +490,25 @@ fn document_sections(text: &str) -> Option<()> {
     lines.done()?;
     fields.exact("0")?;
     for _ in 0..SpreadsheetTemplate::HEADER_FOOTERS {
-        fields.record()?.number()?;
+        cell(fields.record()?, true)?;
     }
-    fields.number()?; // template mode
+    ibcmd_1c_text::parse_1c_bool_field(Some(fields.take()?))?; // template mode
     fields.number()?; // step direction
     fields.counted(|row| {
         row.number()?;
         row.number()?;
-        row.counted(|cell| {
-            cell.number()?;
-            cell.record()?.number()?;
-            Some(())
+        row.counted(|entry| {
+            entry.number()?;
+            cell(entry.record()?, false)
         })
     })?;
-    columns(&mut fields)?;
+    columns(&mut fields, true)?;
     fields.number()?; // height
-    fields.counted(columns)?;
+    let mut sets = std::collections::BTreeSet::new();
+    fields.counted(|source| sets.insert(columns(source, false)?).then_some(()))?;
     fields.counted(|binding| {
         binding.number()?;
-        binding.number()?;
-        Some(())
+        (binding.number()? < sets.len()).then_some(())
     })?;
     fields.number()?; // last drawing ID
     fields.counted(|drawing| drawing.record().map(|_| ()))?;
@@ -423,7 +530,7 @@ fn document_sections(text: &str) -> Option<()> {
     }
     fields.pairs()?; // named items
     fields.exact("\"\"")?;
-    fields.record()?.record()?; // printer settings
+    printer(fields.record()?)?;
     fields.record()?.number()?; // print area
     for _ in 0..SpreadsheetTemplate::PRINT_SCALARS {
         fields.take()?.parse::<i64>().ok()?;
@@ -434,9 +541,20 @@ fn document_sections(text: &str) -> Option<()> {
     for expected in SpreadsheetTemplate::FIXED_PRINT_FIELDS {
         fields.exact(expected)?;
     }
-    fields.record()?.number()?; // print record
+    let (version, width) = if legacy {
+        SpreadsheetTemplate::LEGACY_PRINT
+    } else {
+        SpreadsheetTemplate::CURRENT_PRINT
+    };
+    let print = ibcmd_1c_text::split_1c_braced_fields_bounded(fields.take()?, 0, width)?;
+    if print.len() != width || print.first().copied() != Some(version) {
+        return None;
+    }
     fields.pairs()?; // palette overrides
     fields.counted(|mask| mask.record().map(|_| ()))?;
+    if legacy {
+        return fields.done();
+    }
     for expected in SpreadsheetTemplate::TRAILER {
         fields.exact(expected)?;
     }

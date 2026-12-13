@@ -59,6 +59,9 @@ pub struct SpreadsheetTemplate;
 impl SpreadsheetTemplate {
     pub const SIGNATURE: &'static [u8] = b"MOXCEL";
     pub const HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x0c\0";
+    pub const LEGACY_HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x06\0";
+    pub const LEGACY_PRINT: (&'static str, usize) = ("2", 28);
+    pub const CURRENT_PRINT: (&'static str, usize) = ("3", 29);
     pub const ROOT_MARKER: usize = 0;
     pub const ROOT_VERSION: usize = 1;
     pub const REVISION: usize = 2;
@@ -69,6 +72,35 @@ impl SpreadsheetTemplate {
     pub const AXES: usize = 2;
     pub const MERGE_TABLES: usize = 3;
     pub const PRINT_SCALARS: usize = 10;
+
+    /// Member flags in storage order. Picture parameter precedes cell text.
+    pub const CONTROL: usize = 1;
+    pub const VALUE: usize = 1 << 1;
+    pub const DETAIL: usize = 1 << 2;
+    pub const DETAIL_PARAMETER: usize = 1 << 3;
+    pub const PICTURE_PARAMETER: usize = 1 << 6;
+    pub const TEXT: usize = 1 << 4;
+    pub const NOTE: usize = 1 << 5;
+    pub const CELL_MASK: usize = Self::CONTROL
+        | Self::VALUE
+        | Self::DETAIL
+        | Self::DETAIL_PARAMETER
+        | Self::PICTURE_PARAMETER
+        | Self::TEXT
+        | Self::NOTE;
+    pub const PAIR_WIDTH: usize = 2;
+
+    pub fn printer_kind(tag: &str) -> Option<bool> {
+        match tag {
+            "\"S\"" => Some(true),
+            "\"N\"" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn printer_key(key: usize) -> bool {
+        matches!(key,0..=17|19..=21)
+    }
     /// Formats, fonts, number formats, value types, controls, palette, pictures.
     pub const STYLE_TABLES: usize = 7;
     pub const FIXED_PRINT_FIELDS: [&'static str; 4] = ["0", "0", "\"\"", "0"];
