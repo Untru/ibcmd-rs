@@ -87,3 +87,13 @@ must reject the whole batch. Existing Windows identity/DACL and Unix lock,
 mode and ownership tests must remain green on the single-table wrapper.
 The primitive is tested on the repository's synthetic file fixtures and
 does not require any installed platform executable.
+
+## Information register command publication
+
+The register controls in a62198267 and the same-bucket command-group
+measurements in 241d8b8f9 place owned commands after groups in the property
+map. Registry order instead follows the individual owner. Keep command
+facts apart from register members and reuse the existing checked command
+codec. Treating the command as a member would create a spurious physical
+field. Dropping it would leave the registry and the property map incomplete.
+Command modules remain subject to the separate asset ownership check.

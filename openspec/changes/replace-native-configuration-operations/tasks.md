@@ -382,3 +382,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [x] 9d. #817. Check the shared first-publication plan on disposable SQL
   targets and verify SQL service readback and repeat behavior.
   See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).
+
+- [ ] 7-register-commands (#817). Verify inline register commands against
+  the field-only control and measure the full fixture paths independently on
+  File, PostgreSQL and SQL Server.

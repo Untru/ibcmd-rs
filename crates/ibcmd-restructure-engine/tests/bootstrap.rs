@@ -215,6 +215,7 @@ struct SourceAdditions {
     constants: bool,
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
+    register_command: bool,
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
@@ -439,6 +440,26 @@ fn source_with_additions(
             case,
         );
         files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.register_command {
+        // Restore the complete public register. The existing Types control
+        // deliberately omits its command to measure the field layout alone.
+        let version = if profile == BootstrapProfile::Platform85 {
+            "8.5.1.1529"
+        } else {
+            "8.3.27.2214"
+        };
+        let relative = "InformationRegisters/CovNetworkOptions.xml";
+        let full = fixtures
+            .join("../1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native")
+            .join(relative);
+        let (_, bytes) = files
+            .iter_mut()
+            .find(|(path, _)| path.ends_with(relative))
+            .unwrap();
+        *bytes = Arc::new(std::fs::read(full).unwrap());
     }
     if let Some(case) = additions.accumulation_registers {
         accumulation_register_source::append(

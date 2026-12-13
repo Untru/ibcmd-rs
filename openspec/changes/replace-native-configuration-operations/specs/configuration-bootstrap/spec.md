@@ -361,3 +361,23 @@ This admission excludes updating existing external data sources or connections.
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Publish inline information register commands
+
+Initial publication SHALL preserve a descriptor-only command owned by a
+verified information register in both the metadata registry and the command
+property map. The command SHALL NOT occupy a register column, index or type
+slot. The planner SHALL check the owner, descriptor identity, references
+and full stored projection before constructing the publication plan.
+
+#### Scenario: Initial register with an inline command
+- **GIVEN** a supported information register with an inline command and no command module
+- **WHEN** the planner verifies its stored graph on either profile
+- **THEN** the registry includes the command after the register fields with the register as parent
+- **AND** the typed command properties follow the common commands and groups in the insertion phase
+- **AND** the register relations and other service rows are unchanged from a matched control
+
+#### Scenario: Invalid inline command
+- **GIVEN** an unresolved command group, an aliased member identity or an extra unrepresented command asset
+- **WHEN** initial publication is planned
+- **THEN** the planner refuses the complete change before any database write
