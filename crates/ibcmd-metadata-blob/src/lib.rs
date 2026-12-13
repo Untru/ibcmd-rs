@@ -362,6 +362,7 @@ pub struct MetadataSourceContext {
     external_types: Arc<HashMap<String, String>>,
     external_objects: Arc<HashMap<String, String>>,
     external_form_sources: Arc<BTreeMap<String, PathBuf>>,
+    external_common_form_types: Arc<BTreeMap<String, &'static str>>,
     edt_form_projection: bool,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
@@ -429,6 +430,7 @@ impl MetadataSourceContext {
             external_types: Arc::default(),
             external_objects: Arc::default(),
             external_form_sources: Arc::default(),
+            external_common_form_types: Arc::default(),
             edt_form_projection: false,
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
@@ -508,11 +510,21 @@ impl MetadataSourceContext {
     ) {
         self.external_types = Arc::new(types);
         self.external_objects = Arc::new(objects);
+        Arc::make_mut(&mut self.role_rights_source)
+            .set_external_objects(self.external_objects.clone());
         self.descriptor_context_cache = Arc::new(std::sync::OnceLock::new());
     }
 
     pub fn set_external_form_sources(&mut self, forms: BTreeMap<String, PathBuf>) {
         self.external_form_sources = Arc::new(forms);
+    }
+
+    pub fn set_external_common_form_types(&mut self, forms: BTreeMap<String, &'static str>) {
+        self.external_common_form_types = Arc::new(forms);
+    }
+
+    pub fn external_common_form_type(&self, uuid: &str) -> Option<&'static str> {
+        self.external_common_form_types.get(uuid).copied()
     }
 
     pub fn has_external_form_sources(&self) -> bool {
@@ -783,7 +795,15 @@ impl MetadataSourceContext {
         // a caller can distinguish an absent picture from a damaged tree.
         let xml = match &self.original_source {
             Some(source) => source.read_original_path(&path).map(SourceBytes::Shared),
-            None => self.read_source(&path).map_err(anyhow::Error::from),
+            None => match self.read_source(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(id) = self.external_objects.get(reference.trim()) {
+                        return Ok(id.clone());
+                    }
+                    Err(anyhow::Error::from(error))
+                }
+                other => other.map_err(anyhow::Error::from),
+            },
         }
         .with_context(|| format!("failed to read CommonPicture XML {}", path.display()))?;
         let properties = parse_simple_metadata_xml_properties(&xml)?;
@@ -869,26 +889,12 @@ impl MetadataSourceContext {
     }
 
     fn resolve_style_item_uuid(&self, reference: &str) -> Result<String> {
-        let name = reference
-            .trim()
-            .strip_prefix("StyleItem.")
-            .ok_or_else(|| anyhow!("unsupported StyleItem reference: {reference}"))?;
-        let path = self
-            .source_root
-            .join("StyleItems")
-            .join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read StyleItem XML {}", path.display()))?;
-        let properties = parse_simple_metadata_xml_properties(&xml)?;
-        if properties.kind != "StyleItem" {
-            return Err(anyhow!(
-                "expected StyleItem XML at {}, got {}",
-                path.display(),
-                properties.kind
-            ));
-        }
-        Ok(properties.uuid)
+        self.resolve_simple_metadata_uuid(
+            reference,
+            ibcmd_schema::metadata_kind::STYLE_ITEM_KIND,
+            "StyleItems",
+            "StyleItem.",
+        )
     }
 
     fn resolve_simple_metadata_uuid(

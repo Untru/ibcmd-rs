@@ -685,6 +685,8 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.trace_sink,
     );
     child_item_indexes.owner_scoped_bindings.extension_export = context.extension_export.is_some();
+    child_item_indexes.owner_scoped_bindings.adopted_snapshot =
+        adoption.is_some() && context.extension_export.is_some();
     child_item_indexes
         .owner_scoped_bindings
         .live_adopted_snapshot = adoption.is_some_and(|adoption| adoption.base_form.is_some());
@@ -780,6 +782,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         );
     }
     let mut auto_command_bar = extract_form_auto_command_bar(
+        body,
         &form_fields,
         &commands,
         context.object_refs,
@@ -3923,6 +3926,7 @@ pub(super) fn form_standard_excluded_command_name(
     reason = "takes the form's indexes one by one; bundling them changes the signature and every caller"
 )]
 pub(super) fn extract_form_auto_command_bar(
+    body: &ParsedFormBodyBlob,
     fields: &[&str],
     commands: &[FormCommand],
     object_refs: &BTreeMap<String, String>,
@@ -3935,6 +3939,24 @@ pub(super) fn extract_form_auto_command_bar(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     metadata_command_facts: &FormOwnerScopedBindingIndexes,
 ) -> Option<FormAutoCommandBar> {
+    if !metadata_command_facts.extension_export
+        && let Some((name, id)) =
+            ibcmd_form_schema::FormRootAutoCommandBarSchema::implicit_empty_identity(
+                body.revision.declared_marker(),
+                body.trailing_fields,
+                fields,
+                |s| split_1c_braced_fields(s, 0),
+            )
+    {
+        return Some(FormAutoCommandBar {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            display_importance: None,
+            horizontal_align: None,
+            autofill: None,
+            child_items: Vec::new(),
+        });
+    }
     find_form_auto_command_bar(
         fields,
         commands,
@@ -11822,7 +11844,8 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     /// field, so a multi-segment binding against one of them is answered by the
     /// leaf entry alone rather than by joining the intermediate segments.
     dynamic_list_attribute_ids: BTreeSet<String>,
-    row_number_list_names: BTreeSet<String>,
+    list_ids_with_defaults: BTreeSet<String>,
+    accumulation_record_set_ids: BTreeSet<String>,
     table_paths: BTreeMap<FormBoundTableKey, Option<String>>,
     column_names: BTreeMap<FormBoundColumnKey, Option<String>>,
     /// Exactly the columns an attribute *declares*, with no field-map or
@@ -11911,6 +11934,8 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     extension_export: bool,
     /// The live adopted snapshot of a form that also carries a BaseForm.
     live_adopted_snapshot: bool,
+    /// Both halves of an adopted extension form, including its base snapshot.
+    adopted_snapshot: bool,
     inherited_tables: BTreeMap<String, InheritedFormTable>,
     inherited_choice_parameter_paths: InheritedChoiceParameterPaths,
 }
@@ -12003,16 +12028,21 @@ fn collect_form_attribute_data_path_columns(
             .value_list_attribute_ids
             .insert(attribute.id.clone());
     }
+    if matches!(attribute.value_types.as_slice(), [ConstantValueType::Reference { reference }]
+        if form_register_record_set_owner(reference).is_some_and(|(family, _)|
+            family == ibcmd_schema::GeneratedMetadataOwnerFamily::AccumulationRegister.token()))
+    {
+        owner_scoped_bindings
+            .accumulation_record_set_ids
+            .insert(attribute.id.clone());
+    }
     if is_dynamic_list {
-        if attribute
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.key_type)
-            == Some("RowNumber")
-        {
+        if attribute.settings.as_ref().is_some_and(|settings| {
+            settings.key_type == Some("RowNumber") || settings.main_table.is_some()
+        }) {
             owner_scoped_bindings
-                .row_number_list_names
-                .insert(attribute.name.clone());
+                .list_ids_with_defaults
+                .insert(attribute.id.clone());
         }
         owner_scoped_bindings
             .dynamic_list_attribute_ids
@@ -14945,7 +14975,8 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        // An ordinary direct ValueTable or TabularSection binding publishes nil even when key 13 is absent.
+        // Direct value tables, tabular sections and accumulation record sets
+        // publish nil even when the counted bag omits the filter.
         // For an explicit marker, one read covers both layouts: the counted bag walk finds key 13 at
         // slot 55 on the ordinary tables -- the very slot the layout-specific
         // branch used to read directly -- and finds no key 13 on the dynamic
@@ -14955,7 +14986,13 @@ fn parse_form_child_item_with_metadata_owners(
         row_filter_nil: if tag == "Table" {
             owner_scoped_bindings.table_row_filter(
                 fields,
-                table_bound_to_value_table || table_bound_to_tabular_section,
+                table_bound_to_value_table
+                    || table_bound_to_tabular_section
+                    || bound_attribute_id.is_some_and(|id| {
+                        owner_scoped_bindings
+                            .accumulation_record_set_ids
+                            .contains(id)
+                    }),
                 inherited_table_binding.is_some(),
             )
         } else {
@@ -15060,7 +15097,16 @@ fn parse_form_child_item_with_metadata_owners(
         // value lists, 122 register record sets, the rest single). No table
         // disagrees in either direction.
         allow_getting_current_row_url: if tag == FormTableSchema::XML_TAG
-            && (table_bound_to_dynamic_list || inherited_dynamic_list_table)
+            && (table_bound_to_dynamic_list || inherited_dynamic_list_table
+                // An adopted table can have no local DataPath in either
+                // snapshot. The writer emits these counted bag keys together
+                // for an explicit dynamic list, including the URL flag.
+                || (owner_scoped_bindings.adopted_snapshot
+                    && inherited_table.is_none()
+                    && own_table_path_is_empty
+                    && parse_form_table_property_bag_bool(fields, TableBagKey::AutoRefresh).is_some()
+                    && parse_form_table_update_on_data_change(fields).is_some()
+                    && parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl).is_some()))
         {
             parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl)
                 .or_else(|| {
@@ -17095,20 +17141,19 @@ fn parse_form_child_item_with_metadata_owners(
     if conditional_group_schema.is_some() {
         sanitize_form_conditional_group_descendants(&mut item.child_items);
     }
-    if tag == "Table"
-        && item
-            .data_path
-            .as_ref()
-            .is_some_and(|path| owner_scoped_bindings.row_number_list_names.contains(path))
+    if table_schema.is_some()
+        && bound_attribute_id
+            .is_some_and(|id| owner_scoped_bindings.list_ids_with_defaults.contains(id))
+        && !(owner_scoped_bindings.live_adopted_snapshot && inherited_table_binding.is_some())
     {
-        apply_row_number_list_defaults(&mut item, fields);
+        apply_dynamic_list_defaults(&mut item, fields);
     }
     Some(item)
 }
 
-/// CovDynamicTableFolders omits these entries in the counted bag. The
-/// platform still publishes their defaults for a list keyed by row number.
-fn apply_row_number_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
+/// The counted bag can omit defaults on row-number and main-table lists.
+/// Preserve explicit bag values, including an unrecognized representation.
+fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
     let Some((start, end)) = form_table_counted_property_bag_bounds(fields) else {
         return;
     };
@@ -20368,19 +20413,18 @@ impl FormFontMember {
 /// the corpus's only other code:
 /// `DataProcessors/КонсольЗапросов`'s `ПланВыполненияЗапроса` form carries
 /// two `TextDocumentField`s whose tuple reads `{2}` there and whose native
-/// `<Font>` is `ref="sys:ANSIFixedFont"`, on both, byte for byte. No other
-/// code occurs in either corpus, so an unrecognized one is a refusal rather
-/// than a guessed name.
+/// `<Font>` is `ref="sys:ANSIFixedFont"`, on both, byte for byte.
+/// The paired label and decoration fonts in corpus-modern-forms store
+/// {1} for sys:OEMFixedFont. Reject unmeasured system font codes.
 fn parse_form_font_system_name_ref(field: &str) -> Option<&'static str> {
     let wrapped = split_1c_braced_fields(field, 0)?;
     if wrapped.len() != 1 {
         return None;
     }
-    match wrapped.first()?.trim() {
-        "0" => Some("sys:DefaultGUIFont"),
-        "2" => Some("sys:ANSIFixedFont"),
-        _ => None,
-    }
+    let id = wrapped.first()?.trim();
+    ibcmd_format_schema::form::FORM_WINDOWS_FONTS
+        .iter()
+        .find_map(|&(code, name)| (code == id).then_some(name))
 }
 
 /// Decodes a form font tuple into the element the platform writes for it.
@@ -31718,15 +31762,71 @@ pub(super) fn format_form_body_close_xml(
                 "\t<BaseForm version=\"{}\">\r\n",
                 escape_xml_text(base_form.version)
             ));
-            for line in base_form.children.split_inclusive("\r\n") {
-                xml.push('\t');
-                xml.push_str(line);
-            }
+            let indented = indent_form_snapshot(&base_form.children);
+            xml.push_str(indented.as_deref().unwrap_or(&base_form.children));
             xml.push_str("\t</BaseForm>\r\n");
         }
     }
     xml.push_str("</Form>");
     xml
+}
+
+/// Indent whitespace between children, leaving scalar and mixed content
+/// untouched, including localized values made up entirely of whitespace.
+fn indent_form_snapshot(fragment: &str) -> Option<String> {
+    use quick_xml::{Reader, events::Event};
+
+    #[derive(Default)]
+    struct Content {
+        has_children: bool,
+        has_text: bool,
+    }
+
+    let mut reader = Reader::from_str(fragment);
+    let mut elements = vec![Content::default()];
+    let mut parents = vec![0];
+    let mut line_starts = vec![(0, 0)];
+    loop {
+        let start = usize::try_from(reader.buffer_position()).ok()?;
+        let element = *parents.last()?;
+        match reader.read_event().ok()? {
+            Event::Start(_) => {
+                elements[element].has_children = true;
+                parents.push(elements.len());
+                elements.push(Content::default());
+            }
+            Event::End(_) => {
+                parents.pop();
+            }
+            Event::Empty(_) => elements[element].has_children = true,
+            Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {
+                line_starts.extend(text.iter().enumerate().filter_map(|(index, byte)| {
+                    let next = start + index + 1;
+                    (*byte == b'\n' && next < fragment.len()).then_some((next, element))
+                }));
+            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                elements[element].has_text = true;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if parents.len() != 1 {
+        return None;
+    }
+    let mut output = String::with_capacity(fragment.len() + line_starts.len());
+    let mut copied = 0;
+    for (start, element) in line_starts {
+        let owner = &elements[element];
+        if owner.has_children && !owner.has_text {
+            output.push_str(&fragment[copied..start]);
+            output.push('\t');
+            copied = start;
+        }
+    }
+    output.push_str(&fragment[copied..]);
+    Some(output)
 }
 
 /// The form's document from its declaration through the last child of its

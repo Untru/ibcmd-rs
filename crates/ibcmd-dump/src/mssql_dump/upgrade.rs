@@ -207,6 +207,11 @@ pub(super) fn upgrade_subsystem_to_v22(text: &str) -> Option<String> {
     let owner_open = list_open(text, root.get(1)?)?;
     let (owner, owner_close) = members(text, owner_open)?;
     let rev = member(text, &owner[0]).parse::<u32>().ok()?;
+    // Some v21 owners already carry UseOneCommand. Preserve that field
+    // and let the model validate its boolean value and the whole row.
+    if rev == 21 && owner.len() == 9 {
+        return retag_owner(text, "21", owner.len(), "22");
+    }
     if owner.len() != 8 || !matches!(rev, 20 | 21) {
         return None;
     }

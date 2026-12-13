@@ -574,6 +574,61 @@ fn upgrade_html_field_32(items: &mut [Node]) {
     }
 }
 
+/// Root 42 can leave names empty on the service records of a table
+/// and its three additions. Expand only the stored, identified children.
+/// Their record identities and any explicit names remain authoritative.
+fn expand_table_service_names(owner: &str, children: &mut [Node], table: bool) {
+    let Some(prefix) = owner
+        .strip_suffix('"')
+        .filter(|s| s.starts_with('"') && s.len() > 1)
+    else {
+        return;
+    };
+    for child in children {
+        let Node::List(fields) = child else { continue };
+        let [
+            revision,
+            Node::List(identity),
+            _,
+            _,
+            flag,
+            kind,
+            name,
+            rest @ ..,
+        ] = fields.as_mut_slice()
+        else {
+            continue;
+        };
+        let [id, class] = identity.as_slice() else {
+            continue;
+        };
+        if !flag.is("0")
+            || !class.is(ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID)
+            || id
+                .as_leaf()
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_none_or(|v| v == 0)
+        {
+            continue;
+        }
+        let Some(suffix) = ibcmd_format_schema::form::legacy_table_service_suffix(
+            revision.as_leaf(),
+            kind.as_leaf(),
+            table,
+        ) else {
+            continue;
+        };
+        if name.is(r#""""#) {
+            *name = Node::Leaf(format!("{prefix}{suffix}\""));
+        }
+        if revision.is("4")
+            && let Some(name) = name.as_leaf()
+        {
+            expand_table_service_names(name, rest, false);
+        }
+    }
+}
+
 fn parse_str_or_leaf(value: &str) -> Node {
     if value.starts_with('{') {
         parse_str(value)
@@ -637,7 +692,18 @@ fn upgrade(
     } else if own == "21" && is_item {
         upgrade_item(items)
     } else if own == "49" && depth > 1 && items.len() > 90 && items[1].as_list().is_some() {
-        upgrade_table(items)
+        let mut upgraded = upgrade_table(items);
+        if let [revision, _, _, _, visibility, name, children @ ..] = upgraded.as_mut_slice()
+            && ibcmd_format_schema::form::has_legacy_table_service_defaults(
+                root,
+                revision.as_leaf(),
+                visibility.as_leaf(),
+            )
+            && let Some(owner) = name.as_leaf()
+        {
+            expand_table_service_names(owner, children, true);
+        }
+        upgraded
     } else if matches!(own.as_str(), "51" | "53")
         && depth > 1
         && items.len() > 90
@@ -765,6 +831,20 @@ include!("form_root_42_rules.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unnamed_table_services_get_the_owning_name() {
+        let mut children = [
+            parse_str(r#"{21,{5,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,""}"#),
+            parse_str(r#"{21,{6,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"Bar"}"#),
+            parse_str(r#"{21,{7,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,""}"#),
+            parse_str(r#"{21,{8,00000000-0000-0000-0000-000000000000},0,0,0,8,""}"#),
+        ];
+        let before = children.clone();
+        expand_table_service_names(r#""Grid""#, &mut children, true);
+        assert!(children[0].rendered().contains(r#""GridКонтекстноеМеню""#));
+        assert_eq!(&children[1..], &before[1..]);
+    }
 
     #[test]
     fn an_old_event_list_gains_its_handler_calls() {

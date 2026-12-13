@@ -371,9 +371,13 @@ fn helper(arguments: &[String]) -> ! {
             hold_stream(&marker, stdout, 4000);
         }
         "shared-deadline" => {
+            // Keep the direct helper alive for two seconds in total. Adding
+            // both spawn latencies to that budget can exhaust the caller's
+            // three seconds before it gets to observe the inherited streams.
+            let started = Instant::now();
             hold_stream(&marker, true, 2600);
             hold_stream(&marker, false, 4000);
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(2).saturating_sub(started.elapsed()));
         }
         "launch-marker" => std::fs::write(&marker, b"unexpected launch").unwrap(),
         _ => panic!("unrecognized helper role"),

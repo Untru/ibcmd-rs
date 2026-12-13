@@ -795,6 +795,16 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             Vec::new(),
             Vec::new(),
         ),
+        // A v14 constant still supplies its identity to Configuration.xml.
+        // It has no ValueKey pair. Do not invent a type or publish the row.
+        ibcmd_schema::metadata_kind::CONSTANT_KIND if
+            ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::constant_without_value_key(
+                atom(item(fields, 0)?)?, fields.len()
+            ) => (
+            crate::metadata_model::export::values::attribute_header(item(fields, 1)?)?,
+            Vec::new(),
+            Vec::new(),
+        ),
         "Constant" => {
             let head = crate::metadata_model::export::values::attribute_header(item(fields, 1)?)?;
             let types = vec![

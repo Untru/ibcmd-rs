@@ -171,6 +171,125 @@ impl FactRule {
     }
 }
 
+// Non-default values measured against the paired 8.5.1 form records in
+// corpus-form-observed-scalars and corpus-form-bound-scalars. Unknown
+// wire codes and unknown spellings must fail in both directions.
+static CELL_MARK: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("ShapeUnderTextOval"),
+        edt: Some("ShapeUnderTextOval"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("IconCircle"),
+        edt: Some("IconCircle"),
+    },
+]);
+
+static TIME_CHOICE: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "10",
+        xml: Some("Interval60Minutes"),
+        edt: Some("Interval60Minutes"),
+    },
+]);
+
+static TUMBLER: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Text"),
+        edt: Some("Text"),
+    },
+]);
+
+static BACKGROUND_SHOW: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontShow"),
+        edt: Some("DontShow"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("ShowAndIncreaseSize"),
+        edt: Some("ShowAndIncreaseSize"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("ShowAndDontIncreaseSize"),
+        edt: Some("ShowAndDontIncreaseSize"),
+    },
+]);
+
+static RADIO_ALIGN: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "3",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "0",
+        xml: Some("Left"),
+        edt: Some("Left"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Center"),
+        edt: Some("Center"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Right"),
+        edt: Some("Right"),
+    },
+]);
+
+static CELL_ACTIONS_BUTTON: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontShow"),
+        edt: Some("DontShow"),
+    },
+]);
+
+static MOBILE_TABLE: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Cards"),
+        edt: Some("Cards"),
+    },
+]);
+
 pub const WIDTH_IN_CARD: FactRule = FactRule {
     tags: FORM_FIELD_TAGS,
     source: FactSource::Item("48", 8),
@@ -239,6 +358,94 @@ pub const FACT_RULES: &[FactRule] = &[
         replaces: &[],
         values: &form_schema::TRI_STATE_VALUES,
         load: FactLoadBehavior::KeepOnly(&["false"]),
+    },
+    FactRule {
+        tags: &["Button"],
+        source: FactSource::Item("34", 0),
+        element: "ShowAsCard",
+        replaces: &[],
+        values: &form_schema::BOOL_TRUE_ONLY_VALUES,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["CheckBoxField"],
+        source: FactSource::Bag("13", 1),
+        element: "HorizontalStretch",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["CheckBoxField"],
+        source: FactSource::Bag("13", 0),
+        element: "TumblerRepresentation",
+        replaces: &[],
+        values: &TUMBLER,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["InputField", "LabelField"],
+        source: FactSource::Item("48", 1),
+        element: "CellMark",
+        replaces: &[],
+        values: &CELL_MARK,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["InputField"],
+        source: FactSource::Bag("38", 4),
+        element: "TimeChoiceMode",
+        replaces: &[],
+        values: &TIME_CHOICE,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["LabelField"],
+        source: FactSource::BagMember("12", 11),
+        element: "PasswordMode",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["PictureDecoration"],
+        source: FactSource::Bag("6", 0),
+        element: "BackgroundShowMode",
+        replaces: &[],
+        values: &BACKGROUND_SHOW,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["PictureField"],
+        source: FactSource::Bag("12", 0),
+        element: "BackgroundShowMode",
+        replaces: &[],
+        values: &BACKGROUND_SHOW,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["RadioButtonField"],
+        source: FactSource::ItemMember("48", 23),
+        element: "HorizontalAlign",
+        replaces: &[],
+        values: &RADIO_ALIGN,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["SpreadSheetDocumentField"],
+        source: FactSource::Bag("15", 0),
+        element: "CellActionsButtonViewMode",
+        replaces: &[],
+        values: &CELL_ACTIONS_BUTTON,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 16),
+        element: "MobileDeviceTableType",
+        replaces: &[],
+        values: &MOBILE_TABLE,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     // Fields: members the `48` record appends.
     FactRule {
@@ -584,7 +791,25 @@ mod tests {
     fn v85_fact_rules_are_well_formed() {
         assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
         assert_eq!(FACT_OBJECT_RULES.len(), 6);
-        assert_eq!(FACT_RULES.len(), 48);
+        assert_eq!(FACT_RULES.len(), 59);
+        let mut projections = std::collections::BTreeSet::new();
+        for rule in FACT_RULES {
+            for tag in rule.tags {
+                assert!(
+                    projections.insert((tag, rule.element)),
+                    "duplicate {tag} {}",
+                    rule.element
+                );
+                let values = rule.values_for(tag);
+                for (i, value) in values.iter().enumerate() {
+                    assert!(
+                        values[..i].iter().all(|entry| entry.brace != value.brace),
+                        "repeated code on {tag} {}",
+                        rule.element
+                    );
+                }
+            }
+        }
         assert_eq!(WIDTH_IN_CARD.values_for("InputField").len(), 3);
         assert_eq!(WIDTH_IN_CARD.values_for("LabelField").len(), 2);
         assert_eq!(

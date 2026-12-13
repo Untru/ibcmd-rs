@@ -230,6 +230,21 @@ impl MssqlNativePlatformProfile {
         }
     }
 
+    /// Native publication on 1529 evidences the active CAS image, not our writer.
+    pub fn require_extension_preview_supported(self) -> Result<()> {
+        match self {
+            Self::Platform8_5_1_1529 => self.require_capability("mssql.extension.preview"),
+            _ => self.require_extension_write_supported(),
+        }
+    }
+
+    pub fn require_extension_preview_storage_format(self, format: u32) -> Result<()> {
+        match (self, format) {
+            (Self::Platform8_5_1_1529, 80_324 | 80_501) => Ok(()),
+            _ => self.require_extension_storage_format(format),
+        }
+    }
+
     /// Extension mutation requires an evidenced CAS/registry protocol.
     pub fn require_extension_write_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_EXTENSION_WRITE)
@@ -2202,6 +2217,19 @@ esac
         assert!(initial.require_config_apply_dynamic_supported().is_err());
         assert!(initial.require_main_write_supported().is_err());
         assert!(initial.require_extension_write_supported().is_err());
+        initial.require_extension_preview_supported().unwrap();
+        initial
+            .require_extension_preview_storage_format(80_324)
+            .unwrap();
+        assert!(initial.require_extension_storage_format(80_324).is_err());
+        initial
+            .require_extension_preview_storage_format(80_501)
+            .unwrap();
+        assert!(
+            initial
+                .require_extension_preview_storage_format(80_327)
+                .is_err()
+        );
         assert!(initial.require_extension_storage_format(80_501).is_err());
         for unknown in ["platform-8.5.1.1151", "platform-8.5"] {
             assert!(<MssqlNativePlatformProfile as ValueEnum>::from_str(unknown, false).is_err());

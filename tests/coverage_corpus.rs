@@ -87,6 +87,85 @@ fn stored_role_right_order_matches_complete_native_rights() {
     }
 }
 
+fn check_pinned_form_trees(sets: &[(&str, &str, &str)]) {
+    let mut different = Vec::new();
+    for &(platform, version, name) in sets {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join(name);
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("stored.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let actual = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        assert!(actual.refusal.is_none(), "{name}: {:?}", actual.refusal);
+        let expected = read_tree(&set.join("native"));
+        for (path, bytes) in &expected {
+            if actual.files.get(path) != Some(bytes) {
+                different.push(format!("{platform}/{name}/{path}"));
+            }
+        }
+        assert_eq!(actual.files.len(), expected.len(), "{name}");
+    }
+    assert!(different.is_empty(), "{different:#?}");
+}
+
+#[test]
+fn legacy_table42_service_items_match_complete_native_trees() {
+    check_pinned_form_trees(&[
+        ("8.3.27.2214", "2.20", "corpus-legacy-dynamic-table42"),
+        ("8.5.1.1150", "2.21", "corpus-legacy-dynamic-table42"),
+    ]);
+}
+
+#[test]
+fn modern_85_form_facts_match_complete_native_trees() {
+    check_pinned_form_trees(&[
+        ("8.5.1.1529", "2.21", "corpus-form-observed-scalars"),
+        ("8.5.1.1529", "2.21", "corpus-form-bound-scalars"),
+        ("8.5.1.1529", "2.21", "corpus-modern-forms"),
+        ("8.5.1.1529", "2.21", "corpus-navigation-commands"),
+    ]);
+}
+
+#[test]
+fn v76_compatibility_roots_match_the_complete_8327_tree() {
+    let root = coverage_paths::root().join("coverage/8.3.27.2214");
+    for name in [
+        "combined-native85-storage",
+        "combined-stored-command-panels",
+        "corpus-cross-field-combinations-from85",
+        "corpus-cross-forms-from85",
+        "corpus-cross-observed-scalars-from85",
+        "corpus-release-list-rules-from85",
+        "corpus-release-sheet-colors-from85",
+        "corpus-stored-command-panels",
+        "corpus-stored-context-panels",
+        "corpus-stored-group-behavior-panels",
+        "corpus-stored-scalar-panels",
+    ] {
+        let set = root.join(name);
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("stored.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let actual = cf_export(&cf, &temp.0.join("export"), "2.20").unwrap();
+        assert!(actual.refusal.is_none(), "{name}: {:?}", actual.refusal);
+        let expected = read_tree(&set.join("native"));
+        for (path, bytes) in &expected {
+            assert!(actual.files.get(path) == Some(bytes), "{name}: {path}");
+        }
+        assert_eq!(actual.files.len(), expected.len(), "{name}");
+    }
+}
+
 #[test]
 fn release_070_writer_witnesses_match_complete_native_files() {
     let mut differences = Vec::new();
@@ -129,17 +208,6 @@ fn release_070_writer_witnesses_match_complete_native_files() {
                 }
                 for file in variant["files"].as_array().unwrap() {
                     let path = file["path"].as_str().unwrap();
-                    if manifest["kind"] == "cross_version" && path == "Configuration.xml" {
-                        // The unchanged 8.5 root is V76. Its 2.20 projection
-                        // remains refused by the root-profile admission gate;
-                        // these witnesses measure stored form/template bodies.
-                        // Keep that refusal visible instead of baselining it.
-                        assert!(
-                            exported.files.get(path).is_none(),
-                            "V76 admission changed: measure the complete root before admitting its 2.20 projection"
-                        );
-                        continue;
-                    }
                     let expected = fs::read(set.join("native").join(path)).unwrap();
                     if exported.files.get(path) != Some(&expected) {
                         differences.push(format!("{build}/{name}/{path}"));
@@ -1684,6 +1752,41 @@ fn stored_spreadsheet_merges_match_the_native_coordinate_order() {
 }
 
 #[test]
+fn legacy_folder_usage_nil_survives_bootstrap() {
+    for (platform, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let native = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-legacy-object-bindings46/native");
+        let tmp = TempDirectory::new();
+        let cf = tmp.0.join("rebuilt.cf");
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+            .arg(&native)
+            .arg(&cf)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{platform}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let exported = cf_export(&cf, &tmp.0.join("export"), dialect).unwrap();
+        assert!(exported.refusal.is_none(), "{:?}", exported.refusal);
+        let expected = read_tree(&native);
+        assert_eq!(expected.len(), exported.files.len(), "{platform}");
+        for (path, bytes) in expected {
+            assert!(
+                exported.files.get(&path) == Some(&bytes),
+                "{platform}: {path}"
+            );
+        }
+    }
+}
+
+#[test]
 fn legacy_object_binding_forms_match_native() {
     for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
         let set = coverage_paths::root()
@@ -1905,198 +2008,7 @@ fn variant_files_are_attributed_by_object() {
     );
 }
 
-/// Export equality alone cannot detect a SQL-apply refusal. The generated
-/// baseline/update pair also holds the measured native schema/name transition.
-#[test]
-fn coverage_extension_restructuring_matches_native_schema_and_names() {
-    use ibcmd_cf::{archive::decode_archive_uniform, payload::PayloadEncoding};
-    use ibcmd_core::{
-        artifact::StorageProfileId, limits::ResourceLimits, storage::StorageProvenance,
-    };
-    use ibcmd_restructure::names::{DbNames, inflate};
-    use ibcmd_rs::mssql_extension_restructure::{
-        ExtensionRestructureState, Param, Schema, plan_from_source_trees,
-    };
-    for platform in ["8.5.1.1150", "8.3.27.2214"] {
-        for (facts_file, variant, refused) in [
-            ("native-plan.json", "CovRestructureUpdate", false),
-            (
-                "native-plan-two-plain-jobs.json",
-                "CovRestructureTwoPlainJobs",
-                false,
-            ),
-            ("native-plan-two-jobs.json", "CovRestructureTwoJobs", true),
-            (
-                "native-plan-main-separation.json",
-                "CovRestructureUpdate",
-                false,
-            ),
-        ] {
-            let set = coverage_paths::root()
-                .join("coverage")
-                .join(platform)
-                .join("extensions/restructuring");
-            let facts: Value =
-                serde_json::from_slice(&fs::read(set.join(facts_file)).unwrap()).unwrap();
-            let data = |field: &str| decode_base64(facts[field].as_str().unwrap().as_bytes());
-            let decode = |value: &Value| decode_base64(value.as_str().unwrap().as_bytes());
-            let row = |name: &str, bytes: Vec<u8>| Param {
-                name: name.into(),
-                size: bytes.len() as i64,
-                part: 0,
-                data: bytes,
-            };
-            let names_row = facts["target_names_row"].as_str().unwrap();
-            // All extension references in the ordinary case are its own.
-            // The separated-base case also supplies its native main type index.
-            let main = if facts["main_names_before"].is_string() {
-                data("main_names_before")
-            } else {
-                DbNames {
-                    max: facts["main_names_header"].as_u64().unwrap(),
-                    entries: Vec::new(),
-                }
-                .to_row()
-                .unwrap()
-            };
-            let names_tables = if facts["names_tables_before"].is_string() {
-                data("names_tables_before")
-            } else {
-                b"\xef\xbb\xbf{0,{0}}".to_vec()
-            };
-            let state = ExtensionRestructureState {
-                params: vec![
-                    row("DBNames", main),
-                    row(names_row, data("target_names_before")),
-                    row("DBNames-Ext-1", data("system_names_before")),
-                    row(
-                        &format!("DBNamesVersion-{names_row}"),
-                        data("target_names_version_before"),
-                    ),
-                    row(
-                        "DBNamesVersion-DBNames-Ext-1",
-                        data("system_names_version_before"),
-                    ),
-                    row("a07b62f0-1f01-484a-93d9-d42764cedac0.si", names_tables),
-                ],
-                schemas: [(0, "schema_main_before"), (1, "schema_before")]
-                    .into_iter()
-                    .map(|(id, key)| Schema {
-                        id,
-                        status: 100,
-                        current: data(key),
-                        created: ibcmd_rs::restructure::storage::EMPTY_GENERATION.to_vec(),
-                        dropped: ibcmd_rs::restructure::storage::EMPTY_GENERATION.to_vec(),
-                    })
-                    .collect(),
-                services: facts["extensions_restruct_before"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| {
-                        (
-                            decode(&row["_ExtDataID"]),
-                            decode(&row["_RestructData"]),
-                            row["_RestructDataInt"].as_i64().unwrap(),
-                            row["_RestructDataType"].as_i64().unwrap(),
-                        )
-                    })
-                    .collect(),
-            };
-            let archive = |name: &str| {
-                let packed =
-                    decode_base64(&fs::read(set.join(format!("variants/{name}.cfe.b64"))).unwrap());
-                decode_archive_uniform(
-                    std::io::Cursor::new(&packed),
-                    ResourceLimits::for_input_bytes(packed.len() as u64),
-                    StorageProfileId::parse("mssql-extension-8.3.27").unwrap(),
-                    StorageProvenance::new("generated native Coverage extension update").unwrap(),
-                    PayloadEncoding::RawDeflate,
-                )
-                .unwrap()
-            };
-            let active = archive("CovRestructureBaseline");
-            let proposed = archive(variant);
-            let outcome = plan_from_source_trees(
-                &set.join("native/CovRestructureBaseline"),
-                &set.join("native").join(variant),
-                active.image(),
-                proposed.image(),
-                data("extension_id").try_into().unwrap(),
-                &state,
-            );
-            if refused {
-                let error = outcome.unwrap_err().to_string();
-                assert!(
-                    error.contains("predefined"),
-                    "{platform}/{variant}: {error}"
-                );
-                continue;
-            }
-            let plan = outcome
-                .unwrap()
-                .expect("the measured update needs SQL schema publication");
-            let touched = plan.touched_tables();
-            for metadata in ["SchemaStorage", "Params", "_ExtensionsRestruct"] {
-                assert!(
-                    touched.iter().any(|table| table == metadata),
-                    "{platform}/{facts_file}: actual restructuring report omits {metadata}: {touched:?}"
-                );
-            }
-            assert_eq!(
-                touched.iter().collect::<BTreeSet<_>>().len(),
-                touched.len(),
-                "write set must not repeat a table"
-            );
-            assert_eq!(
-                plan.after_schema,
-                data("schema_after"),
-                "{platform}/{facts_file}: full extension schema"
-            );
-            assert_eq!(
-                inflate(&plan.after_names).unwrap(),
-                inflate(&data("target_names_after")).unwrap(),
-                "{platform}/{facts_file}: all target mappings"
-            );
-            assert_eq!(
-                inflate(&plan.after_system_names).unwrap(),
-                inflate(&data("system_names_after")).unwrap(),
-                "{platform}/{facts_file}: shared extension reservations"
-            );
-            assert_eq!(
-                data("schema_main_before"),
-                data("schema_main_after"),
-                "extension update preserves the main schema"
-            );
-            let id = uuid::Uuid::parse_str(
-                ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout::SERVICE_ID,
-            )
-            .unwrap();
-            let physical = id.to_bytes_le();
-            let expected = facts["extensions_restruct_after"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| decode(&row["_ExtDataID"]) == physical)
-                .unwrap();
-            assert_eq!(
-                plan.after_scheduled_jobs.as_ref().unwrap(),
-                &decode(&expected["_RestructData"]),
-                "{platform}/{facts_file}: scheduled-job service mapping"
-            );
-            if facts_file == "native-plan-main-separation.json" {
-                assert!(
-                    plan.phase_sql().contains("_DataSeparationUse581"),
-                    "separated service context must be retained"
-                );
-                assert!(
-                    plan.phase_sql().contains("_Fld582"),
-                    "separated service value must be copied"
-                );
-            }
-        }
-    }
-}
+include!("common/extension_plan.rs");
 
 #[test]
 fn spreadsheet_native_fonts_match_complete_native_variants() {

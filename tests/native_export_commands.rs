@@ -2378,12 +2378,12 @@ fn selected_semantic_refusal_also_checks_narrow_and_legacy_writer_paths() {
 }
 
 #[test]
-fn selected_supported_legacy_shape_retains_a_real_model_coverage_fallback() {
+fn selected_subsystem_with_existing_use_one_command_is_upgraded_in_the_model() {
     use ibcmd_rs::metadata_model::brace::Brace;
     let (root, db) = lab("supported-old-subsystem");
     let uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     let xml = format!(
-        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><Subsystem uuid="{uuid}"><Properties><Name>LegacySubsystem</Name><IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface><UseOneCommand>false</UseOneCommand><Picture/><Explanation/><Content/></Properties><ChildObjects/></Subsystem></MetaDataObject>"#
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><Subsystem uuid="{uuid}"><Properties><Name>LegacySubsystem</Name><IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface><UseOneCommand>true</UseOneCommand><Picture/><Explanation/><Content/></Properties><ChildObjects/></Subsystem></MetaDataObject>"#
     );
     install_synthetic_object(
         &db,
@@ -2405,8 +2405,7 @@ fn selected_supported_legacy_shape_retains_a_real_model_coverage_fallback() {
     mutate_descriptor(&db, uuid, |descriptor| {
         let fields = descriptor.as_list_mut().unwrap()[1].as_list_mut().unwrap();
         assert_eq!(fields[0].as_atom(), Some("22"));
-        // The legacy reader documents code 21 with the same property layout;
-        // the model decoder currently accepts only the code-22 subsystem.
+        // The ninth field already stores UseOneCommand on this v21 row.
         fields[0] = Brace::num(21);
     });
     for legacy in [false, true] {
@@ -2418,22 +2417,9 @@ fn selected_supported_legacy_shape_retains_a_real_model_coverage_fallback() {
             legacy,
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        eprintln!(
-            "supported Subsystem21: legacy={legacy}, code={:?}, Some(Err) fallback={}",
-            output.status.code(),
-            stderr.contains("the legacy converter writes it")
-        );
-
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         assert_eq!(tree(&target), expected);
-        if legacy {
-            assert!(stderr.is_empty(), "{stderr}");
-        } else {
-            assert!(
-                stderr.contains("Subsystem") && stderr.contains("the legacy converter writes it"),
-                "not a real Some(Err) model fallback: {stderr}"
-            );
-        }
+        assert!(!stderr.contains("model export:"), "{stderr}");
     }
 }
 

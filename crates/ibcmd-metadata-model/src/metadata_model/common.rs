@@ -205,7 +205,7 @@ fn code(value: &str, table: &[(&str, i64)], what: &str) -> Result<i64> {
     table
         .iter()
         .find_map(|(name, code)| (*name == value).then_some(*code))
-        .ok_or_else(|| anyhow!("no code for {what} {value:?}"))
+        .ok_or_else(|| anyhow!("no code for {what}"))
 }
 
 fn enum_prop(properties: &Element, name: &str, table: &[(&str, i64)]) -> Result<i64> {

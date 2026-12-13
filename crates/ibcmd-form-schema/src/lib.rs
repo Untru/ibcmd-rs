@@ -803,6 +803,60 @@ pub struct FormRootAutoCommandBarSchema {
 }
 
 impl FormRootAutoCommandBarSchema {
+    /// An empty managed form can store an explicit zero bar flag. Native
+    /// export still writes an unnamed bar with the default identity. The
+    /// 8.5 reader lowers root 59 to 50 before this check (1c-fixtures#10).
+    /// A missing or undecodable *present* record is not evidence of absence.
+    pub fn implicit_empty_identity<'a>(
+        revision: &str,
+        trailing_fields: usize,
+        fields: &[&'a str],
+        split: impl Fn(&'a str) -> Option<Vec<&'a str>>,
+    ) -> Option<(&'static str, &'static str)> {
+        const TITLE_SLOT: usize = 10;
+        if revision != "4" || !matches!(trailing_fields, 4 | 7) || fields.first()?.trim() != "50" {
+            return None;
+        }
+        let header = fields.get(..FormRootPropertyBagSchema::COUNT_SLOT)?;
+        for (index, value) in header.iter().enumerate() {
+            let value = value.trim();
+            match index {
+                FormRootSettingsStorageSchema::SLOT => {
+                    uuid::Uuid::parse_str(value).ok()?;
+                }
+                TITLE_SLOT => {
+                    if split(value)?.as_slice() != ["1", "0"] {
+                        return None;
+                    }
+                }
+                _ => {
+                    value.parse::<i64>().ok()?;
+                }
+            }
+        }
+        let bag = FormRootPropertyBagSchema::from_raw_layout(
+            fields.get(FormRootPropertyBagSchema::COUNT_SLOT).copied(),
+            fields.len(),
+        )?;
+        if bag.entry_count() != 0 {
+            return None;
+        }
+        let [events, commands, bar_flag, children, tail @ ..] =
+            fields.get(FormRootPropertyBagSchema::FIRST_ENTRY_SLOT..)?
+        else {
+            return None;
+        };
+        if bar_flag.trim() != "0"
+            || children.trim() != "0"
+            || split(events.trim())?.as_slice() != ["0", "1", "0"]
+            || split(commands.trim())?.as_slice() != ["0"]
+        {
+            return None;
+        }
+        form_root_trailer_optional_blocks(Some("50"), tail)?;
+        Some(("", "-1"))
+    }
+
     /// The item id of a form's own command bar is `-1` on 5 200 of the 5 201
     /// forms of UT 11.5.27.75 -- and on the 5 201st it is an ordinary item id.
     /// Requiring `-1` therefore refused that one record outright and the whole
@@ -4281,6 +4335,24 @@ impl FormPeriodFieldSchema {
 }
 
 impl FormFieldSchema {
+    /// Known XML declarations without a measured storage mapping for this
+    /// field kind. A property can be writable on another field, for example
+    /// Output on HTMLDocumentField. Other properties still require the
+    /// normal validation for their record and profile.
+    pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
+        matches!(
+            (field, property),
+            ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
+                | ("FormattedDocumentField" | "TextDocumentField", "Output")
+                | ("InputField", "AllowMultipleValuesDuplicates")
+                | (
+                    "ProgressBarField" | "TrackBarField",
+                    "Orientation" | "VerticalStretch"
+                )
+                | ("TrackBarField", "AutoMaxHeight")
+        )
+    }
+
     pub const OPTIONS_BASE_SLOT: usize = 39;
 
     /// The `<Output>` of an `HTMLDocumentField`, option member 4 of its own

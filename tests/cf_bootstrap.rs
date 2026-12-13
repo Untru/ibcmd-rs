@@ -204,6 +204,55 @@ fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files(
 }
 
 #[test]
+fn configuration_asset_keeps_the_ext_prefix_without_admitting_unknown_assets() {
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    let cf = temp.path().join("interface.cf");
+    let exported = temp.path().join("export");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage/8.3.27.2214");
+    copy_tree(
+        &base.join("corpus-client-application-interface/native"),
+        &source,
+    );
+    let invoke = |action: &str, input: &Path, output: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", action, "--platform", "8.3.27.2214"])
+            .arg(input)
+            .arg(output)
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let built = invoke("bootstrap", &source, &cf);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let read = invoke("export", &cf, &exported);
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let interface = "Ext/ClientApplicationInterface.xml";
+    assert_eq!(
+        fs::read(source.join(interface)).unwrap(),
+        fs::read(exported.join(interface)).unwrap()
+    );
+
+    let blocked = temp.path().join("blocked.cf");
+    fs::write(source.join("Ext/Unknown.dat"), b"unknown").unwrap();
+    let refused = invoke("bootstrap", &source, &blocked);
+    assert!(!refused.status.success());
+    let report: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(report["errors"][1]["code"], "unconsumed_source");
+    assert_eq!(report["errors"][1]["element"], "Ext/Unknown.dat");
+    assert!(!blocked.exists());
+}
+
+#[test]
 fn unsupported_source_prevents_publication() {
     let temp = TempDirectory::new();
     let source = temp.path().join("source");

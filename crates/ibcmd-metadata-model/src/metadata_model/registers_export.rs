@@ -198,7 +198,16 @@ fn standard_attributes(
     let codes = standard_attribute_codes(owner.kind)
         .ok_or_else(|| anyhow!("no standard attributes for {}", owner.kind))?;
     let items = list(body)?;
-    let count = number(item(items, 1)?)? as usize;
+    let count = usize::try_from(number(item(items, 1)?)?)
+        .map_err(|_| anyhow!("negative register standard attribute count"))?;
+    // A canonical empty accounting set was already handled by the owner,
+    // where the version, chart and flags are known.
+    if count == 0 && owner.kind == ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND {
+        bail!("noncanonical empty accounting standard attribute set");
+    }
+    if count.checked_mul(3).and_then(|n| n.checked_add(2)) != Some(items.len()) {
+        bail!("register standard attribute count does not match its payload");
+    }
     let mut remapped = items.to_vec();
     let mut table: Vec<(&'static str, i64)> = codes.to_vec();
     for index in 0..count {
@@ -806,6 +815,65 @@ fn accumulation_register(row: &Brace, context: &ExportContext) -> Result<Element
     Ok(object(kind, &head.uuid, internal, properties, children))
 }
 
+fn default_accounting_attributes(owner: &str) -> Element {
+    let attribute = |name: &str, checking: &str, dimension: Option<usize>| {
+        let mut link = el("xr:LinkByType");
+        if let Some(index) = dimension {
+            link = link
+                .child(leaf(
+                    "xr:DataPath",
+                    format!("{owner}.StandardAttribute.Account"),
+                ))
+                .child(leaf("xr:LinkItem", index.to_string()));
+        }
+        el("xr:StandardAttribute")
+            .attr("name", name.to_owned())
+            .child(link)
+            .child(leaf("xr:FillChecking", checking))
+            .child(leaf("xr:MultiLine", "false"))
+            .child(leaf("xr:FillFromFillingValue", "false"))
+            .child(leaf("xr:CreateOnInput", "Auto"))
+            .child(leaf("xr:TypeReductionMode", "TransformValues"))
+            .child(el("xr:MaxValue").attr("xsi:nil", "true"))
+            .child(el("xr:ToolTip"))
+            .child(leaf("xr:ExtendedEdit", "false"))
+            .child(el("xr:Format"))
+            .child(el("xr:ChoiceForm"))
+            .child(leaf("xr:QuickChoice", "Auto"))
+            .child(leaf("xr:ChoiceHistoryOnInput", "Auto"))
+            .child(el("xr:EditFormat"))
+            .child(leaf("xr:PasswordMode", "false"))
+            .child(leaf("xr:DataHistory", "Use"))
+            .child(leaf("xr:MarkNegatives", "false"))
+            .child(el("xr:MinValue").attr("xsi:nil", "true"))
+            .child(el("xr:Synonym"))
+            .child(el("xr:Comment"))
+            .child(leaf("xr:FullTextSearch", "Use"))
+            .child(el("xr:ChoiceParameterLinks"))
+            .child(el("xr:FillValue").attr("xsi:nil", "true"))
+            .child(el("xr:Mask"))
+            .child(el("xr:ChoiceParameters"))
+    };
+    let mut result = el("StandardAttributes");
+    for name in ["Account", "Active", "LineNumber", "Recorder"] {
+        result.children.push(attribute(name, "DontCheck", None));
+    }
+    result.children.push(attribute("Period", "ShowError", None));
+    for index in 1..=3 {
+        result.children.push(attribute(
+            &format!("ExtDimension{index}"),
+            "DontCheck",
+            Some(index),
+        ));
+        result.children.push(attribute(
+            &format!("ExtDimensionType{index}"),
+            "DontCheck",
+            None,
+        ));
+    }
+    result
+}
+
 fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> {
     let row = Row::new(row)?;
     let kind = "AccountingRegister";
@@ -837,18 +905,38 @@ fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> 
         ],
     )?;
     let [name, synonym, comment] = header_elements(&head)?;
+    let chart = at(18)?;
+    let correspondence = at(20)?;
+    let adjustment = at(29)?;
     let mut properties = el("Properties")
         .child(name)
         .child(synonym)
         .child(comment)
         .child(flag("UseStandardCommands", at(16)?)?)
         .child(flag("IncludeHelpInContents", at(17)?)?)
-        .child(reference("ChartOfAccounts", at(18)?, context)?)
-        .child(flag("Correspondence", at(20)?)?)
-        .child(leaf("PeriodAdjustmentLength", atom(at(29)?)?))
+        .child(reference("ChartOfAccounts", chart, context)?)
+        .child(flag("Correspondence", correspondence)?)
+        .child(leaf("PeriodAdjustmentLength", atom(adjustment)?))
         .child(reference("DefaultListForm", at(19)?, context)?)
         .child(reference("AuxiliaryListForm", at(25)?, context)?);
-    if let Some(block) = standard_attributes(at(24)?, owner, context)? {
+    // A present, empty set supplies the eleven measured defaults only
+    // on a plain v21 register. A linked chart, correspondence and period
+    // adjustment can each change the set. An absent envelope stays absent.
+    let attributes = at(24)?;
+    if let [present, body] = list(attributes)?
+        && present == &Brace::num(1)
+        && let [tag, count] = list(body)?
+        && ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::empty_standard_attribute_set(
+            tag.as_atom(), count.as_atom()
+        )
+    {
+        if shift != 0 || chart != &Brace::nil_uuid() || correspondence != &Brace::num(0)
+            || adjustment != &Brace::num(0)
+        {
+            bail!("unknown empty standard attribute set for this accounting register");
+        }
+        properties.children.push(default_accounting_attributes(owner.full_name));
+    } else if let Some(block) = standard_attributes(attributes, owner, context)? {
         properties.children.push(block);
     }
     let properties = properties

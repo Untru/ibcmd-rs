@@ -46,16 +46,6 @@ use crate::sql::SqlExec;
 mod adopted_fields;
 mod owned_types;
 
-const TABLELESS: &[&str] = &[
-    "DataProcessors",
-    "CommonForms",
-    "CommonModules",
-    "CommonPictures",
-    "CommonTemplates",
-    "Roles",
-    "HTTPServices",
-    "Subsystems",
-];
 const DATA: &[&str] = &[
     "Catalogs",
     "Constants",
@@ -549,6 +539,49 @@ impl Transition {
     }
 }
 
+fn require_ws_definition(bytes: &[u8]) -> Result<()> {
+    use quick_xml::{NsReader, events::Event, name::ResolveResult};
+    let mut reader = NsReader::from_reader(bytes);
+    let mut depth = 0usize;
+    let mut seen = false;
+    loop {
+        let (namespace, event) = reader.read_resolved_event()?;
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                if depth == 0 {
+                    anyhow::ensure!(
+                        !seen
+                            && tag.local_name().as_ref() == b"definitions"
+                            && matches!(namespace, ResolveResult::Bound(ns) if ns.as_ref() == b"http://schemas.xmlsoap.org/wsdl/"),
+                        "expected a single WSDL definitions root"
+                    );
+                    seen = true;
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                depth = depth
+                    .checked_sub(1)
+                    .context("unexpected WSDL closing tag")?
+            }
+            Event::Eof => {
+                anyhow::ensure!(seen && depth == 0, "missing or incomplete WSDL root");
+                return Ok(());
+            }
+            Event::DocType(_) => bail!("unsupported WSDL document type"),
+            Event::Text(t) if depth == 0 && !t.iter().all(u8::is_ascii_whitespace) => {
+                bail!("text outside WSDL root")
+            }
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => {
+                bail!("content outside WSDL root")
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Inspect every changed path: a schema planner never turns ignored families
 /// into an accidental permission to publish an unmodeled metadata change.
 fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<Transition> {
@@ -741,7 +774,24 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
             }
             bail!("extension schema update has an unsupported data-object path: {path}");
         }
-        if TABLELESS.contains(&family) || (family == "Ext" && path.ends_with(".bsl")) {
+        // A retained WSDL changes the source body only. Keep the descriptor
+        // under the ordinary path checks and let the source gate reject
+        // either direction of a body addition or removal.
+        let ws_definition = matches!(parts.as_slice(),
+            ["WSReferences", owner, "Ext", "WSDefinition.xml"]
+                if !owner.is_empty() && a.contains(&format!("WSReferences/{owner}.xml"))
+                    && b.contains(&format!("WSReferences/{owner}.xml"))
+        );
+        if ws_definition {
+            for body in [left.as_deref(), right.as_deref()] {
+                require_ws_definition(body.context("WS reference body added or removed")?)
+                    .context("unrecognized WS definition in extension update")?;
+            }
+        }
+        if ws_definition
+            || crate::mssql_extension_tree_load::is_tableless_family(family)
+            || (family == "Ext" && path.ends_with(".bsl"))
+        {
             require_source_asset_transition(path, left.is_none(), right.is_none())?;
             continue;
         }
@@ -828,6 +878,36 @@ impl ChildlessAdoption {
     }
 }
 
+/// A numbered ByDims key belongs to the dimension, not to the register.
+/// Dimension order is independent of the order of XML member families.
+fn indexed_dimension(register: &Object) -> Result<Option<String>> {
+    let mut leading = true;
+    let mut indexed = None;
+    for field in register.fields() {
+        let properties = field
+            .child("Properties")
+            .context("register field has no properties")?;
+        let mut options = properties.children.iter().filter(|p| p.name == "Indexing");
+        let mode = options.next();
+        anyhow::ensure!(
+            options.next().is_none() && mode.is_none_or(|value| value.children.is_empty()),
+            "{} has ambiguous field indexing",
+            register.label()
+        );
+        match mode.map(|value| value.text.trim()) {
+            None | Some("DontIndex") => {}
+            Some("Index") if field.name == "Dimension" && !leading && indexed.is_none() => {
+                indexed = Some(id(field)?);
+            }
+            _ => bail!("{} has unmeasured field indexing", register.label()),
+        }
+        if field.name == "Dimension" {
+            leading = false;
+        }
+    }
+    Ok(indexed)
+}
+
 fn validate_new(n: &Object) -> Result<()> {
     let p = n.properties()?;
     let fields = n.field_ids()?;
@@ -864,14 +944,7 @@ fn validate_new(n: &Object) -> Result<()> {
         if !n.fields().iter().any(|c| c.name == "Dimension") {
             bail!("{} has no dimension key", n.label());
         }
-        for f in n.fields() {
-            let p = f
-                .child("Properties")
-                .context("register field has no properties")?;
-            if p.child_text("Indexing").is_some_and(|s| s != "DontIndex") {
-                bail!("{} has unmeasured field indexing", n.label());
-            }
-        }
+        indexed_dimension(n)?;
     }
     for c in n.children() {
         if !matches!(
@@ -2043,7 +2116,6 @@ fn information_register_entry(
     let number = names
         .number_of(&o.uuid, "InfoRg")
         .context("register has no DBNames entry")?;
-    let table = format!("InfoRg{number}");
     let mut fields = Vec::new();
     let mut dims = Vec::new();
     for child in o.fields() {
@@ -2070,20 +2142,51 @@ fn information_register_entry(
             dims.push(field);
         }
     }
-    let index = IndexEntry {
-        name: "ByDims".into(),
-        unique: true,
-        fields: dims,
-        clustered: true,
-    };
-    Ok(Brace::List(vec![
-        Brace::str(table),
+    let mut indexes = vec![
+        IndexEntry {
+            name: "ByDims".into(),
+            unique: true,
+            fields: dims.clone(),
+            clustered: true,
+        }
+        .to_brace(),
+    ];
+    if let Some(dimension) = indexed_dimension(o)? {
+        let field = names
+            .number_of(&dimension, "Fld")
+            .context("indexed dimension lacks its field number")?;
+        let index = names
+            .number_of(&dimension, "ByDims")
+            .context("indexed dimension lacks its ByDims number")?;
+        let leading = format!("Fld{field}");
+        let position = dims
+            .iter()
+            .position(|f| f == &leading)
+            .context("indexed field is outside the dimension key")?;
+        dims[..=position].rotate_right(1);
+        indexes.push(
+            IndexEntry {
+                name: format!("ByDims{index}"),
+                unique: true,
+                fields: dims,
+                clustered: false,
+            }
+            .to_brace(),
+        );
+    }
+    register_table(number, fields, indexes)
+}
+
+fn register_table(number: u64, fields: Vec<Brace>, indexes: Vec<Brace>) -> Result<Brace> {
+    use ibcmd_restructure::schema::{declared_indexes, declared_indexes_lossless, table_columns};
+    let entry = Brace::List(vec![
+        Brace::str(format!("InfoRg{number}")),
         Brace::str("N"),
         Brace::atom(number),
         Brace::str(""),
         list(fields),
         list(vec![]),
-        list(vec![index.to_brace()]),
+        list(indexes),
         Brace::num(1),
         Brace::str("S"),
         list(vec![]),
@@ -2091,7 +2194,23 @@ fn information_register_entry(
         Brace::str(""),
         Brace::num(0),
         Brace::num(0),
-    ]))
+    ]);
+    let view = TableView::new(&entry)?;
+    let keys = declared_indexes_lossless(&view, None)?;
+    // The general physical adapter can shorten a wide key and drop its
+    // uniqueness. A register must retain the complete dimension identity.
+    anyhow::ensure!(
+        declared_indexes(&view, None)? == keys,
+        "extension register would lose a physical key column or uniqueness"
+    );
+    for column in table_columns(&view, None)? {
+        if column.sql_type.is_unbounded()
+            && keys.iter().any(|key| key.columns.contains(&column.name))
+        {
+            bail!("extension register key contains an unbounded column");
+        }
+    }
+    Ok(entry)
 }
 
 fn allocation_steps(
@@ -2131,6 +2250,12 @@ fn allocation_steps(
             steps.push(NameStep::Allocate(NameRequest {
                 uuid,
                 kind: "Fld".into(),
+            }));
+        }
+        if let Some(uuid) = indexed_dimension(o)? {
+            steps.push(NameStep::Allocate(NameRequest {
+                uuid,
+                kind: "ByDims".into(),
             }));
         }
     }
@@ -2439,6 +2564,32 @@ pub fn plan_from_source_trees(
     )
 }
 
+/// Offline counterpart of the exact-build MSSQL planner for paired fixtures.
+/// This computes a plan only. Live callers must still validate the registered
+/// platform, storage and extension state before staging anything.
+pub fn plan_from_source_trees_for_profile(
+    base: &Path,
+    next: &Path,
+    active: &StorageImage,
+    proposed: &StorageImage,
+    extension_id: [u8; 16],
+    s: &ExtensionRestructureState,
+    profile: MssqlNativePlatformProfile,
+) -> Result<Option<ExtensionRestructurePlan>> {
+    plan_with_main_context(
+        base,
+        next,
+        active,
+        proposed,
+        extension_id,
+        s,
+        PlanningContext {
+            measured_8_3_27_storage: profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+            ..PlanningContext::default()
+        },
+    )
+}
+
 #[derive(Default)]
 struct PlanningContext<'a> {
     adopted_type: Option<&'a MainTypeContext>,
@@ -2510,6 +2661,18 @@ fn plan_with_main_context(
         Some(publication)
     };
     let changed: BTreeSet<_> = transition.objects.into_iter().collect();
+    for register in new
+        .iter()
+        .filter(|n| n.kind == "InformationRegister" && changed.contains(&n.uuid))
+    {
+        if indexed_dimension(register)?.is_some() {
+            anyhow::ensure!(
+                context.measured_8_3_27_storage && !old.iter().any(|o| o.uuid == register.uuid),
+                "{} has unmeasured field indexing for this platform or update",
+                register.label()
+            );
+        }
+    }
     if s.schemas
         .iter()
         .any(|r| r.status != 100 || r.created != EMPTY_GENERATION || r.dropped != EMPTY_GENERATION)
@@ -3339,6 +3502,132 @@ mod tests {
         state.services.clear();
         let refs = reference_tables(&state, &[object], &names, extension_id, None, &[]).unwrap();
         assert_eq!(refs.get(type_id), None);
+    }
+
+    #[test]
+    fn register_keys_must_preserve_all_physical_columns_and_uniqueness() {
+        use ibcmd_restructure::schema::TypeEntry;
+        let flag = TypeEntry::new("L", 0, 0, "", 0);
+        let check = |count: usize, replacement: usize, special: Vec<TypeEntry>| {
+            let names: Vec<_> = (1..=count).map(|i| format!("Fld{i}")).collect();
+            let mut fields = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let types = if i == replacement {
+                        special.clone()
+                    } else {
+                        vec![flag.clone()]
+                    };
+                    FieldEntry::new(name, false, types).to_brace()
+                })
+                .collect::<Vec<_>>();
+            // An unlimited value column is fine outside the dimension keys.
+            fields.push(
+                FieldEntry::new("Fld99", false, vec![TypeEntry::new("S", 0, 0, "", 0)]).to_brace(),
+            );
+            let mut alternate = names.clone();
+            alternate.swap(0, 1);
+            let indexes = vec![
+                IndexEntry {
+                    name: "ByDims".into(),
+                    unique: true,
+                    clustered: true,
+                    fields: names,
+                }
+                .to_brace(),
+                IndexEntry {
+                    name: "ByDims80".into(),
+                    unique: true,
+                    clustered: false,
+                    fields: alternate,
+                }
+                .to_brace(),
+            ];
+            register_table(77, fields, indexes)
+        };
+        check(16, 1, vec![flag.clone()]).unwrap();
+        assert!(
+            check(17, 1, vec![flag.clone()])
+                .unwrap_err()
+                .to_string()
+                .contains("uniqueness")
+        );
+        let compound = vec![
+            TypeEntry::new("E", 0, 0, "", 0),
+            flag.clone(),
+            TypeEntry::new("T", 0, 0, "", 0),
+        ];
+        check(14, 1, compound.clone()).unwrap();
+        assert!(
+            check(15, 1, compound)
+                .unwrap_err()
+                .to_string()
+                .contains("uniqueness")
+        );
+        for position in [0, 1] {
+            for t in ["S", "B"] {
+                assert!(
+                    check(2, position, vec![TypeEntry::new(t, 0x80000000, 0, "", 0)])
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unbounded")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schema_transition_only_accepts_an_existing_ws_definition_with_its_owner() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        let descriptor = "WSReferences/Cov_Ws.xml";
+        let body = "WSReferences/Cov_Ws/Ext/WSDefinition.xml";
+        for (root, name) in [(&active.0, "A"), (&proposed.0, "B")] {
+            std::fs::create_dir_all(root.join(body).parent().unwrap()).unwrap();
+            std::fs::write(
+                root.join(body),
+                format!(r#"<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" name="{name}"/>"#),
+            )
+            .unwrap();
+        }
+        let accepted = || classify(&active.0, &proposed.0, &[], &[]).is_ok();
+        assert!(!accepted(), "orphan definition");
+        for root in [&active.0, &proposed.0] {
+            std::fs::write(root.join(descriptor), r#"<MetaDataObject><WSReference uuid="00000000-0000-4000-8000-000000000001"><Properties><Name>Cov_Ws</Name></Properties></WSReference></MetaDataObject>"#).unwrap();
+        }
+        assert!(accepted(), "retained WS reference");
+        std::fs::remove_file(proposed.0.join(body)).unwrap();
+        assert!(!accepted(), "removal");
+        assert!(
+            classify(&proposed.0, &active.0, &[], &[]).is_err(),
+            "addition"
+        );
+        let valid = r#"<w:definitions xmlns:w="http://schemas.xmlsoap.org/wsdl/"><w:service/></w:definitions>"#;
+        std::fs::write(proposed.0.join(body), valid).unwrap();
+        assert!(accepted(), "prefixed WSDL");
+        for invalid in [
+            "<other/>",
+            r#"<definitions xmlns="urn:other"/>"#,
+            r#"<w:definitions xmlns:w="http://schemas.xmlsoap.org/wsdl/">"#,
+            &format!("{valid}{valid}"),
+        ] {
+            std::fs::write(proposed.0.join(body), invalid).unwrap();
+            assert!(!accepted(), "invalid proposed WSDL");
+            assert!(
+                classify(&proposed.0, &active.0, &[], &[]).is_err(),
+                "invalid active WSDL"
+            );
+        }
+        std::fs::write(proposed.0.join(body), valid).unwrap();
+        for root in [&active.0, &proposed.0] {
+            std::fs::rename(
+                root.join(body),
+                root.join("WSReferences/Cov_Ws/Ext/Other.xml"),
+            )
+            .unwrap();
+        }
+        assert!(!accepted(), "unknown asset");
     }
 
     #[test]

@@ -16,6 +16,10 @@ pub const PERIODICITY: &[(&str, i64)] = &[
 ];
 pub const WRITE_MODE: &[(&str, i64)] = &[("Independent", 0), ("RecorderSubordinate", 1)];
 
+/// Dimension tail, MdClass.xcore TypeReductionMode (502b7765-f89c-4fd0-924f-0a28d3dc09b7).
+pub const TYPE_REDUCTION_MODE: &[(&str, i64)] =
+    &[("TransformValues", 0), ("DeleteData", 1), ("Deny", 2)];
+
 /// Native export disables period filtering when there is no period or the
 /// recorder owns writing. Unknown decoded enum spellings are not inferred.
 pub fn main_filter_on_period(stored: bool, periodicity: &str, write_mode: &str) -> Option<bool> {

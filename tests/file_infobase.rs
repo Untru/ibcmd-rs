@@ -5999,6 +5999,76 @@ fn load_cf_without_native(case: &Path, db: &Path, cf: &Path, platform: &str) -> 
 }
 
 #[test]
+fn ordinary_cf_load_stages_the_one_uncounted_body_in_pinned_form_archives() {
+    use crate::coverage_corpus::{decode_base64, read_tree};
+    use ibcmd_restructure::{
+        brace::NIL_UUID,
+        configuration_service::{inflate_complete_row, parse_versions_plain},
+    };
+
+    for (build, corpus) in [
+        ("8.3.27.2214", "corpus-managed-forms"),
+        ("8.3.27.2214", "corpus-owned-observed-scalars"),
+        ("8.5.1.1529", "corpus-form-observed-scalars"),
+        ("8.5.1.1529", "corpus-owned-observed-scalars"),
+    ] {
+        let set = fixtures()
+            .join("../1c-fixtures/coverage")
+            .join(build)
+            .join(corpus);
+        let case = scratch("cf-one-uncounted-body");
+        let cf = case.join("source.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let (_, archive) = packed_cf_rows(&cf);
+        let db = infobase(&case, "empty");
+        ok(&load_cf_without_native(&case, &db, &cf, build));
+        let rows = ibcmd_filedb::FileDb::open(&db)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap();
+        let converted = rows.iter().find(|row| row.file_name == "versions").unwrap();
+        let converted =
+            parse_versions_plain(&inflate_complete_row(&converted.binary).unwrap()).unwrap();
+        converted
+            .validate_exact_inventory(&archive.keys().cloned().collect())
+            .unwrap();
+        let mut uncounted = Vec::new();
+        for (name, bytes) in &archive {
+            if name == "versions" {
+                continue;
+            }
+            let row = rows.iter().find(|row| &row.file_name == name).unwrap();
+            assert!(&row.binary == bytes, "{build}/{corpus}/{name}");
+            if !matches!(name.as_str(), "root" | "version") && converted.entries[name] == NIL_UUID {
+                uncounted.push(name);
+            }
+        }
+        assert_eq!(uncounted.len(), 1);
+        let owner = uncounted[0].strip_suffix(".0").unwrap();
+        assert_ne!(converted.entries[owner], NIL_UUID);
+        let out = case.join("export");
+        ok(&cf_source_command(
+            &case,
+            &[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(&db),
+                format!("--platform={build}").into(),
+                out.as_os_str().to_owned(),
+            ],
+        ));
+        let expected = read_tree(&set.join("native"));
+        assert!(!expected.is_empty());
+        assert!(read_tree(&out) == expected, "{build}/{corpus}");
+    }
+}
+
+#[test]
 fn ordinary_cf_load_expands_native_service_versions() {
     use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
     let dir = scratch("native-cf-service-versions");

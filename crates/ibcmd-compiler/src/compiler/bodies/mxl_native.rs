@@ -39,11 +39,11 @@ use quick_xml::events::{BytesStart, Event};
 use ibcmd_format_schema::mxl::{
     ARRAY_VALUE_TYPE, CELL_LINE_KIND, CHART_DRAWING_TYPE, CHART_DRAWING_VALUE_PREFIX,
     CURRENT_CONFIG_NS, DEFAULT_GROUP_COLOR_SPELLINGS, DRAWING_BORDER_FLAG_TAGS, DRAWING_LINE_KIND,
-    GANTT_CHART_DRAWING_TYPE, GANTT_CHART_DRAWING_VALUE_PREFIX, MxlFormatMember,
-    MxlPrintSettingKind, PALETTE_COLORS_NS, REFERENCE_VALUE_TYPE, STRUCTURE_VALUE_TYPE,
-    SYSTEM_FONTS_NS, WEB_COLORS_NS, WINDOWS_COLORS_NS, mxl_drawing_picture_size_code,
-    mxl_format_enum_code, mxl_format_member, mxl_pattern_code, mxl_print_enum_record,
-    mxl_print_setting, mxl_report_style_color as report_style_color,
+    GANTT_CHART_DRAWING_TYPE, GANTT_CHART_DRAWING_VALUE_PREFIX, HORIZONTAL_PAGE_BREAK,
+    MxlFormatMember, MxlPrintSettingKind, PALETTE_COLORS_NS, REFERENCE_VALUE_TYPE,
+    STRUCTURE_VALUE_TYPE, SYSTEM_FONTS_NS, VERTICAL_PAGE_BREAK, WEB_COLORS_NS, WINDOWS_COLORS_NS,
+    mxl_drawing_picture_size_code, mxl_format_enum_code, mxl_format_member, mxl_pattern_code,
+    mxl_print_enum_record, mxl_print_setting, mxl_report_style_color as report_style_color,
 };
 use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
 use ibcmd_metadata_source::MetadataSource;
@@ -494,6 +494,20 @@ fn required_text<'a>(node: &'a Node, name: &str, owner: &str) -> Result<&'a str>
         .ok_or_else(|| anyhow!("<{owner}> has no <{name}>"))
 }
 
+fn page_break_position(node: &Node) -> Result<i64> {
+    let axis = node.name.as_str();
+    node.only_attributes(&[], axis)?;
+    node.only_children(&["position"], axis)?;
+    let [position] = node.children.as_slice() else {
+        bail!("<{axis}> requires a single position");
+    };
+    position.only_attributes(&[], "position")?;
+    if !position.children.is_empty() || !node.text.trim().is_empty() {
+        bail!("<{axis}> requires a scalar position");
+    }
+    required_i64(node, "position", axis)
+}
+
 fn required_i64(node: &Node, name: &str, owner: &str) -> Result<i64> {
     parse_i64(
         required_text(node, name, owner)?,
@@ -648,6 +662,7 @@ struct Document<'a> {
     column_groups: Vec<&'a Node>,
     merges: Vec<&'a Node>,
     vertical_page_breaks: Vec<i64>,
+    horizontal_page_breaks: Vec<i64>,
     vertical_unmerges: Vec<&'a Node>,
     horizontal_unmerges: Vec<&'a Node>,
     named_items: Vec<&'a Node>,
@@ -691,14 +706,12 @@ impl<'a> Document<'a> {
                 "vgLevels" => document.vg_levels = Some(parse_usize(&child.text, "<vgLevels>")?),
                 "vg" => document.row_groups.push(child),
                 "hg" => document.column_groups.push(child),
-                "verticalPageBreak" => {
-                    child.only_children(&["position"], "verticalPageBreak")?;
-                    document.vertical_page_breaks.push(required_i64(
-                        child,
-                        "position",
-                        "verticalPageBreak",
-                    )?);
-                }
+                VERTICAL_PAGE_BREAK => document
+                    .vertical_page_breaks
+                    .push(page_break_position(child)?),
+                HORIZONTAL_PAGE_BREAK => document
+                    .horizontal_page_breaks
+                    .push(page_break_position(child)?),
                 "merge" => document.merges.push(child),
                 "verticalUnmerge" => document.vertical_unmerges.push(child),
                 "horizontalUnmerge" => document.horizontal_unmerges.push(child),
@@ -1704,7 +1717,15 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             out.comma();
             out.raw(&position.to_string());
         }
-        out.raw(",0"); // Horizontal page breaks.
+        // The horizontal run stores a trailing marker for each position,
+        // unlike the vertical run (ibcmd_moxel::parse_moxel_page_breaks).
+        out.comma();
+        out.raw(&document.horizontal_page_breaks.len().to_string());
+        for position in &document.horizontal_page_breaks {
+            out.comma();
+            out.raw(&position.to_string());
+            out.raw(",-1");
+        }
         Ok(out.text)
     }
 
@@ -2443,6 +2464,17 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                         bail!("system font {reference} names an unknown namespace");
                     }
                     (1, format!("{{{index}}}"))
+                } else if let Ok(code) = reference.parse::<i32>() {
+                    // XML 2.20 uses the stored code for fonts first named in
+                    // 2.21. Only this domain has a numeric XML spelling.
+                    if reference != code.to_string()
+                        || ibcmd_1c_vocab::style_item::FontDomain::MoxelV85
+                            .by_code(code)
+                            .is_none()
+                    {
+                        bail!("style font {reference} has no numeric writer");
+                    }
+                    (2, format!("{{{code}}}"))
                 } else {
                     let name = reference
                         .strip_prefix("style:")
@@ -3021,6 +3053,60 @@ fn pattern_code(text: &str, what: &str) -> Result<usize> {
 mod tests {
     use super::*;
 
+    fn round_trip_external_sheet(sample: &str) {
+        let source = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/external")
+                .join(sample)
+                .join("Template.xml"),
+        )
+        .unwrap();
+        let body = write_native_moxel_body(&source, None).unwrap();
+        let actual = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        let xml_220 = ibcmd_moxel::with_v85_style_fonts_by_code(actual, &Default::default());
+        assert_eq!(xml_220.as_bytes(), source, "{sample}");
+    }
+
+    #[test]
+    fn measured_sheet_breaks_round_trip_in_both_axes() {
+        for sample in ["page_breaks/both", "page_breaks/horizontal"] {
+            round_trip_external_sheet(sample);
+        }
+    }
+
+    #[test]
+    fn measured_sheet_break_does_not_discard_unexpected_values() {
+        let xml =
+            include_str!("../../../../../tests/fixtures/external/page_breaks/both/Template.xml");
+        for invalid in [
+            "<position>1</position><position>2</position>",
+            "<position><value>1</value></position>",
+            "<position unexpected='yes'>1</position>",
+            "<position>invalid</position>",
+            "",
+        ] {
+            let damaged = xml.replace("<position>1</position>", invalid);
+            assert_ne!(damaged, xml);
+            assert!(
+                write_native_moxel_body(damaged.as_bytes(), None).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn measured_sheet_numeric_style_fonts_round_trip() {
+        round_trip_external_sheet("template_fonts");
+    }
+
     #[test]
     fn named_items_use_native_case_insensitive_order_without_collapsing_names() {
         let source = include_str!("../../../tests/fixtures/mxl-parameter-editor-text.xml");
@@ -3540,7 +3626,9 @@ mod native_font_tests {
             "style:FormBackColor",
             "style:titlelevel2",
             "TitleLevel2",
-            "-59",
+            "-059",
+            "-20",
+            "-9999",
             "+59",
         ] {
             let xml = native.replace(
