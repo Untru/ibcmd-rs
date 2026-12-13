@@ -202,6 +202,19 @@ mod tests {
         let cell = r#"{16,0,{1,1,{"en","Hello"}},0}"#;
         let mut accepted = Vec::new();
         for (key, from, to) in [
+            (
+                "row format",
+                ",0,2,1,0,0,2,0,",
+                ",0,2,1,0,18446744073709551615,2,0,",
+            ),
+            (
+                "column format",
+                columns,
+                "{3,18446744073709551615,00000000-0000-0000-0000-000000000000,0},0,0,0",
+            ),
+            ("printer type", "{{0,0}}", r#"{{0,1,14,{"N",1}}}"#),
+            ("margin type", "{{0,0}}", r#"{{0,1,6,{"S","0"}}}"#),
+            ("duplex type", "{{0,0}}", r#"{{0,1,19,{"N",3}}}"#),
             ("printer count", "{{0,0}}", "{{0,1}}"),
             (
                 "printer duplicate",
@@ -240,6 +253,11 @@ mod tests {
         let valid=text.replace(columns, "{3,0,00000000-0000-0000-0000-000000000000,0},0,1,{3,0,11111111-1111-1111-1111-111111111111,0},1,0,0")
                .replace("{{0,0}}",r#"{{0,1,6,{"N",1000}}}"#);
         validate_sheet(&deflate(valid.as_bytes()).unwrap()).unwrap();
+        let named = text.replace(
+            "{{0,0}}",
+            r#"{{0,4,0,{"S","A4"},14,{"S","name, ""quoted"""},16,{"N",80.5},19,{"N",4}}}"#,
+        );
+        validate_sheet(&deflate(named.as_bytes()).unwrap()).unwrap();
         for (from, to) in [
             (r#"{0},{0},{0},{0},"""#, r#"{0},{0},{0},{1},"""#),
             ("{0},0,0,0,1,0,0,0}", "{1},0,0,0,1,0,0,0}"),

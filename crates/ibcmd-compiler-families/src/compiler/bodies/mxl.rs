@@ -437,18 +437,14 @@ fn printer(mut wrapper: Fields<'_>) -> Option<()> {
     let mut keys = std::collections::BTreeSet::new();
     settings.counted(|item| {
         let key = item.number()?;
-        if !SpreadsheetTemplate::printer_key(key) || !keys.insert(key) {
+        if !keys.insert(key) {
             return None;
         }
         let mut value = item.record()?;
         let tag = value.take()?;
         let content = value.take()?;
         value.done()?;
-        if SpreadsheetTemplate::printer_kind(tag)? {
-            quoted(content)
-        } else {
-            content.parse::<f64>().ok()?.is_finite().then_some(())
-        }
+        SpreadsheetTemplate::printer_value(key, tag, content).then_some(())
     })?;
     settings.done()
 }
@@ -456,7 +452,7 @@ fn printer(mut wrapper: Fields<'_>) -> Option<()> {
 fn columns(fields: &mut Fields<'_>, default: bool) -> Option<String> {
     let mut set = fields.record()?;
     set.number()?;
-    set.number()?;
+    set.number()?.checked_add(1)?;
     let id = set.take()?;
     if !ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
         || default != ibcmd_1c_text::parse_non_zero_uuid(id).is_none()
@@ -465,7 +461,7 @@ fn columns(fields: &mut Fields<'_>, default: bool) -> Option<String> {
     }
     set.counted(|s| {
         s.take()?.parse::<i64>().ok()?;
-        s.number()?;
+        s.number()?.checked_add(1)?;
         Some(())
     })?;
     set.done()?;
@@ -496,7 +492,7 @@ fn document_sections(text: &str, legacy: bool) -> Option<()> {
     fields.number()?; // step direction
     fields.counted(|row| {
         row.number()?;
-        row.number()?;
+        row.number()?.checked_add(1)?;
         row.counted(|entry| {
             entry.number()?;
             cell(entry.record()?, false)

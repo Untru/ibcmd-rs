@@ -90,17 +90,29 @@ impl SpreadsheetTemplate {
         | Self::NOTE;
     pub const PAIR_WIDTH: usize = 2;
 
-    pub fn printer_kind(tag: &str) -> Option<bool> {
-        match tag {
-            "\"S\"" => Some(true),
-            "\"N\"" => Some(false),
-            _ => None,
+    /// Value kinds of the print settings the MXL exporter can represent.
+    pub fn printer_value(key: usize, tag: &str, value: &str) -> bool {
+        match (key, tag) {
+            (0 | 14, "\"S\"") => value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .is_some(),
+            (16 | 17, "\"N\"") => {
+                let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+                !whole.is_empty()
+                    && whole
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|b| b.is_ascii_digit())
+            }
+            (1, "\"N\"") => matches!(value, "1" | "2"),
+            (19, "\"N\"") => matches!(value, "1" | "2" | "4"),
+            (20, "\"N\"") => value == "0",
+            (0 | 2..=13 | 15 | 21, "\"N\"") => value.parse::<usize>().is_ok(),
+            _ => false,
         }
     }
 
-    pub fn printer_key(key: usize) -> bool {
-        matches!(key,0..=17|19..=21)
-    }
     /// Formats, fonts, number formats, value types, controls, palette, pictures.
     pub const STYLE_TABLES: usize = 7;
     pub const FIXED_PRINT_FIELDS: [&'static str; 4] = ["0", "0", "\"\"", "0"];
