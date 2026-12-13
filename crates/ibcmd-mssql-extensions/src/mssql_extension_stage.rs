@@ -35,6 +35,7 @@ const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_
 /// Older stored SQL manifests observed during extension dependency scans.
 const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
+const CONFIGINFO_IDENTITY_MARKER: &str = "2";
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
 const MAX_EXTENSION_ZIPPED_INFO_BYTES: usize = 4_000;
 const MAX_AGGREGATE_LOGICAL_NAME_UNITS: usize = 16 * 1024 * 1024;
@@ -386,7 +387,7 @@ fn write_manifest(
     .expect("writing to String cannot fail");
     write!(
         text,
-        "\r\n{{2,{},{}}},\r\n{{{}",
+        "\r\n{{{CONFIGINFO_IDENTITY_MARKER},{},{}}},\r\n{{{}",
         identity.configuration_id.hyphenated(),
         encode_base64(&identity.descriptor),
         entries.len()
@@ -540,8 +541,13 @@ fn validate_manifest(
 
     let identity = split_braced_fields(records[1], check)?;
     let (configuration, descriptor_text) = match identity.as_slice() {
-        [marker, id, descriptor] if marker.trim() == "2" => (*id, *descriptor),
-        [marker, id] if marker.trim() == "2" && matches!(usage, ManifestUse::Container) => {
+        [marker, id, descriptor] if marker.trim() == CONFIGINFO_IDENTITY_MARKER => {
+            (*id, *descriptor)
+        }
+        [marker, id]
+            if marker.trim() == CONFIGINFO_IDENTITY_MARKER
+                && matches!(usage, ManifestUse::Container) =>
+        {
             (*id, "")
         }
         _ => {

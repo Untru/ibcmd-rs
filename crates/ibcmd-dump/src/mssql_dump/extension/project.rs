@@ -3,8 +3,8 @@
 //!
 //! The ordinary converters print an object as if it were the extension's own:
 //! every property of its kind. The platform prints an adopted object with
-//! `ObjectBelonging`, `Name`, `Comment`, `ExtendedConfigurationObject` when the
-//! mapping is not by identity, and only the properties the object's header
+//! `ObjectBelonging`, `Name`, `Comment`, `ExtendedConfigurationObject` when its
+//! property is controlled, and only the properties the object's header
 //! lists (see the module documentation of the parent module); the blocks
 //! (modules, forms, rights, command interfaces) an extension overrides appear
 //! as `xr:PropertyState` under `InternalInfo`.
@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PREDECESSOR;
 
 use super::properties::{Meaning, meaning};
 use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
@@ -438,7 +439,7 @@ impl Projector<'_> {
                     }
                 }
             }
-            if tag == "Comment"
+            if tag == EXTENDED_OBJECT_PREDECESSOR
                 && extended_object
                 && let Some(base) = header.extended_object.as_deref()
             {

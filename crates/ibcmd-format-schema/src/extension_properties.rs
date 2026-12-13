@@ -26,6 +26,9 @@ pub enum Meaning {
 pub const TYPE_PROPERTY: &str = "b1053250-abe6-11d4-9434-004095e12fc7";
 pub const SYNONYM_PROPERTY: &str = "cf4abea3-37b2-11d4-940f-008048da11f9";
 pub const EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
+/// A controlled ExtendedConfigurationObject immediately follows this member
+/// of the adopted object's Properties block, before kind-specific properties.
+pub const EXTENDED_OBJECT_PREDECESSOR: &str = "Comment";
 
 pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
 pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
