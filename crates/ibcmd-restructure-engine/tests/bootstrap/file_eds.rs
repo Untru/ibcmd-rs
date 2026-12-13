@@ -126,6 +126,45 @@ fn multiple_eds_file_owners_preserve_all_native_service_rows() -> anyhow::Result
             }
             assert_eq!(comparisons, 29);
         }
+        // Independently loaded CF rows must take the same validation path as
+        // XML. A Resource and Dimension share a column despite different tags.
+        for (object, old, replacement) in [
+            (
+                "02d5db5a-ef68-566e-8ad7-1501a327481b",
+                "CovResource",
+                "covdimension",
+            ),
+            (
+                "4c7e8b2f-5de7-5e8c-ab9d-245bd3b456be",
+                "CovField",
+                "MEMBER_UNIQUE_NAME",
+            ),
+            (
+                "4c7e8b2f-5de7-5e8c-ab9d-245bd3b456be",
+                "CovField",
+                "parent_unique_name",
+            ),
+        ] {
+            let row = input.staged_rows.get_mut(object).unwrap();
+            let original = row.clone();
+            let text = String::from_utf8(inflate_complete_row(row)?)?;
+            let edited = text.replace(&format!("\"{old}\""), &format!("\"{replacement}\""));
+            assert_ne!(text, edited);
+            *row = deflate(edited.as_bytes())?;
+            for plan in [
+                plan_file_exchange(&input, &opts, clock()),
+                plan_mssql_exchange(&input, &opts, clock()),
+                plan_postgres_first(&input, &opts),
+            ] {
+                let failure = plan.expect_err("projected column collision accepted");
+                let diagnostic = format!("{failure:#}");
+                assert!(
+                    diagnostic.contains("ambiguous EDS projected column name"),
+                    "{diagnostic}"
+                );
+            }
+            input.staged_rows.insert(object.to_string(), original);
+        }
         // A missing descriptor must fail even with an internally consistent versions row.
         let omitted = "2f441b89-e78b-5f9b-9082-d752312c92bb";
         assert!(input.staged_rows.remove(omitted).is_some());

@@ -18,6 +18,38 @@ use super::common::{
 };
 use crate::{AttributeKind, XmlDocument, XmlElement, XmlNode};
 
+/// Declarations of standalone external-source files must come from the
+/// Configuration's metadata collection, regardless of the namespace alias.
+pub fn configuration_external_sources(
+    document: &XmlDocument,
+) -> Result<BTreeSet<String>, MetadataDecodeError> {
+    let root = document.root();
+    let uris = resolve_namespaces(root)?;
+    let configuration = one(&elements(root)?, "Configuration", MD_NAMESPACE, &uris)?;
+    let objects = one(
+        &elements(configuration)?,
+        "ChildObjects",
+        MD_NAMESPACE,
+        &uris,
+    )?;
+    let mut owners = BTreeSet::new();
+    for item in elements(objects)? {
+        if item.name().local() != schema::KIND {
+            continue;
+        }
+        if !typed(item, schema::KIND, Some(MD_NAMESPACE), &uris) {
+            return Err(invalid("wrong ExternalDataSource declaration namespace"));
+        }
+        let name = scalar(item)?;
+        if name.is_empty() || name.trim() != name || !owners.insert(name) {
+            return Err(invalid(
+                "invalid or duplicate ExternalDataSource declaration",
+            ));
+        }
+    }
+    Ok(owners)
+}
+
 fn invalid(message: &'static str) -> MetadataDecodeError {
     MetadataDecodeError::InvalidEnvelope(message)
 }

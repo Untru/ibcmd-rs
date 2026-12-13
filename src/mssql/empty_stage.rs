@@ -127,7 +127,7 @@ impl EmptyStageContext {
                 "IBCMD_RS_ALWAYS_USED_CONSTANTS is ignored: it names a target database's flags, and an empty infobase's constants carry none"
             );
         }
-        Self::for_objects(root, version, files, listing)
+        Self::for_objects(root, version, files, listing, true)
     }
 
     /// The context for compiling single objects inside a patch stage
@@ -142,9 +142,7 @@ impl EmptyStageContext {
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
     ) -> Result<Self> {
-        let mut context = Self::for_objects(root, version, files, listing)?;
-        context.patch = true;
-        Ok(context)
+        Self::for_objects(root, version, files, listing, false)
     }
 
     /// Context for incremental single-object compilation where `Configuration.xml`
@@ -204,6 +202,7 @@ impl EmptyStageContext {
         version: Option<&str>,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
+        initial: bool,
     ) -> Result<Self> {
         let configuration_path = root.join("Configuration.xml");
         let configuration = fs::read(&configuration_path)
@@ -234,11 +233,15 @@ impl EmptyStageContext {
         if layout_8_5_1 {
             facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
         }
-        let descriptors = DescriptorContext::with_files(root, &version, files)?;
+        let descriptors = if initial && !extension {
+            DescriptorContext::with_initial_files(root, &version, files, &configuration)?
+        } else {
+            DescriptorContext::with_files(root, &version, files)?
+        };
         let module_group = module_group_of(&configuration);
         Ok(Self {
             extension,
-            patch: false,
+            patch: !initial,
             root: root.to_path_buf(),
             version,
             facts,
@@ -2309,7 +2312,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None);
+        let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None, true);
         assert_eq!(
             result.err().unwrap().to_string(),
             "SQL staging does not support XML dialect 2.19"

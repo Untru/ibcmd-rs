@@ -164,6 +164,71 @@ struct Parsed {
     compatibility_mode: Option<String>,
 }
 
+/// Check the identity census before inserting into any of the tolerant maps.
+/// An unrelated family can have aliases of its own, but cannot reuse an EDS ID.
+fn check_external_sources(parsed: &[Option<Parsed>], configuration: &[u8]) -> Result<()> {
+    use ibcmd_schema::{external_data_source as eds, external_data_source_children as child};
+    fn is_external(item: &Parsed) -> bool {
+        item.kind == eds::KIND || child::is_child_kind(&item.kind)
+    }
+    fn identities(item: &Parsed) -> impl Iterator<Item = &str> {
+        std::iter::once(item.uuid.as_str())
+            .chain(item.children.iter().map(|(_, id)| id.as_str()))
+            .chain(
+                item.generated
+                    .iter()
+                    .flat_map(|ty| [ty.type_id.as_str(), ty.value_id.as_str()]),
+            )
+    }
+    let items = parsed.iter().flatten();
+    if !items.clone().any(is_external) {
+        return Ok(());
+    }
+    let document = ibcmd_xml::XmlReader::from_slice(configuration)?;
+    let mut owners = ibcmd_xml::metadata::configuration_external_sources(&document)?;
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
+    let mut types = HashSet::new();
+    for item in items.clone().filter(|e| is_external(e)) {
+        ensure!(
+            paths.insert(item.relative.to_lowercase()),
+            "duplicate external-source file"
+        );
+        if item.kind == eds::KIND {
+            ensure!(
+                owners.remove(&item.name)
+                    && ibcmd_1c_text::is_source_path_segment(&item.name)
+                    && item.relative == format!("{}/{}.xml", eds::COLLECTION, item.name),
+                "unbound ExternalDataSource root descriptor"
+            );
+        }
+        for id in identities(item) {
+            ensure!(ids.insert(id), "duplicate external-source identity");
+        }
+        for ty in &item.generated {
+            ensure!(
+                types.insert(ty.name.to_lowercase()),
+                "duplicate external-source type name"
+            );
+        }
+    }
+    ensure!(
+        owners.is_empty(),
+        "ExternalDataSource descriptor is missing"
+    );
+    for item in items.filter(|e| !is_external(e)) {
+        ensure!(
+            !identities(item).any(|id| ids.contains(id))
+                && !item
+                    .generated
+                    .iter()
+                    .any(|ty| types.contains(&ty.name.to_lowercase())),
+            "another descriptor aliases an external-source identity"
+        );
+    }
+    Ok(())
+}
+
 impl ConfigIndex {
     pub fn build(root: &Path) -> Result<Self> {
         let paths = descriptor_xmls(root);
@@ -180,20 +245,21 @@ impl ConfigIndex {
     /// bytes)` for every file `descriptor_xmls(root)` lists, in its order. A
     /// base-free stage reads each metadata XML of its tree once.
     pub fn build_from_files(root: &Path, files: &[(PathBuf, Arc<Vec<u8>>)]) -> Result<Self> {
-        Self::build_from_files_with(root, files, false)
+        Self::build_from_files_with(root, files, false, None)
     }
 
     /// A closed publication graph must bind every owner and logical name
     /// before a map can overwrite a reference. Tolerant readers keep their
     /// separate lookup behavior.
     pub fn build_from_files_strict(root: &Path, files: &[(PathBuf, Arc<Vec<u8>>)]) -> Result<Self> {
-        Self::build_from_files_with(root, files, true)
+        Self::build_from_files_with(root, files, true, None)
     }
 
-    fn build_from_files_with(
+    pub(super) fn build_from_files_with(
         root: &Path,
         files: &[(PathBuf, Arc<Vec<u8>>)],
         strict: bool,
+        initial_configuration: Option<&[u8]>,
     ) -> Result<Self> {
         let parsed = parallel::install(|| {
             files
@@ -201,6 +267,9 @@ impl ConfigIndex {
                 .map(|(path, bytes)| parse_bytes(root, path, bytes))
                 .collect::<Result<Vec<_>>>()
         })??;
+        if let Some(xml) = initial_configuration {
+            check_external_sources(&parsed, xml)?;
+        }
         Self::assemble(parsed, strict)
     }
 

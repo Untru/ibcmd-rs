@@ -226,6 +226,58 @@ mod tests {
     }
 
     #[test]
+    fn initial_external_source_inventory_rejects_cross_owner_aliases_and_unbound_roots()
+    -> Result<()> {
+        use std::sync::Arc;
+        for dialect in ["2.20", "2.21"] {
+            let root = Path::new("input");
+            let item = "<ExternalDataSource>Source436</ExternalDataSource>";
+            let config = fixture::configuration(dialect)
+                .replace("</ChildObjects>", &format!("{item}</ChildObjects>"));
+            let a = fixture::external_data_source(dialect, "Automatic", [0, 1, 2]);
+            let b = a.replace("435", "436");
+            let verify = |configuration: &str, other: &str| {
+                let files = [
+                    ("Configuration.xml", configuration),
+                    ("ExternalDataSources/Source435.xml", &a),
+                    ("ExternalDataSources/Source436.xml", other),
+                ]
+                .map(|(path, xml)| (root.join(path), Arc::new(xml.as_bytes().to_vec())));
+                DescriptorContext::with_initial_files(
+                    root,
+                    dialect,
+                    &files,
+                    configuration.as_bytes(),
+                )
+            };
+            verify(&config, &b)?;
+            for bad in [
+                config.replace(item, ""),
+                config.replace(item, &item.repeat(2)),
+                config.replace(
+                    item,
+                    &item.replace(
+                        "<ExternalDataSource>",
+                        "<ExternalDataSource xmlns=\"urn:foreign\">",
+                    ),
+                ),
+                config.replace("Source436", "Source437"),
+            ] {
+                assert!(verify(&bad, &b).is_err());
+            }
+            let (ty, value) = fixture::PAIRS[0];
+            for previous in [ty, value, fixture::OBJECT_UUID] {
+                for existing in [ty, value, fixture::OBJECT_UUID, fixture::CONFIGURATION_UUID] {
+                    let bad = b.replace(&previous.replace("435", "436"), existing);
+                    assert_ne!(b, bad);
+                    assert!(verify(&config, &bad).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn source_children_bind_to_the_declared_eds_and_preserve_collection_identity() -> Result<()> {
         use ibcmd_metadata_model::metadata_model::index::ObjectEntry;
         let root = Path::new("ExternalDataSources/Source435.xml");

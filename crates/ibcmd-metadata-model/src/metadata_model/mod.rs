@@ -316,6 +316,26 @@ impl DescriptorContext {
         version: &str,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
     ) -> Result<Self> {
+        Self::from_inventory(root, version, files, None)
+    }
+
+    /// A full initial configuration has no retained objects to satisfy
+    /// missing declarations. Patches and extensions use their separate index.
+    pub fn with_initial_files(
+        root: &Path,
+        version: &str,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        configuration: &[u8],
+    ) -> Result<Self> {
+        Self::from_inventory(root, version, files, Some(configuration))
+    }
+
+    fn from_inventory(
+        root: &Path,
+        version: &str,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        initial: Option<&[u8]>,
+    ) -> Result<Self> {
         let preloaded = std::sync::Arc::new(
             files
                 .iter()
@@ -324,7 +344,7 @@ impl DescriptorContext {
         );
         Ok(Self {
             root: root.to_path_buf(),
-            index: ConfigIndex::build_from_files(root, files)
+            index: ConfigIndex::build_from_files_with(root, files, false, initial)
                 .context("failed to index the source tree")?,
             source: MetadataSourceContext::with_preloaded(root.to_path_buf(), preloaded),
             version: version.to_string(),
