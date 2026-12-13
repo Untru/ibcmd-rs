@@ -322,6 +322,19 @@ impl StoredNode {
         Ok(Self::Other)
     }
 
+    fn content(parent: Option<&mut Self>, has_text: bool) -> Result<(), DcsSchemaTemplateError> {
+        match parent {
+            Some(Self::Name { nonblank }) => *nonblank |= has_text,
+            Some(Self::Variant { .. } | Self::Schema | Self::Nested) if has_text => {
+                return Err(DcsSchemaTemplateError::UnsupportedSource(
+                    "stored schema element mixes text and child elements",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<usize, DcsSchemaTemplateError> {
         use VariantState::*;
         match self {
@@ -411,19 +424,23 @@ pub fn verify_stored_dcs_schema_documents(
                     }
                 }
                 Event::Text(text) => {
-                    if let Some(StoredNode::Name { nonblank }) = stack.last_mut() {
-                        *nonblank |= !text.as_ref().trim_ascii().is_empty();
-                    }
+                    StoredNode::content(stack.last_mut(), !text.as_ref().trim_ascii().is_empty())?;
                 }
-                Event::CData(text) => {
-                    if let Some(StoredNode::Name { nonblank }) = stack.last_mut() {
-                        *nonblank |= !text.as_ref().trim_ascii().is_empty();
-                    }
+                Event::GeneralRef(reference) => {
+                    // inspect_slice has already ruled out undeclared entities.
+                    // The five predefined entities all resolve to non-space.
+                    let character = reference
+                        .resolve_char_ref()
+                        .map_err(|error| DcsSchemaTemplateError::Malformed(error.to_string()))?;
+                    StoredNode::content(
+                        stack.last_mut(),
+                        !matches!(character, Some(' ' | '\t' | '\r' | '\n')),
+                    )?;
                 }
-                Event::GeneralRef(_) => {
-                    if let Some(StoredNode::Name { nonblank }) = stack.last_mut() {
-                        *nonblank = true;
-                    }
+                Event::Comment(_) | Event::PI(_) | Event::CData(_) if !settings => {
+                    return Err(DcsSchemaTemplateError::UnsupportedSource(
+                        "stored SchemaFile markup cannot be rewritten on export",
+                    ));
                 }
                 Event::End(_) => {
                     let node = stack.pop().ok_or_else(|| {
@@ -1471,6 +1488,18 @@ mod tests {
             r#"<settingsVariant xmlns="urn:unrelated">"#,
         );
         let mut admitted = Vec::new();
+        let named = |name: &str| {
+            let renamed = primary.replacen(">Main</name>", &format!(">{name}</name>"), 1);
+            assert_ne!(primary, renamed);
+            verify_stored_dcs_schema_documents(&[renamed.as_bytes(), documents[1], documents[2]])
+        };
+        named("A&amp;B").unwrap();
+        for invalid in ["&#32;", "&#x20;", "M<!--x-->ain", "M<?pi?>ain"] {
+            if named(invalid).is_ok() {
+                admitted.push(invalid);
+            }
+        }
+        let mixed = variant.replace("<settingsVariant>", "<settingsVariant>mixed");
         let with_nested = |body: &str| {
             let mut text = primary.to_owned();
             text.insert_str(
@@ -1483,6 +1512,7 @@ mod tests {
         assert!(with_nested(variant).is_err());
         for (case, invalid) in [
             ("self-closing", "<settingsVariant/>"),
+            ("mixed text", mixed.as_str()),
             ("empty", "<settingsVariant></settingsVariant>"),
             (
                 "dropped-only",
