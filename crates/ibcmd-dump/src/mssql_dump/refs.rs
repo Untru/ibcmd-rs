@@ -576,6 +576,7 @@ fn metadata_child_declares_password_mode(
     None
 }
 
+#[cfg(test)]
 #[test]
 fn adopted_catalogue_without_base_distinguishes_inherited_and_explicit_zero_length() {
     use super::extension::{AdoptedHeader, ExtensionContext, properties};
