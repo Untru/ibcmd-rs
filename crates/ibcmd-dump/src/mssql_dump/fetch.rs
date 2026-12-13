@@ -1871,8 +1871,11 @@ mod activation_capture_tests {
         (sql, calls)
     }
 
+    // The fetch path checks the shared offline image before calling the mock.
+    // Hold the same engine lock as the offline_rows tests for each capture.
     #[test]
     fn activation_capture_keeps_nonzero_flags_and_exact_platform_dates() {
+        let _engine = ibcmd_cancel::engine();
         let h = header(b"ABC", 17, "4026-10-01 01:02:04.007");
         let (sql, calls) = capture(vec![vec![h.clone()], vec![binary(b"ABC")], vec![h]]);
         let rows =
@@ -1887,6 +1890,7 @@ mod activation_capture_tests {
 
     #[test]
     fn activation_capture_refuses_binary_aba_and_full_header_drift() {
+        let _engine = ibcmd_cancel::engine();
         let h = header(b"ABC", 17, "4026-10-01 01:02:04.007");
         // Even if a second header pass would have returned A, bytes B may not bind to A.
         let (sql, _) = capture(vec![vec![h.clone()], vec![binary(b"XYZ")], vec![h.clone()]]);
@@ -1912,6 +1916,7 @@ mod activation_capture_tests {
 
     #[test]
     fn activation_capture_checks_budget_before_binary_materialization() {
+        let _engine = ibcmd_cancel::engine();
         let (sql, calls) = capture(vec![vec![header(b"ABC", 0, "4026-10-01 01:02:04.007")]]);
         assert!(
             fetch_bound_activation_rows(
@@ -1934,6 +1939,7 @@ mod activation_capture_tests {
 
     #[test]
     fn larger_extension_capture_keeps_existing_budget_and_bounds_sql_batches() {
+        let _engine = ibcmd_cancel::engine();
         let headers: Vec<_> = (0..70)
             .map(|n| {
                 let mut row = header(b"ABC", 1, "4026-10-01 01:02:04.007");

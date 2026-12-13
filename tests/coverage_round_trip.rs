@@ -1595,6 +1595,89 @@ fn strict_model_trials(selection: &[&str]) {
 }
 
 #[test]
+fn form_body_representation_must_match_the_descriptor() {
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        let temp = TempDirectory::new();
+        let source = temp.0.join("src");
+        copy_tree(
+            &coverage_root()
+                .join(build)
+                .join("corpus-dynamic-list-table-values/native"),
+            &source,
+        );
+        let descriptor = source.join("CommonForms/CovDynamicTableFolders.xml");
+        let layout = descriptor.with_extension("").join("Ext/Form.xml");
+        let binary = layout.with_extension("bin");
+        let managed = fs::read_to_string(&descriptor).unwrap();
+        let ordinary = managed.replace(
+            "<FormType>Managed</FormType>",
+            "<FormType>Ordinary</FormType>",
+        );
+        assert_ne!(ordinary, managed);
+        let archive = temp.0.join("conflict.cf");
+        let reject = |hint: &str| {
+            let output = ibcmd_rs(&[
+                "cf".as_ref(),
+                "bootstrap".as_ref(),
+                "--platform".as_ref(),
+                build.as_ref(),
+                source.as_os_str(),
+                archive.as_os_str(),
+            ]);
+            assert!(!output.status.success(), "{build} accepted {hint}");
+            assert!(!archive.exists(), "{build} published {hint}");
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(diagnostics.contains(hint), "{build}: {diagnostics}");
+            assert!(!diagnostics.contains("private-layout-bytes"));
+        };
+        let unknown = managed.replace(
+            "<FormType>Managed</FormType>",
+            "<FormType>private-layout-bytes</FormType>",
+        );
+        fs::write(&descriptor, unknown).unwrap();
+        reject("FormType");
+        fs::write(&descriptor, &ordinary).unwrap();
+        reject("FormType");
+        fs::write(&descriptor, &managed).unwrap();
+        fs::write(&binary, b"private-layout-bytes").unwrap();
+        reject("Form.bin");
+        fs::remove_file(&layout).unwrap();
+        reject("FormType");
+
+        fs::write(&descriptor, &ordinary).unwrap();
+        let module = layout.with_extension("").join("Module.bsl");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::write(&module, b"// private-layout-bytes").unwrap();
+        reject("Form.bin");
+        fs::remove_file(&module).unwrap();
+
+        let picture = layout.with_extension("").join("Items/Probe/Picture.png");
+        fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        fs::write(&picture, b"private-layout-bytes").unwrap();
+        reject("Items");
+        fs::remove_file(&binary).unwrap();
+        fs::write(&descriptor, &managed).unwrap();
+        reject("Items");
+        fs::remove_file(&picture).unwrap();
+        fs::write(&descriptor, &ordinary).unwrap();
+        fs::write(&binary, b"private-layout-bytes").unwrap();
+
+        // An ordinary body is opaque. The same bytes must survive when its
+        // descriptor and the available files agree.
+        let tree = through_cf(&source, &archive, false, build, None).unwrap();
+        assert_eq!(
+            tree["CommonForms/CovDynamicTableFolders/Ext/Form.bin"],
+            b"private-layout-bytes"
+        );
+        assert!(!tree.contains_key("CommonForms/CovDynamicTableFolders/Ext/Form.xml"));
+    }
+}
+
+#[test]
 fn template_profile_model_trials() {
     strict_model_trials(&[
         "--group",
