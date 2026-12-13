@@ -11,11 +11,13 @@
 
 pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::common_resource::{DescriptorOnlyTemplate, ScalarTemplateKind};
+pub use ibcmd_schema::event_subscription::initial_event_source;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
     CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONSTANT_CLASS,
     CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, SCHEDULED_JOB_KIND, StaticRegistryKind,
+    EVENT_SUBSCRIPTION_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, SCHEDULED_JOB_KIND,
+    StaticRegistryKind,
 };
 pub use ibcmd_schema::subsystem_service_cache;
 

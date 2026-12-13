@@ -153,3 +153,15 @@ It does not execute queries or change user membership. Extension-specific
 flags and unresolved identities fail before publication. Replacing
 existing permissions and changing default-role assignments remain
 separate operations.
+
+## Initial event subscriptions
+
+The measured registry-only controls in revision 9bcbfeee0 cover descriptor
+publication on both profiles. Use the closed source inventory and the existing
+strict descriptor round trip for event subscriptions. An event name alone
+does not establish that its source family supports it. Match concrete
+generated types to their staged owners, check the event pairing and require
+the handler module asset. Reject type sets, unresolved owners, malformed
+handlers and additional assets before constructing a plan. The check binds
+the stored handler reference. Runtime invocation and signature validation
+are outside metadata publication.

@@ -396,3 +396,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7-roles (#817). Verify the first application of declared roles with
   and without rights on both profiles. Exercise invalid rights and
   references, byte preservation, unchanged service rows and replay.
+
+- [ ] 7-events (#817). Validate and publish first-application subscriptions on
+  both profiles. Compare against a registry-only control, reject invalid
+  bindings and measure the public fixture cohorts on all three backends.

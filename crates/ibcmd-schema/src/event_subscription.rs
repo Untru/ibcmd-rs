@@ -74,6 +74,31 @@ pub fn event_from_native(value: &str) -> Option<&'static str> {
         .map(|(xml, _)| *xml)
 }
 
+/// Concrete source descriptors in the measured initial subscription cohorts.
+/// Returns the metadata owner family and the required generated-type category.
+/// The general descriptor codec also knows events not measured for first apply.
+pub fn initial_event_source(source: &str, event: &str) -> Option<(&'static str, &'static str)> {
+    use crate::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
+    match (source, event) {
+        ("CatalogObject", "BeforeWrite") => Some((CATALOG_KIND, "Object")),
+        ("InformationRegisterRecordSet", "BeforeWrite") => {
+            Some((crate::information_register::KIND, "RecordSet"))
+        }
+        (
+            "DocumentObject",
+            "BeforeDelete"
+            | "BeforeWrite"
+            | "FillCheckProcessing"
+            | "Filling"
+            | "OnCopy"
+            | "OnSetNewNumber"
+            | "OnWrite"
+            | "Posting",
+        ) => Some((DOCUMENT_KIND, "Object")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

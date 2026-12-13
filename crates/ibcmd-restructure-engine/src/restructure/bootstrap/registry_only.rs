@@ -47,6 +47,7 @@ use super::{
 pub(super) fn admitted(kind: &str) -> bool {
     StaticRegistryKind::from_kind(kind).is_some()
         || kind == RoleLayout::KIND
+        || kind == super::subscriptions::KIND
         || matches!(
             kind,
             DEFINED_TYPE_KIND
@@ -501,6 +502,9 @@ pub(super) fn verify(
                 "registry-only {} has an unrepresented stored descriptor field or layout",
                 candidate.kind
             );
+        }
+        if candidate.kind == super::subscriptions::KIND {
+            super::subscriptions::validate(&candidate.xml, &compiler, staged)?;
         }
         let constant = if candidate.kind == CONSTANT_KIND {
             Some(constants::decode(

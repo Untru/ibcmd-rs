@@ -50,6 +50,8 @@ mod owner_members;
 mod roles;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
+#[path = "bootstrap/subscriptions.rs"]
+mod subscriptions;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
 
@@ -224,6 +226,7 @@ struct SourceAdditions {
     compatibility_override: Option<&'static str>,
     subsystems: bool,
     roles: bool,
+    subscription: Option<(&'static str, &'static str)>,
 }
 
 fn source_with_additions(
@@ -496,6 +499,10 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(sources) = additions.subscription {
+        subscriptions::append(profile, &source, sources, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {
