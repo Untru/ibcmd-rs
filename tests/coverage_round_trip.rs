@@ -1634,9 +1634,15 @@ fn form_body_representation_must_match_the_descriptor() {
             assert!(diagnostics.contains(hint), "{build}: {diagnostics}");
             assert!(!diagnostics.contains("private-layout-bytes"));
         };
+        let unknown = managed.replace(
+            "<FormType>Managed</FormType>",
+            "<FormType>private-layout-bytes</FormType>",
+        );
+        fs::write(&descriptor, unknown).unwrap();
+        reject("FormType");
         fs::write(&descriptor, &ordinary).unwrap();
         reject("FormType");
-        fs::write(&descriptor, managed).unwrap();
+        fs::write(&descriptor, &managed).unwrap();
         fs::write(&binary, b"private-layout-bytes").unwrap();
         reject("Form.bin");
         fs::remove_file(&layout).unwrap();
@@ -1648,6 +1654,17 @@ fn form_body_representation_must_match_the_descriptor() {
         fs::write(&module, b"// private-layout-bytes").unwrap();
         reject("Form.bin");
         fs::remove_file(&module).unwrap();
+
+        let picture = layout.with_extension("").join("Items/Probe/Picture.png");
+        fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        fs::write(&picture, b"private-layout-bytes").unwrap();
+        reject("Items");
+        fs::remove_file(&binary).unwrap();
+        fs::write(&descriptor, &managed).unwrap();
+        reject("Items");
+        fs::remove_file(&picture).unwrap();
+        fs::write(&descriptor, &ordinary).unwrap();
+        fs::write(&binary, b"private-layout-bytes").unwrap();
 
         // An ordinary body is opaque. The same bytes must survive when its
         // descriptor and the available files agree.

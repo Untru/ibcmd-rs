@@ -7130,6 +7130,13 @@ fn prepare_form_body_row(
     let has_form_layout = source_listing::exists(&form_path) || preloaded(&form_path);
     let has_module = source_listing::exists(&module_path) || preloaded(&module_path);
     let has_binary = source_listing::is_file(&ordinary) || preloaded(&ordinary);
+    let form_item_assets_root = form_path.with_extension("").join("Items");
+    if !has_form_layout
+        && source_listing::exists(&form_item_assets_root)
+        && count_form_item_asset_files(&form_item_assets_root)? != 0
+    {
+        bail!("Form/Items contains resources without Form.xml");
+    }
     let managed = has_form_layout || has_module;
     if !managed && !has_binary {
         return Ok(Vec::new());
@@ -7166,7 +7173,6 @@ fn prepare_form_body_row(
     } else {
         None
     };
-    let form_item_assets_root = form_path.with_extension("").join("Items");
     let base = if form_xml.is_empty() || base_free(sql) {
         None
     } else {
