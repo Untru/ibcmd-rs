@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, anyhow, bail};
 
 use super::properties::{Meaning, meaning};
-use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOTIFY};
+use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
 /// object.
@@ -238,6 +238,26 @@ impl Projector<'_> {
                     header.uuid
                 )
             })?;
+            if *state == STATE_NOT_CONTROLLED {
+                // MdExtensionObjectWriter.isCheckedOrExtended excludes None for
+                // controlled properties. It neither overrides the base value
+                // nor contributes an xr:PropertyState to this object.
+                if !matches!(
+                    meaning,
+                    Meaning::Property(_) | Meaning::PropertyWithState(_)
+                ) || header.added_values.iter().any(|(id, _, _)| id == guid)
+                    || header
+                        .properties
+                        .iter()
+                        .any(|(id, other)| id == guid && other != state)
+                {
+                    bail!(
+                        "adopted {element} {}: unexpected uncontrolled property {guid}",
+                        header.uuid
+                    );
+                }
+                continue;
+            }
             if *state == STATE_NOTIFY {
                 match meaning {
                     Meaning::Property("Source") if element == "EventSubscription" => {
@@ -614,6 +634,44 @@ mod tests {
             projected,
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject version=\"2.20\">\r\n\t<CommonModule uuid=\"eb50ccde-ac43-46b8-a693-56b559ca323a\">\r\n\t\t<InternalInfo>\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>Module</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>\r\n\t\t<Properties>\r\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\t\t\t<Name>M</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>\r\n\t\t\t<Server>true</Server>\r\n\t\t</Properties>\r\n\t</CommonModule>\r\n</MetaDataObject>"
         );
+    }
+
+    #[test]
+    fn uncontrolled_return_values_reuse_is_not_exported_as_checked() {
+        const REUSE: &str = "07ddee68-6fc0-4b88-9616-7792446d12b8";
+        let header = module_header();
+        let id = &header.uuid;
+        let base = header.extended_object.as_deref().unwrap();
+        let xml = MODULE_XML.replace(
+            "\t\t</Properties>",
+            "\t\t\t<ReturnValuesReuse>DontUse</ReturnValuesReuse>\r\n\t\t</Properties>",
+        );
+        let parse = |guid, state| {
+            super::super::parse_adopted_tail(
+                id,
+                &["1", "2", EXTENDED_OBJECT.0, "2", guid, state, base, "0"],
+                super::super::HeaderSpelling::Current,
+            )
+        };
+        let project = |guid, state| project_object_xml(&xml, &context(parse(guid, state)?));
+        let inherited = project(REUSE, "0").unwrap();
+        assert!(inherited.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(inherited.contains(base));
+        assert!(!inherited.contains("ReturnValuesReuse"));
+        assert!(
+            project(REUSE, "2")
+                .unwrap()
+                .contains("<ReturnValuesReuse>DontUse</ReturnValuesReuse>")
+        );
+        assert!(project(REUSE, "7").is_err());
+        assert!(project("00000000-1111-2222-3333-444444444444", "0").is_err());
+        assert!(project("d5963243-262e-4398-b4d7-fb16d06484f6", "0").is_err());
+        let mut conflict = parse(REUSE, "0").unwrap();
+        conflict.properties.push((REUSE.to_owned(), 2));
+        assert!(project_object_xml(&xml, &context(conflict)).is_err());
+        let mut added = parse(REUSE, "0").unwrap();
+        added.added_values.push((REUSE.to_owned(), 3, "1".into()));
+        assert!(project_object_xml(&xml, &context(added)).is_err());
     }
 
     #[test]

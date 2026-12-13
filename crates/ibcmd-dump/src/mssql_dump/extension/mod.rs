@@ -69,7 +69,8 @@ pub(crate) const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 /// The white space a stored row puts between the elements of a list.
 const WHITESPACE: [char; 4] = ['\r', '\n', '\t', ' '];
 
-/// `<xr:State>` values of the stored state codes.
+/// Stored property states. An uncontrolled value is inherited from the base.
+const STATE_NOT_CONTROLLED: u8 = 0;
 const STATE_RECORDED: u8 = 2;
 const STATE_EXTENDED: u8 = 3;
 const STATE_NOTIFY: u8 = 4;
@@ -251,11 +252,12 @@ fn parse_adopted_tail(
                 field(index + 1)
             )
         })?;
-        let supported_state = matches!(state, STATE_RECORDED | STATE_EXTENDED)
-            || (state == STATE_NOTIFY
-                && (guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
-                    || guid
-                        .eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)));
+        let supported_state = matches!(
+            state,
+            STATE_NOT_CONTROLLED | STATE_RECORDED | STATE_EXTENDED
+        ) || (state == STATE_NOTIFY
+            && (guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
+                || guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)));
         if !is_uuid(guid) || !supported_state {
             bail!("adopted header {uuid} has an unknown property entry {guid},{state}");
         }
@@ -633,7 +635,11 @@ impl ExtensionContext {
 
         self.adopted.values().filter_map(|header| {
             let inherits_length = tabular_section_inherits_line_number_length(
-                header.properties.iter().map(|(guid, _)| guid.as_str()),
+                header
+                    .properties
+                    .iter()
+                    .filter(|(_, state)| *state != STATE_NOT_CONTROLLED)
+                    .map(|(guid, _)| guid.as_str()),
             );
             inherits_length.then_some(header.uuid.as_str())
         })
