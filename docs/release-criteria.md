@@ -18,12 +18,15 @@ Every PR runs the focused `coverage_round_trip` target on Windows x64
 alongside OpenSpec and Quality. It writes and re-exports the
 pinned combined Coverage configurations via CF and disposable file infobases,
 and CFE, EPF and ERF via their containers. It compares the result against the
-native XML, including the established CF class fallback for a refused
-combined configuration. The report distinguishes known, resolved, and
-new/changed gaps. Only an unchanged exact baseline entry is accepted; a
-regression or an incomplete run fails after any available report/log is
-published. No production database or platform is required. Use
-`cargo xtask pr-ci` for the same test on one host.
+native XML. Class sets listed in the historical baseline run independently
+of their combined configuration. A refused combined CF also triggers the
+remaining per-class diagnostics. The report distinguishes resolved gaps
+from regressions. A refusal, mismatch or missing measurement on an applicable
+route fails even if listed historically. Variants for which the platform
+provided no reference are reported separately. The workflow publishes the
+available report and logs. Use `cargo xtask pr-ci` for the same test on one
+host. Set `IBCMD_ROUND_TRIP_ALL=1` to include every individual set on each
+applicable route in the `coverage_round_trip` test.
 
 On pushes to master and manual runs the separate **Full offline matrix**
 fetches the locked dependency set once and then sets

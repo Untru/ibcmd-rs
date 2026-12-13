@@ -1,16 +1,33 @@
 import io
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from argparse import Namespace
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 from edt_matrix import MD, FORM, model, observe, regressions
 from check_extension_transitions import schema
-from measure_edt import (compare, mutations, missing_combinations, eligible, asset_controls, measure,
+from measure_edt import (compare, execute, mutations, missing_combinations, eligible, asset_controls, measure,
                          resource_controls, prerequisite)
 
 
 class Inventory(unittest.TestCase):
+    def test_file_route_uses_the_measured_build_for_import_and_export(self):
+        for build in ("8.3.27.2214", "8.5.1.1150"):
+            with self.subTest(build=build), TemporaryDirectory() as root, \
+                    patch("measure_edt.subprocess.run", return_value=Mock(returncode=0)) as run, \
+                    patch("measure_edt.read_tree", return_value={}):
+                args = Namespace(temp=Path(root), exe=Path("ibcmd-rs"))
+                result = execute(args, build, "file", {})
+                self.assertEqual(result["cleanup"][-1], "removed")
+                self.assertEqual(list(Path(root).iterdir()), [])
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([cmd[3] for cmd in commands], ["import", "export"])
+                for cmd in commands:
+                    self.assertIn("--platform", cmd)
+                    self.assertEqual(cmd[cmd.index("--platform") + 1], build)
+
     def test_resource_owners_and_namespaces(self):
         for build, edition in (("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")):
             trees = dict(resource_controls(build))

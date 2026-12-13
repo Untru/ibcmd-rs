@@ -254,6 +254,28 @@ pub enum ConfigurationPrefix {
 
 pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
+    pub const LEGACY_CONFIGURATION_MODE: &str = "Version8_1";
+    pub const LEGACY_INTERFACE_MODE: &str = "Version8_2";
+
+    /// No padding or alternate numeric spellings in the measured V76 pairs.
+    pub fn is_legacy_interface(first: &str, second: &str) -> bool {
+        (first, second) == ("0", "0")
+    }
+
+    pub fn is_8327_projection(
+        dialect: &str,
+        first: &str,
+        second: &str,
+        caption: &str,
+        short_caption: &str,
+    ) -> bool {
+        (dialect, first, second, caption, short_caption) == ("2.20", "3", "3", "{0}", "{0}")
+    }
+
+    pub const INTERFACE_MODE: usize = 38;
+    pub const V76_INTERFACE_MODE: usize = 62;
+    pub const V76_CAPTION: usize = 64;
+    pub const V76_SHORT_CAPTION: usize = 65;
     pub const PERMISSION_TABLE_SLOT: usize = 40;
     pub const FUNCTIONALITY_TABLE_SLOT: usize = 53;
 

@@ -371,6 +371,43 @@ fn v76_new_interface_mode_refuses_unrepresentable_read_and_source_editions() {
 }
 
 #[test]
+fn v76_projection_preserves_only_measured_8327_defaults() {
+    let (mut row, context) = fixture("2.21", "Taxi", true);
+    let fields = tuple_mut(&mut row);
+    fields[67] = Brace::num(1);
+    fields[68] = Brace::num(1);
+    let expected = canonical(&row, &context, "2.20").unwrap();
+    assert!(expected.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+    for extension in [80327, 80501] {
+        let mut split = row.clone();
+        tuple_mut(&mut split)[43] = Brace::num(extension);
+        assert_eq!(canonical(&split, &context, "2.20").unwrap(), expected);
+    }
+    for (position, value) in [
+        (26, Brace::num(80501)),
+        (43, Brace::num(80502)),
+        (62, Brace::num(6)),
+        (
+            64,
+            Brace::List(vec![Brace::num(1), Brace::str("ru"), Brace::str("caption")]),
+        ),
+        (
+            65,
+            Brace::List(vec![Brace::num(1), Brace::str("ru"), Brace::str("short")]),
+        ),
+        (67, Brace::num(0)),
+        (68, Brace::num(0)),
+    ] {
+        let mut modified = row.clone();
+        tuple_mut(&mut modified)[position] = value;
+        assert!(
+            canonical(&modified, &context, "2.20").is_err(),
+            "{position}"
+        );
+    }
+}
+
+#[test]
 fn true_v85_compatibility_does_not_become_an_admitted_v83_reading() {
     let (row, context) = fixture_on_compatibility("2.21", "Taxi", true, "Version8_5_1");
     assert_eq!(tuple(&row)[26], Brace::num(80501));

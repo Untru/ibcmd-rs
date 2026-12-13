@@ -7,26 +7,22 @@
 //!
 //! - `xml-cf-xml`: `cf bootstrap` of `native/` into a `.cf` (`.cfe`, `.epf`,
 //!   `.erf`), then `cf export`;
-//! - `xml-file-infobase-xml`: `infobase config import --no-verify --db-path`
+//! - `xml-file-infobase-xml`: `infobase config import --db-path`
 //!   of `native/` into the empty file infobase the platform made
 //!   (`tests/fixtures/file-infobase/empty.1CD.gz`), then
 //!   `infobase config export --db-path` (configurations only).
 //!
 //! It starts from the corpus's all-in-one sets: each build's `combined`
 //! configuration, the `combined` extension and the `combined-epf` and
-//! `combined-erf` external files. A route that refuses a combined
-//! configuration as a whole is then, through `cf bootstrap`, run on the class
-//! sets it was built from, so that the writers' output is still compared
-//! wherever they can write it; a class set that a written combined
-//! configuration holds is not run again.
+//! `combined-erf` external files. Class sets with historical failures in
+//! `tests/fixtures/coverage/round-trip.json` are also run independently,
+//! even when the corresponding combined set succeeds. If CF compilation of
+//! a combined set fails, also diagnose the remaining class sets. Set
+//! `IBCMD_ROUND_TRIP_ALL=1` for every class set on every applicable route.
 //!
-//! Every variant must come back byte for byte, except the known gaps listed
-//! with their issue in `tests/fixtures/coverage/round-trip.json`. A set the
-//! route refuses as a whole is held to the files it names and to the
-//! writer's reason for each (`refused`); a variant that does not come back is
-//! held to how it fails: the first file that differs or is missing, or the
-//! first file the writer refused (`gaps`). A listed entry that comes back is
-//! reported, not failed, so that it can leave the list.
+//! All platform-proven variants must come back byte for byte. Historical
+//! entries describe previous failures for diagnostics and never waive a
+//! regression. A missing listed set is itself a regression.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,8 +42,8 @@ use serde_json::Value;
 mod coverage_compare;
 
 use coverage_compare::{
-    TempDirectory, Verdict, cf_export, cf_export_with_base, compare, coverage_sets, decode_base64,
-    extension_base_source, read_tree, sha256_hex,
+    TempDirectory, Verdict, cf_export_with_base, cf_export_with_selector, compare, coverage_sets,
+    decode_base64, extension_base_source, read_tree, sha256_hex,
 };
 
 #[path = "common/coverage_paths.rs"]
@@ -318,15 +314,11 @@ fn refused_files(output: &Output) -> BTreeMap<String, String> {
     files
 }
 
-/// The `--platform` of a set: its exact build when ibcmd-rs knows it, else
-/// the release (8.3.27.2342 is written as 8.3.27).
+/// A release alias can select a different stored spelling within XML 2.21.
 fn platform(set_key: &str) -> String {
     let build = set_key.split('/').next().unwrap();
-    if ibcmd_platform_spec::platform::parse(build).is_ok() {
-        build.to_owned()
-    } else {
-        build.splitn(4, '.').take(3).collect::<Vec<_>>().join(".")
-    }
+    ibcmd_platform_spec::platform::parse(build).expect("unregistered corpus build");
+    build.to_owned()
 }
 
 /// `cf bootstrap` of `source` into `output`, then `cf export`; the tree, or
@@ -336,7 +328,6 @@ fn through_cf(
     output: &Path,
     base_free: bool,
     platform: &str,
-    source_version: &str,
     base_source: Option<&Path>,
 ) -> Result<BTreeMap<String, Vec<u8>>, BTreeMap<String, String>> {
     let mut args: Vec<&std::ffi::OsStr> = vec!["cf".as_ref(), "bootstrap".as_ref()];
@@ -357,11 +348,8 @@ fn through_cf(
         return Err(refused_files(&built));
     }
     let tree = output.with_extension("export");
-    let exported = if base_source.is_some() {
-        cf_export_with_base(output, &tree, source_version, base_source)
-    } else {
-        cf_export(output, &tree, source_version)
-    };
+    // XML 2.21 alone cannot select the empty DCS picture spelling.
+    let exported = cf_export_with_selector(output, &tree, ["--platform", platform], base_source);
     match exported {
         Ok(exported) if exported.refusal.is_none() => Ok(exported.files),
         Ok(exported) => Err(BTreeMap::from([(
@@ -398,6 +386,7 @@ fn empty_infobase(dir: &Path) -> PathBuf {
 /// `infobase config import` of `source` into an empty file infobase, then
 /// `infobase config export`; the tree, or the files the import refused.
 fn through_file_infobase(
+    platform: &str,
     source: &Path,
     work: &Path,
 ) -> Result<BTreeMap<String, Vec<u8>>, BTreeMap<String, String>> {
@@ -408,10 +397,8 @@ fn through_file_infobase(
         "infobase".as_ref(),
         "config".as_ref(),
         "import".as_ref(),
-        // Load what can be loaded: a file that would not come back is then
-        // found missing or different by the comparison below, variant by
-        // variant, rather than refusing the whole set.
-        "--no-verify".as_ref(),
+        "--platform".as_ref(),
+        platform.as_ref(),
         &db_path,
         source.as_os_str(),
     ]);
@@ -423,6 +410,8 @@ fn through_file_infobase(
         "infobase".as_ref(),
         "config".as_ref(),
         "export".as_ref(),
+        "--platform".as_ref(),
+        platform.as_ref(),
         &db_path,
         tree.as_os_str(),
     ]);
@@ -445,11 +434,51 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+// Whole-tree check. Variant paths do not cover shared files or new siblings.
+// The input maps already omit ConfigDumpInfo.xml, like the per-variant check.
+fn compare_complete_tree(
+    native: &BTreeMap<String, Vec<u8>>,
+    ours: &BTreeMap<String, Vec<u8>>,
+) -> Verdict {
+    for (path, expected) in native {
+        match ours.get(path) {
+            Some(actual) if actual == expected => {}
+            Some(_) => return Verdict::Different(format!("{path} (content differs)")),
+            None => return Verdict::Different(format!("{path} (not written)")),
+        }
+    }
+    if let Some(extra) = ours.keys().find(|path| !native.contains_key(*path)) {
+        return Verdict::Different(format!("{extra} (not written by the platform)"));
+    }
+    Verdict::Equal
+}
+#[test]
+fn complete_tree_checks_paths_outside_the_variant() {
+    let native = BTreeMap::from([
+        ("Catalogs/Entry.xml".to_owned(), vec![1u8]),
+        ("Configuration.xml".to_owned(), vec![2u8]),
+    ]);
+    let compare_set = |actual: &BTreeMap<String, Vec<u8>>| compare_complete_tree(&native, actual);
+    assert_eq!(compare_set(&native), Verdict::Equal);
+    for path in ["Ext/Unknown.xml", "Catalogs/Other.xml", "OtherModule.bsl"] {
+        let mut more = native.clone();
+        more.insert(path.to_owned(), Vec::new());
+        assert!(
+            matches!(compare_set(&more), Verdict::Different(message) if message.contains(path)),
+            "lost {path}"
+        );
+    }
+    let mut changed = native.clone();
+    changed.insert("Configuration.xml".to_owned(), vec![9]);
+    assert!(matches!(compare_set(&changed), Verdict::Different(_)));
+    changed.remove("Configuration.xml");
+    assert!(matches!(compare_set(&changed), Verdict::Different(_)));
+}
+
 /// One route over one set; `None` when the route does not apply to it.
 fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Outcome> {
     let key = set_key(set);
     let platform = platform(&key);
-    let source_version = manifest["evidence"]["source_version"].as_str().unwrap();
     let native_root = set.join("native");
     let native = read_tree(&native_root);
     let kind = manifest["kind"].as_str().unwrap_or("configuration");
@@ -490,15 +519,11 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
             };
             let output = variant_work.join(&name).with_extension(extension);
             let base = extension_base_source(set);
-            let verdict = match through_cf(
-                &source,
-                &output,
-                base_free,
-                &platform,
-                source_version,
-                base.as_deref(),
-            ) {
+            let expected_tree = read_tree(&source);
+            let verdict = match through_cf(&source, &output, base_free, &platform, base.as_deref())
+            {
                 Ok(files) => {
+                    let whole = compare_complete_tree(&expected_tree, &files);
                     let files = if kind == "extension" {
                         files
                             .into_iter()
@@ -507,19 +532,27 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
                     } else {
                         files
                     };
+                    let listed = compare(
+                        variant,
+                        &native,
+                        &files,
+                        std::slice::from_ref(&name),
+                        &mut claimed,
+                        &key,
+                    );
                     (
-                        compare(
-                            variant,
-                            &native,
-                            &files,
-                            &[name.clone()],
-                            &mut claimed,
-                            &key,
-                        ),
+                        if listed == Verdict::Equal {
+                            whole
+                        } else {
+                            listed
+                        },
                         None,
                     )
                 }
-                Err(files) => (Verdict::Refused, files.keys().next().cloned()),
+                Err(files) => {
+                    eprintln!("{key}/{name}: {files:?}");
+                    (Verdict::Refused, files.keys().next().cloned())
+                }
             };
             verdicts.insert(name, verdict);
         }
@@ -527,15 +560,8 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
     }
 
     let ours = match route {
-        Route::CfBootstrap => through_cf(
-            &native_root,
-            &work.join("set.cf"),
-            true,
-            &platform,
-            source_version,
-            None,
-        ),
-        Route::FileInfobase => through_file_infobase(&native_root, work),
+        Route::CfBootstrap => through_cf(&native_root, &work.join("set.cf"), true, &platform, None),
+        Route::FileInfobase => through_file_infobase(&platform, &native_root, work),
     };
     let ours = match ours {
         Ok(ours) => ours,
@@ -555,10 +581,13 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
         let verdict = compare(variant, &native, &ours, &[own], &mut claimed, &key);
         verdicts.insert(name, (verdict, None));
     }
+    if let difference @ Verdict::Different(_) = compare_complete_tree(&native, &ours) {
+        verdicts.insert("<complete tree>".to_owned(), (difference, None));
+    }
     Some(Outcome::Compared(verdicts))
 }
 
-/// Every (route, set) job, measured on as many threads as the machine has:
+/// Bound the number of concurrent writers even on large hosts:
 /// each runs ibcmd-rs as child processes in a scratch directory of its own.
 fn measure_all(jobs: &[(Route, PathBuf, Value)]) -> BTreeMap<(Route, String), Outcome> {
     let next = AtomicUsize::new(0);
@@ -566,7 +595,7 @@ fn measure_all(jobs: &[(Route, PathBuf, Value)]) -> BTreeMap<(Route, String), Ou
     let threads = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
-        .min(jobs.len().max(1));
+        .min(jobs.len().clamp(1, 6));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
@@ -872,15 +901,47 @@ fn every_listed_gap_names_its_issue() {
 
 #[test]
 fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
-    let jobs: Vec<(Route, PathBuf, Value)> = coverage_sets()
+    let expected = expectations();
+    let all = std::env::var_os("IBCMD_ROUND_TRIP_ALL").as_deref() == Some("1".as_ref());
+    let jobs: Vec<_> = coverage_sets()
         .into_iter()
         .flat_map(|set| Route::ALL.map(|route| job(route, set.clone())))
-        .filter(|(_, set, manifest)| is_combined(set, manifest))
+        .filter(|(route, set, manifest)| {
+            if *route == Route::FileInfobase
+                && matches!(manifest["kind"].as_str(), Some("external" | "extension"))
+            {
+                return false;
+            }
+            all || is_combined(set, manifest) || expected[route.key()].get(set_key(set)).is_some()
+        })
         .collect();
     let mut measured = measure_all(&jobs);
-    measured.extend(measure_all(&fallback_jobs(&measured, &jobs)));
-    let mut report = check(&measured, &expectations());
+    // Preserve per-class diagnostics when a combined build fails, without
+    // running a listed or explicitly requested class twice.
+    let fallback: Vec<_> = fallback_jobs(&measured, &jobs)
+        .into_iter()
+        .filter(|(route, set, _)| !measured.contains_key(&(*route, set_key(set))))
+        .collect();
+    measured.extend(measure_all(&fallback));
+    let mut report = check(&measured, &expected);
+    for (route, set, _) in &jobs {
+        let key = set_key(set);
+        let exact = match measured.get(&(*route, key.clone())) {
+            Some(Outcome::Compared(items)) => items
+                .values()
+                .all(|(verdict, _)| matches!(verdict, Verdict::Equal | Verdict::PlatformRefused)),
+            _ => false,
+        };
+        if !exact {
+            report
+                .regressions
+                .push(format!("set must round-trip: {route:?} {key}"));
+        }
+    }
     let measured_combined = jobs.iter().filter_map(|(route, set, manifest)| {
+        if !is_combined(set, manifest) {
+            return None;
+        }
         measured
             .get(&(*route, set_key(set)))
             .map(|outcome| (*route, manifest, outcome))
@@ -1192,7 +1253,7 @@ fn modern_chart_and_spreadsheet_sets_round_trip_through_file_infobase() {
     for set in ["corpus-chart-settings", "corpus-modern-spreadsheet"] {
         let source = coverage_root().join("8.5.1.1529").join(set).join("native");
         let work = TempDirectory::new();
-        let actual = through_file_infobase(&source, &work.0)
+        let actual = through_file_infobase("8.5.1.1529", &source, &work.0)
             .unwrap_or_else(|errors| panic!("{set}: {errors:?}"));
         let expected = read_tree(&source);
         assert_eq!(
@@ -1598,7 +1659,7 @@ fn dimension_pairwise_model_trials() {
 
 #[test]
 fn dimension_type_reduction_domain_round_trips() {
-    for (build, edition) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
         let root = coverage_paths::root()
             .join("coverage")
             .join(build)
@@ -1617,7 +1678,7 @@ fn dimension_type_reduction_domain_round_trips() {
             );
             fs::write(&path, changed).unwrap();
             let output = temp.0.join(format!("{mode}.cf"));
-            let result = through_cf(&input, &output, false, build, edition, None);
+            let result = through_cf(&input, &output, false, build, None);
             if mode == "Unrecognized" {
                 assert!(
                     result
