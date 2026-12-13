@@ -780,6 +780,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         );
     }
     let mut auto_command_bar = extract_form_auto_command_bar(
+        body,
         &form_fields,
         &commands,
         context.object_refs,
@@ -3923,6 +3924,7 @@ pub(super) fn form_standard_excluded_command_name(
     reason = "takes the form's indexes one by one; bundling them changes the signature and every caller"
 )]
 pub(super) fn extract_form_auto_command_bar(
+    body: &ParsedFormBodyBlob,
     fields: &[&str],
     commands: &[FormCommand],
     object_refs: &BTreeMap<String, String>,
@@ -3935,6 +3937,24 @@ pub(super) fn extract_form_auto_command_bar(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     metadata_command_facts: &FormOwnerScopedBindingIndexes,
 ) -> Option<FormAutoCommandBar> {
+    if !metadata_command_facts.extension_export
+        && let Some((name, id)) =
+            ibcmd_form_schema::FormRootAutoCommandBarSchema::implicit_empty_identity(
+                body.revision.declared_marker(),
+                body.trailing_fields,
+                fields,
+                |s| split_1c_braced_fields(s, 0),
+            )
+    {
+        return Some(FormAutoCommandBar {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            display_importance: None,
+            horizontal_align: None,
+            autofill: None,
+            child_items: Vec::new(),
+        });
+    }
     find_form_auto_command_bar(
         fields,
         commands,

@@ -27620,3 +27620,64 @@ fn live_choice_links_require_the_exact_inherited_metadata_table_binding() {
         assert_eq!(!paths.additional.is_empty(), inherited_path, "{raw_path}");
     }
 }
+
+#[test]
+fn sparse_root_exports_implicit_bar_only_with_complete_framing() {
+    // Clean-room root 50 from 1c-fixtures#10. Root 59 is lowered to this layout.
+    let layout = r#"{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},0,0,1,1,1,0,1,0,{0,1,0},{0},0,0,"","",0,1,"",0,0,0,0,0,0,3,3,0,0,0,100,1,1,0,0,0,{50,0},1}"#;
+    let extract = |source: &str, extension_export| {
+        let fields = split_1c_braced_fields(source, 0).unwrap();
+        extract_form_auto_command_bar(
+            &ParsedFormBodyBlob {
+                revision: crate::FormBodyRevision::V4,
+                layout: source.to_owned(),
+                module_text: String::new(),
+                trailing: Vec::new(),
+                trailing_fields: 7,
+            },
+            &fields,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &FormOwnerScopedBindingIndexes {
+                extension_export,
+                ..Default::default()
+            },
+        )
+    };
+    let fields = split_1c_braced_fields(layout, 0).unwrap();
+    for (revision, count) in [("3", 7), ("4", 6), ("4", usize::MAX)] {
+        assert!(
+            ibcmd_form_schema::FormRootAutoCommandBarSchema::implicit_empty_identity(
+                revision,
+                count,
+                &fields,
+                |s| split_1c_braced_fields(s, 0),
+            )
+            .is_none()
+        );
+    }
+    let bar = extract(layout, false).expect("explicitly absent root bar has a native identity");
+    assert_eq!((bar.name.as_str(), bar.id.as_str()), ("", "-1"));
+    assert!(bar.child_items.is_empty());
+    assert!(extract(layout, true).is_none());
+    for invalid in [
+        layout.replacen("{50,", "{49,", 1),
+        layout.replace("{0},0,0,", "{0},1,0,"),
+        layout.replace("{0},0,0,", "{0},2,0,"),
+        layout.replace("{0},0,0,", "{0},0,1,"),
+        layout.replace("{0},0,0,", "{0},1,{99},0,"),
+        layout.replace("{0,1,0}", "0"),
+        layout.replace("{1,0}", "1"),
+        layout.replace("{50,0},1}", "{50,0}}"),
+        layout.replace("{50,0},1}", "{50,0},1,0}"),
+    ] {
+        assert!(extract(&invalid, false).is_none(), "{invalid}");
+    }
+}
