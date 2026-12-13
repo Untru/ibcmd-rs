@@ -9840,6 +9840,10 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    /// The no-period representation written by native_table_property_bag.
+    /// The explicit Custom period carries a separate type and date pair.
+    pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;
+
     pub const fn key(self) -> &'static str {
         match self {
             Self::AutoRefresh => "5",

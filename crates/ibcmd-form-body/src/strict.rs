@@ -59,6 +59,7 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
                 let entries = fields(field)?;
                 let span = form_body_section_records(role, &entries)
                     .context("form section has an unknown header or count")?;
+                let has_extra_fields = span.end != entries.len();
                 for record in &entries[span] {
                     let members = fields(record)?;
                     let valid = match role {
@@ -79,7 +80,7 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
                 }
                 if role == Attributes
                     && let ibcmd_xml::DcsChildParseOutcome::Unsupported(reason) =
-                        crate::parse_form_attributes_conditional_appearance_tail(field)?
+                        crate::attributes_tail::parse_attribute_storage(field, has_extra_fields)?
                 {
                     anyhow::bail!("unsupported attributes storage document: {reason}");
                 }

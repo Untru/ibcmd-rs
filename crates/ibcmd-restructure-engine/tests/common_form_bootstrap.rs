@@ -284,13 +284,22 @@ fn native_envelope_counts_and_footer_are_checked_before_output() {
         .iter()
         .position(|r| *r == FormBodyFieldRole::Attributes)
         .unwrap();
-    let mut invalid = fields.clone();
-    invalid[attr_slot] = "{4,0,0,0,{#base64:!}}".to_owned();
-    reference.input.staged_rows.insert(
-        reference.body.clone(),
-        deflate(format!("{{{}}}", invalid.join(",")).as_bytes()).unwrap(),
-    );
-    assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
+    for broken in [
+        "{4,0,0,0,{#base64:!}}",
+        "{4,0,0,0,{999}}",
+        "{4,0,0,0,{#base64x:!}}",
+    ] {
+        let mut invalid = fields.clone();
+        invalid[attr_slot] = broken.into();
+        reference.input.staged_rows.insert(
+            reference.body.clone(),
+            deflate(format!("{{{}}}", invalid.join(",")).as_bytes()).unwrap(),
+        );
+        assert!(
+            plan(&reference.input, &BootstrapOptions::default()).is_err(),
+            "{broken}"
+        );
+    }
     let mut complete = fields.clone();
     for (role, value) in [
         (FormBodyFieldRole::Attributes, attribute),

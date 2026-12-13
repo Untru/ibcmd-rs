@@ -21914,9 +21914,55 @@ struct FormTableRootProperties {
 }
 
 pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]) -> bool {
-    FormTableSchema::from_raw_layout(wrapper, tag, fields)
-        .and_then(|schema| parse_form_table_root_properties(schema, fields))
-        .is_some()
+    let Some(schema) = FormTableSchema::from_raw_layout(wrapper, tag, fields) else {
+        return false;
+    };
+    let Some((start, end)) = schema.counted_property_bag_bounds(fields) else {
+        return false;
+    };
+    if parse_form_table_root_properties(schema, fields).is_none() {
+        return false;
+    }
+    fields[start..end].chunks_exact(2).all(|pair| {
+        let [k, v] = pair else {return false};
+        let (key, value) = (k.trim(),v.trim());
+        if key == TableBagKey::Period.key() && value == TableBagKey::EMPTY_PERIOD {
+            return true;
+        }
+        let Ok(members) = crate::strict::fields(value) else {return false};
+        use ibcmd_form_schema::FormRootVariant;
+        let Some(variant) = FormRootVariant::from_fields(&members) else {return false};
+        if key == FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY {
+            return parse_form_table_settings_view_mode(schema, fields).is_some();
+        }
+        if key == TableBagKey::ChoiceFoldersAndItems.key() {
+            return parse_form_choice_folders_and_items_value(value).is_some();
+        }
+        if key == TableBagKey::UpdateOnDataChange.key() {
+            return parse_form_table_update_on_data_change(pair).is_some();
+        }
+        if key == TableBagKey::Period.key() {
+            return matches!(variant, FormRootVariant::Reference{payload,..}
+                if crate::strict::fields(payload).is_ok_and(|f|f.len()==3)) && parse_form_table_period(pair).is_some();
+        }
+        if [TableBagKey::AutoRefreshPeriod.key(), TableBagKey::UserSettingsGroup.key()].contains(&key) {
+            return matches!(variant, FormRootVariant::Number(n) if n.parse::<u32>().is_ok());
+        }
+        if key == TableBagKey::RowPictureDataPath.key() {
+            return matches!(variant, FormRootVariant::String(raw) if crate::record_text::parse_1c_quoted_string(raw).is_ok());
+        }
+        if [TableBagKey::TopLevelParent.key(), TableBagKey::RowFilter.key()].contains(&key) {
+            return variant == FormRootVariant::Undefined;
+        }
+        if [FORM_TABLE_SETTINGS_NAMED_ITEM_DETAILED_REPRESENTATION_BAG_KEY,
+            TableBagKey::AutoRefresh.key(),TableBagKey::AllowGettingCurrentRowUrl.key()].contains(&key) {
+            return matches!(variant, FormRootVariant::Boolean(_));
+        }
+        // Four root-bound values have already been typed by the shared reader.
+        [TableRootBagKey::RestoreCurrentRow, TableRootBagKey::TopLevelParent,
+            TableRootBagKey::ShowRoot,TableRootBagKey::AllowRootChoice]
+            .iter().any(|entry|key.parse::<usize>().ok()==Some(entry.key()))
+    })
 }
 
 fn parse_form_table_root_properties(
