@@ -712,17 +712,20 @@ fn build_reference_cfe_with_sections(
     fs::write(output_cfe, bytes).unwrap();
 }
 
-fn native_descriptor(cfe_path: &Path, uuid: &str) -> Vec<u8> {
+fn read_cfe(cfe_path: &Path) -> ibcmd_cf::archive::CfArchive {
     let bytes = fs::read(cfe_path).unwrap();
-    let archive = decode_archive_uniform(
+    decode_archive_uniform(
         Cursor::new(&bytes),
         ResourceLimits::for_input_bytes(bytes.len() as u64),
         StorageProfileId::parse("storage:test-inspect").unwrap(),
         StorageProvenance::new("test inspect").unwrap(),
         PayloadEncoding::RawDeflate,
     )
-    .unwrap();
-    archive
+    .unwrap()
+}
+
+fn native_descriptor(cfe_path: &Path, uuid: &str) -> Vec<u8> {
+    read_cfe(cfe_path)
         .entry(uuid)
         .unwrap_or_else(|| panic!("missing `{uuid}` in `{}`", cfe_path.display()))
         .unpacked_payload()
@@ -776,40 +779,54 @@ fn export_indexed_cfe(input: &Path, output: &Path) -> std::process::Output {
     ])
 }
 
-#[test]
-fn standalone_cfe_with_two_field_identity_exports_the_same_objects() {
-    let dir = common::temp_dir("cfe-compact-configinfo");
-    let original = dir.join("original.cfe");
-    build_reference_cfe(&dir, EXT_CFG_UUID, &original);
-    let text = String::from_utf8(native_descriptor(&original, "configinfo")).unwrap();
-    let long = format!("{{2,{EXT_CFG_UUID},}}");
-    let short = format!("{{2,{EXT_CFG_UUID}}}");
-    let compact = text.replacen(&long, &short, 1);
+fn write_compact_cfe(original: &Path, cfg: &str, input: &Path, change: Option<(&str, &[u8])>) {
+    let archive = read_cfe(original);
+    let text =
+        std::str::from_utf8(archive.entry("configinfo").unwrap().unpacked_payload()).unwrap();
+    let mut compact = text.replacen(&format!("{{2,{cfg},}}"), &format!("{{2,{cfg}}}"), 1);
     assert_ne!(compact, text);
     let mut elements = Vec::new();
-    for key in [EXT_CFG_UUID, LANG_UUID, CAT_UUID, DOC_UUID] {
-        let packed = deflate(&native_descriptor(&original, key));
-        assert!(compact.contains(&sha1_base64(&packed)));
+    for entry in archive.image().entries() {
+        let key = entry.logical_key().as_str();
+        if key == "configinfo" {
+            continue;
+        }
+        let packed = match change {
+            Some((target, bytes)) if target == key => {
+                let packed = deflate(bytes);
+                let old = sha1_base64(entry.packed_payload());
+                assert!(compact.contains(&old));
+                compact = compact.replacen(&old, &sha1_base64(&packed), 1);
+                packed
+            }
+            _ => entry.packed_payload().to_vec(),
+        };
         elements.push(Format15Element::named(key, Some(packed)));
     }
     elements.push(Format15Element::named(
         "configinfo",
         Some(deflate(compact.as_bytes())),
     ));
-    let input = dir.join("compact.cfe");
     fs::write(
-        &input,
-        write_format15_to_vec(&Format15Document::new(5, elements)).unwrap(),
+        input,
+        write_format15_to_vec(&Format15Document::new(
+            archive.metadata().storage_version(),
+            elements,
+        ))
+        .unwrap(),
     )
     .unwrap();
-    for (archive, output) in [(&original, "control"), (&input, "result")] {
+}
+
+fn export_strict_pair(original: &Path, input: &Path, dir: &Path, platform: &str) {
+    for (archive, output) in [(original, "control"), (input, "result")] {
         let export = run_ibcmd(&[
             "cf",
             "export",
             archive.to_str().unwrap(),
             dir.join(output).to_str().unwrap(),
             "--platform",
-            "8.3.27.2342",
+            platform,
             "--fail-on-opaque",
         ]);
         assert!(
@@ -818,6 +835,16 @@ fn standalone_cfe_with_two_field_identity_exports_the_same_objects() {
             String::from_utf8_lossy(&export.stderr)
         );
     }
+}
+
+#[test]
+fn standalone_cfe_with_two_field_identity_exports_the_same_objects() {
+    let dir = common::temp_dir("cfe-compact-configinfo");
+    let original = dir.join("original.cfe");
+    build_reference_cfe(&dir, EXT_CFG_UUID, &original);
+    let input = dir.join("compact.cfe");
+    write_compact_cfe(&original, EXT_CFG_UUID, &input, None);
+    export_strict_pair(&original, &input, &dir, "8.3.27.2342");
     let expected = dir.join("control");
     for path in [
         "Configuration.xml",
@@ -827,6 +854,56 @@ fn standalone_cfe_with_two_field_identity_exports_the_same_objects() {
         assert!(expected.join(path).is_file(), "{path}");
     }
     common::assert_tree_eq(&expected, &dir.join("result"));
+}
+
+#[test]
+fn compact_adopted_module_keeps_its_stream_and_inherits_uncontrolled_properties() {
+    const CFG: &str = "00000000-0000-0000-0000-000000000014";
+    const MODULE: &str = "e0000000-0000-4000-8000-000000000001";
+    let original = common::fixture("adopted/module_all/input.cfe");
+    let dir = common::Scratch::new("cfe-marker-two-module");
+    let input = dir.join("module.cfe");
+    let row = String::from_utf8(native_descriptor(&original, MODULE)).unwrap();
+    let revised = row
+        .replacen("{3,", "{2,", 1)
+        .replacen(",1,9,07ddee68-", ",1,8,07ddee68-", 1)
+        .replacen(
+            "7792446d12b8,2,9595ddd6-e72c-47ad-a156-672db811628c,2,",
+            "7792446d12b8,0,",
+            1,
+        )
+        .replacen(
+            "b0000000-0000-4000-8000-000000000001,0}",
+            "b0000000-0000-4000-8000-000000000001}",
+            1,
+        );
+    write_compact_cfe(&original, CFG, &input, Some((MODULE, revised.as_bytes())));
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        let root = dir.join(platform);
+        fs::create_dir(&root).unwrap();
+        export_strict_pair(&original, &input, &root, platform);
+        let mut expected = common::files(&root.join("control"));
+        let declaration = "CommonModules/ОбщийМодуль.xml";
+        let text = std::str::from_utf8(&expected[declaration]).unwrap();
+        assert!(text.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(
+            text.contains("<ReturnValuesReuse>") && text.contains("<ExtendedConfigurationObject>")
+        );
+        assert!(!expected["CommonModules/ОбщийМодуль/Ext/Module.bsl"].is_empty());
+        let inherited: String = text
+            .split_inclusive('\n')
+            .filter(|line| {
+                !line.contains("<ReturnValuesReuse>")
+                    && !line.contains("<ExtendedConfigurationObject>")
+            })
+            .collect();
+        expected.insert(declaration.to_owned(), inherited.into_bytes());
+        let result = common::files(&root.join("result"));
+        assert!(expected.keys().eq(result.keys()));
+        for (path, bytes) in expected {
+            assert!(result[&path] == bytes, "{platform}: {path}");
+        }
+    }
 }
 
 #[test]
