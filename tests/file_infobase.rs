@@ -5106,7 +5106,14 @@ fn create_and_apply_retains_created_stage_when_first_plan_refuses() {
         )
         .unwrap();
     let body = &format!("{form}{}", route.suffix());
-    assert!(entries.contains_key(body));
+    let published = ibcmd_filedb::FileDb::open(&valid)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == *body)
+        .unwrap();
+    assert_eq!(published.binary, entries[body]);
     let invalid = ibcmd_module_blob::deflate_raw(br#"{4,{50},"",{0}}"#).unwrap();
     entries.insert(body.clone(), invalid.clone());
     let packed = write_format15_to_vec(&Format15Document::new(

@@ -176,7 +176,18 @@ impl FormControlFramingSchema {
                 });
                 let properties = unprefixed.as_deref().unwrap_or(fields);
                 let table = FormTableSchema::from_raw_layout("55", "Table", properties)?;
-                let (_, end) = table.counted_property_bag_bounds(properties)?;
+                let (start, end) = table.counted_property_bag_bounds(properties)?;
+                let mut keys = std::collections::BTreeSet::new();
+                for slot in (start..end).step_by(2) {
+                    let raw = properties[slot].trim();
+                    let key = raw.parse::<usize>().ok()?;
+                    if raw != key.to_string()
+                        || !keys.insert(key)
+                        || (c.classify)(slot + 1 + offset) != Record
+                    {
+                        return None;
+                    }
+                }
                 c.slot = end.checked_add(offset)?;
                 c.records(2)?;
                 c.optional_record(Some(ContextMenu))?;
@@ -269,6 +280,8 @@ impl FormControlFramingSchema {
                     c.member(Record)?;
                     c.numbers(4)?;
                     c.member(Quoted)?;
+                } else if fields.get(super::FORM_SHORT_BUTTON_TYPE_SLOT)?.trim() != "0" {
+                    return None;
                 }
                 children = c.slot..c.slot;
             }
@@ -596,4 +609,20 @@ mod tests {
         fields.push("\"Extra\"");
         assert!(read(&fields).is_none());
     }
+}
+
+#[test]
+fn initial_admission_short_button_cannot_retain_an_extended_type() {
+    use FormControlMemberKind::*;
+    let kinds = [
+        Number, Record, Number, Number, Number, Quoted, Record, Number, Record, Record,
+    ];
+    let mut button = [
+        "34", "{1,1}", "0", "0", "0", "Name", "{1,0}", "0", "{1,0}", "{0}",
+    ];
+    let valid =
+        |v: &[&str]| FormControlFramingSchema::from_source_layout(v, |slot| kinds[slot]).is_some();
+    assert!(valid(&button));
+    button[4] = "1";
+    assert!(!valid(&button));
 }

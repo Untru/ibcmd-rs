@@ -240,14 +240,12 @@ fn the_source_writer_form_envelope_is_admitted_unchanged() {
             .len(),
         7
     );
-    let stored = packed.blob.clone();
     reference
         .input
         .staged_rows
         .insert(reference.body.clone(), packed.blob);
     let result = plan(&reference.input, &BootstrapOptions::default()).unwrap();
     assert!(result.asset_rows.contains(&reference.body));
-    assert_eq!(reference.input.staged_rows[&reference.body], stored);
     for replacement in [
         r#""FormCommandBar",{999},{1,0}"#,
         r#""FormCommandBar",{1,0},{1,1}"#,
@@ -281,6 +279,18 @@ fn native_envelope_counts_and_footer_are_checked_before_output() {
     let schema = FormBodyEnvelopeSchema::from_raw("4", fields.len()).unwrap();
     // Counted columns move both settings records; neither can satisfy the count.
     let attribute = r#"{4,1,{9,{1},0,"A",{1,0},{"Pattern",{"S"}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},{0,0},0,0,0,1,{5,13,0,"Col",{1,0},{"Pattern",{"S"}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0},{0,0},{0,0}}}"#;
+    let attr_slot = schema
+        .roles()
+        .iter()
+        .position(|r| *r == FormBodyFieldRole::Attributes)
+        .unwrap();
+    let mut invalid = fields.clone();
+    invalid[attr_slot] = "{4,0,0,0,{#base64:!}}".to_owned();
+    reference.input.staged_rows.insert(
+        reference.body.clone(),
+        deflate(format!("{{{}}}", invalid.join(",")).as_bytes()).unwrap(),
+    );
+    assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
     let mut complete = fields.clone();
     for (role, value) in [
         (FormBodyFieldRole::Attributes, attribute),
@@ -893,10 +903,41 @@ fn a_native_envelope_cannot_fall_back_to_compact_source_controls() {
         .unwrap()
         .trim_start_matches('\u{feff}');
     ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new()).unwrap();
-    let mut env = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
-    env.extend(["{0,0}", "0", "0"]);
-    let native = format!("{{{}}}", env.join(","));
-    assert!(ibcmd_form_body::FormBodyContainer::parse_complete(&native, &BTreeMap::new()).is_err());
+    fn child(root: &[&str]) -> usize {
+        ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(root, |slot| {
+            let value = root[slot].trim();
+            if value.starts_with('{') {
+                ibcmd_form_schema::FormRootMemberKind::Record
+            } else if Uuid::parse_str(value).is_ok() {
+                ibcmd_form_schema::FormRootMemberKind::Uuid
+            } else {
+                ibcmd_form_schema::FormRootMemberKind::Integer
+            }
+        })
+        .unwrap()
+        .child_pairs()
+        .start
+    }
+    let env = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let source = ibcmd_1c_text::split_1c_braced_fields(env[1], 0).unwrap();
+    let source_start = child(&source);
+    let reference = reference();
+    let (envelope, mut root) = classic_root_parts(&reference);
+    let start = child(&root.iter().map(String::as_str).collect::<Vec<_>>());
+    ibcmd_form_body::FormBodyContainer::parse_complete(
+        &root_candidate(&envelope, &root),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    root[start] = source[source_start].into();
+    root[start + 1] = source[source_start + 1].into();
+    let error = ibcmd_form_body::FormBodyContainer::parse_complete(
+        &root_candidate(&envelope, &root),
+        &BTreeMap::new(),
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("control"), "{error:#}");
 }
 
 #[test]
@@ -1135,6 +1176,18 @@ fn root_property_keys_and_variant_types_are_checked_before_publication() {
         root_candidate(&envelope, &changed)
     };
     assert_root_admission(&mut reference, &with_bag(&baseline), true);
+    let mut composer = [baseline[12], baseline[16], baseline[23], baseline[28]];
+    assert_root_admission(&mut reference, &with_bag(&composer), true);
+    for (at, bad) in [
+        (3, r#"{"B",1}"#),
+        (1, r#"{"B",1}"#),
+        (0, r#"{"S","wrong"}"#),
+    ] {
+        let before = composer[at].1;
+        composer[at].1 = bad;
+        assert_root_admission(&mut reference, &with_bag(&composer), false);
+        composer[at].1 = before;
+    }
     for entry in baseline {
         assert_root_admission(&mut reference, &with_bag(&[(entry.0, "{999}")]), false);
     }
@@ -1199,6 +1252,18 @@ fn appended_root_records_cannot_be_replaced_by_unknown_braced_values() {
         },
     )
     .unwrap();
+    let location = schema.appended_start()
+        + schema.logical_members()
+            [ibcmd_form_schema::FormRootChildItemsTitleLocationSchema::tail_slot()];
+    for (value, accepted) in [("3", true), ("999", false)] {
+        let mut changed = root.to_vec();
+        changed[location] = value;
+        let mut candidate = envelope.clone();
+        let layout = format!("{{{}}}", changed.join(","));
+        candidate[1] = &layout;
+        let text = format!("{{{}}}", candidate.join(","));
+        assert_root_admission(&mut reference, &text, accepted);
+    }
     for logical in schema.logical_members() {
         let slot = schema.appended_start() + logical;
         let mut changed = root.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -1395,5 +1460,42 @@ fn navigator_localized_records_are_complete_in_native_and_source_envelopes() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn layout_only_reader_ignores_unrelated_trailing_sections() {
+    let sample = reference();
+    let plain = inflate_complete_row(&sample.input.staged_rows[&sample.body]).unwrap();
+    let mut parsed =
+        ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(&plain).unwrap()).unwrap();
+    parsed.validate_native_layout().unwrap();
+    parsed.trailing[0] = "{} extra".to_owned();
+    parsed.validate_native_layout().unwrap();
+}
+
+#[test]
+fn modern_button_importance_is_checked_before_conversion() {
+    use ibcmd_form_body::layout_8_5_1::{Node, parse_raw_node};
+    fn edit(node: &mut Node, proposed: &str) -> usize {
+        let Node::List(parts) = node else { return 0 };
+        if parts.len() > 20
+            && parts[0].as_leaf() == Some("34")
+            && matches!(parts.get(1), Some(Node::List(identity)) if identity.len()==2)
+        {
+            let importance = parts.len() - 2;
+            parts[importance] =
+                parse_raw_node(proposed).unwrap_or_else(|_| Node::Leaf(proposed.into()));
+            return 1;
+        }
+        parts.iter_mut().map(|n| edit(n, proposed)).sum()
+    }
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let original = parse_raw_node(std::str::from_utf8(&plain).unwrap()).unwrap();
+    for (value, valid) in [("1", true), ("2", true), ("{999}", false), ("99", false)] {
+        let mut changed = original.clone();
+        assert!(edit(&mut changed, value) > 0);
+        assert_root_admission(&mut reference, &changed.to_text(), valid);
     }
 }

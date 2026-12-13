@@ -59,6 +59,22 @@ pub(crate) fn validate_required_root_records<'a>(
         ensure!(kind.is_some(), "unknown root property key");
         validate_property(kind.unwrap(), root[bag.value_slot(entry)])?;
     }
+    if bag.entry_count() == FormRootPropertyBagSchema::SETTINGS_COMPOSER_KEYS.len()
+        && FormRootPropertyBagSchema::SETTINGS_COMPOSER_KEYS
+            .iter()
+            .all(|key| keys.contains(key))
+    {
+        for (key, default) in FormRootPropertyBagSchema::SETTINGS_COMPOSER_STORED_DEFAULTS {
+            let entry = (0..bag.entry_count())
+                .find(|&i| root[bag.key_slot(i)].trim() == key)
+                .context("missing settings composer key")?;
+            let actual = fields(root[bag.value_slot(entry)])?;
+            ensure!(
+                actual.iter().map(|s| s.trim()).eq(fields(default)?),
+                "settings composer storage default differs"
+            );
+        }
+    }
     let trailer = &root[prefix.trailer_start()..];
     let schema = FormRootTrailerRecords::from_raw_layout(root.first().copied(), trailer)
         .context("required root trailer records are malformed")?;
@@ -220,6 +236,12 @@ pub(crate) fn validate_modern_root_records(layout: &str) -> Result<()> {
     for (slot, role) in schema.appended_members() {
         let raw = root[slot];
         match role {
+            FormRootV85AppendedRole::ChildItemsTitleLocation => ensure!(
+                ibcmd_form_schema::FormRootChildItemsTitleLocationSchema::VALUES
+                    .iter()
+                    .any(|(value, _)| *value == raw.trim()),
+                "modern child title location is unknown"
+            ),
             FormRootV85AppendedRole::LocalizedText => ensure!(
                 parse_form_localized_strings_complete(raw).is_some(),
                 "modern root localized title is malformed"

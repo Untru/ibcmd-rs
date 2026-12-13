@@ -272,7 +272,12 @@ pub(super) fn validate(
                 .is_some(),
                 "auto command bar options are unknown"
             );
-        } else if !schema.is_source() && kind != FormControlKind::Table {
+        } else if !schema.is_source() && kind == FormControlKind::Table {
+            ensure!(
+                form_body::initial_table_properties(wrapper, tag, properties),
+                "unrecognized native table properties"
+            );
+        } else if !schema.is_source() {
             let options = fields(
                 view.get(
                     schema

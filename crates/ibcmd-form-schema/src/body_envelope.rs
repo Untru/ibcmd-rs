@@ -118,6 +118,31 @@ pub fn form_body_section_records(role: FormBodyFieldRole, fields: &[&str]) -> Op
     }
 }
 
+/// The export reader can project known prefixes. First publication stores
+/// every byte, so the full member and its qualifiers must be representable.
+pub fn initial_type_member(parts: &[&str]) -> bool {
+    let flag = |s: &str| matches!(s.trim(), "0" | "1");
+    match parts {
+        [kind] => matches!(
+            kind.trim(),
+            r#""B""# | r#""D""# | r#""S""# | r#""R""# | r#""L""# | r#""N""#
+        ),
+        [kind, part] if kind.trim() == r#""D""# => matches!(part.trim(), r#""D""# | r#""T""#),
+        [kind, reference] if kind.trim() == r##""#""## => {
+            uuid::Uuid::parse_str(reference.trim()).is_ok()
+        }
+        [kind, length, fixed] if matches!(kind.trim(), r#""S""# | r#""R""#) => {
+            length.trim().parse::<u32>().is_ok() && flag(fixed)
+        }
+        [kind, digits, scale, sign] if kind.trim() == r#""N""# => {
+            matches!((digits.trim().parse::<u32>(), scale.trim().parse::<u32>()),
+                (Ok(n), Ok(s)) if s <= n)
+                && flag(sign)
+        }
+        _ => false,
+    }
+}
+
 /// Complete parameter record emitted by format_form_body_new_parameter.
 pub fn initial_form_parameter<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
     let [marker, name, pattern, key] = fields else {

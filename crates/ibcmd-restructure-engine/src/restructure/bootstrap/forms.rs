@@ -18,10 +18,18 @@ pub(super) fn decode(xml: &[u8]) -> Result<CommonFormServiceFacts> {
     let properties = object
         .child("Properties")
         .context("CommonForm has no properties")?;
-    common_form_service_facts(
+    let mut facts = common_form_service_facts(
         object.attr("uuid").context("CommonForm has no identity")?,
         properties,
-    )
+    )?;
+    for (_, text) in facts
+        .extended_presentation
+        .iter_mut()
+        .chain(&mut facts.explanation)
+    {
+        *text = ibcmd_metadata_model::metadata_model::native_text(text);
+    }
+    Ok(facts)
 }
 
 pub(super) fn validate_body(blob: &[u8], context: &ExportContext) -> Result<()> {
@@ -64,4 +72,27 @@ pub(super) fn add_presentations(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form_presentations_keep_native_line_breaks() {
+        let xml =
+            br#"<MetaDataObject><CommonForm uuid="843b4c43-352f-4dda-87ae-78f14dad83a6"><Properties>
+        <Name>Form</Name><FormType>Managed</FormType>
+        <Explanation><item><lang>en</lang><content>First
+Second</content></item></Explanation>
+        <ExtendedPresentation><item><lang>en</lang><content>Long
+Name</content></item></ExtendedPresentation>
+        </Properties></CommonForm></MetaDataObject>"#;
+        let facts = decode(xml).unwrap();
+        assert_eq!(facts.explanation, [("en".into(), "First\r\nSecond".into())]);
+        assert_eq!(
+            facts.extended_presentation,
+            [("en".into(), "Long\r\nName".into())]
+        );
+    }
 }

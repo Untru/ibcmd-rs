@@ -3058,6 +3058,35 @@ pub const BUTTON_BASE: BaseObjectSchema = BaseObjectSchema {
     child_edt_tag: None,
 };
 
+/// Strictly check the declared scalar enum before the classic view
+/// discards the native button trailer.
+pub fn button_importance_is_known<'a>(
+    revision: &str,
+    length: usize,
+    get: impl FnOnce(usize) -> Option<&'a str>,
+) -> bool {
+    let BraceSlot::FormItemTail {
+        revision: tag,
+        slot,
+        tail_len,
+    } = BUTTON_DELTA_V8_5_1
+        .first()
+        .expect("schema declares button importance")
+        .spec
+        .brace
+    else {
+        return false;
+    };
+    revision != tag
+        || (length == tail_len
+            && get(slot).is_some_and(|value| {
+                BUTTON_IMPORTANCE_VALUES
+                    .entries
+                    .iter()
+                    .any(|entry| entry.brace == value)
+            }))
+}
+
 const BUTTON_SLOTS_V34_TAIL: &[SlotAccounting] = &[
     SlotAccounting::ConstDefault("0"),          // 0
     SlotAccounting::ConstDefault("0"),          // 1
@@ -3371,6 +3400,7 @@ mod tests {
 /// Generated panel presence has already been checked by the physical schema.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FormRootV85AppendedRole {
+    ChildItemsTitleLocation,
     LocalizedText,
     Picture,
     Scalar,
@@ -3378,20 +3408,24 @@ pub enum FormRootV85AppendedRole {
 impl FormRootV85TrailerSchema {
     pub fn appended_members(&self) -> impl Iterator<Item = (usize, FormRootV85AppendedRole)> + '_ {
         use FormRootV85AppendedRole::*;
-        const ROLES: [FormRootV85AppendedRole; FormRootV85TrailerSchema::LOGICAL_MEMBERS] = [
-            LocalizedText,
-            Picture,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-            Scalar,
-        ];
+        const ROLES: [FormRootV85AppendedRole; FormRootV85TrailerSchema::LOGICAL_MEMBERS] = {
+            let mut roles = [
+                LocalizedText,
+                Picture,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+                Scalar,
+            ];
+            roles[FormRootChildItemsTitleLocationSchema::tail_slot()] = ChildItemsTitleLocation;
+            roles
+        };
         self.logical
             .iter()
             .zip(ROLES)

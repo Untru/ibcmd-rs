@@ -39,8 +39,7 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
     let layout = match kind {
         FormBodyRootKind::Classic => body.layout.as_str(),
         FormBodyRootKind::Modern => {
-            form_body::validate_modern_root_records(&body.layout)?;
-            converted = crate::layout_8_5_1::down_convert_form_body_8_5_1(&body)?.0;
+            converted = crate::layout_8_5_1::initial_body(&body)?;
             converted.layout.as_str()
         }
     };
@@ -78,8 +77,11 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
                     };
                     ensure!(valid, "form section carries an unknown record");
                 }
-                if role == Attributes {
-                    crate::scan_form_attributes_tail_layout(field)?;
+                if role == Attributes
+                    && let ibcmd_xml::DcsChildParseOutcome::Unsupported(reason) =
+                        crate::parse_form_attributes_conditional_appearance_tail(field)?
+                {
+                    anyhow::bail!("unsupported attributes storage document: {reason}");
                 }
             }
         }
@@ -89,7 +91,11 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
 
 fn valid_name_and_type(name: &str, pattern: &str, type_refs: &BTreeMap<String, String>) -> bool {
     parse_1c_quoted_string(name).is_ok_and(|name| !name.trim().is_empty())
-        && fields(pattern).is_ok()
+        && fields(pattern).is_ok_and(|parts| {
+            parts.iter().skip(1).all(|member| {
+                fields(member).is_ok_and(|parts| ibcmd_form_schema::initial_type_member(&parts))
+            })
+        })
         && form_body::parse_form_type_pattern(pattern, type_refs, false).is_some()
 }
 
@@ -219,4 +225,31 @@ pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Resu
 pub(crate) fn is_integer(value: &str) -> bool {
     let digits = value.strip_prefix('-').unwrap_or(value);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn initial_admission_requires_whole_pattern_members() {
+        let accept = |s: &str| valid_name_and_type(r#""Value""#, s, &BTreeMap::new());
+        for item in [
+            r#"{"B"}"#,
+            r#"{"D","D"}"#,
+            r#"{"N",10,2,0}"#,
+            r#"{"S",42,1}"#,
+        ] {
+            assert!(accept(&format!(r#"{{"Pattern",{item}}}"#)), "{item}");
+        }
+        for item in [
+            r#"{"B",999}"#,
+            r#"{"D","Z"}"#,
+            r#"{"N",9,10,0}"#,
+            r#"{"S",42,5}"#,
+            r##"{"#",409b9a53-7f7e-4178-86c1-33176c7c7a7a,extra}"##,
+        ] {
+            assert!(!accept(&format!(r#"{{"Pattern",{item}}}"#)), "{item}");
+        }
+    }
 }

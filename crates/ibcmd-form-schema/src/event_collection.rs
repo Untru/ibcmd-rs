@@ -15,6 +15,7 @@ pub struct FormEventCollectionSchema {
     bindings: Vec<FormEventHandlerSlots>,
 }
 impl FormEventCollectionSchema {
+    pub const CHANGE_AND_VALIDATE: usize = 3;
     const COUNT: usize = 0;
     const FIRST: usize = 1;
     const HEAD_WIDTH: usize = 2;
@@ -35,9 +36,8 @@ impl FormEventCollectionSchema {
         for event in (Self::FIRST..head_end).step_by(Self::HEAD_WIDTH) {
             let code = at.checked_add(1)?;
             let count = at.checked_add(2)?;
-            if fields.get(at)?.trim() != fields.get(event)?.trim()
-                || fields.get(code)?.trim().parse::<usize>().ok()? >= call_types
-            {
+            let primary = fields.get(code)?.trim().parse::<usize>().ok()?;
+            if fields.get(at)?.trim() != fields.get(event)?.trim() || primary >= call_types {
                 return None;
             }
             let count = fields
@@ -48,7 +48,8 @@ impl FormEventCollectionSchema {
                 .checked_sub(1)?;
             at = at.checked_add(Self::TAIL_WIDTH)?;
             let end = at.checked_add(count.checked_mul(Self::EXTRA_WIDTH)?)?;
-            if end > fields.len() {
+            let change_and_validate = primary == Self::CHANGE_AND_VALIDATE;
+            if end > fields.len() || (change_and_validate && count > 1) {
                 return None;
             }
             bindings.push(FormEventHandlerSlots {
@@ -59,7 +60,11 @@ impl FormEventCollectionSchema {
             });
             while at < end {
                 let code = at.checked_add(1)?;
-                if fields.get(code)?.trim().parse::<usize>().ok()? >= call_types {
+                let later = fields.get(code)?.trim().parse::<usize>().ok()?;
+                if later >= call_types
+                    || later >= Self::CHANGE_AND_VALIDATE
+                    || (change_and_validate && later != 1)
+                {
                     return None;
                 }
                 bindings.push(FormEventHandlerSlots {
@@ -199,4 +204,14 @@ mod tests {
         assert!(FormEventCollectionSchema::root(&["0"], 3, true).is_some());
         assert!(FormEventCollectionSchema::root(&["0"], 3, false).is_none());
     }
+}
+
+#[test]
+fn initial_admission_checks_later_event_call_types() {
+    let mut record = [
+        "1", "OnOpen", "First", "1", "0", "OnOpen", "0", "2", "Second", "1",
+    ];
+    assert!(FormEventCollectionSchema::native(&record, 4).is_some());
+    record[9] = "3";
+    assert!(FormEventCollectionSchema::native(&record, 4).is_none());
 }

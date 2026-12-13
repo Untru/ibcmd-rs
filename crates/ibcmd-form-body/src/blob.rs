@@ -31,9 +31,8 @@ impl ParsedFormBodyBlob {
     /// untouched. Initial publication also validates its complete envelope.
     pub fn validate_native_layout(&self) -> Result<()> {
         if crate::layout_8_5_1::is_form_body_8_5_1(self) {
-            crate::form_body::validate_modern_root_records(&self.layout)?;
-            let classic = crate::layout_8_5_1::down_convert_form_body_8_5_1(self)?.0;
-            crate::strict::validate_root_framing(&classic.layout, false)
+            let layout = crate::layout_8_5_1::initial_layout(&self.layout)?;
+            crate::strict::validate_root_framing(&layout, false)
         } else {
             crate::strict::validate_root_framing(&self.layout, false)
         }

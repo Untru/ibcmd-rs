@@ -27779,3 +27779,27 @@ fn sparse_root_exports_implicit_bar_only_with_complete_framing() {
         assert!(extract(&invalid, false).is_none(), "{invalid}");
     }
 }
+
+#[test]
+fn initial_admission_requires_complete_command_titles() {
+    let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let accepts = |s: &str| parse_initial_form_command(s, &BTreeMap::new()).is_some();
+    assert!(accepts(valid));
+    for damaged in ["{1,1},{1,0}", "{1,0},{1,1}"] {
+        let broken = valid.replacen("{1,0},{1,0}", damaged, 1);
+        assert_ne!(valid, broken);
+        assert!(!accepts(&broken));
+    }
+}
+
+#[test]
+fn initial_admission_requires_numeric_command_identity() {
+    let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let accepts = |s: &str| parse_initial_form_command(s, &BTreeMap::new()).is_some();
+    assert!(accepts(valid));
+    for invalid in ["garbage", "1,2", "0", "-1", "5 extra"] {
+        let broken = valid.replacen("{5,", &format!("{{{invalid},"), 1);
+        assert_ne!(valid, broken);
+        assert!(!accepts(&broken));
+    }
+}

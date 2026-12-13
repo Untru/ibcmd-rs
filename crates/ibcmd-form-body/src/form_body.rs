@@ -10957,6 +10957,18 @@ pub(super) fn parse_initial_form_command(
 ) -> Option<FormCommand> {
     let raw = split_1c_braced_fields(field.trim(), 0)?;
     let fields = FormCommandSchema::initial_members(&raw)?;
+    let identity = crate::strict::fields(fields.get(FormCommandSchema::IDENTITY_SLOT)?).ok()?;
+    let [id, namespace] = identity.as_slice() else {
+        return None;
+    };
+    id.trim().parse::<std::num::NonZeroU32>().ok()?;
+    parse_non_zero_uuid(namespace.trim())?;
+    for slot in [
+        FormCommandSchema::TITLE_SLOT,
+        FormCommandSchema::TOOLTIP_SLOT,
+    ] {
+        parse_form_localized_strings_complete(fields.get(slot)?)?;
+    }
     let code = fields
         .get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)?
         .trim()
@@ -21899,6 +21911,12 @@ struct FormTableRootProperties {
     top_level_parent_nil: Option<bool>,
     show_root: Option<bool>,
     allow_root_choice: Option<bool>,
+}
+
+pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]) -> bool {
+    FormTableSchema::from_raw_layout(wrapper, tag, fields)
+        .and_then(|schema| parse_form_table_root_properties(schema, fields))
+        .is_some()
 }
 
 fn parse_form_table_root_properties(

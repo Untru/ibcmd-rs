@@ -30,7 +30,7 @@ pub use body_envelope::{
     FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, InitialFormAttribute,
     InitialFormColumn, form_body_initial_footer, form_body_section_records,
     initial_attribute_entries, initial_attribute_path, initial_attribute_settings,
-    initial_form_parameter,
+    initial_form_parameter, initial_type_member,
 };
 pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
@@ -2081,6 +2081,10 @@ impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
+
+    pub const IDENTITY_SLOT: usize = 1;
+    pub const TITLE_SLOT: usize = 3;
+    pub const TOOLTIP_SLOT: usize = 4;
 
     /// Full tokens for the initial command, before projection to the export
     /// model can discard a malformed handler or an unknown call type.
@@ -10397,6 +10401,47 @@ mod table_tail_property_tests {
         fields[29] = "1"; // FooterHeight
         fields[40] = "0"; // Output
         fields
+    }
+
+    #[test]
+    fn initial_admission_checks_every_counted_table_pair() {
+        let mut fields = table_fields(103);
+        fields[1] = "{1,1}";
+        fields[54..61].copy_from_slice(&[
+            "3",
+            "13",
+            r#"{"U"}"#,
+            "19",
+            r#"{"S",""}"#,
+            "5",
+            r#"{"B",0}"#,
+        ]);
+        fields[61..66].copy_from_slice(&["{0}", "{0}", "0", "0", "0"]);
+        fields[70..73].copy_from_slice(&["{0}", r#""""#, r#""""#]);
+        fields[76..87].copy_from_slice(&[
+            "1", "{0}", "0", "0", "0", "1", "{0}", "1", "{0}", "1", "{0}",
+        ]);
+        let valid = |f: &[&str]| {
+            FormControlFramingSchema::from_raw_layout(f, |slot| {
+                use FormControlMemberKind::*;
+                match f[slot].as_bytes().first() {
+                    Some(b'{') => Record,
+                    Some(b'"') => Quoted,
+                    _ => Number,
+                }
+            })
+            .is_some()
+        };
+        assert!(
+            FormTableSchema::from_raw_layout("55", "Table", &fields).is_some(),
+            "table"
+        );
+        assert!(valid(&fields));
+        for (slot, invalid) in [(55, "bogus"), (57, "13"), (59, "05"), (56, "42")] {
+            let mut bad = fields.clone();
+            bad[slot] = invalid;
+            assert!(!valid(&bad), "field {slot}");
+        }
     }
 
     #[test]
