@@ -87,3 +87,13 @@ must reject the whole batch. Existing Windows identity/DACL and Unix lock,
 mode and ownership tests must remain green on the single-table wrapper.
 The primitive is tested on the repository's synthetic file fixtures and
 does not require any installed platform executable.
+
+## Initial common forms
+
+The registry walk validates each form descriptor before collecting any
+body. The asset registry resolves the body suffix and the shared form
+schema accounts for the records of an admitted bundle. The initial planner
+preserves the original bytes. Re-encoding an exported form would discard
+physical information that XML cannot express. Help and localized
+presentations use the same ordering as the other initial owners. The
+Windows default-button fixture supplies an independent cache comparison.

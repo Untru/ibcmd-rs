@@ -20,6 +20,8 @@ mod commands;
 mod common_attribute_source;
 #[path = "bootstrap/common_attributes.rs"]
 mod common_attributes;
+#[path = "bootstrap/common_forms.rs"]
+mod common_forms;
 #[path = "bootstrap/constants.rs"]
 mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
@@ -221,6 +223,7 @@ struct SourceAdditions {
     external_sources: usize,
     compatibility_override: Option<&'static str>,
     subsystems: bool,
+    common_form_descriptors: bool,
 }
 
 fn source_with_additions(
@@ -461,6 +464,10 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.common_form_descriptors {
+        common_forms::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = additions.common_attributes {

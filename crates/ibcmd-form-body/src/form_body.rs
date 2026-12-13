@@ -1,3 +1,6 @@
+mod root_records;
+pub(super) use root_records::{validate_modern_root_records, validate_required_root_records};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -10948,6 +10951,13 @@ pub(super) fn parse_form_command(
     parse_form_command_with_items(field, object_refs, &BTreeMap::new())
 }
 
+pub(super) fn validate_form_command_record(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> bool {
+    parse_form_command_with_items(field, object_refs, &BTreeMap::new()).is_some()
+}
+
 fn parse_form_command_with_items(
     field: &str,
     object_refs: &BTreeMap<String, String>,
@@ -11089,7 +11099,7 @@ pub fn parse_form_localized_strings(field: &str) -> Vec<(String, String)> {
     parse_1c_synonyms(field)
 }
 
-fn parse_form_warning_on_edit_localized_strings(field: &str) -> Option<Vec<(String, String)>> {
+pub(super) fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
     let field = field.trim();
     (scan_1c_braced_value(field, 0)? == field.len()).then_some(())?;
     let fields = split_1c_braced_fields(field, 0)?;
@@ -11097,7 +11107,7 @@ fn parse_form_warning_on_edit_localized_strings(field: &str) -> Option<Vec<(Stri
         return None;
     }
     let count = fields.get(1)?.parse::<usize>().ok()?;
-    if fields.len() != 2 + count {
+    if Some(fields.len()) != count.checked_add(2) {
         return None;
     }
     fields
@@ -14465,7 +14475,7 @@ fn parse_form_child_item_with_metadata_owners(
     let warning_on_edit = field_schema_and_options
         .as_ref()
         .and_then(|(schema, _)| fields.get(schema.warning_on_edit_slot()))
-        .and_then(|field| parse_form_warning_on_edit_localized_strings(field))
+        .and_then(|field| parse_form_localized_strings_complete(field))
         .unwrap_or_default();
     let header_picture = parse_form_field_header_picture(
         wrapper,
@@ -22770,7 +22780,9 @@ fn form_property_bag_canonical_revision(lead: &str, len: usize) -> Option<(&'sta
 
 /// Rewrite a short property-bag revision into its canonical one, or `None`
 /// when the block already declares the canonical revision.
-fn normalize_form_property_bag_revision<'a>(options: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(super) fn normalize_form_property_bag_revision<'a>(
+    options: &[&'a str],
+) -> Option<Vec<&'a str>> {
     let lead = options.first()?.trim();
     let (canonical, dropped_trailing) = form_property_bag_canonical_revision(lead, options.len())?;
     let mut normalized = Vec::with_capacity(options.len() + dropped_trailing);
@@ -22811,7 +22823,7 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
-fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(super) fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)

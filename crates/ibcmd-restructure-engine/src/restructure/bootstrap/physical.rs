@@ -79,6 +79,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub configuration_uuid: &'a str,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
+    pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
     pub external_graphs: &'a [nested_external_sources::Graph],
@@ -107,6 +108,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         command_group_help,
+        common_forms,
         external_owners,
         external_graphs,
         subsystem_help,
@@ -129,6 +131,9 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let form_help = common_forms
+        .iter()
+        .map(|form| HelpProps::common_form_entry(&form.header.uuid, form.form_type));
     let common_order = all
         .iter()
         .find(|collection| collection.class == COMMON_ATTRIBUTE_CLASS)
@@ -208,8 +213,12 @@ pub(super) fn build(
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
-        if !subsystem_help.is_empty() || !command_group_help.is_empty() {
-            let mut help = Vec::with_capacity(subsystem_help.len() + command_group_help.len() + 1);
+        if !common_forms.is_empty() || !subsystem_help.is_empty() || !command_group_help.is_empty()
+        {
+            let mut help = Vec::with_capacity(
+                subsystem_help.len() + command_group_help.len() + common_forms.len() + 1,
+            );
+            help.extend(form_help);
             help.extend_from_slice(subsystem_help);
             help.extend_from_slice(command_group_help);
             let [global] =
@@ -222,9 +231,16 @@ pub(super) fn build(
             help.push(global);
             service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
         }
-        if !subsystem_explanations.is_empty() {
+        if !common_forms.is_empty() || !subsystem_explanations.is_empty() {
             let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
-            synonyms.prepend_initial_explanations(subsystem_explanations, &all, &kind_of_class)?;
+            super::forms::add_presentations(common_forms, &mut synonyms, &all)?;
+            if !subsystem_explanations.is_empty() {
+                synonyms.prepend_initial_explanations(
+                    subsystem_explanations,
+                    &all,
+                    &kind_of_class,
+                )?;
+            }
             service.insert(rows::SYNONYMS, synonyms.render());
         }
         let mut tables = Vec::new();
@@ -918,6 +934,7 @@ pub(super) fn build(
         )?;
         let entry = HelpProps::enum_entry(facts)?;
         if (information_registers.is_empty()
+            && common_forms.is_empty()
             && subsystem_help.is_empty()
             && command_group_help.is_empty())
             || entry
@@ -941,8 +958,10 @@ pub(super) fn build(
         }
     }
     // Native owner-property phase order: Catalog, Document, QuickChoice Enum,
-    // InformationRegister, Subsystem, CommandGroup, then deferred Ref-only Enum.
+    // InformationRegister, CommonForm, Subsystem, CommandGroup, then deferred Ref-only Enum.
     help.entries.extend(register_help);
+    help.entries.extend(form_help);
+    super::forms::add_presentations(common_forms, &mut synonyms, &all)?;
     help.entries.extend_from_slice(subsystem_help);
     help.entries.extend_from_slice(command_group_help);
     help.entries.extend(deferred_enum_help);

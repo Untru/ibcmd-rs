@@ -382,3 +382,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [x] 9d. #817. Check the shared first-publication plan on disposable SQL
   targets and verify SQL service readback and repeat behavior.
   See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).
+
+- [ ] 7-common-form (#817). Verify the initial CommonForm descriptor,
+  body inventory, complete managed envelope and service cache against
+  the retained file fixture and the XML/CF first-application matrix.

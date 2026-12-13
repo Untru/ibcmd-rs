@@ -2041,6 +2041,35 @@ impl Form {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonFormServiceFacts {
+    pub header: Header,
+    pub include_help_in_contents: bool,
+    pub use_standard_commands: bool,
+    pub form_type: i64,
+    pub is_managed: bool,
+    pub extended_presentation: Localized,
+    pub explanation: Localized,
+}
+pub fn form_type_code(properties: &Element) -> Result<i64> {
+    enum_prop(properties, "FormType", FORM_TYPES)
+}
+pub fn common_form_service_facts(
+    uuid: &str,
+    properties: &Element,
+) -> Result<CommonFormServiceFacts> {
+    let form_type = form_type_code(properties)?;
+    Ok(CommonFormServiceFacts {
+        header: Header::from_properties(uuid, properties),
+        include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
+        use_standard_commands: flag(properties, "UseStandardCommands")?,
+        form_type,
+        is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
+        extended_presentation: localized_of(properties, "ExtendedPresentation"),
+        explanation: localized_of(properties, "Explanation"),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonForm {
     pub record: FormRecord,
     pub extended_presentation: Localized,

@@ -13,8 +13,8 @@ pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::common_resource::ScalarTemplateKind;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONSTANT_CLASS,
-    CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
+    CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
+    CONSTANT_CLASS, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
     FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, SCHEDULED_JOB_KIND, StaticRegistryKind,
 };
 pub use ibcmd_schema::subsystem_service_cache;
@@ -371,6 +371,9 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "7d1d8e6f-ac14-4591-9de5-ac13d7220fa9",
     "c18ca26c-c18e-4da0-af61-fe6160d9ad11",
 ];
+
+/// HelpProps numeric key for the declared common form type.
+pub const COMMON_FORM_TYPE_PROPERTY: &str = "15";
 
 #[cfg(test)]
 mod tests {

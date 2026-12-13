@@ -9,7 +9,28 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod control_kind;
+pub use control_kind::FormControlKind;
+mod control_frame;
+pub use control_frame::{
+    FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind,
+    FormGroupLocalizedTextRole,
+};
+mod event_collection;
+pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
+mod body_envelope;
 pub mod embedded_spreadsheet;
+mod root_records;
+pub use root_records::{
+    FormRootObjectActionDefaults, FormRootPropertyKind, FormRootTrailerRecords,
+    FormRootTrailerRole, FormRootVariant,
+};
+mod root_prefix;
+pub use body_envelope::{
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
+    form_body_section_records,
+};
+pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
 /// Placeholder for a trailing member a short record or property-bag revision
 /// does not carry.  Deliberately unparseable as a 1C scalar, quoted string or
@@ -40,8 +61,9 @@ pub fn is_empty_form_data_path(path: &str) -> bool {
 }
 
 pub use ibcmd_format_schema::form::{
-    FormRootChildItemsTitleLocationSchema, FormRootV85TrailerMember, FormRootV85TrailerSchema,
-    FormTableHierarchyPanelLocationSchema, FormTableMarkRequiredCompleteSchema,
+    FormRootChildItemsTitleLocationSchema, FormRootV85AppendedRole, FormRootV85TrailerMember,
+    FormRootV85TrailerSchema, FormTableHierarchyPanelLocationSchema,
+    FormTableMarkRequiredCompleteSchema,
 };
 
 /// Selection's boolean Use member in a settings-composer binding. Both
@@ -2336,6 +2358,20 @@ impl FormRootMobileDeviceCommandBarContentSchema {
     /// previously required matched none of the 25-trailer forms among them,
     /// silently dropping the whole block.
     pub const CONTENT_TRAILER_SLOT: usize = 22;
+    pub const COUNT_SLOT: usize = 1;
+    pub const FIRST_ITEM_SLOT: usize = 2;
+    pub fn item_id<'a>(presentation: &str, value: &[&'a str]) -> Option<&'a str> {
+        match value {
+            [kind, id]
+                if presentation.trim() == "\"\""
+                    && kind.trim() == "\"N\""
+                    && id.trim().parse::<u64>().is_ok() =>
+            {
+                Some(id.trim())
+            }
+            _ => None,
+        }
+    }
 
     /// The content block is validated against the trailer's declared
     /// optional-block count, not against a fixed trailer length.
@@ -6581,6 +6617,10 @@ impl FormRootPropertyBagSchema {
 
     pub const fn entry_count(self) -> usize {
         self.entry_count
+    }
+
+    pub const fn value_slot(self, entry_index: usize) -> usize {
+        Self::FIRST_ENTRY_SLOT + entry_index * 2 + 1
     }
 
     pub const fn key_slot(self, entry_index: usize) -> usize {

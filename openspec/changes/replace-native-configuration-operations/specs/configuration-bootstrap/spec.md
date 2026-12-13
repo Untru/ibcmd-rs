@@ -361,3 +361,29 @@ This admission excludes updating existing external data sources or connections.
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Publish common forms on first application
+
+The shared first-application planner SHALL derive CommonForm registry flags,
+form type and localized presentation entries from the verified descriptor.
+It SHALL retain an admitted managed form bundle byte for byte and validate
+all declared roles before it returns a plan. This contract does not change
+the tolerant reader used for standalone export.
+
+#### Scenario: Managed form in an empty infobase
+
+- **GIVEN** an empty target and a complete stage with a managed common form
+- **WHEN** the planner verifies its identity, envelope, sections, root and controls
+- **THEN** it SHALL publish the declared bundle unchanged and reproduce the measured service rows without adding a physical table
+
+#### Scenario: No body declared
+
+- **GIVEN** a verified ordinary or managed CommonForm with no body listed or stored
+- **WHEN** the planner builds its initial service records
+- **THEN** it SHALL retain the form type and presentation without synthesizing a bundle
+
+#### Scenario: Unverified or inconsistent form
+
+- **GIVEN** an inconsistent inventory, an ordinary form body, an unaccounted asset or an unmeasured managed form record
+- **WHEN** the planner inspects the stage
+- **THEN** it SHALL refuse before returning a publication plan and leave active data untouched

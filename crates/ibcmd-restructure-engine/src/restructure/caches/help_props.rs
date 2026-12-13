@@ -178,6 +178,16 @@ impl HelpProps {
     }
 
     /// The entry of a catalog as the platform writes it, without property 24.
+    pub fn common_form_entry(object: &str, form_type: i64) -> Entry {
+        Entry {
+            key: object.to_owned(),
+            props: vec![(
+                ibcmd_restructure::service_cache::COMMON_FORM_TYPE_PROPERTY.to_owned(),
+                Brace::List(vec![Brace::str("N"), Brace::num(form_type)]),
+            )],
+        }
+    }
+
     pub fn catalog_entry(facts: &ObjectFacts, has_help: bool) -> Result<Entry> {
         let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);
         let mut props = vec![

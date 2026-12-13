@@ -25,6 +25,21 @@ pub struct ParsedFormBodyBlob {
     pub trailing_fields: usize,
 }
 
+impl ParsedFormBodyBlob {
+    /// Validate the native control graph independently of adoption/attribute
+    /// envelope semantics. Conversion is a temporary view; stored bytes remain
+    /// untouched. Initial publication also validates its complete envelope.
+    pub fn validate_native_layout(&self) -> Result<()> {
+        if crate::layout_8_5_1::is_form_body_8_5_1(self) {
+            crate::form_body::validate_modern_root_records(&self.layout)?;
+            let classic = crate::layout_8_5_1::down_convert_form_body_8_5_1(self)?.0;
+            crate::strict::validate_root_framing(&classic.layout, false)
+        } else {
+            crate::strict::validate_root_framing(&self.layout, false)
+        }
+    }
+}
+
 /// The container revision a Form body declares in its own first slot.
 ///
 /// Both admitted revisions carry the identical ten-slot container -- marker,
@@ -97,6 +112,16 @@ pub struct FormBodyContainer {
 }
 
 impl FormBodyContainer {
+    /// Strict admission for an unchanged, non-adopted initial configuration form.
+    /// The exporter reader `parse` retains its existing tolerant contract.
+    pub fn parse_complete(
+        plain: &str,
+        type_refs: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        crate::strict::validate(plain, type_refs)?;
+        Self::parse(plain)
+    }
+
     pub fn parse(plain: &str) -> Result<Self> {
         let body_start = plain
             .find('{')

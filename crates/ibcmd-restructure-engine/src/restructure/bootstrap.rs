@@ -17,6 +17,7 @@ pub use existing_enum_order::{
     project_existing_enum_order,
 };
 mod external_sources;
+mod forms;
 mod functional_options;
 mod generated_types;
 mod information_registers;
@@ -44,8 +45,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
+    self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
+    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
     command_service_cache::COMMON_COMMAND_KIND, configuration_rows,
     subsystem_service_cache::SUBSYSTEM_KIND,
 };
@@ -707,6 +708,7 @@ fn plan_with(
     let mut accumulation_registers = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
+    let mut common_forms = Vec::new();
     let mut all_subsystems = Vec::new();
     let mut scheduled_jobs = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
@@ -783,6 +785,14 @@ fn plan_with(
                         );
                         external_graphs.push(graph);
                         continue;
+                    }
+                    if let Some(form) = verified.common_form {
+                        ensure!(form.header.uuid == object, "common form owner differs");
+                        flags = (
+                            u8::from(form.include_help_in_contents),
+                            u8::from(form.use_standard_commands),
+                        );
+                        common_forms.push(form);
                     }
                     if let Some(constant) = verified.constant {
                         flags.1 = u8::from(constant.use_standard_commands);
@@ -912,6 +922,11 @@ fn plan_with(
         registry_only_headers.is_empty(),
         "unused verified registry-only descriptor"
     );
+    let managed_forms: BTreeSet<_> = common_forms
+        .iter()
+        .filter(|form| form.is_managed)
+        .map(|form| form.header.uuid.as_str())
+        .collect();
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
@@ -954,6 +969,16 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == COMMON_FORM_KIND {
+                ensure!(
+                    route.role() == SourceAssetRole::FormModule && managed_forms.contains(owner),
+                    "initial common form body requires a managed declaration"
+                );
+                forms::validate_body(staged[name], &context)
+                    .with_context(|| format!("invalid form bundle {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == SUBSYSTEM_KIND && route.role() == SourceAssetRole::CommandInterface {
                 ibcmd_compiler_families::compiler::bodies::command_interface::validate_command_interface_body(
                     staged[name],
@@ -1052,6 +1077,7 @@ fn plan_with(
             configuration_uuid: &uuid,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            common_forms: &common_forms,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
             external_graphs: &external_graphs,

@@ -17,7 +17,7 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
+        COMMON_FORM_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
         StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
@@ -50,6 +50,7 @@ pub(super) fn admitted(kind: &str) -> bool {
                 | FUNCTIONAL_OPTION_KIND
                 | COMMAND_GROUP_KIND
                 | COMMON_COMMAND_KIND
+                | COMMON_FORM_KIND
                 | SUBSYSTEM_KIND
         )
         || kind == information_registers::KIND
@@ -84,6 +85,7 @@ pub(super) struct VerifiedDescriptor {
     pub accumulation_register: Option<AccumulationRegister>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
+    pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
 }
@@ -538,6 +540,9 @@ pub(super) fn verify(
         let common_command = (candidate.kind == COMMON_COMMAND_KIND)
             .then(|| common_commands::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
+        let common_form = (candidate.kind == COMMON_FORM_KIND)
+            .then(|| super::forms::decode(&candidate.xml))
+            .transpose()?;
         let subsystem = (candidate.kind == SUBSYSTEM_KIND)
             .then(|| subsystems::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
@@ -567,6 +572,7 @@ pub(super) fn verify(
                         accumulation_register,
                         command_group,
                         common_command,
+                        common_form,
                         subsystem,
                         scheduled_job,
                     }
@@ -583,6 +589,10 @@ pub(super) fn verify(
                 && SourceAssetRegistry
                     .route_by_suffix(COMMON_COMMAND_KIND, suffix)
                     .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
+                || (descriptor.common_form.is_some()
+                    && SourceAssetRegistry
+                        .route_by_suffix(COMMON_FORM_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::FormModule))
                 || (descriptor.subsystem.is_some()
                     && SourceAssetRegistry
                         .route_by_suffix(SUBSYSTEM_KIND, suffix)

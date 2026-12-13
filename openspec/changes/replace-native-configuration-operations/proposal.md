@@ -30,3 +30,9 @@ recovery states; extension routes also require the external `rac` program.
   selected-object writer rather than a separate backend format.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.
+
+### Common forms in the initial configuration (#817)
+
+Include verified common form descriptors and their measured managed
+bundles in the shared File, PostgreSQL and SQL Server first-publication
+plan. A successful stage alone leaves the active configuration unchanged.
