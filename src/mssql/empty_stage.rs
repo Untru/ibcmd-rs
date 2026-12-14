@@ -791,10 +791,36 @@ pub(crate) fn prepare_empty_objects_with_base(
     root: &Path,
     selected: &[PathBuf],
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    added_registers: &BTreeSet<PathBuf>,
 ) -> Result<Vec<EmptyStageObject>> {
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
-    let files = read_descriptor_xmls(&paths)?;
+    let mut files = read_descriptor_xmls(&paths)?;
+    if let Some(main) = base
+        && !added_registers.is_empty()
+    {
+        let mut ids = BTreeSet::new();
+        for (path, bytes) in &mut files {
+            if !added_registers.contains(path) {
+                continue;
+            }
+            let dialect = source_xml_version_from_bytes(bytes)?
+                .context("added information register has no source version")?;
+            let version = crate::platform::of_xml_dialect(&dialect).xml_version();
+            if let Some(completed) = crate::extension::adopted_type_witness::restore_descriptor(
+                bytes,
+                None,
+                Some(main),
+                path.strip_prefix(root)?,
+                version,
+                &mut ids,
+            )
+            .with_context(|| format!("preparing adopted register {}", path.display()))?
+            {
+                *bytes = std::sync::Arc::new(completed);
+            }
+        }
+    }
     let mut context = EmptyStageContext::new(root, None, &files, walked.listing)?;
     if let Some(base) = base {
         if !context.extension {

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree as ET
 
 from fixture_paths import fixture_root
 
@@ -67,15 +68,15 @@ def run(binary, label, command, source, *, base=None, previous=None):
     with tempfile.TemporaryDirectory(prefix="report-trial-") as tmp:
         root = Path(tmp).resolve()
         if isinstance(source, bytes):
-            (root / "input.cfe").write_bytes(source)
-        else:
-            for folder, files in (("src", source), ("base", base or {})):
-                for rel, data in files.items():
-                    dest = root / folder / rel
-                    if not dest.resolve().is_relative_to(root / folder):
-                        raise ValueError(rel)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(data)
+            (root / ("input.cf" if "input.cf" in command.split() else "input.cfe")).write_bytes(source)
+            source = {}
+        for folder, files in (("src", source), ("base", base or {})):
+            for rel, data in files.items():
+                dest = root / folder / rel
+                if not dest.resolve().is_relative_to(root / folder):
+                    raise ValueError(rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
         if previous:
             (root / "old.cfe").write_bytes(previous)
         env = dict(os.environ, IBCMD_RS_REPORT_ISSUE="0", PATH="", TMP=tmp, TEMP=tmp, TMPDIR=tmp)
@@ -122,9 +123,28 @@ def main():
     if plain["1111-formatter"] and plain["1111-formatter"] != plain["control-Catalog"]:
         raise RuntimeError("workspace preferences changed generated metadata")
     edt = {label: check(label, EDT, source) for label, source in trials.extension_cases()}
+    for label, names in {
+        "1113-Extended": ["CommandInterface"],
+        "1113-interfaces": ["SessionModule", "CommandInterface", "MainSectionCommandInterface"],
+        "1114-Extended": ["Logo"],
+        "1114-images": ["Logo", "Splash"],
+    }.items():
+        if edt[label]:
+            xml = ET.fromstring(edt[label]["Configuration.xml"])
+            states = [(e.findtext("{*}Property"), e.findtext("{*}State"))
+                      for e in xml.findall(".//{*}PropertyState")]
+            if states != [(name, "Extended") for name in names]:
+                raise RuntimeError(f"{label}: unexpected property states {states}")
     for generate in (trials.form_cases, trials.sources):
         for label, source in generate():
-            check(label, BOOT, source)
+            blob = check(label, BOOT, source)
+            if label == "1117-event" and blob:
+                tree = check("1117-event-export", "cf export input.cf out", blob)
+                if tree:
+                    form = ET.fromstring(tree[trials.FORM])
+                    events = form.findall(".//{*}HTMLDocumentField/{*}Events/{*}Event")
+                    if [(e.get("name"), e.text) for e in events] != [("OnChange", "ProbeChange")]:
+                        raise RuntimeError("lost HTML change handler")
     for label, base, source in trials.context_cases():
         check(label, CONTEXT, source, base=base)
 
@@ -149,8 +169,18 @@ def main():
         old = check("control-1116-start", CONTEXT, start, base=base)
         check("control-1116-new", CONTEXT, added, base=base)
         if old:
-            check("1116-load", "cf load --base old.cfe --base-source base src out.cfe",
-                  added, base=base, previous=old)
+            load = "cf load --base old.cfe --base-source base src out.cfe"
+            updated = check("1116-load", load, added, base=base, previous=old)
+            if updated:
+                export = "cf export --platform 8.3.27 --base-source base input.cfe out"
+                initial = check("1116-export", export, updated, base=base)
+                repeated = check("1116-repeat", load, added, base=base, previous=updated)
+                if initial and repeated:
+                    final = check("1116-repeat-export", export, repeated, base=base)
+                    if final:
+                        path = "InformationRegisters/ProbeSparseHistory.xml"
+                        if initial[path] != final[path] or b"GeneratedType" not in final[path]:
+                            raise RuntimeError("adopted register changed or lost its type IDs")
     print(json.dumps({"summary": counts}))
     return int(any(key not in ("ok", "rejected-control") for key in counts))
 

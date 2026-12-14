@@ -63,8 +63,18 @@ pub(crate) fn prepare(
     descriptors.sort();
     for path in descriptors {
         let relative = path.strip_prefix(source)?;
-        let restored =
-            restore_descriptor(&path, witness.as_deref(), base, relative, version, &mut ids);
+        let restored = fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| {
+                restore_descriptor(
+                    &bytes,
+                    witness.as_deref(),
+                    base,
+                    relative,
+                    version,
+                    &mut ids,
+                )
+            });
         match restored {
             Ok(Some(bytes)) => {
                 prepared.overrides.insert(path, Arc::new(bytes));
@@ -81,17 +91,16 @@ pub(crate) fn prepare(
     Ok(prepared)
 }
 
-fn restore_descriptor(
-    path: &Path,
+pub(crate) fn restore_descriptor(
+    bytes: &[u8],
     witness: Option<&Path>,
     base: Option<&ResolvedIndexes>,
     relative: &Path,
     version: InfobaseConfigSourceVersion,
     ids: &mut BTreeSet<Uuid>,
 ) -> Result<Option<Vec<u8>>> {
-    let bytes = fs::read(path)?;
     if witness.is_none() {
-        let metadata = MetadataXml::parse(&bytes)?;
+        let metadata = MetadataXml::parse(bytes)?;
         let register = metadata.object()?;
         if register
             .path(&["Properties", "ObjectBelonging"])
@@ -101,7 +110,7 @@ fn restore_descriptor(
             return Ok(None);
         }
     }
-    let original = XmlReader::from_slice(&bytes)?;
+    let original = XmlReader::from_slice(bytes)?;
     let object = metadata_object(&original, version, "InformationRegister")?;
     let properties = required_child(object, "Properties")?;
     validate_scope(properties)?;

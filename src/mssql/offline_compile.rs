@@ -102,6 +102,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut added_registers = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
         let fresh = fresh.contains(&relative(xml));
         if fresh && !extension {
@@ -113,6 +114,15 @@ pub(crate) fn compile_source_rows_offline_with_base(
         let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
         let object = metadata.object()?;
         let adopted = is_adopted(object);
+        // Existing rows, including child-sync donors, own their generated IDs.
+        // Only a newly adopted register needs the bootstrap initializer.
+        if extension
+            && adopted
+            && properties.kind == "InformationRegister"
+            && !base_rows_for_structure.contains_key(&properties.uuid)
+        {
+            added_registers.insert(xml.clone());
+        }
         if fresh {
             let existing_snapshot = adopted
                 && matches!(
@@ -243,9 +253,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in
-            super::empty_stage::prepare_empty_objects_with_base(source_root, &new_xmls, main)?
-        {
+        for object in super::empty_stage::prepare_empty_objects_with_base(
+            source_root,
+            &new_xmls,
+            main,
+            &added_registers,
+        )? {
             if let Some(failure) = object.failures.first() {
                 bail!(
                     "the new object {} cannot be compiled ({} {}): {}",
