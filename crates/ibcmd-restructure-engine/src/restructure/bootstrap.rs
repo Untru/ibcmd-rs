@@ -601,34 +601,31 @@ fn plan_with(
                 "duplicate qualified metadata name {}",
                 names.full_name
             );
-            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+            let forms = if kind == document_journals::KIND {
+                ibcmd_metadata_model::metadata_model::registers::journal_initial_forms(&tree)?
+            } else if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
                 || nonpersistent::admitted(kind)
                 || business_task::admitted(kind)
             {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;
                 let modern = context.compat.for_descriptor(kind) >= Compat(8, 3, 27);
-                let forms = if command_groups::physical_owner(kind) {
+                if command_groups::physical_owner(kind) {
                     layout.initial_reference_forms(&tree, modern)?
                 } else {
                     layout.initial_members_and_forms(&tree, modern)?
-                };
-                if let Some(forms) = forms {
-                    for id in &forms.ids {
-                        ensure!(
-                            identities.insert(wire_uuid(id)?),
-                            "owned Form has more than one metadata owner"
-                        );
-                    }
-                    owned_forms.bind_owner(
-                        object,
-                        &names.full_name,
-                        forms,
-                        legacy && kind == CATALOG_KIND,
-                        &staged,
-                        &mut context,
-                    )?;
                 }
+            } else {
+                None
+            };
+            if let Some(forms) = forms {
+                for id in &forms.ids {
+                    ensure!(
+                        identities.insert(wire_uuid(id)?),
+                        "owned Form has more than one metadata owner"
+                    );
+                }
+                owned_forms.bind_owner(object, &names.full_name, forms, legacy && kind == CATALOG_KIND, &staged, &mut context)?;
             }
             if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
                 let members = Members::parse(kind, &tree)?;
@@ -1013,6 +1010,7 @@ fn plan_with(
                             "journal identity differs from staged owner"
                         );
                         records.push(item.record(&mut classes, &uuid)?);
+                        records.extend(owned_forms.records(&object, &mut classes)?);
                         journals.push(item);
                         continue;
                     }

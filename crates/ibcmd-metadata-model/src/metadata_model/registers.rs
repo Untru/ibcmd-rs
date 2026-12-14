@@ -13,7 +13,7 @@
 //! 8.3.24 the child wrappers are one version older and carry no storage
 //! tail, and a standard attribute's bag has no TypeReductionMode.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 
 #[path = "registers_export.rs"]
 pub(crate) mod export;
@@ -134,6 +134,66 @@ pub(crate) fn owned_command_collection(kind: &str) -> Option<&'static str> {
         ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND => Some(JOURNAL_COMMANDS),
         _ => None,
     }
+}
+
+/// The complete journal's top-level collection order belongs to its own
+/// descriptor schema (not the generic reference-owner layout). Return
+/// only its separately stored Form identities after binding every class.
+pub fn journal_initial_forms(
+    row: &Brace,
+) -> Result<Option<ibcmd_restructure::descriptor::InitialForms>> {
+    let [version, owner, count, groups @ ..] =
+        row.as_list().context("journal descriptor envelope")?
+    else {
+        anyhow::bail!("journal descriptor envelope differs");
+    };
+    let classes = [TEMPLATES, JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS];
+    ensure!(
+        version.as_atom() == Some("1")
+            && owner.as_list().is_some()
+            && count
+                .as_atom()
+                .and_then(|value| value.parse::<usize>().ok())
+                == Some(classes.len())
+            && groups.len() == classes.len(),
+        "journal collection census differs"
+    );
+    let mut identities = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (group, expected) in groups.iter().zip(classes) {
+        let [class, count, members @ ..] =
+            group.as_list().context("journal collection envelope")?
+        else {
+            anyhow::bail!("journal collection envelope differs");
+        };
+        ensure!(
+            class.as_atom() == Some(expected)
+                && count
+                    .as_atom()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    == Some(members.len()),
+            "journal declaring class/count differs"
+        );
+        if expected == JOURNAL_FORMS {
+            for member in members {
+                let id = member
+                    .as_atom()
+                    .context("journal Form identity is not an atom")?;
+                let parsed = uuid::Uuid::parse_str(id)?;
+                ensure!(
+                    !parsed.is_nil() && parsed.to_string() == id && seen.insert(id),
+                    "invalid or duplicate journal Form identity"
+                );
+                identities.push(id.to_owned());
+            }
+        }
+    }
+    Ok(
+        (!identities.is_empty()).then_some(ibcmd_restructure::descriptor::InitialForms {
+            class: JOURNAL_FORMS,
+            ids: identities,
+        }),
+    )
 }
 
 /// Existing canonical collection classes for body-owning register families.

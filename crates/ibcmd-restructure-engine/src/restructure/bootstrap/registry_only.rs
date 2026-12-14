@@ -695,6 +695,10 @@ pub(super) fn verify(
                     &compiler,
                 )?);
             } else if candidate.kind == super::document_journals::KIND {
+                ensure!(
+                    owned_forms.matches_collection(&candidate.header.uuid, &candidate.tree)?,
+                    "DocumentJournal form ownership differs"
+                );
                 journal = Some(super::document_journals::decode(
                     &candidate.xml,
                     candidate.header.clone(),

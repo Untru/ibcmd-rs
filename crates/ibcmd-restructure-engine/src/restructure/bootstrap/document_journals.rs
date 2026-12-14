@@ -122,9 +122,10 @@ pub(super) fn decode(
     }
     ensure!(
         names.children.is_empty()
-            && object
-                .child("ChildObjects")
-                .is_none_or(|children| children.children.is_empty()),
+            && object.child("ChildObjects").is_none_or(|children| children
+                .children
+                .iter()
+                .all(|child| child.name == ibcmd_restructure::service_cache::FORM_KIND)),
         "unrepresented DocumentJournal children"
     );
     let presentation = |key| localized_pairs(&localized(props.child(key)));

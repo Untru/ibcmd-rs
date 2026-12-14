@@ -70,6 +70,8 @@ mod initial_resources;
 mod initial_subsystems;
 #[path = "bootstrap/journal_fields.rs"]
 mod journal_fields;
+#[path = "bootstrap/journal_forms.rs"]
+mod journal_forms;
 #[path = "bootstrap/nonpersistent.rs"]
 mod nonpersistent;
 #[path = "bootstrap/owned_forms.rs"]
@@ -247,6 +249,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    journal_forms: Option<journal_forms::Mode>,
     journal_fields: Option<journal_fields::Mode>,
     calculation_registers: Option<calculation_registers::Mode>,
     accounting_registers: Option<accounting_registers::Mode>,
@@ -764,6 +767,10 @@ fn source_with_additions(
         journal_fields::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(mode) = additions.journal_forms {
+        journal_forms::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if additions.roles {
         roles::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
@@ -823,6 +830,10 @@ fn source_with_additions(
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
         } else if entry.kind == "Form" && !additions.legacy_catalog {
+            if let Some(mode) = additions.journal_forms {
+                staged_rows.insert(format!("{}.0", entry.uuid), mode.body(&context));
+                continue;
+            }
             let body =
                 format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
             let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(

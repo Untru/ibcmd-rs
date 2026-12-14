@@ -902,3 +902,15 @@ First publication SHALL bind journal common attributes to the existing document 
 #### Scenario: Explicit journal indexing
 - **WHEN** an indexed common attribute applies only to the journal
 - **THEN** the planner SHALL allocate the field and index once, use a nullable field, and compose the measured index according to the indexing mode
+
+### Requirement: Initial managed journal list forms
+
+The planner SHALL bind a managed journal form to its exact declaring class, name and owner before decoding the journal, verify the full descriptor and body, and retain the form asset.
+
+#### Scenario: Publish the navigation list
+- **WHEN** a navigation journal declares an unreferenced managed list form with its own complete bundle
+- **THEN** its registry entry SHALL be under the declaring journal and the staged form bundle SHALL be retained unchanged
+
+#### Scenario: Reject incomplete or foreign declarations
+- **WHEN** the declaring class, owner, form descriptor or form bundle is invalid
+- **THEN** the planner SHALL reject the staged graph before publishing any relation
