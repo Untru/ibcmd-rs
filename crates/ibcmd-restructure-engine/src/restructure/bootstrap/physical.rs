@@ -78,6 +78,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub constants: &'a [super::constants::Constant],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
+    pub legacy_catalog: bool,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
@@ -121,6 +122,7 @@ pub(super) fn build(
         constants,
         functional_options,
         configuration_uuid,
+        legacy_catalog,
         information_registers,
         accumulation_registers,
         account_charts,
@@ -842,7 +844,8 @@ pub(super) fn build(
             external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
             pending_external_parameters = false;
         }
-        let (object, mut entry) = create::plan_initial_created(&running, &schema, &context, item)?;
+        let (object, mut entry) =
+            create::plan_initial_created(&running, &schema, &context, item, legacy_catalog)?;
         super::additional_indexes::append(staged, &running.names_after, item, &mut entry)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));

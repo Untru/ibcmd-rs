@@ -277,6 +277,7 @@ struct SourceAdditions {
     owned_forms: Option<bool>,
     plain_owners: bool,
     processor_forms: bool,
+    legacy_catalog: bool,
     explained_tables: bool,
     business_task: Option<business_task::Mode>,
     exchange: bool,
@@ -643,6 +644,10 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.legacy_catalog {
+        owned_forms::legacy_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if additions.processor_forms {
         nonpersistent::processor_forms(&source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
@@ -776,7 +781,7 @@ fn source_with_additions(
             .unwrap();
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
-        } else if entry.kind == "Form" {
+        } else if entry.kind == "Form" && !additions.legacy_catalog {
             let body =
                 format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
             let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(

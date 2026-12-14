@@ -471,9 +471,8 @@ fn compatibility_of(properties: &Element) -> Result<u32> {
         .ok_or_else(|| anyhow!("Configuration <CompatibilityMode> {text:?} is not VersionX_Y_Z"))
 }
 
-// The legacy compatibility mode uses a sentinel rather than a three-part
-// version. Both native 8.3.27 and 8.5.1 preserve it in the configuration.
-const VERSION_8_1_PACKED: u32 = 1;
+/// Stored sentinel for Version8_1 compatibility on both 8.3.27 and 8.5.1.
+pub const VERSION_8_1_PACKED: u32 = 1;
 
 fn pack_version(text: &str) -> Option<u32> {
     let rest = text.strip_prefix("Version")?;

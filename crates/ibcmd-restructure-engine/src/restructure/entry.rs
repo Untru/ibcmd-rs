@@ -445,6 +445,30 @@ impl Layout {
 
 /// The entry of the object's main table with its sub-tables.
 pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    build_main_entry(input, false)
+}
+
+/// The retained Version8_1 File base uses a Boolean metadata marker on
+/// its flat Catalog and declares only the code and description indexes.
+pub(super) fn legacy_catalog_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    let facts = input.facts;
+    ensure!(
+        input.kind == Kind::Catalog
+            && facts.number("Hierarchical")? == 0
+            && facts.references("Owners")?.is_empty()
+            && input.members.attributes.is_empty()
+            && input.members.sections.is_empty()
+            && input.common.applying(&facts.uuid).is_empty()
+            && facts.number("CodeLength")? == 9
+            && facts.number("DescriptionLength")? == 25
+            && facts.number("CodeType")? == 1
+            && facts.number("CodeAllowedLength")? == 1,
+        "unmeasured Version8_1 Catalog layout"
+    );
+    build_main_entry(input, true)
+}
+
+fn build_main_entry(input: &EntryInput<'_>, legacy_catalog: bool) -> Result<Brace> {
     let kind = input.kind;
     let facts = input.facts;
     let members = input.members;
@@ -475,7 +499,11 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
     let mut date_index: Option<usize> = None;
     match kind {
         Kind::Catalog => {
-            fields.push(field("PredefinedID", false, one("B", 16, 0, "", 0)));
+            if legacy_catalog {
+                fields.push(field("IsMetadata", false, one("L", 0, 0, "", 0)));
+            } else {
+                fields.push(field("PredefinedID", false, one("B", 16, 0, "", 0)));
+            }
             let owners = facts.references("Owners")?;
             if !owners.is_empty() {
                 layout.owner = true;
@@ -528,7 +556,9 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
                 layout.order_field = Some("Description");
             }
             // the declared indexes of the standard fields
-            declared.push(index("ByPredefinedIDNotUniq", false, &["PredefinedID"]));
+            if !legacy_catalog {
+                declared.push(index("ByPredefinedIDNotUniq", false, &["PredefinedID"]));
+            }
             let folders = layout.folders;
             let mut push = |name: &str, own: bool, parent: bool, field: &str| {
                 let mut keys: Vec<&str> = Vec::new();

@@ -102,11 +102,16 @@ impl BootstrapProfile {
             compatibility <= newest,
             "configuration compatibility {compatibility} is newer than selected platform {newest}"
         );
-        let compat = Compat(
-            compatibility / 10000,
-            (compatibility / 100) % 100,
-            compatibility % 100,
-        );
+        let compat =
+            if compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED {
+                Compat(8, 1, 0)
+            } else {
+                Compat(
+                    compatibility / 10000,
+                    (compatibility / 100) % 100,
+                    compatibility % 100,
+                )
+            };
         Ok(ExportContext {
             names: NameIndex::default(),
             version: version.into(),
@@ -526,6 +531,8 @@ fn plan_with(
     let mut owned_forms = owned_forms::InitialOwnedForms::default();
     let mut physical_commands = command_groups::PhysicalCommands::default();
     let mut has_commands = false;
+    let legacy =
+        root_facts.compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED;
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
@@ -579,7 +586,7 @@ fn plan_with(
             {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;
-                let modern = context.compat >= Compat(8, 3, 27);
+                let modern = context.compat.for_descriptor(kind) >= Compat(8, 3, 27);
                 let forms = if command_groups::physical_owner(kind) {
                     layout.initial_reference_forms(&tree, modern)?
                 } else {
@@ -596,6 +603,7 @@ fn plan_with(
                         object,
                         &names.full_name,
                         forms,
+                        legacy && kind == CATALOG_KIND,
                         &staged,
                         &mut context,
                     )?;
@@ -1390,6 +1398,7 @@ fn plan_with(
             constants: &constants,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
+            legacy_catalog: legacy,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
