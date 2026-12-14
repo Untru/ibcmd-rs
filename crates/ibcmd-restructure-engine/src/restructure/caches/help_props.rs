@@ -312,6 +312,18 @@ impl HelpProps {
         })
     }
 
+    /// Calculation charts carry only the Ref property even with QuickChoice.
+    pub fn calculation_chart_entry(facts: &ObjectFacts) -> Result<Entry> {
+        anyhow::ensure!(
+            facts.kind == ibcmd_restructure::schema::calculation_layout::CHART_KIND,
+            "not a calculation chart descriptor"
+        );
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props: vec![ref_type_property(facts)?],
+        })
+    }
+
     /// The entry of a document as the platform writes it, without property 24: `19` the `Posting`
     /// code, `20` the `RealTimePosting` code, `0` the help reference, `3` the `Ref` type
     /// (measured on all 25 documents of the БСП corpus).

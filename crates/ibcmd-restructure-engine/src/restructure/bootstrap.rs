@@ -7,6 +7,7 @@
 mod account_charts;
 mod accumulation_registers;
 mod additional_indexes;
+mod calculation_charts;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -757,6 +758,7 @@ fn plan_with(
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
+    let mut calculation_charts = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
     let mut plain_owners = Vec::new();
@@ -907,6 +909,15 @@ fn plan_with(
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
                         account_charts.push(chart);
+                        continue;
+                    }
+                    if let Some(chart) = verified.calculation_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "calculation chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        calculation_charts.push(chart);
                         continue;
                     }
                     verified.header
@@ -1189,6 +1200,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            calculation_charts: &calculation_charts,
             plain_owners: &plain_owners,
             common_forms: &common_forms,
             owned_forms: &owned_forms,

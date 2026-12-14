@@ -264,6 +264,16 @@ impl XdtoModel {
         objects: &[InitialObject<'_>],
         enumerations: &[InitialEnumeration<'_>],
     ) -> Result<Self> {
+        Self::initial_objects_with_calculation_charts(objects, enumerations, &[])
+    }
+
+    /// Calculation chart references follow enumerations. The object and
+    /// row blocks follow constants in the final service model.
+    pub(crate) fn initial_objects_with_calculation_charts(
+        objects: &[InitialObject<'_>],
+        enumerations: &[InitialEnumeration<'_>],
+        deferred: &[InitialObject<'_>],
+    ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
         let mut types = String::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -284,11 +294,25 @@ impl XdtoModel {
                 enumeration.values,
             )?);
         }
+        for object in deferred {
+            ensure!(
+                seen.insert(format!("{}.{}", object.family.object(), object.name)),
+                "duplicate deferred initial XDTO object"
+            );
+            types.push_str(&reference_line(object.family, object.name));
+        }
         for object in objects {
             types.push_str(&object_block(object));
         }
         model.append_initial_types(&types)?;
         Ok(model)
+    }
+
+    pub(crate) fn append_deferred_initial_object(
+        &mut self,
+        definition: &InitialObject<'_>,
+    ) -> Result<()> {
+        self.append_initial_types(&object_block(definition))
     }
 
     pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
@@ -691,6 +715,7 @@ pub enum Family {
     Document,
     ExchangePlan,
     AccountChart,
+    CalculationChart,
 }
 
 impl Family {
@@ -700,6 +725,7 @@ impl Family {
             Family::Document => "DocumentRef",
             Family::ExchangePlan => "ExchangePlanRef",
             Family::AccountChart => account_layout::REFERENCE_XDTO,
+            Family::CalculationChart => "ChartOfCalculationTypesRef",
         }
     }
 
@@ -709,6 +735,7 @@ impl Family {
             Family::Document => "DocumentObject",
             Family::ExchangePlan => "ExchangePlanObject",
             Family::AccountChart => account_layout::OBJECT_XDTO,
+            Family::CalculationChart => "ChartOfCalculationTypesObject",
         }
     }
 
@@ -718,8 +745,73 @@ impl Family {
             Family::Document => "DocumentTabularSectionRow",
             Family::ExchangePlan => "ExchangePlanTabularSectionRow",
             Family::AccountChart => account_layout::SECTION_ROW_XDTO,
+            Family::CalculationChart => "ChartOfCalculationTypesTabularSectionRow",
         }
     }
+}
+
+pub(crate) fn calculation_chart_xdto(
+    name: &str,
+    action: bool,
+    singleton_chart_domain: bool,
+    mut attributes: Vec<String>,
+) -> Result<InitialObject<'_>> {
+    let reference_type = format!("ChartOfCalculationTypesRef.{name}");
+    ensure!(
+        is_ncname(&reference_type),
+        "invalid calculation chart XDTO identity"
+    );
+    let mut standard_lines = vec![
+        reference_property("Ref", &reference_type, false),
+        primitive_property("DeletionMark", "xs:boolean", false),
+        primitive_property("Code", "xs:string", false),
+        primitive_property("Description", "xs:string", false),
+    ];
+    if action {
+        standard_lines.push(primitive_property(
+            "ActionPeriodIsBasic",
+            "xs:boolean",
+            false,
+        ));
+    }
+    standard_lines.push(primitive_property("PredefinedDataName", "xs:string", true));
+    let mut section_blocks = Vec::new();
+    for (prefix, displacement) in [
+        ("LeadingCalculationTypes", false),
+        ("DisplacingCalculationTypes", true),
+    ] {
+        if displacement && !action {
+            continue;
+        }
+        let row_type = format!("{prefix}Row.{name}");
+        attributes.push(bounded_reference_property(
+            prefix,
+            &row_type,
+            " lowerBound=\"0\" upperBound=\"99999\"",
+        ));
+        // LeadingCalculationTypes accepts the calculation-chart reference
+        // domain; it is monomorphic for exactly one chart. Displacement is
+        // always local to the owner chart.
+        let calculation_type = if displacement || singleton_chart_domain {
+            reference_property("CalculationType", &reference_type, false)
+        } else {
+            ibcmd_restructure::service_cache::leading_calculation_type_xdto_property()
+        };
+        section_blocks.push(ibcmd_restructure::service_cache::calculation_row_xdto(
+            &row_type,
+            &[
+                calculation_type,
+                primitive_property("Predefined", "xs:boolean", false),
+            ],
+        ));
+    }
+    Ok(InitialObject {
+        family: Family::CalculationChart,
+        name,
+        standard_lines,
+        attribute_lines: attributes,
+        section_blocks,
+    })
 }
 
 pub fn account_chart_standard_properties(name: &str, ordered: bool) -> Vec<String> {

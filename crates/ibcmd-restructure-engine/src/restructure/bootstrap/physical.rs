@@ -80,6 +80,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub calculation_charts: &'a [super::calculation_charts::Chart],
     pub plain_owners: &'a [super::nonpersistent::Owner],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
     pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
@@ -112,6 +113,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        calculation_charts,
         command_group_help,
         plain_owners,
         common_forms,
@@ -167,6 +169,9 @@ pub(super) fn build(
                         || accumulation_registers
                             .iter()
                             .any(|owner| owner.header.uuid == *id)
+                        || calculation_charts
+                            .iter()
+                            .any(|chart| chart.facts.uuid == *id)
                         || account_charts.iter().any(|chart| chart.facts.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
@@ -178,6 +183,9 @@ pub(super) fn build(
     for chart in account_charts {
         chart.bind(&common)?;
     }
+    for chart in calculation_charts {
+        chart.bind(&common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plan.is_none()
@@ -185,6 +193,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && account_charts.is_empty()
+        && calculation_charts.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -349,6 +358,9 @@ pub(super) fn build(
                 || accumulation_registers
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || calculation_charts
+                    .iter()
+                    .any(|chart| attribute.applies_to(&chart.facts.uuid))
                 || account_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid));
@@ -388,6 +400,11 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
         .and_then(|count| count.checked_add(accumulation_allocations))
+        .and_then(|count| {
+            calculation_charts.iter().try_fold(count, |n, chart| {
+                n.checked_add(chart.allocation_count())?.checked_add(1)
+            })
+        })
         .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
@@ -427,6 +444,9 @@ pub(super) fn build(
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
     }
+    for chart in calculation_charts {
+        chart.allocate_main(&mut running)?;
+    }
     // Measured initial global relation allocation occurs between catalog
     // and document member allocations.
     let mut pending_external_parameters = has_external_parameters;
@@ -465,6 +485,10 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::allocate_parameters(&mut running)?;
     }
+    for chart in calculation_charts {
+        allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
+        chart.allocate_displacement(&mut running)?;
+    }
     for chart in account_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
@@ -485,6 +509,10 @@ pub(super) fn build(
         if item.kind == ObjectKind::Catalog {
             running.reserve();
         }
+    }
+    // Calculation chart reservations precede scheduled jobs and Consts.
+    for _ in calculation_charts {
+        running.reserve();
     }
     for job in scheduled_jobs {
         running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
@@ -557,6 +585,9 @@ pub(super) fn build(
             .entry()?,
         );
     }
+    for chart in calculation_charts {
+        chart.append_names(&running.names_after, &mut table_names)?;
+    }
     for register in information_registers {
         register.append_names(&running.names_after, &mut table_names)?;
     }
@@ -614,6 +645,15 @@ pub(super) fn build(
         external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
     for chart in account_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for chart in calculation_charts {
         chart.append_tables(
             &running.names_after,
             &context.refs,
@@ -703,6 +743,14 @@ pub(super) fn build(
     }
     super::account_charts::append_caches(
         account_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
+    super::calculation_charts::append_caches(
+        calculation_charts,
         &all,
         &mut sections,
         &mut sets,
@@ -1085,7 +1133,12 @@ pub(super) fn build(
             values,
         })
         .collect::<Vec<_>>();
-    let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    let deferred = calculation_charts
+        .iter()
+        .map(|chart| chart.xdto(&context.common, &refs, calculation_charts.len() == 1))
+        .collect::<Result<Vec<_>>>()?;
+    let mut model =
+        XdtoModel::initial_objects_with_calculation_charts(&xdto, &enum_types, &deferred)?;
     nested_external_sources::append_xdto(external_graphs, &mut model)?;
     for register in information_registers {
         register.append_xdto(&created, &refs, &context.common, &mut model)?;
@@ -1094,6 +1147,9 @@ pub(super) fn build(
         register.append_xdto(&created, &refs, &context.common, &mut model)?;
     }
     constants::append_xdto(constants, &refs, &mut model)?;
+    for chart in &deferred {
+        model.append_deferred_initial_object(chart)?;
+    }
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {
         schema,

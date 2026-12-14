@@ -18,6 +18,8 @@ mod accumulation_register_source;
 mod accumulation_registers;
 #[path = "bootstrap/additional_indexes.rs"]
 mod additional_indexes;
+#[path = "bootstrap/calculation_charts.rs"]
+mod calculation_charts;
 #[path = "bootstrap/commands.rs"]
 mod commands;
 #[path = "../../../tests/support/common_attribute_source.rs"]
@@ -223,6 +225,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    calculation_charts: Option<calculation_charts::Mode>,
     account_charts: Option<account_charts::Mode>,
     styles: bool,
     static_registry: bool,
@@ -610,6 +613,10 @@ fn source_with_additions(
     }
     if let Some(mode) = additions.account_charts {
         account_charts::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.calculation_charts {
+        calculation_charts::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

@@ -164,6 +164,20 @@ pub fn polymorphic_recorder_xdto_property() -> String {
     "\t\t\t<property name=\"Recorder\" nillable=\"true\"/>\r\n".to_owned()
 }
 
+/// Leading and displacing chart rows share the same native XDTO envelope.
+pub fn calculation_row_xdto(name: &str, properties: &[String]) -> String {
+    let name = ibcmd_1c_text::escape_xml_text(name);
+    format!(
+        "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
+        properties.concat()
+    )
+}
+
+/// In a multi-chart domain the leading calculation type is polymorphic.
+pub fn leading_calculation_type_xdto_property() -> String {
+    "\t\t\t<property name=\"CalculationType\" nillable=\"true\"/>\r\n".to_owned()
+}
+
 /// The chart's account type is an enterprise enum.
 pub fn account_type_xdto_property() -> String {
     "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"Type\" type=\"d4p1:AccountType\"/>\r\n".to_owned()

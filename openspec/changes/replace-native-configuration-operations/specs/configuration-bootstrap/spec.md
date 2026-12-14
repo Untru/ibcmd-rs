@@ -620,3 +620,19 @@ the account relation, registry, type information and service rows.
 - **GIVEN** a chart with unrepresented children, extra dimensions, history, unsupported lengths or a generated identity collision
 - **WHEN** a first application is planned
 - **THEN** planning fails before any publication
+
+### Requirement: Publish measured charts of calculation types
+
+First application SHALL verify the supported calculation chart and its
+eleven named generated type pairs before publishing the CKinds family.
+
+#### Scenario: Chart with an action period
+- **GIVEN** a checked chart with ActionPeriodUse on either profile
+- **WHEN** the planner allocates the chart and shared fields
+- **THEN** the chart has LeadingCK and DisplacedCK with the corresponding numbered CKindsDN relation
+- **AND** the leading type refers to the chart when its domain has a single member
+
+#### Scenario: Unsupported calculation chart
+- **GIVEN** a chart with aliased type identities or unrepresented dependencies or children
+- **WHEN** initial application is planned
+- **THEN** the plan fails before publication
