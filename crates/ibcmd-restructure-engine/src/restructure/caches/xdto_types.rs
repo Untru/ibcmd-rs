@@ -30,6 +30,8 @@ use crate::restructure::xdto::render_xml_row;
 use ibcmd_1c_text::escape_xml_text;
 use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
 use ibcmd_restructure::descriptor::LineNumberLength;
+use ibcmd_restructure::schema::account_chart_layout as account_layout;
+use ibcmd_restructure::schema::characteristic_chart_layout as chart_layout;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n";
 const SUFFIX: &str = "\r\n}\r\n}";
@@ -87,7 +89,15 @@ fn object_block(definition: &InitialObject<'_>) -> String {
 }
 
 fn reference_line(family: Family, name: &str) -> String {
-    let reference = family.reference();
+    value_type_line(family.reference(), name)
+}
+fn point_reference_line(name: &str) -> String {
+    value_type_line(
+        ibcmd_restructure::schema::business_task_layout::POINT_REF,
+        name,
+    )
+}
+fn value_type_line(reference: &str, name: &str) -> String {
     let name = escape_xml_text(name);
     format!(
         "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
@@ -263,6 +273,18 @@ impl XdtoModel {
         objects: &[InitialObject<'_>],
         enumerations: &[InitialEnumeration<'_>],
     ) -> Result<Self> {
+        Self::initial_objects_with_charts(objects, enumerations, &[], &[])
+    }
+
+    /// Calculation chart references follow enumerations. The object and
+    /// row blocks follow constants in the final service model.
+    /// Accounting register blocks immediately follow account chart objects.
+    pub(crate) fn initial_objects_with_charts(
+        objects: &[InitialObject<'_>],
+        enumerations: &[InitialEnumeration<'_>],
+        deferred: &[InitialObject<'_>],
+        accounting: &[String],
+    ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
         let mut types = String::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -272,6 +294,9 @@ impl XdtoModel {
                 "duplicate initial XDTO object"
             );
             types.push_str(&reference_line(object.family, object.name));
+            if object.family == Family::BusinessProcess {
+                types.push_str(&point_reference_line(object.name));
+            }
         }
         for enumeration in enumerations {
             ensure!(
@@ -283,11 +308,37 @@ impl XdtoModel {
                 enumeration.values,
             )?);
         }
-        for object in objects {
+        for object in deferred {
+            ensure!(
+                seen.insert(format!("{}.{}", object.family.object(), object.name)),
+                "duplicate deferred initial XDTO object"
+            );
+            types.push_str(&reference_line(object.family, object.name));
+        }
+        let account_end = objects
+            .iter()
+            .rposition(|object| object.family == Family::AccountChart);
+        ensure!(
+            accounting.is_empty() || account_end.is_some(),
+            "accounting XDTO blocks require their verified chart family"
+        );
+        for (position, object) in objects.iter().enumerate() {
             types.push_str(&object_block(object));
+            if account_end == Some(position) {
+                for block in accounting {
+                    types.push_str(block);
+                }
+            }
         }
         model.append_initial_types(&types)?;
         Ok(model)
+    }
+
+    pub(crate) fn append_deferred_initial_object(
+        &mut self,
+        definition: &InitialObject<'_>,
+    ) -> Result<()> {
+        self.append_initial_types(&object_block(definition))
     }
 
     pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
@@ -303,6 +354,26 @@ impl XdtoModel {
             .context("initial model has no package end")?;
         self.xml.insert_str(at, types);
         Ok(())
+    }
+
+    pub(crate) fn append_initial_sequence(
+        &mut self,
+        name: &str,
+        recorder: Option<&str>,
+        properties: &[String],
+    ) -> Result<()> {
+        let recorder = if let Some(recorder) = recorder {
+            let reference = format!("DocumentRef.{recorder}");
+            ensure!(is_ncname(&reference), "invalid Sequence recorder XDTO name");
+            reference_property("Recorder", &reference, false)
+        } else {
+            ibcmd_restructure::service_cache::polymorphic_recorder_xdto_property()
+        };
+        let mut lines = vec![recorder, primitive_property("Period", "xs:dateTime", false)];
+        lines.extend_from_slice(properties);
+        self.append_initial_types(&ibcmd_restructure::service_cache::sequence_xdto_types(
+            name, &lines,
+        )?)
     }
 
     pub(crate) fn append_initial_information_register(
@@ -689,6 +760,11 @@ pub enum Family {
     Catalog,
     Document,
     ExchangePlan,
+    AccountChart,
+    CharacteristicChart,
+    CalculationChart,
+    BusinessProcess,
+    Task,
 }
 
 impl Family {
@@ -697,6 +773,11 @@ impl Family {
             Family::Catalog => "CatalogRef",
             Family::Document => "DocumentRef",
             Family::ExchangePlan => "ExchangePlanRef",
+            Family::AccountChart => account_layout::REFERENCE_XDTO,
+            Family::CharacteristicChart => chart_layout::REFERENCE_XDTO,
+            Family::CalculationChart => "ChartOfCalculationTypesRef",
+            Family::BusinessProcess => "BusinessProcessRef",
+            Family::Task => "TaskRef",
         }
     }
 
@@ -705,6 +786,11 @@ impl Family {
             Family::Catalog => "CatalogObject",
             Family::Document => "DocumentObject",
             Family::ExchangePlan => "ExchangePlanObject",
+            Family::AccountChart => account_layout::OBJECT_XDTO,
+            Family::CharacteristicChart => chart_layout::OBJECT_XDTO,
+            Family::CalculationChart => "ChartOfCalculationTypesObject",
+            Family::BusinessProcess => "BusinessProcessObject",
+            Family::Task => "TaskObject",
         }
     }
 
@@ -713,8 +799,212 @@ impl Family {
             Family::Catalog => "CatalogTabularSectionRow",
             Family::Document => "DocumentTabularSectionRow",
             Family::ExchangePlan => "ExchangePlanTabularSectionRow",
+            Family::AccountChart => account_layout::SECTION_ROW_XDTO,
+            Family::CharacteristicChart => chart_layout::SECTION_ROW_XDTO,
+            Family::CalculationChart => "ChartOfCalculationTypesTabularSectionRow",
+            Family::BusinessProcess => "BusinessProcessTabularSectionRow",
+            Family::Task => "TaskTabularSectionRow",
         }
     }
+}
+
+pub(crate) fn calculation_chart_xdto(
+    name: &str,
+    action: bool,
+    singleton_chart_domain: bool,
+    mut attributes: Vec<String>,
+) -> Result<InitialObject<'_>> {
+    let reference_type = format!("ChartOfCalculationTypesRef.{name}");
+    ensure!(
+        is_ncname(&reference_type),
+        "invalid calculation chart XDTO identity"
+    );
+    let mut standard_lines = vec![
+        reference_property("Ref", &reference_type, false),
+        primitive_property("DeletionMark", "xs:boolean", false),
+        primitive_property("Code", "xs:string", false),
+        primitive_property("Description", "xs:string", false),
+    ];
+    if action {
+        standard_lines.push(primitive_property(
+            "ActionPeriodIsBasic",
+            "xs:boolean",
+            false,
+        ));
+    }
+    standard_lines.push(primitive_property("PredefinedDataName", "xs:string", true));
+    let mut section_blocks = Vec::new();
+    for (prefix, displacement) in [
+        ("LeadingCalculationTypes", false),
+        ("DisplacingCalculationTypes", true),
+    ] {
+        if displacement && !action {
+            continue;
+        }
+        let row_type = format!("{prefix}Row.{name}");
+        attributes.push(bounded_reference_property(
+            prefix,
+            &row_type,
+            " lowerBound=\"0\" upperBound=\"99999\"",
+        ));
+        // LeadingCalculationTypes accepts the calculation-chart reference
+        // domain; it is monomorphic for exactly one chart. Displacement is
+        // always local to the owner chart.
+        let calculation_type = if displacement || singleton_chart_domain {
+            reference_property("CalculationType", &reference_type, false)
+        } else {
+            ibcmd_restructure::service_cache::leading_calculation_type_xdto_property()
+        };
+        section_blocks.push(ibcmd_restructure::service_cache::calculation_row_xdto(
+            &row_type,
+            &[
+                calculation_type,
+                primitive_property("Predefined", "xs:boolean", false),
+            ],
+        ));
+    }
+    Ok(InitialObject {
+        family: Family::CalculationChart,
+        name,
+        standard_lines,
+        attribute_lines: attributes,
+        section_blocks,
+    })
+}
+
+pub(crate) fn calculation_register_xdto(
+    model: &mut XdtoModel,
+    name: &str,
+    recorder: &str,
+    chart: &str,
+    base_period: bool,
+    shared: &[String],
+) -> Result<()> {
+    let recorder_type = format!("DocumentRef.{recorder}");
+    let chart_type = format!("ChartOfCalculationTypesRef.{chart}");
+    ensure!(
+        is_ncname(&recorder_type)
+            && is_ncname(&chart_type)
+            && is_ncname(&format!("CalculationRegisterRecord.{name}")),
+        "invalid calculation register XDTO identity"
+    );
+    let recorder = reference_property("Recorder", &recorder_type, false);
+    let mut properties = vec![
+        recorder.clone(),
+        primitive_property("Active", "xs:boolean", false),
+        primitive_property("RegistrationPeriod", "xs:dateTime", false),
+        reference_property("CalculationType", &chart_type, false),
+        primitive_property("ReversingEntry", "xs:boolean", false),
+    ];
+    if base_period {
+        properties.extend([
+            primitive_property("BegOfBasePeriod", "xs:dateTime", false),
+            primitive_property("EndOfBasePeriod", "xs:dateTime", false),
+        ]);
+    }
+    properties.extend_from_slice(shared);
+    let keys = [
+        recorder,
+        primitive_property("LineNumber", "xs:decimal", false),
+    ];
+    model.append_initial_types(
+        &ibcmd_restructure::service_cache::calculation_register_xdto_types(
+            name,
+            &properties,
+            &keys,
+        )?,
+    )
+}
+
+/// The four native object blocks of an accounting register linked to a
+/// verified recorder and chart. ExtDimensions exists even when the chart
+/// has zero extra dimensions; its Type and Value remain untyped.
+pub(crate) fn accounting_register_block(
+    name: &str,
+    correspondence: bool,
+    recorder: &str,
+    account: &str,
+    properties: &[String],
+) -> Result<String> {
+    use ibcmd_restructure::schema::accounting_register_layout as l;
+    let recorder_type = format!("DocumentRef.{recorder}");
+    let account_type = format!("{}.{}", account_layout::REFERENCE_XDTO, account);
+    let record_type = format!("{}.{name}", l::RECORD_XDTO);
+    ensure!(
+        is_ncname(&recorder_type) && is_ncname(&account_type) && is_ncname(&record_type),
+        "invalid accounting register XDTO type or reference name"
+    );
+    let recorder = reference_property("Recorder", &recorder_type, false);
+    let mut record = vec![
+        recorder.clone(),
+        primitive_property("Period", "xs:dateTime", false),
+    ];
+    if !correspondence {
+        record.push(ibcmd_restructure::service_cache::accounting_record_type_xdto_property());
+    }
+    record.push(primitive_property("Active", "xs:boolean", false));
+    if correspondence {
+        record.extend([
+            reference_property("AccountDr", &account_type, false),
+            reference_property("AccountCr", &account_type, false),
+        ]);
+    } else {
+        record.push(reference_property("Account", &account_type, false));
+    }
+    record.extend_from_slice(properties);
+    let key = [
+        recorder,
+        primitive_property("LineNumber", "xs:decimal", false),
+    ];
+    ibcmd_restructure::service_cache::accounting_register_xdto_types(name, &record, &key)
+}
+
+fn core_property(name: &str, type_name: &str, nullable: bool) -> String {
+    let lower = if nullable { " lowerBound=\"0\"" } else { "" };
+    let name = escape_xml_text(name);
+    format!(
+        "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
+    )
+}
+
+pub fn characteristic_chart_standard_properties(name: &str, hierarchical: bool) -> Vec<String> {
+    use chart_layout::XdtoPropertyKind;
+    let reference_type = format!("{}.{name}", chart_layout::REFERENCE_XDTO);
+    chart_layout::STANDARD_XDTO_PROPERTIES
+        .iter()
+        .filter(|property| hierarchical || !property.hierarchy_only)
+        .map(|property| match property.kind {
+            XdtoPropertyKind::Boolean => {
+                primitive_property(property.name, "xs:boolean", property.optional)
+            }
+            XdtoPropertyKind::String => {
+                primitive_property(property.name, "xs:string", property.optional)
+            }
+            XdtoPropertyKind::OwnReference => {
+                reference_property(property.name, &reference_type, property.optional)
+            }
+            XdtoPropertyKind::TypeDescription => {
+                core_property(property.name, "TypeDescription", property.optional)
+            }
+        })
+        .collect()
+}
+
+pub fn account_chart_standard_properties(name: &str, ordered: bool) -> Vec<String> {
+    use account_layout::XdtoKind;
+    let reference_type = format!("{}.{name}", account_layout::REFERENCE_XDTO);
+    account_layout::STANDARD_XDTO_PROPERTIES
+        .iter()
+        .filter(|property| ordered || !property.ordered_only)
+        .map(|property| match property.kind {
+            XdtoKind::Boolean => primitive_property(property.name, "xs:boolean", property.optional),
+            XdtoKind::String => primitive_property(property.name, "xs:string", property.optional),
+            XdtoKind::OwnReference => {
+                reference_property(property.name, &reference_type, property.optional)
+            }
+            XdtoKind::AccountType => ibcmd_restructure::service_cache::account_type_xdto_property(),
+        })
+        .collect()
 }
 
 /// The property line of a tabular section in its owner's object type.
@@ -839,10 +1129,25 @@ impl<'a> RefNames<'a> {
             if kind_names(kind).is_none() || kind == "DocumentJournal" {
                 continue;
             }
-            by_type.insert(
-                table.type_id.to_ascii_lowercase(),
-                format!("{kind}Ref.{name}"),
-            );
+            let reference = if kind
+                == ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS
+                && entry.a == 2
+                && entry.b == 0
+            {
+                let Some(owner) = name.strip_suffix(&format!(
+                    ".{}",
+                    ibcmd_restructure::schema::business_task_layout::POINTS_SUFFIX
+                )) else {
+                    continue;
+                };
+                format!(
+                    "{}.{owner}",
+                    ibcmd_restructure::schema::business_task_layout::POINT_REF
+                )
+            } else {
+                format!("{kind}Ref.{name}")
+            };
+            by_type.insert(table.type_id.to_ascii_lowercase(), reference);
         }
         Self {
             by_type,
@@ -946,16 +1251,10 @@ fn attribute_property_with_binary(
                 .and_then(Brace::as_atom)
                 .context("a type item has no id")?
                 .to_ascii_lowercase();
-            let core = |type_name: &str| {
-                let name = escape_xml_text(name);
-                format!(
-                    "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
-                )
-            };
             if id == VALUE_STORAGE_TYPE {
-                core("ValueStorage")
+                core_property(name, "ValueStorage", nullable)
             } else if id == UUID_TYPE {
-                core("UUID")
+                core_property(name, "UUID", nullable)
             } else if let Some(reference) = refs.get(&id) {
                 ensure!(
                     is_ncname(reference),

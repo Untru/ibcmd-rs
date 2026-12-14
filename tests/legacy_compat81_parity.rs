@@ -624,79 +624,64 @@ fn configuration_content_lock_mode_and_autonumeration_round_trip_8327_and_851() 
 }
 
 #[test]
-fn legacy_compat81_cf_load_and_apply_subsystem_gap() {
-    let scratch = common::temp_dir("legacy-compat81-load-apply");
-    fs::create_dir_all(&*scratch).unwrap();
-    let set_dir = fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration");
-    let cf_path = scratch.join("compat81.cf");
-    fs::write(
-        &cf_path,
-        decode_base64(&fs::read(set_dir.join("configuration.cf.b64")).unwrap()),
-    )
-    .unwrap();
-
-    let ib_dir = scratch.join("ib");
-    let create = ibcmd_rs()
-        .args([
-            "infobase",
-            "create",
-            &format!("--db-path={}", ib_dir.display()),
-            "--platform=8.3.27.2214",
-            "--locale=ru_RU",
-        ])
-        .output()
+fn legacy_compat81_cf_load_and_apply_preserves_active_configuration() {
+    for build in ["8.3.27.2214", "8.5.1.1529"] {
+        let scratch = common::temp_dir("legacy-compat81-load-apply");
+        fs::create_dir_all(&*scratch).unwrap();
+        let set_dir = fixtures_root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-legacy-compat81-configuration");
+        let input = scratch.join("compat81.cf");
+        fs::write(
+            &input,
+            decode_base64(&fs::read(set_dir.join("configuration.cf.b64")).unwrap()),
+        )
         .unwrap();
-    assert!(create.status.success());
 
-    // #930 fixed: config load now accepts CompatibilityMode=Version8_1 (field 26 = 1).
-    let load = ibcmd_rs()
-        .args([
-            "infobase",
-            "config",
-            "load",
-            &format!("--db-path={}", ib_dir.display()),
-            "--platform=8.3.27.2214",
-        ])
-        .arg(&cf_path)
-        .output()
-        .unwrap();
-    assert!(
-        load.status.success(),
-        "Version8_1 CF load failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&load.stdout),
-        String::from_utf8_lossy(&load.stderr)
-    );
+        let db = format!("--db-path={}", scratch.join("ib").display());
+        let platform = format!("--platform={build}");
+        let run = |command: &mut Command| {
+            let result = command.arg(&platform).arg("--no-prompt").output().unwrap();
+            assert!(
+                result.status.success(),
+                "[{build}] {command:?} failed\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        run(ibcmd_rs().args(["infobase", "create", &db, "--locale=ru_RU"]));
+        run(ibcmd_rs()
+            .args(["infobase", "config", "load", &db])
+            .arg(&input));
+        run(ibcmd_rs().args(["infobase", "config", "apply", &db, "--force"]));
 
-    // #934 fixed: Subsystem is admitted in first-apply scope; CovLegacyCompat81
-    // now advances past Subsystem to Catalog.CovLegacyCatalog's owned ordinary form.
-    let apply = ibcmd_rs()
-        .args([
-            "infobase",
-            "config",
-            "apply",
-            &format!("--db-path={}", ib_dir.display()),
-            "--platform=8.3.27.2214",
-            "--force",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !apply.status.success(),
-        "if config apply now succeeds on CovLegacyCompat81, flip to native parity check!"
-    );
-    let apply_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&apply.stdout),
-        String::from_utf8_lossy(&apply.stderr)
-    );
-    assert!(
-        !apply_out.contains("Subsystem"),
-        "Subsystem should no longer be refused in config apply output, got:\n{apply_out}"
-    );
-    assert!(
-        apply_out.contains("nested metadata outside declared inline first-application scope"),
-        "expected Catalog owned-form scope refusal in config apply output, got:\n{apply_out}"
-    );
+        // Read the active configuration explicitly so an unapplied staged
+        // copy cannot stand in for successful publication.
+        let active = scratch.join("active.cf");
+        run(ibcmd_rs()
+            .args(["infobase", "config", "save", "--db", &db])
+            .arg(&active));
+        let restored = scratch.join("restored");
+        run(ibcmd_rs()
+            .args(["cf", "export"])
+            .arg(&active)
+            .arg(&restored));
+        let expected = common::files(&set_dir.join("native"));
+        let mut actual = common::files(&restored);
+        assert!(expected.contains_key("Configuration.xml"));
+        if !expected.contains_key("ConfigDumpInfo.xml") {
+            actual.remove("ConfigDumpInfo.xml");
+        }
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "{build}"
+        );
+        for (path, bytes) in expected {
+            assert!(actual[&path] == bytes, "[{build}] changed file {path}");
+        }
+    }
 }
 
 #[test]

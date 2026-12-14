@@ -824,6 +824,15 @@ fn assert_index(
     );
 }
 
+mod first_publication;
+pub use first_publication::assert_new_structures;
+
+const COLUMN_AGGREGATE: &str = "STRING_AGG(CONVERT(nvarchar(max), CONCAT(c.name, N'|', t.name, N'|', \
+             CASE WHEN t.name IN (N'binary', N'varbinary', N'nvarchar', N'nchar') THEN c.max_length ELSE 0 END, N'|', \
+             CASE WHEN t.name = N'numeric' THEN c.precision ELSE 0 END, N'|', \
+             CASE WHEN t.name IN (N'numeric', N'datetime2') THEN c.scale ELSE 0 END, N'|', c.is_nullable)), N';') \
+             WITHIN GROUP (ORDER BY c.column_id)";
+
 /// The assertions that the columns and the indexes of `dbo.<table><suffix>` are the model's.
 pub fn assert_structure(sql: &mut String, table: &PhysicalTable, suffix: &str) {
     let object = format!("dbo.{}{suffix}", table.name);
@@ -836,11 +845,7 @@ pub fn assert_structure(sql: &mut String, table: &PhysicalTable, suffix: &str) {
     assert_that(
         sql,
         &format!(
-            "ISNULL((SELECT STRING_AGG(CONVERT(nvarchar(max), CONCAT(c.name, N'|', t.name, N'|', \
-             CASE WHEN t.name IN (N'binary', N'varbinary', N'nvarchar', N'nchar') THEN c.max_length ELSE 0 END, N'|', \
-             CASE WHEN t.name = N'numeric' THEN c.precision ELSE 0 END, N'|', \
-             CASE WHEN t.name IN (N'numeric', N'datetime2') THEN c.scale ELSE 0 END, N'|', c.is_nullable)), N';') \
-             WITHIN GROUP (ORDER BY c.column_id) \
+            "ISNULL((SELECT {COLUMN_AGGREGATE} \
              FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
              WHERE c.object_id = OBJECT_ID(N'{object}')), N'') <> N'{}'",
             quote(&expected)

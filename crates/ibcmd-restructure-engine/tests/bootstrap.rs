@@ -10,12 +10,24 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/account_charts.rs"]
+mod account_charts;
+#[path = "bootstrap/accounting_registers.rs"]
+mod accounting_registers;
 #[path = "../../../tests/support/accumulation_register_source.rs"]
 mod accumulation_register_source;
 #[path = "bootstrap/accumulation_registers.rs"]
 mod accumulation_registers;
 #[path = "bootstrap/additional_indexes.rs"]
 mod additional_indexes;
+#[path = "bootstrap/business_task.rs"]
+mod business_task;
+#[path = "bootstrap/calculation_charts.rs"]
+mod calculation_charts;
+#[path = "bootstrap/calculation_registers.rs"]
+mod calculation_registers;
+#[path = "bootstrap/characteristic_charts.rs"]
+mod characteristic_charts;
 #[path = "bootstrap/commands.rs"]
 mod commands;
 #[path = "../../../tests/support/common_attribute_source.rs"]
@@ -30,10 +42,16 @@ mod constants;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "bootstrap/document_families.rs"]
+mod document_families;
 #[path = "bootstrap/empty_external_sources.rs"]
 mod empty_external_sources;
+#[path = "bootstrap/exchange.rs"]
+mod exchange;
 #[path = "bootstrap/file_eds.rs"]
 mod file_eds;
+#[path = "bootstrap/filter_criteria.rs"]
+mod filter_criteria;
 #[path = "../../../tests/support/information_register_source.rs"]
 mod information_register_source;
 #[path = "bootstrap/information_registers.rs"]
@@ -44,10 +62,16 @@ mod initial_commands;
 mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
+#[path = "bootstrap/initial_help.rs"]
+mod initial_help;
 #[path = "../../../tests/common/initial_resources.rs"]
 mod initial_resources;
 #[path = "../../../tests/common/initial_subsystems.rs"]
 mod initial_subsystems;
+#[path = "bootstrap/journal_fields.rs"]
+mod journal_fields;
+#[path = "bootstrap/journal_forms.rs"]
+mod journal_forms;
 #[path = "bootstrap/nonpersistent.rs"]
 mod nonpersistent;
 #[path = "bootstrap/owned_forms.rs"]
@@ -56,12 +80,16 @@ mod owned_forms;
 mod owner_members;
 #[path = "bootstrap/roles.rs"]
 mod roles;
+#[path = "bootstrap/services.rs"]
+mod services;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
 #[path = "bootstrap/subscriptions.rs"]
 mod subscriptions;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
+#[path = "bootstrap/websocket_clients.rs"]
+mod websocket_clients;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -221,6 +249,18 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    journal_forms: Option<journal_forms::Mode>,
+    journal_fields: Option<journal_fields::Mode>,
+    calculation_registers: Option<calculation_registers::Mode>,
+    accounting_registers: Option<accounting_registers::Mode>,
+    catalog_choice: Option<(&'static str, bool)>,
+    filter_criteria: Option<filter_criteria::Mode>,
+    document_family: Option<document_families::Case>,
+    characteristic_charts: Option<characteristic_charts::Mode>,
+    calculation_charts: Option<calculation_charts::Mode>,
+    account_charts: Option<account_charts::Mode>,
+    websocket_clients: bool,
+    services: &'static [services::Service],
     styles: bool,
     static_registry: bool,
     enums: bool,
@@ -229,6 +269,8 @@ struct SourceAdditions {
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
     register_command: bool,
+    catalog_command: Option<&'static str>,
+    document_command: Option<&'static str>,
     register_option: bool,
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
@@ -241,7 +283,12 @@ struct SourceAdditions {
     subscription: Option<(&'static str, &'static str)>,
     owned_forms: Option<bool>,
     plain_owners: bool,
+    managed_owner: Option<nonpersistent::ManagedOwner>,
+    legacy_catalog: bool,
     explained_tables: bool,
+    business_task: Option<business_task::Mode>,
+    exchange: bool,
+    second_language: Option<&'static str>,
 }
 
 fn source_with_additions(
@@ -366,6 +413,31 @@ fn source_with_additions(
                 native.clone()
             };
             let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            let command = match kind {
+                "Catalogs" => additions.catalog_command,
+                "Documents" => additions.document_command,
+                _ => None,
+            };
+            if let Some(id) = command {
+                let children = commands::physical_command(profile, id);
+                xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
+                    .into_bytes();
+            }
+            if kind == "Catalogs"
+                && let Some((mode, quick)) = additions.catalog_choice
+            {
+                xml = String::from_utf8(xml)
+                    .unwrap()
+                    .replace(
+                        "<ChoiceMode>BothWays</ChoiceMode>",
+                        &format!("<ChoiceMode>{mode}</ChoiceMode>"),
+                    )
+                    .replace(
+                        "<QuickChoice>false</QuickChoice>",
+                        &format!("<QuickChoice>{quick}</QuickChoice>"),
+                    )
+                    .into_bytes();
+            }
             if additions.explained_tables {
                 xml = String::from_utf8(xml).unwrap().replace("<Explanation/>",
                     &format!("<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>{kind}</v8:content></v8:item></Explanation>")
@@ -586,6 +658,28 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.websocket_clients {
+        websocket_clients::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if !additions.services.is_empty() {
+        services::append(
+            additions.services,
+            &source,
+            version,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.legacy_catalog {
+        owned_forms::legacy_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(owner) = additions.managed_owner {
+        owner.append(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if additions.plain_owners {
         nonpersistent::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
@@ -605,6 +699,84 @@ fn source_with_additions(
         subscriptions::append(profile, &source, sources, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(mode) = additions.account_charts {
+        account_charts::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.calculation_charts {
+        calculation_charts::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.characteristic_charts {
+        characteristic_charts::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.document_family {
+        case.extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(code) = additions.second_language {
+        let (name, original) = match profile {
+            BootstrapProfile::Platform83 => ("English", "en"),
+            BootstrapProfile::Platform85 => ("Русский", "ru"),
+        };
+        let path = PathBuf::from("Languages").join(format!("{name}.xml"));
+        let xml = std::fs::read_to_string(business_task::public(profile).join(&path))
+            .unwrap()
+            .replace(
+                &format!("<LanguageCode>{original}</LanguageCode>"),
+                &format!("<LanguageCode>{code}</LanguageCode>"),
+            );
+        files.push((source.join(path), Arc::new(xml.into_bytes())));
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace(
+                "</Language>",
+                &format!("</Language><Language>{name}</Language>"),
+            )
+            .into_bytes();
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.exchange {
+        exchange::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.business_task {
+        business_task::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.filter_criteria {
+        filter_criteria::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.accounting_registers {
+        accounting_registers::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.calculation_registers {
+        calculation_registers::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.journal_fields {
+        journal_fields::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.journal_forms {
+        journal_forms::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if additions.roles {
         roles::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
@@ -622,6 +794,40 @@ fn source_with_additions(
             .clone();
         let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
+        if entry.kind == "BusinessProcess" {
+            let owner = business_task::public(profile)
+                .join("BusinessProcesses")
+                .join(format!("{}.xml", entry.name));
+            if let Some(body) =
+                ibcmd_metadata_model::metadata_model::bodies_flowchart::flowchart_row(
+                    &owner, &context,
+                )
+                .unwrap()
+            {
+                staged_rows.insert(
+                    format!("{}.7", entry.uuid),
+                    deflate(&ibcmd_restructure::brace::serialize_row(&body)).unwrap(),
+                );
+            }
+        }
+        if additions.account_charts == Some(account_charts::Mode::Legacy)
+            && entry.kind == "ChartOfAccounts"
+        {
+            let owner =
+                ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&xml).unwrap();
+            let body = ibcmd_metadata_model::metadata_model::bodies_predefined::predefined_row(
+                &entry.kind,
+                owner.object().unwrap(),
+                &account_charts::legacy_path(profile),
+                &context,
+            )
+            .unwrap()
+            .unwrap();
+            staged_rows.insert(
+                format!("{}.9", entry.uuid),
+                deflate(&ibcmd_restructure::brace::serialize_row(&body)).unwrap(),
+            );
+        }
         if entry.kind == "CommonModule" {
             let text = std::fs::read(
                 fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
@@ -629,7 +835,11 @@ fn source_with_additions(
             .unwrap();
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
-        } else if entry.kind == "Form" {
+        } else if entry.kind == "Form" && !additions.legacy_catalog {
+            if let Some(mode) = additions.journal_forms {
+                staged_rows.insert(format!("{}.0", entry.uuid), mode.body(&context));
+                continue;
+            }
             let body =
                 format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
             let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(

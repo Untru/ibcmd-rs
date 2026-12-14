@@ -31,3 +31,16 @@ foreign header, unsupported revision or noncanonical trailer before writing.
 - **THEN** require its own header, matching root revision, short language record and print layout
 - **AND** preserve the original bytes without adding the revision-12 trailer
 - **AND** standalone strict compilation continues to require revision 12
+
+#### Scenario: Retain a revision-1 spreadsheet from a legacy CF
+- **WHEN** ordinary publication encounters the measured revision-1 binary header
+- **THEN** it SHALL require the matching root revision, shortened language
+  record, complete counted document sections and the two final zero fields
+- **AND** it SHALL require quoted current and default languages, the literal
+  flag 1 and a counted sequence of three strings per language
+- **AND** it SHALL require the measured empty print area with its nil columns
+  UUID, repeat row bounds, zero repeat columns, two reserved zeros and colour indices
+- **AND** a nonempty area SHALL fail before publication because the exporter
+  cannot recover repeat rows and group colours from that layout
+- **AND** it SHALL refuse a partial or extended tail and preserve the
+  standalone revision-12 contract

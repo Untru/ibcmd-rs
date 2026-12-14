@@ -334,7 +334,7 @@ pub fn plan_created(
     context: &Context,
     item: &Created,
 ) -> Result<(ObjectPlan, Brace)> {
-    plan_created_mode(running, schema, Some(inputs), context, item)
+    plan_created_mode(running, schema, Some(inputs), context, item, false)
 }
 
 /// Only the closed initial inventory can plan shared fields before first publication.
@@ -343,8 +343,9 @@ pub(crate) fn plan_initial_created(
     schema: &DbSchema,
     context: &Context,
     item: &Created,
+    legacy_catalog: bool,
 ) -> Result<(ObjectPlan, Brace)> {
-    plan_created_mode(running, schema, None, context, item)
+    plan_created_mode(running, schema, None, context, item, legacy_catalog)
 }
 
 fn plan_created_mode(
@@ -353,6 +354,7 @@ fn plan_created_mode(
     incremental: Option<&Inputs>,
     context: &Context,
     item: &Created,
+    legacy_catalog: bool,
 ) -> Result<(ObjectPlan, Brace)> {
     let label = item.kind.label();
     let name = &item.facts.name;
@@ -423,14 +425,19 @@ fn plan_created_mode(
         }
     }
 
-    let entry = main_entry(&EntryInput {
+    let input = EntryInput {
         kind: entry_kind(item.kind),
         facts: &item.facts,
         members: &item.members,
         names: &running.names_after,
         common: &context.common,
         refs: &context.refs,
-    })?;
+    };
+    let entry = if legacy_catalog && item.kind == ObjectKind::Catalog {
+        crate::restructure::entry::legacy_catalog_entry(&input)?
+    } else {
+        main_entry(&input)?
+    };
     let view = TableView::new(&entry)?;
     let object = view.name().to_owned();
     if schema.position(&object).is_some() {

@@ -1,9 +1,14 @@
 //! Complete common resource descriptors and owner-bound payloads.
 
+use super::ServiceRow;
+use crate::restructure::{caches::facts::ObjectFacts, names::deflate};
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl};
 use ibcmd_compiler_families::compiler::families::{
-    assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, verify_picture_source},
+    assets::{
+        SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, analyze_help_search_plaintext,
+        verify_picture_source,
+    },
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
@@ -12,18 +17,23 @@ use ibcmd_metadata_model::metadata_model::{
         GraphicalLayout, is_graphical_schema_template, validate_graphical_template,
     },
     bodies_rows::body_row_suffix,
-    brace::parse_row_strict,
+    brace::{NIL_UUID, parse_row_strict},
     common::{CommonPicture, Header, Template, validate_registry_identity},
     export::{ExportContext, decode_object, write_document},
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
-    configuration_service::inflate_complete_row,
+    configuration_service::{
+        ConfigurationVersions, inflate_complete_row, inflate_complete_row_bounded,
+    },
+    help_search::{self, HelpDocument},
     service_cache::{
         self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, ScalarTemplateKind,
     },
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Body {
@@ -38,7 +48,12 @@ pub(super) enum Body {
 /// Require complete AST identity via the typed descriptor's inverse writer.
 /// This refuses all unknown envelopes, fields and malformed reserved values,
 /// even if the older exporter could project them into a valid XML document.
-pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result<(Header, Body)> {
+pub(super) fn decode(
+    kind: &str,
+    blob: &[u8],
+    context: &ExportContext,
+    graphical_layout: GraphicalLayout,
+) -> Result<(Header, Body)> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
     let xml = write_document(&decode_object(kind, &tree, context)?, &context.version);
     let document = MetadataXml::parse(xml.as_bytes())?;
@@ -81,7 +96,7 @@ pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result
             ) {
                 Body::CompositionSchema
             } else if is_graphical_schema_template(element) {
-                Body::GraphicalSchema(GraphicalLayout::for_target(context))
+                Body::GraphicalSchema(graphical_layout)
             } else if protocol::DescriptorOnlyTemplate::matches_native_code(template.template_type)
             {
                 Body::DescriptorOnly
@@ -155,10 +170,232 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
     Ok(())
 }
 
+pub(super) fn has_help(staged: &BTreeMap<String, &Vec<u8>>, kind: &str, owner: &str) -> bool {
+    SourceAssetRegistry
+        .route(kind, SourceAssetRole::Help)
+        .is_some_and(|route| staged.contains_key(&format!("{owner}{}", route.suffix())))
+}
+
+/// Build the literal index from the same staged Help bodies and version IDs
+/// that the transaction promotes to Config. Linguistic expansion is separate.
+pub(super) fn plan_initial_help_search<'a>(
+    existing_files: &BTreeMap<String, &Vec<u8>>,
+    staged: &BTreeMap<String, &Vec<u8>>,
+    objects: impl IntoIterator<Item = &'a ObjectFacts>,
+    language_codes: &BTreeMap<String, String>,
+    default_language_uuid: &str,
+    versions: &ConfigurationVersions,
+    mut remaining: BTreeSet<String>,
+) -> Result<Vec<ServiceRow>> {
+    let default_language = language_codes.get(default_language_uuid);
+    ensure!(
+        default_language.is_some() || default_language_uuid == NIL_UUID,
+        "default HelpSearch language has no descriptor"
+    );
+    let mut sources = Vec::new();
+    for facts in objects {
+        let Some(route) = SourceAssetRegistry.route(&facts.kind, SourceAssetRole::Help) else {
+            continue;
+        };
+        let name = format!("{}{}", facts.uuid, route.suffix());
+        let Some(body) = staged.get(&name) else {
+            continue;
+        };
+        ensure!(remaining.remove(&name), "unbound initial Help body {name}");
+        let pages = analyze_help_search_plaintext(&inflate_complete_row(body)?)?;
+        let version = versions
+            .entries
+            .get(&name)
+            .context("HelpSearch body has no version")?;
+        let version = Uuid::parse_str(version)?;
+        // Native CF load may leave an unversioned trailing Help asset. The
+        // body remains in the configuration, but the initial master index
+        // has no document until the asset obtains a real fingerprint.
+        if version.is_nil() {
+            continue;
+        }
+        let version_le = version.to_bytes_le();
+        let label = protocol::help_search_kind_label(&facts.kind)
+            .context("HelpSearch owner kind has no measured display label")?;
+        let synonym = facts.synonym.iter().find(|(language, text)| {
+            default_language.is_some_and(|default| language == default) && !text.is_empty()
+        });
+        let name = synonym.map_or(facts.name.as_str(), |(_, text)| text.as_str());
+        let fallback_title = format!("{label} {name}")
+            .replace("\r\n", " ")
+            .replace(['\r', '\n', '\t'], " ");
+        sources.push((
+            version_le,
+            protocol::help_search_document_url(&facts.uuid),
+            fallback_title,
+            pages,
+        ));
+    }
+    ensure!(remaining.is_empty(), "HelpSearch body has no indexed owner");
+    ensure!(
+        !language_codes.is_empty(),
+        "HelpSearch requires a declared language"
+    );
+    let mut rows = Vec::new();
+    for language in language_codes.values().collect::<BTreeSet<_>>() {
+        let mut documents = Vec::with_capacity(sources.len());
+        for (at, (version_le, url, fallback_title, pages)) in sources.iter().enumerate() {
+            let mut positions = BTreeMap::<String, Vec<u32>>::new();
+            let page = pages.get(language);
+            if let Some(page) = page {
+                for (position, literal) in page.literals.iter().enumerate() {
+                    positions
+                        .entry(literal.clone())
+                        .or_default()
+                        .push(u32::try_from(position)?);
+                }
+            }
+            documents.push(HelpDocument {
+                id: u32::try_from(at + 1)?,
+                version_le: *version_le,
+                url: url.clone(),
+                title: page
+                    .and_then(|page| page.title.as_ref())
+                    .unwrap_or(fallback_title)
+                    .clone(),
+                positions,
+            });
+        }
+        let index = help_search::encode(&documents)?;
+        let names = protocol::help_search_file_names(language);
+        let payloads = [index.documents, index.postings, index.vocabulary];
+        if !publish_help_index(existing_files, &names, &payloads)? {
+            continue;
+        }
+        for (name, payload) in names.into_iter().zip(payloads) {
+            rows.push(ServiceRow {
+                name,
+                bytes: deflate(&payload)?,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Initial publication owns no previous configuration. Accept all three
+/// empty streams as an initialized index, and leave identical streams
+/// byte-for-byte intact (including their compression and timestamps).
+fn publish_help_index(
+    existing_files: &BTreeMap<String, &Vec<u8>>,
+    names: &[String; 3],
+    payloads: &[Vec<u8>; 3],
+) -> Result<bool> {
+    let stored = names
+        .each_ref()
+        .map(|name| existing_files.get(&name.to_ascii_lowercase()));
+    if stored.iter().all(Option::is_none) {
+        return Ok(true);
+    }
+    let mut empty = true;
+    let mut identical = true;
+    for (stream, expected) in stored.into_iter().zip(payloads) {
+        let stream = stream.context("incomplete existing HelpSearch index")?;
+        let bytes = inflate_complete_row_bounded(stream, expected.len())
+            .context("invalid existing HelpSearch stream")?;
+        empty &= bytes.is_empty();
+        identical &= bytes == *expected;
+    }
+    ensure!(
+        empty || identical,
+        "existing HelpSearch index differs from staged Help"
+    );
+    Ok(!identical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ibcmd_restructure::names::deflate;
+
+    #[test]
+    fn graphical_publication_requires_projectable_retained_root() {
+        use super::super::{BootstrapProfile::Platform83, RetainedTemplates};
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, compile_descriptor, root::ConfigurationShape,
+        };
+        use std::sync::Arc;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/tiny-source");
+        let configuration = std::fs::read_to_string(source.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "<CompatibilityMode>Version8_5_1",
+                "<CompatibilityMode>Version8_3_27",
+            )
+            .replace(
+                "<CommonModule>ФайловаяБазаПроверка</CommonModule>",
+                "<CommonTemplate>Drawing</CommonTemplate>",
+            );
+        let language = std::fs::read_to_string(source.join("Languages/English.xml")).unwrap();
+        let drawing = format!(
+            r#"{}<CommonTemplate uuid="00000000-0000-0000-0000-000000000022"><Properties><Name>Drawing</Name><Synonym/><Comment/><TemplateType>GraphicalSchema</TemplateType></Properties></CommonTemplate></MetaDataObject>"#,
+            language.split_once("<Language ").unwrap().0
+        );
+        let validate = |configuration: &str, omit_language: bool, duplicate: bool| {
+            let files = [
+                ("Configuration.xml", configuration),
+                ("Languages/English.xml", &language),
+                ("CommonTemplates/Drawing.xml", &drawing),
+            ]
+            .map(|(name, xml)| (source.join(name), Arc::new(xml.as_bytes().to_vec())));
+            let compiler = DescriptorContext::with_closed_files(
+                &source,
+                "2.21",
+                &files,
+                ConfigurationShape::V76,
+            )
+            .unwrap();
+            let mut root = None;
+            let mut descriptors = BTreeMap::new();
+            for entry in compiler.index.objects.values() {
+                let (_, xml) = files.iter().find(|(path, _)| path == &entry.path).unwrap();
+                let descriptor =
+                    compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap();
+                if entry.kind == "Configuration" {
+                    root = Some(parse_row_strict(&descriptor).unwrap());
+                } else if entry.kind != "Language" || !omit_language {
+                    descriptors.insert(entry.uuid.clone(), descriptor);
+                }
+            }
+            let retained = RetainedTemplates::new(Platform83, 80327).unwrap();
+            assert_eq!(retained.layout, GraphicalLayout::Legacy);
+            let mut root = root.unwrap();
+            if duplicate {
+                use ibcmd_restructure::brace::Brace;
+                fn repeat_drawing(node: &mut Brace) -> bool {
+                    let Brace::List(values) = node else {
+                        return false;
+                    };
+                    if let [_, count, child] = values.as_mut_slice()
+                        && child.as_atom() == Some("00000000-0000-0000-0000-000000000022")
+                    {
+                        *count = Brace::num(2);
+                        let repeated = child.clone();
+                        values.push(repeated);
+                        return true;
+                    }
+                    values.iter_mut().any(repeat_drawing)
+                }
+                assert!(repeat_drawing(&mut root));
+            }
+            retained.bind_reimport_root(&root, &descriptors)
+        };
+        let verified = validate(&configuration, false, false).unwrap();
+        assert_eq!(verified.context.version, "2.20");
+        assert_eq!(verified.layout, GraphicalLayout::Through85);
+        assert!(validate(&configuration, true, false).is_err());
+        let invalid = validate(&configuration, false, true)
+            .err()
+            .expect("duplicate Drawing");
+        assert!(format!("{invalid:#}").contains("duplicate retained metadata identity"));
+        let caption = configuration.replace("<Caption/>", "<Caption><v8:item><v8:lang>en</v8:lang><v8:content>Caption</v8:content></v8:item></Caption>");
+        assert!(validate(&caption, false, false).is_err());
+    }
 
     #[test]
     fn graphical_publication_rejects_newer_color_and_font_storage_on_83() {
@@ -335,6 +572,81 @@ mod tests {
             let raw = [&plain[..frames[0].start], altered.as_bytes()].concat();
             refuse(&raw);
         }
+    }
+
+    #[test]
+    fn spreadsheet_publication_binds_revision_one_to_the_short_document_tail() {
+        let plain = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-legacy-cf-v81-envelope/input/mxl_rev1.bin",
+        )).unwrap();
+        let verify = |bytes: &[u8]| {
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::Spreadsheet,
+                "0",
+                &deflate(bytes).unwrap(),
+            )
+        };
+        verify(&plain).unwrap();
+        assert!(mxl::decode_evidenced_mxl(&deflate(&plain).unwrap()).is_err());
+        let text = String::from_utf8(plain).unwrap();
+        for slots in ["},6,9,0,0,0,0,0,1,0,1,", "},0,0,0,0,0,0,1,0,1,0,"] {
+            let changed = text.replace("},0,0,0,0,0,0,0,1,0,1,", slots);
+            assert!(changed != text);
+            verify(changed.as_bytes()).unwrap();
+            let rectangle = changed.replace("{0,-1,-1,-1,-1,", "{3,0,0,3,8,");
+            assert!(rectangle != changed);
+            assert!(
+                verify(rectangle.as_bytes()).is_err(),
+                "lost print fields {slots}"
+            );
+        }
+        let mut accepted = Vec::new();
+        for (from, to) in [
+            ("\x01\0\x01\0", "\x01\0\x06\0"),
+            ("\x01\0\x01\0", "\x01\0\x0c\0"),
+            ("{8,1,1,", "{8,1,6,"),
+            ("{8,1,1,", "{8,1,12,"),
+            ("\"English\"}", "\"English\",0}"),
+            ("\"English\"}", "{0}}"),
+            ("\"ru\",\"ru\"", "0,\"ru\""),
+            ("\"ru\",\"ru\"", "\"ru\",{0}"),
+            ("\"ru\",1,2,", "\"ru\",0,2,"),
+            ("\"ru\",1,2,", "\"ru\",\"1\",2,"),
+            ("\"ru\",1,2,", "\"ru\",1,1,"),
+            (",\"en\",\"English\"", ",0,\"English\""),
+            (",\"en\",\"English\"", ",\"en\",{1}"),
+            ("{0,6,6,", "{0,5,6,"),
+            (r#"{"N",1000}"#, r#"{"S","1000"}"#),
+            ("{0,-1,-1,-1,-1,", "{0,-1,-1,-1,"),
+            ("{0,-1,-1,-1,-1,", "{0,-1,-1,-1,{1},"),
+            ("{0,-1,-1,-1,-1,", "{0,-1,-1,8,-1,"),
+            ("{0,-1,-1,-1,-1,", "{3,0,0,3,8,"),
+            ("{0,-1,-1,-1,-1,", "{4,-1,-1,-1,-1,"),
+            ("{0,-1,-1,-1,-1,", "{3,-1,-1,{1},-1,"),
+            ("{0,-1,-1,-1,-1,", "{0,-1,-1,-1,-1,0,"),
+            ("{0,-1,-1,-1,-1,00000000-", "{0,-1,-1,-1,-1,invalid-"),
+            ("{0,-1,-1,-1,-1,00000000-", "{0,-1,-1,-1,-1,00000001-"),
+            ("},0,0,0,0,0,0,0,1,0,1,", "},0,0,1,0,0,0,0,1,0,1,"),
+            ("},0,0,0,0,0,0,0,1,0,1,", "},0,0,0,1,0,0,0,1,0,1,"),
+            ("},0,0,0,0,0,0,0,1,0,1,", "},0,0,0,0,1,0,0,1,0,1,"),
+            ("},0,0,0,0,0,0,0,1,0,1,", "},0,0,0,0,0,1,0,1,0,1,"),
+            ("},0,0,0,0,0,0,0,1,0,1,", "},0,0,0,0,0,0,-1,1,0,1,"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,0}"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,1,0}"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,0,1}"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,0,0,\"\",0}"),
+        ] {
+            let bad = text.replace(from, to);
+            assert!(bad != text, "absent mutation pattern {from}");
+            if verify(bad.as_bytes()).is_ok() {
+                accepted.push(to);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted malformed values {accepted:?}"
+        );
     }
 
     #[test]

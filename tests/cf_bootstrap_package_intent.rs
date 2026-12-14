@@ -382,7 +382,8 @@ fn generated_ordinary_cf_still_publishes_and_has_the_same_service_inventory() {
 fn success(result: Output) -> Value {
     assert!(
         result.status.success(),
-        "stdout: {}\nstderr: {}",
+        "process exited with {}\nstdout: {}\nstderr: {}",
+        result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr),
     );

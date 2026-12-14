@@ -54,6 +54,15 @@ const LOCALIZED_STRING: &str = "87024738-fc2a-4436-ada1-df79d395c424";
 pub struct Compat(pub u32, pub u32, pub u32);
 
 impl Compat {
+    /// The Version8_1 sentinel is a configuration mode. Both measured
+    /// platform families use a modern Catalog record in that mode.
+    pub fn for_descriptor(self, kind: &str) -> Self {
+        match self {
+            Self(8, 1, 0) if kind == ibcmd_schema::metadata_kind::CATALOG_KIND => Self(8, 3, 27),
+            other => other,
+        }
+    }
+
     /// Shared descriptor revision boundary used by the writer and reader.
     #[doc(hidden)]
     pub fn since_8_5_1(self) -> bool {
@@ -160,15 +169,7 @@ impl<'a> Obj<'a> {
             xml,
             cx,
             props: xml.properties()?,
-            // The Version8_1 sentinel is a configuration mode, not a
-            // descriptor revision. Both 8.3.27 and 8.5.1 store the modern
-            // catalogue layout in corpus-legacy-compat81-configuration.
-            compat: match compatibility(cx) {
-                Compat(8, 1, 0) if xml.kind == ibcmd_schema::metadata_kind::CATALOG_KIND => {
-                    Compat(8, 3, 27)
-                }
-                other => other,
-            },
+            compat: compatibility(cx).for_descriptor(xml.kind),
             full: format!("{}.{}", xml.kind, xml.name),
         })
     }

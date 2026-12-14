@@ -2,6 +2,12 @@
 //! command placements, home-page work-area templates, and platform-owned
 //! client-application panel definitions.
 
+/// Definition tags and supported representation codes in a client layout.
+pub const CUSTOM_PANEL: &str = "1";
+pub const STANDARD_PANEL: &str = "2";
+pub const PANEL_PICTURE: &str = "0";
+pub const PANEL_PICTURE_ON_LEFT_AND_TEXT: &str = "4";
+
 /// The panel definitions the platform owns, in the platform's own order.
 pub const CLIENT_APPLICATION_STANDARD_PANEL_DEFS: [&str; 5] = [
     "b553047f-c9aa-4157-978d-448ecad24248",

@@ -319,8 +319,8 @@ pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
 
 /// Whether platform 8.5 stores the configuration of the XML 2.21 tree at
 /// `root` in the 8.5.1 layout (forms, styles, the `{76,...}` Configuration
-/// tuple) rather than the 8.3.27 one: its `CompatibilityMode` is 8.5 or
-/// later, or one of its managed forms can only be held by the 8.5.1 layout
+/// tuple) rather than the 8.3.27 one: its `CompatibilityMode` is 8.5 or later, it carries the Version8_1 sentinel,
+/// or one of its managed forms can only be held by the 8.5.1 layout
 /// (`form_needs_layout_8_5_1`).
 ///
 /// The layout is the configuration's, not the XML dialect's, and not its
@@ -345,7 +345,7 @@ pub fn tree_stores_layout_8_5_1(root: &std::path::Path) -> bool {
     {
         return *known;
     }
-    let stores = compatibility_at_least_8_5(root) || any_form_needs_layout_8_5_1(root);
+    let stores = configuration_uses_current_layout(root) || any_form_needs_layout_8_5_1(root);
     cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -418,10 +418,9 @@ fn form_needs_layout_8_5_1(head: &str) -> bool {
     !leading.contains("\n\t<WindowOpeningMode>") || !leading.contains("\n\t<Group>")
 }
 
-/// `CompatibilityMode` of the tree's `Configuration.xml` is `Version8_5_x`
-/// or later, or `DontUse` (the platform's own version); `true` when the file
-/// says nothing.
-fn compatibility_at_least_8_5(root: &std::path::Path) -> bool {
+/// Current layout for Version8_5_x and later, DontUse, or the Version8_1
+/// compatibility sentinel. A missing mode defaults to the writer's layout.
+fn configuration_uses_current_layout(root: &std::path::Path) -> bool {
     let Ok(bytes) = std::fs::read(root.join("Configuration.xml")) else {
         return true;
     };
@@ -434,6 +433,11 @@ fn compatibility_at_least_8_5(root: &std::path::Path) -> bool {
         .and_then(|object| object.path(&["Properties", "CompatibilityMode"]))
         .map(|mode| mode.text.trim().to_string())
         .unwrap_or_default();
+    // Version8_1 stores the writer's current root and Form layout. An
+    // ordinary Form has no Ext/Form.xml from which to infer its revision.
+    if mode == ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::LEGACY_CONFIGURATION_MODE {
+        return true;
+    }
     let Some(version) = mode.strip_prefix("Version") else {
         return true;
     };

@@ -172,6 +172,17 @@ pub fn apply_with_structural_build(
     expected_stage: Option<StageIdentity>,
     structural_build: Option<portable::ExistingStructuralBuild>,
 ) -> Result<Report> {
+    apply_with_target(client, options, expected_stage, structural_build, None)
+}
+
+/// Retain the explicitly resolved target for first-application exchange seeds.
+pub fn apply_with_target(
+    client: &PgClient,
+    options: &Options,
+    expected_stage: Option<StageIdentity>,
+    structural_build: Option<portable::ExistingStructuralBuild>,
+    target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+) -> Result<Report> {
     client.with_session(|connection| {
         // Discovery precedes BEGIN. The transaction locks every existing
         // public table before its first SELECT and binds its actual inventory.
@@ -246,8 +257,10 @@ pub fn apply_with_structural_build(
                 }
             }
             (None, portable::plan_change(source, &facts, &clock)?)
-        } else if structural_build.is_some_and(|build| build.profile() == bootstrap.profile) {
-            (None, portable::plan_first_postgres(transaction.snapshot(), bootstrap, &clock)?)
+        } else if structural_build.is_some_and(|build| build.profile() == bootstrap.profile)
+            || portable::exchange_profile(target) == Some(bootstrap.profile) {
+            let nested = structural_build.is_some_and(|build| build.profile() == bootstrap.profile);
+            (None, portable::plan_first_postgres(transaction.snapshot(), bootstrap, &clock, nested)?)
         } else {
             (None, portable::plan_first(transaction.snapshot(), bootstrap, &clock)?)
         };
@@ -258,10 +271,14 @@ pub fn apply_with_structural_build(
             Some(populated::Prepared::prepare(connection,source,&plan,&context.as_ref().context("structural context missing")?.binding(source)?,&discovered,&renderer)?.context("existing PostgreSQL structural publication requires a populated retained Catalog")?)
         }else{None};
         plan.require_source(resumed_source.as_ref().map_or(transaction.snapshot(), |(_,projected,_)| projected))?;
+        ensure!(
+            plan.existing_initial_rows().is_empty() || (!existing && !resume),
+            "PostgreSQL service initial records require a fresh first publication"
+        );
         // Structural publication must observe the persistent catalogs under
         // locks before its first SELECT. This preliminary transaction has
         // made no changes; bind its complete source again after rollback.
-        if resume || !plan.created_tables().is_empty() || prepared.is_some() {
+        if resume || !plan.created_tables().is_empty() || !plan.existing_initial_rows().is_empty() || prepared.is_some() {
             transaction.rollback()?;
             let catalogs = if prepared.is_some() {populated::catalog_lockset()} else if resume { repair::catalog_lockset() } else { catalog::PERSISTENT.to_vec() };
             transaction = LockedSnapshot::begin_with_bound_catalog_lockset(
@@ -299,6 +316,9 @@ pub fn apply_with_structural_build(
         }
         let bound = physical::identifier_bound(transaction.connection())?;
         let renderer = Renderer::new(bound)?;
+        for group in plan.existing_initial_rows() {
+            physical::verify_seed_preimage(transaction.connection(), &preserved, group, &renderer)?;
+        }
         let permutation = enum_order::Permutation::from_plan(transaction.snapshot(), &plan)?;
         let enum_preimage = if let Some(permutation) = &permutation {
             permutation.verify(transaction.connection(), &renderer, false)?;
@@ -359,7 +379,8 @@ pub fn apply_with_structural_build(
             &preserved,
         )? };
         let first_metadata_only = !existing && !resume
-            && plan.created_tables().is_empty() && plan.initial_rows().is_empty();
+            && plan.created_tables().is_empty() && plan.initial_rows().is_empty()
+            && plan.existing_initial_rows().is_empty();
         report.generation = Some(plan.generation().to_string());
         report.created_tables = plan.created_tables().len();
         if let Some(structure)=&mut prepared {
@@ -385,6 +406,9 @@ pub fn apply_with_structural_build(
                 let tag = ddl_tag(&statement)?;
                 physical::command(transaction.connection(), &statement, tag)?;
             }
+        }
+        for group in plan.existing_initial_rows() {
+            physical::insert_initial_records(transaction.connection(), group, &renderer, "")?;
         }
         let (source, connection) = transaction.source_and_connection()?;
         physical::write(connection, source, plan.output())?;
@@ -439,10 +463,16 @@ pub fn apply_with_structural_build(
                 if first_metadata_only {
                     return recovery::first_metadata::seal(connection, recovery, &admitted, &core);
                 }
+                if !plan.existing_initial_rows().is_empty() {
+                    let post = crate::snapshot::postgres::ordinary_public_relation_ids(connection, TransactionStatus::InTransaction)?;
+                    ensure!(admitted.iter().all(|(name,oid)| post.get(name)==Some(oid)), "PostgreSQL service publication replaced a retained relation");
+                }
                 let created = plan
                     .created_tables()
                     .iter()
-                    .map(|t| physical::state(connection, &t.name.to_ascii_lowercase()))
+                    .map(|table| table.name.as_str())
+                    .chain(plan.existing_initial_rows().iter().map(|group| group.table()))
+                    .map(|name| physical::state(connection, &name.to_ascii_lowercase()))
                     .collect::<Result<Vec<_>>>()?;
                 recovery.seal(&created)
             };
@@ -657,7 +687,12 @@ fn verify(
         actual.fingerprint()? == plan.output().fingerprint()?,
         "PostgreSQL publication differs from the complete planned postimage"
     );
-    physical::verify_preserved(connection, preserved)?;
+    physical::verify_seeded_publication(
+        connection,
+        preserved,
+        plan.existing_initial_rows(),
+        renderer,
+    )?;
     ensure!(
         physical::require_core_layout(connection)? == core,
         "PostgreSQL service table definitions changed during publication"

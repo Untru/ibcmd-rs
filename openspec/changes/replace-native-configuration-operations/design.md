@@ -269,3 +269,38 @@ The initial graph has all root owners for ordering explanations, including
 catalogs and documents. Incremental edits retain their existing refusal.
 The historical measurements include additional families and layouts
 outside this change. They are not a new replay of this implementation.
+
+### Initial service descriptors (#1103)
+
+The [measured registry cohort](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-registry-only-families.md)
+isolates the effect of descriptor-only service declarations. HTTPService,
+WebService, SessionParameter and XDTOPackage use the existing static owner
+path. It reconstructs the complete descriptor against the staged root and
+rejects children, generated types and auxiliary bodies. Data separation
+still requires a separate physical lifecycle and fails before publication.
+
+The [standalone and composed manager controls](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-generated-type-cache-families.md)
+place WSReference and SettingsStorage before DefinedType in TypeIndex.
+Only definitions participate in type dependencies. A standalone settings
+storage reserves the global constants name while a WS reference leaves
+the counter unchanged.
+
+The [integration triplets](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-multi-services-register-presentations-shared-20261203.md)
+and [bot queues](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-bot-queues-20261203.md)
+follow root order within each family. Both use the same numbered system
+relation layout. The table phase follows catalog and document members.
+The manager index uses the independent hash iteration order.
+
+The configuration module group owns the client interface row. The
+[stored interface reader](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/crates/ibcmd-compiler-families/src/compiler/bodies/interface_assets/read.rs)
+checks the entire nested layout. The shared panel vocabulary additionally
+distinguishes standard definitions from custom ones, because the exporter
+omits unknown definitions claiming standard status. Publication retains
+the original bytes.
+
+The [WebSocket lifecycle](https://github.com/Untru/ibcmd-rs/commit/cdbf05fa7e3953873859fa92c619d4e6cc4668e9)
+uses an existing system table. The planner separates its initial records
+from new tables. Only the measured nullable user name admits a typed empty
+string. The adapters check the empty preimage and bind the inserted rows
+under the same transaction or private File generation. Recovery evidence
+distinguishes the mutation from a metadata-only first publication.

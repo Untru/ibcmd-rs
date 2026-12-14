@@ -6,6 +6,9 @@
 /// Root-owned form family; its members have no subordinate form owner.
 pub const COMMON_FORM_KIND: &str = "CommonForm";
 
+/// DefaultLanguage reference within the Configuration properties tuple.
+pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
+
 const CHILD_XML_ORDER: &[&str] = &[
     "Language",
     "Subsystem",

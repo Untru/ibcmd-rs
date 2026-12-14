@@ -434,6 +434,26 @@ impl IndexEntry {
     }
 }
 
+mod account_chart;
+pub use account_chart::{account_chart_entry, legacy_account_chart_entry};
+pub use ibcmd_schema::account_chart as account_chart_layout;
+mod accounting_register;
+pub use accounting_register::{
+    AccountingRelations, accounting_option_entry, accounting_register_entries,
+};
+pub use ibcmd_schema::accounting_register as accounting_register_layout;
+mod calculation_chart;
+pub use calculation_chart::{calculation_chart_entries, calculation_register_entry};
+pub use ibcmd_schema::calculation_chart as calculation_layout;
+mod characteristic_chart;
+pub use characteristic_chart::characteristic_chart_entry;
+pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
+mod document_journal;
+pub use document_journal::document_journal_entry;
+pub use ibcmd_schema::document_journal as document_journal_layout;
+mod sequence;
+pub use ibcmd_schema::sequence as sequence_layout;
+pub use sequence::sequence_entries;
 mod accumulation;
 mod information_register;
 pub use accumulation::{
@@ -441,6 +461,9 @@ pub use accumulation::{
     accumulation_register_entries,
 };
 pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
+pub use ibcmd_schema::business_task as business_task_layout;
+mod business_task;
+pub use business_task::*;
 pub use ibcmd_schema::common_attribute as common_attribute_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
 pub use ibcmd_schema::metadata_child_storage_facts;
@@ -909,6 +932,56 @@ fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&st
 
 pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::external_data_source_children as external_data_source_child_layout;
+pub use ibcmd_schema::service_relations;
+
+/// Empty numbered system relation for a declared integration service or bot.
+pub fn service_relation_entry(layout: &service_relations::Relation, number: u64) -> Result<Brace> {
+    ensure!(
+        number > 0 && number <= i64::MAX as u64,
+        "service DBNames number outside native range"
+    );
+    let fields = layout
+        .fields
+        .iter()
+        .map(|(name, tag, length, precision, nullable)| {
+            FieldEntry::new(
+                name,
+                *nullable,
+                vec![TypeEntry::new(tag, *length, *precision, "", 0)],
+            )
+            .to_brace()
+        });
+    let indexes = layout
+        .indexes
+        .iter()
+        .map(|(name, unique, clustered, fields)| {
+            declared_index_brace(name, *unique, *clustered, fields)
+        });
+    Ok(brace_list![
+        Brace::str(format!("{}{number}", layout.kind)),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(layout.fields.len()))
+                .chain(fields)
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        Brace::List(
+            std::iter::once(Brace::atom(layout.indexes.len()))
+                .chain(indexes)
+                .collect()
+        ),
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
 
 /// Native empty global relation. No existing connection state is interpreted.
 pub fn external_data_source_parameters_entry(number: u64) -> Result<Brace> {
@@ -984,8 +1057,20 @@ pub fn enum_main_entry(number: u64) -> Result<Brace> {
 
 /// Native main table of the measured empty ExchangePlan without shared fields.
 pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
+    node_main_entry_with_shape(number, 9, 25, true)
+}
+
+pub fn node_main_entry_with_shape(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+    code_variable: bool,
+) -> Result<Brace> {
     if number == 0 || number > i64::MAX as u64 {
         bail!("exchange plan DBNames number is outside the native range");
+    }
+    if !(1..=36).contains(&code_length) || !(1..=250).contains(&description_length) {
+        bail!("unmeasured exchange plan code or description length");
     }
     let table = format!("Node{number}");
     let field = |name, tag, width| {
@@ -1003,8 +1088,16 @@ pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
             id.to_brace(),
             field("Version", "V", 0),
             field("Marked", "L", 0),
-            field("Code", "S", variable_width(9)),
-            field("Description", "S", variable_width(25)),
+            field(
+                "Code",
+                "S",
+                if code_variable {
+                    variable_width(code_length)
+                } else {
+                    u64::from(code_length)
+                }
+            ),
+            field("Description", "S", variable_width(description_length)),
             field("SentNo", "N", 10),
             field("ReceivedNo", "N", 10),
             field("PredefinedID", "B", 16),
@@ -1016,6 +1109,103 @@ pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
             index_brace("PredefinedID", false, &["PredefinedID"]),
             index_brace("Code", true, &["Code", "ID"]),
             index_brace("Descr", true, &["Description", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// Attach declared indexes to a validated schema without changing its properties.
+pub fn append_declared_indexes(table: &mut Brace, declarations: Vec<Brace>) -> Result<()> {
+    let view = TableView::new(table)?;
+    let fields = view
+        .fields()?
+        .into_iter()
+        .map(|field| field.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut names = view
+        .indexes()?
+        .into_iter()
+        .map(|index| index.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    for declaration in &declarations {
+        let index = IndexEntry::parse(declaration)?;
+        if index.fields.is_empty()
+            || !index.fields.iter().all(|field| fields.contains(field))
+            || !names.insert(index.name)
+        {
+            bail!("invalid or duplicate generated declared index");
+        }
+    }
+    let indexes = table
+        .as_list_mut()
+        .and_then(|items| items.get_mut(metadata_child_storage_facts::TABLE_INDEX_LIST))
+        .and_then(Brace::as_list_mut)
+        .context("table index list missing")?;
+    indexes.extend(declarations);
+    let count = indexes
+        .len()
+        .checked_sub(1)
+        .context("table index count missing")?;
+    *indexes.first_mut().context("table index count missing")? = Brace::atom(count);
+    TableView::new(table)?;
+    Ok(())
+}
+
+/// One configuration change register shared by the distributed plans.
+pub fn configuration_change_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("configuration change register number is outside the native range");
+    }
+    let field = |name, nullable, tag, width, reference, mode| {
+        FieldEntry::new(
+            name,
+            nullable,
+            vec![TypeEntry::new(tag, width, 0, reference, mode)],
+        )
+        .to_brace()
+    };
+    let extension = brace_list![
+        Brace::str("ExtProps"),
+        Brace::str("I"),
+        Brace::num(0),
+        Brace::str("ConfigChngR"),
+        brace_list![
+            Brace::num(1),
+            field("FileName", false, "S", 0x8000_0080, "", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ];
+    Ok(brace_list![
+        Brace::str("ConfigChngR"),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(4),
+            field("Node", false, "R", 0, "", 4),
+            field("MessageNo", true, "N", 10, "", 0),
+            field("MDObjID", false, "B", 16, "", 0),
+            field("ID", false, "R", 0, "ConfigChngR", 2)
+        ],
+        brace_list![Brace::num(1), extension],
+        brace_list![
+            Brace::num(2),
+            index_brace("ByNodeMsg", true, &["Node", "MessageNo", "MDObjID"]),
+            index_brace("ByDataKey", true, &["MDObjID", "Node"])
         ],
         Brace::num(1),
         Brace::str("R"),

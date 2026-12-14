@@ -13,6 +13,8 @@ mod dialect;
 pub mod edits;
 pub mod extension_root;
 mod form_choice_parameters;
+mod help_html_entities;
+pub mod help_search_text;
 pub mod import_forms;
 pub mod import_synonyms;
 pub mod metadata;

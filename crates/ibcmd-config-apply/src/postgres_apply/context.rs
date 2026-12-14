@@ -237,7 +237,7 @@ impl<'a> PhysicalContext<'a> {
         connection: &mut PgConnection,
         source: &ConfigurationSnapshot,
     ) -> Result<ChangeContext> {
-        let mut work = portable::registration_work(source)?;
+        let mut work = portable::node_transition_required(source)?;
         for role in ["_configchngr", "_configchngr_extprops"] {
             ensure!(
                 !self

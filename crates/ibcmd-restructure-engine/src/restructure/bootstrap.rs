@@ -4,15 +4,24 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod account_charts;
+mod accounting_registers;
 mod accumulation_registers;
 mod additional_indexes;
+mod business_task;
+mod calculation_charts;
+mod calculation_registers;
+mod characteristic_charts;
 mod command_groups;
 mod common_commands;
 mod constants;
 mod declared_separation;
+mod document_journals;
 mod enumerations;
 mod exchange_plan;
 mod existing_enum_order;
+mod filter_criteria;
+mod sequences;
 pub use existing_enum_order::{
     EnumOrderProjection, EnumOrderRequest, EnumOrderTransition, EnumOrdinals, EnumValueChange,
     project_existing_enum_order,
@@ -31,9 +40,11 @@ mod resources;
 mod roles;
 mod scheduled_jobs;
 mod seeds;
+mod service_tables;
 mod subscriptions;
 mod subsystems;
 mod type_dependencies;
+mod websocket_clients;
 
 pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecycle};
 
@@ -42,13 +53,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetCodec, SourceAssetRegistry, SourceAssetRole,
+};
 use ibcmd_metadata_model::metadata_model::{
-    brace::NIL_UUID,
+    bodies_flowchart::GraphicalLayout,
+    brace::{Brace, NIL_UUID},
     common::Header,
     export::{ExportContext, NameIndex, decode_object, object_names, write_document},
     objects::parts::Compat,
-    root::export::{configuration_section_ids, configuration_service_facts},
+    root::export::{configuration_section_ids, configuration_service_facts, stored_shape},
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
@@ -78,6 +92,19 @@ pub enum BootstrapProfile {
 }
 
 impl BootstrapProfile {
+    /// Both combined writer sets carry this additional language inventory.
+    /// The single-language datasets use the same compatibility boundary.
+    const SQL_SERVER_EXCHANGE_LANGUAGES: [&'static str; 2] = ["en", "ru"];
+
+    fn supports_sql_server_exchange(self, compatibility: u32, codes: &BTreeSet<String>) -> bool {
+        compatibility == self.version_and_newest().1
+            && (codes.len() == 1
+                || codes
+                    .iter()
+                    .map(String::as_str)
+                    .eq(Self::SQL_SERVER_EXCHANGE_LANGUAGES))
+    }
+
     fn version_and_newest(self) -> (&'static str, u32) {
         match self {
             Self::Platform83 => ("2.20", 80327),
@@ -91,11 +118,16 @@ impl BootstrapProfile {
             compatibility <= newest,
             "configuration compatibility {compatibility} is newer than selected platform {newest}"
         );
-        let compat = Compat(
-            compatibility / 10000,
-            (compatibility / 100) % 100,
-            compatibility % 100,
-        );
+        let compat =
+            if compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED {
+                Compat(8, 1, 0)
+            } else {
+                Compat(
+                    compatibility / 10000,
+                    (compatibility / 100) % 100,
+                    compatibility % 100,
+                )
+            };
         Ok(ExportContext {
             names: NameIndex::default(),
             version: version.into(),
@@ -104,22 +136,104 @@ impl BootstrapProfile {
     }
 }
 
-fn retained_template(
-    profile: BootstrapProfile,
-    compatibility: u32,
-    owner: &str,
-    descriptor: &[u8],
-) -> Result<resources::Body> {
-    let (header, body) = resources::decode(
-        COMMON_TEMPLATE_KIND,
-        descriptor,
-        &profile.context(compatibility)?,
-    )?;
-    ensure!(
-        header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
-        "retained CommonTemplate descriptor identity differs"
-    );
-    Ok(body)
+fn supported_descriptor_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        LANGUAGE_KIND
+            | COMMON_MODULE_KIND
+            | CATALOG_KIND
+            | DOCUMENT_KIND
+            | ENUM_KIND
+            | COMMON_PICTURE_KIND
+            | COMMON_TEMPLATE_KIND
+    ) || registry_only::admitted(kind)
+        || kind == exchange_plan::KIND
+}
+
+/// A retained copy uses the target XML dialect for its descriptor. A
+/// verified compatible V76 root can independently bind the physical body.
+pub struct RetainedTemplates {
+    context: ExportContext,
+    layout: GraphicalLayout,
+}
+
+impl RetainedTemplates {
+    pub fn new(profile: BootstrapProfile, compatibility: u32) -> Result<Self> {
+        let context = profile.context(compatibility)?;
+        Ok(Self {
+            layout: GraphicalLayout::for_target(&context),
+            context,
+        })
+    }
+
+    /// Only for an identical reimport with an unchanged root descriptor.
+    /// Re-establish the same root projection as initial publication before
+    /// accepting a retained 8.5 graphical schema on the 8.3.27 target.
+    pub fn bind_reimport_root(
+        mut self,
+        root: &Brace,
+        descriptors: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        let facts = configuration_service_facts(root)?;
+        let writer =
+            registry_only::descriptor_writer(&self.context, stored_shape(root)?, &facts.children);
+        if writer == self.context.version {
+            return Ok(self);
+        }
+        ensure!(
+            facts.compatibility == BootstrapProfile::Platform83.version_and_newest().1
+                && writer == BootstrapProfile::Platform85.version_and_newest().0,
+            "unverified retained template writer"
+        );
+        self.context
+            .names
+            .add(&object_names("Configuration", root)?);
+        let mut identities = BTreeSet::from([
+            wire_uuid(&facts.uuid)?,
+            wire_uuid(&facts.module_group_uuid)?,
+        ]);
+        for section in configuration_section_ids(root)? {
+            identities.insert(wire_uuid(&section)?);
+        }
+        for (kind, ids) in &facts.children {
+            for id in ids {
+                ensure!(
+                    identities.insert(wire_uuid(id)?),
+                    "duplicate retained metadata identity"
+                );
+                let descriptor = descriptors.get(id).context("missing retained descriptor")?;
+                let names = object_names(kind, &parse_row_strict(descriptor)?)?;
+                ensure!(names.uuid == *id, "retained descriptor identity differs");
+                self.context.names.add(&names);
+            }
+        }
+        self.context.names.validate_unique_logical_names()?;
+        decode_object("Configuration", root, &self.context)
+            .context("invalid retained configuration projection")?;
+        self.layout = GraphicalLayout::Through85;
+        Ok(self)
+    }
+
+    fn decode(&self, owner: &str, descriptor: &[u8]) -> Result<resources::Body> {
+        let (header, body) =
+            resources::decode(COMMON_TEMPLATE_KIND, descriptor, &self.context, self.layout)?;
+        ensure!(
+            header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
+            "retained CommonTemplate descriptor identity differs"
+        );
+        Ok(body)
+    }
+
+    pub fn validate_copy(
+        &self,
+        owner: &str,
+        descriptor: &[u8],
+        suffix: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let body = self.decode(owner, descriptor)?;
+        resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+    }
 }
 
 /// A byte-identical complete reimport still requires typed validation.
@@ -133,8 +247,7 @@ pub fn validate_retained_template_copy(
     suffix: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let body = retained_template(profile, compatibility, owner, descriptor)?;
-    resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+    RetainedTemplates::new(profile, compatibility)?.validate_copy(owner, descriptor, suffix, bytes)
 }
 
 /// The shared measured decoder for an already retained ordinary scalar
@@ -146,7 +259,7 @@ pub fn retained_scalar_template_kind(
     owner: &str,
     descriptor: &[u8],
 ) -> Result<protocol::ScalarTemplateKind> {
-    let body = retained_template(profile, compatibility, owner, descriptor)?;
+    let body = RetainedTemplates::new(profile, compatibility)?.decode(owner, descriptor)?;
     let resources::Body::Template(kind) = body else {
         bail!("retained descriptor is not a scalar template");
     };
@@ -217,10 +330,13 @@ pub struct BootstrapPlan {
     pub created_tables: Vec<PhysicalTable>,
     /// Configuration-generated typed records for the exact created tables.
     pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
-    /// Declared module assets whose bytes the apply moves unchanged. They
-    /// do not contribute schema or service-cache entries. This includes
-    /// protected modules; this planner does not rewrite their payloads.
+    /// Empty preimage required. These core tables are never created or replaced.
+    pub existing_initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
+    /// Declared assets whose bytes the apply moves unchanged, including
+    /// protected modules and Help bodies used to build service indexes.
     pub asset_rows: Vec<String>,
+    /// Limits of derived services for the backend publication report.
+    pub warnings: Vec<String>,
     /// Platform-specific identity/licensing housekeeping is preserved. It
     /// is not configuration metadata and must never be copied from an oracle.
     pub preserved_platform_state: Vec<&'static str>,
@@ -256,6 +372,24 @@ pub fn plan_postgres_first(
     options: &BootstrapOptions,
 ) -> Result<BootstrapPlan> {
     plan_with(input, options, NestedExternalSources::Initial, None)
+}
+
+pub use exchange_plan::{DISTRIBUTED_REGISTER_KIND, Seed as ExchangeSeed};
+
+/// First publication with an exact exchange-capable target. The structural
+/// build controls the independent nested external-source contract.
+pub fn plan_with_exchange(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    seed: ExchangeSeed,
+    nested_sources: bool,
+) -> Result<BootstrapPlan> {
+    let scope = if nested_sources {
+        NestedExternalSources::Initial
+    } else {
+        NestedExternalSources::Disabled
+    };
+    plan_with(input, options, scope, Some(seed))
 }
 
 /// First File publication with the measured exchange seed and nested source layouts.
@@ -321,7 +455,7 @@ fn plan_with(
     );
     let staged = normalized("ConfigSave", &input.staged_rows)?;
     let params = normalized("Params", &input.params)?;
-    let files = normalized("Files", &input.files)?;
+    let existing_files = normalized("Files", &input.files)?;
     let schema = DbSchema::parse_strict(&input.schema)?;
     let schema_names = validate_schema_census(&schema)?;
     let names = DbNames::parse_strict(
@@ -357,11 +491,11 @@ fn plan_with(
         "bootstrap found existing service information or extensions"
     );
     ensure!(
-        !files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
+        !existing_files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
         "bootstrap found an existing mobile generation"
     );
     ensure!(
-        !files
+        !existing_files
             .keys()
             .any(|name| external_sources::is_registry_file(name)),
         "bootstrap found an existing external source registry"
@@ -431,6 +565,15 @@ fn plan_with(
             root_facts.compatibility,
             options.profile
         );
+        // A build-bound first publication can compose empty EDS owners with
+        // the families verified below. An exchange seed also binds the target
+        // on builds without nested-source support. Retained reconstruction
+        // and the generic planner still require the original narrow cohort.
+        let fresh_target = match external_source_scope {
+            NestedExternalSources::Initial => true,
+            NestedExternalSources::Disabled => exchange_seed.is_some(),
+            NestedExternalSources::RetainedRecovery => false,
+        };
         let measured_cohort = root_facts.children.iter().all(|(kind, objects)| {
             objects.is_empty()
                 || matches!(
@@ -443,7 +586,7 @@ fn plan_with(
                 )
         });
         ensure!(
-            measured_cohort,
+            fresh_target || measured_cohort,
             "external source first publication has an unmeasured metadata cohort"
         );
         ensure!(
@@ -461,18 +604,19 @@ fn plan_with(
             .iter()
             .any(|(kind, objects)| kind == exchange_plan::KIND && !objects.is_empty())
     {
-        let mut declared = root_facts
-            .children
-            .iter()
-            .filter(|(_, objects)| !objects.is_empty());
+        // Bind codes to the staged descriptors, regardless of names or declaration order.
+        let codes = help_search_language_codes(&root_facts, options.profile, |id| {
+            staged
+                .get(id)
+                .copied()
+                .cloned()
+                .context("missing ExchangePlan language descriptor")
+        })?;
         ensure!(
-            declared.clone().count() == 2
-                && declared.all(|(kind, objects)| {
-                    matches!(kind.as_str(), LANGUAGE_KIND | exchange_plan::KIND)
-                        && objects.len() == 1
-                })
-                && root_facts.compatibility == options.profile.version_and_newest().1,
-            "first SQL Server ExchangePlan requires the measured standalone cohort and compatibility"
+            options
+                .profile
+                .supports_sql_server_exchange(root_facts.compatibility, &codes),
+            "first SQL Server ExchangePlan requires a measured language set and compatibility"
         );
     }
     let declared = declared_separation::inspect(&root_facts, &staged)?;
@@ -489,20 +633,15 @@ fn plan_with(
         identities.insert(wire_uuid(&section)?);
     }
     let mut owned_forms = owned_forms::InitialOwnedForms::default();
+    let mut physical_commands = command_groups::PhysicalCommands::default();
+    let mut has_commands = false;
+    let legacy =
+        root_facts.compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED;
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
-        let supported_kind = matches!(
-            kind.as_str(),
-            LANGUAGE_KIND
-                | COMMON_MODULE_KIND
-                | CATALOG_KIND
-                | DOCUMENT_KIND
-                | ENUM_KIND
-                | COMMON_PICTURE_KIND
-                | COMMON_TEMPLATE_KIND
-        ) || registry_only::admitted(kind)
-            || kind == exchange_plan::KIND && exchange_seed.is_some();
+        let supported_kind = supported_descriptor_kind(kind)
+            && (kind != exchange_plan::KIND || exchange_seed.is_some());
         ensure!(
             supported_kind,
             "first-application schema/service generation for {kind} is not implemented"
@@ -514,10 +653,6 @@ fn plan_with(
             let row = inflate_complete_row(blob)?;
             let tree = parse_row_strict(&row)?;
             if kind == exchange_plan::KIND {
-                ensure!(
-                    objects.len() == 1,
-                    "only one initial empty ExchangePlan is measured"
-                );
                 let this_node = exchange_plan::validate_wire(&tree)?;
                 ensure!(
                     identities.insert(this_node),
@@ -539,26 +674,40 @@ fn plan_with(
                 "duplicate qualified metadata name {}",
                 names.full_name
             );
-            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
+            let forms = if kind == document_journals::KIND {
+                ibcmd_metadata_model::metadata_model::registers::journal_initial_forms(&tree)?
+            } else if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+                || nonpersistent::admitted(kind)
+                || business_task::admitted(kind)
+            {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;
-                if let Some(forms) =
-                    layout.initial_members_and_forms(&tree, context.compat >= Compat(8, 3, 27))?
-                {
-                    for id in &forms.ids {
-                        ensure!(
-                            identities.insert(wire_uuid(id)?),
-                            "owned Form has more than one metadata owner"
-                        );
-                    }
-                    owned_forms.bind_owner(
-                        object,
-                        &names.full_name,
-                        forms,
-                        &staged,
-                        &mut context,
-                    )?;
+                let modern = context.compat.for_descriptor(kind) >= Compat(8, 3, 27);
+                if command_groups::physical_owner(kind) {
+                    layout.initial_reference_forms(&tree, modern)?
+                } else {
+                    layout.initial_members_and_forms(&tree, modern)?
                 }
+            } else {
+                None
+            };
+            if let Some(forms) = forms {
+                for id in &forms.ids {
+                    ensure!(
+                        identities.insert(wire_uuid(id)?),
+                        "owned Form has more than one metadata owner"
+                    );
+                }
+                owned_forms.bind_owner(
+                    object,
+                    &names.full_name,
+                    forms,
+                    legacy && kind == CATALOG_KIND,
+                    &staged,
+                    &mut context,
+                )?;
+            }
+            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
                 let members = Members::parse(kind, &tree)?;
                 // Independent schema-backed names and cache-model readers
                 // must describe exactly the same inline ownership graph.
@@ -578,6 +727,23 @@ fn plan_with(
                             attribute.uuid.clone(),
                         ));
                     }
+                }
+                let (_, commands) = ibcmd_restructure::descriptor::layout(kind)
+                    .context("missing reference descriptor layout")?
+                    .owner_commands(&tree)?;
+                if !commands.is_empty() {
+                    has_commands = true;
+                    let prefix = format!("{}.{}.", names.full_name, protocol::COMMAND_KIND);
+                    let before = declared.len();
+                    for (name, id) in &names.children {
+                        if name.starts_with(&prefix) {
+                            declared.push((name.clone(), wire_uuid(id)?.to_string()));
+                        }
+                    }
+                    ensure!(
+                        declared.len() - before == commands.len(),
+                        "command ownership census differs"
+                    );
                 }
                 let mut indexed = names.children.clone();
                 for (_, id) in &mut indexed {
@@ -634,8 +800,13 @@ fn plan_with(
                         "duplicate qualified metadata name {name}"
                     );
                 }
-            } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
-                // The closed register decoder independently verifies the exact
+            } else if kind == information_registers::KIND
+                || kind == accumulation_registers::KIND
+                || business_task::admitted(kind)
+                || kind == accounting_registers::KIND
+                || kind == sequences::KIND
+            {
+                // The closed family decoder independently verifies the exact
                 // member census; bind every member in the global identity graph.
                 for (name, id) in &names.children {
                     ensure!(
@@ -736,13 +907,23 @@ fn plan_with(
         flags: (u8::from(root_facts.include_help_in_contents), 0),
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
-    let mut registry_only_headers = registry_only::verify(
+    let registry_only::VerifiedGraph {
+        headers: mut registry_only_headers,
+        graphical_layout,
+    } = registry_only::verify(
         &root,
         &root_facts.children,
         &staged,
         &staged_external_graphs,
         &context,
         &owned_forms,
+        has_commands.then_some(&mut physical_commands),
+    )?;
+    let existing_initial_rows = websocket_clients::records(
+        &root_facts.children,
+        &staged,
+        &schema,
+        options.mobile_generation,
     )?;
     let mut generated_owners = Vec::new();
     let mut external_owners = Vec::new();
@@ -752,9 +933,18 @@ fn plan_with(
     let mut physical_objects = Vec::new();
     let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
-    let mut exchange_plan = None;
+    let mut exchange_plans = Vec::new();
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
+    let mut account_charts = Vec::new();
+    let mut calculation_registers = Vec::new();
+    let mut accounting_registers = Vec::new();
+    let mut filters = Vec::new();
+    let mut sequences = Vec::new();
+    let mut journals = Vec::new();
+    let mut characteristic_charts = Vec::new();
+    let mut calculation_charts = Vec::new();
+    let mut business_task_owners = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
     let mut plain_owners = Vec::new();
@@ -792,7 +982,8 @@ fn plan_with(
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
                 COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
-                    let (header, body) = resources::decode(&kind, blob, &context)?;
+                    let (header, body) =
+                        resources::decode(&kind, blob, &context, graphical_layout)?;
                     ensure!(
                         common_resources.insert(object.clone(), body).is_none(),
                         "duplicate common resource owner"
@@ -842,14 +1033,13 @@ fn plan_with(
                     }
                     if let Some(owner) = verified.plain_owner {
                         ensure!(owner.facts.uuid == object, "plain owner identity differs");
-                        records.push(
-                            crate::restructure::caches::registry::initial_empty_object_record(
-                                &mut classes,
-                                kind,
-                                &owner.facts,
-                                &uuid,
-                            )?,
-                        );
+                        records.push(crate::restructure::caches::registry::initial_object_header(
+                            &mut classes,
+                            kind,
+                            &owner.facts,
+                            &uuid,
+                        )?);
+                        records.extend(owned_forms.records(&object, &mut classes)?);
                         plain_owners.push(owner);
                         continue;
                     }
@@ -898,6 +1088,84 @@ fn plan_with(
                         accumulation_registers.push(register);
                         continue;
                     }
+                    if let Some(item) = verified.journal {
+                        ensure!(
+                            item.header.uuid == object,
+                            "journal identity differs from staged owner"
+                        );
+                        records.push(item.record(&mut classes, &uuid)?);
+                        records.extend(owned_forms.records(&object, &mut classes)?);
+                        journals.push(item);
+                        continue;
+                    }
+                    if let Some(item) = verified.sequence {
+                        ensure!(
+                            item.header.uuid == object,
+                            "sequence identity differs from staged owner"
+                        );
+                        records.extend(item.records(&mut classes, &uuid)?);
+                        sequences.push(item);
+                        continue;
+                    }
+                    if let Some(filter) = verified.filter {
+                        flags.1 = u8::from(filter.use_standard_commands);
+                        filters.push(filter);
+                    }
+                    if let Some(item) = verified.accounting_register {
+                        ensure!(
+                            item.header.uuid == object,
+                            "accounting_register identity differs from staged owner"
+                        );
+                        records.extend(item.records(&mut classes, &uuid)?);
+                        accounting_registers.push(item);
+                        continue;
+                    }
+                    if let Some(item) = verified.calculation_register {
+                        ensure!(
+                            item.header.uuid == object,
+                            "calculation_register identity differs from staged owner"
+                        );
+                        records.push(item.record(&mut classes, &uuid)?);
+                        calculation_registers.push(item);
+                        continue;
+                    }
+                    if let Some(chart) = verified.account_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "account chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        account_charts.push(chart);
+                        continue;
+                    }
+                    if let Some(chart) = verified.characteristic_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "characteristic chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        characteristic_charts.push(chart);
+                        continue;
+                    }
+                    if let Some(chart) = verified.calculation_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "calculation chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        calculation_charts.push(chart);
+                        continue;
+                    }
+                    if let Some(owner) = verified.business_task {
+                        ensure!(
+                            owner.header.uuid == object,
+                            "process/task identity differs from staged owner"
+                        );
+                        records.extend(owner.records(&mut classes, &uuid)?);
+                        records.extend(owned_forms.records(&object, &mut classes)?);
+                        business_task_owners.push(owner);
+                        continue;
+                    }
                     verified.header
                 }
                 exchange_plan::KIND => {
@@ -906,15 +1174,13 @@ fn plan_with(
                         exchange.facts.uuid == object,
                         "ExchangePlan identity differs from staged row"
                     );
-                    records.push(
-                        crate::restructure::caches::registry::initial_empty_object_record(
-                            &mut classes,
-                            &kind,
-                            &exchange.facts,
-                            &uuid,
-                        )?,
-                    );
-                    exchange_plan = Some(exchange);
+                    records.push(crate::restructure::caches::registry::initial_object_header(
+                        &mut classes,
+                        &kind,
+                        &exchange.facts,
+                        &uuid,
+                    )?);
+                    exchange_plans.push(exchange);
                     continue;
                 }
                 ENUM_KIND => {
@@ -947,6 +1213,7 @@ fn plan_with(
                     );
                     let mut members = Members::parse(&kind, &tree)?;
                     owned_forms.account_for_physical(&object, &mut members)?;
+                    physical_commands.account_for_physical(&kind, &object, &tree, &mut members)?;
                     ensure!(
                         members.others.is_empty(),
                         "nested assets are outside the ordinary first-configuration scope"
@@ -959,6 +1226,18 @@ fn plan_with(
                         &uuid,
                     )?);
                     records.extend(owned_forms.records(&object, &mut classes)?);
+                    for command in physical_commands.commands(&object) {
+                        ensure!(
+                            kinds
+                                .insert(
+                                    command.header.uuid.clone(),
+                                    protocol::COMMAND_KIND.to_owned()
+                                )
+                                .is_none(),
+                            "physical command has a competing owner"
+                        );
+                    }
+                    records.extend(physical_commands.records(&object, &mut classes)?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -991,12 +1270,21 @@ fn plan_with(
         registry_only_headers.is_empty(),
         "unused verified registry-only descriptor"
     );
+    business_task::validate_reserved(&business_task_owners, &identities, &classes, &context)?;
     let managed_forms: BTreeSet<_> = common_forms
         .iter()
         .filter(|form| form.is_managed)
         .map(|form| form.header.uuid.as_str())
         .collect();
+    let legacy_account_rowversion = account_charts::bind_legacy(
+        &mut account_charts,
+        root_facts.compatibility,
+        &mut identities,
+        exchange_seed,
+        external_source_scope != NestedExternalSources::Disabled,
+    )?;
     let mut asset_rows = Vec::new();
+    let mut help_assets = BTreeSet::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
             ensure!(
@@ -1051,6 +1339,37 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if route.role() == SourceAssetRole::Help
+                && route.codec() == SourceAssetCodec::Help
+                && matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+            {
+                // The search planner validates the entire body, including
+                // attachments, and accounts for every declared Help asset.
+                help_assets.insert(name.clone());
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if route.role() == SourceAssetRole::Flowchart && business_task::admitted(kind) {
+                ensure!(
+                    business_task_owners
+                        .iter()
+                        .any(|item| item.header.uuid == owner && item.has_flowchart()),
+                    "unvalidated business process flowchart asset"
+                );
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if route.role() == SourceAssetRole::ClientApplicationInterface {
+                ensure!(
+                    owner == root_facts.module_group_uuid,
+                    "client interface has a foreign owner"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                ibcmd_compiler_families::compiler::bodies::interface_assets::parse_client_application_interface_plaintext(&plain)
+                    .with_context(|| format!("invalid client interface {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == protocol::FORM_KIND {
                 // Every declared descriptor and required body passed the closed
                 // graph verifier. Only the measured body route can be retained.
@@ -1068,6 +1387,18 @@ fn plan_with(
                 );
                 forms::validate_body(staged[name], &context)
                     .with_context(|| format!("invalid form bundle {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == account_charts::KIND && route.role() == SourceAssetRole::Predefined {
+                // The value tree was proved against its chart and bound to
+                // the backend-specific initial row before retaining the asset.
+                ensure!(
+                    account_charts
+                        .iter()
+                        .any(|c| c.facts.uuid == owner && c.has_predefined()),
+                    "unbound predefined account asset"
+                );
                 asset_rows.push(name.clone());
                 continue;
             }
@@ -1094,8 +1425,9 @@ fn plan_with(
                     | SourceAssetRole::ExternalConnectionModule
                     | SourceAssetRole::ManagedApplicationModule
                     | SourceAssetRole::SessionModule
-            ) || kind == COMMON_COMMAND_KIND
-                && route.role() == SourceAssetRole::CommandModule;
+            ) || (route.role() == SourceAssetRole::CommandModule
+                && (kind == COMMON_COMMAND_KIND
+                    || (kind == protocol::COMMAND_KIND && physical_commands.contains(owner))));
             ensure!(
                 admitted,
                 "first-application service generation for asset {name} ({:?}) is not implemented",
@@ -1118,9 +1450,16 @@ fn plan_with(
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
-    let owned_commands: Vec<_> = information_registers
+    // Catalogs and Documents precede InformationRegisters in the root's
+    // traversal. Preserve that order when joining their verified commands.
+    let owned_commands: Vec<_> = physical_objects
         .iter()
-        .flat_map(|register| &register.commands)
+        .flat_map(|(_, facts, _)| physical_commands.commands(&facts.uuid))
+        .chain(
+            information_registers
+                .iter()
+                .flat_map(|register| &register.commands),
+        )
         .collect();
     let command_group_help = command_groups::add(
         &mut service,
@@ -1169,19 +1508,36 @@ fn plan_with(
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
-            exchange_plan: exchange_plan.as_ref().zip(exchange_seed),
+            exchange_plans: &exchange_plans,
+            exchange_seed,
             scheduled_jobs: &scheduled_jobs,
             publication_identity: wire_uuid(&staged_versions.generation)?,
             constants: &constants,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
+            legacy_catalog: legacy,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            account_charts: &account_charts,
+            legacy_account_rowversion,
+            calculation_registers: &calculation_registers,
+            accounting_registers: &accounting_registers,
+            filters: &filters,
+            sequences: &sequences,
+            journals: &journals,
+            characteristic_charts: &characteristic_charts,
+            calculation_charts: &calculation_charts,
+            business_task: &business_task_owners,
             plain_owners: &plain_owners,
             common_forms: &common_forms,
             owned_forms: &owned_forms,
-            owned_form_help: owned_forms
-                .role_entries(physical_objects.iter().map(|(_, facts, _)| facts))?,
+            physical_commands: &physical_commands,
+            owned_form_help: owned_forms.role_entries(
+                physical_objects
+                    .iter()
+                    .map(|(_, facts, _)| facts)
+                    .chain(business_task_owners.iter().map(|owner| &owner.facts)),
+            )?,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
             external_graphs: &external_graphs,
@@ -1267,6 +1623,27 @@ fn plan_with(
         &staged_versions.generation,
     )?);
     nested_external_sources::apply_owner_states(&mut files, &external_graphs, &physical.names)?;
+    let mut warnings = Vec::new();
+    if !help_assets.is_empty() {
+        let language_codes = declared_help_languages(
+            kinds
+                .iter()
+                .filter_map(|(id, kind)| (kind == LANGUAGE_KIND).then_some(id)),
+            &context,
+            |identity| Ok(staged[identity].clone()),
+        )?;
+        files.extend(resources::plan_initial_help_search(
+            &existing_files,
+            &staged,
+            physical_objects.iter().map(|(_, facts, _)| facts),
+            &language_codes,
+            &root_facts.default_language_uuid,
+            &staged_versions,
+            help_assets,
+        )?);
+        warnings
+            .push("HelpSearch indexes literal terms without native linguistic expansion.".into());
+    }
     Ok(BootstrapPlan {
         schema: physical.schema,
         names: physical.names,
@@ -1274,7 +1651,9 @@ fn plan_with(
         files,
         created_tables: physical.tables,
         initial_rows: physical.initial_rows,
+        existing_initial_rows,
         asset_rows,
+        warnings,
         preserved_platform_state: vec![
             "Params .ui licensing records",
             "Params.ibparams.inf and locale.inf instance identities",
@@ -1320,42 +1699,56 @@ pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
 pub fn help_search_language_codes(
     root: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts,
     profile: BootstrapProfile,
-    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+    load: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<BTreeSet<String>> {
     let context = profile.context(root.compatibility)?;
-    let mut codes = BTreeSet::new();
-    for (_, identities) in root
+    let identities = root
         .children
         .iter()
         .filter(|(kind, _)| kind == LANGUAGE_KIND)
-    {
-        for identity in identities {
-            let tree = parse_row_strict(
-                &ibcmd_restructure::configuration_service::inflate_complete_row(&load(identity)?)?,
-            )?;
-            let language = decode_object(LANGUAGE_KIND, &tree, &context)?;
-            let document = write_document(&language, &context.version);
-            let document = MetadataXml::parse(document.as_bytes())?;
-            let object = document.object()?;
-            ensure!(
-                object
-                    .attr("uuid")
-                    .is_some_and(|uuid| uuid.eq_ignore_ascii_case(identity)),
-                "HelpSearch Language descriptor identity differs from the owner graph"
-            );
-            let code = object
-                .child("Properties")
-                .and_then(|properties| properties.child("LanguageCode"))
-                .map(|code| code.text.trim())
-                .filter(|code| !code.is_empty())
-                .context("declared HelpSearch Language has no code")?;
-            ensure!(
-                codes.insert(code.to_owned()),
-                "duplicate HelpSearch Language code {code}"
-            );
-        }
+        .flat_map(|(_, identities)| identities);
+    Ok(declared_help_languages(identities, &context, load)?
+        .into_values()
+        .collect())
+}
+
+fn declared_help_languages<'a>(
+    identities: impl Iterator<Item = &'a String>,
+    context: &ExportContext,
+    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<String, String>> {
+    let mut codes = BTreeSet::new();
+    let mut languages = BTreeMap::new();
+    for identity in identities {
+        let tree = parse_row_strict(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(&load(identity)?)?,
+        )?;
+        let language = decode_object(LANGUAGE_KIND, &tree, context)?;
+        let document = write_document(&language, &context.version);
+        let document = MetadataXml::parse(document.as_bytes())?;
+        let object = document.object()?;
+        ensure!(
+            object
+                .attr("uuid")
+                .is_some_and(|uuid| uuid.eq_ignore_ascii_case(identity)),
+            "HelpSearch Language descriptor identity differs from the owner graph"
+        );
+        let code = object
+            .child("Properties")
+            .and_then(|properties| properties.child("LanguageCode"))
+            .map(|code| code.text.as_str())
+            .context("declared HelpSearch Language has no code")?;
+        ensure!(
+            protocol::valid_help_search_language(code),
+            "invalid HelpSearch Language code"
+        );
+        ensure!(
+            codes.insert(code.to_ascii_lowercase()),
+            "duplicate HelpSearch Language code {code}"
+        );
+        languages.insert(identity.clone(), code.to_owned());
     }
-    Ok(codes)
+    Ok(languages)
 }
 
 fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<Header> {

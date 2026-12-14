@@ -180,7 +180,7 @@ fn load_and_validate(directory: &Path, expected_format: &str) -> Result<()> {
     };
     let typed = crate::portable::plan_first(&source, &options, clock)?;
     ensure!(
-        typed.initial_rows().is_empty(),
+        typed.initial_rows().is_empty() && typed.existing_initial_rows().is_empty(),
         "archive has unproved initial table records"
     );
     let old = relation_names(&source.published_schema)?;

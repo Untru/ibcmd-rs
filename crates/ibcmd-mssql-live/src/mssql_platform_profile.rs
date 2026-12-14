@@ -139,6 +139,12 @@ impl MssqlNativePlatformProfile {
             .or_else(|_| self.require_capability(CAPABILITY_CONFIG_APPLY_INITIAL))
     }
 
+    /// Exclusive reimport of the three configuration service rows only.
+    /// The caller must verify the staged content against the active snapshot.
+    pub fn require_service_refresh_supported(self) -> Result<()> {
+        self.require_capability("mssql.config.apply.service-refresh")
+    }
+
     pub fn require_existing_catalog_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_CATALOG)
     }
@@ -2138,6 +2144,26 @@ esac
             platform_version_req: 80313,
             columns,
         }
+    }
+
+    #[test]
+    fn sql_2342_initial_admission_is_bound_to_the_original_fingerprint() -> Result<()> {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+        profile.require_initial_config_apply_supported()?;
+        profile.require_service_refresh_supported()?;
+        let declaration = profile.effective_profile()?;
+        require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
+        assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
+        assert!(profile.require_config_apply_supported().is_err());
+        assert!(profile.require_config_apply_dynamic_supported().is_err());
+        assert!(profile.require_main_write_supported().is_err());
+        assert!(profile.require_existing_catalog_apply_supported().is_err());
+        assert!(
+            profile
+                .require_portable_existing_module_supported()
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

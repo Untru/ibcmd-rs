@@ -21,7 +21,7 @@ pub struct AccumulationRegisterRelations {
     pub aggregates: Option<AccumulationAggregateRelations>,
 }
 
-fn declared_index_with_record_number(
+pub(super) fn declared_index_with_record_number(
     name: &str,
     unique: bool,
     clustered: bool,
@@ -62,7 +62,12 @@ fn dictionary_key(name: &str) -> FieldEntry {
     f
 }
 
-fn relation(name: String, number: u64, fields: &[FieldEntry], indexes: Vec<Brace>) -> Brace {
+pub(super) fn relation(
+    name: String,
+    number: u64,
+    fields: &[FieldEntry],
+    indexes: Vec<Brace>,
+) -> Brace {
     brace_list![
         Brace::str(name),
         Brace::str("N"),
@@ -401,12 +406,16 @@ pub fn accumulation_register_entries(
 }
 
 pub fn accumulation_option_entry(number: u64) -> Result<Brace> {
+    register_option_entry(number, l::OPTION_KIND)
+}
+
+pub(super) fn register_option_entry(number: u64, kind: &str) -> Result<Brace> {
     ensure!(
         (1..=i64::MAX as u64).contains(&number),
-        "invalid accumulation option relation number"
+        "invalid register option relation number"
     );
     Ok(relation(
-        format!("{}{number}", l::OPTION_KIND),
+        format!("{kind}{number}"),
         number,
         &[
             binary("RegID", 16),

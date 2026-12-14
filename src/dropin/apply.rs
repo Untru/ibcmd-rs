@@ -1071,6 +1071,9 @@ mod tests {
         online_source
             .require_online_configuration_module_source_supported()
             .unwrap();
+        online_source
+            .require_initial_config_apply_supported()
+            .unwrap();
         assert!(online_source.require_config_apply_supported().is_err());
         assert!(
             online_source

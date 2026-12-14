@@ -650,7 +650,7 @@ struct Walk {
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
     let layout = layout(kind).ok_or_else(|| anyhow!("{kind} has no layout"))?;
     let spec = spec(kind)?;
-    let compat = context.compat;
+    let compat = context.compat.for_descriptor(kind);
     let root = list(row)?;
     if atom(item(root, 0)?)? != "1" {
         bail!("not a descriptor row: {}", short(row));
@@ -1138,7 +1138,7 @@ fn decode_child(
     context: &ExportContext,
 ) -> Result<Element> {
     let names = &context.names;
-    let modern = modern(context.compat);
+    let modern = modern(context.compat.for_descriptor(kind));
     match *content {
         Coll::Forms | Coll::Templates => {
             let tag = if matches!(content, Coll::Forms) {

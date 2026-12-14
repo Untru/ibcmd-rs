@@ -9,6 +9,10 @@
 //! its own plain text.
 
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_format_schema::command_interface::{CUSTOM_PANEL, STANDARD_PANEL};
+
+mod read;
+pub use read::parse_client_application_interface_plaintext;
 
 use crate::compiler::bodies::command_interface::{VisibilityValue, native_visibility};
 use crate::compiler::families::native::{
@@ -120,7 +124,7 @@ pub fn client_application_interface_plaintext(
     }
     for panel_def in &model.panel_defs {
         if panel_def.standard {
-            fields.push(token("2"));
+            fields.push(token(STANDARD_PANEL));
             let mut members = vec![token(panel_def.id.to_string())];
             match panel_def.representation {
                 Some(code) => {
@@ -131,7 +135,7 @@ pub fn client_application_interface_plaintext(
             }
             fields.push(platform_list(members));
         } else {
-            fields.push(token("1"));
+            fields.push(token(CUSTOM_PANEL));
             fields.push(platform_list(vec![
                 token(panel_def.id.to_string()),
                 token("1"),

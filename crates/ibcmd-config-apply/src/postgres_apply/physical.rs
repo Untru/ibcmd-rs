@@ -567,6 +567,49 @@ pub(super) fn verify_preserved(
     Ok(())
 }
 
+pub(super) fn verify_seed_preimage(
+    connection: &mut PgConnection,
+    preserved: &[TableState],
+    group: &InitialTableRows,
+    renderer: &Renderer,
+) -> Result<()> {
+    let before = preserved
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(group.table()))
+        .context("missing PostgreSQL service table preimage")?;
+    ensure!(before.rows == 0, "PostgreSQL service table is not empty");
+    verify_created(connection, group.definition(), renderer, None)
+}
+
+pub(super) fn verify_seeded_publication(
+    connection: &mut PgConnection,
+    preserved: &[TableState],
+    groups: &[InitialTableRows],
+    renderer: &Renderer,
+) -> Result<()> {
+    let mut verified = 0;
+    for table in preserved {
+        if let Some(group) = groups
+            .iter()
+            .find(|group| table.name.eq_ignore_ascii_case(group.table()))
+        {
+            ensure!(
+                table.rows == 0 && definition(connection, &table.name)? == table.definition,
+                "PostgreSQL service table was not empty or changed definition"
+            );
+            verify_created(connection, group.definition(), renderer, Some(group))?;
+            verified += 1;
+        } else {
+            verify_preserved(connection, std::slice::from_ref(table))?;
+        }
+    }
+    ensure!(
+        verified == groups.len(),
+        "missing PostgreSQL service table postimage"
+    );
+    Ok(())
+}
+
 pub(super) fn verify_created(
     connection: &mut PgConnection,
     table: &PhysicalTable,
@@ -829,7 +872,8 @@ pub(super) fn insert_initial_records(
                 | SqlType::NChar(_)
                 | SqlType::NVarChar(_)
                 | SqlType::NVarCharMax
-                | SqlType::DateTime2 => renderer.column_type(column)?,
+                | SqlType::DateTime2
+                | SqlType::Timestamp => renderer.column_type(column)?,
                 _ => anyhow::bail!(
                     "unmeasured PostgreSQL initial record column {}",
                     column.name
@@ -849,6 +893,7 @@ pub(super) fn insert_initial_records(
         numbers.try_reserve_exact(row.len())?;
         for value in row {
             numbers.push(match value {
+                InitialValue::PostgresRowVersion => Some("0".into()),
                 InitialValue::UnsignedDecimal(number) => Some(number.to_string()),
                 InitialValue::ZeroDecimal => Some("0".into()),
                 InitialValue::Boolean(value) => Some(value.to_string()),
@@ -926,7 +971,8 @@ fn verify_initial_records_at(
             | SqlType::Boolean
             | SqlType::NChar(_)
             | SqlType::NVarChar(_)
-            | SqlType::NVarCharMax => Ok(format!("{name}::text")),
+            | SqlType::NVarCharMax
+            | SqlType::Timestamp => Ok(format!("{name}::text")),
             SqlType::DateTime2 => Ok(format!(
                 "to_char({name}, 'YYYY-MM-DD\"T\"HH24:MI:SS.US AD')"
             )),
@@ -971,6 +1017,7 @@ fn verify_initial_records_at(
                     };
                     ibcmd_restructure::initial::postgres_zero_decimal(&row.take_text(index)?, scale)
                 }
+                InitialValue::PostgresRowVersion => row.take_text(index)?.parse::<u32>()? == 0,
                 InitialValue::Boolean(value) => row.take_text(index)? == value.to_string(),
                 InitialValue::EmptyString => row.take_text(index)?.is_empty(),
                 InitialValue::Text(value) => row.take_text(index)? == *value,

@@ -8,6 +8,13 @@ each applicable shared field and measured index identity once and include its
 typed physical fields and XDTO properties in the admitted owner family. It SHALL
 not change existing incremental admission or infer a separator system schema.
 
+#### Scenario: Inactive separation options
+
+- **GIVEN** an ordinary shared attribute with DataSeparation disabled and no separation references
+- **WHEN** the descriptor retains a Separate setting for users, authentication or configuration extensions
+- **THEN** the original setting SHALL survive publication without introducing separator fields or changing the ordinary schema, indexes and service records
+- **AND** active separation, unknown settings and conditional separation remain outside this route.
+
 #### Scenario: Ordinary shared fields and indexes
 
 - **GIVEN** a complete ordinary first configuration with common attributes and admitted physical owners
@@ -365,10 +372,41 @@ This admission excludes updating existing external data sources or connections.
 - **THEN** each owner contributes its complete type index and initial empty owner-state file, the shared relation is empty, and the owner vector is bound to the staged generation
 - **AND** unrelated application and service data are preserved
 
+#### Scenario: Empty external sources among other measured first-publication families
+
+- **GIVEN** a fresh target with a build-bound first-publication plan and an exact compatibility match
+- **WHEN** ordinary empty external sources accompany other represented families, including enumerations
+- **THEN** the planner allocates the single shared relation after catalog members and before document members, preserving the index and initial records of every other owner
+- **AND** the generic planner, retained reconstruction and nested external source admission retain their existing boundaries
+
 #### Scenario: Unknown or pre-existing external data source state
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Publish catalog and document Help with a literal search index
+
+On initial publication the planner SHALL validate declared Catalog and
+Document Help bodies and preserve their stored bytes. It SHALL bind HelpProps
+to the owner and generate the three HelpSearch streams per declared language
+from the staged versions and visible text. Missing native linguistic variants
+SHALL remain explicit in the publication report.
+
+#### Scenario: Indexed Help page
+
+- **GIVEN** a declared Catalog or Document with a well-formed Help body and a non-nil version
+- **WHEN** the planner builds initial services
+- **THEN** the page reference precedes the reference type in HelpProps, and document IDs, owner URLs, versions, titles and literal positions agree across the three streams
+
+#### Scenario: Unversioned Help page
+
+- **WHEN** a stored Help body has a nil entry in the complete version map
+- **THEN** the planner preserves the body and its HelpProps reference and omits the search document without leaving a gap in the remaining IDs
+
+#### Scenario: Invalid Help
+
+- **WHEN** framing, owner, version coverage, decoded page text or attachment data cannot be validated
+- **THEN** the planner refuses before publication
 
 ### Requirement: Publish common forms on first application
 
@@ -597,3 +635,294 @@ source writer or the XML dialect selected for the target.
 - **WHEN** the initial planner validates the form
 - **THEN** it SHALL refuse before publication even if the export reader can
   still emit XML.
+
+### Requirement: Publish measured account charts
+
+On first application the planner SHALL validate the complete staged
+ChartOfAccounts descriptor and its generated identities before publishing
+the account relation, registry, type information and service rows.
+
+#### Scenario: Account charts without extra dimensions
+- **GIVEN** a measured chart on either supported profile with optional order and supported shared fields
+- **WHEN** a first application is planned
+- **THEN** the plan contains the typed Acc table, its indexes and generated services, with the measured shared counter reservation after Consts
+
+#### Scenario: Unrepresented chart effects
+- **GIVEN** a chart with unrepresented children, extra dimensions, history, unsupported lengths or a generated identity collision
+- **WHEN** a first application is planned
+- **THEN** planning fails before any publication
+
+### Requirement: Publish measured charts of calculation types
+
+First application SHALL verify the supported calculation chart and its
+eleven named generated type pairs before publishing the CKinds family.
+
+#### Scenario: Chart with an action period
+- **GIVEN** a checked chart with ActionPeriodUse on either profile
+- **WHEN** the planner allocates the chart and shared fields
+- **THEN** the chart has LeadingCK and DisplacedCK with the corresponding numbered CKindsDN relation
+- **AND** the leading type refers to the chart when its domain has a single member
+
+#### Scenario: Unsupported calculation chart
+- **GIVEN** a chart with aliased type identities or unrepresented dependencies or children
+- **WHEN** initial application is planned
+- **THEN** the plan fails before publication
+
+### Requirement: Publish measured charts of characteristic types
+
+First application SHALL verify supported characteristic chart layouts and
+bind each characteristic type to its declared string pattern and reference.
+
+#### Scenario: Characteristic chart with a bounded string type
+- **GIVEN** a supported plain or hierarchical chart on either profile
+- **WHEN** the planner builds the first generation
+- **THEN** it creates the Chrc relation and indexes with the correct hierarchy, type pattern, generated type order and XDTO properties
+
+#### Scenario: Unrepresented characteristic chart layout
+- **GIVEN** an unsupported value pattern, folder order or string length
+- **WHEN** the planner builds the first generation
+- **THEN** the operation fails before publication
+
+### Requirement: Publish document journals with measured registration links
+
+The planner SHALL resolve the registered document graph, verify named
+journal types, and produce the corresponding relation and service rows.
+
+#### Scenario: Journal with standard fields
+- **GIVEN** a journal registering a staged document with supported number type and length
+- **WHEN** a first generation is planned on either profile
+- **THEN** it includes the journal table, unique document and date indexes, and the document relationship and type service rows
+
+#### Scenario: Journal without a valid registration
+- **GIVEN** an empty registration, duplicate document, unrepresented column or form
+- **WHEN** the journal is planned
+- **THEN** the entire plan is rejected before publication
+
+### Requirement: Initial service descriptors without runtime state
+
+The first publication SHALL preserve a closed HTTPService, WebService,
+XDTOPackage or SessionParameter as a registry owner on both supported
+profiles when its complete descriptor is reproducible and no separately
+stored asset or child is declared.
+
+#### Scenario: A session parameter and service definitions
+
+- **GIVEN** a configuration with these descriptors and an otherwise identical control
+- **WHEN** the initial planner validates and publishes them
+- **THEN** their registry records SHALL follow the root collections and the remaining service payloads, schema and DBNames SHALL match the control.
+
+#### Scenario: The descriptor has an extra body or an unrepresented child
+
+- **WHEN** the initial planner checks the closed inventory
+- **THEN** it SHALL fail before producing a publication plan.
+
+### Requirement: Manager types for service and storage declarations
+
+First publication SHALL bind the single generated manager of WSReference
+and SettingsStorage to its descriptor and publish it in TypeIndex. Managers
+SHALL contribute no DefinedType pattern or physical table.
+
+#### Scenario: Standalone manager
+
+- **WHEN** a closed SettingsStorage or WSReference reaches first application
+- **THEN** the manager SHALL have slot zero and the global constants name SHALL be reserved for SettingsStorage alone of these two families.
+
+#### Scenario: Duplicate manager identity
+
+- **WHEN** a manager type or value identity aliases any other metadata identity
+- **THEN** application SHALL fail before publication.
+
+### Requirement: Initial integration and bot relations
+
+The planner SHALL allocate the three empty relations for every channel-free
+IntegrationService with an empty address and one empty incoming queue per
+Bot, independently of its predefined flag.
+
+#### Scenario: Several service owners
+
+- **WHEN** the initial root contains several integrations and bots
+- **THEN** the owner-specific integration triplets SHALL precede the bot queues in DBNames and DBSchema and each integration SHALL have one manager slot.
+- **AND** the plan SHALL create no messages or bot instances.
+
+#### Scenario: An integration would require an unverified side effect
+
+- **WHEN** a descriptor declares channels, an external address or an auxiliary body
+- **THEN** initial application SHALL refuse before publishing anything.
+
+### Requirement: Retain the validated client application interface
+
+The initial planner SHALL check the complete ClientApplicationInterface
+asset using the configuration module group and the stored panel grammar.
+
+#### Scenario: Nested groups and panel definitions
+
+- **WHEN** the stored layout has the measured areas, group and panel records, panel definitions and terminator
+- **THEN** the plan SHALL retain the original compressed row for publication.
+
+#### Scenario: A layout would lose a panel
+
+- **WHEN** the role has a foreign owner, the data is truncated or has a suffix, or an unknown panel claims to be standard
+- **THEN** the plan SHALL fail before publication.
+
+### Requirement: Publish document-bound sequences
+
+The first application planner SHALL bind sequence dimensions to declared
+recorder attributes and create the main and boundary relations, service
+type slots, record-set membership and XDTO blocks on both profiles.
+
+#### Scenario: Sequence with a mapped dimension
+- **GIVEN** a staged sequence with a document recorder and a compatible mapped attribute
+- **WHEN** the initial generation is planned
+- **THEN** both relations include the typed dimension and the native indexes, with the recorder represented in the document relationship cache
+
+#### Scenario: Incompatible mapping or missing recorder
+- **GIVEN** a sequence without documents or one whose dimension and mapped member types differ
+- **WHEN** the initial generation is planned
+- **THEN** planning fails before any publication
+
+### Requirement: Publish measured empty-content filter criteria
+
+The planner SHALL preserve the declared type pattern, standard commands
+flag, virtual name, Manager and List type slots and localized presentation
+order of each verified empty-content criterion on both supported profiles.
+
+#### Scenario: Criterion bound to a document reference
+- **GIVEN** a criterion with an empty content collection and a verified document reference
+- **WHEN** a first application is planned
+- **THEN** it contributes the reference pattern and virtual names without creating a business table
+
+#### Scenario: Unmeasured content or duplicate generated identity
+- **GIVEN** a criterion requiring an unrepresented index or aliasing an existing metadata identity
+- **WHEN** a first application is planned
+- **THEN** the entire plan is rejected before publication
+
+### Requirement: Bind SQL Server first publication to the 8.3.27.2342 profile
+
+The exact 8.3.27.2342 SQL Server profile SHALL admit the initial bootstrap
+only with its own live IBVersion and configuration schema fingerprint.
+This admission SHALL NOT enable general, dynamic, or existing structural
+application. Reapplying an empty stage SHALL remain a read-only operation.
+
+#### Scenario: An uninitialized SQL Server configuration
+
+- **GIVEN** an exact 8.3.27.2342 target with a verified storage fingerprint
+- **WHEN** a complete configuration is staged and the active inventory is empty
+- **THEN** the same closed initial planner for the 8.3.27 storage family verifies all objects before publication
+- **AND** a nonempty active inventory cannot use this capability for replacement.
+
+### Requirement: Seed predefined WebSocket clients in the existing core table
+
+First publication SHALL reserve the constants name for a nonempty
+WebSocketClient collection. Only predefined clients SHALL receive
+instances. New application tables and existing core rows SHALL remain
+separate in the publication plan.
+
+#### Scenario: A predefined and an ordinary client are declared
+
+- **WHEN** the measured core relation is empty and the complete declared graph is valid
+- **THEN** publication SHALL write the one typed instance with its metadata identity and connection settings under the same publication lock.
+- **AND** it SHALL preserve the core relation and the ordinary descriptor.
+
+#### Scenario: Existing state or an altered layout
+
+- **WHEN** the target differs from the measured core table or already contains rows
+- **THEN** publication SHALL refuse before mutation.
+- **AND** metadata-only recovery SHALL reject a plan with core records.
+
+### Requirement: Accounting register initial publication
+
+The bootstrap planner SHALL publish the measured zero-extra-dimension chart, recorder and single balance resource graph as movement, balance, optional correspondence and option relations, preserving the native register service metadata.
+
+#### Scenario: Publish register variants with their resolved chart and recorder
+- **WHEN** both generated Coverage profiles supply supported accounting registers, charts, shared attributes and recorders
+- **THEN** tables, named cache pairs, recorder links, XDTO blocks and totals splitting seed rows SHALL match the measured layout
+
+#### Scenario: Reject unsupported accounting movement graphs
+- **WHEN** the register lacks a recorder or its resource is a non-balance resource
+- **THEN** the planner SHALL refuse before publication
+
+### Requirement: Initial calculation register publication
+
+The bootstrap planner SHALL bind supported calculation registers to their verified calculation charts and recorder and publish the corresponding measured relations and service metadata.
+
+#### Scenario: Publish the recorder and calculation chart graph
+- **WHEN** the generated Coverage configuration supplies the supported calculation registers with optional base periods
+- **THEN** the calculation chart and register schemas, recorder links, named type pairs and XDTO types SHALL match the measured layouts
+
+#### Scenario: Reject an incomplete or ambiguous calculation graph
+- **WHEN** a calculation register has no recorder or contains a duplicate generated type identity
+- **THEN** the planner SHALL refuse publication
+
+### Requirement: Bind inline catalog commands to their owners
+
+The initial publication planner SHALL verify the declared command class,
+count, identity, and stored representation of a Catalog command against
+the closed descriptor graph. It SHALL produce its registry record and
+command properties without changing the owning physical relation.
+
+#### Scenario: Catalog with an inline command
+
+- **WHEN** an inline command references a standard group and picture
+- **THEN** the command record is owned by the declaring catalog and its properties enter the command service
+- **AND** identity aliases, malformed collection counts, unknown fields, or unbound references prevent publication.
+
+#### Scenario: Inline commands share a property cache bucket
+
+- **WHEN** a Catalog, a Document and an InformationRegister each declare a command in the same UUID hash bucket
+- **THEN** the planner SHALL insert their properties in configuration owner traversal order after the common commands and groups, preserving command order within each owner
+- **AND** the resulting property row SHALL use the native hash iteration order.
+
+#### Scenario: A physical owner's command declares a module
+
+- **WHEN** the staged CommandModule belongs to a verified inline Catalog or Document command
+- **THEN** the planner SHALL validate its payload and retain the module without altering the command properties or physical schema
+- **AND** it SHALL reject unbound owners, unsupported suffixes and invalid module payloads before publication.
+
+### Requirement: Bind shared fields to initial exchange nodes
+
+The initial exchange planner SHALL allocate each applicable common attribute
+and its declared index exactly once, bind them to every applicable Node,
+and generate matching XDTO properties and typed current-node defaults.
+
+#### Scenario: Shared string on several exchange plans
+
+- **WHEN** an ordinary automatic string attribute applies to several initial ExchangePlans
+- **THEN** their node relations share its field number and store a typed empty string after all standard fields
+- **AND** indexed fields reference the same declared ByField number and the node identity
+- **AND** a data separator, an unrepresentable field or a duplicate property stops publication.
+
+### Requirement: Initial Version8_1 predefined account
+
+The bootstrap planner SHALL reproduce the legacy IsMetadata account relation and initialize the one measured flat predefined account from its verified value tree, preserving the descriptor-bound body.
+
+#### Scenario: Publish the measured legacy account
+- **WHEN** Version8_1 supplies one active, on-balance root account without extra dimensions, flags or order
+- **THEN** its relation SHALL match the legacy schema, the first row SHALL use the item's reference, code, description and flags, and the predefined asset SHALL be retained
+
+#### Scenario: Reject a mismatched or unsupported value tree
+- **WHEN** the row shape, account graph, code or description width, update mode or owner compatibility is outside the verified layout
+- **THEN** publication SHALL be refused before creating the table or seeding the account
+
+### Requirement: Shared document journal fields
+
+First publication SHALL bind journal common attributes to the existing document field and index numbers where available, allocating new numbers only for previously unbound entries. A journal field SHALL be nullable when at least one registered document lacks that common attribute.
+
+#### Scenario: Share the automatically applied journal field
+- **WHEN** the same common attribute applies to the journal and all registered documents
+- **THEN** the journal SHALL reuse the document field and include its non-null type without changing the standard date ordering
+
+#### Scenario: Explicit journal indexing
+- **WHEN** an indexed common attribute applies only to the journal
+- **THEN** the planner SHALL allocate the field and index once, use a nullable field, and compose the measured index according to the indexing mode
+
+### Requirement: Initial managed journal list forms
+
+The planner SHALL bind a managed journal form to its exact declaring class, name and owner before decoding the journal, verify the full descriptor and body, and retain the form asset.
+
+#### Scenario: Publish the navigation list
+- **WHEN** a navigation journal declares an unreferenced managed list form with its own complete bundle
+- **THEN** its registry entry SHALL be under the declaring journal and the staged form bundle SHALL be retained unchanged
+
+#### Scenario: Reject incomplete or foreign declarations
+- **WHEN** the declaring class, owner, form descriptor or form bundle is invalid
+- **THEN** the planner SHALL reject the staged graph before publishing any relation

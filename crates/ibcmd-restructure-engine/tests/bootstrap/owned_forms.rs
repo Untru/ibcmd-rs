@@ -676,3 +676,121 @@ fn owned_form_stored_names_survive_registration_without_path_normalization() {
         }
     }
 }
+
+pub(super) fn legacy_source(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let native = business_task::public(profile)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("corpus-legacy-compat81-configuration/native");
+    *configuration=String::from_utf8(configuration.clone()).unwrap()
+        .replace("</ChildObjects>", "<Interface>CovLegacyInterface</Interface><Catalog>CovLegacyCatalog</Catalog></ChildObjects>").into_bytes();
+    for path in [
+        "Catalogs/CovLegacyCatalog.xml",
+        "Catalogs/CovLegacyCatalog/Forms/CovOrdinaryForm.xml",
+        "Interfaces/CovLegacyInterface.xml",
+    ] {
+        files.push((
+            source.join(path),
+            Arc::new(std::fs::read(native.join(path)).unwrap()),
+        ));
+    }
+}
+
+#[test]
+fn legacy_ordinary_form_is_a_descriptor_only_catalog_child() {
+    use ibcmd_restructure::service_cache::rows;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let stage = |compatibility_override| {
+            source_with_additions(
+                profile,
+                false,
+                None,
+                false,
+                None,
+                SourceAdditions {
+                    legacy_catalog: true,
+                    compatibility_override,
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let mut input = stage(Some("Version8_1"));
+        let plan_ok = plan(&input, &options).unwrap();
+        // Frozen compat81-mixed-case.1CD.gz stores the Boolean marker,
+        // a variable 9-character code and a 25-character description.
+        use ibcmd_restructure::schema::{SqlType, TableView};
+        let [table] = plan_ok.created_tables.as_slice() else {
+            panic!("one legacy Catalog expected")
+        };
+        assert_eq!(
+            table
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.sql_type.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("_IDRRef", SqlType::Reference),
+                ("_Version", SqlType::Timestamp),
+                ("_Marked", SqlType::Boolean),
+                ("_IsMetadata", SqlType::Boolean),
+                ("_Code", SqlType::NVarChar(9)),
+                ("_Description", SqlType::NVarChar(25)),
+            ]
+        );
+        let [entry] = plan_ok.schema.tables() else {
+            panic!("one schema entry expected")
+        };
+        let indexes = TableView::new(entry).unwrap().indexes().unwrap();
+        assert_eq!(
+            indexes.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["Code", "Descr"]
+        );
+        let registry = ibcmd_restructure_engine::si::parse(
+            &inflate(
+                &plan_ok
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::REGISTRY)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let owner = descriptor_names(&input, "Catalog").remove(0);
+        let mut children = registry
+            .records
+            .iter()
+            .filter(|record| record.parent == owner);
+        let form = children.next().unwrap();
+        assert_eq!(form.name, "CovOrdinaryForm");
+        assert!(children.next().is_none());
+        let body = format!("{}.0", form.uuid);
+        assert!(!plan_ok.asset_rows.contains(&body));
+        input.staged_rows.insert(body, deflate(b"{}").unwrap());
+        regenerate_versions(&mut input);
+        let Err(error) = plan(&input, &options) else {
+            panic!("unmeasured ordinary body")
+        };
+        assert!(
+            format!("{error:#}").contains("ordinary Form body"),
+            "{error:#}"
+        );
+        assert!(
+            plan(&stage(None), &options).is_err(),
+            "modern owner accepted ordinary Form"
+        );
+    }
+}

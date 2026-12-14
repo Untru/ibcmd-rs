@@ -357,6 +357,96 @@ fn measured_empty_external_sources_first_generation() {
 }
 
 #[test]
+fn mixed_empty_sources_bind_the_same_parameter_boundary_on_first_publication() {
+    use ibcmd_restructure::initial::InitialDateTime;
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        plan_file_exchange, plan_mssql_exchange, plan_postgres_first, plan_postgres_recovery,
+    };
+    let clock = InitialDateTime::from_bcd([0x20, 0x26, 0x12, 0x01, 0, 0, 0]).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let stage = source_with_additions(
+            profile,
+            false,
+            Some(1),
+            true,
+            Some(MemberSource {
+                line_length: 5,
+                full_types: false,
+            }),
+            SourceAdditions {
+                external_sources: 2,
+                enums: true,
+                ..Default::default()
+            },
+        )
+        .0;
+        assert!(plan(&stage, &options).is_err());
+        assert!(plan_postgres_recovery(&stage, &options).is_err());
+        let first = plan_postgres_first(&stage, &options).unwrap();
+        let number = first
+            .names
+            .number_of(&Uuid::nil().to_string(), "ExtDataSrcPrms")
+            .unwrap();
+        let member = |id| {
+            first
+                .names
+                .number_of(&Uuid::from_u128(id).to_string(), "Fld")
+                .unwrap()
+        };
+        assert!(member(1001) < number && number < member(2001));
+        assert_eq!(
+            first
+                .created_tables
+                .iter()
+                .filter(|t| t.name == "_ExtDataSrcPrms")
+                .count(),
+            1
+        );
+        assert!(!first.initial_rows.is_empty());
+        assert!(
+            first
+                .initial_rows
+                .iter()
+                .all(|rows| rows.table().starts_with("_Enum"))
+        );
+        let types = first
+            .params
+            .iter()
+            .find(|p| p.name == rows::TYPE_INDEX)
+            .unwrap();
+        let index = TypeIndex::parse(&inflate(&types.bytes).unwrap()).unwrap();
+        for kind in ["ExternalDataSource", "Enum"] {
+            let owners = index
+                .sections
+                .iter()
+                .find(|s| kind_of_class(&s.class) == Some(kind))
+                .unwrap();
+            assert_eq!(owners.entries.len(), 2);
+        }
+        for other in [
+            plan_file_exchange(&stage, &options, clock).unwrap(),
+            plan_mssql_exchange(&stage, &options, clock).unwrap(),
+        ] {
+            assert_eq!(other.created_tables, first.created_tables);
+            assert_eq!(other.initial_rows, first.initial_rows);
+            assert_eq!(other.schema.to_text(), first.schema.to_text());
+            assert_eq!(other.files, first.files);
+        }
+        let mut retained = stage;
+        retained.files.insert(
+            ibcmd_restructure::service_cache::EDS_FILE_OWNER_VECTOR.to_owned(),
+            Vec::new(),
+        );
+        let error = plan_postgres_first(&retained, &options).unwrap_err();
+        assert!(format!("{error:#}").contains("existing external source registry"));
+    }
+}
+
+#[test]
 fn existing_or_unrepresented_external_source_state_refused() {
     use ibcmd_restructure::{
         brace::{Brace, parse_row_strict, serialize_row},
@@ -474,6 +564,12 @@ fn existing_case_variant_external_parameter_relation_refused_at_admission() {
             stage.schema = schema.to_text();
             let error = plan(&stage, &options).expect_err("existing relation accepted");
             assert!(
+                ibcmd_restructure_engine::restructure::bootstrap::plan_postgres_first(
+                    &stage, &options
+                )
+                .is_err()
+            );
+            assert!(
                 format!("{error:#}").contains("existing external parameter relation"),
                 "{error:#}"
             );
@@ -505,6 +601,10 @@ fn unmeasured_external_source_compatibility_refused_at_admission() {
         )
         .0;
         let error = plan(&stage, &options).expect_err("unmeasured compatibility accepted");
+        assert!(
+            ibcmd_restructure_engine::restructure::bootstrap::plan_postgres_first(&stage, &options)
+                .is_err()
+        );
         assert!(
             format!("{error:#}").contains("unmeasured external source compatibility"),
             "{error:#}"

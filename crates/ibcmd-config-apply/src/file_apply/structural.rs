@@ -213,6 +213,7 @@ pub(super) fn prepare(
     ensure!(
         publication.created_tables().is_empty()
             && publication.initial_rows().is_empty()
+            && publication.existing_initial_rows().is_empty()
             && !table.create,
         "existing structural plan has unconsumed initial operations"
     );

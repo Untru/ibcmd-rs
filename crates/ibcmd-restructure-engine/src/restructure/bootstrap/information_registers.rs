@@ -526,12 +526,16 @@ impl InformationRegister {
 pub(super) fn bind_recorders(
     items: &[InformationRegister],
     accumulations: &[super::accumulation_registers::AccumulationRegister],
+    accounting: &[super::accounting_registers::AccountingRegister],
+    calculations: &[super::calculation_registers::Register],
     created: &[Created],
 ) -> Result<()> {
     let ids = items
         .iter()
         .map(|item| item.header.uuid.as_str())
         .chain(accumulations.iter().map(|item| item.header.uuid.as_str()))
+        .chain(accounting.iter().map(|item| item.header.uuid.as_str()))
+        .chain(calculations.iter().map(|item| item.header.uuid.as_str()))
         .collect::<BTreeSet<_>>();
     for doc in created
         .iter()

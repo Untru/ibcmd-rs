@@ -1,6 +1,6 @@
 //! Profile-gated source-asset routes and standalone body codecs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -1353,9 +1353,38 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
 /// Validate an inflated stored Help body for source publication. The caller
 /// retains its bytes, so this route does not materialize neutral Asset objects.
 pub fn validate_help_plaintext(plain: &[u8]) -> Result<(), AssetCodecError> {
+    visit_checked_help(plain, |_, _, payload| {
+        canonical_base64(payload, true, |_| {})
+    })
+}
+
+/// Extract visible text for search. All attachments are validated without
+/// materializing their bytes or applying the neutral Asset quota.
+pub fn analyze_help_search_plaintext(
+    plain: &[u8],
+) -> Result<BTreeMap<String, ibcmd_xml::help_search_text::HelpSearchText>, AssetCodecError> {
+    let mut pages = BTreeMap::new();
+    visit_checked_help(plain, |is_page, name, payload| {
+        if !is_page {
+            return canonical_base64(payload, true, |_| {});
+        }
+        let mut bytes = Vec::new();
+        canonical_base64(payload, true, |byte| bytes.push(byte))?;
+        let text = ibcmd_xml::help_search_text::extract(&bytes)
+            .map_err(|error| AssetCodecError::InvalidModel(error.to_string()))?;
+        pages.insert(name.to_owned(), text);
+        Ok(())
+    })?;
+    Ok(pages)
+}
+
+fn visit_checked_help(
+    plain: &[u8],
+    mut visit: impl FnMut(bool, &str, &str) -> Result<(), AssetCodecError>,
+) -> Result<(), AssetCodecError> {
     let value = parse_source_body(plain, 2, usize::MAX).map_err(native_error)?;
     let mut names = BTreeSet::new();
-    visit_help(&value, |_, name, body| {
+    visit_help(&value, |is_page, name, body| {
         validate_asset_name(name)?;
         if !names.insert(name.to_owned()) {
             return Err(AssetCodecError::InvalidModel(
@@ -1367,7 +1396,7 @@ pub fn validate_help_plaintext(plain: &[u8]) -> Result<(), AssetCodecError> {
             .map_err(native_error)?
             .strip_prefix("#base64:")
             .ok_or_else(|| AssetCodecError::InvalidModel("base64 field has no marker".into()))?;
-        canonical_base64(payload, true, |_| {})
+        visit(is_page, name, payload)
     })
 }
 

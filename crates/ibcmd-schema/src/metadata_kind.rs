@@ -236,9 +236,13 @@ pub fn new_object_body_policy(kind: &str) -> (&'static [&'static str], bool) {
 pub enum StaticRegistryKind {
     DocumentNumerator,
     FunctionalOptionsParameter,
+    HttpService,
     Interface,
+    SessionParameter,
     StyleItem,
     PaletteColor,
+    WebService,
+    XdtoPackage,
 }
 impl StaticRegistryKind {
     #[must_use]
@@ -246,9 +250,13 @@ impl StaticRegistryKind {
         Some(match kind.as_bytes() {
             b"DocumentNumerator" => Self::DocumentNumerator,
             b"FunctionalOptionsParameter" => Self::FunctionalOptionsParameter,
+            b"HTTPService" => Self::HttpService,
             b"Interface" => Self::Interface,
+            b"SessionParameter" => Self::SessionParameter,
             b"StyleItem" => Self::StyleItem,
             b"PaletteColor" => Self::PaletteColor,
+            b"WebService" => Self::WebService,
+            b"XDTOPackage" => Self::XdtoPackage,
             _ => return None,
         })
     }

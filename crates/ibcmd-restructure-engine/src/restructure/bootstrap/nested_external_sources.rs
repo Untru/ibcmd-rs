@@ -1441,7 +1441,9 @@ fn bind_retained_graph(
         &selected,
         &context,
         &Default::default(),
+        None,
     )?
+    .headers
     .remove(&owner)
     .and_then(|descriptor| descriptor.external_graph)
     .context("retained EDS graph has no complete typed projection")?;

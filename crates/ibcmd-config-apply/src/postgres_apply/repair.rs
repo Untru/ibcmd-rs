@@ -502,6 +502,10 @@ struct Prepared {
 /// family is still outside measured recovery, even when its pending physical
 /// relation is empty.
 fn require_enumeration_seed_cohort(plan: &PublicationPlan) -> Result<()> {
+    ensure!(
+        plan.existing_initial_rows().is_empty(),
+        "PostgreSQL pending recovery does not support core service seeds"
+    );
     if plan.initial_rows().is_empty() {
         return Ok(());
     }

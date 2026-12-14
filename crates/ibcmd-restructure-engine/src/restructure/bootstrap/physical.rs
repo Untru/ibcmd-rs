@@ -33,7 +33,7 @@ use crate::restructure::{
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::schema::common_attribute_layout::DOCUMENT_INDEX_KIND;
 use ibcmd_restructure::service_cache::{
-    CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
+    CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND, WebSocketClientLayout,
 };
 use std::collections::BTreeMap;
 
@@ -71,17 +71,30 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
-    pub exchange_plan: Option<(&'a exchange_plan::ExchangePlan, exchange_plan::Seed)>,
+    pub exchange_plans: &'a [exchange_plan::ExchangePlan],
+    pub exchange_seed: Option<exchange_plan::Seed>,
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
     pub publication_identity: uuid::Uuid,
     pub constants: &'a [super::constants::Constant],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
+    pub legacy_catalog: bool,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
+    pub account_charts: &'a [super::account_charts::AccountChart],
+    pub legacy_account_rowversion: Option<ibcmd_restructure::initial::InitialValue>,
+    pub calculation_registers: &'a [super::calculation_registers::Register],
+    pub accounting_registers: &'a [super::accounting_registers::AccountingRegister],
+    pub filters: &'a [super::filter_criteria::Filter],
+    pub sequences: &'a [super::sequences::Sequence],
+    pub journals: &'a [super::document_journals::Journal],
+    pub characteristic_charts: &'a [super::characteristic_charts::Chart],
+    pub calculation_charts: &'a [super::calculation_charts::Chart],
+    pub business_task: &'a [super::business_task::Owner],
     pub plain_owners: &'a [super::nonpersistent::Owner],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
     pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
+    pub physical_commands: &'a super::command_groups::PhysicalCommands,
     pub owned_form_help: Vec<crate::restructure::caches::help_props::Entry>,
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
@@ -102,18 +115,31 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
-        exchange_plan,
+        exchange_plans,
+        exchange_seed,
         scheduled_jobs,
         publication_identity,
         constants,
         functional_options,
         configuration_uuid,
+        legacy_catalog,
         information_registers,
         accumulation_registers,
+        account_charts,
+        legacy_account_rowversion,
+        calculation_registers,
+        accounting_registers,
+        filters,
+        sequences,
+        journals,
+        characteristic_charts,
+        calculation_charts,
+        business_task,
         command_group_help,
         plain_owners,
         common_forms,
         owned_forms,
+        physical_commands,
         owned_form_help,
         external_owners,
         external_graphs,
@@ -137,6 +163,7 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let service_tables = super::service_tables::Tables::collect(&all)?;
     let plain_help = super::nonpersistent::help(plain_owners)?;
     let form_help = common_forms
         .iter()
@@ -164,7 +191,20 @@ pub(super) fn build(
                             .any(|owner| owner.header.uuid == *id)
                         || accumulation_registers
                             .iter()
-                            .any(|owner| owner.header.uuid == *id)),
+                            .any(|owner| owner.header.uuid == *id)
+                        || journals.iter().any(|owner| owner.header.uuid == *id)
+                        || sequences.iter().any(|owner| owner.header.uuid == *id)
+                        || calculation_charts
+                            .iter()
+                            .any(|chart| chart.facts.uuid == *id)
+                        || characteristic_charts
+                            .iter()
+                            .any(|chart| chart.facts.uuid == *id)
+                        || calculation_registers.iter().any(|r| r.header.uuid == *id)
+                        || accounting_registers.iter().any(|r| r.header.uuid == *id)
+                        || exchange_plans.iter().any(|node| node.facts.uuid == *id)
+                        || account_charts.iter().any(|chart| chart.facts.uuid == *id)
+                        || business_task.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
         ensure!(
@@ -172,25 +212,68 @@ pub(super) fn build(
             "unknown common attribute indexing"
         );
     }
+    for sequence in sequences {
+        sequence.bind(&created)?;
+    }
+    for journal in journals {
+        journal.bind(&created)?;
+    }
+    for register in calculation_registers {
+        register.bind(calculation_charts, &created, &common)?;
+    }
+    for register in accounting_registers {
+        register.bind(account_charts, &created, &common)?;
+    }
+    for chart in account_charts {
+        chart.bind(&common)?;
+    }
+    for chart in characteristic_charts {
+        chart.bind(&common)?;
+    }
+    for chart in calculation_charts {
+        chart.bind(&common)?;
+    }
+    super::business_task::bind(business_task, &common)?;
     if created.is_empty()
+        && business_task.is_empty()
         && enumerations.is_empty()
-        && exchange_plan.is_none()
+        && exchange_plans.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
+        && account_charts.is_empty()
+        && calculation_registers.is_empty()
+        && accounting_registers.is_empty()
+        && sequences.is_empty()
+        && journals.is_empty()
+        && characteristic_charts.is_empty()
+        && calculation_charts.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
             "functional option location has no represented physical store"
         );
-        let other_allocations = !generated_owners.is_empty() || has_external_parameters;
-        if other_allocations || !scheduled_jobs.is_empty() {
+        let other_allocations =
+            !generated_owners.is_empty() || has_external_parameters || !filters.is_empty();
+        if has_external_parameters
+            || !filters.is_empty()
+            || service_tables.count() != 0
+            || all.iter().any(|family| {
+                kind_of_class(&family.class) == Some(WebSocketClientLayout::KIND)
+                    && WebSocketClientLayout::reserves_initial_constants_group(family.objects.len())
+            })
+            || generated_owners
+                .iter()
+                .any(generated_types::Generated::reserves_constants)
+            || !scheduled_jobs.is_empty()
+        {
             let next = names
                 .max
                 .checked_add(1)
                 .context("DBNames counter exhausted")?;
             next.checked_add(1 + u64::from(has_external_parameters))
                 .and_then(|end| end.checked_add(u64::try_from(external_allocations).ok()?))
+                .and_then(|end| end.checked_add(u64::try_from(service_tables.count()).ok()?))
                 .and_then(|end| end.checked_add(u64::try_from(scheduled_jobs.len()).ok()?))
                 .filter(|end| *end <= i64::MAX as u64)
                 .context("initial DBNames counter overflow")?;
@@ -202,6 +285,7 @@ pub(super) fn build(
             if has_external_parameters {
                 external_sources::allocate_parameters(&mut running)?;
             }
+            service_tables.allocate(&mut running)?;
             for job in scheduled_jobs {
                 running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
             }
@@ -215,6 +299,20 @@ pub(super) fn build(
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
+            if !filters.is_empty() {
+                let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+                let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
+                super::filter_criteria::append(
+                    filters,
+                    &all,
+                    &mut sections,
+                    &mut table_names,
+                    &mut synonyms,
+                    service,
+                )?;
+                service.insert(rows::NAMES_TABLES, table_names.render());
+                service.insert(rows::SYNONYMS, synonyms.render());
+            }
             generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             external_sources::append_index(external_owners, &all, &mut sections)?;
             nested_external_sources::append_types(external_graphs, &mut sections)?;
@@ -264,6 +362,7 @@ pub(super) fn build(
         if has_external_parameters {
             external_sources::append_parameters(&names, &mut schema, &mut tables)?;
         }
+        service_tables.append(&names, &mut schema, &mut tables)?;
         let mut initial_rows = Vec::new();
         super::scheduled_jobs::append_tables(
             scheduled_jobs,
@@ -284,6 +383,12 @@ pub(super) fn build(
     let mut keyed = Vec::new();
     for mut item in created {
         owned_forms.account_for_physical(&item.uuid, &mut item.members)?;
+        physical_commands.account_for_physical(
+            &item.facts.kind,
+            &item.uuid,
+            &item.row,
+            &mut item.members,
+        )?;
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
         let collection = all
             .iter()
@@ -298,7 +403,13 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    information_registers::bind_recorders(information_registers, accumulation_registers, &created)?;
+    information_registers::bind_recorders(
+        information_registers,
+        accumulation_registers,
+        accounting_registers,
+        calculation_registers,
+        &created,
+    )?;
     for register in information_registers {
         register.bind_common(&common)?;
     }
@@ -333,19 +444,55 @@ pub(super) fn build(
         .attributes
         .iter()
         .try_fold(0usize, |count, attribute| {
-            let field = created
+            let exchange_field = exchange_plans
                 .iter()
-                .any(|owner| attribute.applies_to(&owner.uuid))
+                .any(|node| attribute.applies_to(&node.facts.uuid));
+            let field = exchange_field
+                || business_task
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || created
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.uuid))
                 || information_registers
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || accumulation_registers
                     .iter()
-                    .any(|owner| attribute.applies_to(&owner.header.uuid));
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || journals
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || sequences
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || calculation_charts
+                    .iter()
+                    .any(|chart| attribute.applies_to(&chart.facts.uuid))
+                || characteristic_charts
+                    .iter()
+                    .any(|chart| attribute.applies_to(&chart.facts.uuid))
+                || calculation_registers
+                    .iter()
+                    .any(|r| attribute.applies_to(&r.header.uuid))
+                || accounting_registers
+                    .iter()
+                    .any(|r| attribute.applies_to(&r.header.uuid))
+                || account_charts
+                    .iter()
+                    .any(|chart| attribute.applies_to(&chart.facts.uuid));
             let document_index = attribute.indexing != 0
-                && created.iter().any(|owner| {
-                    owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
-                });
+                && (exchange_field
+                    || created.iter().any(|owner| {
+                        owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
+                    })
+                    || journals
+                        .iter()
+                        .any(|owner| attribute.applies_to(&owner.header.uuid)));
+            let sequence_index = attribute.indexing != 0
+                && sequences
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
             let accumulation_index = attribute.indexing == 1
                 && accumulation_registers
                     .iter()
@@ -353,9 +500,17 @@ pub(super) fn build(
             count
                 .checked_add(usize::from(field))?
                 .checked_add(usize::from(document_index))?
+                .checked_add(usize::from(sequence_index))?
                 .checked_add(usize::from(accumulation_index))
         })
         .context("initial common attribute allocation overflow")?;
+    let business_allocations = business_task
+        .iter()
+        .try_fold(0usize, |count, owner| {
+            count.checked_add(owner.allocation_count()?)
+        })
+        .context("initial process/task allocation overflow")?;
+    let distributed = exchange_plans.iter().any(|plan| plan.distributed);
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -374,13 +529,35 @@ pub(super) fn build(
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
-        .and_then(|count| count.checked_add(usize::from(exchange_plan.is_some())))
+        .and_then(|count| count.checked_add(exchange_plans.len()))
+        .and_then(|count| count.checked_add(usize::from(distributed)))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
         .and_then(|count| count.checked_add(accumulation_allocations))
+        .and_then(|count| {
+            calculation_charts.iter().try_fold(count, |n, chart| {
+                n.checked_add(chart.allocation_count())?.checked_add(1)
+            })
+        })
+        .and_then(|count| count.checked_add(characteristic_charts.len().checked_mul(2)?))
+        .and_then(|count| {
+            sequences.iter().try_fold(count, |n, owner| {
+                n.checked_add(2)?.checked_add(owner.dimensions.len())
+            })
+        })
+        .and_then(|count| count.checked_add(journals.len()))
+        .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
+        .and_then(|count| {
+            accounting_registers.iter().try_fold(count, |n, register| {
+                n.checked_add(register.allocation_count())
+            })
+        })
+        .and_then(|count| count.checked_add(calculation_registers.len()))
         .and_then(|count| count.checked_add(common_allocations))
+        .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(external_allocations))
+        .and_then(|count| count.checked_add(service_tables.count()))
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
@@ -397,12 +574,11 @@ pub(super) fn build(
     nested_external_sources::allocate_in_owner_order(external_graphs, &mut running)?;
     // First application allocates all main tables before each owner's
     // attributes and sections. Incremental creation has a different order.
-    if let Some((exchange, _)) = exchange_plan {
-        ensure!(
-            common.applying(&exchange.facts.uuid).is_empty(),
-            "unmeasured common attribute on initial empty ExchangePlan"
-        );
+    for exchange in exchange_plans {
         running.allocate(&exchange.facts.uuid, exchange_plan::TABLE_KIND)?;
+    }
+    for chart in account_charts {
+        chart.allocate_main(&mut running)?;
     }
     for item in &created {
         running.allocate(&item.uuid, item.kind.table_kind())?;
@@ -412,6 +588,15 @@ pub(super) fn build(
             &enumeration.facts.uuid,
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
+    }
+    for chart in characteristic_charts {
+        chart.allocate_main(&mut running)?;
+    }
+    for chart in calculation_charts {
+        chart.allocate_main(&mut running)?;
+    }
+    for owner in business_task {
+        owner.allocate_main(&mut running)?;
     }
     // Measured initial global relation allocation occurs between catalog
     // and document member allocations.
@@ -451,6 +636,42 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::allocate_parameters(&mut running)?;
     }
+    for journal in journals {
+        journal.allocate(&mut running, &common)?;
+    }
+    service_tables.allocate(&mut running)?;
+    for chart in calculation_charts {
+        allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
+        chart.allocate_displacement(&mut running)?;
+    }
+    for register in calculation_registers {
+        register.allocate(&mut running)?;
+    }
+    for chart in account_charts {
+        allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
+    }
+    for register in accounting_registers {
+        register.allocate(&mut running, &common)?;
+    }
+    for register in accounting_registers {
+        register.allocate_option(&mut running)?;
+    }
+    for plan in exchange_plans {
+        allocate_shared_fields(&plan.facts.uuid, &mut running, &common)?;
+        for attribute in common.applying(&plan.facts.uuid) {
+            if attribute.indexing != 0
+                && running
+                    .names_after
+                    .number_of(&attribute.uuid, DOCUMENT_INDEX_KIND)
+                    .is_none()
+            {
+                running.allocate(&attribute.uuid, DOCUMENT_INDEX_KIND)?;
+            }
+        }
+    }
+    let registration = distributed
+        .then(|| running.allocate(NIL_UUID, exchange_plan::DISTRIBUTED_REGISTER_KIND))
+        .transpose()?;
     for item in constants {
         running.allocate(&item.uuid, CONSTANT_TABLE_KIND)?;
         running.allocate(&item.uuid, CONSTANT_VALUE_KIND)?;
@@ -464,10 +685,23 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.allocate_option(&mut running)?;
     }
+    for sequence in sequences {
+        sequence.allocate(&mut running, &common)?;
+    }
+    for chart in characteristic_charts {
+        allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
+    }
+    for owner in business_task {
+        owner.allocate_members(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
         }
+    }
+    // Calculation chart reservations precede scheduled jobs and Consts.
+    for _ in calculation_charts {
+        running.reserve();
     }
     for job in scheduled_jobs {
         running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
@@ -476,15 +710,29 @@ pub(super) fn build(
     // even with an empty Constants collection (four independent native probes).
     allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
-    let exchange_number = exchange_plan
-        .map(|(exchange, _)| {
-            running
-                .names_after
-                .number_of(&exchange.facts.uuid, exchange_plan::TABLE_KIND)
-                .context("initial ExchangePlan has no Node number")
-        })
-        .transpose()?;
-    if let Some(((exchange, _), table_number)) = exchange_plan.zip(exchange_number) {
+    for chart in characteristic_charts {
+        running.reserve();
+        chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    // Account charts also reserve a number after Consts, without a DBNames entry.
+    for chart in account_charts {
+        running.reserve();
+        chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    for register in accounting_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
+    for owner in business_task {
+        owner.append_names(&running.names_after, &mut table_names)?;
+    }
+    let node_number = |exchange: &exchange_plan::ExchangePlan| {
+        running
+            .names_after
+            .number_of(&exchange.facts.uuid, exchange_plan::TABLE_KIND)
+            .context("initial ExchangePlan has no Node number")
+    };
+    for exchange in exchange_plans {
+        let table_number = node_number(exchange)?;
         let facts = &exchange.facts;
         table_names.entries.push(
             NewTable {
@@ -535,6 +783,18 @@ pub(super) fn build(
             .entry()?,
         );
     }
+    for sequence in sequences {
+        sequence.append_names(&running.names_after, &mut table_names)?;
+    }
+    for chart in calculation_charts {
+        chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    for register in calculation_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
+    for journal in journals {
+        journal.append_names(&running.names_after, &mut table_names)?;
+    }
     for register in information_registers {
         register.append_names(&running.names_after, &mut table_names)?;
     }
@@ -573,6 +833,9 @@ pub(super) fn build(
         ..Default::default()
     };
     let context = create::initial_context(&inputs)?;
+    for sequence in sequences {
+        sequence.validate_mapped_types(&created, &context.refs)?;
+    }
     for option in functional_options {
         option.validate_location(constants, information_registers, &context.refs)?;
     }
@@ -583,7 +846,8 @@ pub(super) fn build(
             external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
             pending_external_parameters = false;
         }
-        let (object, mut entry) = create::plan_initial_created(&running, &schema, &context, item)?;
+        let (object, mut entry) =
+            create::plan_initial_created(&running, &schema, &context, item, legacy_catalog)?;
         super::additional_indexes::append(staged, &running.names_after, item, &mut entry)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
@@ -591,7 +855,89 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
+    for journal in journals {
+        journal.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    service_tables.append(&running.names_after, &mut schema, &mut tables)?;
+    for chart in calculation_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     let mut initial_rows = Vec::new();
+    for chart in account_charts {
+        let start = tables.len();
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+        let [table] = &tables[start..] else {
+            anyhow::bail!("unexpected account chart relation count")
+        };
+        if let Some(row) = chart.initial_row(table, legacy_account_rowversion.as_ref())? {
+            initial_rows.push(row);
+        }
+    }
+    for register in accounting_registers {
+        register.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for register in accounting_registers {
+        register.append_option(
+            &running.names_after,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
+    }
+    for exchange in exchange_plans {
+        let seed = exchange_seed.context("initial ExchangePlan requires a backend clock")?;
+        let generated = exchange.initial_node(
+            node_number(exchange)?,
+            publication_identity,
+            seed,
+            &running.names_after,
+            &context.common,
+        )?;
+        schema.append_initial(generated.schema_entry)?;
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
+    }
+    if let Some(number) = registration {
+        let entry = ibcmd_restructure::schema::configuration_change_entry(number)?;
+        tables.extend(ibcmd_restructure::schema::physical_tables(
+            &ibcmd_restructure::schema::TableView::new(&entry)?,
+        )?);
+        schema.append_initial(entry)?;
+    }
+    for register in calculation_registers {
+        register.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     for enumeration in enumerations {
         let number = running
             .names_after
@@ -607,20 +953,6 @@ pub(super) fn build(
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
     }
-    if let Some(((exchange, seed), number)) = exchange_plan.zip(exchange_number) {
-        let generated = exchange.initial_node(number, publication_identity, seed)?;
-        schema.insert_rebuilt(generated.schema_entry);
-        tables.push(generated.records.definition().clone());
-        initial_rows.push(generated.records);
-    }
-    super::scheduled_jobs::append_tables(
-        scheduled_jobs,
-        &running.names_after,
-        publication_identity,
-        &mut schema,
-        &mut tables,
-        &mut initial_rows,
-    )?;
     constants::append_tables(
         constants,
         &running.names_after,
@@ -659,6 +991,42 @@ pub(super) fn build(
             &mut initial_rows,
         )?;
     }
+    for sequence in sequences {
+        sequence.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for chart in characteristic_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for owner in business_task {
+        owner.append_tables(
+            business_task,
+            &running.names_after,
+            &context,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
+    }
+    super::scheduled_jobs::append_tables(
+        scheduled_jobs,
+        &running.names_after,
+        publication_identity,
+        &mut schema,
+        &mut tables,
+        &mut initial_rows,
+    )?;
     let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -667,9 +1035,47 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&table_names).with_defined_types(&context.refs);
-    let mut exchange_section = None;
-    let mut exchange_help = None;
-    if let Some((exchange, _)) = exchange_plan {
+    for chart in account_charts {
+        xdto.push(chart.xdto(&context.common, &refs)?);
+    }
+    super::account_charts::append_caches(
+        account_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
+    super::characteristic_charts::append_caches(
+        characteristic_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
+    super::accounting_registers::append_caches(
+        accounting_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+    )?;
+    super::calculation_charts::append_caches(
+        calculation_charts,
+        calculation_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
+    for owner in business_task {
+        xdto.push(owner.xdto(business_task, &refs, &context.common)?);
+    }
+    let mut exchange_types = BTreeMap::new();
+    let mut exchange_help = Vec::new();
+    for exchange in exchange_plans {
         let facts = &exchange.facts;
         let types = reference_type_slots(facts)?;
         sets.add_object(
@@ -679,16 +1085,8 @@ pub(super) fn build(
                 .map(|slot| (slot.index, slot.type_id.clone()))
                 .collect::<Vec<_>>(),
         )?;
-        exchange_section = Some(Section {
-            class: class_of_kind(exchange_plan::KIND)
-                .context("missing ExchangePlan class")?
-                .to_owned(),
-            entries: vec![Entry {
-                object: facts.uuid.clone(),
-                types,
-            }],
-        });
-        exchange_help = Some(HelpProps::exchange_plan_entry(facts)?);
+        exchange_types.insert(facts.uuid.as_str(), types);
+        exchange_help.push(HelpProps::exchange_plan_entry(facts)?);
         for property in [
             "ListPresentation",
             "ExtendedListPresentation",
@@ -701,11 +1099,32 @@ pub(super) fn build(
                 synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
             }
         }
+        let standard_lines = exchange_plan_standard_properties(&facts.name);
+        let mut occupied = std::collections::BTreeSet::new();
+        let mut attribute_lines = Vec::new();
+        for attribute in context.common.applying(&facts.uuid) {
+            let name = attribute.name.to_lowercase();
+            let token = format!(" name=\"{}\"", ibcmd_1c_text::escape_xml_text(&name));
+            ensure!(
+                occupied.insert(name)
+                    && !standard_lines
+                        .iter()
+                        .any(|line| line.to_lowercase().contains(&token)),
+                "duplicate shared XDTO property in {}",
+                facts.name
+            );
+            attribute_lines.push(attribute_property(
+                &attribute.name,
+                &attribute.pattern,
+                false,
+                &refs,
+            )?);
+        }
         xdto.push(InitialObject {
             family: Family::ExchangePlan,
             name: &facts.name,
-            standard_lines: exchange_plan_standard_properties(&facts.name),
-            attribute_lines: Vec::new(),
+            standard_lines,
+            attribute_lines,
             section_blocks: Vec::new(),
         });
     }
@@ -795,13 +1214,19 @@ pub(super) fn build(
                     object: facts.uuid.clone(),
                     owners: facts.references("Owners")?,
                 });
-                help.entries.push(HelpProps::catalog_entry(facts, false)?);
+                help.entries.push(HelpProps::initial_catalog_entry(
+                    facts,
+                    super::resources::has_help(staged, kind, &facts.uuid),
+                )?);
                 (
                     Family::Catalog,
                     standard_properties(&facts.name, catalog_shape(facts)?),
                 )
             } else {
-                help.entries.push(HelpProps::document_entry(facts, false)?);
+                help.entries.push(HelpProps::document_entry(
+                    facts,
+                    super::resources::has_help(staged, kind, &facts.uuid),
+                )?);
                 (
                     Family::Document,
                     document_standard_properties(&facts.name, document_shape(facts)?),
@@ -900,8 +1325,47 @@ pub(super) fn build(
             });
         }
     }
+    for chart in characteristic_charts {
+        xdto.push(chart.xdto(&context.common, &refs)?);
+    }
+    super::document_journals::append_caches(journals, &all, &mut sections, &mut synonyms)?;
+    super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
+    if !sequences.is_empty() || !journals.is_empty() {
+        use ibcmd_restructure::brace::serialize_row;
+        use ibcmd_restructure::service_cache::CACHE_59274B8D;
+        let mut relations = vec![
+            Brace::num(0),
+            Brace::atom(
+                sequences
+                    .len()
+                    .checked_add(journals.len())
+                    .context("document relationship count overflow")?,
+            ),
+        ];
+        relations.extend(sequences.iter().map(|item| {
+            Brace::List(vec![
+                Brace::atom(&item.header.uuid),
+                Brace::atom(item.first_document()),
+            ])
+        }));
+        relations.extend(journals.iter().map(|item| {
+            Brace::List(vec![
+                Brace::atom(&item.header.uuid),
+                Brace::atom(item.first_document()),
+            ])
+        }));
+        service.insert(CACHE_59274B8D, serialize_row(&Brace::List(relations)));
+    }
     super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
     let mut register_help = Vec::new();
+    super::business_task::append_caches(
+        business_task,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut register_help,
+    )?;
     information_registers::append_caches(
         information_registers,
         &all,
@@ -987,7 +1451,36 @@ pub(super) fn build(
     help.entries.extend(exchange_help);
     help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
-    sections.extend(exchange_section);
+    if !exchange_plans.is_empty() {
+        let order = iteration_order(exchange_plans.iter().map(|plan| plan.facts.uuid.as_str()))?;
+        sections.push(Section {
+            class: class_of_kind(exchange_plan::KIND)
+                .context("missing ExchangePlan class")?
+                .to_owned(),
+            entries: order
+                .into_iter()
+                .map(|id| {
+                    Ok(Entry {
+                        object: id.to_owned(),
+                        types: exchange_types
+                            .remove(id)
+                            .context("missing exchange type slots")?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        });
+    }
+    if !filters.is_empty() {
+        super::filter_criteria::append(
+            filters,
+            &all,
+            &mut sections,
+            &mut table_names,
+            &mut synonyms,
+            service,
+        )?;
+        service.insert(rows::NAMES_TABLES, table_names.render());
+    }
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     external_sources::append_index(external_owners, &all, &mut sections)?;
     nested_external_sources::append_types(external_graphs, &mut sections)?;
@@ -1009,6 +1502,12 @@ pub(super) fn build(
         }
     }
     for register in accumulation_registers {
+        recorders.push(register.recorder_owner(&created)?);
+    }
+    for register in calculation_registers {
+        recorders.push(register.recorder_owner(&created)?);
+    }
+    for register in accounting_registers {
         recorders.push(register.recorder_owner(&created)?);
     }
     let recorder_order = created
@@ -1043,7 +1542,16 @@ pub(super) fn build(
             values,
         })
         .collect::<Vec<_>>();
-    let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    let deferred = calculation_charts
+        .iter()
+        .map(|chart| chart.xdto(&context.common, &refs, calculation_charts.len() == 1))
+        .collect::<Result<Vec<_>>>()?;
+    let accounting = accounting_registers
+        .iter()
+        .map(|register| register.xdto(account_charts, &created, &refs, &context.common))
+        .collect::<Result<Vec<_>>>()?;
+    let mut model =
+        XdtoModel::initial_objects_with_charts(&xdto, &enum_types, &deferred, &accounting)?;
     nested_external_sources::append_xdto(external_graphs, &mut model)?;
     for register in information_registers {
         register.append_xdto(&created, &refs, &context.common, &mut model)?;
@@ -1051,7 +1559,22 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.append_xdto(&created, &refs, &context.common, &mut model)?;
     }
+    for sequence in sequences {
+        sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
+    }
     constants::append_xdto(constants, &refs, &mut model)?;
+    for chart in &deferred {
+        model.append_deferred_initial_object(chart)?;
+    }
+    for register in calculation_registers {
+        register.append_xdto(
+            calculation_charts,
+            &created,
+            &context.common,
+            &refs,
+            &mut model,
+        )?;
+    }
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {
         schema,

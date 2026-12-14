@@ -1,4 +1,4 @@
-//! Separately stored managed forms of initial physical owners.
+//! Separately stored Form descriptors and their verified managed bundles.
 use crate::{
     restructure::{
         caches::members::Members,
@@ -56,11 +56,27 @@ impl InitialOwnedForms {
             .map_or(&[], |range| &self.forms[range.clone()])
     }
 
+    /// Compare the independent ownership census with the exact ordered
+    /// collection already bound to this owner. A Template or other member
+    /// cannot substitute for a Form with the same metadata identity.
+    pub fn matches_collection(&self, owner: &str, tree: &Brace) -> Result<bool> {
+        use ibcmd_metadata_model::metadata_model::export::names::owned_objects_with_classes_strict;
+        let declared = owned_objects_with_classes_strict(tree)?;
+        Ok(declared
+            .iter()
+            .map(|(class, kind, id)| (*class, *kind, id.as_str()))
+            .eq(self
+                .of_owner(owner)
+                .iter()
+                .map(|form| (form.class, FORM_KIND, form.facts.header.uuid.as_str()))))
+    }
+
     pub fn bind_owner(
         &mut self,
         owner: &str,
         full_name: &str,
         collection: InitialForms,
+        legacy_catalog: bool,
         staged: &BTreeMap<String, &Vec<u8>>,
         context: &mut ExportContext,
     ) -> Result<()> {
@@ -84,7 +100,7 @@ impl InitialOwnedForms {
                 "unrepresentable Form name"
             );
             ensure!(
-                facts.is_managed,
+                facts.is_managed || (legacy_catalog && !facts.include_help_in_contents),
                 "nested metadata outside declared inline first-application scope: ordinary owned Form publication is unmeasured"
             );
             context.names.add(&names);
@@ -147,9 +163,18 @@ impl InitialOwnedForms {
                 "unrepresented owned Form field or layout"
             );
             let key = format!("{id}{}", route.suffix());
-            let body = staged.get(&key).context("missing owned Form bundle")?;
-            super::forms::validate_body(body, context)
-                .with_context(|| format!("invalid form bundle {key}"))?;
+            if form.facts.is_managed {
+                let body = staged.get(&key).context("missing owned Form bundle")?;
+                super::forms::validate_body(body, context)
+                    .with_context(|| format!("invalid form bundle {key}"))?;
+            } else {
+                // Both Version8_1 witnesses carry a descriptor only. Keep
+                // the managed bundle and ordinary binary layouts distinct.
+                ensure!(
+                    !staged.contains_key(&key),
+                    "unmeasured ordinary Form body {key}"
+                );
+            }
         }
         Ok(())
     }
@@ -185,7 +210,7 @@ impl InitialOwnedForms {
                     ensure!(
                         self.of_owner(&owner.uuid)
                             .iter()
-                            .any(|f| f.facts.header.uuid == id),
+                            .any(|f| f.facts.header.uuid == id && f.facts.is_managed),
                         "form reference has no admitted owner"
                     );
                     roles.entry(id).or_insert(*role);

@@ -27,6 +27,7 @@ pub mod form_source_defaults;
 pub mod graphical_scheme;
 pub mod interface;
 pub mod role_rights;
+pub mod service_relations;
 pub mod spreadsheet_value_list;
 pub mod subsystem_service_cache;
 
@@ -19818,8 +19819,16 @@ pub mod websocket_client;
 /// Native collection envelopes preserve absence independently of item count.
 pub mod optional_metadata_collection;
 
+pub mod account_chart;
+pub mod accounting_register;
 pub mod accumulation_register;
+pub mod business_task;
+pub mod calculation_chart;
+pub mod characteristic_chart;
 pub mod dcs_picture_values;
+pub mod document_journal;
+pub mod filter_service_cache;
 pub mod information_register;
 pub mod information_register_policy;
 pub mod metadata_attribute_body;
+pub mod sequence;

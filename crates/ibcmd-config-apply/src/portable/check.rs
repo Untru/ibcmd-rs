@@ -28,8 +28,8 @@ use ibcmd_restructure::{
     service_cache::{COMMON_TEMPLATE_KIND, ROLE_KIND, configuration_rows as service},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
-    validate_retained_scalar_template_body, validate_retained_template_copy,
+    BootstrapProfile, RetainedTemplates, ServiceRow, retained_scalar_template_kind,
+    validate_module_payload, validate_retained_scalar_template_body,
 };
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
@@ -288,6 +288,7 @@ struct Provider<'a, 'r> {
     file_help: bool,
     changed_help: RefCell<BTreeSet<String>>,
     template_owners: RefCell<BTreeMap<String, String>>,
+    cf_placeholder_body: Option<String>,
     profile: BootstrapProfile,
     compatibility: u32,
     file_role_rights: Option<&'r str>,
@@ -318,6 +319,7 @@ impl<'a, 'r> Provider<'a, 'r> {
             file_help,
             changed_help: RefCell::default(),
             template_owners: RefCell::default(),
+            cf_placeholder_body: None,
             profile,
             file_role_rights,
             compatibility: parse_version_plain(
@@ -331,7 +333,7 @@ impl<'a, 'r> Provider<'a, 'r> {
     /// Classify every physically staged body of a declared CommonTemplate
     /// even when its bytes are identical. Both ordinary publication routes
     /// must bind the root owner, exact retained descriptor, suffix and codec.
-    fn validate_staged_templates(&self, inputs: &Inputs) -> Result<()> {
+    fn validate_staged_templates(&self, inputs: &Inputs, mode: OrdinaryStage) -> Result<()> {
         let root_owner =
             parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?
                 .configuration_uuid;
@@ -349,11 +351,21 @@ impl<'a, 'r> Provider<'a, 'r> {
             .into_iter()
             .map(|id| id.to_ascii_lowercase())
             .collect();
+        if templates.is_empty() {
+            return Ok(());
+        }
+        let mut retained = RetainedTemplates::new(self.profile, self.compatibility)?;
+        if mode == OrdinaryStage::IdenticalReimport
+            && inputs.old_root == inputs.staged_root
+            && self.old.same_row_parts(self.staged, &root_owner)
+        {
+            retained = retained.bind_reimport_root(&root, &inputs.old_descriptors)?;
+        }
         for name in self.staged.names() {
             if let RowName::Body { owner, suffix } = parse_row_name(name)
                 && templates.contains(owner)
             {
-                self.validate_template_body(inputs, name, owner, suffix)?;
+                self.validate_template_body(inputs, name, owner, suffix, &retained)?;
             }
         }
         Ok(())
@@ -362,6 +374,7 @@ impl<'a, 'r> Provider<'a, 'r> {
     fn validate_template_versions(&self, inputs: &Inputs) -> Result<()> {
         let changed = self.changed.borrow();
         for (owner, body) in self.template_owners.borrow().iter() {
+            let placeholder = self.cf_placeholder_body.as_ref() == Some(body);
             for name in [owner, body] {
                 let before = inputs
                     .old_versions
@@ -372,8 +385,8 @@ impl<'a, 'r> Provider<'a, 'r> {
                     .get(name)
                     .context("scalar template has no staged version entry")?;
                 ensure!(
-                    !uuid::Uuid::parse_str(before)?.is_nil()
-                        && !uuid::Uuid::parse_str(after)?.is_nil()
+                    uuid::Uuid::parse_str(before)?.is_nil() == placeholder
+                        && uuid::Uuid::parse_str(after)?.is_nil() == placeholder
                         && (!changed.contains(body) || before != after),
                     "selected scalar template owner/body version is nil or did not advance: {name}"
                 );
@@ -388,6 +401,7 @@ impl<'a, 'r> Provider<'a, 'r> {
         name: &str,
         owner: &str,
         suffix: &str,
+        templates: &RetainedTemplates,
     ) -> Result<()> {
         // The caller binds the declared root owner; the shared apply
         // checker independently resolves it in its complete graph. Never
@@ -406,25 +420,24 @@ impl<'a, 'r> Provider<'a, 'r> {
             .context("existing CommonTemplate route has no prior body")?;
         // An unrelated module edit advances the generation of the entire
         // configuration. Compare only the two bound template identities.
+        let placeholder = self.cf_placeholder_body.as_deref() == Some(name);
         let retained = [owner, name].iter().all(|&key| {
             inputs.old_versions.get(key).is_some_and(|version| {
                 inputs.new_versions.get(key) == Some(version)
-                    && uuid::Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())
+                    && uuid::Uuid::parse_str(version).is_ok_and(|id| id.is_nil() == placeholder)
             })
         });
-        if retained
+        let copy = retained
             && self.old.same_row_parts(self.staged, owner)
-            && self.old.same_row_parts(self.staged, name)
-        {
-            validate_retained_template_copy(
-                self.profile,
-                self.compatibility,
-                owner,
-                &descriptor,
-                suffix,
-                &previous,
-            )
-            .context("invalid retained CommonTemplate body")?;
+            && self.old.same_row_parts(self.staged, name);
+        ensure!(
+            !placeholder || copy,
+            "unversioned CF template requires an exact copy"
+        );
+        if copy {
+            templates
+                .validate_copy(owner, &descriptor, suffix, &previous)
+                .context("invalid retained CommonTemplate body")?;
         } else {
             let kind = retained_scalar_template_kind(
                 self.profile,
@@ -885,7 +898,7 @@ pub(super) fn enum_order(
         }
     }
     let provider = Provider::new(&old, &staged, profile, false, None)?;
-    provider.validate_staged_templates(&inputs)?;
+    provider.validate_staged_templates(&inputs, OrdinaryStage::Change)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         !verdict.incomplete
@@ -1000,7 +1013,7 @@ fn require_no_removed_enum_reference(
 /// stamps when importing an unchanged tree. This is checked *after* the
 /// ordinary inventories, owner, root, profile and semantic verdict. Compare
 /// ordered pairs as well: a normalized map alone loses spelling and order.
-fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
+pub(super) fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
     use crate::mssql_config_apply::versions::parse_versions_plain;
     let services = [service::ROOT, service::VERSION, service::VERSIONS];
     if staged.rows.len() != services.len()
@@ -1063,6 +1076,59 @@ fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
             || placeholders == BTreeSet::from([service::ROOT, service::VERSION])))
 }
 
+/// The CF converter clears the stamps of two uncounted archive entries,
+/// inserts the two empty service stamps and sorts the resulting inventory.
+/// A template can retain these placeholders only as a complete owner/body
+/// pair in a proved identical reimport. The source archive's original order
+/// is no longer present in the database.
+fn cf_placeholder_body(old: &Rows<'_>, inputs: &Inputs) -> Result<Option<String>> {
+    use ibcmd_restructure::brace::NIL_UUID;
+    let versions = &inputs.old_versions;
+    if versions.len() != old.rows.len()
+        || versions != &inputs.new_versions
+        || [service::ROOT, service::VERSION]
+            .iter()
+            .any(|&key| versions.get(key).map(String::as_str) != Some(NIL_UUID))
+    {
+        return Ok(None);
+    }
+    let mut empty = versions
+        .iter()
+        .filter_map(|(key, version)| (version == NIL_UUID && !is_service(key)).then_some(key));
+    let (Some(owner), Some(body), None) = (empty.next(), empty.next(), empty.next()) else {
+        return Ok(None);
+    };
+    if !matches!(parse_row_name(body), RowName::Body { owner: id, .. } if id == owner) {
+        return Ok(None);
+    }
+    let Ok(ordered) = crate::mssql_config_apply::versions::parse_versions_plain(
+        &old.plain(service::VERSIONS)?
+            .context("missing CF versions map")?,
+    ) else {
+        // checked_stage already verified the native map and its full inventory.
+        // A counted prefix is valid there, but cannot prove CF conversion.
+        return Ok(None);
+    };
+    let Some(stamp) = versions.get(service::VERSIONS) else {
+        return Ok(None);
+    };
+    let stamp = uuid::Uuid::parse_str(stamp)?;
+    if stamp.is_nil()
+        || stamp == ordered.generation
+        || ordered
+            .entries
+            .iter()
+            .zip(old.rows.values())
+            .any(|((key, id), parts)| {
+                parts.first().is_none_or(|row| row.name != *key)
+                    || (key != service::VERSIONS && *id == stamp)
+            })
+    {
+        return Ok(None);
+    }
+    Ok(Some(body.clone()))
+}
+
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
@@ -1085,8 +1151,11 @@ pub(super) fn check_change(
             .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
         "metadata descriptor changes require a typed service transition"
     );
-    let provider = Provider::new(&old, &staged, profile, file_help, file_role_rights)?;
-    provider.validate_staged_templates(&inputs)?;
+    let mut provider = Provider::new(&old, &staged, profile, file_help, file_role_rights)?;
+    if mode == OrdinaryStage::IdenticalReimport {
+        provider.cf_placeholder_body = cf_placeholder_body(&old, &inputs)?;
+    }
+    provider.validate_staged_templates(&inputs, mode)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         !verdict.needs_restructuring
@@ -1270,7 +1339,7 @@ pub(super) fn catalog_addition(
     // no changed body is admitted in this structural transition. Equality
     // alone, however, is not the typed admission of a staged template.
     let provider = Provider::new(&old, &staged, profile, false, None)?;
-    provider.validate_staged_templates(&inputs)?;
+    provider.validate_staged_templates(&inputs, OrdinaryStage::Change)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         provider.changed.borrow().is_empty(),

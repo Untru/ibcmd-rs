@@ -75,17 +75,16 @@ impl Dependencies {
     ) -> Result<Self> {
         let mut uses = Vec::<(String, Vec<String>)>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
-        if generated.is_empty() {
+        let mut declared = BTreeMap::new();
+        for id in generated.iter().filter_map(Generated::defined_type_id) {
+            ensure!(
+                declared.insert(Uuid::parse_str(id)?, id).is_none(),
+                "duplicate declared type identity"
+            );
+        }
+        if declared.is_empty() {
             return Ok(Self { uses, dependants });
         }
-        let declared = generated
-            .iter()
-            .map(|owner| Ok((Uuid::parse_str(owner.type_id())?, owner.type_id())))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        ensure!(
-            declared.len() == generated.len(),
-            "duplicate declared type identity"
-        );
         let mut use_positions = BTreeMap::<String, usize>::new();
         let mut reverse_positions = BTreeMap::<String, usize>::new();
         let mut add_use = |owners: &[&str], referenced: Vec<String>| -> Result<()> {

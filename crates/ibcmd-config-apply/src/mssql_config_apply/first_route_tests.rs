@@ -71,7 +71,7 @@ fn stage_profile(is85: bool) -> ConfigurationSnapshot {
 }
 
 pub(crate) fn repair_stage(is85: bool) -> ConfigurationSnapshot {
-    stage_profile_with_objects(is85, false, false, None, true)
+    stage_profile_with_objects(is85, false, false, None, true, None)
 }
 
 pub(crate) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
@@ -226,7 +226,7 @@ fn stage_profile_with_cohort(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
 ) -> ConfigurationSnapshot {
-    stage_profile_with_objects(is85, enums, constants, accumulation, false)
+    stage_profile_with_objects(is85, enums, constants, accumulation, false, None)
 }
 
 fn stage_profile_with_objects(
@@ -235,6 +235,7 @@ fn stage_profile_with_objects(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
     repair: bool,
+    exchange: Option<&str>,
 ) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -273,6 +274,25 @@ fn stage_profile_with_objects(
             &mut files,
             case,
         );
+        files[0].1 = Arc::new(config.clone());
+    }
+    if let Some(exchange) = exchange {
+        let relative = format!("ExchangePlans/{exchange}.xml");
+        let native = fixtures
+            .join("../1c-fixtures/coverage")
+            .join(if is85 { "8.5.1.1529" } else { "8.3.27.2214" })
+            .join("combined/native");
+        files.push((
+            source.join(&relative),
+            Arc::new(std::fs::read(native.join(relative)).unwrap()),
+        ));
+        config = String::from_utf8(config)
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                &format!("<ExchangePlan>{exchange}</ExchangePlan></ChildObjects>"),
+            )
+            .into_bytes();
         files[0].1 = Arc::new(config.clone());
     }
     if repair {
@@ -460,6 +480,7 @@ struct Mock {
     source: ConfigurationSnapshot,
     stage_drift: bool,
     fail_seed_receipt: bool,
+    registration_pending: bool,
 }
 impl SqlClient for Mock {
     fn dbms(&self) -> Dbms {
@@ -548,7 +569,7 @@ impl SqlClient for Mock {
             && query.contains("_ConfigChngR_ExtProps")
             && query.contains("_ConfigChngR")
         {
-            return emit(vec![integer(1)]);
+            return emit(vec![integer(i64::from(!self.registration_pending))]);
         }
         if query.contains(".dbo.Params WHERE FileName LIKE")
             || query.contains(".dbo.SchemaStorage WHERE Status <> 100")
@@ -689,6 +710,10 @@ impl SqlClient for Mock {
 }
 
 fn mock(source: ConfigurationSnapshot) -> SqlExec {
+    mock_registration(source, false)
+}
+
+fn mock_registration(source: ConfigurationSnapshot, registration_pending: bool) -> SqlExec {
     SqlExec::with_client(
         SqlTarget {
             server: "synthetic".into(),
@@ -700,6 +725,7 @@ fn mock(source: ConfigurationSnapshot) -> SqlExec {
             source,
             stage_drift: false,
             fail_seed_receipt: false,
+            registration_pending,
         }),
     )
 }
@@ -905,6 +931,7 @@ fn first_constant_route_renders_exact_typed_singletons_and_held_postimage() {
                 source,
                 stage_drift: true,
                 fail_seed_receipt: false,
+                registration_pending: false,
             }),
         );
         assert!(plan_with_gate(&sql, &options, &NeverGate).is_err());
@@ -1016,6 +1043,7 @@ fn first_accumulation_option_renders_typed_seed_and_failed_receipt_preserves_rec
                     source,
                     stage_drift: false,
                     fail_seed_receipt: true,
+                    registration_pending: false,
                 }),
             );
             let scratch = TestScratch::adopt(std::env::temp_dir().join(format!(
@@ -1066,6 +1094,7 @@ fn first_constant_route_propagates_failed_seed_receipt_and_retains_preimages() {
                 source,
                 stage_drift: false,
                 fail_seed_receipt: true,
+                registration_pending: false,
             }),
         );
         let scratch = TestScratch::adopt(std::env::temp_dir().join(format!(
@@ -1408,6 +1437,7 @@ fn first_route_refuses_staged_inventory_drift() {
             source: stage(),
             stage_drift: true,
             fail_seed_receipt: false,
+            registration_pending: false,
         }),
     );
     let options = ConfigApplyOptions::new(
@@ -1468,7 +1498,10 @@ fn combined_first_route_requires_original_stage_not_merely_generation() {
 }
 
 fn ordinary_service_refresh_85() -> ConfigurationSnapshot {
-    let mut source = ordinary_existing_module_stage_85();
+    service_refresh(ordinary_existing_module_stage_85())
+}
+
+fn service_refresh(mut source: ConfigurationSnapshot) -> ConfigurationSnapshot {
     source.staged = source
         .active
         .iter()
@@ -1668,4 +1701,233 @@ fn ordinary_service_refresh_recognizes_only_the_cf_placeholder_pair() {
             assert!(result.is_err(), "{fault}");
         }
     }
+}
+
+#[test]
+fn sql_2342_refresh_accepts_only_the_service_inventory() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let ordinary = crate::portable::plan_first(
+        &stage_profile(false),
+        &BootstrapOptions {
+            profile: BootstrapProfile::Platform83,
+            ..Default::default()
+        },
+        &StoredTimestamp::SqlServer(CLOCK.into()),
+    )
+    .unwrap()
+    .output()
+    .clone();
+    let source = service_refresh(ordinary);
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+    let script = plan.script.as_deref().unwrap();
+    assert!(plan.report.new_generation.is_some());
+    assert!(script.contains("DELETE FROM dbo.ConfigSave;"));
+    assert!(script.contains("COMMIT TRANSACTION;"));
+    assert!(!script.to_ascii_lowercase().contains("create table dbo."));
+    assert!(!script.contains("UPDATE dbo.SchemaStorage SET"));
+    assert!(!script.contains("INSERT INTO dbo.Params ("));
+    let mut extra = source.clone();
+    let descriptor = extra
+        .active
+        .iter()
+        .find(|r| Uuid::parse_str(&r.name).is_ok())
+        .unwrap()
+        .clone();
+    extra.staged.push(descriptor);
+    assert!(plan_with_gate(&mock(extra), &options, &NeverGate).is_err());
+    let mut invalid = source;
+    invalid
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "version")
+        .unwrap()
+        .attributes = 1;
+    assert!(plan_with_gate(&mock(invalid), &options, &NeverGate).is_err());
+}
+
+#[test]
+fn sql_2342_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
+    check_node_refresh(MssqlNativePlatformProfile::Platform8_3_27_2342, false, true);
+}
+
+#[test]
+fn sql_1529_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
+    check_node_refresh(MssqlNativePlatformProfile::Platform8_5_1_1529, true, true);
+}
+
+#[test]
+fn sql_1529_ordinary_node_refresh_proves_both_registration_relations_absent() {
+    check_node_refresh(MssqlNativePlatformProfile::Platform8_5_1_1529, true, false);
+}
+
+#[test]
+fn sql_2342_ordinary_node_refresh_proves_both_registration_relations_absent() {
+    check_node_refresh(
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        false,
+        false,
+    );
+}
+
+fn node_refresh_source(modern: bool, distributed: bool) -> ConfigurationSnapshot {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    let plan_name = if distributed {
+        "CovDistributedInfoBase_true"
+    } else {
+        "CovTemplate"
+    };
+    let stage = stage_profile_with_objects(modern, false, false, None, false, Some(plan_name));
+    let publication = crate::portable::plan_first_mssql_exchange(
+        &stage,
+        &BootstrapOptions {
+            profile: if modern {
+                BootstrapProfile::Platform85
+            } else {
+                BootstrapProfile::Platform83
+            },
+            ..Default::default()
+        },
+        &StoredTimestamp::SqlServer(CLOCK.into()),
+        ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap(),
+        modern,
+    )
+    .unwrap();
+    service_refresh(publication.output().clone())
+}
+
+#[test]
+fn sql_1529_node_refresh_rejects_a_missing_or_foreign_registration_identity() {
+    use ibcmd_restructure::{names::DbNames, service_cache::DB_NAMES};
+    use ibcmd_restructure_engine::restructure::bootstrap::DISTRIBUTED_REGISTER_KIND;
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    for damage in [
+        "missing-register",
+        "orphan-register",
+        "missing-node",
+        "foreign-node",
+    ] {
+        let mut source = node_refresh_source(true, damage != "orphan-register");
+        let row = source
+            .params
+            .iter_mut()
+            .find(|r| r.name.eq_ignore_ascii_case(DB_NAMES))
+            .unwrap();
+        let mut names = DbNames::parse_row(&row.bytes).unwrap();
+        match damage {
+            "missing-register" => names
+                .entries
+                .retain(|entry| entry.kind != DISTRIBUTED_REGISTER_KIND),
+            "orphan-register" => {
+                let n = names.max + 1;
+                names
+                    .append(&uuid::Uuid::nil().to_string(), DISTRIBUTED_REGISTER_KIND, n)
+                    .unwrap();
+            }
+            "missing-node" => names.entries.retain(|entry| entry.kind != "Node"),
+            "foreign-node" => {
+                names
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.kind == "Node")
+                    .unwrap()
+                    .uuid = uuid::Uuid::new_v4().to_string();
+            }
+            _ => unreachable!(),
+        }
+        row.bytes = names.to_row().unwrap();
+        row.data_size = row.bytes.len() as u64;
+        let failure = plan_with_gate(&mock(source), &options, &NeverGate)
+            .err()
+            .expect(damage);
+        assert!(
+            format!("{failure:#}").contains("exchange plan registration"),
+            "{damage}: {failure:#}"
+        );
+    }
+}
+
+fn check_node_refresh(platform: MssqlNativePlatformProfile, modern: bool, distributed: bool) {
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        platform,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let source = node_refresh_source(modern, distributed);
+    assert!(crate::portable::registration_work(&source).unwrap());
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+    let sql = plan.script.as_deref().unwrap();
+    let start = sql.find("DELETE FROM dbo.Config WHERE").unwrap();
+    let end = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
+    for table in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
+        let held = if distributed {
+            format!("FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK)")
+        } else {
+            assert!(!sql.contains(&format!("FROM dbo.{table} WITH")));
+            format!("OBJECT_ID(N'dbo.{table}') IS NULL")
+        };
+        assert!(sql[..start].contains(&held));
+        assert!(sql[end..].contains(&held));
+        for op in ["DELETE FROM", "UPDATE", "INSERT INTO"] {
+            assert!(!sql.contains(&format!("{op} dbo.{table}")));
+        }
+    }
+    let pending = plan_with_gate(
+        &mock_registration(source.clone(), true),
+        &options,
+        &NeverGate,
+    )
+    .err()
+    .expect("pending changes must prevent planning");
+    assert!(format!("{pending:#}").contains("unclassified registration relations"));
+    let mut edited = source;
+    edited
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "root")
+        .unwrap()
+        .attributes = 1;
+    assert!(plan_with_gate(&mock(edited), &options, &NeverGate).is_err());
+}
+
+#[test]
+fn first_route_checks_new_tables_together_after_taking_each_lock() {
+    let sql = mock(repair_stage(false));
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_3_27_2214,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let plan = plan_with_gate(&sql, &options, &NeverGate).unwrap();
+    let script = plan.script.unwrap();
+    let locks = "WITH(TABLOCKX,HOLDLOCK) OPTION (EXPAND VIEWS)";
+    assert!(script.matches(locks).count() >= 2);
+    let post = &script[script.rfind(locks).unwrap()..];
+    assert_eq!(post.matches("GROUP BY c.object_id").count(), 1);
+    assert_eq!(post.matches("GROUP BY i.object_id, i.index_id").count(), 1);
+    assert!(post.contains("ORDER BY c.column_id"));
+    assert!(post.contains("ORDER BY ic.key_ordinal"));
+    assert!(post.contains("i.is_primary_key"));
+    assert!(post.contains("i.is_unique"));
+    assert!(post.contains("i.type IN (1, 2)"));
+    let commit = post.find("COMMIT TRANSACTION").unwrap();
+    assert!(post[..commit].contains("THROW 57504"));
+    assert!(post[..commit].contains("FROM @new_expected_keys EXCEPT"));
+    assert!(post[..commit].contains("FROM @new_actual_keys EXCEPT"));
 }

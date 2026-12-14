@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
-    extension::assert_structure,
+    extension::{assert_new_structures, assert_structure},
     initial::{InitialDateTime, InitialTableRows, InitialValue},
     schema::{Column, PhysicalTable, SqlType, create_index_sql, create_table_sql},
     service_cache::configuration_rows,
@@ -67,6 +67,23 @@ pub(super) fn plan(
     plan_portable(client, options, report, staged, storage, Mode::First, None)
 }
 
+/// A refresh-only profile cannot enter the module writer with a body or
+/// descriptor. The complete snapshot is rebound to this inventory before
+/// the shared planner verifies the old and new version maps.
+pub(super) fn admitted_portable_stage(
+    profile: crate::mssql_platform_profile::MssqlNativePlatformProfile,
+    staged: &[RowMeta],
+) -> bool {
+    use configuration_rows::{ROOT, VERSION, VERSIONS};
+    let required = [ROOT, VERSION, VERSIONS];
+    profile.require_portable_existing_module_supported().is_ok()
+        || (profile.require_service_refresh_supported().is_ok()
+            && staged.len() == required.len()
+            && required
+                .iter()
+                .all(|name| staged.iter().any(|row| row.name == *name && row.part == 0)))
+}
+
 pub(super) fn plan_existing_module(
     client: &dyn SqlClient,
     options: &ConfigApplyOptions,
@@ -74,9 +91,10 @@ pub(super) fn plan_existing_module(
     staged: Vec<RowMeta>,
     storage: &crate::mssql_platform_profile::MssqlStorageVerification,
 ) -> Result<ConfigApplyPlan> {
-    options
-        .platform_profile
-        .require_portable_existing_module_supported()?;
+    ensure!(
+        admitted_portable_stage(options.platform_profile, &staged),
+        "SQL Server profile does not admit this existing configuration inventory"
+    );
     ensure!(
         options.exclusivity == Exclusivity::SqlSessions,
         "portable existing module requires direct exclusive SQL access"
@@ -193,8 +211,24 @@ fn existing_binding(
     )
 }
 
+// Both current-node registration relations must be ordinary, visible,
+// empty tables. Recheck under table locks before DML and again afterwards.
+const EMPTY_NODE_REGISTRATION: &str = concat!(
+    "OBJECT_ID(N'dbo._ConfigChngR', N'U') IS NOT NULL AND OBJECT_ID(N'dbo._ConfigChngR_ExtProps', N'U') IS NOT NULL ",
+    "AND NOT EXISTS (SELECT 1 FROM sys.security_predicates WHERE target_object_id IN (OBJECT_ID(N'dbo._ConfigChngR'),OBJECT_ID(N'dbo._ConfigChngR_ExtProps'))) ",
+    "AND NOT EXISTS (SELECT 1 FROM dbo._ConfigChngR WITH (TABLOCKX, HOLDLOCK)) ",
+    "AND NOT EXISTS (SELECT 1 FROM dbo._ConfigChngR_ExtProps WITH (TABLOCKX, HOLDLOCK))"
+);
+
 const NO_REGISTRATION_OBJECTS: &str =
     "OBJECT_ID(N'dbo._ConfigChngR') IS NULL AND OBJECT_ID(N'dbo._ConfigChngR_ExtProps') IS NULL";
+
+fn registration_guard_for(class: Option<portable::ServiceRegistration>) -> &'static str {
+    match class {
+        Some(portable::ServiceRegistration::Distributed) => EMPTY_NODE_REGISTRATION,
+        Some(portable::ServiceRegistration::Ordinary) | None => NO_REGISTRATION_OBJECTS,
+    }
+}
 
 fn plan_portable(
     client: &dyn SqlClient,
@@ -241,6 +275,7 @@ fn plan_portable(
     } else {
         None
     };
+    let mut service_registration = None;
     let (publication, layout) = match mode {
         Mode::First => {
             let bootstrap = BootstrapOptions {
@@ -250,13 +285,20 @@ fn plan_portable(
             use crate::mssql_platform_profile::MssqlNativePlatformProfile as Platform;
             let publication = if matches!(
                 options.platform_profile,
-                Platform::Platform8_3_27_2214 | Platform::Platform8_5_1_1529
+                Platform::Platform8_3_27_2214
+                    | Platform::Platform8_3_27_2342
+                    | Platform::Platform8_5_1_1529
+                    | Platform::Platform8_5_1_1150
             ) {
                 portable::plan_first_mssql_exchange(
                     &source,
                     &bootstrap,
                     &now,
                     logical_seed_clock(&now, offset_value)?,
+                    matches!(
+                        options.platform_profile,
+                        Platform::Platform8_3_27_2214 | Platform::Platform8_5_1_1529
+                    ),
                 )?
             } else {
                 portable::plan_first(&source, &bootstrap, &now)?
@@ -265,12 +307,28 @@ fn plan_portable(
                 client,
                 &options.database,
                 storage,
-                !publication.created_tables().is_empty(),
+                !publication.created_tables().is_empty()
+                    || !publication.existing_initial_rows().is_empty(),
             )?;
             (publication, layout)
         }
         Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
-            let registration = client.query_rows(&format!("USE {db}; SELECT CAST(CASE WHEN {NO_REGISTRATION_OBJECTS} THEN 1 ELSE 0 END AS bigint);"), &[])?;
+            let has_nodes = portable::registration_work(&source)?;
+            if mode == Mode::ExistingModule
+                && options
+                    .platform_profile
+                    .require_service_refresh_supported()
+                    .is_ok()
+            {
+                service_registration = portable::service_registration(&source)?;
+            }
+            let predicate = registration_guard_for(service_registration);
+            let registration = client.query_rows(
+                &format!(
+                    "USE {db}; SELECT CAST(CASE WHEN {predicate} THEN 1 ELSE 0 END AS bigint);"
+                ),
+                &[],
+            )?;
             ensure!(
                 registration.len() == 1 && registration[0].i64(0)? == 1,
                 "portable existing module has unclassified registration relations"
@@ -280,11 +338,13 @@ fn plan_portable(
                 &source,
                 existing_binding(&options.database, options.platform_profile, &layout, offset),
                 profile,
-                portable::registration_work(&source)?,
+                has_nodes && service_registration.is_none(),
             )?;
             if mode == Mode::ExistingModule
-                && options.platform_profile
-                    == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529
+                && options
+                    .platform_profile
+                    .require_service_refresh_supported()
+                    .is_ok()
             {
                 context = context.with_mssql_service_refresh();
             }
@@ -329,6 +389,7 @@ fn plan_portable(
                 offset,
                 &layout,
                 ordinal_publication.as_ref(),
+                service_registration,
             )?
         }
     };
@@ -397,6 +458,12 @@ fn plan_portable(
     report
         .tables_touched
         .extend(publication.created_tables().iter().map(|t| t.name.clone()));
+    report.tables_touched.extend(
+        publication
+            .existing_initial_rows()
+            .iter()
+            .map(|group| group.table().to_owned()),
+    );
     if let Some(order) = publication.enum_order() {
         report.tables_touched.push(order.before.table().to_owned());
     }
@@ -485,6 +552,9 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
         InitialValue::Reference(bytes)
         | InitialValue::Binary16(bytes)
         | InitialValue::GeneratedBinary16(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::PostgresRowVersion => {
+            anyhow::bail!("PostgreSQL rowversion in SQL Server seed")
+        }
         InitialValue::FileRowVersion => anyhow::bail!("File rowversion in SQL Server seed"),
         InitialValue::SqlServerRowVersion => {
             anyhow::bail!("SQL Server rowversion must be assigned by the server")
@@ -559,10 +629,14 @@ fn insert_initial_records(
     if let Some(index) = rowversion {
         let column = &group.columns()[index].name;
         identifier(column)?;
-        sql.push_str("DECLARE @initial_rowversion TABLE (token binary(8) NOT NULL);\n");
+        let relation = group.table();
+        writeln!(
+            sql,
+            "DECLARE @initial_rowversion{relation} TABLE (token binary(8) NOT NULL);"
+        )?;
         write!(
             prefix,
-            " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion(token)"
+            " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion{relation}(token)"
         )?;
     }
     prefix.push_str(" VALUES(");
@@ -668,6 +742,21 @@ fn assert_initial_records(
     group: Option<&InitialTableRows>,
     year_offset: i64,
 ) -> Result<()> {
+    assert_record_values(sql, table, group, year_offset)?;
+    if group.is_some() {
+        assert_seed_target(sql, table)?;
+    } else {
+        assert_structure(sql, table, "");
+    }
+    Ok(())
+}
+
+fn assert_record_values(
+    sql: &mut String,
+    table: &PhysicalTable,
+    group: Option<&InitialTableRows>,
+    year_offset: i64,
+) -> Result<()> {
     identifier(&table.name)?;
     if let Some(group) = group {
         group.validate(table)?;
@@ -713,21 +802,18 @@ fn assert_initial_records(
         }
     }
     if group.and_then(server_rowversion_column).is_some() {
-        sql.push_str(
-            "IF (SELECT COUNT_BIG(*) FROM @initial_rowversion)<>1 OR EXISTS(SELECT 1 FROM @initial_rowversion WHERE token=0x0000000000000000) THROW 57304,'missing generated seed rowversion',1;\nDECLARE @expected_seed_version binary(8)=(SELECT token FROM @initial_rowversion);\n",
-        );
+        let relation = &table.name;
         writeln!(
             sql,
-            "EXEC sys.sp_executesql N'{}',N'@seed_version binary(8)',@seed_version=@expected_seed_version;",
+            "IF (SELECT COUNT_BIG(*) FROM @initial_rowversion{relation})<>1 OR EXISTS(SELECT 1 FROM @initial_rowversion{relation} WHERE token=0x0000000000000000) THROW 57304,'missing generated seed rowversion',1;\nDECLARE @expected_seed_version{relation} binary(8)=(SELECT token FROM @initial_rowversion{relation});",
+        )?;
+        writeln!(
+            sql,
+            "EXEC sys.sp_executesql N'{}',N'@seed_version binary(8)',@seed_version=@expected_seed_version{relation};",
             quote_string(&proof)
         )?;
     } else {
         writeln!(sql, "EXEC sys.sp_executesql N'{}';", quote_string(&proof))?;
-    }
-    if group.is_some() {
-        assert_seed_target(sql, table)?;
-    } else {
-        assert_structure(sql, table, "");
     }
     Ok(())
 }
@@ -967,6 +1053,12 @@ fn render(
         "first publication has an active configuration"
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;
+    // Take the same exclusive transaction lock used for the postimage before
+    // any DDL or data changes, then prove that the retained target is empty.
+    for group in plan.existing_initial_rows() {
+        assert_initial_records(&mut sql, group.definition(), None, offset.unwrap_or(0))?;
+        assert_seed_target(&mut sql, group.definition())?;
+    }
     for table in plan.created_tables() {
         identifier(&table.name)?;
         for column in &table.columns {
@@ -995,6 +1087,9 @@ fn render(
             insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
         }
     }
+    for group in plan.existing_initial_rows() {
+        insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
+    }
     let output = plan.output();
     let now = output
         .active
@@ -1005,11 +1100,24 @@ fn render(
     services(&mut sql, "Params", &source.params, &output.params)?;
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, source, output);
+    // Acquire the original per-table locks and check the row counts
+    // before sharing catalog scans across the new empty tables. Seeded
+    // and retained tables keep their individual storage barriers.
+    let mut empty = Vec::new();
     for table in plan.created_tables() {
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            assert_initial_records(&mut sql, table, Some(group), offset.unwrap_or(0))?;
+        } else {
+            assert_record_values(&mut sql, table, None, offset.unwrap_or(0))?;
+            empty.push(table);
+        }
+    }
+    assert_new_structures(&mut sql, &empty);
+    for group in plan.existing_initial_rows() {
         assert_initial_records(
             &mut sql,
-            table,
-            plan.initial_rows_for(&table.name),
+            group.definition(),
+            Some(group),
             offset.unwrap_or(0),
         )?;
     }
@@ -1029,6 +1137,7 @@ fn render_existing_module(
     offset: Option<i64>,
     layout: &layout::Layout,
     ordinal_publication: Option<&enum_order::Publication<'_>>,
+    service_registration: Option<portable::ServiceRegistration>,
 ) -> Result<String> {
     plan.require_source(source)?;
     plan.require_context_binding(&existing_binding(
@@ -1047,11 +1156,25 @@ fn render_existing_module(
             && source.schema_storage == output.schema_storage
             && plan.created_tables().is_empty()
             && plan.initial_rows().is_empty()
+            && plan.existing_initial_rows().is_empty()
             && plan.structural_plan().is_none(),
         "ordinary existing module plan contains an unclassified structural/service change"
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;
-    writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
+    if service_registration.is_some() {
+        ensure!(
+            ordinal_publication.is_none()
+                && options
+                    .platform_profile
+                    .require_service_refresh_supported()
+                    .is_ok()
+                && portable::registration_work(source)?
+                && portable::service_registration(source)? == service_registration,
+            "registration guard requires an unchanged exchange plan service stage"
+        );
+    }
+    let registration_guard = registration_guard_for(service_registration);
+    writeln!(sql, "IF NOT ({registration_guard}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
     if let Some(ordinals) = ordinal_publication {
         ordinals.append(&mut sql)?;
         services(&mut sql, "Params", &source.params, &output.params)?;
@@ -1083,7 +1206,7 @@ fn render_existing_module(
     services(&mut sql, "Files", &source.files, &output.files)?;
     assert_snapshot(&mut sql, output)?;
     sql.push_str(&layout.guard_sql());
-    writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module registration preimage changed',1;").unwrap();
+    writeln!(sql, "IF NOT ({registration_guard}) THROW 57304,'portable existing module registration preimage changed',1;").unwrap();
     finish(&mut sql, options.rehearse, ordinal_publication.is_some());
     Ok(sql)
 }
@@ -1177,6 +1300,21 @@ impl PortablePublication {
             manifest["schema_version"] = serde_json::json!(2);
             manifest["initial_rows"] = serde_json::to_value(self.publication.initial_rows())?;
         }
+        if !self.publication.existing_initial_rows().is_empty() {
+            manifest["schema_version"] = serde_json::json!(3);
+            // Connection payloads can include credentials. Record only the
+            // proven empty preimage and the exact postimage fingerprint.
+            manifest["empty_core_tables"] = serde_json::to_value(
+                self.publication
+                    .existing_initial_rows()
+                    .iter()
+                    .map(|group| group.table())
+                    .collect::<Vec<_>>(),
+            )?;
+            manifest["core_rows_sha256"] = serde_json::json!(hex_lower(&Sha256::digest(
+                serde_json::to_vec(self.publication.existing_initial_rows())?
+            )));
+        }
         write(
             "README.txt",
             if self.mode == Mode::First {
@@ -1266,12 +1404,30 @@ mod tests {
             "(_IDRRef,_Marked,_Code,_Description,_SentNo,_ReceivedNo,_PredefinedID,_LastUpdate)"
         ));
         assert!(sql.contains(
-            "OUTPUT CONVERT(binary(8),inserted._Version) INTO @initial_rowversion(token)"
+            "OUTPUT CONVERT(binary(8),inserted._Version) INTO @initial_rowversion_Node53(token)"
         ));
         assert!(sql.contains("CONVERT(datetime2(0),N'4026-12-03T10:30:00',126)"));
         assert_initial_records(&mut sql, table, Some(&group), 2000)?;
         assert!(sql.contains("CONVERT(binary(8),_Version)=@seed_version"));
-        assert!(sql.contains("@seed_version=@expected_seed_version"));
+        assert!(sql.contains("@seed_version=@expected_seed_version_Node53"));
+        let another = empty_exchange_node_entry(54)?;
+        let other = physical_tables(&TableView::new(&another)?)?;
+        let second = InitialTableRows::new(&other[0], vec![row.clone()])?;
+        insert_initial_records(&mut sql, &second, 2000)?;
+        assert_initial_records(&mut sql, &other[0], Some(&second), 2000)?;
+        for table in ["_Node53", "_Node54"] {
+            assert_eq!(
+                sql.matches(&format!("DECLARE @initial_rowversion{table} TABLE"))
+                    .count(),
+                1
+            );
+            assert_eq!(sql.matches(&format!("@expected_seed_version{table} binary(8)=(SELECT token FROM @initial_rowversion{table})")).count(), 1);
+            assert_eq!(
+                sql.matches(&format!("@seed_version=@expected_seed_version{table};"))
+                    .count(),
+                1
+            );
+        }
 
         assert!(InitialTableRows::new(table, vec![row.clone(), row.clone()]).is_err());
         let mut file_row = row;

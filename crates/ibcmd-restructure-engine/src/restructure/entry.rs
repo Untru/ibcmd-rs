@@ -87,9 +87,18 @@ impl RefTables {
                         .by_type
                         .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
                 }
-                tables
-                    .by_object
-                    .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                // A process and its route points have distinct reference types,
+                // but only the main relation represents the metadata owner.
+                if entry.a == 1 && entry.b == 0 {
+                    tables
+                        .by_object
+                        .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                } else {
+                    tables
+                        .by_object
+                        .entry(entry.object.to_ascii_lowercase())
+                        .or_insert_with(|| table.sql.clone());
+                }
             }
         }
         tables
@@ -195,6 +204,19 @@ impl RefTables {
 
     pub(super) fn has_defined_types(&self) -> bool {
         !self.defined.is_empty()
+    }
+
+    pub(super) fn expanded_pattern(&self, pattern: &Brace) -> Result<Brace> {
+        let items = pattern.as_list().context("a type pattern is not a list")?;
+        ensure!(
+            items.first().and_then(Brace::as_str) == Some("Pattern"),
+            "invalid type pattern header"
+        );
+        let items = self.expand(&items[1..])?;
+        ensure!(!items.is_empty(), "empty expanded type pattern");
+        let mut result = vec![Brace::str("Pattern")];
+        result.extend(items.into_iter().cloned());
+        Ok(Brace::List(result))
     }
 
     /// Adds a table by hand (the object, its `Ref` type id and its table).
@@ -423,6 +445,30 @@ impl Layout {
 
 /// The entry of the object's main table with its sub-tables.
 pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    build_main_entry(input, false)
+}
+
+/// The retained Version8_1 File base uses a Boolean metadata marker on
+/// its flat Catalog and declares only the code and description indexes.
+pub(super) fn legacy_catalog_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    let facts = input.facts;
+    ensure!(
+        input.kind == Kind::Catalog
+            && facts.number("Hierarchical")? == 0
+            && facts.references("Owners")?.is_empty()
+            && input.members.attributes.is_empty()
+            && input.members.sections.is_empty()
+            && input.common.applying(&facts.uuid).is_empty()
+            && facts.number("CodeLength")? == 9
+            && facts.number("DescriptionLength")? == 25
+            && facts.number("CodeType")? == 1
+            && facts.number("CodeAllowedLength")? == 1,
+        "unmeasured Version8_1 Catalog layout"
+    );
+    build_main_entry(input, true)
+}
+
+fn build_main_entry(input: &EntryInput<'_>, legacy_catalog: bool) -> Result<Brace> {
     let kind = input.kind;
     let facts = input.facts;
     let members = input.members;
@@ -453,7 +499,11 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
     let mut date_index: Option<usize> = None;
     match kind {
         Kind::Catalog => {
-            fields.push(field("PredefinedID", false, one("B", 16, 0, "", 0)));
+            if legacy_catalog {
+                fields.push(field("IsMetadata", false, one("L", 0, 0, "", 0)));
+            } else {
+                fields.push(field("PredefinedID", false, one("B", 16, 0, "", 0)));
+            }
             let owners = facts.references("Owners")?;
             if !owners.is_empty() {
                 layout.owner = true;
@@ -506,7 +556,9 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
                 layout.order_field = Some("Description");
             }
             // the declared indexes of the standard fields
-            declared.push(index("ByPredefinedIDNotUniq", false, &["PredefinedID"]));
+            if !legacy_catalog {
+                declared.push(index("ByPredefinedIDNotUniq", false, &["PredefinedID"]));
+            }
             let folders = layout.folders;
             let mut push = |name: &str, own: bool, parent: bool, field: &str| {
                 let mut keys: Vec<&str> = Vec::new();
@@ -772,6 +824,51 @@ pub fn subtable(
         Brace::num(0),
         Brace::num(0),
     ]))
+}
+
+/// The initial node base contains only standard fields. Shared attributes
+/// follow them, with a ByField identity shared across all applicable owners.
+pub(crate) fn node_entry(
+    base: &Brace,
+    facts: &ObjectFacts,
+    names: &DbNames,
+    common: &CommonAttributes,
+) -> Result<Brace> {
+    let mut entry = base.clone();
+    let first = ibcmd_restructure::schema::TableView::new(base)?
+        .fields()?
+        .len();
+    let layout = Layout {
+        owner: false,
+        hierarchical: false,
+        folders: false,
+        order_field: Some("Description"),
+    };
+    let mut declared = Vec::new();
+    for (at, attribute) in (first..).zip(common.applying(&facts.uuid)) {
+        ensure!(
+            !attribute.separates_data,
+            "unmeasured separating exchange plan common field"
+        );
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        let field = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&field, &name, "indexed exchange common field")?;
+            let number = names
+                .number_of(&attribute.uuid, DOCUMENT_INDEX_KIND)
+                .context("indexed exchange common field has no ByField identity")?;
+            layout.field_indexes(
+                &name,
+                attribute.indexing,
+                &[],
+                Some(&format!("{DOCUMENT_INDEX_KIND}{number}")),
+                &mut declared,
+            )?;
+        }
+        ibcmd_restructure::schema::insert_field(&mut entry, at, &field)?;
+    }
+    ibcmd_restructure::schema::append_declared_indexes(&mut entry, declared)?;
+    Ok(entry)
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@
 //! templates of ERP УХ); the others count deleted items too.
 
 mod picture;
+mod route;
+pub use route::{ProcessFlowchart, process_flowchart_route};
 mod stored;
 
 pub use stored::{GraphicalLayout, validate_graphical_template};

@@ -79,9 +79,29 @@ pub fn insertion_order<'a>(
     collections: &'a [Collection],
     kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
 ) -> Result<Vec<&'a str>> {
+    insertion_order_for(keys, collections, kind_of_class, false)
+}
+
+/// Filter criteria precede the other root presentations during initial
+/// publication. Their insertion into historical sections is unmeasured.
+pub fn initial_insertion_order<'a>(
+    keys: &'a std::collections::BTreeSet<String>,
+    collections: &'a [Collection],
+    kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+) -> Result<Vec<&'a str>> {
+    insertion_order_for(keys, collections, kind_of_class, true)
+}
+
+fn insertion_order_for<'a>(
+    keys: &'a std::collections::BTreeSet<String>,
+    collections: &'a [Collection],
+    kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    initial: bool,
+) -> Result<Vec<&'a str>> {
     let mut insertion: Vec<&str> = Vec::new();
     let mut placed = std::collections::BTreeSet::new();
-    for kind in CLASS_ORDER {
+    let filter = initial.then_some(ibcmd_restructure::service_cache::filter_service_cache::KIND);
+    for kind in filter.into_iter().chain(CLASS_ORDER.iter().copied()) {
         for collection in collections {
             if kind_of_class(&collection.class) != Some(kind) {
                 continue;
@@ -191,7 +211,7 @@ impl Synonyms {
                 "facbfffe section 7 (Explanation) mixes kinds and keys that the root does not list; its order is not decoded"
             );
         }
-        self.insert_object(property, object, pairs, collections, kind_of_class)
+        self.insert_object(property, object, pairs, collections, kind_of_class, false)
     }
 
     /// First publication contains only completely known root-owned entries.
@@ -204,7 +224,7 @@ impl Synonyms {
         collections: &[Collection],
         kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
     ) -> Result<()> {
-        self.insert_object(property, object, pairs, collections, kind_of_class)
+        self.insert_object(property, object, pairs, collections, kind_of_class, true)
     }
 
     /// Prepend initial section-7 (`Explanation`) entries whose owners (such as
@@ -234,7 +254,7 @@ impl Synonyms {
         let existing_insertion: Vec<String> = if existing_keys.is_empty() {
             Vec::new()
         } else {
-            insertion_order(&existing_keys, collections, kind_of_class)
+            initial_insertion_order(&existing_keys, collections, kind_of_class)
                 .with_context(|| format!("facbfffe section {index}"))?
                 .into_iter()
                 .map(str::to_owned)
@@ -269,6 +289,7 @@ impl Synonyms {
         pairs: &[(String, String)],
         collections: &[Collection],
         kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+        initial: bool,
     ) -> Result<()> {
         let &(_, index) = PROPERTY_SECTIONS
             .iter()
@@ -287,7 +308,7 @@ impl Synonyms {
             section.entries.iter().cloned().collect();
         values.insert(object.to_owned(), Self::value(pairs));
 
-        let insertion = insertion_order(&keys, collections, kind_of_class)
+        let insertion = insertion_order_for(&keys, collections, kind_of_class, initial)
             .with_context(|| format!("facbfffe section {index}"))?;
         let order = iteration_order(insertion.iter().copied())?;
         self.sections[index].entries = order

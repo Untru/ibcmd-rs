@@ -18,6 +18,13 @@ use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 /// The SQL name of the table a row of `kind` objects lives in and the Russian name of the kind.
 /// Measured on the БСП corpus (`docs/apply/derived-caches.md`): one entry per object.
 pub fn kind_names(kind: &str) -> Option<(&'static str, &'static str)> {
+    use ibcmd_restructure::schema::business_task_layout as bt;
+    if kind == bt::BUSINESS_PROCESS {
+        return Some((bt::RUSSIAN_PROCESS, bt::PROCESS_TABLE));
+    }
+    if kind == bt::TASK {
+        return Some((bt::RUSSIAN_TASK, bt::TASK_TABLE));
+    }
     Some(match kind {
         "Catalog" => ("Справочник", "Reference"),
         "Document" => ("Документ", "Document"),
@@ -67,6 +74,38 @@ pub struct Entry {
     pub a: i64,
     pub b: i64,
     pub table: Option<TableRef>,
+}
+
+/// A BusinessProcess has a second NamesTables entry for route points with
+/// the same owner UUID. Its generated Ref category and table are distinct
+/// from the primary Process reference.
+pub(crate) fn business_process_point_entry(
+    name: &str,
+    owner: &str,
+    number: u64,
+    type_id: &str,
+) -> Entry {
+    use ibcmd_restructure::schema::business_task_layout as layout;
+    Entry {
+        name: format!(
+            "{}.{name}.{}",
+            layout::BUSINESS_PROCESS,
+            layout::POINTS_SUFFIX
+        ),
+        russian_name: format!(
+            "{}.{name}.{}",
+            layout::RUSSIAN_PROCESS,
+            layout::RUSSIAN_POINTS
+        ),
+        object: owner.to_ascii_lowercase(),
+        a: 2,
+        b: 0,
+        table: Some(TableRef {
+            sql: format!("{}{number}", layout::POINT_TABLE),
+            number,
+            type_id: type_id.to_ascii_lowercase(),
+        }),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

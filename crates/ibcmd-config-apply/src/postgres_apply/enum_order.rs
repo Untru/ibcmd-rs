@@ -114,7 +114,8 @@ impl<'a> Permutation<'a> {
                 && source.schema_storage == plan.output().schema_storage
                 && plan.structural_plan().is_none()
                 && plan.created_tables().is_empty()
-                && plan.initial_rows().is_empty(),
+                && plan.initial_rows().is_empty()
+                && plan.existing_initial_rows().is_empty(),
             "PostgreSQL Enum permutation changes physical schema"
         );
         let (before, after) = transition.retained_ordinals()?;

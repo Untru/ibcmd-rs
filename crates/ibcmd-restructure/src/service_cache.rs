@@ -12,14 +12,21 @@
 pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::common_resource::{DescriptorOnlyTemplate, ScalarTemplateKind};
 pub use ibcmd_schema::event_subscription::initial_event_source;
+pub use ibcmd_schema::filter_service_cache;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    CONSTANT_CLASS, CONSTANT_KIND, DATA_PROCESSOR_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND,
-    ENUM_KIND, ENUM_VALUE_KIND, EVENT_SUBSCRIPTION_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
-    LANGUAGE_KIND, REPORT_KIND, ROLE_KIND, SCHEDULED_JOB_KIND, StaticRegistryKind,
+    CATALOG_KIND, COMMAND_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
+    COMMON_TEMPLATE_KIND, CONSTANT_CLASS, CONSTANT_KIND, DATA_PROCESSOR_KIND, DEFINED_TYPE_KIND,
+    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, EVENT_SUBSCRIPTION_KIND, FORM_KIND,
+    FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, REPORT_KIND, ROLE_KIND, SCHEDULED_JOB_KIND,
+    StaticRegistryKind, WS_REFERENCE_KIND,
 };
+pub use ibcmd_schema::metadata_storage_facts::SETTINGS_STORAGE_KIND;
 pub use ibcmd_schema::subsystem_service_cache;
+pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
+
+/// Generated category used by the ordinary manager slot in TypeIndex.
+pub const MANAGER_CATEGORY: &str = "Manager";
 
 /// Native first-publication HelpProps keys for Report/DataProcessor owners.
 pub const NONPERSISTENT_FORM_PROPERTIES: &[(&str, &str)] =
@@ -47,7 +54,7 @@ pub const CONSTANT_RECORD_KEY_FIELD: &str = "RecordKey";
 pub const CONSTANT_EXTENDED_PRESENTATION: &str = "ExtendedPresentation";
 pub const FUNCTIONAL_OPTION_CONTENT_MEMBER: &str = "Object";
 pub const CONSTANT_GENERATED_CATEGORIES: &[(&str, &str)] = &[
-    ("Manager", "ConstantManager"),
+    (MANAGER_CATEGORY, "ConstantManager"),
     ("ValueManager", "ConstantValueManager"),
     ("ValueKey", "ConstantValueKey"),
 ];
@@ -62,8 +69,36 @@ pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
 pub const HELP_SEARCH_FILE_PREFIXES: [&str; 3] = ["userDocs", "userPostings", "userVocabulary"];
 pub const HELP_PAGE_UUID: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
 
+/// A language used in a master Files name must remain a single language
+/// tag. In particular it must not absorb the underscore and SHA-1 suffix
+/// reserved for a separate search shard.
+pub fn valid_help_search_language(language: &str) -> bool {
+    let mut components = language.split(['-', '_']);
+    components
+        .next()
+        .is_some_and(|base| !base.is_empty() && base.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        && components
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && !language.rsplit_once('_').is_some_and(|(_, suffix)| {
+            suffix.len() == 40 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 pub fn help_search_file_names(language: &str) -> [String; 3] {
     HELP_SEARCH_FILE_PREFIXES.map(|prefix| format!("{prefix}_{language}.bin"))
+}
+
+pub fn help_search_document_url(owner: &str) -> String {
+    format!("v8config://mdobject/id{owner}/{HELP_PAGE_UUID}")
+}
+
+/// Fallback title labels measured with the Russian process UI.
+pub fn help_search_kind_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        CATALOG_KIND => Some("Справочник"),
+        DOCUMENT_KIND => Some("Документ"),
+        _ => None,
+    }
 }
 
 pub fn help_search_document_owner(url: &str) -> Option<&str> {
@@ -140,7 +175,7 @@ pub fn information_register_xdto_types(
         ibcmd_schema::information_register::KIND,
         name,
         properties,
-        keys,
+        Some(keys),
     )
 }
 
@@ -155,8 +190,47 @@ pub fn accumulation_register_xdto_types(
         ibcmd_schema::accumulation_register::KIND,
         name,
         properties,
-        keys,
+        Some(keys),
     )
+}
+
+/// Standard record, record set and recorder-bound calculation register key.
+pub fn calculation_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    register_xdto_types(
+        ibcmd_schema::calculation_chart::REGISTER_KIND,
+        name,
+        properties,
+        Some(keys),
+    )
+}
+
+/// An accounting register without extra dimensions still exposes the
+/// untyped Type and Value properties in its ExtDimensions block.
+pub fn accounting_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    use ibcmd_schema::accounting_register as layout;
+    let mut text = register_xdto_types(layout::KIND, name, properties, Some(keys))?;
+    let name = ibcmd_1c_text::escape_xml_text(name);
+    text.push_str(&format!(
+        "\t\t<objectType name=\"{}.{name}\">\r\n",
+        layout::EXT_DIMENSIONS_XDTO
+    ));
+    text.push_str("\t\t\t<property name=\"Type\" nillable=\"true\"/>\r\n");
+    text.push_str("\t\t\t<property name=\"Value\" nillable=\"true\"/>\r\n");
+    text.push_str("\t\t</objectType>\r\n");
+    Ok(text)
+}
+
+/// The direction of a movement without correspondence.
+pub fn accounting_record_type_xdto_property() -> String {
+    "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"RecordType\" type=\"d4p1:AccountingRecordType\"/>\r\n".to_owned()
 }
 
 /// Standard polymorphic recorder property in a multi-recorder register.
@@ -164,16 +238,40 @@ pub fn polymorphic_recorder_xdto_property() -> String {
     "\t\t\t<property name=\"Recorder\" nillable=\"true\"/>\r\n".to_owned()
 }
 
+/// Leading and displacing chart rows share the same native XDTO envelope.
+pub fn calculation_row_xdto(name: &str, properties: &[String]) -> String {
+    let name = ibcmd_1c_text::escape_xml_text(name);
+    format!(
+        "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
+        properties.concat()
+    )
+}
+
+/// In a multi-chart domain the leading calculation type is polymorphic.
+pub fn leading_calculation_type_xdto_property() -> String {
+    "\t\t\t<property name=\"CalculationType\" nillable=\"true\"/>\r\n".to_owned()
+}
+
+/// The chart's account type is an enterprise enum.
+pub fn account_type_xdto_property() -> String {
+    "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"Type\" type=\"d4p1:AccountType\"/>\r\n".to_owned()
+}
+
 /// Standard balance-register record kind is an enterprise enum.
 pub fn accumulation_record_type_xdto_property() -> String {
     "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"RecordType\" type=\"d4p1:AccumulationRecordType\"/>\r\n".to_owned()
+}
+
+/// A Sequence has record and record-set blocks without a record key.
+pub fn sequence_xdto_types(name: &str, properties: &[String]) -> anyhow::Result<String> {
+    register_xdto_types(ibcmd_schema::sequence::KIND, name, properties, None)
 }
 
 fn register_xdto_types(
     family: &str,
     name: &str,
     properties: &[String],
-    keys: &[String],
+    keys: Option<&[String]>,
 ) -> anyhow::Result<String> {
     const ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
     const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -195,6 +293,10 @@ fn register_xdto_types(
         "\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n"
     ));
     text.push_str(&format!("\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"Record\" type=\"d4p1:{object}.{name}\" lowerBound=\"0\" upperBound=\"{UPPER_BOUND}\"/>\r\n"));
+    let Some(keys) = keys else {
+        text.push_str("\t\t</objectType>\r\n");
+        return Ok(text);
+    };
     text.push_str(&format!(
         "\t\t</objectType>\r\n\t\t<objectType name=\"{family}RecordKey.{name}\">\r\n"
     ));
@@ -386,6 +488,26 @@ pub const COMMON_FORM_TYPE_PROPERTY: &str = "15";
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn help_search_language_tags_never_name_shards() {
+        for language in ["en", "RU", "de_DE", "es-419", "zh-Hans-CN"] {
+            assert!(valid_help_search_language(language), "{language}");
+        }
+        for invalid in [
+            "",
+            "_en",
+            "en_",
+            "ru-DE-",
+            "en--US",
+            "en.1",
+            "en/US",
+            "en\\US",
+            "en_0123456789ABCDEF0123456789ABCDEF01234567",
+        ] {
+            assert!(!valid_help_search_language(invalid), "{invalid}");
+        }
+    }
 
     #[test]
     fn every_empty_layout_has_one_versioned_identity() {

@@ -499,6 +499,219 @@ fn catalog_with_retained_template(case: &str) {
     check_retained_template(case, false);
 }
 
+fn staged_sheet_cf(path: &Path, profile: BootstrapProfile) -> (Vec<ConfigRow>, String, String) {
+    use ibcmd_metadata_model::metadata_model::common::{Header, Template};
+    use ibcmd_restructure::{
+        brace::{Brace, serialize_row},
+        configuration_service::convert_cf_versions_for_database,
+    };
+    stage_cohort(path, profile, false, false, true);
+    let mut rows = FileDb::open(path)
+        .unwrap()
+        .config_rows("CONFIGSAVE")
+        .unwrap();
+    let (name, _, _, id) = selected_scalar_templates::TEMPLATES[0];
+    let owner = Uuid::from_u128(id).to_string();
+    let body = format!("{owner}.0");
+    let sheet = Template {
+        header: Header {
+            uuid: owner.clone(),
+            name: name.into(),
+            synonym: vec![],
+            comment: String::new(),
+        },
+        template_type: ibcmd_schema::external_named::TEMPLATE_TYPES
+            .iter()
+            .find(|(kind, _)| *kind == "SpreadsheetDocument")
+            .unwrap()
+            .1,
+    };
+    let build = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1150",
+    };
+    let xml = fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{build}/corpus-mxl-font-merge-values/native/CommonTemplates/CovMxlFontValue00/Ext/Template.xml"
+    ))).unwrap();
+    let packed =
+        ibcmd_compiler::compiler::bodies::mxl_native::pack_moxel_spreadsheet_blob_from_xml(&xml)
+            .unwrap()
+            .blob;
+
+    let names = rows
+        .iter()
+        .map(|row| row.file_name.clone())
+        .filter(|name| name != "deleted")
+        .collect::<std::collections::BTreeSet<_>>();
+    let is_content = |name: &&String| !matches!(name.as_str(), "root" | "version" | "versions");
+    let mut entries: Vec<_> = names
+        .iter()
+        .filter(is_content)
+        .filter(|&n| n != &owner && n != &body)
+        .collect();
+    let fresh = || Uuid::new_v4().to_string();
+    let mut fields = vec![
+        Brace::num(1),
+        Brace::num(entries.len() as i64 + 1),
+        Brace::str(""),
+        Brace::atom(fresh()),
+    ];
+    entries.extend([&owner, &body]);
+    for name in entries {
+        fields.extend([Brace::str(name), Brace::atom(fresh())]);
+    }
+    let versions =
+        convert_cf_versions_for_database(&serialize_row(&Brace::list(fields)), &names, &fresh())
+            .unwrap();
+    for (key, payload) in [
+        (
+            owner.as_str(),
+            deflate(&serialize_row(&sheet.to_common_brace())).unwrap(),
+        ),
+        (body.as_str(), packed),
+        ("versions", deflate(&versions).unwrap()),
+    ] {
+        let row = rows.iter_mut().find(|row| row.file_name == key).unwrap();
+        row.data_size = payload.len() as u64;
+        row.binary = payload;
+    }
+    (rows, owner, body)
+}
+
+#[test]
+fn identical_reimport_preserves_verified_uncounted_cf_template_pair() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        let (staged, owner, body) = staged_sheet_cf(&scratch.0, profile);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &staged)
+            .unwrap();
+        apply_exact(&scratch.0, profile).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let active = db.config_rows("CONFIG").unwrap();
+        let params = db.config_rows("PARAMS").unwrap();
+        drop(db);
+        let marker = staged
+            .iter()
+            .find(|row| row.file_name == "deleted")
+            .unwrap();
+        let before = active.iter().find(|r| r.file_name == "versions").unwrap();
+        let version_bytes = inflate_complete_row(&before.binary).unwrap();
+        let versions = parse_versions_plain(&version_bytes).unwrap();
+        let original = String::from_utf8(version_bytes).unwrap();
+        let nil = Uuid::nil().to_string();
+        for name in ["root", "version", &owner, &body] {
+            assert_eq!(versions.entries[name], nil);
+        }
+        let service_stamp = &versions.entries["versions"];
+        for variant in [
+            "copy",
+            "payload",
+            "one-stamp",
+            "service",
+            "extra",
+            "reused",
+            "generation",
+            "order",
+            "counted-prefix",
+            "unrelated",
+        ] {
+            let mut current = active.clone();
+            if variant == "payload" {
+                let row = current.iter_mut().find(|r| r.file_name == body).unwrap();
+                row.binary.push(0);
+                row.data_size += 1;
+            } else if !matches!(variant, "copy" | "generation") {
+                let fresh = Uuid::new_v4().to_string();
+                let other = Uuid::from_u128(selected_scalar_templates::TEMPLATES[1].3).to_string();
+                let plain = match variant {
+                    "one-stamp" => original.replace(
+                        &format!("\"{owner}\",{nil}"),
+                        &format!("\"{owner}\",{fresh}"),
+                    ),
+                    "service" => {
+                        original.replace(&format!("\"root\",{nil}"), &format!("\"root\",{fresh}"))
+                    }
+                    "extra" => original.replace(&versions.entries[&other], &nil),
+                    "counted-prefix" => {
+                        let count = versions.entries.len() + 1;
+                        original.replacen(
+                            &format!("{{1,{count},"),
+                            &format!("{{1,{},", count - 2),
+                            1,
+                        )
+                    }
+                    "unrelated" => original
+                        .replace(
+                            &format!("\"{owner}\",{nil}"),
+                            &format!("\"{owner}\",{fresh}"),
+                        )
+                        .replace(&versions.entries[&other], &nil),
+                    "order" => original.replace(
+                        &format!("\"{owner}\",{nil},\"{body}\",{nil}"),
+                        &format!("\"{body}\",{nil},\"{owner}\",{nil}"),
+                    ),
+                    "reused" => original.replace(service_stamp, &versions.generation),
+                    _ => unreachable!(),
+                };
+                assert_ne!(plain, original);
+                let row = current
+                    .iter_mut()
+                    .find(|r| r.file_name == "versions")
+                    .unwrap();
+                row.binary = deflate(plain.as_bytes()).unwrap();
+                row.data_size = row.binary.len() as u64;
+            }
+            let mut pending = current.clone();
+            if variant == "generation" {
+                let row = pending
+                    .iter_mut()
+                    .find(|r| r.file_name == "versions")
+                    .unwrap();
+                let changed = original.replace(&versions.generation, &Uuid::new_v4().to_string());
+                row.binary = deflate(changed.as_bytes()).unwrap();
+                row.data_size = row.binary.len() as u64;
+            }
+            pending.push(marker.clone());
+            open_for_write(&scratch.0)
+                .unwrap()
+                .mutate(&[
+                    Mutation::Config {
+                        table: "CONFIG",
+                        rows: &current,
+                    },
+                    Mutation::Config {
+                        table: "CONFIGSAVE",
+                        rows: &pending,
+                    },
+                ])
+                .unwrap();
+            if variant != "copy" {
+                assert_refusal(
+                    &scratch.0,
+                    profile,
+                    if variant == "payload" {
+                        "invalid retained CommonTemplate body"
+                    } else {
+                        "retained descriptor is not a scalar template"
+                    },
+                );
+                continue;
+            }
+            let applied = apply_exact(&scratch.0, profile).unwrap();
+            assert!(!applied.nothing_to_apply);
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            assert_eq!(db.config_rows("CONFIG").unwrap(), active);
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            assert_eq!(db.config_rows("PARAMS").unwrap(), params);
+            drop(db);
+            assert!(apply_exact(&scratch.0, profile).unwrap().nothing_to_apply);
+        }
+    }
+}
+
 #[test]
 fn identical_reimport_checks_retained_template_bodies_and_stamps() {
     for case in ["invalid", "unknown-suffix", "nil-version"] {
