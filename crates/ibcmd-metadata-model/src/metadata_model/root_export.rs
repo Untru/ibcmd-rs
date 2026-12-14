@@ -629,6 +629,7 @@ pub struct ConfigurationServiceFacts {
     pub uuid: String,
     /// The contained properties/module-group identity owns Configuration assets.
     pub module_group_uuid: String,
+    pub default_language_uuid: String,
     pub name: String,
     pub synonym: Brace,
     pub include_help_in_contents: bool,
@@ -666,6 +667,11 @@ pub fn configuration_service_facts(row: &Brace) -> Result<ConfigurationServiceFa
     Ok(ConfigurationServiceFacts {
         uuid: root.uuid,
         module_group_uuid,
+        default_language_uuid: atom(item(
+            root.tuple,
+            ibcmd_schema::configuration_root::DEFAULT_LANGUAGE_SLOT,
+        )?)?
+        .to_ascii_lowercase(),
         name: root.properties_header.name,
         synonym: root.properties_header.synonym,
         include_help_in_contents: include_help_flag(root.tuple)?.parse()?,
@@ -1403,7 +1409,12 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     ));
     push(leaf(
         "DefaultLanguage",
-        nil_or_reference(t, 10, "Language", context)?,
+        nil_or_reference(
+            t,
+            ibcmd_schema::configuration_root::DEFAULT_LANGUAGE_SLOT,
+            "Language",
+            context,
+        )?,
     ));
     // Field 4 is the detailed text, 5 the brief one.
     push(localized_element("BriefInformation", item(t, 5)?)?);

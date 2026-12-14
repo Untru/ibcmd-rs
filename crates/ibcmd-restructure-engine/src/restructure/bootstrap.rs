@@ -53,7 +53,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetCodec, SourceAssetRegistry, SourceAssetRole,
+};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
     common::Header,
@@ -248,10 +250,11 @@ pub struct BootstrapPlan {
     pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
     /// Empty preimage required. These core tables are never created or replaced.
     pub existing_initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
-    /// Declared module assets whose bytes the apply moves unchanged. They
-    /// do not contribute schema or service-cache entries. This includes
-    /// protected modules; this planner does not rewrite their payloads.
+    /// Declared assets whose bytes the apply moves unchanged, including
+    /// protected modules and Help bodies used to build service indexes.
     pub asset_rows: Vec<String>,
+    /// Limits of derived services for the backend publication report.
+    pub warnings: Vec<String>,
     /// Platform-specific identity/licensing housekeeping is preserved. It
     /// is not configuration metadata and must never be copied from an oracle.
     pub preserved_platform_state: Vec<&'static str>,
@@ -1199,6 +1202,7 @@ fn plan_with(
         external_source_scope != NestedExternalSources::Disabled,
     )?;
     let mut asset_rows = Vec::new();
+    let mut help_assets = BTreeSet::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
             ensure!(
@@ -1253,6 +1257,16 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if route.role() == SourceAssetRole::Help
+                && route.codec() == SourceAssetCodec::Help
+                && matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+            {
+                // The search planner validates the entire body, including
+                // attachments, and accounts for every declared Help asset.
+                help_assets.insert(name.clone());
+                asset_rows.push(name.clone());
+                continue;
+            }
             if route.role() == SourceAssetRole::Flowchart && business_task::admitted(kind) {
                 ensure!(
                     business_task_owners
@@ -1524,6 +1538,26 @@ fn plan_with(
         &staged_versions.generation,
     )?);
     nested_external_sources::apply_owner_states(&mut files, &external_graphs, &physical.names)?;
+    let mut warnings = Vec::new();
+    if !help_assets.is_empty() {
+        let language_codes = declared_help_languages(
+            kinds
+                .iter()
+                .filter_map(|(id, kind)| (kind == LANGUAGE_KIND).then_some(id)),
+            &context,
+            |identity| Ok(staged[identity].clone()),
+        )?;
+        files.extend(resources::plan_initial_help_search(
+            &staged,
+            physical_objects.iter().map(|(_, facts, _)| facts),
+            &language_codes,
+            &root_facts.default_language_uuid,
+            &staged_versions,
+            help_assets,
+        )?);
+        warnings
+            .push("HelpSearch indexes literal terms without native linguistic expansion.".into());
+    }
     Ok(BootstrapPlan {
         schema: physical.schema,
         names: physical.names,
@@ -1533,6 +1567,7 @@ fn plan_with(
         initial_rows: physical.initial_rows,
         existing_initial_rows,
         asset_rows,
+        warnings,
         preserved_platform_state: vec![
             "Params .ui licensing records",
             "Params.ibparams.inf and locale.inf instance identities",
@@ -1578,42 +1613,53 @@ pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
 pub fn help_search_language_codes(
     root: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts,
     profile: BootstrapProfile,
-    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+    load: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<BTreeSet<String>> {
     let context = profile.context(root.compatibility)?;
-    let mut codes = BTreeSet::new();
-    for (_, identities) in root
+    let identities = root
         .children
         .iter()
         .filter(|(kind, _)| kind == LANGUAGE_KIND)
-    {
-        for identity in identities {
-            let tree = parse_row_strict(
-                &ibcmd_restructure::configuration_service::inflate_complete_row(&load(identity)?)?,
-            )?;
-            let language = decode_object(LANGUAGE_KIND, &tree, &context)?;
-            let document = write_document(&language, &context.version);
-            let document = MetadataXml::parse(document.as_bytes())?;
-            let object = document.object()?;
-            ensure!(
-                object
-                    .attr("uuid")
-                    .is_some_and(|uuid| uuid.eq_ignore_ascii_case(identity)),
-                "HelpSearch Language descriptor identity differs from the owner graph"
-            );
-            let code = object
-                .child("Properties")
-                .and_then(|properties| properties.child("LanguageCode"))
-                .map(|code| code.text.trim())
-                .filter(|code| !code.is_empty())
-                .context("declared HelpSearch Language has no code")?;
-            ensure!(
-                codes.insert(code.to_owned()),
-                "duplicate HelpSearch Language code {code}"
-            );
-        }
+        .flat_map(|(_, identities)| identities);
+    Ok(declared_help_languages(identities, &context, load)?
+        .into_values()
+        .collect())
+}
+
+fn declared_help_languages<'a>(
+    identities: impl Iterator<Item = &'a String>,
+    context: &ExportContext,
+    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<String, String>> {
+    let mut codes = BTreeSet::new();
+    let mut languages = BTreeMap::new();
+    for identity in identities {
+        let tree = parse_row_strict(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(&load(identity)?)?,
+        )?;
+        let language = decode_object(LANGUAGE_KIND, &tree, context)?;
+        let document = write_document(&language, &context.version);
+        let document = MetadataXml::parse(document.as_bytes())?;
+        let object = document.object()?;
+        ensure!(
+            object
+                .attr("uuid")
+                .is_some_and(|uuid| uuid.eq_ignore_ascii_case(identity)),
+            "HelpSearch Language descriptor identity differs from the owner graph"
+        );
+        let code = object
+            .child("Properties")
+            .and_then(|properties| properties.child("LanguageCode"))
+            .map(|code| code.text.trim())
+            .filter(|code| !code.is_empty())
+            .context("declared HelpSearch Language has no code")?;
+        ensure!(
+            codes.insert(code.to_owned()),
+            "duplicate HelpSearch Language code {code}"
+        );
+        languages.insert(identity.clone(), code.to_owned());
     }
-    Ok(codes)
+    Ok(languages)
 }
 
 fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<Header> {

@@ -333,7 +333,7 @@ fn plan_first_with(
         preserved_platform_state: bootstrap.preserved_platform_state,
         generation,
         context: None,
-        warnings: Vec::new(),
+        warnings: bootstrap.warnings,
     })
 }
 

@@ -62,6 +62,8 @@ mod initial_commands;
 mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
+#[path = "bootstrap/initial_help.rs"]
+mod initial_help;
 #[path = "../../../tests/common/initial_resources.rs"]
 mod initial_resources;
 #[path = "../../../tests/common/initial_subsystems.rs"]

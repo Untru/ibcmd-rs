@@ -384,6 +384,30 @@ This admission excludes updating existing external data sources or connections.
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
 
+### Requirement: Publish catalog and document Help with a literal search index
+
+On initial publication the planner SHALL validate declared Catalog and
+Document Help bodies and preserve their stored bytes. It SHALL bind HelpProps
+to the owner and generate the three HelpSearch streams per declared language
+from the staged versions and visible text. Missing native linguistic variants
+SHALL remain explicit in the publication report.
+
+#### Scenario: Indexed Help page
+
+- **GIVEN** a declared Catalog or Document with a well-formed Help body and a non-nil version
+- **WHEN** the planner builds initial services
+- **THEN** the page reference precedes the reference type in HelpProps, and document IDs, owner URLs, versions, titles and literal positions agree across the three streams
+
+#### Scenario: Unversioned Help page
+
+- **WHEN** a stored Help body has a nil entry in the complete version map
+- **THEN** the planner preserves the body and its HelpProps reference and omits the search document without leaving a gap in the remaining IDs
+
+#### Scenario: Invalid Help
+
+- **WHEN** framing, owner, version coverage, decoded page text or attachment data cannot be validated
+- **THEN** the planner refuses before publication
+
 ### Requirement: Publish common forms on first application
 
 The shared first-application planner SHALL derive CommonForm registry flags,

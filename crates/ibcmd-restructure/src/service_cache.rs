@@ -73,6 +73,19 @@ pub fn help_search_file_names(language: &str) -> [String; 3] {
     HELP_SEARCH_FILE_PREFIXES.map(|prefix| format!("{prefix}_{language}.bin"))
 }
 
+pub fn help_search_document_url(owner: &str) -> String {
+    format!("v8config://mdobject/id{owner}/{HELP_PAGE_UUID}")
+}
+
+/// Fallback title labels measured with the Russian process UI.
+pub fn help_search_kind_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        CATALOG_KIND => Some("Справочник"),
+        DOCUMENT_KIND => Some("Документ"),
+        _ => None,
+    }
+}
+
 pub fn help_search_document_owner(url: &str) -> Option<&str> {
     let (owner, page) = url
         .strip_prefix("v8config://mdobject/id")?
