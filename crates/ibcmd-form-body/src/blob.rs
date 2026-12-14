@@ -115,6 +115,16 @@ pub struct FormBodyContainer {
 }
 
 impl FormBodyContainer {
+    /// Validate unchanged initial storage without making the derived offsets
+    /// of an older layout available to callers as writable source offsets.
+    pub fn validate_retained(
+        plain: &str,
+        type_refs: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let checked = form_root_42::retained::view(plain, type_refs)?;
+        Self::parse_complete(checked.as_deref().unwrap_or(plain), type_refs).map(drop)
+    }
+
     /// Strict admission for an unchanged, non-adopted initial configuration form.
     /// The exporter reader `parse` retains its existing tolerant contract.
     pub fn parse_complete(

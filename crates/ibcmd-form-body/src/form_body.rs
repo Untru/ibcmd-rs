@@ -27999,7 +27999,7 @@ pub(super) fn resolve_form_owner_scoped_standard_attribute_data_path(
     Some(format!("{}.{}", attribute.name, attribute_name))
 }
 
-fn form_standard_attribute_name_for_type_reference(
+pub(super) fn form_standard_attribute_name_for_type_reference(
     reference: &str,
     marker: &str,
 ) -> Option<&'static str> {
