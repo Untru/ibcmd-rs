@@ -276,7 +276,7 @@ struct SourceAdditions {
     subscription: Option<(&'static str, &'static str)>,
     owned_forms: Option<bool>,
     plain_owners: bool,
-    processor_forms: bool,
+    managed_owner: Option<nonpersistent::ManagedOwner>,
     legacy_catalog: bool,
     explained_tables: bool,
     business_task: Option<business_task::Mode>,
@@ -648,8 +648,8 @@ fn source_with_additions(
         owned_forms::legacy_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
-    if additions.processor_forms {
-        nonpersistent::processor_forms(&source, &mut configuration, &mut files);
+    if let Some(owner) = additions.managed_owner {
+        owner.append(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.plain_owners {

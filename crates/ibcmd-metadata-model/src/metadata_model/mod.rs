@@ -686,6 +686,30 @@ pub fn compile_patch_descriptor(
     )
 }
 
+/// A 2.21 CF can keep a writer-layout Report even under Version8_3_27.
+/// Reconstruct that exact revision with the regular writer. All fields and
+/// child collections must still match, including AuxiliaryVariantForm.
+pub fn matches_report_writer_layout(
+    stored: &Brace,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<bool> {
+    if !context.is_xml_2_21()
+        || objects::parts::compatibility(context) != objects::parts::Compat(8, 3, 27)
+    {
+        return Ok(false);
+    }
+    let encoded = compile_descriptor_with_layout(
+        ibcmd_schema::metadata_kind::REPORT_KIND,
+        xml_path,
+        xml,
+        context,
+        Layout::Writer,
+    )?;
+    Ok(&brace::parse_row_strict(&encoded)? == stored)
+}
+
 enum Layout {
     Normal,
     Writer,

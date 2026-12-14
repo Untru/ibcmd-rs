@@ -579,10 +579,9 @@ fn plan_with(
                 "duplicate qualified metadata name {}",
                 names.full_name
             );
-            if matches!(
-                kind.as_str(),
-                CATALOG_KIND | DOCUMENT_KIND | protocol::DATA_PROCESSOR_KIND
-            ) || business_task::admitted(kind)
+            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+                || nonpersistent::admitted(kind)
+                || business_task::admitted(kind)
             {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;

@@ -358,38 +358,66 @@ fn neither_half_of_a_generated_pair_can_be_a_builtin_type() {
     }
 }
 
-pub(super) fn processor_forms(
-    source: &std::path::Path,
-    configuration: &mut Vec<u8>,
-    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
-) {
-    let public = business_task::public(BootstrapProfile::Platform85);
-    let owner = "CovModernOwnedProcessor";
-    let processor = PathBuf::from("DataProcessors").join(owner);
-    let forms = processor.join("Forms");
-    *configuration = String::from_utf8(configuration.clone())
-        .unwrap()
-        .replace(
-            "</ChildObjects>",
-            &format!("<DataProcessor>{owner}</DataProcessor></ChildObjects>"),
-        )
-        .into_bytes();
-    for path in std::iter::once(processor.with_extension("xml")).chain(
-        std::fs::read_dir(public.join(&forms))
-            .unwrap()
-            .map(|entry| forms.join(entry.unwrap().file_name()))
-            .filter(|file| file.extension().is_some_and(|x| x == "xml")),
+#[derive(Clone, Copy)]
+pub(super) enum ManagedOwner {
+    Processor,
+    Report,
+}
+
+impl ManagedOwner {
+    fn source(self) -> (&'static str, &'static str, usize) {
+        match self {
+            Self::Processor => ("DataProcessor", "CovModernOwnedProcessor", 9),
+            Self::Report => ("Report", "CovErpParityLegacyReport", 1),
+        }
+    }
+
+    pub(super) fn append(
+        self,
+        profile: BootstrapProfile,
+        source: &std::path::Path,
+        configuration: &mut Vec<u8>,
+        files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
     ) {
-        files.push((
-            source.join(&path),
-            Arc::new(std::fs::read(public.join(path)).unwrap()),
-        ));
+        let public = business_task::public(profile);
+        let (kind, owner, _) = self.source();
+        let path = PathBuf::from(format!("{kind}s")).join(owner);
+        let forms = path.join("Forms");
+        *configuration = String::from_utf8(configuration.clone())
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                &format!("<{kind}>{owner}</{kind}></ChildObjects>"),
+            )
+            .into_bytes();
+        for path in std::iter::once(path.with_extension("xml")).chain(
+            std::fs::read_dir(public.join(&forms))
+                .unwrap()
+                .map(|entry| forms.join(entry.unwrap().file_name()))
+                .filter(|file| file.extension().is_some_and(|x| x == "xml")),
+        ) {
+            files.push((
+                source.join(&path),
+                Arc::new(std::fs::read(public.join(path)).unwrap()),
+            ));
+        }
     }
 }
 
 #[test]
 fn processor_managed_forms_belong_to_the_declaring_owner_and_require_their_bodies() {
-    let profile = BootstrapProfile::Platform85;
+    check_managed_forms(BootstrapProfile::Platform85, ManagedOwner::Processor);
+}
+
+#[test]
+fn report_managed_form_belongs_to_the_declaring_owner_and_requires_its_body() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        check_managed_forms(profile, ManagedOwner::Report);
+    }
+}
+
+fn check_managed_forms(profile: BootstrapProfile, source: ManagedOwner) {
+    let (kind, _, count) = source.source();
     let mut input = source_with_additions(
         profile,
         false,
@@ -397,7 +425,9 @@ fn processor_managed_forms_belong_to_the_declaring_owner_and_require_their_bodie
         false,
         None,
         SourceAdditions {
-            processor_forms: true,
+            managed_owner: Some(source),
+            compatibility_override: matches!(source, ManagedOwner::Report)
+                .then_some("Version8_3_27"),
             ..Default::default()
         },
     )
@@ -419,7 +449,7 @@ fn processor_managed_forms_belong_to_the_declaring_owner_and_require_their_bodie
         .unwrap(),
     )
     .unwrap();
-    let owner = descriptor_names(&input, "DataProcessor").remove(0);
+    let owner = descriptor_names(&input, kind).remove(0);
     let forms =
         ibcmd_metadata_model::metadata_model::export::names::owned_objects_with_classes_strict(
             &ibcmd_restructure::brace::parse_row_strict(
@@ -428,7 +458,7 @@ fn processor_managed_forms_belong_to_the_declaring_owner_and_require_their_bodie
             .unwrap(),
         )
         .unwrap();
-    assert_eq!(forms.len(), 9);
+    assert_eq!(forms.len(), count);
     let mut records = registry
         .records
         .iter()
@@ -441,6 +471,26 @@ fn processor_managed_forms_belong_to_the_declaring_owner_and_require_their_bodie
         assert!(result.asset_rows.contains(&format!("{id}.0")));
     }
     assert!(records.next().is_none());
+    if matches!(source, ManagedOwner::Report) && profile == BootstrapProfile::Platform85 {
+        use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+        let original = input.staged_rows[&owner].clone();
+        let mut tree = parse_row_strict(&inflate(&original).unwrap()).unwrap();
+        let record = tree.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        assert_eq!(record.last(), Some(&Brace::nil_uuid()));
+        *record.last_mut().unwrap() = Brace::atom(&forms[0].2);
+        input
+            .staged_rows
+            .insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+        regenerate_versions(&mut input);
+        let Err(error) = plan(&input, &options) else {
+            panic!("unrepresented AuxiliaryVariantForm")
+        };
+        assert!(
+            format!("{error:#}").contains("AuxiliaryVariantForm"),
+            "{error:#}"
+        );
+        input.staged_rows.insert(owner.clone(), original);
+    }
     input
         .staged_rows
         .remove(&format!("{}.0", forms[0].2))

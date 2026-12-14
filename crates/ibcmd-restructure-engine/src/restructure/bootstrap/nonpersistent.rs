@@ -1,5 +1,5 @@
 //! Initial Report/DataProcessor owners have generated types but no relations.
-//! Only complete, childless descriptors can enter this publication phase.
+//! Only complete descriptors with verified owned forms can enter this phase.
 use crate::restructure::caches::{
     facts::ObjectFacts,
     help_props::{self, HelpProps},

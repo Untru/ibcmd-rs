@@ -28,8 +28,8 @@ use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     schema::service_relations,
     service_cache::{
-        COMMON_FORM_KIND, CONSTANT_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND, FORM_KIND,
-        FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, StaticRegistryKind,
+        COMMON_FORM_KIND, CONSTANT_KIND, DOCUMENT_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
+        LANGUAGE_KIND, REPORT_KIND, StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -503,9 +503,9 @@ pub(super) fn verify(
             } else if typed_names.is_none() && external_graph.is_none() {
                 ensure!(
                     element.child("ChildObjects").is_none_or(|node| {
-                        node.children
-                            .iter()
-                            .all(|child| kind == DATA_PROCESSOR_KIND && child.name == FORM_KIND)
+                        node.children.iter().all(|child| {
+                            super::nonpersistent::admitted(kind) && child.name == FORM_KIND
+                        })
                     }),
                     "registry-only descriptor has unrepresented child objects"
                 );
@@ -618,6 +618,13 @@ pub(super) fn verify(
                 ibcmd_metadata_model::metadata_model::objects::matches_native_task_projection(
                     &candidate.tree,
                     &rebuilt,
+                )?
+            } else if candidate.kind == REPORT_KIND && rebuilt != candidate.tree {
+                ibcmd_metadata_model::metadata_model::matches_report_writer_layout(
+                    &candidate.tree,
+                    &candidate.path,
+                    &candidate.xml,
+                    &compiler,
                 )?
             } else {
                 rebuilt == candidate.tree
