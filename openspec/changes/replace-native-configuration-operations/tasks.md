@@ -389,3 +389,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 
 - [ ] 7-owned-forms (#817). Verify first publication of managed catalog
   and document forms, including the legacy object-binding controls, on each backend.
+
+- [ ] 7-plain-owners (#817). Exercise plain Report and DataProcessor
+  publication and rejection controls on both profiles and check fixture
+  imports and exports against the existing references.

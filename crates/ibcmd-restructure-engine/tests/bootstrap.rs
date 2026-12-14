@@ -46,6 +46,8 @@ mod initial_enums;
 mod initial_resources;
 #[path = "../../../tests/common/initial_subsystems.rs"]
 mod initial_subsystems;
+#[path = "bootstrap/nonpersistent.rs"]
+mod nonpersistent;
 #[path = "bootstrap/owned_forms.rs"]
 mod owned_forms;
 #[path = "../../../tests/common/owner_members.rs"]
@@ -227,6 +229,8 @@ struct SourceAdditions {
     subsystems: bool,
     common_form_descriptors: bool,
     owned_forms: Option<bool>,
+    plain_owners: bool,
+    explained_tables: bool,
 }
 
 fn source_with_additions(
@@ -351,6 +355,11 @@ fn source_with_additions(
                 native.clone()
             };
             let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            if additions.explained_tables {
+                xml = String::from_utf8(xml).unwrap().replace("<Explanation/>",
+                    &format!("<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>{kind}</v8:content></v8:item></Explanation>")
+                ).into_bytes();
+            }
             if let Some(members) = members {
                 let base = match (kind, name) {
                     ("Catalogs", "CovTemplate") => 1000u128,
@@ -430,6 +439,17 @@ fn source_with_additions(
             &mut files,
         );
         files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.plain_owners && additions.enums {
+        let (_, body) = files
+            .iter_mut()
+            .find(|(path, _)| path.ends_with("Enums/GeneratedValues.xml"))
+            .unwrap();
+        let old = Uuid::from_u128(initial_enums::OWNER_IDS[1]).to_string();
+        let xml = String::from_utf8((**body).clone())
+            .unwrap()
+            .replace(&old, "00000006-0000-0000-0000-00000000a001");
+        *body = Arc::new(xml.into_bytes());
     }
     if additions.resources {
         initial_resources::append(
@@ -519,6 +539,10 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.plain_owners {
+        nonpersistent::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.subsystems {

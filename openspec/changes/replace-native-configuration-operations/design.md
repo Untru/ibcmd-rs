@@ -108,3 +108,25 @@ form descriptor through the closed compiler and require the exact parsed
 tree, then verify the separate managed bundle through the common form reader.
 Only this initial plan accounts for the consumed collection in the physical
 builder. An incremental create must still reject undeclared side effects.
+
+## Plain report and data processor generation
+
+Reconstruct the complete root descriptors before accepting generated
+Object and Manager pairs. Use the same section builder with and without
+physical owners. Include the localized presentation and explanation in
+the ordered cache. A missing referenced form or composition template
+must never be replaced by a nil value. Nested declarations, modules
+and section-specific generated types require separate evidence.
+
+The earlier measurements in #821 are the source for these service-cache
+phases. See the [composition receipt](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-nonpersistent-composed-20261203.md)
+and [phase ordering](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/crates/ibcmd-schema/src/initial_cache_phases.rs).
+TypeIndex visits reports and processors between ordinary tables and
+registers. Exchange plans follow constants. HelpProps visits processors
+before reports and defers reference-only enumerations until after common
+forms. Those orders feed the GUID map. Its serialized order is different.
+Registry text comes from the stored header to retain multiline synonyms.
+The initial graph has all root owners for ordering explanations, including
+catalogs and documents. Incremental edits retain their existing refusal.
+The historical measurements include additional families and layouts
+outside this change. They are not a new replay of this implementation.

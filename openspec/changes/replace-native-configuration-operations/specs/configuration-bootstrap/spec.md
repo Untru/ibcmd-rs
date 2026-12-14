@@ -427,3 +427,25 @@ registry entries and service roles. Incremental creation remains independent.
 - **GIVEN** two owners of a form, a missing or malformed bundle, an unbound role reference, or an unrepresented descriptor field
 - **WHEN** the initial publication is planned
 - **THEN** planning fails before database mutation
+
+### Requirement: Publish plain report and data processor owners
+
+An initial plan SHALL account for each admitted Report and DataProcessor
+in the registry, generated type index, localized presentations and form
+reference properties without allocating application tables.
+
+#### Scenario: Plain owners alone or with ordinary tables
+- **GIVEN** fully reconstructed descriptors with distinct Object and Manager types and no nested assets
+- **WHEN** planning first application on either supported profile
+- **THEN** the type slots follow the measured order, the reference properties are nil, and no owner is present in NamesTables
+
+#### Scenario: Mixed owner explanations
+- **GIVEN** localized explanations on catalogs, documents, reports and processors in the initial root
+- **WHEN** the presentation cache is assembled
+- **THEN** each root identity has its own localized value in the explanation section
+- **AND** the incremental writer still rejects unknown existing keys
+
+#### Scenario: An owner needs an unverified side effect
+- **GIVEN** an owned collection, unresolved form, storage or schema reference, or an aliased generated identity
+- **WHEN** the initial descriptors are verified
+- **THEN** the plan fails before publication

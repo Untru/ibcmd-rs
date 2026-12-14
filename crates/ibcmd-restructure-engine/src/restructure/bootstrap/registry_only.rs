@@ -58,6 +58,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         )
         || kind == information_registers::KIND
         || kind == super::scheduled_jobs::KIND
+        || super::nonpersistent::admitted(kind)
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
@@ -90,6 +91,7 @@ pub(super) struct VerifiedDescriptor {
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+    pub plain_owner: Option<super::nonpersistent::Owner>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
 }
 
@@ -356,10 +358,10 @@ pub(super) fn verify(
                 }
                 external = Some(external_sources::Owner::decode(identities)?);
                 None
-            } else if kind == CONSTANT_KIND {
+            } else if kind == CONSTANT_KIND || super::nonpersistent::admitted(kind) {
                 ensure!(
                     identities.children.is_empty() && identities.type_definition.is_none(),
-                    "constant has unrepresented child or type definition"
+                    "{kind} has unrepresented child or type definition"
                 );
                 None
             } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
@@ -554,6 +556,15 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let plain_owner = super::nonpersistent::admitted(&candidate.kind)
+            .then(|| {
+                super::nonpersistent::decode(
+                    &candidate.kind,
+                    &candidate.tree,
+                    object_names(&candidate.kind, &candidate.tree)?,
+                )
+            })
+            .transpose()?;
         let header = candidate.header;
         ensure!(
             headers
@@ -572,6 +583,7 @@ pub(super) fn verify(
                         common_command,
                         common_form,
                         subsystem,
+                        plain_owner,
                         scheduled_job,
                     }
                 )

@@ -14,11 +14,16 @@ pub use ibcmd_schema::common_resource::ScalarTemplateKind;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
     CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    CONSTANT_CLASS, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    FORM_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, SCHEDULED_JOB_KIND,
-    StaticRegistryKind,
+    CONSTANT_CLASS, CONSTANT_KIND, DATA_PROCESSOR_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND,
+    ENUM_KIND, ENUM_VALUE_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, REPORT_KIND,
+    ROLE_KIND, SCHEDULED_JOB_KIND, StaticRegistryKind,
 };
 pub use ibcmd_schema::subsystem_service_cache;
+
+/// Native first-publication HelpProps keys for Report/DataProcessor owners.
+pub const NONPERSISTENT_FORM_PROPERTIES: &[(&str, &str)] =
+    &[("4", "DefaultForm"), ("11", "AuxiliaryForm")];
+pub const REPORT_COMPOSITION_PROPERTY: &str = "9";
 
 pub mod configuration_rows {
     /// Import's removal list; a first publication consumes its empty marker.

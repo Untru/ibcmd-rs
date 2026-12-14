@@ -22,6 +22,7 @@ mod functional_options;
 mod generated_types;
 mod information_registers;
 mod nested_external_sources;
+mod nonpersistent;
 mod owned_forms;
 mod physical;
 mod registry_only;
@@ -726,6 +727,7 @@ fn plan_with(
     let mut accumulation_registers = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
+    let mut plain_owners = Vec::new();
     let mut common_forms = Vec::new();
     let mut all_subsystems = Vec::new();
     let mut scheduled_jobs = Vec::new();
@@ -806,6 +808,19 @@ fn plan_with(
                             )?,
                         );
                         external_graphs.push(graph);
+                        continue;
+                    }
+                    if let Some(owner) = verified.plain_owner {
+                        ensure!(owner.facts.uuid == object, "plain owner identity differs");
+                        records.push(
+                            crate::restructure::caches::registry::initial_empty_object_record(
+                                &mut classes,
+                                kind,
+                                &owner.facts,
+                                &uuid,
+                            )?,
+                        );
+                        plain_owners.push(owner);
                         continue;
                     }
                     if let Some(form) = verified.common_form {
@@ -1104,6 +1119,7 @@ fn plan_with(
             configuration_uuid: &uuid,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            plain_owners: &plain_owners,
             common_forms: &common_forms,
             owned_forms: &owned_forms,
             owned_form_help: owned_forms
