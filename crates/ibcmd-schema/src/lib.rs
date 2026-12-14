@@ -19820,6 +19820,7 @@ pub mod optional_metadata_collection;
 
 pub mod account_chart;
 pub mod accumulation_register;
+pub mod business_task;
 pub mod calculation_chart;
 pub mod characteristic_chart;
 pub mod dcs_picture_values;

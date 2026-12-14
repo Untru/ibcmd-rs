@@ -83,6 +83,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub journals: &'a [super::document_journals::Journal],
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub calculation_charts: &'a [super::calculation_charts::Chart],
+    pub business_task: &'a [super::business_task::Owner],
     pub plain_owners: &'a [super::nonpersistent::Owner],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
     pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
@@ -118,6 +119,7 @@ pub(super) fn build(
         journals,
         characteristic_charts,
         calculation_charts,
+        business_task,
         command_group_help,
         plain_owners,
         common_forms,
@@ -179,7 +181,8 @@ pub(super) fn build(
                         || characteristic_charts
                             .iter()
                             .any(|chart| chart.facts.uuid == *id)
-                        || account_charts.iter().any(|chart| chart.facts.uuid == *id)),
+                        || account_charts.iter().any(|chart| chart.facts.uuid == *id)
+                        || business_task.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
         ensure!(
@@ -199,7 +202,9 @@ pub(super) fn build(
     for chart in calculation_charts {
         chart.bind(&common)?;
     }
+    super::business_task::bind(business_task, &common)?;
     if created.is_empty()
+        && business_task.is_empty()
         && enumerations.is_empty()
         && exchange_plan.is_none()
         && constants.is_empty()
@@ -364,9 +369,12 @@ pub(super) fn build(
         .attributes
         .iter()
         .try_fold(0usize, |count, attribute| {
-            let field = created
+            let field = business_task
                 .iter()
-                .any(|owner| attribute.applies_to(&owner.uuid))
+                .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || created
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.uuid))
                 || information_registers
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
@@ -396,6 +404,12 @@ pub(super) fn build(
                 .checked_add(usize::from(accumulation_index))
         })
         .context("initial common attribute allocation overflow")?;
+    let business_allocations = business_task
+        .iter()
+        .try_fold(0usize, |count, owner| {
+            count.checked_add(owner.allocation_count()?)
+        })
+        .context("initial process/task allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -427,6 +441,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(journals.len()))
         .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(common_allocations))
+        .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(external_allocations))
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
@@ -469,6 +484,9 @@ pub(super) fn build(
     }
     for chart in calculation_charts {
         chart.allocate_main(&mut running)?;
+    }
+    for owner in business_task {
+        owner.allocate_main(&mut running)?;
     }
     // Measured initial global relation allocation occurs between catalog
     // and document member allocations.
@@ -534,6 +552,9 @@ pub(super) fn build(
     for chart in characteristic_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
+    for owner in business_task {
+        owner.allocate_members(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -558,6 +579,9 @@ pub(super) fn build(
     for chart in account_charts {
         running.reserve();
         chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    for owner in business_task {
+        owner.append_names(&running.names_after, &mut table_names)?;
     }
     let exchange_number = exchange_plan
         .map(|(exchange, _)| {
@@ -779,6 +803,16 @@ pub(super) fn build(
         )?;
     }
     let mut sections = Vec::new();
+    for owner in business_task {
+        owner.append_tables(
+            business_task,
+            &running.names_after,
+            &context,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
+    }
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
     let global_help = std::mem::take(&mut help.entries);
@@ -813,6 +847,9 @@ pub(super) fn build(
         &mut synonyms,
         &mut help,
     )?;
+    for owner in business_task {
+        xdto.push(owner.xdto(business_task, &refs, &context.common)?);
+    }
     let mut exchange_section = None;
     let mut exchange_help = None;
     if let Some((exchange, _)) = exchange_plan {
@@ -1064,6 +1101,14 @@ pub(super) fn build(
     }
     super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
     let mut register_help = Vec::new();
+    super::business_task::append_caches(
+        business_task,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut register_help,
+    )?;
     information_registers::append_caches(
         information_registers,
         &all,

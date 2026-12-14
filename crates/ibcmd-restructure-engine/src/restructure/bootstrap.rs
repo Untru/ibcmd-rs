@@ -7,6 +7,7 @@
 mod account_charts;
 mod accumulation_registers;
 mod additional_indexes;
+mod business_task;
 mod calculation_charts;
 mod characteristic_charts;
 mod command_groups;
@@ -543,7 +544,9 @@ fn plan_with(
                 "duplicate qualified metadata name {}",
                 names.full_name
             );
-            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
+            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+                || business_task::admitted(kind)
+            {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;
                 if let Some(forms) =
@@ -563,6 +566,8 @@ fn plan_with(
                         &mut context,
                     )?;
                 }
+            }
+            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
                 let members = Members::parse(kind, &tree)?;
                 // Independent schema-backed names and cache-model readers
                 // must describe exactly the same inline ownership graph.
@@ -638,8 +643,11 @@ fn plan_with(
                         "duplicate qualified metadata name {name}"
                     );
                 }
-            } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
-                // The closed register decoder independently verifies the exact
+            } else if kind == information_registers::KIND
+                || kind == accumulation_registers::KIND
+                || business_task::admitted(kind)
+            {
+                // The closed owner decoder independently verifies the exact
                 // member census; bind every member in the global identity graph.
                 for (name, id) in &names.children {
                     ensure!(
@@ -763,6 +771,7 @@ fn plan_with(
     let mut journals = Vec::new();
     let mut characteristic_charts = Vec::new();
     let mut calculation_charts = Vec::new();
+    let mut business_task_owners = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
     let mut plain_owners = Vec::new();
@@ -942,6 +951,16 @@ fn plan_with(
                         calculation_charts.push(chart);
                         continue;
                     }
+                    if let Some(owner) = verified.business_task {
+                        ensure!(
+                            owner.header.uuid == object,
+                            "process/task identity differs from staged owner"
+                        );
+                        records.extend(owner.records(&mut classes, &uuid)?);
+                        records.extend(owned_forms.records(&object, &mut classes)?);
+                        business_task_owners.push(owner);
+                        continue;
+                    }
                     verified.header
                 }
                 exchange_plan::KIND => {
@@ -1035,6 +1054,7 @@ fn plan_with(
         registry_only_headers.is_empty(),
         "unused verified registry-only descriptor"
     );
+    business_task::validate_reserved(&business_task_owners, &identities, &classes, &context)?;
     let managed_forms: BTreeSet<_> = common_forms
         .iter()
         .filter(|form| form.is_managed)
@@ -1095,6 +1115,16 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if route.role() == SourceAssetRole::Flowchart && business_task::admitted(kind) {
+                ensure!(
+                    business_task_owners
+                        .iter()
+                        .any(|item| item.header.uuid == owner && item.has_flowchart()),
+                    "unvalidated business process flowchart asset"
+                );
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == protocol::FORM_KIND {
                 // Every declared descriptor and required body passed the closed
                 // graph verifier. Only the measured body route can be retained.
@@ -1225,11 +1255,16 @@ fn plan_with(
             journals: &journals,
             characteristic_charts: &characteristic_charts,
             calculation_charts: &calculation_charts,
+            business_task: &business_task_owners,
             plain_owners: &plain_owners,
             common_forms: &common_forms,
             owned_forms: &owned_forms,
-            owned_form_help: owned_forms
-                .role_entries(physical_objects.iter().map(|(_, facts, _)| facts))?,
+            owned_form_help: owned_forms.role_entries(
+                physical_objects
+                    .iter()
+                    .map(|(_, facts, _)| facts)
+                    .chain(business_task_owners.iter().map(|owner| &owner.facts)),
+            )?,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
             external_graphs: &external_graphs,

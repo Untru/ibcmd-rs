@@ -87,9 +87,18 @@ impl RefTables {
                         .by_type
                         .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
                 }
-                tables
-                    .by_object
-                    .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                // A process and its route points have distinct reference types,
+                // but only the main relation represents the metadata owner.
+                if entry.a == 1 && entry.b == 0 {
+                    tables
+                        .by_object
+                        .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                } else {
+                    tables
+                        .by_object
+                        .entry(entry.object.to_ascii_lowercase())
+                        .or_insert_with(|| table.sql.clone());
+                }
             }
         }
         tables

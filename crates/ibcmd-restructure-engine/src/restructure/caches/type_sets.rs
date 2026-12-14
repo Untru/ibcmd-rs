@@ -73,7 +73,19 @@ pub const FAMILIES: &[(&str, &[(&str, u32)])] = &[
     ),
 ];
 
-const REGISTER_FAMILIES: &[(&str, &[(&str, u32)])] = &[
+use ibcmd_restructure::schema::business_task_layout as bt;
+const INITIAL_FAMILIES: &[(&str, &[(&str, u32)])] = &[
+    (bt::PROCESS_REF_SET, &[(bt::BUSINESS_PROCESS, bt::REF_SLOT)]),
+    (
+        bt::POINT_REF_SET,
+        &[(bt::BUSINESS_PROCESS, bt::POINT_REF_SLOT)],
+    ),
+    (
+        bt::PROCESS_OBJECT_SET,
+        &[(bt::BUSINESS_PROCESS, bt::OBJECT_SLOT)],
+    ),
+    (bt::TASK_REF_SET, &[(bt::TASK, bt::REF_SLOT)]),
+    (bt::TASK_OBJECT_SET, &[(bt::TASK, bt::OBJECT_SLOT)]),
     (
         ibcmd_restructure::schema::information_register_layout::RECORD_SET_TYPE_SET,
         &[(
@@ -156,7 +168,7 @@ impl TypeSets {
     /// Adds the generated types of a new object of `kind`. `types` are `(index, TypeId)`.
     /// A set that is not sorted is refused (only sorted sets are understood).
     pub fn add_object(&mut self, kind: &str, types: &[(u32, String)]) -> Result<()> {
-        for (set, families) in FAMILIES.iter().chain(REGISTER_FAMILIES) {
+        for (set, families) in FAMILIES.iter().chain(INITIAL_FAMILIES) {
             for (family_kind, index) in *families {
                 if *family_kind != kind {
                     continue;

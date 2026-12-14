@@ -73,6 +73,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         || kind == super::document_journals::KIND
         || kind == super::characteristic_charts::KIND
         || kind == super::calculation_charts::KIND
+        || super::business_task::admitted(kind)
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
@@ -105,6 +106,7 @@ pub(super) struct VerifiedDescriptor {
     pub journal: Option<super::document_journals::Journal>,
     pub characteristic_chart: Option<super::characteristic_charts::Chart>,
     pub calculation_chart: Option<super::calculation_charts::Chart>,
+    pub business_task: Option<super::business_task::Owner>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
@@ -444,6 +446,7 @@ pub(super) fn verify(
                 || kind == super::document_journals::KIND
                 || kind == super::characteristic_charts::KIND
                 || kind == super::calculation_charts::KIND
+                || super::business_task::admitted(kind)
             {
                 register_names = Some(identities);
                 None
@@ -571,6 +574,11 @@ pub(super) fn verify(
             let rebuilt = parse_row_strict(&encoded)?;
             let matches = if candidate.kind == information_registers::KIND {
                 ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(&candidate.tree, &rebuilt, context)?
+            } else if candidate.kind == ibcmd_restructure::schema::business_task_layout::TASK {
+                ibcmd_metadata_model::metadata_model::objects::matches_native_task_projection(
+                    &candidate.tree,
+                    &rebuilt,
+                )?
             } else {
                 rebuilt == candidate.tree
             };
@@ -608,6 +616,7 @@ pub(super) fn verify(
         let mut journal = None;
         let mut characteristic_chart = None;
         let mut calculation_chart = None;
+        let mut business_task = None;
         if let Some(names) = candidate.register_names {
             if candidate.kind == information_registers::KIND {
                 information_register = Some(information_registers::decode(
@@ -616,6 +625,16 @@ pub(super) fn verify(
                     candidate.header.clone(),
                     names,
                     &compiler,
+                )?);
+            } else if super::business_task::admitted(&candidate.kind) {
+                business_task = Some(super::business_task::decode(
+                    &candidate.kind,
+                    &candidate.tree,
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    names,
+                    &compiler,
+                    staged,
                 )?);
             } else if candidate.kind == accumulation_registers::KIND {
                 accumulation_register = Some(accumulation_registers::decode(
@@ -653,7 +672,7 @@ pub(super) fn verify(
                     names,
                 )?);
             } else {
-                anyhow::bail!("unclassified register descriptor");
+                anyhow::bail!("unclassified physical descriptor");
             }
         }
         let command_group = (candidate.kind == COMMAND_GROUP_KIND)
@@ -705,6 +724,7 @@ pub(super) fn verify(
                         journal,
                         characteristic_chart,
                         calculation_chart,
+                        business_task,
                         command_group,
                         common_command,
                         common_form,
@@ -759,6 +779,11 @@ pub(super) fn verify(
                     && SourceAssetRegistry
                         .route_by_suffix(COMMON_FORM_KIND, suffix)
                         .is_some_and(|route| route.role() == SourceAssetRole::FormModule))
+                || (descriptor
+                    .business_task
+                    .as_ref()
+                    .is_some_and(|owner| owner.has_flowchart())
+                    && suffix == ibcmd_restructure::schema::business_task_layout::FLOWCHART_SUFFIX)
                 || (descriptor.subsystem.is_some()
                     && SourceAssetRegistry
                         .route_by_suffix(SUBSYSTEM_KIND, suffix)

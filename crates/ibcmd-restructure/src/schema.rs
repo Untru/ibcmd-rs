@@ -453,6 +453,9 @@ pub use accumulation::{
     accumulation_register_entries,
 };
 pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
+pub use ibcmd_schema::business_task as business_task_layout;
+mod business_task;
+pub use business_task::*;
 pub use ibcmd_schema::common_attribute as common_attribute_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
 pub use ibcmd_schema::metadata_child_storage_facts;

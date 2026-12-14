@@ -18,6 +18,8 @@ mod accumulation_register_source;
 mod accumulation_registers;
 #[path = "bootstrap/additional_indexes.rs"]
 mod additional_indexes;
+#[path = "bootstrap/business_task.rs"]
+mod business_task;
 #[path = "bootstrap/calculation_charts.rs"]
 mod calculation_charts;
 #[path = "bootstrap/characteristic_charts.rs"]
@@ -254,6 +256,7 @@ struct SourceAdditions {
     owned_forms: Option<bool>,
     plain_owners: bool,
     explained_tables: bool,
+    business_task: Option<business_task::Mode>,
 }
 
 fn source_with_additions(
@@ -639,6 +642,10 @@ fn source_with_additions(
         case.extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(mode) = additions.business_task {
+        business_task::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if additions.roles {
         roles::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
@@ -656,6 +663,22 @@ fn source_with_additions(
             .clone();
         let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
+        if entry.kind == "BusinessProcess" {
+            let owner = business_task::public(profile)
+                .join("BusinessProcesses")
+                .join(format!("{}.xml", entry.name));
+            if let Some(body) =
+                ibcmd_metadata_model::metadata_model::bodies_flowchart::flowchart_row(
+                    &owner, &context,
+                )
+                .unwrap()
+            {
+                staged_rows.insert(
+                    format!("{}.7", entry.uuid),
+                    deflate(&ibcmd_restructure::brace::serialize_row(&body)).unwrap(),
+                );
+            }
+        }
         if entry.kind == "CommonModule" {
             let text = std::fs::read(
                 fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),

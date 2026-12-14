@@ -112,7 +112,8 @@ impl Layout {
                     }
                     forms = Some(InitialForms { class, ids });
                 }
-                Coll::Children("Attribute", wrappers) => {
+                Coll::Children("Attribute", wrappers)
+                | Coll::Children(ibcmd_schema::business_task::ADDRESS_KIND, wrappers) => {
                     let wrapper = if modern {
                         wrappers.modern
                     } else {
@@ -449,7 +450,7 @@ impl AttributeWrapper {
         let (version, length, modern_tail) = match self {
             Self::Plain(v) => (v, 5, false),
             Self::PlainModern(v) => (v, 7, true),
-            Self::Hierarchical(v) => (v, 6, false),
+            Self::Hierarchical(v) | Self::Addressing(v) => (v, 6, false),
             Self::HierarchicalModern(v) => (v, 8, true),
             Self::TabularSection => (8, 5, false),
             _ => bail!("unadmitted first-publication attribute wrapper"),
