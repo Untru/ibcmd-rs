@@ -934,6 +934,7 @@ fn postgres_bundle_and_named_stage_require_complete_registry_preimage() {
 
 #[test]
 fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
+    let _export = crate::test_scratch::extension_export_lock();
     for (format, platform) in [(80327, "8.3.27.2214"), (80501, "8.5.1.1529")] {
         for fault in [
             Fault::None,
