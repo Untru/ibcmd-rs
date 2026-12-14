@@ -61,6 +61,7 @@ impl SpreadsheetTemplate {
     pub const HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x0c\0";
     pub const LEGACY_HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x06\0";
     pub const REVISION_ONE_HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x01\0";
+    pub const REVISION_ONE_LANGUAGE_FLAG: &'static str = "1";
     pub const REVISION_ONE_TRAILER: [&'static str; 2] = ["0", "0"];
     pub const LEGACY_PRINT: (&'static str, usize) = ("2", 28);
     pub const CURRENT_PRINT: (&'static str, usize) = ("3", 29);
@@ -73,7 +74,8 @@ impl SpreadsheetTemplate {
     pub const HEADER_FOOTERS: usize = 6;
     pub const AXES: usize = 2;
     pub const MERGE_TABLES: usize = 3;
-    pub const PRINT_AREA_BOUNDS: usize = 4;
+    pub const REVISION_ONE_PRINT_AREA: [&'static str; 6] =
+        ["0", "-1", "-1", "-1", "-1", crate::NIL_UUID];
     /// Repeat row bounds, zero repeat columns and two reserved zeroes,
     /// followed by four group and header colour indices.
     pub const PRINT_FIXED_ZEROES: std::ops::Range<usize> = 2..6;

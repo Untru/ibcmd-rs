@@ -38,7 +38,9 @@ foreign header, unsupported revision or noncanonical trailer before writing.
   record, complete counted document sections and the two final zero fields
 - **AND** it SHALL require quoted current and default languages, the literal
   flag 1 and a counted sequence of three strings per language
-- **AND** it SHALL check the print area kind, coordinates and columns UUID,
-  repeat row bounds, zero repeat columns, two reserved zeros and colour indices
+- **AND** it SHALL require the measured empty print area with its nil columns
+  UUID, repeat row bounds, zero repeat columns, two reserved zeros and colour indices
+- **AND** a nonempty area SHALL fail before publication because the exporter
+  cannot recover repeat rows and group colours from that layout
 - **AND** it SHALL refuse a partial or extended tail and preserve the
   standalone revision-12 contract

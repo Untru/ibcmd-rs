@@ -245,7 +245,7 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
         [current, default, flag, _, entries @ ..]
             if current.as_text().is_some()
                 && default.as_text().is_some()
-                && flag.as_token() == Some("1")
+                && flag.as_token() == Some(SpreadsheetTemplate::REVISION_ONE_LANGUAGE_FLAG)
                 && entries.iter().all(|entry| entry.as_text().is_some())
     );
     if !language_shape_ok || (legacy == Some("1") && !revision_one_types) {
@@ -469,23 +469,10 @@ fn printer(mut wrapper: Fields<'_>) -> Option<()> {
 fn revision_one_print(fields: &mut Fields<'_>) -> Option<()> {
     use SpreadsheetTemplate as S;
     let mut area = fields.record()?;
-    let empty = match area.take()? {
-        "0" => true,
-        "1" | "2" | "3" => false,
-        _ => return None,
-    };
-    for _ in 0..S::PRINT_AREA_BOUNDS {
-        if empty {
-            area.exact("-1")?;
-        } else {
-            area.take()?.parse::<i32>().ok()?;
-        }
-    }
-    let id = area.take()?;
-    if !ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
-        || (empty && ibcmd_1c_text::parse_non_zero_uuid(id).is_some())
-    {
-        return None;
+    // The exporter locates repeat rows and group/header colour slots only
+    // after the empty print area measured in the revision-1 archive.
+    for expected in S::REVISION_ONE_PRINT_AREA {
+        area.exact(expected)?;
     }
     area.done()?;
     for index in 0..S::PRINT_SCALARS {

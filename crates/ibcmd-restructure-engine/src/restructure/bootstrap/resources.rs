@@ -509,11 +509,17 @@ mod tests {
         verify(&plain).unwrap();
         assert!(mxl::decode_evidenced_mxl(&deflate(&plain).unwrap()).is_err());
         let text = String::from_utf8(plain).unwrap();
-        let with_band = text
-            .replace("{0,-1,-1,-1,-1,", "{3,0,0,3,8,")
-            .replace("},0,0,0,0,0,0,0,1,0,1,", "},6,9,0,0,0,0,0,1,0,1,");
-        assert!(with_band != text);
-        verify(with_band.as_bytes()).unwrap();
+        for slots in ["},6,9,0,0,0,0,0,1,0,1,", "},0,0,0,0,0,0,1,0,1,0,"] {
+            let changed = text.replace("},0,0,0,0,0,0,0,1,0,1,", slots);
+            assert!(changed != text);
+            verify(changed.as_bytes()).unwrap();
+            let rectangle = changed.replace("{0,-1,-1,-1,-1,", "{3,0,0,3,8,");
+            assert!(rectangle != changed);
+            assert!(
+                verify(rectangle.as_bytes()).is_err(),
+                "lost print fields {slots}"
+            );
+        }
         let mut accepted = Vec::new();
         for (from, to) in [
             ("\x01\0\x01\0", "\x01\0\x06\0"),
@@ -534,6 +540,7 @@ mod tests {
             ("{0,-1,-1,-1,-1,", "{0,-1,-1,-1,"),
             ("{0,-1,-1,-1,-1,", "{0,-1,-1,-1,{1},"),
             ("{0,-1,-1,-1,-1,", "{0,-1,-1,8,-1,"),
+            ("{0,-1,-1,-1,-1,", "{3,0,0,3,8,"),
             ("{0,-1,-1,-1,-1,", "{4,-1,-1,-1,-1,"),
             ("{0,-1,-1,-1,-1,", "{3,-1,-1,{1},-1,"),
             ("{0,-1,-1,-1,-1,", "{0,-1,-1,-1,-1,0,"),
