@@ -2151,7 +2151,11 @@ esac
         assert!(profile.require_config_apply_dynamic_supported().is_err());
         assert!(profile.require_main_write_supported().is_err());
         assert!(profile.require_existing_catalog_apply_supported().is_err());
-        assert!(profile.require_portable_existing_module_supported().is_err());
+        assert!(
+            profile
+                .require_portable_existing_module_supported()
+                .is_err()
+        );
         Ok(())
     }
 
