@@ -19757,6 +19757,29 @@ fn data_path_typed_form_attribute(id: &str, name: &str, reference: &str) -> Form
 }
 
 #[test]
+fn saved_field_uses_the_attribute_that_owns_the_save_list() {
+    let id = "e7000000-0022-4000-8000-000000000100";
+    let binding = FormAttributeSaveFieldBinding {
+        key: format!("0|{id}"),
+        metadata_uuid: Some(id.into()),
+        members: Vec::new(),
+        physical_members: Some(format!("0:{id}")),
+    };
+    let mut attrs = [data_path_typed_form_attribute(
+        "1",
+        "Main",
+        "cfg:DataProcessorObject.Test",
+    )];
+    apply_form_attribute_save_field_bindings(
+        &mut attrs,
+        &BTreeMap::from([("Main".into(), vec![binding.clone()])]),
+        &BTreeMap::from([(binding.key, "Other.Period".into())]),
+        &BTreeMap::from([(id.into(), "DataProcessor.Test.Attribute.Period".into())]),
+    );
+    assert_eq!(attrs[0].save_fields, ["Main.Period"]);
+}
+
+#[test]
 fn information_record_set_active_uses_the_register_marker() {
     let rows =
         data_path_typed_form_attribute("1", "Rows", "cfg:InformationRegisterRecordSet.Rates");
@@ -20585,6 +20608,20 @@ fn resolves_the_standard_period_variant_column() {
 #[test]
 fn dereferences_a_declared_column_through_its_own_type_family() {
     for (reference, marker, expected) in [
+        ("cfg:BusinessProcessRef.Flow", "-2", "Заказы.Ссылка.Number"),
+        ("cfg:BusinessProcessRef.Flow", "-3", "Заказы.Ссылка.Date"),
+        ("cfg:BusinessProcessRef.Flow", "-5", "Заказы.Ссылка.Ref"),
+        ("cfg:DocumentRef.Order", "-7", "Заказы.Ссылка.Posted"),
+        ("cfg:DocumentRef.Order", "-4", "Заказы.Ссылка.DeletionMark"),
+        ("cfg:CatalogRef.Items", "-7", "Заказы.Ссылка.DeletionMark"),
+        ("cfg:CatalogRef.Items", "-4", "Заказы.Ссылка.Parent"),
+        ("cfg:CatalogRef.Items", "-8", "Заказы.Ссылка.Ref"),
+        ("cfg:CatalogRef.Items", "-10", "Заказы.Ссылка.Predefined"),
+        (
+            "cfg:CatalogRef.Items",
+            "-13",
+            "Заказы.Ссылка.PredefinedDataName",
+        ),
         (
             "cfg:DocumentRef.ЗаказПоставщику",
             "-2",
