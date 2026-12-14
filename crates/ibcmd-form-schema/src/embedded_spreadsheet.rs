@@ -23,6 +23,9 @@ pub const ABSOLUTE_FONT: &str = "Absolute";
 
 pub const SHEET_NAMESPACE: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
 pub const UI_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/ui";
+pub const LINE: &str = "line";
+pub const STYLE: &str = "style";
+pub const UI_STYLE: &str = "v8ui:style";
 pub const CELL_LINE_TYPE: &str = "SpreadsheetDocumentCellLineType";
 pub const MAX_CELL_LINES: usize = 2048;
 pub const CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";

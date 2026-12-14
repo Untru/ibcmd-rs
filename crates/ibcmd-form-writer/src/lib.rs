@@ -1403,7 +1403,7 @@ impl NativeDataPaths<'_> {
         let mut found = None;
         while let Some(item) = pending.pop() {
             if item.name == table {
-                if found.is_some() || item.tag != "Table" {
+                if found.is_some() || item.tag != FormTableSchema::XML_TAG {
                     return None;
                 }
                 found = Some(item);
@@ -1416,7 +1416,7 @@ impl NativeDataPaths<'_> {
             .iter()
             .filter(|child| child.name == editor);
         let child = matches.next()?;
-        if matches.next().is_some() || !child.tag.ends_with("Field") {
+        if matches.next().is_some() || !FormFieldSchema::supports_item_tag(&child.tag) {
             return None;
         }
         let root = table_item.data_path.as_deref()?;

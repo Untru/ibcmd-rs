@@ -87,8 +87,8 @@ impl Node {
         let name = match namespace(element, &scope) {
             Some(SHEET_NS) => element.name().local().to_string(),
             Some(CORE_NS) => format!("v8:{}", element.name().local()),
-            Some(stored::UI_NAMESPACE) if element.name().local() == "style" => {
-                "v8ui:style".to_owned()
+            Some(stored::UI_NAMESPACE) if element.name().local() == stored::STYLE => {
+                stored::UI_STYLE.to_owned()
             }
             _ => bail!("embedded spreadsheet has an unknown element namespace"),
         };
@@ -105,7 +105,9 @@ impl Node {
                     Some(prefix) => {
                         let (ns, type_name, canonical) = match node.name.as_str() {
                             stored::NAMED_ITEM => (SHEET_NS, stored::NAMED_ITEM_CELLS, "mxl"),
-                            "v8ui:style" => (stored::UI_NAMESPACE, stored::CELL_LINE_TYPE, "v8ui"),
+                            stored::UI_STYLE => {
+                                (stored::UI_NAMESPACE, stored::CELL_LINE_TYPE, "v8ui")
+                            }
                             _ => {
                                 bail!("embedded spreadsheet has an unsupported qualified attribute")
                             }
@@ -346,7 +348,7 @@ fn encode(settings: &Node) -> Result<String> {
         "height",
         "vgRows",
         "merge",
-        "line",
+        stored::LINE,
         "font",
         "format",
     ])?;
@@ -412,7 +414,11 @@ fn encode(settings: &Node) -> Result<String> {
         "spreadsheet vgRows does not match height"
     );
     let mut lines = Vec::new();
-    for line in settings.children.iter().filter(|node| node.name == "line") {
+    for line in settings
+        .children
+        .iter()
+        .filter(|node| node.name == stored::LINE)
+    {
         ensure!(
             lines.len() < stored::MAX_CELL_LINES,
             "too many spreadsheet lines"
@@ -591,7 +597,7 @@ fn cell_line(node: &Node) -> Result<String> {
     ensure!(
         node.text.trim().is_empty()
             && node.attributes.len() == 2
-            && style.name == "v8ui:style"
+            && style.name == stored::UI_STYLE
             && style.children.is_empty()
             && style.attributes.len() == 1
             && style.attributes.contains_key("xsi:type"),
@@ -734,7 +740,7 @@ mod tests {
             .replace("<mxl:font faceName", r#"<mxl:line width="1" gap="false"><ui:style xsi:type="ui:SpreadsheetDocumentCellLineType">Solid</ui:style></mxl:line><mxl:font faceName"#)
             .replace("<mxl:fillType>", "<mxl:border>0</mxl:border><mxl:fillType>");
         let value = with_text_cells(&input, "Sheet").unwrap().unwrap();
-        assert!(value.contains("f527dc88-1d39-40b3-bcbb-d98b690ead68"));
+        assert!(value.contains(&stored::cell_line("Solid", 1, false).unwrap()));
         for wrong in [
             input.replace("data/ui", "data/foreign"),
             input.replace("Solid", "OtherStyle"),
