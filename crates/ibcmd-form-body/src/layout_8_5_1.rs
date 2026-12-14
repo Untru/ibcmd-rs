@@ -265,7 +265,7 @@ fn classify_root_member(fields: &[&str], index: usize) -> FormRootV85TrailerMemb
     }
 }
 
-fn root_trailer_schema(layout: &str) -> Option<FormRootV85TrailerSchema> {
+pub(crate) fn root_trailer_schema(layout: &str) -> Option<FormRootV85TrailerSchema> {
     let fields = ibcmd_1c_text::split_1c_braced_fields(layout, 0)?;
     FormRootV85TrailerSchema::from_raw_layout(fields.first().copied(), fields.len(), |index| {
         classify_root_member(&fields, index)
@@ -276,21 +276,66 @@ fn root_trailer_schema(layout: &str) -> Option<FormRootV85TrailerSchema> {
 pub fn down_convert_form_body_8_5_1(
     body: &ParsedFormBodyBlob,
 ) -> Result<(ParsedFormBodyBlob, FormFactsV8_5_1)> {
-    let profile = root_trailer_schema(&body.layout);
+    down_convert_body(body, false)
+}
+
+pub(crate) fn initial_body(body: &ParsedFormBodyBlob) -> Result<ParsedFormBodyBlob> {
+    crate::form_body::validate_modern_root_records(&body.layout)?;
+    Ok(down_convert_body(body, true)?.0)
+}
+
+fn down_convert_body(
+    body: &ParsedFormBodyBlob,
+    initial: bool,
+) -> Result<(ParsedFormBodyBlob, FormFactsV8_5_1)> {
+    let (layout, mut facts) = down_convert_layout(&body.layout, initial)?;
+    let mut trailing = Vec::with_capacity(body.trailing.len());
+    // The base form of an adopted form is a record of its own: its items number
+    // the same ids as the form's, so it is left as it is and its facts are kept
+    // apart (the root's `mssql_dump::form_extension::form_adoption` converts it
+    // as a body of its own).
+    let base_slot = super::form_extension::adopted_base_record_slot(body);
+    for (index, block) in body.trailing.iter().enumerate() {
+        if Some(index) == base_slot {
+            trailing.push(block.clone());
+        } else if block.trim_start().starts_with('{') {
+            let node = parse_node(block)?;
+            let node = convert_primitives(node, &mut facts);
+            let node = convert_items(node, &mut facts, None)?;
+            let node = convert_values_and_commands(node, &mut facts)?;
+            trailing.push(node.to_text());
+        } else {
+            trailing.push(block.clone());
+        }
+    }
+    Ok((
+        ParsedFormBodyBlob {
+            revision: body.revision,
+            layout,
+            module_text: body.module_text.clone(),
+            trailing,
+            trailing_fields: body.trailing_fields,
+        },
+        facts,
+    ))
+}
+
+fn down_convert_layout(raw: &str, initial: bool) -> Result<(String, FormFactsV8_5_1)> {
+    let profile = root_trailer_schema(raw);
     let Some(profile) = profile else {
         bail!("8.5 form root trailer is unsupported or ambiguous");
     };
     let mut facts = FormFactsV8_5_1::default();
     // Appended services may disappear in conversion but still consume native
     // IDs. Assign on the complete raw tree before dropping those members.
-    let numbering = crate::form_body::unidentified_form_item_numbering(&body.layout);
+    let numbering = crate::form_body::unidentified_form_item_numbering(raw);
     let layout = numbering
         .as_ref()
-        .map_or(body.layout.as_str(), |(layout, _)| layout.as_str());
+        .map_or(raw, |(layout, _)| layout.as_str());
     let assigned = numbering.as_ref().map(|(_, assigned)| assigned);
     let mut root = parse_node(layout)?;
     root = convert_primitives(root, &mut facts);
-    root = convert_items(root, &mut facts, assigned)?;
+    root = convert_items_checked(root, &mut facts, assigned, initial)?;
     root = convert_values_and_commands(root, &mut facts)?;
     if !facts.unknown_palette_colors.is_empty() {
         bail!(
@@ -335,35 +380,13 @@ pub fn down_convert_form_body_8_5_1(
     }
     let layout = Node::List(root_members).to_text();
 
-    let mut trailing = Vec::with_capacity(body.trailing.len());
-    // The base form of an adopted form is a record of its own: its items number
-    // the same ids as the form's, so it is left as it is and its facts are kept
-    // apart (the root's `mssql_dump::form_extension::form_adoption` converts it
-    // as a body of its own).
-    let base_slot = super::form_extension::adopted_base_record_slot(body);
-    for (index, block) in body.trailing.iter().enumerate() {
-        if Some(index) == base_slot {
-            trailing.push(block.clone());
-        } else if block.trim_start().starts_with('{') {
-            let node = parse_node(block)?;
-            let node = convert_primitives(node, &mut facts);
-            let node = convert_items(node, &mut facts, None)?;
-            let node = convert_values_and_commands(node, &mut facts)?;
-            trailing.push(node.to_text());
-        } else {
-            trailing.push(block.clone());
-        }
-    }
-    Ok((
-        ParsedFormBodyBlob {
-            revision: body.revision,
-            layout,
-            module_text: body.module_text.clone(),
-            trailing,
-            trailing_fields: body.trailing_fields,
-        },
-        facts,
-    ))
+    Ok((layout, facts))
+}
+
+pub(crate) fn initial_layout(raw: &str) -> Result<String> {
+    crate::form_body::validate_modern_root_records(raw)?;
+    let (layout, _) = down_convert_layout(raw, true)?;
+    Ok(layout)
 }
 
 fn is_int(text: &str) -> bool {
@@ -730,6 +753,15 @@ fn convert_items(
     facts: &mut FormFactsV8_5_1,
     assigned: Option<&BTreeSet<String>>,
 ) -> Result<Node> {
+    convert_items_checked(node, facts, assigned, false)
+}
+
+fn convert_items_checked(
+    node: Node,
+    facts: &mut FormFactsV8_5_1,
+    assigned: Option<&BTreeSet<String>>,
+    initial: bool,
+) -> Result<Node> {
     let Node::List(members) = node else {
         return Ok(node);
     };
@@ -744,7 +776,7 @@ fn convert_items(
             if generated_panels.contains(&Some(slot)) {
                 Ok(member)
             } else {
-                convert_items(member, facts, assigned)
+                convert_items_checked(member, facts, assigned, initial)
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -764,6 +796,13 @@ fn convert_items(
         .checked_sub(appended)
         .ok_or_else(|| anyhow!("8.5 form item {id} is shorter than its appended members"))?;
     let tail = members.split_off(kept);
+    if initial
+        && !form_schema::button_importance_is_known(&revision, tail.len(), |slot| {
+            tail.get(slot).and_then(Node::as_leaf)
+        })
+    {
+        bail!("unknown button importance in modern form control");
+    }
     members[0] = Node::Leaf(v8_3.to_owned());
     let mut item_facts = FormItemFactsV8_5_1 {
         revision,

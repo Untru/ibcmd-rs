@@ -70,6 +70,41 @@ pub struct HelpProps {
 }
 
 impl HelpProps {
+    /// Report/DataProcessor do not define a reference type. Their cache
+    /// instead contains the actual main and auxiliary form identities; the
+    /// measured Report composition property is nil without a main schema.
+    pub fn nonpersistent_entry(facts: &ObjectFacts) -> Result<Entry> {
+        use ibcmd_restructure::service_cache::{
+            NONPERSISTENT_FORM_PROPERTIES, REPORT_COMPOSITION_PROPERTY, REPORT_KIND,
+        };
+        let mut props = Vec::new();
+        let mut reference = |key: &str, property: &str| -> Result<()> {
+            let id = facts
+                .slot(property)?
+                .as_atom()
+                .context("invalid owner reference")?;
+            props.push((
+                key.to_owned(),
+                Brace::List(vec![
+                    Brace::str("#"),
+                    Brace::atom(TYPE_REF_CLASS),
+                    Brace::atom(id),
+                ]),
+            ));
+            Ok(())
+        };
+        for (key, property) in NONPERSISTENT_FORM_PROPERTIES {
+            reference(key, property)?;
+        }
+        if facts.kind == REPORT_KIND {
+            reference(REPORT_COMPOSITION_PROPERTY, "MainDataCompositionSchema")?;
+        }
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// Update the one measured property of a retained Report's HelpProps
     /// entry, after binding the original value to its complete descriptor.
     pub fn replace_report_main_schema(
@@ -177,7 +212,39 @@ impl HelpProps {
         serialize_row(&Brace::List(vec![Brace::atom("0"), Brace::List(body)]))
     }
 
+    pub fn owned_form_entry(
+        object: &str,
+        role: ibcmd_restructure::service_cache::OwnedFormRole,
+    ) -> Entry {
+        use ibcmd_restructure::service_cache::{
+            OWNED_FORM_REFERENCED_PROPERTY, OWNED_FORM_ROLE_PROPERTY,
+        };
+        Entry {
+            key: object.to_owned(),
+            props: vec![
+                (
+                    OWNED_FORM_REFERENCED_PROPERTY.to_owned(),
+                    Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+                ),
+                (
+                    OWNED_FORM_ROLE_PROPERTY.to_owned(),
+                    Brace::List(vec![Brace::str("N"), Brace::num(role.wire_code())]),
+                ),
+            ],
+        }
+    }
+
     /// The entry of a catalog as the platform writes it, without property 24.
+    pub fn common_form_entry(object: &str, form_type: i64) -> Entry {
+        Entry {
+            key: object.to_owned(),
+            props: vec![(
+                ibcmd_restructure::service_cache::COMMON_FORM_TYPE_PROPERTY.to_owned(),
+                Brace::List(vec![Brace::str("N"), Brace::num(form_type)]),
+            )],
+        }
+    }
+
     pub fn catalog_entry(facts: &ObjectFacts, has_help: bool) -> Result<Entry> {
         let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);
         let mut props = vec![

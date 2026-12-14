@@ -54,6 +54,7 @@ mod form_root_42;
 mod indexes;
 pub mod layout_8_5_1;
 pub mod record_text;
+mod strict;
 mod timing;
 
 pub use assets::FormItemAsset;

@@ -28,7 +28,8 @@ pub struct FormEventBinding {
     pub code: u8,
 }
 
-pub(super) const CHANGE_AND_VALIDATE: u8 = 3;
+pub(super) const CHANGE_AND_VALIDATE: u8 =
+    ibcmd_form_schema::FormEventCollectionSchema::CHANGE_AND_VALIDATE as u8;
 pub const CALL_TYPES: [&str; 4] = ["Before", "After", "Override", "ChangeAndValidate"];
 
 /// A complete quoted handler token. Bytes after its closing quote are

@@ -185,7 +185,7 @@ fn parse_form_attributes_tail_chain(text: &str, range: &Range<usize>) -> Result<
         .first()
         .and_then(|field| text[field.clone()].trim().parse::<usize>().ok())
         .ok_or_else(|| anyhow!("Form Attributes tail chain has no valid segment count"))?;
-    if fields.len() != count + 1 {
+    if count.checked_add(1) != Some(fields.len()) {
         return Err(anyhow!(
             "Form Attributes tail chain declares a segment count it does not carry"
         ));
@@ -244,7 +244,19 @@ pub(crate) fn form_attributes_conditional_appearance_tail_storage_document(
 pub fn parse_form_attributes_conditional_appearance_tail(
     text: &str,
 ) -> Result<DcsChildParseOutcome<DcsConditionalAppearance>> {
+    parse_attribute_storage(text, false)
+}
+
+/// First publication has already accounted for the declared attribute records.
+/// Any remaining fields must contain an actual, readable storage document.
+pub(crate) fn parse_attribute_storage(
+    text: &str,
+    has_extra_fields: bool,
+) -> Result<DcsChildParseOutcome<DcsConditionalAppearance>> {
     let Some(layout) = scan_form_attributes_tail_layout(text)? else {
+        if has_extra_fields {
+            return Err(anyhow!("unknown form attributes storage envelope"));
+        }
         return Ok(DcsChildParseOutcome::Absent);
     };
     let bytes = decode_base64_payload_field(text[layout.payload].trim())?;

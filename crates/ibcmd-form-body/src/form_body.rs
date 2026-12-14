@@ -1,3 +1,6 @@
+mod root_records;
+pub(super) use root_records::{validate_modern_root_records, validate_required_root_records};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -5358,7 +5361,7 @@ fn parse_form_attribute_save_entries(field: &str) -> Option<Vec<FormAttributeSav
         return None;
     }
     let count = fields.get(1)?.trim().parse::<usize>().ok()?;
-    if fields.len() != 2 + count {
+    if Some(fields.len()) != count.checked_add(2) {
         return None;
     }
     fields
@@ -5371,7 +5374,7 @@ fn parse_form_attribute_save_entries(field: &str) -> Option<Vec<FormAttributeSav
             // walks the platform writes, and refusing one entry threw the whole
             // list away.
             let components = entry.first()?.trim().parse::<usize>().ok()?;
-            if entry.len() != 1 + components {
+            if Some(entry.len()) != components.checked_add(1) {
                 return None;
             }
             if components == 0 {
@@ -10948,15 +10951,58 @@ pub(super) fn parse_form_command(
     parse_form_command_with_items(field, object_refs, &BTreeMap::new())
 }
 
+pub(super) fn parse_initial_form_command(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<FormCommand> {
+    let raw = split_1c_braced_fields(field.trim(), 0)?;
+    let fields = FormCommandSchema::initial_members(&raw)?;
+    let identity = crate::strict::fields(fields.get(FormCommandSchema::IDENTITY_SLOT)?).ok()?;
+    let [id, namespace] = identity.as_slice() else {
+        return None;
+    };
+    id.trim().parse::<std::num::NonZeroU32>().ok()?;
+    parse_non_zero_uuid(namespace.trim())?;
+    for slot in [
+        FormCommandSchema::TITLE_SLOT,
+        FormCommandSchema::TOOLTIP_SLOT,
+    ] {
+        parse_form_localized_strings_complete(fields.get(slot)?)?;
+    }
+    let code = fields
+        .get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    crate::CALL_TYPES.get(code)?;
+    FormCommandSchema::initial_strings_are_valid(fields, |field, allow_empty| {
+        crate::record_text::parse_1c_quoted_string(field)
+            .is_ok_and(|text| allow_empty || !text.trim().is_empty())
+    })
+    .then_some(())?;
+    // The export projection tolerates unreadable rights. Publishing the
+    // stored tuple requires a successful parse, including valid default rights.
+    crate::strict::valid_rights(fields.get(FormCommandSchema::USE_RIGHTS_SLOT)?).then_some(())?;
+    parse_form_command_members(fields, object_refs, &BTreeMap::new())
+}
+
 fn parse_form_command_with_items(
     field: &str,
     object_refs: &BTreeMap<String, String>,
     item_name_by_id: &BTreeMap<String, String>,
 ) -> Option<FormCommand> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
+    parse_form_command_members(&fields, object_refs, item_name_by_id)
+}
+
+fn parse_form_command_members(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+    item_name_by_id: &BTreeMap<String, String>,
+) -> Option<FormCommand> {
     let picture_value = split_1c_braced_fields(fields.get(7)?.trim(), 0)?;
     let picture_reference = split_1c_braced_fields(picture_value.get(2)?.trim(), 0)?;
-    let schema = FormCommandSchema::from_raw_layout(&fields, &picture_value, &picture_reference)?;
+    let schema = FormCommandSchema::from_raw_layout(fields, &picture_value, &picture_reference)?;
     let identity = split_1c_braced_fields(fields.get(1)?.trim(), 0)?;
     let id = identity.first()?.trim();
     let reference_uuid = identity
@@ -11052,7 +11098,7 @@ fn parse_form_command_with_items(
         // native tree carries exactly four `<Use>` blocks, on those same four
         // commands, with the same common answer and the same role override.
         use_rights: fields
-            .get(5)
+            .get(FormCommandSchema::USE_RIGHTS_SLOT)
             .and_then(|field| parse_form_rights_setting(field, object_refs))
             .flatten(),
         action,
@@ -11089,7 +11135,7 @@ pub fn parse_form_localized_strings(field: &str) -> Vec<(String, String)> {
     parse_1c_synonyms(field)
 }
 
-fn parse_form_warning_on_edit_localized_strings(field: &str) -> Option<Vec<(String, String)>> {
+pub(super) fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
     let field = field.trim();
     (scan_1c_braced_value(field, 0)? == field.len()).then_some(())?;
     let fields = split_1c_braced_fields(field, 0)?;
@@ -11097,7 +11143,7 @@ fn parse_form_warning_on_edit_localized_strings(field: &str) -> Option<Vec<(Stri
         return None;
     }
     let count = fields.get(1)?.parse::<usize>().ok()?;
-    if fields.len() != 2 + count {
+    if Some(fields.len()) != count.checked_add(2) {
         return None;
     }
     fields
@@ -11177,7 +11223,9 @@ pub(super) fn parse_form_reference_list(
 
 /// The declared members of a `{0, <count>, <uuid>…}` reference collection, or
 /// `None` when the slot does not state that shape.
-fn form_reference_list_declared_members<'a>(fields: &'a [&'a str]) -> Option<&'a [&'a str]> {
+pub(super) fn form_reference_list_declared_members<'a>(
+    fields: &'a [&'a str],
+) -> Option<&'a [&'a str]> {
     if fields.first().map(|field| field.trim()) != Some("0") {
         return None;
     }
@@ -14465,7 +14513,7 @@ fn parse_form_child_item_with_metadata_owners(
     let warning_on_edit = field_schema_and_options
         .as_ref()
         .and_then(|(schema, _)| fields.get(schema.warning_on_edit_slot()))
-        .and_then(|field| parse_form_warning_on_edit_localized_strings(field))
+        .and_then(|field| parse_form_localized_strings_complete(field))
         .unwrap_or_default();
     let header_picture = parse_form_field_header_picture(
         wrapper,
@@ -21868,6 +21916,58 @@ struct FormTableRootProperties {
     allow_root_choice: Option<bool>,
 }
 
+pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]) -> bool {
+    let Some(schema) = FormTableSchema::from_raw_layout(wrapper, tag, fields) else {
+        return false;
+    };
+    let Some((start, end)) = schema.counted_property_bag_bounds(fields) else {
+        return false;
+    };
+    if parse_form_table_root_properties(schema, fields).is_none() {
+        return false;
+    }
+    fields[start..end].chunks_exact(2).all(|pair| {
+        let [k, v] = pair else {return false};
+        let (key, value) = (k.trim(),v.trim());
+        if key == TableBagKey::Period.key() && value == TableBagKey::EMPTY_PERIOD {
+            return true;
+        }
+        let Ok(members) = crate::strict::fields(value) else {return false};
+        use ibcmd_form_schema::FormRootVariant;
+        let Some(variant) = FormRootVariant::from_fields(&members) else {return false};
+        if key == FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY {
+            return form_table_settings_view_mode_from_members(&members).is_some();
+        }
+        if key == TableBagKey::ChoiceFoldersAndItems.key() {
+            return parse_form_choice_folders_and_items_value(value).is_some();
+        }
+        if key == TableBagKey::UpdateOnDataChange.key() {
+            return parse_form_table_update_on_data_change(pair).is_some();
+        }
+        if key == TableBagKey::Period.key() {
+            return matches!(variant, FormRootVariant::Reference{payload,..}
+                if crate::strict::fields(payload).is_ok_and(|f|f.len()==3)) && parse_form_table_period(pair).is_some();
+        }
+        if [TableBagKey::AutoRefreshPeriod.key(), TableBagKey::UserSettingsGroup.key()].contains(&key) {
+            return matches!(variant, FormRootVariant::Number(n) if n.parse::<u32>().is_ok());
+        }
+        if key == TableBagKey::RowPictureDataPath.key() {
+            return matches!(variant, FormRootVariant::String(raw) if crate::record_text::parse_1c_quoted_string(raw).is_ok());
+        }
+        if [TableBagKey::TopLevelParent.key(), TableBagKey::RowFilter.key()].contains(&key) {
+            return variant == FormRootVariant::Undefined;
+        }
+        if [FORM_TABLE_SETTINGS_NAMED_ITEM_DETAILED_REPRESENTATION_BAG_KEY,
+            TableBagKey::AutoRefresh.key(),TableBagKey::AllowGettingCurrentRowUrl.key()].contains(&key) {
+            return matches!(variant, FormRootVariant::Boolean(_));
+        }
+        // Four root-bound values have already been typed by the shared reader.
+        [TableRootBagKey::RestoreCurrentRow, TableRootBagKey::TopLevelParent,
+            TableRootBagKey::ShowRoot,TableRootBagKey::AllowRootChoice]
+            .iter().any(|entry|key.parse::<usize>().ok()==Some(entry.key()))
+    })
+}
+
 fn parse_form_table_root_properties(
     schema: FormTableSchema,
     fields: &[&str],
@@ -22071,6 +22171,10 @@ fn parse_form_table_settings_view_mode(
     let value =
         form_table_counted_bag_value(schema, fields, FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY)?;
     let value = split_1c_braced_fields(value.trim(), 0)?;
+    form_table_settings_view_mode_from_members(&value)
+}
+
+fn form_table_settings_view_mode_from_members(value: &[&str]) -> Option<&'static str> {
     match (
         value.first().and_then(|field| parse_1c_string(field)),
         value.get(1).map(|field| field.trim()),
@@ -22770,7 +22874,9 @@ fn form_property_bag_canonical_revision(lead: &str, len: usize) -> Option<(&'sta
 
 /// Rewrite a short property-bag revision into its canonical one, or `None`
 /// when the block already declares the canonical revision.
-fn normalize_form_property_bag_revision<'a>(options: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(super) fn normalize_form_property_bag_revision<'a>(
+    options: &[&'a str],
+) -> Option<Vec<&'a str>> {
     let lead = options.first()?.trim();
     let (canonical, dropped_trailing) = form_property_bag_canonical_revision(lead, options.len())?;
     let mut normalized = Vec::with_capacity(options.len() + dropped_trailing);
@@ -22811,7 +22917,7 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
-fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(super) fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)

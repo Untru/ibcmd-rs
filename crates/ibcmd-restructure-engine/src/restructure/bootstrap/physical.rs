@@ -79,6 +79,10 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub configuration_uuid: &'a str,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
+    pub plain_owners: &'a [super::nonpersistent::Owner],
+    pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
+    pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
+    pub owned_form_help: Vec<crate::restructure::caches::help_props::Entry>,
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
     pub external_graphs: &'a [nested_external_sources::Graph],
@@ -107,6 +111,10 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         command_group_help,
+        plain_owners,
+        common_forms,
+        owned_forms,
+        owned_form_help,
         external_owners,
         external_graphs,
         subsystem_help,
@@ -129,6 +137,10 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let plain_help = super::nonpersistent::help(plain_owners)?;
+    let form_help = common_forms
+        .iter()
+        .map(|form| HelpProps::common_form_entry(&form.header.uuid, form.form_type));
     let common_order = all
         .iter()
         .find(|collection| collection.class == COMMON_ATTRIBUTE_CLASS)
@@ -196,20 +208,29 @@ pub(super) fn build(
             allocate_constants_name(&mut running)?;
             names = running.names_after;
         }
-        if other_allocations {
+        if other_allocations || !plain_owners.is_empty() {
             for owner in &generated_owners {
                 owner.validate_direct_domain(&RefTables::default())?;
             }
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+            super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
             generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             external_sources::append_index(external_owners, &all, &mut sections)?;
             nested_external_sources::append_types(external_graphs, &mut sections)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
-        if !subsystem_help.is_empty() || !command_group_help.is_empty() {
-            let mut help = Vec::with_capacity(subsystem_help.len() + command_group_help.len() + 1);
+        if !plain_owners.is_empty()
+            || !common_forms.is_empty()
+            || !subsystem_help.is_empty()
+            || !command_group_help.is_empty()
+        {
+            let mut help = Vec::with_capacity(
+                subsystem_help.len() + command_group_help.len() + common_forms.len() + 1,
+            );
+            help.extend(plain_help);
+            help.extend(form_help);
             help.extend_from_slice(subsystem_help);
             help.extend_from_slice(command_group_help);
             let [global] =
@@ -222,9 +243,20 @@ pub(super) fn build(
             help.push(global);
             service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
         }
-        if !subsystem_explanations.is_empty() {
+        if !plain_owners.is_empty()
+            || !common_forms.is_empty()
+            || !subsystem_explanations.is_empty()
+        {
             let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
-            synonyms.prepend_initial_explanations(subsystem_explanations, &all, &kind_of_class)?;
+            super::nonpersistent::presentations(plain_owners, &mut synonyms, &all)?;
+            super::forms::add_presentations(common_forms, &mut synonyms, &all)?;
+            if !subsystem_explanations.is_empty() {
+                synonyms.prepend_initial_explanations(
+                    subsystem_explanations,
+                    &all,
+                    &kind_of_class,
+                )?;
+            }
             service.insert(rows::SYNONYMS, synonyms.render());
         }
         let mut tables = Vec::new();
@@ -250,7 +282,8 @@ pub(super) fn build(
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
     let mut keyed = Vec::new();
-    for item in created {
+    for mut item in created {
+        owned_forms.account_for_physical(&item.uuid, &mut item.members)?;
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
         let collection = all
             .iter()
@@ -634,6 +667,8 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&table_names).with_defined_types(&context.refs);
+    let mut exchange_section = None;
+    let mut exchange_help = None;
     if let Some((exchange, _)) = exchange_plan {
         let facts = &exchange.facts;
         let types = reference_type_slots(facts)?;
@@ -644,7 +679,7 @@ pub(super) fn build(
                 .map(|slot| (slot.index, slot.type_id.clone()))
                 .collect::<Vec<_>>(),
         )?;
-        sections.push(Section {
+        exchange_section = Some(Section {
             class: class_of_kind(exchange_plan::KIND)
                 .context("missing ExchangePlan class")?
                 .to_owned(),
@@ -653,7 +688,7 @@ pub(super) fn build(
                 types,
             }],
         });
-        help.entries.push(HelpProps::exchange_plan_entry(facts)?);
+        exchange_help = Some(HelpProps::exchange_plan_entry(facts)?);
         for property in [
             "ListPresentation",
             "ExtendedListPresentation",
@@ -744,7 +779,15 @@ pub(super) fn build(
             ] {
                 let pairs = facts.localized(property)?;
                 if !pairs.is_empty() {
-                    synonyms.add_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
+                    // The complete initial root orders Explanation alongside the
+                    // other localized sections. Incremental writes lack that census.
+                    synonyms.add_initial_object(
+                        property,
+                        &facts.uuid,
+                        &pairs,
+                        &all,
+                        &kind_of_class,
+                    )?;
                 }
             }
             let (family, standard_lines) = if object_kind == ObjectKind::Catalog {
@@ -857,6 +900,7 @@ pub(super) fn build(
             });
         }
     }
+    super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
     let mut register_help = Vec::new();
     information_registers::append_caches(
         information_registers,
@@ -911,13 +955,10 @@ pub(super) fn build(
                 .collect::<Vec<_>>(),
         )?;
         let entry = HelpProps::enum_entry(facts)?;
-        if (information_registers.is_empty()
-            && subsystem_help.is_empty()
-            && command_group_help.is_empty())
-            || entry
-                .props
-                .iter()
-                .any(|(key, _)| key == ibcmd_restructure::service_cache::ENUM_QUICK_CHOICE_PROPERTY)
+        if entry
+            .props
+            .iter()
+            .any(|(key, _)| key == ibcmd_restructure::service_cache::ENUM_QUICK_CHOICE_PROPERTY)
         {
             help.entries.push(entry);
         } else {
@@ -934,17 +975,26 @@ pub(super) fn build(
             }
         }
     }
-    // Native owner-property phase order: Catalog, Document, QuickChoice Enum,
-    // InformationRegister, Subsystem, CommandGroup, then deferred Ref-only Enum.
+    // Catalog, Document and QuickChoice Enum precede DataProcessor and Report.
+    // Reference-only Enum follows common forms, before subsystems and exchanges.
+    help.entries.extend(plain_help);
     help.entries.extend(register_help);
-    help.entries.extend_from_slice(subsystem_help);
-    help.entries.extend_from_slice(command_group_help);
+    help.entries.extend(form_help);
+    super::nonpersistent::presentations(plain_owners, &mut synonyms, &all)?;
+    super::forms::add_presentations(common_forms, &mut synonyms, &all)?;
     help.entries.extend(deferred_enum_help);
+    help.entries.extend_from_slice(subsystem_help);
+    help.entries.extend(exchange_help);
+    help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
+    sections.extend(exchange_section);
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     external_sources::append_index(external_owners, &all, &mut sections)?;
     nested_external_sources::append_types(external_graphs, &mut sections)?;
     help.entries.extend(external_help.entries);
+    // The form role phase follows the owner families, including command
+    // groups, before type dependencies and the global key (07dbfe433).
+    help.entries.extend(owned_form_help);
     let index = ordered_type_index(sections)?;
     // Native inserts the declared-use dependency tail after the metadata walk.
     let [global] = <[_; 1]>::try_from(global_help)
