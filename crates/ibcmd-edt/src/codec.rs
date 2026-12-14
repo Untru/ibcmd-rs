@@ -2011,6 +2011,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edt_predefined_failure_keeps_the_type_error_before_valid_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ChartsOfCharacteristicTypes/Probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let descriptor = dir.join("Probe.mdo");
+        for wide in [false, true] {
+            let sibling = if wide {
+                r#"<items id="a1000000-0000-4000-8000-000000001202">
+                   <name>Next</name><type><types>Boolean</types></type></items>"#
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:ChartOfCharacteristicTypes xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+    uuid="a1000000-0000-4000-8000-000000001200">
+  <name>Probe</name>
+  <type><types>Boolean</types></type>
+  <predefined>
+    <items id="a1000000-0000-4000-8000-000000001201">
+      <name>First</name><type><types>UnknownType</types></type>
+    </items>{sibling}
+  </predefined>
+</mdclass:ChartOfCharacteristicTypes>"#
+            );
+            std::fs::write(&descriptor, xml).unwrap();
+            let error = read_codec(Format::Edt, root.path(), FormatVersion::new(2, 20))
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(error.matches("unknown EDT type-id").count(), 1, "{error}");
+            assert!(error.contains("UnknownType"), "{error}");
+            assert_eq!(error.contains("source cell(s)"), wide, "{error}");
+        }
+    }
+
+    #[test]
     fn dcs_normalizes_physical_line_breaks_but_preserves_character_references() {
         let path = "CommonTemplates/Example/Ext/Template.xml";
         let xml = |line: &str| {
