@@ -599,6 +599,51 @@ fn period_field_unmeasured_scalar_shapes_refuse() {
 }
 
 #[test]
+fn subsystem_picture_zero_survives_cf_export() {
+    let target = "Subsystems/CovTemplate.xml";
+    for (build, version) in [("8.3.27.2342", "2.20"), ("8.5.1.1150", "2.21")] {
+        let native = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("subsystems/native");
+        let temp = TempDirectory::new();
+        let tree = temp.0.join("tree");
+        let mut expected = read_tree(&native);
+        let xml = std::str::from_utf8(&expected[target]).unwrap().replace(
+            "<Picture/>",
+            concat!(
+                "<Picture>\r\n",
+                "\t\t\t\t<xr:Ref>0</xr:Ref>\r\n",
+                "\t\t\t\t<xr:LoadTransparent>false</xr:LoadTransparent>\r\n",
+                "\t\t\t</Picture>"
+            ),
+        );
+        assert_ne!(xml.as_bytes(), expected[target]);
+        expected.insert(target.to_owned(), xml.into_bytes());
+        for (name, bytes) in &expected {
+            let destination = tree.join(name);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::write(destination, bytes).unwrap();
+        }
+        let cf = temp.0.join("written.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", build])
+            .arg(&tree)
+            .arg(&cf)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{build}: {result:?}");
+        let export = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+        for (path, bytes) in &expected {
+            if path.starts_with("Subsystems/") {
+                assert!(export.files.get(path) == Some(bytes), "{build}: {path}");
+            }
+        }
+    }
+}
+
+#[test]
 fn period_field_public_xml_bootstrap_preserves_complete_form() {
     let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
     for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {

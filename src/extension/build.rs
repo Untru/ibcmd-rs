@@ -891,6 +891,10 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
                     ("CodeAllowedLength", "Variable"),
                 ],
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
+                // Both fields are mandatory in the WebService row even if the
+                // extension inherits them. Use the encoder pair documented in
+                // docs/evidence/service-web-service-8.3.27.md for missing slots.
+                "WebService" => &[("ReuseSessions", "DontUse"), ("SessionMaxAge", "20")],
                 "CommandGroup" => &[("Representation", "Auto")],
                 "CommonAttribute" => &[
                     ("FullTextSearch", "Use"),

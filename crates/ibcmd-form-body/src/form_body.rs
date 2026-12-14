@@ -20748,15 +20748,12 @@ fn parse_form_input_field_special_text_input_mode(
     schema: FormFieldSchema,
     options: &[&str],
 ) -> Option<&'static str> {
-    match schema
+    let code = schema
         .input_field_option(options, InputFieldSlot::SpecialTextInputMode)?
-        .trim()
-    {
-        "4" => Some("Email"),
-        "5" => Some("PhoneNumber"),
-        "6" => Some("Digits"),
-        _ => None,
-    }
+        .trim();
+    InputFieldSlot::SPECIAL_TEXT_INPUT_MODES
+        .iter()
+        .find_map(|&(name, value)| (value == code).then_some(name))
 }
 
 /// `AutoShowClearButtonMode` of an `InputField`.

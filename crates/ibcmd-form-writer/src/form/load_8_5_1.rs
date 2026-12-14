@@ -772,8 +772,9 @@ fn load_item(
                     bail!("expected a border style with a value");
                 };
                 if !props.valid
-                    || props.reference
-                    || style_element.tag != "v8ui:style"
+                    || props.reference.is_some()
+                    || style_element.tag
+                        != ibcmd_form_schema::FormControlBorderSchema::STYLE_ELEMENT
                     || !crate::form_xml_control_border_style_attrs_are_valid(&style_open)?
                 {
                     bail!("unsupported HTML document field border style or attributes");

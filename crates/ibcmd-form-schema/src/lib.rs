@@ -2943,6 +2943,8 @@ pub struct FormControlBorderSchema {
 }
 
 impl FormControlBorderSchema {
+    pub const STYLE_ELEMENT: &'static str = "v8ui:style";
+
     pub fn supports_item(item_tag: &str) -> bool {
         Self::options_slot(item_tag, 0).is_some()
     }
@@ -3020,6 +3022,14 @@ impl FormControlBorderSchema {
         self.border_option_slot
     }
 
+    pub fn reference_tuple(reference: &str) -> Option<&'static str> {
+        match reference {
+            "style:ControlBorder" => Some("{3,1,{-18},1,1,0}"),
+            "0" => Some("{3,1,{0},0,0,0}"),
+            _ => None,
+        }
+    }
+
     /// Member 4 of the tuple is the `width` attribute the platform writes on
     /// the element, not a shape constant: over the whole native UT 11.5.27.75
     /// tree it reads `1` on every border written as `width="1"` and `5`, `3`
@@ -3043,22 +3053,23 @@ impl FormControlBorderSchema {
         })
     }
 
-    /// The reference revision is a six-member tuple rather than the explicit
-    /// seven-member width/style revision. Across all eight layout trees the
-    /// exact tuple `{3,1,{-18},1,1,0}` occurs seven times; the native trees
-    /// contain exactly seven matching `<Border ref="style:ControlBorder"/>`
-    /// elements. No other reference code is claimed.
+    /// A reference has six members. An explicit zero reference differs from
+    /// an absent border (the seven-member default style). In the XML 2.21
+    /// sample, all 136 picture decorations and one label field with ref="0"
+    /// had the same zero reference and two zero fallback fields.
     fn reference_border(tuple: &[&str]) -> Option<FormControlBorder> {
-        (tuple.len() == 6
-            && tuple.first().map(|field| field.trim()) == Some("3")
-            && tuple.get(1).map(|field| field.trim()) == Some("1")
-            && tuple.get(2).map(|field| field.trim()) == Some("{-18}")
-            && matches!((tuple[3].trim(), tuple[4].trim()), ("0", "0") | ("1", "1"))
-            && tuple.get(5).map(|field| field.trim()) == Some("0"))
-        .then_some(FormControlBorder {
+        let fields: [&str; 6] = tuple.try_into().ok()?;
+        let reference = match fields.map(str::trim) {
+            ["3", "1", "{0}", "0", "0", "0"] => "0",
+            ["3", "1", "{-18}", "0", "0", "0"] | ["3", "1", "{-18}", "1", "1", "0"] => {
+                "style:ControlBorder"
+            }
+            _ => return None,
+        };
+        Some(FormControlBorder {
             style: FormControlBorderStyle::WithoutBorder,
             width: 1,
-            reference: Some("style:ControlBorder"),
+            reference: Some(reference),
         })
     }
 
@@ -9955,6 +9966,15 @@ pub enum FormInputFieldExtendedOptionSlot {
 }
 
 impl FormInputFieldExtendedOptionSlot {
+    /// Measured InputField codes, also the SpecialTextInputMode values in
+    /// EDT 2025.2.3 Form.xcore. Zero omits the XML property.
+    pub const SPECIAL_TEXT_INPUT_MODES: &[(&str, &str)] = &[
+        ("DigitsAndPunctuation", "2"),
+        ("Email", "4"),
+        ("PhoneNumber", "5"),
+        ("Digits", "6"),
+    ];
+
     pub const fn index(self) -> usize {
         match self {
             Self::ChoiceList => 1,
@@ -10060,11 +10080,8 @@ impl FormInputFieldExtendedOptionSlot {
             // 50 064 zeros with no element, one `2` on the one item that says
             // `<SpellCheckingOnTextInput>DontUse</...>`.
             Self::SpellCheckingOnTextInput => 58,
-            // `4 -> Email`, `5 -> PhoneNumber`, `6 -> Digits`, `0` writes
-            // nothing.  50 058 tuples hold `0` and carry no
-            // `<SpecialTextInputMode>`; the 5 fours, the one five and the one
-            // six are, item for item, exactly the 7 items the platform writes
-            // the three spellings on, with no other code in the slot.
+            // The XML 2.21 DigitsAndPunctuation field carries 2 in the same
+            // slot as Email, PhoneNumber and Digits on 8.3.27.
             Self::SpecialTextInputMode => 60,
             // Three more single-code slots in the same run, each measured the
             // same way and each written by only one of the eight stand
