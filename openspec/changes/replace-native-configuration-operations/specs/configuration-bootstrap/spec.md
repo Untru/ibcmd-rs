@@ -525,6 +525,7 @@ physical table and index plan unchanged.
 - **GIVEN** one or more indexes with supported standard keys, allocated attributes and included fields
 - **WHEN** the initial catalog is applied
 - **THEN** the ordered key and include lists reference fields on the owning table
+- **AND** Ref, Parent, Owner and IsFolder resolve to ID, ParentID, OwnerID and Folder only when present in the physical layout
 - **AND** one NewGen.AdditionalIndexes property names precisely the deferred declarations
 - **AND** no deferred index appears in the physical create plan
 

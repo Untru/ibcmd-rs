@@ -88,7 +88,22 @@ fn initial_catalog_additional_index_preserves_new_generation_schema() {
                 row.name
             );
         }
+        // The compiler encodes Ref as a standard key. The physical
+        // catalog column is ID on both storage profiles.
+        let by_reference = body.replace("{-2}", "{-8}");
+        input
+            .staged_rows
+            .insert(asset.clone(), deflate(by_reference.as_bytes()).unwrap());
+        regenerate_versions(&mut input);
+        let referenced = plan(&input, &opts).unwrap();
+        let by_ref_table = TableView::new(&referenced.schema.tables()[position]).unwrap();
+        let indexes = by_ref_table.indexes().unwrap();
+        assert_eq!(indexes.last().unwrap().fields, ["ID", "Description"]);
+        assert_eq!(referenced.created_tables, baseline.created_tables);
         for wrong in [
+            body.replace("{-2}", "{-4}"),
+            body.replace("{-2}", "{-5}"),
+            body.replace("{-2}", "{-6}"),
             body.replace(&identity, &identity.replace('-', "")),
             body.replace(&identity, &format!("urn:uuid:{identity}")),
             body.replace(
