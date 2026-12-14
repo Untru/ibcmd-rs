@@ -87,3 +87,12 @@ must reject the whole batch. Existing Windows identity/DACL and Unix lock,
 mode and ownership tests must remain green on the single-table wrapper.
 The primitive is tested on the repository's synthetic file fixtures and
 does not require any installed platform executable.
+
+## Deferred catalog indexes during first publication
+
+Use the initial schema observations from e4993b1ea and 6a32f9414. Check
+the complete AdditionalIndexes body against the parent UUID, the schema
+field vocabulary and the current physical allocation. Preserve declaration
+order and attach the native logical index property to that table only.
+Exclude the verified deferred set when deriving immediate indexes. An
+unresolved or malformed declaration invalidates the plan before execution.

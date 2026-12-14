@@ -361,3 +361,25 @@ This admission excludes updating existing external data sources or connections.
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Preserve initial deferred catalog indexes
+
+On initial application the planner SHALL bind a Catalog's AdditionalIndexes
+asset to that owner. It SHALL retain its staged body, append the measured
+logical declarations to DBSchema in source order and leave the immediate
+physical table and index plan unchanged.
+
+#### Scenario: Declared standard and owned keys
+
+- **GIVEN** one or more indexes with supported standard keys, allocated attributes and included fields
+- **WHEN** the initial catalog is applied
+- **THEN** the ordered key and include lists reference fields on the owning table
+- **AND** one NewGen.AdditionalIndexes property names precisely the deferred declarations
+- **AND** no deferred index appears in the physical create plan
+
+#### Scenario: Invalid declaration or property
+
+- **GIVEN** an invalid owner, duplicate identity, inconsistent counted body, unknown field or inconsistent index linkage
+- **WHEN** the descriptor or DBSchema is checked
+- **THEN** planning fails before any publication
+- **AND** existing-generation creates do not inherit first-application asset support

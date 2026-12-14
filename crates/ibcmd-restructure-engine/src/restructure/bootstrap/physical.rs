@@ -557,7 +557,8 @@ pub(super) fn build(
             external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
             pending_external_parameters = false;
         }
-        let (object, entry) = create::plan_initial_created(&running, &schema, &context, item)?;
+        let (object, mut entry) = create::plan_initial_created(&running, &schema, &context, item)?;
+        super::additional_indexes::append(staged, &running.names_after, item, &mut entry)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
     }

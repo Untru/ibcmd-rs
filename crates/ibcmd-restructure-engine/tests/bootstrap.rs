@@ -14,6 +14,8 @@ use uuid::Uuid;
 mod accumulation_register_source;
 #[path = "bootstrap/accumulation_registers.rs"]
 mod accumulation_registers;
+#[path = "bootstrap/additional_indexes.rs"]
+mod additional_indexes;
 #[path = "bootstrap/commands.rs"]
 mod commands;
 #[path = "../../../tests/support/common_attribute_source.rs"]
