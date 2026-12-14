@@ -1384,6 +1384,7 @@ const fn native_flag(value: Option<bool>) -> Option<bool> {
 /// Built once per form; the configuration objects behind it are parsed once
 /// per run, however many paths name them.
 struct NativeDataPaths<'a> {
+    items: &'a [FormXmlChildItem],
     form: DataPathForm,
     source: Option<&'a dyn MetadataSource>,
     implicit_label_columns: BTreeSet<(&'a str, &'a str)>,
@@ -1391,6 +1392,49 @@ struct NativeDataPaths<'a> {
 }
 
 impl NativeDataPaths<'_> {
+    // Older exports can spell the last segment with the editor's name.
+    // Require a unique direct child and its actual one-member binding.
+    fn choice_link_member(&self, path: &str) -> Option<String> {
+        let (table, editor) = path.strip_prefix("Items.")?.split_once(".CurrentData.")?;
+        if table.is_empty() || editor.is_empty() || table.contains('.') || editor.contains('.') {
+            return None;
+        }
+        let mut pending = self.items.iter().collect::<Vec<_>>();
+        let mut found = None;
+        while let Some(item) = pending.pop() {
+            if item.name == table {
+                if found.is_some() || item.tag != "Table" {
+                    return None;
+                }
+                found = Some(item);
+            }
+            pending.extend(&item.child_items);
+        }
+        let table_item = found?;
+        let mut matches = table_item
+            .child_items
+            .iter()
+            .filter(|child| child.name == editor);
+        let child = matches.next()?;
+        if matches.next().is_some() || !child.tag.ends_with("Field") {
+            return None;
+        }
+        let root = table_item.data_path.as_deref()?;
+        let member = child
+            .data_path
+            .as_deref()?
+            .strip_prefix(root)?
+            .strip_prefix('.')?;
+        if root.is_empty()
+            || member.is_empty()
+            || member == editor
+            || member.contains(['.', '/', '[', ']'])
+        {
+            return None;
+        }
+        Some(format!("Items.{table}.CurrentData.{member}"))
+    }
+
     /// Member 11 of the record, or `None` when the path names something the
     /// measured rule cannot place -- which refuses the form.
     fn resolve(&self, data_path: &str) -> Option<String> {
@@ -6531,7 +6575,14 @@ fn native_choice_parameter_links(
     let mut first = format!("{{5006,{}", item.choice_parameter_links.len());
     let mut second = format!("{{5007,{}", item.choice_parameter_links.len());
     for link in &item.choice_parameter_links {
-        let path = native_inline_data_path(&link.data_path, data_paths, "a choice parameter link")?;
+        let resolve =
+            |path: &str| native_inline_data_path(path, data_paths, "a choice parameter link");
+        let path = resolve(&link.data_path).or_else(|original| {
+            data_paths
+                .choice_link_member(&link.data_path)
+                .and_then(|member| resolve(&member).ok())
+                .ok_or(original)
+        })?;
         let change = match link.value_change.as_str() {
             "Clear" => "0",
             "DontChange" => "1",
@@ -7072,6 +7123,7 @@ fn format_native_form_body_with_bindings(
         &inherited_dynamic_lists
     };
     let data_paths = NativeDataPaths {
+        items: &bindings.child_items,
         form: native_data_path_form(bindings, binding_lists),
         source,
         anonymous_skeleton_services: defaults.anonymous_skeleton_services,
