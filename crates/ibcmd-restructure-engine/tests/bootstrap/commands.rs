@@ -316,7 +316,9 @@ fn initial_command_typed_values_and_auxiliary_guards() {
     }
 }
 
-pub(super) fn catalog_command(profile: BootstrapProfile) -> String {
+const TEMPLATE_COMMAND: &str = "e407f492-c424-5390-aa3f-4ffb650c3809";
+
+pub(super) fn physical_command(profile: BootstrapProfile, id: &str) -> String {
     let build = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
         BootstrapProfile::Platform85 => "8.5.1.1150",
@@ -331,6 +333,7 @@ pub(super) fn catalog_command(profile: BootstrapProfile) -> String {
         .split_once("</ChildObjects>")
         .unwrap()
         .0
+        .replace(TEMPLATE_COMMAND, id)
         .replace("ProbeCommand", "RenamedCommand")
 }
 
@@ -341,7 +344,7 @@ fn catalog_inline_commands_have_no_physical_fields() {
             profile,
             ..options()
         };
-        let build = |enabled| {
+        let build = |enabled: bool| {
             source_with_additions(
                 profile,
                 false,
@@ -349,7 +352,7 @@ fn catalog_inline_commands_have_no_physical_fields() {
                 false,
                 None,
                 SourceAdditions {
-                    catalog_command: enabled,
+                    catalog_command: enabled.then_some(TEMPLATE_COMMAND),
                     ..Default::default()
                 },
             )
@@ -386,5 +389,115 @@ fn catalog_inline_commands_have_no_physical_fields() {
             .insert(owner, deflate(changed.as_bytes()).unwrap());
         regenerate_versions(&mut conflict);
         assert!(plan(&conflict, &opts).is_err());
+    }
+}
+
+// All three Data1 values share a bucket. The measured mixed owner traversal
+// inserts Catalog, Document, InformationRegister, so the map emits the reverse.
+const CATALOG: &str = "e407f490-c424-5390-aa3f-4ffb650c3809";
+const DOCUMENT: &str = "a107f490-8592-41ec-bbdd-b0a94c7b3648";
+const REGISTER: &str = "7e6d9780-c73d-5a3f-aaa9-6033284b30ec";
+
+fn mixed_owners(profile: BootstrapProfile) -> BootstrapInput {
+    source_with_additions(
+        profile,
+        false,
+        Some(1),
+        true,
+        None,
+        SourceAdditions {
+            catalog_command: Some(CATALOG),
+            document_command: Some(DOCUMENT),
+            information_registers: Some(information_register_source::Case::Types),
+            register_command: true,
+            ..Default::default()
+        },
+    )
+    .0
+}
+
+#[test]
+fn mixed_inline_command_properties_match_the_complete_shared_bucket() {
+    let entry = |id: &str, picture: &str| {
+        concat!(
+            r##"ID,3,0,{"#",3f1668bb-0138-4e30-bfd7-f2112c568774,{2,ID,078a6af8-d22c-4248-9c33-7e90075a3d2c}},"##,
+            r##"3,{"#",e6f51714-91cb-4dce-94fe-90ae3e3e1ad1,{4,1,{0,PICTURE},"",-1,-1,1,0,""}},"##,
+            r##"8,{"#",63dda45f-7afe-460a-8044-603c19866864,{1,cb50f5c0-8013-4262-93a2-f0db379d6b6b}}"##,
+        )
+            .replace("ID", id)
+            .replace("PICTURE", picture)
+    };
+    let goto = "3b2a508b-f36e-4e0b-9dc0-70b2b56276a9";
+    let row = format!(
+        "{{0,{{3,{},{},{}}}}}",
+        entry(REGISTER, "6b322d7c-3fa2-437d-b311-fd70c4c7ed46"),
+        entry(DOCUMENT, goto),
+        entry(CATALOG, goto),
+    );
+    let expected =
+        ibcmd_restructure::brace::serialize_row(&parse_row_strict(row.as_bytes()).unwrap());
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = mixed_owners(profile);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let planned = plan(&input, &opts).unwrap();
+        let rows = caches(&planned);
+        let registry = ibcmd_restructure_engine::si::parse(&rows[rows::REGISTRY]).unwrap();
+        for (kind, id, class) in [
+            ("Catalog", CATALOG, "4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6"),
+            ("Document", DOCUMENT, "b544fc6a-2ba3-4885-8fb2-cb289fb6d65e"),
+        ] {
+            let record = &registry.records[registry.index_of(id).unwrap()];
+            assert_eq!(record.parent, descriptor_names(&input, kind)[0]);
+            assert_eq!(registry.classes[record.kind], class);
+        }
+        assert_eq!(
+            std::str::from_utf8(&rows[CACHE_E05C0074]).unwrap(),
+            std::str::from_utf8(&expected).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn mixed_inline_command_modules_require_a_verified_physical_owner_and_payload() {
+    let payload =
+        ibcmd_module_blob::pack_module_blob_bytes_base_free(initial_commands::MODULE, None)
+            .unwrap()
+            .blob;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = mixed_owners(profile);
+        let baseline = plan(&input, &opts).unwrap();
+        for id in [CATALOG, DOCUMENT] {
+            input.staged_rows.insert(format!("{id}.2"), payload.clone());
+        }
+        regenerate_versions(&mut input);
+        let staged = input.staged_rows.clone();
+        let output = plan(&input, &opts).unwrap();
+        assert_eq!(input.staged_rows, staged);
+        for id in [CATALOG, DOCUMENT] {
+            assert!(output.asset_rows.contains(&format!("{id}.2")));
+        }
+        assert_eq!(output.names, baseline.names);
+        assert_eq!(output.schema.to_text(), baseline.schema.to_text());
+        assert_eq!(caches(&output), caches(&baseline));
+
+        for (key, value) in [
+            (format!("{REGISTER}.2"), payload.clone()),
+            (format!("{TEMPLATE_COMMAND}.2"), payload.clone()),
+            (format!("{CATALOG}.1"), payload.clone()),
+            (format!("{DOCUMENT}.2"), deflate(b"{bad-module}").unwrap()),
+            (format!("{CATALOG}.2"), [payload.as_slice(), b"x"].concat()),
+        ] {
+            let mut bad = input.clone();
+            bad.staged_rows.insert(key.clone(), value);
+            regenerate_versions(&mut bad);
+            assert!(plan(&bad, &opts).is_err(), "{key}");
+        }
     }
 }

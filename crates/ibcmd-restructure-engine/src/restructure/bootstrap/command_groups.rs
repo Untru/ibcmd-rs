@@ -135,6 +135,10 @@ impl PhysicalCommands {
             .map_or(&[], |proof| proof.commands.as_slice())
     }
 
+    pub fn contains(&self, command: &str) -> bool {
+        uuid::Uuid::parse_str(command).is_ok_and(|id| self.identities.contains(&id))
+    }
+
     pub fn records(&self, owner: &str, classes: &mut Vec<String>) -> Result<Vec<NewRecord>> {
         let Some(proof) = self.owners.get(owner) else {
             return Ok(Vec::new());
@@ -291,8 +295,8 @@ pub(super) fn add(
         });
     }
 
-    // Commands owned by registers follow groups in the native insertion
-    // sequence. Equal hash buckets expose any accidental phase reordering.
+    // Inline commands follow groups in owner traversal order. Equal hash
+    // buckets expose any accidental phase reordering.
     for command in owned_commands {
         entries.push(super::common_commands::properties(command)?);
     }

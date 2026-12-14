@@ -269,7 +269,8 @@ struct SourceAdditions {
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
     register_command: bool,
-    catalog_command: bool,
+    catalog_command: Option<&'static str>,
+    document_command: Option<&'static str>,
     register_option: bool,
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
@@ -412,8 +413,13 @@ fn source_with_additions(
                 native.clone()
             };
             let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
-            if additions.catalog_command && kind == "Catalogs" {
-                let children = commands::catalog_command(profile);
+            let command = match kind {
+                "Catalogs" => additions.catalog_command,
+                "Documents" => additions.document_command,
+                _ => None,
+            };
+            if let Some(id) = command {
+                let children = commands::physical_command(profile, id);
                 xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
                     .into_bytes();
             }

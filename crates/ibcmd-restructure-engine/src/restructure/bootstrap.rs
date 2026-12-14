@@ -1348,8 +1348,9 @@ fn plan_with(
                     | SourceAssetRole::ExternalConnectionModule
                     | SourceAssetRole::ManagedApplicationModule
                     | SourceAssetRole::SessionModule
-            ) || kind == COMMON_COMMAND_KIND
-                && route.role() == SourceAssetRole::CommandModule;
+            ) || (route.role() == SourceAssetRole::CommandModule
+                && (kind == COMMON_COMMAND_KIND
+                    || (kind == protocol::COMMAND_KIND && physical_commands.contains(owner))));
             ensure!(
                 admitted,
                 "first-application service generation for asset {name} ({:?}) is not implemented",
@@ -1372,13 +1373,15 @@ fn plan_with(
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
-    let owned_commands: Vec<_> = information_registers
+    // Catalogs and Documents precede InformationRegisters in the root's
+    // traversal. Preserve that order when joining their verified commands.
+    let owned_commands: Vec<_> = physical_objects
         .iter()
-        .flat_map(|register| &register.commands)
+        .flat_map(|(_, facts, _)| physical_commands.commands(&facts.uuid))
         .chain(
-            physical_objects
+            information_registers
                 .iter()
-                .flat_map(|(_, facts, _)| physical_commands.commands(&facts.uuid)),
+                .flat_map(|register| &register.commands),
         )
         .collect();
     let command_group_help = command_groups::add(

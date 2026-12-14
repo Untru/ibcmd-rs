@@ -866,6 +866,18 @@ command properties without changing the owning physical relation.
 - **THEN** the command record is owned by the declaring catalog and its properties enter the command service
 - **AND** identity aliases, malformed collection counts, unknown fields, or unbound references prevent publication.
 
+#### Scenario: Inline commands share a property cache bucket
+
+- **WHEN** a Catalog, a Document and an InformationRegister each declare a command in the same UUID hash bucket
+- **THEN** the planner SHALL insert their properties in configuration owner traversal order after the common commands and groups, preserving command order within each owner
+- **AND** the resulting property row SHALL use the native hash iteration order.
+
+#### Scenario: A physical owner's command declares a module
+
+- **WHEN** the staged CommandModule belongs to a verified inline Catalog or Document command
+- **THEN** the planner SHALL validate its payload and retain the module without altering the command properties or physical schema
+- **AND** it SHALL reject unbound owners, unsupported suffixes and invalid module payloads before publication.
+
 ### Requirement: Bind shared fields to initial exchange nodes
 
 The initial exchange planner SHALL allocate each applicable common attribute
