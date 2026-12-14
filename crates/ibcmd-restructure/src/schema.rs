@@ -440,6 +440,9 @@ pub use ibcmd_schema::account_chart as account_chart_layout;
 mod calculation_chart;
 pub use calculation_chart::calculation_chart_entries;
 pub use ibcmd_schema::calculation_chart as calculation_layout;
+mod characteristic_chart;
+pub use characteristic_chart::characteristic_chart_entry;
+pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
 mod accumulation;
 mod information_register;
 pub use accumulation::{

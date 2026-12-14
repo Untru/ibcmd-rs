@@ -293,6 +293,24 @@ impl HelpProps {
         })
     }
 
+    /// Initial characteristic chart properties: edit mode, hierarchy, the
+    /// optional quick-choice bit, and the generated reference type.
+    pub fn characteristic_chart_entry(facts: &ObjectFacts) -> Result<Entry> {
+        let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);
+        let mut props = vec![
+            ("2".to_owned(), tagged("N", facts.number("EditType")?)),
+            ("5".to_owned(), tagged("B", facts.number("Hierarchical")?)),
+        ];
+        if facts.number("QuickChoice")? == 1 {
+            props.push(("10".to_owned(), tagged("B", 1)));
+        }
+        props.push(ref_type_property(facts)?);
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// Account charts expose the quick-choice property only when enabled,
     /// followed by the actual generated reference identity.
     pub fn account_chart_entry(facts: &ObjectFacts) -> Result<Entry> {

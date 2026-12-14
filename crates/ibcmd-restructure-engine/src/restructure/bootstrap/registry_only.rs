@@ -70,6 +70,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         || kind == super::scheduled_jobs::KIND
         || super::nonpersistent::admitted(kind)
         || kind == super::account_charts::KIND
+        || kind == super::characteristic_charts::KIND
         || kind == super::calculation_charts::KIND
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
@@ -100,6 +101,7 @@ pub(super) struct VerifiedDescriptor {
     pub information_register: Option<InformationRegister>,
     pub accumulation_register: Option<AccumulationRegister>,
     pub account_chart: Option<super::account_charts::AccountChart>,
+    pub characteristic_chart: Option<super::characteristic_charts::Chart>,
     pub calculation_chart: Option<super::calculation_charts::Chart>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
@@ -437,6 +439,7 @@ pub(super) fn verify(
             } else if kind == information_registers::KIND
                 || kind == accumulation_registers::KIND
                 || kind == super::account_charts::KIND
+                || kind == super::characteristic_charts::KIND
                 || kind == super::calculation_charts::KIND
             {
                 register_names = Some(identities);
@@ -599,6 +602,7 @@ pub(super) fn verify(
         let mut information_register = None;
         let mut accumulation_register = None;
         let mut account_chart = None;
+        let mut characteristic_chart = None;
         let mut calculation_chart = None;
         if let Some(names) = candidate.register_names {
             if candidate.kind == information_registers::KIND {
@@ -618,6 +622,13 @@ pub(super) fn verify(
                 )?);
             } else if candidate.kind == super::account_charts::KIND {
                 account_chart = Some(super::account_charts::decode(
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    &candidate.tree,
+                    names,
+                )?);
+            } else if candidate.kind == super::characteristic_charts::KIND {
+                characteristic_chart = Some(super::characteristic_charts::decode(
                     &candidate.xml,
                     candidate.header.clone(),
                     &candidate.tree,
@@ -680,6 +691,7 @@ pub(super) fn verify(
                         information_register,
                         accumulation_register,
                         account_chart,
+                        characteristic_chart,
                         calculation_chart,
                         command_group,
                         common_command,

@@ -636,3 +636,18 @@ eleven named generated type pairs before publishing the CKinds family.
 - **GIVEN** a chart with aliased type identities or unrepresented dependencies or children
 - **WHEN** initial application is planned
 - **THEN** the plan fails before publication
+
+### Requirement: Publish measured charts of characteristic types
+
+First application SHALL verify supported characteristic chart layouts and
+bind each characteristic type to its declared string pattern and reference.
+
+#### Scenario: Characteristic chart with a bounded string type
+- **GIVEN** a supported plain or hierarchical chart on either profile
+- **WHEN** the planner builds the first generation
+- **THEN** it creates the Chrc relation and indexes with the correct hierarchy, type pattern, generated type order and XDTO properties
+
+#### Scenario: Unrepresented characteristic chart layout
+- **GIVEN** an unsupported value pattern, folder order or string length
+- **WHEN** the planner builds the first generation
+- **THEN** the operation fails before publication

@@ -80,6 +80,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub calculation_charts: &'a [super::calculation_charts::Chart],
     pub plain_owners: &'a [super::nonpersistent::Owner],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
@@ -113,6 +114,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        characteristic_charts,
         calculation_charts,
         command_group_help,
         plain_owners,
@@ -172,6 +174,9 @@ pub(super) fn build(
                         || calculation_charts
                             .iter()
                             .any(|chart| chart.facts.uuid == *id)
+                        || characteristic_charts
+                            .iter()
+                            .any(|chart| chart.facts.uuid == *id)
                         || account_charts.iter().any(|chart| chart.facts.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
@@ -181,6 +186,9 @@ pub(super) fn build(
         );
     }
     for chart in account_charts {
+        chart.bind(&common)?;
+    }
+    for chart in characteristic_charts {
         chart.bind(&common)?;
     }
     for chart in calculation_charts {
@@ -193,6 +201,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && account_charts.is_empty()
+        && characteristic_charts.is_empty()
         && calculation_charts.is_empty()
     {
         ensure!(
@@ -361,6 +370,9 @@ pub(super) fn build(
                 || calculation_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid))
+                || characteristic_charts
+                    .iter()
+                    .any(|chart| attribute.applies_to(&chart.facts.uuid))
                 || account_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid));
@@ -405,6 +417,7 @@ pub(super) fn build(
                 n.checked_add(chart.allocation_count())?.checked_add(1)
             })
         })
+        .and_then(|count| count.checked_add(characteristic_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
@@ -443,6 +456,9 @@ pub(super) fn build(
             &enumeration.facts.uuid,
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
+    }
+    for chart in characteristic_charts {
+        chart.allocate_main(&mut running)?;
     }
     for chart in calculation_charts {
         chart.allocate_main(&mut running)?;
@@ -505,6 +521,9 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.allocate_option(&mut running)?;
     }
+    for chart in characteristic_charts {
+        allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -521,6 +540,10 @@ pub(super) fn build(
     // even with an empty Constants collection (four independent native probes).
     allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+    for chart in characteristic_charts {
+        running.reserve();
+        chart.append_names(&running.names_after, &mut table_names)?;
+    }
     // Account charts also reserve a number after Consts, without a DBNames entry.
     for chart in account_charts {
         running.reserve();
@@ -653,6 +676,15 @@ pub(super) fn build(
             &mut tables,
         )?;
     }
+    for chart in characteristic_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     for chart in calculation_charts {
         chart.append_tables(
             &running.names_after,
@@ -743,6 +775,14 @@ pub(super) fn build(
     }
     super::account_charts::append_caches(
         account_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
+    super::characteristic_charts::append_caches(
+        characteristic_charts,
         &all,
         &mut sections,
         &mut sets,
@@ -989,6 +1029,9 @@ pub(super) fn build(
                 section_blocks,
             });
         }
+    }
+    for chart in characteristic_charts {
+        xdto.push(chart.xdto(&context.common, &refs)?);
     }
     super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
     let mut register_help = Vec::new();
