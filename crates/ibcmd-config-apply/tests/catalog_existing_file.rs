@@ -615,6 +615,7 @@ fn identical_reimport_preserves_verified_uncounted_cf_template_pair() {
             "reused",
             "generation",
             "order",
+            "counted-prefix",
             "unrelated",
         ] {
             let mut current = active.clone();
@@ -634,6 +635,14 @@ fn identical_reimport_preserves_verified_uncounted_cf_template_pair() {
                         original.replace(&format!("\"root\",{nil}"), &format!("\"root\",{fresh}"))
                     }
                     "extra" => original.replace(&versions.entries[&other], &nil),
+                    "counted-prefix" => {
+                        let count = versions.entries.len() + 1;
+                        original.replacen(
+                            &format!("{{1,{count},"),
+                            &format!("{{1,{},", count - 2),
+                            1,
+                        )
+                    }
                     "unrelated" => original
                         .replace(
                             &format!("\"{owner}\",{nil}"),

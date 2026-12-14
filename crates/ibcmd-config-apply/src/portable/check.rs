@@ -1096,10 +1096,14 @@ fn cf_placeholder_body(old: &Rows<'_>, inputs: &Inputs) -> Result<Option<String>
     if !matches!(parse_row_name(body), RowName::Body { owner: id, .. } if id == owner) {
         return Ok(None);
     }
-    let ordered = crate::mssql_config_apply::versions::parse_versions_plain(
+    let Ok(ordered) = crate::mssql_config_apply::versions::parse_versions_plain(
         &old.plain(service::VERSIONS)?
             .context("missing CF versions map")?,
-    )?;
+    ) else {
+        // checked_stage already verified the native map and its full inventory.
+        // A counted prefix is valid there, but cannot prove CF conversion.
+        return Ok(None);
+    };
     let Some(stamp) = versions.get(service::VERSIONS) else {
         return Ok(None);
     };

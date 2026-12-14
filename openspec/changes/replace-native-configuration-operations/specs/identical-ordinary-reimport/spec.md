@@ -56,6 +56,14 @@ template version checks even when all stored bytes are equal.
 - **AND** single or unrelated placeholders, damaged bodies and changed
   generations SHALL NOT receive this copy admission
 
+#### Scenario: Preserve a verified native map with a counted prefix
+- **GIVEN** a complete identical stage whose native version map counts only
+  a prefix and whose full inventory matches every physical row
+- **WHEN** the two zero content stamps identify a CommonModule and its body
+- **THEN** ordinary reimport SHALL preserve the verified native map
+- **AND** a CommonTemplate pair in such a map SHALL fail the exact converted
+  inventory requirement before publication
+
 #### Scenario: Refresh service stamps from an imported CF archive
 - **GIVEN** a complete active map with the CF converter's zero root and
   version identities and a populated versions identity

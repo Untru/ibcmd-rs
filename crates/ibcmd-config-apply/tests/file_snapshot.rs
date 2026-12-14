@@ -1937,6 +1937,62 @@ fn a_complete_identical_stage_reuses_its_generation_and_promotes_only_stage_head
 }
 
 #[test]
+fn identical_reimport_keeps_native_counted_prefix_for_a_module_pair() {
+    use ibcmd_restructure::configuration_service::{
+        parse_native_database_versions_plain, parse_versions_plain,
+    };
+    let scratch = staged_tiny();
+    let apply = || ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE));
+    apply().unwrap();
+    let mut rows = FileDb::open(&scratch.0)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let owner = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    let body = format!("{owner}.0");
+    let names = rows.iter().map(|r| r.file_name.clone()).collect::<Vec<_>>();
+    assert!(names.contains(&body));
+    let bytes = ibcmd_metadata_model::metadata_model::root::versions_row(&names, || {
+        uuid::Uuid::new_v4().to_string()
+    });
+    let versions = parse_versions_plain(&bytes).unwrap();
+    let mut plain = String::from_utf8(bytes).unwrap();
+    for key in ["root", "version", owner, &body] {
+        plain = plain.replace(&versions.entries[key], &uuid::Uuid::nil().to_string());
+    }
+    let count = versions.entries.len() + 1;
+    let native = plain.replacen(&format!("{{1,{count},"), &format!("{{1,{},", count - 2), 1);
+    assert!(parse_versions_plain(native.as_bytes()).is_err());
+    parse_native_database_versions_plain(native.as_bytes()).unwrap();
+    let version = rows.iter_mut().find(|r| r.file_name == "versions").unwrap();
+    version.binary = ibcmd_restructure::names::deflate(native.as_bytes()).unwrap();
+    version.data_size = version.binary.len() as u64;
+    let mut marker = version.clone();
+    marker.file_name = "deleted".into();
+    marker.binary = ibcmd_module_blob::deleted_row(&[]).unwrap();
+    marker.data_size = marker.binary.len() as u64;
+    let mut stage = rows.clone();
+    stage.push(marker);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[
+            ibcmd_filedb::Mutation::Config {
+                table: "CONFIG",
+                rows: &rows,
+            },
+            ibcmd_filedb::Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: &stage,
+            },
+        ])
+        .unwrap();
+    assert!(!apply().unwrap().nothing_to_apply);
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(db.config_rows("CONFIG").unwrap(), rows);
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+}
+
+#[test]
 fn identical_reimport_refuses_incomplete_or_mutated_active_preimages() {
     let scratch = staged_tiny();
     let run = || ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE));
