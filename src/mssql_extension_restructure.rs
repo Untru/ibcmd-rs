@@ -44,6 +44,7 @@ use crate::restructure::storage::EMPTY_GENERATION;
 use crate::sql::SqlExec;
 
 mod adopted_fields;
+mod adopted_register;
 mod owned_types;
 
 const DATA: &[&str] = &[
@@ -524,7 +525,7 @@ struct Transition {
     defined_type: Option<DefinedTypeChange>,
     owned_types: Vec<owned_types::Change>,
     catalogue_registration: Option<RegistrationChange>,
-    childless_adoptions: Vec<ChildlessAdoption>,
+    identity_adoptions: Vec<IdentityAdoption>,
     adopted_fields: Vec<adopted_fields::Change>,
 }
 
@@ -534,7 +535,7 @@ impl Transition {
             && self.defined_type.is_none()
             && self.owned_types.is_empty()
             && self.catalogue_registration.is_none()
-            && self.childless_adoptions.is_empty()
+            && self.identity_adoptions.is_empty()
             && self.adopted_fields.is_empty()
     }
 }
@@ -730,8 +731,8 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                     validate_object_update(o, n)?;
                 } else {
                     if n.adopted()? {
-                        match ChildlessAdoption::classify(n, path) {
-                            Ok(adoption) => changed.childless_adoptions.push(adoption),
+                        match IdentityAdoption::added(n, path) {
+                            Ok(adoption) => changed.identity_adoptions.push(adoption),
                             Err(_) if n.kind == "Catalog" && !n.children().is_empty() => changed
                                 .adopted_fields
                                 .push(adopted_fields::Change::classify_new(next, n)?),
@@ -800,45 +801,73 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
     Ok(changed)
 }
 
-struct ChildlessAdoption {
+struct IdentityAdoption {
     adopted: Uuid,
     base: Uuid,
     logical_name: String,
     table_kind: String,
     path: String,
+    register: Option<adopted_register::CheckedRegister>,
 }
 
-struct ChildlessAdoptionProof {
+struct IdentityAdoptionProof {
     metadata_fingerprint: Vec<u8>,
 }
 
-fn prove_childless_adoptions(
-    changes: &[ChildlessAdoption],
+fn prove_identity_adoptions(
+    changes: &[IdentityAdoption],
     sql: &SqlExec,
     database: &str,
     version: crate::cli::InfobaseConfigSourceVersion,
-) -> Result<ChildlessAdoptionProof> {
+) -> Result<IdentityAdoptionProof> {
     let metadata_fingerprint = main_metadata_fingerprint(sql, database)?;
-    let index = crate::mssql_dump::extension::base_index_provider(sql, database, version)()
-        .context("cannot read base identities for adopted metadata")?;
+    let ids = changes
+        .iter()
+        .filter(|c| c.register.is_some())
+        .map(|c| c.base.to_string())
+        .collect();
+    let sources =
+        crate::mssql_dump::extension::read_base_descriptor_sources(sql, database, &ids, version)
+            .context("cannot read base identities for adopted metadata")?;
     for change in changes {
         anyhow::ensure!(
-            index.object_refs.get(&change.base.to_string()) == Some(&change.logical_name),
+            sources.references.get(&change.base.to_string()) == Some(&change.logical_name),
             "{}: active base metadata does not match identity {}",
             change.path,
             change.base
         );
+        if let Some(register) = &change.register {
+            let (path, xml) = sources
+                .descriptors
+                .get(&change.base.to_string())
+                .context("active register descriptor is absent")?;
+            anyhow::ensure!(
+                path == Path::new(&change.path),
+                "active register exports to a different path"
+            );
+            register.verify(xml)?;
+        }
     }
     anyhow::ensure!(
         main_metadata_fingerprint(sql, database)? == metadata_fingerprint,
         "main metadata changed during adoption resolution"
     );
-    Ok(ChildlessAdoptionProof {
+    Ok(IdentityAdoptionProof {
         metadata_fingerprint,
     })
 }
 
-impl ChildlessAdoption {
+impl IdentityAdoption {
+    fn added(object: &Object, path: &str) -> Result<Self> {
+        if object.kind == "InformationRegister" {
+            let register = adopted_register::CheckedRegister::classify(object)?;
+            let mut change = Self::identity(object, path)?;
+            change.register = Some(register);
+            return Ok(change);
+        }
+        Self::classify(object, path)
+    }
+
     fn classify(object: &Object, path: &str) -> Result<Self> {
         let props = object.properties()?;
         anyhow::ensure!(
@@ -855,7 +884,10 @@ impl ChildlessAdoption {
 
     fn identity(object: &Object, path: &str) -> Result<Self> {
         anyhow::ensure!(
-            matches!(object.kind.as_str(), "Catalog" | "Enum") && object.adopted()?,
+            matches!(
+                object.kind.as_str(),
+                "Catalog" | "Enum" | "InformationRegister"
+            ) && object.adopted()?,
             "{path}: unsupported borrowed identity family"
         );
         let adopted = Uuid::parse_str(&object.uuid)?;
@@ -874,6 +906,7 @@ impl ChildlessAdoption {
             logical_name: object.label(),
             table_kind: object.table_kind().into(),
             path: path.into(),
+            register: None,
         })
     }
 }
@@ -1881,9 +1914,9 @@ fn reference_tables(
                 .iter()
                 .any(|field| field.proves_catalogue_reference(id))
             {
-                Some(ChildlessAdoption::identity(o, &label)?)
+                Some(IdentityAdoption::identity(o, &label)?)
             } else {
-                ChildlessAdoption::classify(o, &label).ok()
+                IdentityAdoption::classify(o, &label).ok()
             };
             if let Some(adoption) = adoption {
                 aliases.push((adoption, facts.generated_type("Ref")?.type_id.clone()));
@@ -1932,7 +1965,7 @@ fn reference_tables(
     Ok(refs)
 }
 
-fn allocated_adoption_table(names: &DbNames, adoption: &ChildlessAdoption) -> Result<u64> {
+fn allocated_adoption_table(names: &DbNames, adoption: &IdentityAdoption) -> Result<u64> {
     allocated_base_table(names, adoption.base, &adoption.table_kind, &adoption.path)
 }
 
@@ -1987,7 +2020,7 @@ fn require_code_only_active_extension(
             "active extension object {} owns storage; refusing to create a fresh DBNames namespace",
             object.label()
         );
-        let adoption = ChildlessAdoption::classify(object, &object.label()).context(
+        let adoption = IdentityAdoption::classify(object, &object.label()).context(
             "active extension adoption has unproven storage; refusing to create a fresh DBNames namespace",
         )?;
         expected_adoptions.push((adoption.adopted, adoption.base));
@@ -2480,15 +2513,20 @@ pub(crate) fn prepare(
                     read_registration_context(change, sql, database, version)
                 })
                 .transpose()?;
-            let childless_adoptions = if transition.childless_adoptions.is_empty() {
+            let identity_adoptions = if transition.identity_adoptions.is_empty() {
                 None
             } else {
                 anyhow::ensure!(
-                    profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+                    profile == MssqlNativePlatformProfile::Platform8_3_27_2214
+                        || (profile == MssqlNativePlatformProfile::Platform8_5_1_1150
+                            && transition
+                                .identity_adoptions
+                                .iter()
+                                .all(|a| a.register.is_some())),
                     "initial childless adoption is measured only on platform 8.3.27.2214"
                 );
-                Some(prove_childless_adoptions(
-                    &transition.childless_adoptions,
+                Some(prove_identity_adoptions(
+                    &transition.identity_adoptions,
                     sql,
                     database,
                     version,
@@ -2520,7 +2558,7 @@ pub(crate) fn prepare(
                     adopted_type: main.as_ref(),
                     owned_types: owned.as_ref(),
                     registration: registration.as_ref(),
-                    childless_adoptions: childless_adoptions.as_ref(),
+                    identity_adoptions: identity_adoptions.as_ref(),
                     adopted_fields: adopted_fields.as_ref(),
                     measured_8_3_27_storage: profile
                         == MssqlNativePlatformProfile::Platform8_3_27_2214,
@@ -2595,7 +2633,7 @@ struct PlanningContext<'a> {
     adopted_type: Option<&'a MainTypeContext>,
     owned_types: Option<&'a owned_types::Proof>,
     registration: Option<&'a RegistrationContext>,
-    childless_adoptions: Option<&'a ChildlessAdoptionProof>,
+    identity_adoptions: Option<&'a IdentityAdoptionProof>,
     adopted_fields: Option<&'a adopted_fields::Proof>,
     measured_8_3_27_storage: bool,
 }
@@ -2628,33 +2666,33 @@ fn plan_with_main_context(
             "adopted fields combined with another structural transition has no measured route"
         );
     }
-    let adoptions = if transition.childless_adoptions.is_empty() && !adds_adopted_object {
+    let adoptions = if transition.identity_adoptions.is_empty() && !adds_adopted_object {
         None
     } else {
         anyhow::ensure!(
             transition.defined_type.is_none()
                 && transition.owned_types.is_empty()
                 && transition.catalogue_registration.is_none(),
-            "publishing childless adoptions with type changes or queue relocation has no measured route"
+            "publishing identity adoptions with type changes or queue relocation has no measured route"
         );
-        if !transition.childless_adoptions.is_empty() {
+        if !transition.identity_adoptions.is_empty() {
             context
-                .childless_adoptions
-                .context("initial childless adoption requires matching active base metadata")?;
+                .identity_adoptions
+                .context("identity adoption requires matching active base metadata")?;
         }
         if transition.objects.is_empty() && transition.adopted_fields.is_empty() {
-            return plan_childless_adoptions(
-                &transition.childless_adoptions,
+            return plan_identity_adoptions(
+                &transition.identity_adoptions,
                 extension_id,
                 s,
                 context
-                    .childless_adoptions
-                    .expect("verified childless adoption"),
+                    .identity_adoptions
+                    .expect("verified identity adoption"),
             )
             .map(Some);
         }
         let mut publication =
-            prepare_adoption_publication(&transition.childless_adoptions, extension_id, s)?;
+            prepare_adoption_publication(&transition.identity_adoptions, extension_id, s)?;
         for field in &transition.adopted_fields {
             field.add_adoptions(&mut publication.identities)?;
         }
@@ -2883,12 +2921,12 @@ fn plan_with_main_context(
     );
     let mut phase = guard_state(&s, &scope);
     if let Some(publication) = &adoptions {
-        if let Some(proof) = context.childless_adoptions {
+        if let Some(proof) = context.identity_adoptions {
             guard_adoption_fingerprint(&mut phase, proof)?;
         }
         labels.extend(
             transition
-                .childless_adoptions
+                .identity_adoptions
                 .iter()
                 .map(|change| change.path.clone()),
         );
@@ -3260,7 +3298,7 @@ struct AdoptionPublication<'a> {
 }
 
 fn prepare_adoption_publication<'a>(
-    changes: &[ChildlessAdoption],
+    changes: &[IdentityAdoption],
     extension_id: [u8; 16],
     state: &'a ExtensionRestructureState,
 ) -> Result<AdoptionPublication<'a>> {
@@ -3268,7 +3306,7 @@ fn prepare_adoption_publication<'a>(
         state.schemas.iter().all(|row| {
             row.status == 100 && row.created == EMPTY_GENERATION && row.dropped == EMPTY_GENERATION
         }),
-        "initial childless adoption requires idle schema generations"
+        "identity adoption requires idle schema generations"
     );
     let main = state
         .schemas
@@ -3290,6 +3328,9 @@ fn prepare_adoption_publication<'a>(
         identity
             .add_adoption(change.adopted, change.base)
             .with_context(|| format!("{}: cannot add adoption", change.path))?;
+        if let Some(register) = &change.register {
+            register.add_dimensions(&base_names, &mut identity)?;
+        }
     }
     Ok(AdoptionPublication {
         key: identity_id,
@@ -3298,7 +3339,7 @@ fn prepare_adoption_publication<'a>(
     })
 }
 
-fn guard_adoption_fingerprint(sql: &mut String, proof: &ChildlessAdoptionProof) -> Result<()> {
+fn guard_adoption_fingerprint(sql: &mut String, proof: &IdentityAdoptionProof) -> Result<()> {
     writeln!(
         sql,
         "DECLARE @AdoptionsMainFingerprint varbinary(32)=({}); IF @AdoptionsMainFingerprint IS NULL OR @AdoptionsMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before adoption publication',1;",
@@ -3308,11 +3349,11 @@ fn guard_adoption_fingerprint(sql: &mut String, proof: &ChildlessAdoptionProof) 
     Ok(())
 }
 
-fn plan_childless_adoptions(
-    changes: &[ChildlessAdoption],
+fn plan_identity_adoptions(
+    changes: &[IdentityAdoption],
     extension_id: [u8; 16],
     state: &ExtensionRestructureState,
-    proof: &ChildlessAdoptionProof,
+    proof: &IdentityAdoptionProof,
 ) -> Result<ExtensionRestructurePlan> {
     let publication = prepare_adoption_publication(changes, extension_id, state)?;
     let extension = state
@@ -3399,7 +3440,7 @@ mod tests {
             element,
             row,
         };
-        let adoption = ChildlessAdoption::classify(&object, "Catalogs/Справочник.xml").unwrap();
+        let adoption = IdentityAdoption::classify(&object, "Catalogs/Справочник.xml").unwrap();
         let catalog = ObjectFacts::parse(&object.kind, &object.row).unwrap();
         let type_id = &catalog.generated_type("Ref").unwrap().type_id;
         let extension_id = Uuid::from_u128(45).to_bytes_le();
@@ -3766,6 +3807,123 @@ mod tests {
     }
 
     #[test]
+    fn classifies_sparse_register_with_checked_dimension() -> Result<()> {
+        check_sparse_register("8.3.27.2214", "2.20")?;
+        check_sparse_register("8.5.1.1150", "2.21")
+    }
+
+    fn check_sparse_register(platform: &str, dialect: &str) -> Result<()> {
+        let work = Scratch::new()?;
+        let empty = Scratch::new()?;
+        let base = Scratch::new()?;
+        let status = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args([
+                "-B",
+                "-c",
+                r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, "tests/fixtures/1c-fixtures/tools/coverage")
+import report_trials as trials
+runtime = sys.argv[3].rsplit(".", 1)[0].encode()
+if runtime == b"8.5.1":
+    trials.DONOR = trials.ROOT / sys.argv[3]
+for path, content in dict(trials.extension_cases())["1116-sparse"].items():
+    if path in (trials.CONFIG, "DT-INF/PROJECT.PMF"):
+        content = content.replace(b"8.3.27", runtime)
+    target = Path(sys.argv[1]) / path
+    target.parent.mkdir(exist_ok=True, parents=True)
+    target.write_bytes(content)
+for path, content in trials.register_base().items():
+    target = Path(sys.argv[2]) / path
+    target.parent.mkdir(exist_ok=True, parents=True)
+    target.write_bytes(content)
+"#,
+            ])
+            .arg(&work.0)
+            .arg(&base.0)
+            .arg(platform)
+            .status()?;
+        anyhow::ensure!(status.success(), "sparse register input generation failed");
+        let source = ibcmd_edt::read_directory_project(&work.0)?.edt_to_xml(
+            &ibcmd_edt::ConversionOptions {
+                edt_version: "2026.1".into(),
+                xml_dialect: dialect.into(),
+                runtime_version: None,
+            },
+        )?;
+        let path = "InformationRegisters/ProbeSparseHistory.xml";
+        let xml = std::fs::read(source.stage_root().join(path))?;
+        let metadata = MetadataXml::parse(&xml)?;
+        let element = metadata.object()?.clone();
+        let mut object = Object {
+            family: "InformationRegisters".into(),
+            kind: element.name.clone(),
+            uuid: id(&element)?,
+            name: "ProbeSparseHistory".into(),
+            element,
+            row: Brace::num(0),
+        };
+        let proposed = Scratch::new()?;
+        std::fs::create_dir(proposed.0.join(&object.family))?;
+        std::fs::write(proposed.0.join(path), &xml)?;
+        let transition = classify(&empty.0, &proposed.0, &[], std::slice::from_ref(&object))?;
+        assert!(transition.objects.is_empty());
+        let [change] = transition.identity_adoptions.as_slice() else {
+            bail!("expected one register adoption");
+        };
+        let checked = change.register.as_ref().context("checked register")?;
+        let main = std::fs::read_to_string(base.0.join(path))?;
+        checked.verify(main.as_bytes())?;
+        for (from, to) in [
+            ("0000000000e1", "0000000000e3"),
+            ("0000000000e2", "0000000000e4"),
+            ("<Name>Key</Name>", "<Name>Different</Name>"),
+            ("<v8:Length>50</v8:Length>", "<v8:Length>25</v8:Length>"),
+        ] {
+            let altered = main.replace(from, to);
+            assert_ne!(altered, main);
+            assert!(checked.verify(altered.as_bytes()).is_err(), "{to}");
+        }
+        let dimension = &object.children()[0];
+        let dimension_id = Uuid::parse_str(&id(dimension)?)?;
+        let dimension_base = Uuid::parse_str(
+            dimension
+                .child("Properties")
+                .unwrap()
+                .child_text("ExtendedConfigurationObject")
+                .unwrap(),
+        )?;
+        assert_identity_plan(change, &[(dimension_id, dimension_base)]);
+        let xml = std::str::from_utf8(&xml)?;
+        let changed = xml.replacen(
+            "<InternalInfo/>",
+            "<InternalInfo><PropertyState><Property>WriteMode</Property><State>Extended</State></PropertyState></InternalInfo>",
+            1,
+        );
+        object.element = MetadataXml::parse(changed.as_bytes())?.object()?.clone();
+        assert!(IdentityAdoption::added(&object, path).is_err());
+        for (from, to) in [
+            (
+                "<InternalInfo/>",
+                "<InternalInfo><PropertyState><Property>Type</Property><State>MultiState</State></PropertyState></InternalInfo>",
+            ),
+            ("Dimension", "Resource"),
+            (
+                "<ObjectBelonging>Adopted</ObjectBelonging>",
+                "<ObjectBelonging>Own</ObjectBelonging>",
+            ),
+        ] {
+            let index = xml.find("<Dimension ").unwrap();
+            let changed = format!("{}{}", &xml[..index], xml[index..].replace(from, to));
+            assert_ne!(xml, changed);
+            object.element = MetadataXml::parse(changed.as_bytes())?.object()?.clone();
+            assert!(IdentityAdoption::added(&object, path).is_err(), "{to}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn classifies_childless_adoptions_as_identity_changes_without_data_objects() {
         for (family, kind) in [("Catalogs", "Catalog"), ("Enums", "Enum")] {
             let active = Scratch::new().unwrap();
@@ -4014,13 +4172,18 @@ mod tests {
 
     #[test]
     fn childless_adoption_publishes_only_the_identity_map_without_allocating_names() {
-        let change = ChildlessAdoption {
+        let change = IdentityAdoption {
             adopted: Uuid::from_u128(1),
             base: Uuid::from_u128(2),
             logical_name: "Catalog.Commodity".into(),
             table_kind: "Reference".into(),
             path: "Catalogs/Commodity.xml".into(),
+            register: None,
         };
+        assert_identity_plan(&change, &[]);
+    }
+
+    fn assert_identity_plan(change: &IdentityAdoption, fields: &[(Uuid, Uuid)]) {
         let registry = Uuid::from_u128(3);
         let extension_id = registry.to_bytes_le();
         let mut schemas = context_schema(vec![]);
@@ -4029,7 +4192,7 @@ mod tests {
             .tables()
             .to_vec();
         tables.push(Brace::List(vec![
-            Brace::str("Reference70"),
+            Brace::str(format!("{}70", change.table_kind)),
             Brace::str("N"),
             Brace::num(70),
             Brace::str(""),
@@ -4061,6 +4224,11 @@ mod tests {
         names
             .append(&change.base.to_string(), &change.table_kind, 70)
             .unwrap();
+        for (idx, (_, base)) in fields.iter().enumerate() {
+            names
+                .append(&base.to_string(), "Fld", 71 + idx as u64)
+                .unwrap();
+        }
         let param = |name: &str, data: Vec<u8>| Param {
             name: name.into(),
             size: data.len() as i64,
@@ -4079,11 +4247,14 @@ mod tests {
         expected_map
             .add_adoption(change.adopted, change.base)
             .unwrap();
-        let plan = plan_childless_adoptions(
-            &[change],
+        for &(adopted, base) in fields {
+            expected_map.add_adoption(adopted, base).unwrap();
+        }
+        let plan = plan_identity_adoptions(
+            std::slice::from_ref(change),
             extension_id,
             &state,
-            &ChildlessAdoptionProof {
+            &IdentityAdoptionProof {
                 metadata_fingerprint: vec![7; 32],
             },
         )
