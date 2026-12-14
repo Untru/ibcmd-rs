@@ -54,6 +54,33 @@ pub struct TreeDiff {
     pub removed: Vec<String>,
 }
 
+impl TreeDiff {
+    /// A sparse adopted register may omit the types restored from its base.
+    /// Ignore only that exact difference, for both CFE and live SQL edits.
+    pub(crate) fn omit_restored_register_types(
+        &mut self,
+        base: &Path,
+        edited: &Path,
+        main: &crate::mssql_dump::extension::ResolvedIndexes,
+        source_version: InfobaseConfigSourceVersion,
+    ) {
+        self.changed.retain(|path| {
+            !path.starts_with("InformationRegisters/")
+                || !fs::read(edited.join(path)).is_ok_and(|mine| {
+                    fs::read(base.join(path)).is_ok_and(|prior| {
+                        crate::extension::adopted_type_witness::matches_sparse_register(
+                            path,
+                            &mine,
+                            &prior,
+                            Some(main),
+                            source_version,
+                        )
+                    })
+                })
+        });
+    }
+}
+
 /// 1C never names a file or directory with a leading dot; such entries are
 /// the editor's or the VCS's (`.git`, `.vscode`) and the export's own
 /// `.complete` marker.
@@ -839,21 +866,8 @@ fn export_and_diff(
             );
         }
         let mut diff = diff_trees(&scratch, edited)?;
-        if main.is_some() {
-            diff.changed.retain(|path| {
-                !path.starts_with("InformationRegisters/")
-                    || !fs::read(edited.join(path)).is_ok_and(|mine| {
-                        fs::read(scratch.join(path)).is_ok_and(|prior| {
-                            crate::extension::adopted_type_witness::matches_sparse_register(
-                                path,
-                                &mine,
-                                &prior,
-                                main,
-                                source_version,
-                            )
-                        })
-                    })
-            });
+        if let Some(main) = main {
+            diff.omit_restored_register_types(&scratch, edited, main, source_version);
         }
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still

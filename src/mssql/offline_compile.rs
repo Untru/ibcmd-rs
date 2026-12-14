@@ -116,7 +116,9 @@ pub(crate) fn compile_source_rows_offline_with_base(
         let adopted = is_adopted(object);
         // Existing rows, including child-sync donors, own their generated IDs.
         // Only a newly adopted register needs the bootstrap initializer.
-        if extension
+        // SQL CAS rows omit configinfo. Both SQL and CFE supply the
+        // main configuration index used to resolve the adoption.
+        if main.is_some()
             && adopted
             && properties.kind == "InformationRegister"
             && !base_rows_for_structure.contains_key(&properties.uuid)

@@ -140,7 +140,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
         prefixes,
         &base_export.0,
         keys_by_output(&report),
-        main.as_ref(),
+        main.as_ref().map(|index| (index, source_version)),
         |image, expected| {
             verify_export(
                 image,
@@ -163,10 +163,17 @@ fn compile_tree_edit_from_export(
     prefixes: &[String],
     base_export: &Path,
     mut keys: BTreeMap<String, String>,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    context: Option<(
+        &crate::mssql_dump::extension::ResolvedIndexes,
+        InfobaseConfigSourceVersion,
+    )>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
-    let full_diff = diff_trees_normalized(base_export, input_dir)?;
+    let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
+    let main = context.map(|(main, version)| {
+        full_diff.omit_restored_register_types(base_export, input_dir, main, version);
+        main
+    });
     let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
     add_side_file_keys(
         &mut keys,
