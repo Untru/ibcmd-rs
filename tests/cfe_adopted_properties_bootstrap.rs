@@ -837,6 +837,104 @@ fn export_strict_pair(original: &Path, input: &Path, dir: &Path, platform: &str)
     }
 }
 
+// #1129: only the base identity is checked. Even when the main service
+// uses AutoUse, neither session property belongs in the extension XML.
+#[test]
+fn adopted_web_service_bootstraps_without_controlling_session_settings() {
+    for platform in ["8.3.27.2342", "8.5.1.1150"] {
+        let coverage = Path::new("tests/fixtures/1c-fixtures/coverage").join(platform);
+        let base = coverage.join("webservices/native");
+        let template = coverage.join("extensions/basic/native/CovTemplate");
+        let dir = common::temp_dir("cfe-adopted-web-service");
+        let source = dir.join("source");
+        let role = "Roles/ОсновнаяРоль.xml";
+        let service = "WebServices/CovTemplate.xml";
+        fs::create_dir_all(source.join("Roles")).unwrap();
+        fs::create_dir_all(source.join("WebServices")).unwrap();
+        fs::copy(template.join(role), source.join(role)).unwrap();
+        let config = fs::read_to_string(template.join("Configuration.xml"))
+            .unwrap()
+            .replace(">AddOn<", ">Patch<")
+            .replace("<Version/>", "<Version>1.0.0.1</Version>")
+            .replace(
+                "</Role>",
+                "</Role>\r\n\t\t\t<WebService>CovTemplate</WebService>",
+            );
+        fs::write(source.join("Configuration.xml"), config).unwrap();
+        let main = fs::read_to_string(base.join(service)).unwrap();
+        assert!(main.contains("<ReuseSessions>AutoUse</ReuseSessions>"));
+        let (head, rest) = main.split_once("\t<WebService uuid=\"").unwrap();
+        let (main_id, _) = rest.split_once('"').unwrap();
+        let uuid = "41111111-1111-4111-8111-111111111111";
+        let xml = format!(
+            "{head}\t<WebService uuid=\"{uuid}\">\r\n\
+             \t\t<InternalInfo/>\r\n\
+             \t\t<Properties>\r\n\
+             \t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\
+             \t\t\t<Name>CovTemplate</Name>\r\n\
+             \t\t\t<Comment/>\r\n\
+             \t\t\t<ExtendedConfigurationObject>{main_id}</ExtendedConfigurationObject>\r\n\
+             \t\t</Properties>\r\n\
+             \t\t<ChildObjects/>\r\n\
+             \t</WebService>\r\n\
+             </MetaDataObject>"
+        );
+        fs::write(source.join(service), xml).unwrap();
+        for with_base in [true, false] {
+            let cfe = dir.join(format!("service-{with_base}.cfe"));
+            let out = dir.join(format!("out-{with_base}"));
+            let run = |original: &[&str]| {
+                let mut args = original.to_vec();
+                args.extend(["--platform", platform]);
+                if with_base {
+                    args.extend(["--base-source", base.to_str().unwrap()]);
+                }
+                let result = run_ibcmd(&args);
+                assert!(
+                    result.status.success(),
+                    "{args:?}: {} {}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                result.stdout
+            };
+            let cfe = cfe.to_str().unwrap();
+            let report = run(&["cf", "bootstrap", source.to_str().unwrap(), cfe]);
+            let report: Value = serde_json::from_slice(&report).unwrap();
+            assert!(
+                report["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| {
+                        warning["code"] == "adopted_properties_synthesized"
+                            && warning["element"] == service
+                            && warning["message"].as_str().is_some_and(|text| {
+                                text.contains("ReuseSessions") && text.contains("SessionMaxAge")
+                            })
+                    })
+            );
+            assert!(run_ibcmd(&["cf", "verify", cfe]).status.success());
+            let row = native_descriptor(Path::new(cfe), uuid);
+            let header = adoption::header_of(std::str::from_utf8(&row).unwrap(), uuid).unwrap();
+            let binding = adoption::parse(header).unwrap();
+            assert!(binding.adopted);
+            assert_eq!(binding.extended_object, main_id);
+            assert_eq!(binding.properties, [(EXTENDED_OBJECT_PROP_GUID.into(), 2)]);
+            run(&[
+                "cf",
+                "export",
+                cfe,
+                out.to_str().unwrap(),
+                "--fail-on-opaque",
+            ]);
+            let mut exported = common::files(&out);
+            exported.remove("ConfigDumpInfo.xml");
+            assert_eq!(exported, common::files(&source), "{platform}");
+        }
+    }
+}
+
 #[test]
 fn standalone_cfe_with_two_field_identity_exports_the_same_objects() {
     let dir = common::temp_dir("cfe-compact-configinfo");
