@@ -198,17 +198,25 @@ pub(crate) fn registration_work(source: &ConfigurationSnapshot) -> Result<bool> 
     Ok(work)
 }
 
-/// A service-only stage with identical non-service data cannot create a
-/// Node transition. The SQL adapter separately holds both empty registration
-/// relations for the entire transaction. Keep extension books out of this proof.
-pub(crate) fn distributed_service_refresh(source: &ConfigurationSnapshot) -> Result<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceRegistration {
+    Ordinary,
+    Distributed,
+}
+
+/// Renewing service stamps cannot create changes for an exchange plan.
+/// Only a validated service map and one unambiguous main book can select
+/// the physical registration proof the SQL adapter must hold.
+pub(crate) fn service_registration(
+    source: &ConfigurationSnapshot,
+) -> Result<Option<ServiceRegistration>> {
     use ibcmd_restructure_engine::restructure::bootstrap::DISTRIBUTED_REGISTER_KIND;
     let params = Rows::new(&source.params)?;
     if params
         .names()
         .any(|name| name.starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase()))
     {
-        return Ok(false);
+        return Ok(None);
     }
     let packed = params.stored(DB_NAMES).context("main DBNames missing")?;
     let names = DbNames::parse_strict(&inflate_complete_row(&packed)?)?;
@@ -216,16 +224,23 @@ pub(crate) fn distributed_service_refresh(source: &ConfigurationSnapshot) -> Res
         .entries
         .iter()
         .filter(|e| e.kind.eq_ignore_ascii_case(DISTRIBUTED_REGISTER_KIND));
-    let Some(register) = registers.next() else {
-        return Ok(false);
+    let registration = match registers.next() {
+        None => ServiceRegistration::Ordinary,
+        Some(register) => {
+            if registers.next().is_some()
+                || !Uuid::parse_str(&register.uuid)?.is_nil()
+                || register.number == 0
+            {
+                return Ok(None);
+            }
+            ServiceRegistration::Distributed
+        }
     };
-    if registers.next().is_some()
-        || !Uuid::parse_str(&register.uuid)?.is_nil()
-        || register.number == 0
-    {
-        return Ok(false);
-    }
-    super::check::exact_service_refresh(&Rows::new(&source.active)?, &Rows::new(&source.staged)?)
+    let exact = super::check::exact_service_refresh(
+        &Rows::new(&source.active)?,
+        &Rows::new(&source.staged)?,
+    )?;
+    Ok(exact.then_some(registration))
 }
 
 /// File and PostgreSQL can restage the exact same active generation.

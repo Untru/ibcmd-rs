@@ -223,6 +223,13 @@ const EMPTY_NODE_REGISTRATION: &str = concat!(
 const NO_REGISTRATION_OBJECTS: &str =
     "OBJECT_ID(N'dbo._ConfigChngR') IS NULL AND OBJECT_ID(N'dbo._ConfigChngR_ExtProps') IS NULL";
 
+fn registration_guard_for(class: Option<portable::ServiceRegistration>) -> &'static str {
+    match class {
+        Some(portable::ServiceRegistration::Distributed) => EMPTY_NODE_REGISTRATION,
+        Some(portable::ServiceRegistration::Ordinary) | None => NO_REGISTRATION_OBJECTS,
+    }
+}
+
 fn plan_portable(
     client: &dyn SqlClient,
     options: &ConfigApplyOptions,
@@ -268,7 +275,7 @@ fn plan_portable(
     } else {
         None
     };
-    let mut empty_registration = false;
+    let mut service_registration = None;
     let (publication, layout) = match mode {
         Mode::First => {
             let bootstrap = BootstrapOptions {
@@ -307,18 +314,16 @@ fn plan_portable(
         }
         Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
             let has_nodes = portable::registration_work(&source)?;
-            empty_registration = has_nodes
+            if has_nodes
                 && mode == Mode::ExistingModule
                 && options
                     .platform_profile
                     .require_service_refresh_supported()
                     .is_ok()
-                && portable::distributed_service_refresh(&source)?;
-            let predicate = if empty_registration {
-                EMPTY_NODE_REGISTRATION
-            } else {
-                NO_REGISTRATION_OBJECTS
-            };
+            {
+                service_registration = portable::service_registration(&source)?;
+            }
+            let predicate = registration_guard_for(service_registration);
             let registration = client.query_rows(
                 &format!(
                     "USE {db}; SELECT CAST(CASE WHEN {predicate} THEN 1 ELSE 0 END AS bigint);"
@@ -334,7 +339,7 @@ fn plan_portable(
                 &source,
                 existing_binding(&options.database, options.platform_profile, &layout, offset),
                 profile,
-                has_nodes && !empty_registration,
+                has_nodes && service_registration.is_none(),
             )?;
             if mode == Mode::ExistingModule
                 && options
@@ -385,7 +390,7 @@ fn plan_portable(
                 offset,
                 &layout,
                 ordinal_publication.as_ref(),
-                empty_registration,
+                service_registration,
             )?
         }
     };
@@ -1133,7 +1138,7 @@ fn render_existing_module(
     offset: Option<i64>,
     layout: &layout::Layout,
     ordinal_publication: Option<&enum_order::Publication<'_>>,
-    empty_registration: bool,
+    service_registration: Option<portable::ServiceRegistration>,
 ) -> Result<String> {
     plan.require_source(source)?;
     plan.require_context_binding(&existing_binding(
@@ -1157,7 +1162,7 @@ fn render_existing_module(
         "ordinary existing module plan contains an unclassified structural/service change"
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;
-    let registration_guard = if empty_registration {
+    if service_registration.is_some() {
         ensure!(
             ordinal_publication.is_none()
                 && options
@@ -1165,13 +1170,11 @@ fn render_existing_module(
                     .require_service_refresh_supported()
                     .is_ok()
                 && portable::registration_work(source)?
-                && portable::distributed_service_refresh(source)?,
-            "registration guard requires an unchanged distributed service stage"
+                && portable::service_registration(source)? == service_registration,
+            "registration guard requires an unchanged exchange plan service stage"
         );
-        EMPTY_NODE_REGISTRATION
-    } else {
-        NO_REGISTRATION_OBJECTS
-    };
+    }
+    let registration_guard = registration_guard_for(service_registration);
     writeln!(sql, "IF NOT ({registration_guard}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
     if let Some(ordinals) = ordinal_publication {
         ordinals.append(&mut sql)?;

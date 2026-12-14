@@ -86,6 +86,19 @@ of metadata, modules, templates and ordinary rows via this capability.
 - **THEN** publication commits the service rows and consumes the stage without any schema mutation
 - **AND** the profile still rejects ordinary module edits and unrestricted existing-generation publication.
 
+### Requirement: Preserve ordinary exchange plans during exact service refresh
+
+For an unchanged non-distributed exchange plan on SQL Server 8.3.27.2342
+or 8.5.1.1529 the implementation SHALL verify that DBNames has no distributed
+register and both registration relations are absent. Service refresh SHALL
+require the same strict version map and inventory checks as a distributed
+refresh and SHALL NOT create registration tables.
+
+#### Scenario: Refresh service rows without distributed registration
+- **WHEN** an ordinary exchange plan is present and only the three service identities and generation change
+- **THEN** verify absence of both relations before planning and on both sides of the held publication
+- **AND** refuse when a physical relation appears, extension books are present, or any non-service data changes
+
 ### Requirement: Keep empty distributed registration unchanged on a service refresh
 
 A SQL Server 8.3.27.2342 or 8.5.1.1529 service refresh for an unchanged distributed

@@ -71,7 +71,7 @@ fn stage_profile(is85: bool) -> ConfigurationSnapshot {
 }
 
 pub(crate) fn repair_stage(is85: bool) -> ConfigurationSnapshot {
-    stage_profile_with_objects(is85, false, false, None, true, false)
+    stage_profile_with_objects(is85, false, false, None, true, None)
 }
 
 pub(crate) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
@@ -226,7 +226,7 @@ fn stage_profile_with_cohort(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
 ) -> ConfigurationSnapshot {
-    stage_profile_with_objects(is85, enums, constants, accumulation, false, false)
+    stage_profile_with_objects(is85, enums, constants, accumulation, false, None)
 }
 
 fn stage_profile_with_objects(
@@ -235,7 +235,7 @@ fn stage_profile_with_objects(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
     repair: bool,
-    exchange: bool,
+    exchange: Option<&str>,
 ) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -276,21 +276,21 @@ fn stage_profile_with_objects(
         );
         files[0].1 = Arc::new(config.clone());
     }
-    if exchange {
-        let relative = "ExchangePlans/CovDistributedInfoBase_true.xml";
+    if let Some(exchange) = exchange {
+        let relative = format!("ExchangePlans/{exchange}.xml");
         let native = fixtures
             .join("../1c-fixtures/coverage")
             .join(if is85 { "8.5.1.1529" } else { "8.3.27.2214" })
             .join("combined/native");
         files.push((
-            source.join(relative),
+            source.join(&relative),
             Arc::new(std::fs::read(native.join(relative)).unwrap()),
         ));
         config = String::from_utf8(config)
             .unwrap()
             .replace(
                 "</ChildObjects>",
-                "<ExchangePlan>CovDistributedInfoBase_true</ExchangePlan></ChildObjects>",
+                &format!("<ExchangePlan>{exchange}</ExchangePlan></ChildObjects>"),
             )
             .into_bytes();
         files[0].1 = Arc::new(config.clone());
@@ -1754,15 +1754,29 @@ fn sql_2342_refresh_accepts_only_the_service_inventory() {
 
 #[test]
 fn sql_2342_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
-    check_distributed_refresh(MssqlNativePlatformProfile::Platform8_3_27_2342, false);
+    check_node_refresh(MssqlNativePlatformProfile::Platform8_3_27_2342, false, true);
 }
 
 #[test]
 fn sql_1529_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
-    check_distributed_refresh(MssqlNativePlatformProfile::Platform8_5_1_1529, true);
+    check_node_refresh(MssqlNativePlatformProfile::Platform8_5_1_1529, true, true);
 }
 
-fn check_distributed_refresh(platform: MssqlNativePlatformProfile, modern: bool) {
+#[test]
+fn sql_1529_ordinary_node_refresh_proves_both_registration_relations_absent() {
+    check_node_refresh(MssqlNativePlatformProfile::Platform8_5_1_1529, true, false);
+}
+
+#[test]
+fn sql_2342_ordinary_node_refresh_proves_both_registration_relations_absent() {
+    check_node_refresh(
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        false,
+        false,
+    );
+}
+
+fn check_node_refresh(platform: MssqlNativePlatformProfile, modern: bool, distributed: bool) {
     use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
     let mut options = ConfigApplyOptions::new(
         "synthetic",
@@ -1771,7 +1785,12 @@ fn check_distributed_refresh(platform: MssqlNativePlatformProfile, modern: bool)
         &UnusedActivation,
     );
     options.dry_run = true;
-    let stage = stage_profile_with_objects(modern, false, false, None, false, true);
+    let plan_name = if distributed {
+        "CovDistributedInfoBase_true"
+    } else {
+        "CovTemplate"
+    };
+    let stage = stage_profile_with_objects(modern, false, false, None, false, Some(plan_name));
     let publication = crate::portable::plan_first_mssql_exchange(
         &stage,
         &BootstrapOptions {
@@ -1794,7 +1813,12 @@ fn check_distributed_refresh(platform: MssqlNativePlatformProfile, modern: bool)
     let start = sql.find("DELETE FROM dbo.Config WHERE").unwrap();
     let end = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
     for table in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
-        let held = format!("FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK)");
+        let held = if distributed {
+            format!("FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK)")
+        } else {
+            assert!(!sql.contains(&format!("FROM dbo.{table} WITH")));
+            format!("OBJECT_ID(N'dbo.{table}') IS NULL")
+        };
         assert!(sql[..start].contains(&held));
         assert!(sql[end..].contains(&held));
         for op in ["DELETE FROM", "UPDATE", "INSERT INTO"] {

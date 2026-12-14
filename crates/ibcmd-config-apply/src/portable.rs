@@ -12,7 +12,9 @@ mod report_main_schema;
 mod structural;
 mod template_omission;
 pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
-pub(crate) use change::{distributed_service_refresh, node_transition_required, registration_work};
+pub(crate) use change::{
+    ServiceRegistration, node_transition_required, registration_work, service_registration,
+};
 pub(crate) use check::validate_native_inventory_bindings;
 pub(crate) use check::{compare_held_descriptors, has_descriptor_changes, retained_role_rights};
 pub(crate) use eds_field::EdsPublication;
