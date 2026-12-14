@@ -16,7 +16,9 @@ the revision 19 command bar with its implicit button and the revision 21
 navigator when present. It checks the exact historical trailer before
 expanding default values. It retains the navigator in the validation view.
 The existing type resolver checks the standard field against the declared
-owner. Only the original stored bytes reach the publication plan.
+owner. The descriptor index gives the local generated type name, while
+XML uses a qualified name. The validator qualifies only local names before
+the shared owner lookup. Only the original bytes reach the publication plan.
 
 ## Reproduction
 

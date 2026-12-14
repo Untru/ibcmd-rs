@@ -145,7 +145,15 @@ fn attribute(
             else {
                 anyhow::bail!("historical form needs one typed owner");
             };
-            return Ok((id, section.to_owned(), Some(reference.to_owned())));
+            // The descriptor index stores the local generated type name.
+            // XML-derived references already carry a namespace. Preserve it
+            // so the owner resolver can reject foreign namespaces.
+            let owner = if reference.contains(':') {
+                reference.to_owned()
+            } else {
+                format!("cfg:{reference}")
+            };
+            return Ok((id, section.to_owned(), Some(owner)));
         }
         HistoricalForm::Table42 => {
             let types = fields(pattern)?;

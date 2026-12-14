@@ -20,7 +20,7 @@ fn load(version: &str, path: &str) -> String {
 fn check(text: &str) -> anyhow::Result<()> {
     let refs = BTreeMap::from([(
         "755fcf1d-ba3d-5d55-b66f-890051f29cdf".to_owned(),
-        "cfg:CatalogObject.Sample".to_owned(),
+        "CatalogObject.Sample".to_owned(),
     )]);
     FormBodyContainer::validate_retained(text, &refs)
 }
@@ -133,4 +133,24 @@ fn nested_event_and_command_counts_are_checked_before_projection() {
         }
     }
     assert!(failures.is_empty(), "accepted {failures:?}");
+}
+
+#[test]
+fn owner_binding_accepts_the_descriptor_spelling_and_the_xml_qname() {
+    let mut refs = BTreeMap::new();
+    let owner = "755fcf1d-ba3d-5d55-b66f-890051f29cdf";
+    for path in [INPUT, LABEL] {
+        let text = load("8.3.27.2214", path);
+        for (name, valid) in [
+            ("cfg:CatalogObject.Sample", true),
+            ("CatalogObject.Sample", true),
+            ("bad:CatalogObject.Sample", false),
+            ("CatalogObject.", false),
+            ("UnknownObject.Sample", false),
+        ] {
+            refs.insert(owner.to_owned(), name.to_owned());
+            let result = FormBodyContainer::validate_retained(&text, &refs);
+            assert_eq!(result.is_ok(), valid, "{name}: {result:?}");
+        }
+    }
 }
