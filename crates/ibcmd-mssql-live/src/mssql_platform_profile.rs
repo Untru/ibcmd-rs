@@ -2141,6 +2141,21 @@ esac
     }
 
     #[test]
+    fn sql_2342_initial_admission_is_bound_to_the_original_fingerprint() -> Result<()> {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+        profile.require_initial_config_apply_supported()?;
+        let declaration = profile.effective_profile()?;
+        require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
+        assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
+        assert!(profile.require_config_apply_supported().is_err());
+        assert!(profile.require_config_apply_dynamic_supported().is_err());
+        assert!(profile.require_main_write_supported().is_err());
+        assert!(profile.require_existing_catalog_apply_supported().is_err());
+        assert!(profile.require_portable_existing_module_supported().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn write_policy_comes_from_the_bundled_profile_declaration() {
         MssqlNativePlatformProfile::Platform8_3_27_2214
             .require_extension_write_supported()

@@ -764,3 +764,17 @@ order of each verified empty-content criterion on both supported profiles.
 - **GIVEN** a criterion requiring an unrepresented index or aliasing an existing metadata identity
 - **WHEN** a first application is planned
 - **THEN** the entire plan is rejected before publication
+
+### Requirement: Bind SQL Server first publication to the 8.3.27.2342 profile
+
+The exact 8.3.27.2342 SQL Server profile SHALL admit the initial bootstrap
+only with its own live IBVersion and configuration schema fingerprint.
+This admission SHALL NOT enable general, dynamic, or existing structural
+application. Reapplying an empty stage SHALL remain a read-only operation.
+
+#### Scenario: An uninitialized SQL Server configuration
+
+- **GIVEN** an exact 8.3.27.2342 target with a verified storage fingerprint
+- **WHEN** a complete configuration is staged and the active inventory is empty
+- **THEN** the same closed initial planner for the 8.3.27 storage family verifies all objects before publication
+- **AND** a nonempty active inventory cannot use this capability for replacement.
