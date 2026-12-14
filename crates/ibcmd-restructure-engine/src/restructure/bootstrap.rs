@@ -524,6 +524,8 @@ fn plan_with(
         identities.insert(wire_uuid(&section)?);
     }
     let mut owned_forms = owned_forms::InitialOwnedForms::default();
+    let mut physical_commands = command_groups::PhysicalCommands::default();
+    let mut has_commands = false;
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
@@ -577,9 +579,13 @@ fn plan_with(
             {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;
-                if let Some(forms) =
-                    layout.initial_members_and_forms(&tree, context.compat >= Compat(8, 3, 27))?
-                {
+                let modern = context.compat >= Compat(8, 3, 27);
+                let forms = if command_groups::physical_owner(kind) {
+                    layout.initial_reference_forms(&tree, modern)?
+                } else {
+                    layout.initial_members_and_forms(&tree, modern)?
+                };
+                if let Some(forms) = forms {
                     for id in &forms.ids {
                         ensure!(
                             identities.insert(wire_uuid(id)?),
@@ -615,6 +621,23 @@ fn plan_with(
                             attribute.uuid.clone(),
                         ));
                     }
+                }
+                let (_, commands) = ibcmd_restructure::descriptor::layout(kind)
+                    .context("missing reference descriptor layout")?
+                    .owner_commands(&tree)?;
+                if !commands.is_empty() {
+                    has_commands = true;
+                    let prefix = format!("{}.{}.", names.full_name, protocol::COMMAND_KIND);
+                    let before = declared.len();
+                    for (name, id) in &names.children {
+                        if name.starts_with(&prefix) {
+                            declared.push((name.clone(), wire_uuid(id)?.to_string()));
+                        }
+                    }
+                    ensure!(
+                        declared.len() - before == commands.len(),
+                        "command ownership census differs"
+                    );
                 }
                 let mut indexed = names.children.clone();
                 for (_, id) in &mut indexed {
@@ -785,6 +808,7 @@ fn plan_with(
         &staged_external_graphs,
         &context,
         &owned_forms,
+        has_commands.then_some(&mut physical_commands),
     )?;
     let existing_initial_rows = websocket_clients::records(
         &root_facts.children,
@@ -1078,6 +1102,7 @@ fn plan_with(
                     );
                     let mut members = Members::parse(&kind, &tree)?;
                     owned_forms.account_for_physical(&object, &mut members)?;
+                    physical_commands.account_for_physical(&kind, &object, &tree, &mut members)?;
                     ensure!(
                         members.others.is_empty(),
                         "nested assets are outside the ordinary first-configuration scope"
@@ -1090,6 +1115,18 @@ fn plan_with(
                         &uuid,
                     )?);
                     records.extend(owned_forms.records(&object, &mut classes)?);
+                    for command in physical_commands.commands(&object) {
+                        ensure!(
+                            kinds
+                                .insert(
+                                    command.header.uuid.clone(),
+                                    protocol::COMMAND_KIND.to_owned()
+                                )
+                                .is_none(),
+                            "physical command has a competing owner"
+                        );
+                    }
+                    records.extend(physical_commands.records(&object, &mut classes)?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -1274,6 +1311,11 @@ fn plan_with(
     let owned_commands: Vec<_> = information_registers
         .iter()
         .flat_map(|register| &register.commands)
+        .chain(
+            physical_objects
+                .iter()
+                .flat_map(|(_, facts, _)| physical_commands.commands(&facts.uuid)),
+        )
         .collect();
     let command_group_help = command_groups::add(
         &mut service,
@@ -1343,6 +1385,7 @@ fn plan_with(
             plain_owners: &plain_owners,
             common_forms: &common_forms,
             owned_forms: &owned_forms,
+            physical_commands: &physical_commands,
             owned_form_help: owned_forms.role_entries(
                 physical_objects
                     .iter()

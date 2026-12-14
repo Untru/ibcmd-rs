@@ -95,9 +95,46 @@ impl Layout {
         row: &Brace,
         modern: bool,
     ) -> Result<Option<InitialForms>> {
+        self.initial_children(row, modern, false)
+    }
+
+    /// Initial commands require a separate closed descriptor proof.
+    pub fn initial_reference_forms(
+        &self,
+        row: &Brace,
+        modern: bool,
+    ) -> Result<Option<InitialForms>> {
+        self.initial_children(row, modern, true)
+    }
+
+    /// Read only the single, counted inline command collection of a reference.
+    pub fn owner_commands<'a>(&self, row: &'a Brace) -> Result<(&'static str, &'a [Brace])> {
+        let mut commands = self
+            .initial_collections(row)?
+            .into_iter()
+            .filter(|(_, content, _)| {
+                matches!(content, Coll::Commands(super::CommandWrapper::Owner))
+            });
+        let (class, _, members) = commands
+            .next()
+            .context("owner schema has no Commands collection")?;
+        ensure!(
+            commands.next().is_none(),
+            "repeated owner Commands collection"
+        );
+        Ok((class, members))
+    }
+
+    fn initial_children(
+        &self,
+        row: &Brace,
+        modern: bool,
+        commands: bool,
+    ) -> Result<Option<InitialForms>> {
         let mut forms = None;
         for (class, content, items) in self.initial_collections(row)? {
             match content {
+                Coll::Commands(super::CommandWrapper::Owner) if commands => {}
                 Coll::Forms if !items.is_empty() => {
                     ensure!(forms.is_none(), "duplicate forms collection");
                     let mut ids = Vec::with_capacity(items.len());

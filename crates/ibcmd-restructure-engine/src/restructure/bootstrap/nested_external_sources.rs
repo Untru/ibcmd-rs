@@ -1441,6 +1441,7 @@ fn bind_retained_graph(
         &selected,
         &context,
         &Default::default(),
+        None,
     )?
     .remove(&owner)
     .and_then(|descriptor| descriptor.external_graph)

@@ -92,6 +92,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub plain_owners: &'a [super::nonpersistent::Owner],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
     pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
+    pub physical_commands: &'a super::command_groups::PhysicalCommands,
     pub owned_form_help: Vec<crate::restructure::caches::help_props::Entry>,
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
@@ -134,6 +135,7 @@ pub(super) fn build(
         plain_owners,
         common_forms,
         owned_forms,
+        physical_commands,
         owned_form_help,
         external_owners,
         external_graphs,
@@ -375,6 +377,12 @@ pub(super) fn build(
     let mut keyed = Vec::new();
     for mut item in created {
         owned_forms.account_for_physical(&item.uuid, &mut item.members)?;
+        physical_commands.account_for_physical(
+            &item.facts.kind,
+            &item.uuid,
+            &item.row,
+            &mut item.members,
+        )?;
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
         let collection = all
             .iter()

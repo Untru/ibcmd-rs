@@ -828,3 +828,16 @@ The bootstrap planner SHALL bind supported calculation registers to their verifi
 #### Scenario: Reject an incomplete or ambiguous calculation graph
 - **WHEN** a calculation register has no recorder or contains a duplicate generated type identity
 - **THEN** the planner SHALL refuse publication
+
+### Requirement: Bind inline catalog commands to their owners
+
+The initial publication planner SHALL verify the declared command class,
+count, identity, and stored representation of a Catalog command against
+the closed descriptor graph. It SHALL produce its registry record and
+command properties without changing the owning physical relation.
+
+#### Scenario: Catalog with an inline command
+
+- **WHEN** an inline command references a standard group and picture
+- **THEN** the command record is owned by the declaring catalog and its properties enter the command service
+- **AND** identity aliases, malformed collection counts, unknown fields, or unbound references prevent publication.

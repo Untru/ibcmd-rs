@@ -275,6 +275,7 @@ pub(super) fn verify(
     external_graphs: &BTreeMap<String, StagedGraph>,
     context: &ExportContext,
     owned_forms: &super::owned_forms::InitialOwnedForms,
+    physical_commands: Option<&mut command_groups::PhysicalCommands>,
 ) -> Result<HashMap<String, VerifiedDescriptor>> {
     let mut total = 0usize;
     let mut candidate_count = 0usize;
@@ -288,7 +289,7 @@ pub(super) fn verify(
                 .context("registry-only descriptor count is not representable")?;
         }
     }
-    if candidate_count == 0 && owned_forms.is_empty() {
+    if candidate_count == 0 && owned_forms.is_empty() && physical_commands.is_none() {
         return Ok(HashMap::new());
     }
     let anchor = PathBuf::from("ibcmd-closed-static-registry-descriptors");
@@ -299,6 +300,7 @@ pub(super) fn verify(
     );
     let mut files = Vec::new();
     let mut form_paths = BTreeMap::new();
+    let mut command_candidates = Vec::new();
     files.try_reserve_exact(
         total
             .checked_add(1)
@@ -365,6 +367,17 @@ pub(super) fn verify(
             let path = anchor.join(folder).join(format!("{}.xml", header.name));
             files.push((path.clone(), xml.clone()));
             owned_forms.append_sources(object, &path, &mut files, &mut form_paths);
+            if physical_commands.is_some()
+                && command_groups::physical_owner(kind)
+                && !ibcmd_restructure::descriptor::layout(kind)
+                    .context("no command owner layout")?
+                    .owner_commands(&tree)?
+                    .1
+                    .is_empty()
+            {
+                command_candidates.push((kind, object, tree, path, xml));
+                continue;
+            }
             if !admitted(kind) {
                 continue;
             }
@@ -555,6 +568,11 @@ pub(super) fn verify(
     let writer = descriptor_writer(context, shape, children);
     let compiler = DescriptorContext::with_closed_files(&anchor, writer, &files, shape)?;
     owned_forms.verify(&compiler, staged, context, &form_paths)?;
+    if let Some(commands) = physical_commands {
+        for (kind, owner, tree, path, xml) in command_candidates {
+            commands.bind(kind, owner, &tree, &xml, &path, &compiler)?;
+        }
+    }
     let role_inventory = candidates
         .iter()
         .any(|candidate| candidate.kind == RoleLayout::KIND)

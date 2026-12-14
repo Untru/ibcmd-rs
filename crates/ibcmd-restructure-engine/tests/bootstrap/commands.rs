@@ -315,3 +315,76 @@ fn initial_command_typed_values_and_auxiliary_guards() {
         assert!(plan(&bad, &options).is_err());
     }
 }
+
+pub(super) fn catalog_command(profile: BootstrapProfile) -> String {
+    let build = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1150",
+    };
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{build}/corpus-catalog-pictures/native/Catalogs/CovCatalogPictureTemplate.xml"
+    ));
+    let text = std::fs::read_to_string(sample).unwrap();
+    text.split_once("<ChildObjects>")
+        .unwrap()
+        .1
+        .split_once("</ChildObjects>")
+        .unwrap()
+        .0
+        .replace("ProbeCommand", "RenamedCommand")
+}
+
+#[test]
+fn catalog_inline_commands_have_no_physical_fields() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let build = |enabled| {
+            source_with_additions(
+                profile,
+                false,
+                Some(1),
+                false,
+                None,
+                SourceAdditions {
+                    catalog_command: enabled,
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let baseline = plan(&build(false), &opts).unwrap();
+        let input = build(true);
+        let prior = input.staged_rows.clone();
+        let planned = plan(&input, &opts).unwrap();
+        assert_eq!(input.staged_rows, prior);
+        assert_eq!(planned.schema.to_text(), baseline.schema.to_text());
+        assert_eq!(planned.names, baseline.names);
+        let old = caches(&baseline);
+        let new = caches(&planned);
+        for (name, data) in &new {
+            assert_eq!(
+                old[name] != *data,
+                matches!(name.as_str(), rows::REGISTRY | CACHE_E05C0074),
+                "{name}"
+            );
+        }
+        let registry = ibcmd_restructure_engine::si::parse(&new[rows::REGISTRY]).unwrap();
+        let owner = descriptor_names(&input, "Catalog").remove(0);
+        let id = "e407f492-c424-5390-aa3f-4ffb650c3809";
+        let command = registry.records.iter().find(|r| r.uuid == id).unwrap();
+        assert_eq!(command.parent, owner);
+        assert!(String::from_utf8_lossy(&new[CACHE_E05C0074]).contains(id));
+        let mut conflict = input.clone();
+        let before = String::from_utf8(inflate(&conflict.staged_rows[&owner]).unwrap()).unwrap();
+        let changed = before.replace(id, &owner);
+        assert_ne!(before, changed);
+        conflict
+            .staged_rows
+            .insert(owner, deflate(changed.as_bytes()).unwrap());
+        regenerate_versions(&mut conflict);
+        assert!(plan(&conflict, &opts).is_err());
+    }
+}
