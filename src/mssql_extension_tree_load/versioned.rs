@@ -48,41 +48,7 @@ fn versioned_active_role_update() -> Result<()> {
     ensure!(status.success(), "input generation failed");
     let base = work.0.join("base");
     let main = crate::extension::base_context::read(&base, version)?;
-    let compilation = crate::extension::build::patch_with_context(
-        &work.0.join("before"),
-        version,
-        Some(&base),
-        None,
-        None,
-        None,
-    )?;
-    // The installed CAS image stores the content entries without the CFE manifest.
-    let mut entries = Vec::new();
-    for patch in compilation.patch.into_entries() {
-        let (target, outcome) = patch.into_parts();
-        let key = target.key().as_str();
-        if key == "configinfo" {
-            continue;
-        }
-        let StoragePatchOutcome::Compiled(payload) = outcome else {
-            bail!("incomplete row {key}");
-        };
-        let bytes = payload.into_bytes();
-        let unpacked = crate::module_blob::inflate_raw(&bytes)?;
-        entries.push(StorageEntry::new(
-            StorageName::new(key)?,
-            target.key().clone(),
-            target.multipart(),
-            OpaqueStorageMetadata::empty(),
-            StoragePayloads::new(bytes, unpacked)?,
-            CompressionKind::raw_deflate(),
-            StorageOrigin::new(
-                StorageProfileId::parse("mssql-extension-8.3.27")?,
-                StorageProvenance::new("generated extension baseline")?,
-            ),
-        )?);
-    }
-    let active = StorageImage::new(entries)?;
+    let active = active_image(&work.0.join("before"), version, &base)?;
     let export = work.0.join("active");
     let provider = || {
         let context = main.clone();
@@ -117,5 +83,158 @@ fn versioned_active_role_update() -> Result<()> {
             edit.changed_files
         );
     }
+    Ok(())
+}
+
+fn active_image(
+    before: &Path,
+    version: InfobaseConfigSourceVersion,
+    base: &Path,
+) -> Result<StorageImage> {
+    let compilation =
+        crate::extension::build::patch_with_context(before, version, Some(base), None, None, None)?;
+    // The installed CAS image stores the content entries without the CFE manifest.
+    let mut entries = Vec::new();
+    for patch in compilation.patch.into_entries() {
+        let (target, outcome) = patch.into_parts();
+        let key = target.key().as_str();
+        if key == "configinfo" {
+            continue;
+        }
+        let StoragePatchOutcome::Compiled(payload) = outcome else {
+            bail!("incomplete row {key}");
+        };
+        let bytes = payload.into_bytes();
+        let unpacked = crate::module_blob::inflate_raw(&bytes)?;
+        entries.push(StorageEntry::new(
+            StorageName::new(key)?,
+            target.key().clone(),
+            target.multipart(),
+            OpaqueStorageMetadata::empty(),
+            StoragePayloads::new(bytes, unpacked)?,
+            CompressionKind::raw_deflate(),
+            StorageOrigin::new(
+                StorageProfileId::parse("mssql-extension-8.3.27")?,
+                StorageProvenance::new("generated extension baseline")?,
+            ),
+        )?);
+    }
+    Ok(StorageImage::new(entries)?)
+}
+
+#[test]
+fn sparse_adopted_register_on_active_content_rows() -> Result<()> {
+    const CHILD: &str = "IBCMD_RS_SPARSE_REGISTER_TEST_PLATFORM";
+    let Ok(platform) = std::env::var(CHILD) else {
+        for platform in ["8.3.27.2214", "8.5.1.1150"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mssql_extension_tree_load::versioned::sparse_adopted_register_on_active_content_rows",
+                    "--nocapture",
+                ])
+                .env(CHILD, platform)
+                .output()?;
+            ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{platform}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    };
+    let (version, dialect) = match platform.as_str() {
+        "8.3.27.2214" => (InfobaseConfigSourceVersion::V2_20, "2.20"),
+        "8.5.1.1150" => (InfobaseConfigSourceVersion::V2_21, "2.21"),
+        _ => bail!("unexpected platform"),
+    };
+    let work = Scratch::new("sparse-register");
+    let status = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-B", "-c", r#"
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/fixtures/1c-fixtures/tools/coverage")
+import report_trials as trials
+root = Path(sys.argv[1])
+runtime = sys.argv[2].rsplit(".", 1)[0].encode()
+if runtime == b"8.5.1":
+    trials.DONOR = trials.DONOR.parent / sys.argv[2]
+cases = dict(trials.extension_cases())
+for folder, tree in [("base", trials.register_base()), ("before", cases["control-extension"]), ("after", cases["1116-sparse"])]:
+    for name, data in tree.items():
+        if name == "DT-INF/PROJECT.PMF":
+            data = data.replace(b"8.3.27", runtime)
+        if folder == "after" and name == trials.CONFIG:
+            data = data.replace(b"<version>1.0.0.2</version>", b"<version>1.0.0.3</version>")
+        path = root / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+"#])
+        .arg(&work.0).arg(&platform).status()?;
+    ensure!(status.success(), "input generation failed");
+    let convert = |folder: &str| {
+        ibcmd_edt::read_directory_project(work.0.join(folder))?.edt_to_xml(
+            &ibcmd_edt::ConversionOptions {
+                edt_version: "2026.1".into(),
+                xml_dialect: dialect.into(),
+                runtime_version: None,
+            },
+        )
+    };
+    let before = convert("before")?;
+    let after = convert("after")?;
+    let base = work.0.join("base");
+    let main = crate::extension::base_context::read(&base, version)?;
+    let active = active_image(before.stage_root(), version, &base)?;
+    let provider = || {
+        let context = main.clone();
+        std::sync::Arc::new(move || Some(context.clone()))
+            as crate::mssql_dump::extension::BaseIndexProvider
+    };
+    let input = after.stage_root();
+    let register = "InformationRegisters/ProbeSparseHistory.xml";
+    assert!(!std::fs::read_to_string(input.join(register))?.contains("GeneratedType"));
+    let export = work.0.join("active");
+    let report = crate::mssql_dump::extension::export_extension_image_to_source(
+        &active,
+        &export,
+        version,
+        Some(provider()),
+    )?;
+    let edit = compile_tree_edit_from_export(
+        input,
+        &active,
+        &[],
+        &export,
+        keys_by_output(&report),
+        Some(&main),
+        |image, expected| {
+            verify_export(image, expected, version, Some(provider()), Some(&main))?;
+            let back = work.0.join("updated");
+            let report = crate::mssql_dump::extension::export_extension_image_to_source(
+                image,
+                &back,
+                version,
+                Some(provider()),
+            )?;
+            let descriptor = std::fs::read_to_string(back.join(register))?;
+            assert_eq!(descriptor.matches("<xr:GeneratedType ").count(), 7);
+            let repeat = compile_tree_edit_from_export(
+                input,
+                image,
+                &[],
+                &back,
+                keys_by_output(&report),
+                Some(&main),
+                |_, _| bail!("unchanged sparse input must not stage another image"),
+            )?;
+            ensure!(repeat.is_none(), "repeat proposed a new image");
+            Ok(())
+        },
+    )?
+    .context("empty edit")?;
+    assert!(edit.changed_files.iter().any(|path| path == register));
     Ok(())
 }
