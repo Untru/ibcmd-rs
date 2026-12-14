@@ -1685,9 +1685,15 @@ fn sql_2342_refresh_accepts_only_the_service_inventory() {
     options.dry_run = true;
     let ordinary = crate::portable::plan_first(
         &stage_profile(false),
-        &BootstrapOptions { profile: BootstrapProfile::Platform83, ..Default::default() },
+        &BootstrapOptions {
+            profile: BootstrapProfile::Platform83,
+            ..Default::default()
+        },
         &StoredTimestamp::SqlServer(CLOCK.into()),
-    ).unwrap().output().clone();
+    )
+    .unwrap()
+    .output()
+    .clone();
     let source = service_refresh(ordinary);
     let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
     let script = plan.script.as_deref().unwrap();
@@ -1698,10 +1704,20 @@ fn sql_2342_refresh_accepts_only_the_service_inventory() {
     assert!(!script.contains("UPDATE dbo.SchemaStorage SET"));
     assert!(!script.contains("INSERT INTO dbo.Params ("));
     let mut extra = source.clone();
-    let descriptor = extra.active.iter().find(|r| Uuid::parse_str(&r.name).is_ok()).unwrap().clone();
+    let descriptor = extra
+        .active
+        .iter()
+        .find(|r| Uuid::parse_str(&r.name).is_ok())
+        .unwrap()
+        .clone();
     extra.staged.push(descriptor);
     assert!(plan_with_gate(&mock(extra), &options, &NeverGate).is_err());
     let mut invalid = source;
-    invalid.staged.iter_mut().find(|r| r.name=="version").unwrap().attributes = 1;
+    invalid
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "version")
+        .unwrap()
+        .attributes = 1;
     assert!(plan_with_gate(&mock(invalid), &options, &NeverGate).is_err());
 }

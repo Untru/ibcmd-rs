@@ -79,9 +79,9 @@ pub(super) fn admitted_portable_stage(
     profile.require_portable_existing_module_supported().is_ok()
         || (profile.require_service_refresh_supported().is_ok()
             && staged.len() == required.len()
-            && required.iter().all(|name| {
-                staged.iter().any(|row| row.name == *name && row.part == 0)
-            }))
+            && required
+                .iter()
+                .all(|name| staged.iter().any(|row| row.name == *name && row.part == 0)))
 }
 
 pub(super) fn plan_existing_module(
@@ -311,7 +311,10 @@ fn plan_portable(
             if mode == Mode::ExistingModule
                 && (options.platform_profile
                     == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529
-                    || options.platform_profile.require_service_refresh_supported().is_ok())
+                    || options
+                        .platform_profile
+                        .require_service_refresh_supported()
+                        .is_ok())
             {
                 context = context.with_mssql_service_refresh();
             }
