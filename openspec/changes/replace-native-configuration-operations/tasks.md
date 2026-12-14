@@ -428,3 +428,6 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7-plain-owners (#817). Exercise plain Report and DataProcessor
   publication and rejection controls on both profiles and check fixture
   imports and exports against the existing references.
+
+- [ ] 7-service-owners (#1103). Verify the closed service descriptors,
+  their rejection cases and the initial XML and CF cycles on each backend.

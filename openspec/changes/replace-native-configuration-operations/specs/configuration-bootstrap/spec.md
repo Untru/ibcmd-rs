@@ -666,3 +666,21 @@ journal types, and produce the corresponding relation and service rows.
 - **GIVEN** an empty registration, duplicate document, unrepresented column or form
 - **WHEN** the journal is planned
 - **THEN** the entire plan is rejected before publication
+
+### Requirement: Initial service descriptors without runtime state
+
+The first publication SHALL preserve a closed HTTPService, WebService,
+XDTOPackage or SessionParameter as a registry owner on both supported
+profiles when its complete descriptor is reproducible and no separately
+stored asset or child is declared.
+
+#### Scenario: A session parameter and service definitions
+
+- **GIVEN** a configuration with these descriptors and an otherwise identical control
+- **WHEN** the initial planner validates and publishes them
+- **THEN** their registry records SHALL follow the root collections and the remaining service payloads, schema and DBNames SHALL match the control.
+
+#### Scenario: The descriptor has an extra body or an unrepresented child
+
+- **WHEN** the initial planner checks the closed inventory
+- **THEN** it SHALL fail before producing a publication plan.

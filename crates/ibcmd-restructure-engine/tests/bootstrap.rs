@@ -66,6 +66,8 @@ mod owned_forms;
 mod owner_members;
 #[path = "bootstrap/roles.rs"]
 mod roles;
+#[path = "bootstrap/services.rs"]
+mod services;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
 #[path = "bootstrap/subscriptions.rs"]
@@ -235,6 +237,7 @@ struct SourceAdditions {
     characteristic_charts: Option<characteristic_charts::Mode>,
     calculation_charts: Option<calculation_charts::Mode>,
     account_charts: Option<account_charts::Mode>,
+    services: &'static [services::Service],
     styles: bool,
     static_registry: bool,
     enums: bool,
@@ -596,6 +599,16 @@ fn source_with_additions(
             &source,
             version,
             additions.external_sources,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if !additions.services.is_empty() {
+        services::append(
+            additions.services,
+            &source,
+            version,
             &mut configuration,
             &mut files,
         );

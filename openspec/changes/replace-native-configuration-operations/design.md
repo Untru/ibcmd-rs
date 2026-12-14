@@ -269,3 +269,12 @@ The initial graph has all root owners for ordering explanations, including
 catalogs and documents. Incremental edits retain their existing refusal.
 The historical measurements include additional families and layouts
 outside this change. They are not a new replay of this implementation.
+
+### Initial service descriptors (#1103)
+
+The [measured registry cohort](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-registry-only-families.md)
+isolates the effect of descriptor-only service declarations. HTTPService,
+WebService, SessionParameter and XDTOPackage use the existing static owner
+path. It reconstructs the complete descriptor against the staged root and
+rejects children, generated types and auxiliary bodies. Data separation
+still requires a separate physical lifecycle and fails before publication.
