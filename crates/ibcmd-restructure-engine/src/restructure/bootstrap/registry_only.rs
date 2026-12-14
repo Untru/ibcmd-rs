@@ -69,6 +69,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         || kind == StyleLayout::KIND
         || kind == super::scheduled_jobs::KIND
         || super::nonpersistent::admitted(kind)
+        || kind == super::account_charts::KIND
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
@@ -97,6 +98,7 @@ pub(super) struct VerifiedDescriptor {
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
     pub accumulation_register: Option<AccumulationRegister>,
+    pub account_chart: Option<super::account_charts::AccountChart>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
@@ -430,7 +432,10 @@ pub(super) fn verify(
                     "{kind} has unrepresented child or type definition"
                 );
                 None
-            } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
+            } else if kind == information_registers::KIND
+                || kind == accumulation_registers::KIND
+                || kind == super::account_charts::KIND
+            {
                 register_names = Some(identities);
                 None
             } else {
@@ -590,6 +595,7 @@ pub(super) fn verify(
         };
         let mut information_register = None;
         let mut accumulation_register = None;
+        let mut account_chart = None;
         if let Some(names) = candidate.register_names {
             if candidate.kind == information_registers::KIND {
                 information_register = Some(information_registers::decode(
@@ -605,6 +611,13 @@ pub(super) fn verify(
                     candidate.header.clone(),
                     names,
                     &compiler,
+                )?);
+            } else if candidate.kind == super::account_charts::KIND {
+                account_chart = Some(super::account_charts::decode(
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    &candidate.tree,
+                    names,
                 )?);
             } else {
                 anyhow::bail!("unclassified register descriptor");
@@ -655,6 +668,7 @@ pub(super) fn verify(
                         functional_option,
                         information_register,
                         accumulation_register,
+                        account_chart,
                         command_group,
                         common_command,
                         common_form,

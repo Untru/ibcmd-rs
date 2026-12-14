@@ -604,3 +604,19 @@ source writer or the XML dialect selected for the target.
 - **WHEN** the initial planner validates the form
 - **THEN** it SHALL refuse before publication even if the export reader can
   still emit XML.
+
+### Requirement: Publish measured account charts
+
+On first application the planner SHALL validate the complete staged
+ChartOfAccounts descriptor and its generated identities before publishing
+the account relation, registry, type information and service rows.
+
+#### Scenario: Account charts without extra dimensions
+- **GIVEN** a measured chart on either supported profile with optional order and supported shared fields
+- **WHEN** a first application is planned
+- **THEN** the plan contains the typed Acc table, its indexes and generated services, with the measured shared counter reservation after Consts
+
+#### Scenario: Unrepresented chart effects
+- **GIVEN** a chart with unrepresented children, extra dimensions, history, unsupported lengths or a generated identity collision
+- **WHEN** a first application is planned
+- **THEN** planning fails before any publication

@@ -434,6 +434,9 @@ impl IndexEntry {
     }
 }
 
+mod account_chart;
+pub use account_chart::account_chart_entry;
+pub use ibcmd_schema::account_chart as account_chart_layout;
 mod accumulation;
 mod information_register;
 pub use accumulation::{

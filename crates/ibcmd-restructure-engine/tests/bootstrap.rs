@@ -10,6 +10,8 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/account_charts.rs"]
+mod account_charts;
 #[path = "../../../tests/support/accumulation_register_source.rs"]
 mod accumulation_register_source;
 #[path = "bootstrap/accumulation_registers.rs"]
@@ -221,6 +223,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    account_charts: Option<account_charts::Mode>,
     styles: bool,
     static_registry: bool,
     enums: bool,
@@ -603,6 +606,10 @@ fn source_with_additions(
     }
     if let Some(sources) = additions.subscription {
         subscriptions::append(profile, &source, sources, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.account_charts {
+        account_charts::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

@@ -19818,6 +19818,7 @@ pub mod websocket_client;
 /// Native collection envelopes preserve absence independently of item count.
 pub mod optional_metadata_collection;
 
+pub mod account_chart;
 pub mod accumulation_register;
 pub mod dcs_picture_values;
 pub mod information_register;

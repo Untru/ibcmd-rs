@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod account_charts;
 mod accumulation_registers;
 mod additional_indexes;
 mod command_groups;
@@ -755,6 +756,7 @@ fn plan_with(
     let mut exchange_plan = None;
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
+    let mut account_charts = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
     let mut plain_owners = Vec::new();
@@ -896,6 +898,15 @@ fn plan_with(
                         records.extend(register.records(&mut classes, &uuid)?);
                         accumulation_registers.try_reserve(1)?;
                         accumulation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(chart) = verified.account_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "account chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        account_charts.push(chart);
                         continue;
                     }
                     verified.header
@@ -1177,6 +1188,7 @@ fn plan_with(
             configuration_uuid: &uuid,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            account_charts: &account_charts,
             plain_owners: &plain_owners,
             common_forms: &common_forms,
             owned_forms: &owned_forms,

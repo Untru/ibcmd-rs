@@ -30,6 +30,7 @@ use crate::restructure::xdto::render_xml_row;
 use ibcmd_1c_text::escape_xml_text;
 use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
 use ibcmd_restructure::descriptor::LineNumberLength;
+use ibcmd_restructure::schema::account_chart_layout as account_layout;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n";
 const SUFFIX: &str = "\r\n}\r\n}";
@@ -689,6 +690,7 @@ pub enum Family {
     Catalog,
     Document,
     ExchangePlan,
+    AccountChart,
 }
 
 impl Family {
@@ -697,6 +699,7 @@ impl Family {
             Family::Catalog => "CatalogRef",
             Family::Document => "DocumentRef",
             Family::ExchangePlan => "ExchangePlanRef",
+            Family::AccountChart => account_layout::REFERENCE_XDTO,
         }
     }
 
@@ -705,6 +708,7 @@ impl Family {
             Family::Catalog => "CatalogObject",
             Family::Document => "DocumentObject",
             Family::ExchangePlan => "ExchangePlanObject",
+            Family::AccountChart => account_layout::OBJECT_XDTO,
         }
     }
 
@@ -713,8 +717,26 @@ impl Family {
             Family::Catalog => "CatalogTabularSectionRow",
             Family::Document => "DocumentTabularSectionRow",
             Family::ExchangePlan => "ExchangePlanTabularSectionRow",
+            Family::AccountChart => account_layout::SECTION_ROW_XDTO,
         }
     }
+}
+
+pub fn account_chart_standard_properties(name: &str, ordered: bool) -> Vec<String> {
+    use account_layout::XdtoKind;
+    let reference_type = format!("{}.{name}", account_layout::REFERENCE_XDTO);
+    account_layout::STANDARD_XDTO_PROPERTIES
+        .iter()
+        .filter(|property| ordered || !property.ordered_only)
+        .map(|property| match property.kind {
+            XdtoKind::Boolean => primitive_property(property.name, "xs:boolean", property.optional),
+            XdtoKind::String => primitive_property(property.name, "xs:string", property.optional),
+            XdtoKind::OwnReference => {
+                reference_property(property.name, &reference_type, property.optional)
+            }
+            XdtoKind::AccountType => ibcmd_restructure::service_cache::account_type_xdto_property(),
+        })
+        .collect()
 }
 
 /// The property line of a tabular section in its owner's object type.

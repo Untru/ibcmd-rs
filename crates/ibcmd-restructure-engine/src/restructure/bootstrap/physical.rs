@@ -79,6 +79,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub configuration_uuid: &'a str,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
+    pub account_charts: &'a [super::account_charts::AccountChart],
     pub plain_owners: &'a [super::nonpersistent::Owner],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
     pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
@@ -110,6 +111,7 @@ pub(super) fn build(
         configuration_uuid,
         information_registers,
         accumulation_registers,
+        account_charts,
         command_group_help,
         plain_owners,
         common_forms,
@@ -164,7 +166,8 @@ pub(super) fn build(
                             .any(|owner| owner.header.uuid == *id)
                         || accumulation_registers
                             .iter()
-                            .any(|owner| owner.header.uuid == *id)),
+                            .any(|owner| owner.header.uuid == *id)
+                        || account_charts.iter().any(|chart| chart.facts.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
         ensure!(
@@ -172,12 +175,16 @@ pub(super) fn build(
             "unknown common attribute indexing"
         );
     }
+    for chart in account_charts {
+        chart.bind(&common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plan.is_none()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
+        && account_charts.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -341,7 +348,10 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || accumulation_registers
                     .iter()
-                    .any(|owner| attribute.applies_to(&owner.header.uuid));
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || account_charts
+                    .iter()
+                    .any(|chart| attribute.applies_to(&chart.facts.uuid));
             let document_index = attribute.indexing != 0
                 && created.iter().any(|owner| {
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
@@ -378,6 +388,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
         .and_then(|count| count.checked_add(accumulation_allocations))
+        .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(external_allocations))
@@ -403,6 +414,9 @@ pub(super) fn build(
             "unmeasured common attribute on initial empty ExchangePlan"
         );
         running.allocate(&exchange.facts.uuid, exchange_plan::TABLE_KIND)?;
+    }
+    for chart in account_charts {
+        chart.allocate_main(&mut running)?;
     }
     for item in &created {
         running.allocate(&item.uuid, item.kind.table_kind())?;
@@ -451,6 +465,9 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::allocate_parameters(&mut running)?;
     }
+    for chart in account_charts {
+        allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
+    }
     for item in constants {
         running.allocate(&item.uuid, CONSTANT_TABLE_KIND)?;
         running.allocate(&item.uuid, CONSTANT_VALUE_KIND)?;
@@ -476,6 +493,11 @@ pub(super) fn build(
     // even with an empty Constants collection (four independent native probes).
     allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+    // Account charts also reserve a number after Consts, without a DBNames entry.
+    for chart in account_charts {
+        running.reserve();
+        chart.append_names(&running.names_after, &mut table_names)?;
+    }
     let exchange_number = exchange_plan
         .map(|(exchange, _)| {
             running
@@ -591,6 +613,15 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
+    for chart in account_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     let mut initial_rows = Vec::new();
     for enumeration in enumerations {
         let number = running
@@ -667,6 +698,17 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&table_names).with_defined_types(&context.refs);
+    for chart in account_charts {
+        xdto.push(chart.xdto(&context.common, &refs)?);
+    }
+    super::account_charts::append_caches(
+        account_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
     let mut exchange_section = None;
     let mut exchange_help = None;
     if let Some((exchange, _)) = exchange_plan {
