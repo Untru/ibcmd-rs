@@ -1932,6 +1932,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conversion_preserves_inline_table_and_data_path() {
+        let input = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+            <ChildItems>
+                <Table name="Probe" id="1"><DataPath>Rows</DataPath><ContextMenu name="Menu" id="2"/>
+                </Table>
+            </ChildItems>
+        </Form>"#;
+        let (xml, _) = down_convert_xml_2_21_form_as(input, None, None, FormLayout::V8_5_1).unwrap();
+        crate::validate_form_xml_document(xml.as_bytes()).unwrap();
+        assert!(xml.contains("<DataPath>Rows</DataPath>"), "{xml}");
+    }
+
+    #[test]
     fn page_preserves_horizontal_defaults_and_explicit_hidden_title() {
         let input = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
             <ChildItems><Pages name="Tabs" id="1"><ChildItems><Page name="Details" id="2">

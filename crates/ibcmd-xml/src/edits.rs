@@ -41,7 +41,14 @@ pub struct XmlEditElement {
 }
 
 fn line_start_of(xml: &str, offset: usize) -> usize {
-    xml[..offset].rfind('\n').map_or(0, |newline| newline + 1)
+    // Only indentation belongs to the edit. Inline siblings and ancestors
+    // may share this line, including when the parent closes on it.
+    let prefix = xml[..offset].trim_end_matches([' ', '\t']);
+    if prefix.is_empty() || prefix.ends_with('\n') {
+        prefix.len()
+    } else {
+        offset
+    }
 }
 
 fn after_line_end(xml: &str, offset: usize) -> usize {
@@ -403,6 +410,18 @@ impl<'a> XmlEdits<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_preserve_inline_table_and_siblings() {
+        let xml = "<Form><Table><DataPath>Rows</DataPath><ContextMenu/></Table></Form>";
+        let mut edits = XmlEdits::new(xml).unwrap();
+        edits.remove(2);
+        edits.replace(3, "<ContextMenu id=\"2\"/>");
+        assert_eq!(
+            edits.finish().unwrap(),
+            "<Form><Table><ContextMenu id=\"2\"/></Table></Form>"
+        );
+    }
 
     #[test]
     fn replaces_and_removes_elements_preserving_formatting() {
