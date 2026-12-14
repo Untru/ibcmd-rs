@@ -290,3 +290,10 @@ and [bot queues](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b25
 follow root order within each family. Both use the same numbered system
 relation layout. The table phase follows catalog and document members.
 The manager index uses the independent hash iteration order.
+
+The configuration module group owns the client interface row. The
+[stored interface reader](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/crates/ibcmd-compiler-families/src/compiler/bodies/interface_assets/read.rs)
+checks the entire nested layout. The shared panel vocabulary additionally
+distinguishes standard definitions from custom ones, because the exporter
+omits unknown definitions claiming standard status. Publication retains
+the original bytes.

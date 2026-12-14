@@ -297,6 +297,100 @@ fn service_managers_publish_only_the_declared_type_slot() {
 }
 
 #[test]
+fn client_application_layout_is_validated_and_retained() {
+    use ibcmd_compiler_families::compiler::{
+        bodies::interface_assets::{
+            ClientApplicationInterfaceModel, ClientApplicationNode as Node,
+            ClientApplicationPanelDef, client_application_interface_plaintext,
+        },
+        families::assets::{SourceAssetRegistry, SourceAssetRole},
+    };
+    let panel = Uuid::from_u128(42).to_string().parse().unwrap();
+    let standard = ibcmd_format_schema::command_interface::CLIENT_APPLICATION_STANDARD_PANEL_DEFS
+        [0]
+    .parse()
+    .unwrap();
+    let model = ClientApplicationInterfaceModel {
+        top: vec![Node::Group {
+            id: Uuid::from_u128(43).to_string().parse().unwrap(),
+            children: vec![Node::Panel {
+                id: Uuid::from_u128(44).to_string().parse().unwrap(),
+                uuid: panel,
+                height: 1,
+            }],
+        }],
+        bottom: vec![],
+        left: vec![Node::Panel {
+            id: Uuid::from_u128(45).to_string().parse().unwrap(),
+            uuid: standard,
+            height: 0,
+        }],
+        panel_defs: vec![
+            ClientApplicationPanelDef {
+                id: panel,
+                standard: false,
+                representation: None,
+            },
+            ClientApplicationPanelDef {
+                id: standard,
+                standard: true,
+                representation: Some("4"),
+            },
+        ],
+    };
+    let plain = client_application_interface_plaintext(&model).unwrap();
+    let mut unknown = model.clone();
+    unknown.panel_defs[1].id = Uuid::from_u128(46).to_string().parse().unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = profile_input(profile);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let id = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+            &input.staged_rows["root"],
+        )
+        .unwrap();
+        let root =
+            ibcmd_restructure::brace::parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap())
+                .unwrap();
+        let group = root::export::configuration_service_facts(&root)
+            .unwrap()
+            .module_group_uuid;
+        let suffix = SourceAssetRegistry
+            .route("Configuration", SourceAssetRole::ClientApplicationInterface)
+            .unwrap()
+            .suffix();
+        let name = format!("{group}{suffix}");
+        let stored = deflate(&plain).unwrap();
+        input.staged_rows.insert(name.clone(), stored.clone());
+        regenerate_versions(&mut input);
+        let result = plan(&input, &opts).unwrap();
+        assert!(result.asset_rows.contains(&name));
+        assert_eq!(input.staged_rows[&name], stored);
+        for invalid in [
+            plain[..plain.len() - 1].to_vec(),
+            [plain.as_slice(), b"{0}"].concat(),
+            client_application_interface_plaintext(&unknown).unwrap(),
+        ] {
+            let mut corrupt = input.clone();
+            corrupt
+                .staged_rows
+                .insert(name.clone(), deflate(&invalid).unwrap());
+            let error = plan(&corrupt, &opts).expect_err("accepted lossy client interface");
+            assert!(
+                format!("{error:#}").contains("client interface"),
+                "{error:#}"
+            );
+        }
+        input.staged_rows.remove(&name);
+        input.staged_rows.insert(format!("{id}{suffix}"), stored);
+        regenerate_versions(&mut input);
+        assert!(plan(&input, &opts).is_err());
+    }
+}
+
+#[test]
 fn closed_services_change_only_the_registry() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let opts = BootstrapOptions {

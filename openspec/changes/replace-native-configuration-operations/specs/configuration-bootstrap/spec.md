@@ -717,3 +717,18 @@ Bot, independently of its predefined flag.
 
 - **WHEN** a descriptor declares channels, an external address or an auxiliary body
 - **THEN** initial application SHALL refuse before publishing anything.
+
+### Requirement: Retain the validated client application interface
+
+The initial planner SHALL check the complete ClientApplicationInterface
+asset using the configuration module group and the stored panel grammar.
+
+#### Scenario: Nested groups and panel definitions
+
+- **WHEN** the stored layout has the measured areas, group and panel records, panel definitions and terminator
+- **THEN** the plan SHALL retain the original compressed row for publication.
+
+#### Scenario: A layout would lose a panel
+
+- **WHEN** the role has a foreign owner, the data is truncated or has a suffix, or an unknown panel claims to be standard
+- **THEN** the plan SHALL fail before publication.

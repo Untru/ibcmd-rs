@@ -1126,6 +1126,17 @@ fn plan_with(
                 asset_rows.push(name.clone());
                 continue;
             }
+            if route.role() == SourceAssetRole::ClientApplicationInterface {
+                ensure!(
+                    owner == root_facts.module_group_uuid,
+                    "client interface has a foreign owner"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                ibcmd_compiler_families::compiler::bodies::interface_assets::parse_client_application_interface_plaintext(&plain)
+                    .with_context(|| format!("invalid client interface {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == protocol::FORM_KIND {
                 // Every declared descriptor and required body passed the closed
                 // graph verifier. Only the measured body route can be retained.
