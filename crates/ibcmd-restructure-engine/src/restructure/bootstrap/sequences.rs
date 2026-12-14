@@ -152,10 +152,13 @@ pub(super) fn decode(
     let mut unique_names = BTreeSet::new();
     if let Some(children) = object.child("ChildObjects") {
         ensure!(
-            children.children.iter().all(|c| c.name == "Dimension"),
+            children
+                .children
+                .iter()
+                .all(|c| c.name == l::DIMENSION_KIND),
             "unrepresented Sequence child collection"
         );
-        for dimension in children.children_named("Dimension") {
+        for dimension in children.children_named(l::DIMENSION_KIND) {
             let props = dimension
                 .child("Properties")
                 .context("Sequence dimension properties")?;

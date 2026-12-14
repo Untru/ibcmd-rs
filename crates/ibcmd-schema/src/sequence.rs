@@ -1,5 +1,6 @@
 //! Initial Sequence physical and service layouts supported by both profiles.
 pub const KIND: &str = "Sequence";
+pub const DIMENSION_KIND: &str = "Dimension";
 pub const CLASS: &str = "bc587f20-35d9-11d6-a3c7-0050bae0a776";
 pub const DIMENSION_CLASS: &str = "437488c0-35e2-11d6-a3c7-0050bae0a776";
 pub const TABLE_KIND: &str = "Seq";
