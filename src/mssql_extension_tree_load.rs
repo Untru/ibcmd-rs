@@ -170,9 +170,10 @@ fn compile_tree_edit_from_export(
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
     let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
-    let main = context.map(|(main, version)| {
-        full_diff.omit_restored_register_types(base_export, input_dir, main, version);
-        main
+    let compile_context = context.map(|(main, version)| {
+        let mut ctx = crate::load::ExtensionCompileContext::new(main);
+        full_diff.omit_restored_register_types(base_export, input_dir, &mut ctx, version);
+        ctx
     });
     let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
     add_side_file_keys(
@@ -246,7 +247,7 @@ fn compile_tree_edit_from_export(
         base_rows,
         &compile_diff,
         &keys,
-        main,
+        compile_context,
     )
     .map_err(|error| {
         let text = error.to_string();

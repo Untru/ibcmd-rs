@@ -151,6 +151,9 @@ runtime = sys.argv[2].rsplit(".", 1)[0].encode()
 if runtime == b"8.5.1":
     trials.DONOR = trials.DONOR.parent / sys.argv[2]
 cases = dict(trials.extension_cases())
+key = next(k for k in cases["1116-sparse"] if k.endswith("ProbeSparseHistory.mdo"))
+cases["1116-sparse"] = trials.child(cases["1116-sparse"], key, "InformationRegister",
+    '<forms uuid="d1000000-0000-4000-8000-000000000109"><name>PurposeProbe</name></forms>')
 for folder, tree in [("base", trials.register_base()), ("before", cases["control-extension"]), ("after", cases["1116-sparse"])]:
     for name, data in tree.items():
         if name == "DT-INF/PROJECT.PMF":
@@ -175,6 +178,33 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
             let before = convert("before")?;
             let after = convert("after")?;
             let base = work.0.join("base");
+            // The same update also binds an existing form to the newly adopted register.
+            let donor = Path::new("tests/fixtures/1c-fixtures/coverage")
+                .join(platform)
+                .join("extensions/restructuring/input/baseline");
+            let form_path = "CommonForms/Cov_ActivationForm/Ext/Form.xml";
+            for (root, updated) in [(before.stage_root(), false), (after.stage_root(), true)] {
+                let config = root.join("Configuration.xml");
+                let xml = std::fs::read_to_string(&config)?;
+                let xml = xml.replace(
+                    "</Language>",
+                    "</Language>\r\n\t\t\t<CommonForm>Cov_ActivationForm</CommonForm>",
+                );
+                std::fs::write(config, xml)?;
+                std::fs::create_dir_all(root.join("CommonForms/Cov_ActivationForm/Ext"))?;
+                let descriptor = "CommonForms/Cov_ActivationForm.xml";
+                std::fs::copy(donor.join(descriptor), root.join(descriptor))?;
+                let mut body = std::fs::read_to_string(donor.join(form_path))?;
+                if updated {
+                    assert!(body.contains("<Attributes/>"));
+                    body = body.replace("<Attributes/>", concat!(
+                        "<Attributes>\r\n\t\t<Attribute name=\"Rows\" id=\"1\">\r\n",
+                        "\t\t\t<Type>\r\n\t\t\t\t<v8:Type>cfg:InformationRegisterRecordSet.ProbeSparseHistory</v8:Type>\r\n",
+                        "\t\t\t</Type>\r\n\t\t</Attribute>\r\n\t</Attributes>"
+                    ));
+                }
+                std::fs::write(root.join(form_path), body)?;
+            }
             let main = crate::extension::base_context::read(&base, version)?;
             let active = active_image(before.stage_root(), version, &base)?;
             let provider = || {
@@ -200,7 +230,6 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                 keys_by_output(&report),
                 Some((&main, version)),
                 |image, expected| {
-                    verify_export(image, expected, version, Some(provider()), Some(&main))?;
                     let back = work.0.join("updated");
                     let report = crate::mssql_dump::extension::export_extension_image_to_source(
                         image,
@@ -210,6 +239,39 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                     )?;
                     let descriptor = std::fs::read_to_string(back.join(register))?;
                     assert_eq!(descriptor.matches("<xr:GeneratedType ").count(), 7);
+                    let record_set = descriptor
+                        .split_once(r#"category="RecordSet""#)
+                        .context("record set")?
+                        .1;
+                    let type_id = record_set
+                        .split_once("<xr:TypeId>")
+                        .context("type ID")?
+                        .1
+                        .split_once("</xr:TypeId>")
+                        .context("end of type ID")?
+                        .0;
+                    assert!(!main.type_index.contains_key(type_id));
+                    let owner =
+                        std::fs::read_to_string(input.join("CommonForms/Cov_ActivationForm.xml"))?;
+                    let uuid = owner
+                        .split_once("uuid=\"")
+                        .context("form UUID")?
+                        .1
+                        .split_once('"')
+                        .context("end of form UUID")?
+                        .0;
+                    let key = format!("{uuid}.0");
+                    let entry = image
+                        .entries()
+                        .iter()
+                        .find(|row| row.logical_key().as_str() == key)
+                        .context("existing form body")?;
+                    let payload = crate::module_blob::inflate_raw(entry.packed_payload())?;
+                    assert!(
+                        String::from_utf8_lossy(&payload).contains(type_id),
+                        "form references a different record set ID than the adopted register"
+                    );
+                    verify_export(image, expected, version, Some(provider()), Some(&main))?;
                     let mut diff = diff_trees_normalized(&back, input)?;
                     assert!(diff.changed.iter().any(|path| path == register));
                     let repeat = compile_tree_edit_from_export(
@@ -223,19 +285,30 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                     )?;
                     ensure!(repeat.is_none(), "repeat proposed a new image");
 
+                    let mut ctx = crate::load::ExtensionCompileContext::new(&main);
+                    let mut repeated = diff.clone();
+                    repeated.omit_restored_register_types(&back, input, &mut ctx, version);
+                    assert_eq!(
+                        ctx.restored[&input.join(register)].as_slice(),
+                        descriptor.as_bytes()
+                    );
+
                     // A real edit alongside the omitted types still requires compilation.
                     let source = std::fs::read_to_string(input.join(register))?;
                     let changed =
                         source.replace("<Name>ProbeSparseHistory</Name>", "<Name>NewName</Name>");
                     assert_ne!(source, changed);
                     std::fs::write(input.join(register), changed)?;
-                    diff.omit_restored_register_types(&back, input, &main, version);
+                    let mut ctx = crate::load::ExtensionCompileContext::new(&main);
+                    diff.omit_restored_register_types(&back, input, &mut ctx, version);
+                    assert!(ctx.restored.is_empty());
                     assert!(diff.changed.iter().any(|path| path == register));
                     Ok(())
                 },
             )?
             .context("empty edit")?;
             assert!(edit.changed_files.iter().any(|path| path == register));
+            assert!(edit.changed_files.iter().any(|path| path == form_path));
             Ok(())
         },
     )

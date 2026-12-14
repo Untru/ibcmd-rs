@@ -164,7 +164,7 @@ pub(crate) fn compile_edit_with_base_references(
     base_rows: HashMap<String, Vec<u8>>,
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
-    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    base: Option<super::ExtensionCompileContext<'_>>,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
@@ -436,7 +436,7 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    main: Option<super::ExtensionCompileContext<'_>>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
     let base_rows = archive

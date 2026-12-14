@@ -49,7 +49,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     base: std::collections::HashMap<String, Vec<u8>>,
     prefixes: &[String],
     fresh: &[String],
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    context: Option<crate::load::ExtensionCompileContext<'_>>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     let extension = base.contains_key("configinfo") && !base.contains_key("root");
@@ -102,10 +102,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
-    let mut added_registers = std::collections::BTreeSet::new();
+    let (main, mut register_descriptors) = match context {
+        Some(ctx) => (Some(ctx.main), ctx.restored),
+        None => (None, Default::default()),
+    };
+    let mut register_ids = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
         let fresh = fresh.contains(&relative(xml));
-        if fresh && !extension {
+        if fresh && !extension && main.is_none() {
             return Ok(false);
         }
         let bytes =
@@ -118,15 +122,32 @@ pub(crate) fn compile_source_rows_offline_with_base(
         // Only a newly adopted register needs the bootstrap initializer.
         // SQL CAS rows omit configinfo. Both SQL and CFE supply the
         // main configuration index used to resolve the adoption.
-        if main.is_some()
+        if let Some(main) = main
             && adopted
             && properties.kind == "InformationRegister"
             && !base_rows_for_structure.contains_key(&properties.uuid)
         {
-            added_registers.insert(xml.clone());
+            // A form being edited can reference this register before its own
+            // row is compiled. Both stages must see exactly the same type IDs.
+            let dialect = source_xml_version_from_bytes(&bytes)?
+                .context("added information register has no source version")?;
+            let version = crate::platform::of_xml_dialect(&dialect).xml_version();
+            if let Some(completed) = crate::extension::adopted_type_witness::restore_descriptor(
+                &bytes,
+                None,
+                Some(main),
+                xml.strip_prefix(source_root)?,
+                version,
+                &mut register_ids,
+            )
+            .with_context(|| format!("preparing adopted register {}", xml.display()))?
+            {
+                register_descriptors.insert(xml.clone(), std::sync::Arc::new(completed));
+            }
         }
         if fresh {
-            let existing_snapshot = adopted
+            let existing_snapshot = extension
+                && adopted
                 && matches!(
                     properties.kind.as_str(),
                     "Catalog" | "Document" | "ExchangePlan"
@@ -200,6 +221,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     if let Some(main) = main {
         crate::extension::base_context::install_source(&mut source, main)?;
     }
+    source.add_preloaded_inputs(&register_descriptors);
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
     // the database is a bug and fails.
     let sql = SqlExec::detached("an offline compile reads no database");
@@ -259,7 +281,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
             source_root,
             &new_xmls,
             main,
-            &added_registers,
+            &register_descriptors,
         )? {
             if let Some(failure) = object.failures.first() {
                 bail!(
@@ -920,7 +942,7 @@ mod tests {
             ]
             .map(str::to_owned),
             &[],
-            Some(&main),
+            Some(crate::load::ExtensionCompileContext::new(&main)),
         )?;
         assert!(compiled.rows.iter().any(|(key, _)| key == id));
         let body_key = format!("{id}.0");

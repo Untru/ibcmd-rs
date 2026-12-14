@@ -54,6 +54,22 @@ pub struct TreeDiff {
     pub removed: Vec<String>,
 }
 
+/// Other edits may depend on generated types omitted by a sparse register.
+/// Keep the installed descriptor for type resolution without staging its row.
+pub(crate) struct ExtensionCompileContext<'a> {
+    pub(crate) main: &'a crate::mssql_dump::extension::ResolvedIndexes,
+    pub(crate) restored: crate::extension::adopted_type_witness::DescriptorOverrides,
+}
+
+impl<'a> ExtensionCompileContext<'a> {
+    pub(crate) fn new(main: &'a crate::mssql_dump::extension::ResolvedIndexes) -> Self {
+        Self {
+            main,
+            restored: Default::default(),
+        }
+    }
+}
+
 impl TreeDiff {
     /// A sparse adopted register may omit the types restored from its base.
     /// Ignore only that exact difference, for both CFE and live SQL edits.
@@ -61,22 +77,30 @@ impl TreeDiff {
         &mut self,
         base: &Path,
         edited: &Path,
-        main: &crate::mssql_dump::extension::ResolvedIndexes,
+        context: &mut ExtensionCompileContext<'_>,
         source_version: InfobaseConfigSourceVersion,
     ) {
         self.changed.retain(|path| {
-            !path.starts_with("InformationRegisters/")
-                || !fs::read(edited.join(path)).is_ok_and(|mine| {
-                    fs::read(base.join(path)).is_ok_and(|prior| {
-                        crate::extension::adopted_type_witness::matches_sparse_register(
-                            path,
-                            &mine,
-                            &prior,
-                            Some(main),
-                            source_version,
-                        )
-                    })
-                })
+            if !path.starts_with("InformationRegisters/") {
+                return true;
+            }
+            let (Ok(mine), Ok(prior)) = (fs::read(edited.join(path)), fs::read(base.join(path)))
+            else {
+                return true;
+            };
+            if !crate::extension::adopted_type_witness::matches_sparse_register(
+                path,
+                &mine,
+                &prior,
+                Some(context.main),
+                source_version,
+            ) {
+                return true;
+            }
+            context
+                .restored
+                .insert(edited.join(path), std::sync::Arc::new(prior));
+            false
         });
     }
 }
@@ -695,6 +719,7 @@ fn load_onto_base_with_context(
         None
     };
     let main = main.as_ref();
+    let mut compile_context = main.map(ExtensionCompileContext::new);
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
             "an update of `{}` was interrupted: the tree mixes two files; export it again with \
@@ -734,8 +759,13 @@ fn load_onto_base_with_context(
             "index",
         )
     } else {
-        let (diff, keys, base_versions) =
-            export_and_diff(base, edited, source_version, main, scratch_scope)?;
+        let (diff, keys, base_versions) = export_and_diff(
+            base,
+            edited,
+            source_version,
+            compile_context.as_mut(),
+            scratch_scope,
+        )?;
         (diff, keys, base_versions, "full")
     };
     let plan = classify(&diff, &keys);
@@ -808,7 +838,15 @@ fn load_onto_base_with_context(
         )?
         .is_some();
         if !external {
-            compiled::load_compiled(edited, base, &candidate, &diff, &keys, &mut report, main)?;
+            compiled::load_compiled(
+                edited,
+                base,
+                &candidate,
+                &diff,
+                &keys,
+                &mut report,
+                compile_context,
+            )?;
         }
         if verify {
             compiled_keys = Some(verify_loaded(
@@ -853,10 +891,11 @@ fn export_and_diff(
     base: &Path,
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    context: Option<&mut ExtensionCompileContext<'_>>,
     scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
 {
+    let main = context.as_ref().map(|ctx| ctx.main);
     let scratch = scratch_scope.allocate("ibcmd-load", false)?;
     let result = (|| {
         let report = export_base_with_reference_index(base, &scratch, source_version, main)?;
@@ -866,8 +905,8 @@ fn export_and_diff(
             );
         }
         let mut diff = diff_trees(&scratch, edited)?;
-        if let Some(main) = main {
-            diff.omit_restored_register_types(&scratch, edited, main, source_version);
+        if let Some(context) = context {
+            diff.omit_restored_register_types(&scratch, edited, context, source_version);
         }
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still
