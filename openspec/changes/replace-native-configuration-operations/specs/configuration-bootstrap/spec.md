@@ -261,7 +261,15 @@ The portable first-publication planner SHALL generate a complete typed
 singleton relation for each admitted Constant. The executor SHALL bind
 each seed, relation definition and complete postimage to the same held
 source and ordinary publication guard. FunctionalOptions SHALL require
-an admitted Boolean Constant location and a closed registered content graph.
+an admitted Boolean Constant or Boolean InformationRegister resource
+location and a closed registered content graph.
+
+#### Scenario: Location on an information register resource
+
+- **GIVEN** an admitted initial register with one Boolean resource referenced by a FunctionalOption, including a register declaring its own command
+- **WHEN** the planner resolves the location and validates the content
+- **THEN** the location binds uniquely to the persistent Boolean field of the registered resource without creating additional physical state
+- **AND** a dimension, an unrepresented location, an aliased metadata identity or a non-Boolean resource is rejected before publication
 
 #### Scenario: Ordinary singleton first application
 
@@ -276,7 +284,7 @@ an admitted Boolean Constant location and a closed registered content graph.
 - **GIVEN** a malformed or unrepresented Constant descriptor, unsupported form or history effect, unresolved/non-Boolean option location, unadmitted content identity or a changed seed preimage/postimage
 - **WHEN** the planner or executor checks the first stage
 - **THEN** it refuses without publication or loss of unrelated data
-- **AND** populated pending-generation repair, register-backed stores and later structural changes remain outside this contract
+- **AND** populated pending-generation repair, unmeasured register-backed stores and later structural changes remain outside this contract
 
 ### Requirement: Preserve platform-owned housekeeping explicitly
 

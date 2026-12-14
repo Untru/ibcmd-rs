@@ -687,3 +687,112 @@ fn register_command_preserves_coded_picture_in_typed_properties() {
         }
     }
 }
+
+pub(super) fn append_option(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    fixtures: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let version = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let relative = "FunctionalOptions/CovNetworkOption.xml";
+    let path = fixtures
+        .join("../1c-fixtures/coverage")
+        .join(version)
+        .join("combined/native")
+        .join(relative);
+    let mut xml = std::fs::read_to_string(path).unwrap();
+    let from = xml.find("<Content>").unwrap();
+    let end = xml.find("</Content>").unwrap();
+    xml.replace_range(
+        from..end,
+        "<Content><xr:Object>Catalog.CovTemplate</xr:Object>",
+    );
+    files.push((source.join(relative), Arc::new(xml.into_bytes())));
+    *configuration = String::from_utf8(std::mem::take(configuration))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            "<FunctionalOption>CovNetworkOption</FunctionalOption></ChildObjects>",
+        )
+        .into_bytes();
+}
+
+#[test]
+fn functional_option_binds_only_the_registered_boolean_resource() {
+    use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+    const OPTION: &str = "45eb52be-d3c4-56fe-a34d-afff4a0ac89d";
+    const RESOURCE: &str = "353c48bd-9df5-55d0-87d6-676e6a77ba81";
+    const DIMENSION: &str = "212ce815-677b-5240-ace6-fb80ccefde6e";
+    const BINARY_RESOURCE: &str = "8d6391a7-fadf-5d60-bdaf-2c083e4825b7";
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = |register_option| {
+            source_with_additions(
+                profile,
+                false,
+                Some(1),
+                false,
+                None,
+                SourceAdditions {
+                    register_option,
+                    register_command: true,
+                    information_registers: Some(Case::Types),
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let source = input(true);
+        let control = plan(&input(false), &opts).unwrap();
+        let result = plan(&source, &opts)
+            .expect("Boolean register resource is the declared option location");
+        assert_eq!(result.created_tables, control.created_tables);
+        assert_eq!(result.initial_rows, control.initial_rows);
+        assert_eq!(result.schema.to_text(), control.schema.to_text());
+        assert_eq!(result.names, control.names);
+        let catalog = descriptor_names(&source, "Catalog").remove(0);
+        assert_eq!(
+            cache(&result, CACHE_CF8B5E0F),
+            serialize_row(&Brace::List(vec![
+                Brace::num(0),
+                Brace::List(vec![
+                    Brace::num(1),
+                    Brace::atom(&catalog),
+                    Brace::num(1),
+                    Brace::atom(OPTION)
+                ]),
+            ]))
+        );
+        let option = String::from_utf8(inflate(&source.staged_rows[OPTION]).unwrap()).unwrap();
+        assert_eq!(option.matches(RESOURCE).count(), 1);
+        for id in [DIMENSION, BINARY_RESOURCE, COMMAND, NIL_UUID] {
+            let mut changed = source.clone();
+            changed.staged_rows.insert(
+                OPTION.into(),
+                deflate(option.replace(RESOURCE, id).as_bytes()).unwrap(),
+            );
+            let error = plan(&changed, &opts).expect_err("invalid store");
+            if id == DIMENSION {
+                assert!(
+                    format!("{error:#}")
+                        .contains("functional option location has no represented physical store"),
+                    "{error:#}"
+                );
+            }
+            if id == BINARY_RESOURCE {
+                assert!(
+                    format!("{error:#}").contains("functional option requires a boolean store"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+}

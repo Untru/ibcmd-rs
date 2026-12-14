@@ -394,6 +394,12 @@ impl InformationRegister {
         }
         Ok(())
     }
+    pub(super) fn resources(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|member| member.kind == MemberKind::Resource)
+    }
+
     pub(super) fn append_tables(
         &self,
         names: &DbNames,

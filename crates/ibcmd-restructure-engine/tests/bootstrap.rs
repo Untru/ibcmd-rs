@@ -216,6 +216,7 @@ struct SourceAdditions {
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
     register_command: bool,
+    register_option: bool,
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
@@ -460,6 +461,16 @@ fn source_with_additions(
             .find(|(path, _)| path.ends_with(relative))
             .unwrap();
         *bytes = Arc::new(std::fs::read(full).unwrap());
+    }
+    if additions.register_option {
+        information_registers::append_option(
+            profile,
+            &source,
+            &fixtures,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(case) = additions.accumulation_registers {
         accumulation_register_source::append(

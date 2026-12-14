@@ -386,3 +386,5 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7-register-commands (#817). Verify inline register commands against
   the field-only control and measure the full fixture paths independently on
   File, PostgreSQL and SQL Server.
+
+- [x] Bind initial functional options to measured Boolean register resources and reject unrelated members, ambiguous locations and non-Boolean fields on both profiles.

@@ -97,3 +97,10 @@ facts apart from register members and reuse the existing checked command
 codec. Treating the command as a member would create a spurious physical
 field. Dropping it would leave the registry and the property map incomplete.
 Command modules remain subject to the separate asset ownership check.
+
+### Initial functional option stored in an information register
+
+Use the UUID of the verified resource and the physical type expansion used by
+the initial register table writer. Accept only a unique single Boolean field.
+No new relation, column, or row is allocated by the location. The existing
+registered content check and activation protocol apply unchanged.

@@ -541,14 +541,7 @@ pub(super) fn build(
     };
     let context = create::initial_context(&inputs)?;
     for option in functional_options {
-        let constant = constants
-            .iter()
-            .find(|item| item.uuid == option.location)
-            .context("functional option location has no represented physical store")?;
-        ensure!(
-            constants::boolean_store(constant, &context.refs)?,
-            "functional option requires a boolean store"
-        );
+        option.validate_location(constants, information_registers, &context.refs)?;
     }
     let mut tables = vec![];
     let mut pending_external_parameters = has_external_parameters;
