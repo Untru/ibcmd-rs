@@ -629,3 +629,50 @@ fn role_keys_follow_command_groups_in_the_service_map() {
         );
     }
 }
+
+#[test]
+fn owned_form_stored_names_survive_registration_without_path_normalization() {
+    use ibcmd_restructure::{brace::Brace, service_cache::rows};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = owned_input(profile, false);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let renamed = |name: &str| {
+            let mut input = source.clone();
+            replace_form_record(&mut input, |record| {
+                let Brace::List(header) = &mut record[1] else {
+                    unreachable!()
+                };
+                assert_eq!(header[2], Brace::str("OwnedManaged"));
+                header[2] = Brace::str(name);
+            });
+            input
+        };
+        for name in ["..", "COM1", "a/b", r"a\b", "bad:drive", "bad.", "bad "] {
+            assert!(plan(&renamed(name), &opts).is_err(), "{name}");
+        }
+        for name in [
+            "CovOwnedScalarLabelFieldTextColor_#162779",
+            "CovOwnedScalarUsualGroupTitleTextColor_#333333",
+        ] {
+            let result = plan(&renamed(name), &opts).expect("stored form name is a path segment");
+            let raw = inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::REGISTRY)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap();
+            let registry = ibcmd_restructure_engine::si::parse(&raw).unwrap();
+            let form = &registry.records[registry
+                .index_of(&Uuid::from_u128(900000).to_string())
+                .unwrap()];
+            assert_eq!(form.name, name);
+            assert_eq!(form.parent, descriptor_names(&source, "Catalog")[0]);
+        }
+    }
+}

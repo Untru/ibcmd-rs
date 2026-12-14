@@ -20,8 +20,8 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        COMMON_FORM_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
-        StaticRegistryKind,
+        COMMON_FORM_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FORM_KIND,
+        FUNCTIONAL_OPTION_KIND, StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -604,7 +604,7 @@ pub(super) fn verify(
     Ok(headers)
 }
 
-/// Stored common form names have a source-path domain, including punctuation
+/// Stored common and owned form names have a source-path domain, including punctuation
 /// written by both platform families. Common attribute fields have their own
 /// NCName check in the XDTO writer. All share the same synonym language rules.
 pub(super) fn validate_identity(
@@ -613,10 +613,10 @@ pub(super) fn validate_identity(
     synonyms: &[(String, String)],
 ) -> Result<()> {
     match kind {
-        Some(COMMON_FORM_KIND) => {
+        Some(COMMON_FORM_KIND | FORM_KIND) => {
             ensure!(
                 ibcmd_1c_text::is_source_path_segment(name),
-                "common form name is not a portable source path segment"
+                "form name is not a portable source path segment"
             );
             validate_registry_synonyms(synonyms)
         }

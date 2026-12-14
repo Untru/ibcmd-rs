@@ -420,6 +420,7 @@ registry entries and service roles. Incremental creation remains independent.
 - **WHEN** the schema and service plan is built for either platform profile
 - **THEN** the form belongs to its parent after inline members in the registry
 - **AND** referenced forms have measured role properties after the physical owners
+- **AND** the stored name is preserved verbatim as a single portable source path segment, including punctuation such as the color marker `#`
 - **AND** the original payload is retained without allocating any form column
 
 #### Scenario: Invalid ownership or incomplete publication
