@@ -22,6 +22,8 @@
 //! number attributes differently from their records; the forms whose
 //! conditional appearance binds such a chain are refused, not truncated.
 
+pub(crate) mod retained;
+
 /// One node of a brace record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
@@ -153,6 +155,7 @@ fn context_tag(node: &Node) -> Option<String> {
         && identity.len() == 2
         && let Some(class) = identity[1].as_leaf()
         && class.len() == 36
+        && class.is_ascii()
     {
         return Some(format!("{tag}:{}", &class[..8]));
     }
@@ -184,6 +187,9 @@ fn is_event_list_shaped(node: &Node, short: bool) -> bool {
         return false;
     };
     // Roots `38`/`46` store a non-empty list without its closing `0,0`.
+    if count > items.len() / 2 {
+        return false;
+    }
     let shape = (items.len() == 2 * count + 3
         && items[items.len() - 2].is("0")
         && items[items.len() - 1].is("0"))
@@ -643,6 +649,7 @@ fn upgrade(
     depth: usize,
     parent: Option<&str>,
     slot: Option<usize>,
+    lossless: &mut bool,
 ) -> Node {
     let Node::List(items) = node else {
         return node;
@@ -709,6 +716,8 @@ fn upgrade(
         && items.len() > 90
         && items[1].as_list().is_some()
     {
+        // This export rule can discard old property-bag entries.
+        *lossless = false;
         upgrade_dynamic_list_table(items)
     } else if parent_kind == Some("22") && own == "28" && matches!(items.len(), 48 | 49) {
         upgrade_button(items)
@@ -718,8 +727,12 @@ fn upgrade(
         && slot == Some(20)
         && matches!((own.as_str(), items.len()), ("1", 3) | ("4", 6))
     {
+        // Completing the short tuple is additive. The long rule can
+        // overwrite an existing final value.
+        *lossless &= ibcmd_form_schema::HistoricalForm::additive_item_options(&own);
         upgrade_item_slot_20(items)
     } else if let Some(rule) = learned_rule(root, parent, slot, &own, items.len()) {
+        *lossless &= rule.overrides.is_empty();
         let mut upgraded = apply_learned(rule, items);
         if root == "37" && own == "32" && rule.new_tag == "37" && upgraded[5].is("15") {
             upgrade_html_field_32(&mut upgraded);
@@ -797,7 +810,14 @@ fn upgrade(
                 } else {
                     child
                 };
-                upgrade(child, root, depth + 1, context.as_deref(), Some(index))
+                upgrade(
+                    child,
+                    root,
+                    depth + 1,
+                    context.as_deref(),
+                    Some(index),
+                    lossless,
+                )
             })
             .collect(),
     )
@@ -818,7 +838,8 @@ pub(super) fn upgrade_root_42_body(plain: &str) -> Option<String> {
     if !container_ok {
         return None;
     }
-    let upgraded = upgrade(body, &root, 0, None, None);
+    let mut lossless = true;
+    let upgraded = upgrade(body, &root, 0, None, None, &mut lossless);
     let mut out = String::with_capacity(plain.len() + plain.len() / 8);
     out.push_str(&plain[..start]);
     upgraded.render(&mut out);

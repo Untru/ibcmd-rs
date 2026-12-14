@@ -1,5 +1,5 @@
-//! These inputs were saved in a newer storage layout, then accepted
-//! and exported on 8.3.27. The wire format and the target XML dialect differ.
+//! The storage layout may differ from the target XML dialect. Both the
+//! retained storage and the exported tree must match their respective inputs.
 use super::{TempDirectory, coverage_root, decode_base64, ibcmd_rs, read_tree};
 use ibcmd_filedb::FileDb;
 use std::{collections::BTreeMap, fs};
@@ -22,18 +22,37 @@ fn payloads(db: &mut FileDb, table: &str) -> BTreeMap<(String, u32), Vec<u8>> {
 
 #[test]
 fn older_profile_keeps_the_original_common_form_storage() {
-    let platform = "8.3.27.2214";
+    check_common_forms(
+        "8.3.27.2214",
+        &[
+            "corpus-cross-field-combinations-from85",
+            "corpus-cross-forms-from85",
+            "corpus-cross-observed-scalars-from85",
+            "corpus-release-list-rules-from85",
+            "corpus-stored-command-panels",
+            "corpus-stored-context-panels",
+            "corpus-stored-group-behavior-panels",
+            "corpus-stored-scalar-panels",
+        ],
+    );
+}
+
+#[test]
+fn historical_common_forms_retain_the_original_storage() {
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        check_common_forms(
+            platform,
+            &[
+                "corpus-legacy-dynamic-table42",
+                "corpus-legacy-html-layout37",
+            ],
+        );
+    }
+}
+
+fn check_common_forms(platform: &str, fixtures: &[&str]) {
     let mut failures = Vec::new();
-    for fixture in [
-        "corpus-cross-field-combinations-from85",
-        "corpus-cross-forms-from85",
-        "corpus-cross-observed-scalars-from85",
-        "corpus-release-list-rules-from85",
-        "corpus-stored-command-panels",
-        "corpus-stored-context-panels",
-        "corpus-stored-group-behavior-panels",
-        "corpus-stored-scalar-panels",
-    ] {
+    for &fixture in fixtures {
         let set = coverage_root().join(platform).join(fixture);
         let temp = TempDirectory::new();
         let input = temp.0.join("stored.cf");
@@ -68,7 +87,7 @@ fn older_profile_keeps_the_original_common_form_storage() {
             recovery.as_ref(),
         ]);
         if !apply.status.success() {
-            failures.push(format!("{fixture}: {apply:?}"));
+            failures.push(format!("{platform}/{fixture}: {apply:?}"));
             continue;
         }
         {

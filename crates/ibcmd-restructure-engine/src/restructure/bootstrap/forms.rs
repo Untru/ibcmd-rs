@@ -46,7 +46,7 @@ pub(super) fn validate_body(blob: &[u8], context: &ExportContext) -> Result<()> 
                 .map(|name| (uuid, name.to_owned()))
         })
         .collect();
-    ibcmd_form_body::FormBodyContainer::parse_complete(text, &refs)?;
+    ibcmd_form_body::FormBodyContainer::validate_retained(text, &refs)?;
     Ok(())
 }
 

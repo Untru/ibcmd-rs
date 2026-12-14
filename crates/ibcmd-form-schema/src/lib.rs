@@ -9,6 +9,8 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod historical;
+pub use historical::HistoricalForm;
 mod control_kind;
 pub use control_kind::FormControlKind;
 mod control_frame;

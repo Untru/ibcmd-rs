@@ -408,3 +408,26 @@ does not change identifier requirements for other metadata families.
 - **WHEN** the initial planner checks the command
 - **THEN** it SHALL check the revision-specific length and both appended option values
 - **AND** it SHALL read the current row setting before the appended options and reject truncated or extended records.
+
+### Requirement: Retain measured historical form bodies in initial publication
+
+The initial planner SHALL validate retained historical managed forms against
+their stored container, root, control and section grammars. A derived view
+used to check typed records SHALL NOT replace stored bytes or change the
+source writer or the XML dialect selected for the target.
+
+#### Scenario: A stored form predates the target dialect
+
+- **GIVEN** a container 2 root 37 HTML field or container 3 root 42 dynamic
+  list table or root 46 standard object field in a supported initial bundle
+- **WHEN** the original records and the complete typed validation view agree
+- **THEN** apply SHALL publish the original bundle with its command bar,
+  navigator where present, visibility and binding records intact.
+
+#### Scenario: Export normalization would hide invalid input
+
+- **GIVEN** an undeclared root pairing, broken command placeholder, invalid
+  historic navigator, unsupported control or a truncated or surplus record
+- **WHEN** the initial planner validates the form
+- **THEN** it SHALL refuse before publication even if the export reader can
+  still emit XML.
