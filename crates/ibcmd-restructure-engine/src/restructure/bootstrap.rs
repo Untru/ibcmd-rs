@@ -135,6 +135,20 @@ impl BootstrapProfile {
     }
 }
 
+fn supported_descriptor_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        LANGUAGE_KIND
+            | COMMON_MODULE_KIND
+            | CATALOG_KIND
+            | DOCUMENT_KIND
+            | ENUM_KIND
+            | COMMON_PICTURE_KIND
+            | COMMON_TEMPLATE_KIND
+    ) || registry_only::admitted(kind)
+        || kind == exchange_plan::KIND
+}
+
 fn retained_template(
     profile: BootstrapProfile,
     compatibility: u32,
@@ -558,17 +572,8 @@ fn plan_with(
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
-        let supported_kind = matches!(
-            kind.as_str(),
-            LANGUAGE_KIND
-                | COMMON_MODULE_KIND
-                | CATALOG_KIND
-                | DOCUMENT_KIND
-                | ENUM_KIND
-                | COMMON_PICTURE_KIND
-                | COMMON_TEMPLATE_KIND
-        ) || registry_only::admitted(kind)
-            || kind == exchange_plan::KIND && exchange_seed.is_some();
+        let supported_kind = supported_descriptor_kind(kind)
+            && (kind != exchange_plan::KIND || exchange_seed.is_some());
         ensure!(
             supported_kind,
             "first-application schema/service generation for {kind} is not implemented"
