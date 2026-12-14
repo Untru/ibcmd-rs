@@ -158,7 +158,7 @@ def check_forms(check, build, platform):
                 form = ET.fromstring(tree[trials.FORM])
                 member = "Active" if label == "1117-record-active" else "LineNumber"
                 paths = [node.text for node in form.findall(".//{*}DataPath")]
-                if paths != ["Rows", "Rows." + member]:
+                if paths != ["Rows", "Rows." + member, "Items.Rows.CurrentData." + member]:
                     raise RuntimeError("register field binding changed")
         if label in ("control-1110-bound-table", "control-1117-bound-tree"):
             tree = check(label + "-export", export, blob)
