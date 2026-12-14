@@ -47,6 +47,7 @@ ERROR = {
     "1119-duplicate": "ambiguous main-configuration reference UUID",
     "1120-predefined": "invalid adopted Catalog control predefined",
     "1120-owned": "controls without a binding on an owned child",
+    "1121-implicit": "EDT adopted CommonModule has no base UUID",
     "1121-no-base": "EDT adopted CommonModule has no base UUID",
     "1122-from-edt": "a main-configuration reference context is only for extensions",
     "1122-no-purpose": "a main-configuration reference context is only for extensions",
@@ -90,6 +91,7 @@ def run(binary, label, command, source, *, base=None, previous=None):
         if result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
             status = "reproduced"
         guards = {
+            "1118-fill-nondefault": "non-default fillValue without a Designer equivalent",
             "1122-ordinary": "--base-source requires an extension source package",
             "1116-missing-base": "main configuration has no information register with adopted UUID",
         }
@@ -133,7 +135,34 @@ def main():
     plain = {label: check(label, EDT, source) for label, source in trials.plain_cases()}
     if plain["1111-formatter"] and plain["1111-formatter"] != plain["control-Catalog"]:
         raise RuntimeError("workspace preferences changed generated metadata")
+    if plain["1112-search"]:
+        config = ET.fromstring(plain["1112-search"]["Configuration.xml"])
+        if config.findtext(".//{*}DefaultSearchForm") != "CommonForm.Probe":
+            raise RuntimeError("search form reference was lost")
+    if plain["1112-choice"]:
+        process = ET.fromstring(plain["1112-choice"]["BusinessProcesses/CovTemplate.xml"])
+        choice = process.find(".//{*}TabularSection//{*}ChoiceParameters/{*}item")
+        if (choice is None or choice.get("name") != "Filter.Kind"
+                or choice.findtext("{*}value") != "Enum.Kind.EnumValue.Test"):
+            raise RuntimeError("wrong row choice parameter")
+    if plain["1118-fill"] and plain["1118-fill"] != plain["control-1118-fill"]:
+        raise RuntimeError("undefined section default changed the source tree")
+    if plain["control-1118-typed-folders"]:
+        path = "ChartsOfCharacteristicTypes/CovTemplate/Ext/Predefined.xml"
+        root = ET.fromstring(plain["control-1118-typed-folders"][path])
+        leaf = root.find("{*}Item/{*}ChildItems/{*}Item/{*}ChildItems/{*}Item")
+        if (leaf is None or leaf.findtext("{*}Name") != "Leaf"
+                or not leaf.findtext("{*}Type/{*}Type", "").endswith(":CatalogRef.Probe")):
+            raise RuntimeError("typed nested predefined item changed")
     edt = {label: check(label, EDT, source) for label, source in trials.extension_cases()}
+    if edt["1121-implicit"]:
+        module = ET.fromstring(edt["1121-implicit"]["CommonModules/ProbeModule.xml"])
+        if (module.findtext(".//{*}ObjectBelonging") != "Adopted"
+                or module.find(".//{*}ExtendedConfigurationObject") is not None
+                or module.findtext(".//{*}ReturnValuesReuse") != "DuringSession"
+                or {x.text for x in module.findall(".//{*}PropertyState/{*}Property")} != {"Module", "Synonym"}):
+            raise RuntimeError("implicit module adoption changed")
+
     for label, names in {
         "1113-Extended": ["CommandInterface"],
         "1113-interfaces": ["SessionModule", "CommandInterface", "MainSectionCommandInterface"],
@@ -166,7 +195,14 @@ def main():
                     if [(e.get("name"), e.text) for e in events] != [("OnChange", "ProbeChange")]:
                         raise RuntimeError("lost HTML change handler")
     for label, base, source in trials.context_cases():
-        check(label, CONTEXT, source, base=base)
+        built = check(label, CONTEXT, source, base=base)
+        if label == "1122-no-purpose" and built:
+            export = "cf export --platform 8.3.27 --base-source base input.cfe out"
+            tree = check("1122-readback", export, built, base=base)
+            if tree:
+                config = ET.fromstring(tree["Configuration.xml"])
+                if config.findtext(".//{*}ConfigurationExtensionPurpose") != "Patch":
+                    raise RuntimeError("extension did not retain the implicit Patch purpose")
 
     if edt["1122-implicit"]:
         built = check("1122-from-edt", CONTEXT, edt["1122-implicit"], base=trials.owners())
