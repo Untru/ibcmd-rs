@@ -372,6 +372,13 @@ This admission excludes updating existing external data sources or connections.
 - **THEN** each owner contributes its complete type index and initial empty owner-state file, the shared relation is empty, and the owner vector is bound to the staged generation
 - **AND** unrelated application and service data are preserved
 
+#### Scenario: Empty external sources among other measured first-publication families
+
+- **GIVEN** a fresh target with a build-bound first-publication plan and an exact compatibility match
+- **WHEN** ordinary empty external sources accompany other represented families, including enumerations
+- **THEN** the planner allocates the single shared relation after catalog members and before document members, preserving the index and initial records of every other owner
+- **AND** the generic planner, retained reconstruction and nested external source admission retain their existing boundaries
+
 #### Scenario: Unknown or pre-existing external data source state
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)

@@ -460,6 +460,15 @@ fn plan_with(
             root_facts.compatibility,
             options.profile
         );
+        // A build-bound first publication can compose empty EDS owners with
+        // the families verified below. An exchange seed also binds the target
+        // on builds without nested-source support. Retained reconstruction
+        // and the generic planner still require the original narrow cohort.
+        let fresh_target = match external_source_scope {
+            NestedExternalSources::Initial => true,
+            NestedExternalSources::Disabled => exchange_seed.is_some(),
+            NestedExternalSources::RetainedRecovery => false,
+        };
         let measured_cohort = root_facts.children.iter().all(|(kind, objects)| {
             objects.is_empty()
                 || matches!(
@@ -472,7 +481,7 @@ fn plan_with(
                 )
         });
         ensure!(
-            measured_cohort,
+            fresh_target || measured_cohort,
             "external source first publication has an unmeasured metadata cohort"
         );
         ensure!(
