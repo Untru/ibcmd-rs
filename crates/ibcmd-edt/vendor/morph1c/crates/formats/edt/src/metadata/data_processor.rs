@@ -255,6 +255,7 @@ impl LocusMap for EdtTabularSection {
             ts::F_COMMENT => fp(&["comment"], Codec::PlainText),
             ts::F_TOOL_TIP => fp(&["toolTip"], Codec::LocalizedKeyVal),
             ts::F_FILL_CHECKING => fp(&["fillChecking"], Codec::EnumText),
+            ts::F_FILL_VALUE => fp(&["fillValue"], Codec::Value(ValueDialect::Edt)),
             ts::F_STANDARD_ATTRIBUTES => fp(
                 &["standardAttributes"],
                 Codec::StdAttrs {
@@ -290,7 +291,7 @@ impl LocusMap for EdtTabularSection {
 
 /// EDT физический порядок свойств TabularSection (own-fields).
 static TS_ORDER: &[FieldId] =
-    &[ts::F_SYNONYM, ts::F_COMMENT, ts::F_TOOL_TIP, ts::F_FILL_CHECKING, ts::F_STANDARD_ATTRIBUTES];
+    &[ts::F_SYNONYM, ts::F_COMMENT, ts::F_TOOL_TIP, ts::F_FILL_CHECKING, ts::F_FILL_VALUE, ts::F_STANDARD_ATTRIBUTES];
 
 // ===== Command =====
 pub struct EdtCommand;

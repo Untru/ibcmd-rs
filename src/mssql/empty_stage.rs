@@ -222,10 +222,9 @@ impl EmptyStageContext {
             .map(str::to_owned)
             .or(declared_version)
             .ok_or_else(|| anyhow!("Configuration.xml declares no source version"))?;
-        let extension = crate::metadata_model::xml::MetadataXml::parse(&configuration)?
-            .object()?
-            .path(&["Properties", "ConfigurationExtensionPurpose"])
-            .is_some();
+        let extension = crate::extension::build::is_extension_root(
+            crate::metadata_model::xml::MetadataXml::parse(&configuration)?.object()?,
+        );
         let mut facts = configuration_facts(&configuration)?;
         // Body layouts follow the configuration, not the XML dialect: a 2.21
         // tree of an 8.3-compatible configuration stores 8.3 bodies (the
@@ -791,10 +790,16 @@ pub(crate) fn prepare_empty_objects_with_base(
     root: &Path,
     selected: &[PathBuf],
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    register_descriptors: &crate::extension::adopted_type_witness::DescriptorOverrides,
 ) -> Result<Vec<EmptyStageObject>> {
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
-    let files = read_descriptor_xmls(&paths)?;
+    let mut files = read_descriptor_xmls(&paths)?;
+    for (path, bytes) in &mut files {
+        if let Some(completed) = register_descriptors.get(path) {
+            *bytes = completed.clone();
+        }
+    }
     let mut context = EmptyStageContext::new(root, None, &files, walked.listing)?;
     if let Some(base) = base {
         if !context.extension {

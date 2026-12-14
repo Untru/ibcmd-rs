@@ -23,6 +23,8 @@ pub const F_TOOL_TIP: FieldId = FieldId(3);
 pub const F_FILL_CHECKING: FieldId = FieldId(4);
 /// `standardAttributes` — ВАРИАТИВНЫЙ блок (LineNumber). Required (всегда present).
 pub const F_STANDARD_ATTRIBUTES: FieldId = FieldId(5);
+/// Optional EDT fill default on the section itself, separate from column defaults.
+pub const F_FILL_VALUE: FieldId = FieldId(6);
 // NB: `lineNumberLength` у табличной части ОБРАБОТКИ ОТСУТСТВУЕТ (Designer 0/15, EDT 0/15) —
 // в отличие от Document (33/33 dense). Поэтому поля под него в спеке НЕТ.
 
@@ -36,6 +38,9 @@ fn build_fields() -> Vec<FieldSpec> {
         FieldSpec::with_default(F_FILL_CHECKING, "fillChecking", ValueKind::Enum, PropertyValue::Enum(Token::new("DontCheck"))),
         // standardAttributes — required const-ish блок (всегда present; codec Document/Tabular).
         FieldSpec::required(F_STANDARD_ATTRIBUTES, "standardAttributes", ValueKind::List),
+        FieldSpec::with_default(
+            F_FILL_VALUE, "fillValue", ValueKind::Value, crate::ir::value::undefined_value(),
+        ),
     ]
 }
 

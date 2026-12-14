@@ -142,3 +142,55 @@ fn information_register_resource_without_min_value_converts_from_edt_to_designer
         .unwrap();
     assert!(out.contains("<MinValue xsi:nil=\"true\"/>"), "{out}");
 }
+
+#[test]
+fn sparse_characteristic_links_preserve_bound_fields_and_reject_invalid_leaves() {
+    let decode = |body: &str| {
+        let doc = format!(
+            "<root><characteristics><keyField>Key</keyField>{body}</characteristics></root>"
+        );
+        characteristics::decode_edt(&formats_xml::parse(doc.as_bytes()).unwrap().root)
+    };
+    for (body, object, value) in [
+        (
+            "<typeField>Kind</typeField><valueField>Data</valueField>",
+            "-1",
+            "Data",
+        ),
+        (
+            "<objectField>Ref</objectField><typeField>Kind</typeField>",
+            "Ref",
+            "-1",
+        ),
+        (
+            "<objectField>0</objectField><typeField>Kind</typeField><valueField>0</valueField>",
+            "0",
+            "0",
+        ),
+    ] {
+        let Decoded::Present(ir) = decode(body) else {
+            panic!("{body}")
+        };
+        let el = characteristics::emit_designer("", "Characteristics", &ir).unwrap();
+        let bytes = render(&designer_envelope(), &el);
+        let xml = std::str::from_utf8(&bytes).unwrap();
+        assert!(xml.contains(&format!("<xr:ObjectField>{object}</xr:ObjectField>")));
+        assert!(xml.contains(&format!("<xr:ValueField>{value}</xr:ValueField>")));
+        let parsed = formats_xml::parse(&bytes).unwrap();
+        let Decoded::Present(back) = characteristics::decode_designer(&parsed.root) else {
+            panic!("{xml}")
+        };
+        assert_eq!(ir, back);
+        let edt = characteristics::emit_edt(&back).unwrap();
+        let normalized = String::from_utf8(render(&designer_envelope(), &edt[0])).unwrap();
+        assert!(normalized.contains(&format!("<objectField>{object}</objectField>")));
+        assert!(normalized.contains(&format!("<valueField>{value}</valueField>")));
+    }
+    for body in [
+        "<valueField>Data</valueField>",
+        "<objectField>Ref</objectField><objectField>Ref</objectField><typeField>Kind</typeField>",
+        "<typeField>Kind</typeField><extra/>",
+    ] {
+        assert!(matches!(decode(body), Decoded::Error(_)), "{body}");
+    }
+}

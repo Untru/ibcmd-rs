@@ -839,6 +839,12 @@ pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "HTMLDocumentField",
         "",
+        "OnChange",
+        FIELD_ON_CHANGE_EVENT_UUID,
+    ),
+    (
+        "HTMLDocumentField",
+        "",
         "OnClick",
         "da8dfb86-c5d1-4e35-a8a4-01b167a60ad3",
     ),

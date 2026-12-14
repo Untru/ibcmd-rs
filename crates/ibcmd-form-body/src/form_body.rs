@@ -5478,16 +5478,20 @@ pub(super) fn apply_form_attribute_save_field_bindings(
         if let Some(bindings) = save_field_bindings.get(&attribute.name) {
             for binding in bindings {
                 let data_path = if binding.members.is_empty() {
-                    data_path_by_binding_key
-                        .get(&binding.key)
-                        .cloned()
-                        .or_else(|| {
+                    // Two form attributes can expose the same metadata UUID.
+                    // Save belongs to this attribute, even when the only
+                    // editor for that UUID belongs to the other one.
+                    binding
+                        .metadata_uuid
+                        .as_deref()
+                        .and_then(|id| {
                             resolve_form_attribute_save_metadata_path(
                                 &metadata_owner,
-                                binding.metadata_uuid.as_deref()?,
+                                id,
                                 object_refs,
                             )
                         })
+                        .or_else(|| data_path_by_binding_key.get(&binding.key).cloned())
                 } else {
                     // A walk that spells members past the one it binds names a
                     // settings composer and walks it with the same member
@@ -12321,6 +12325,23 @@ pub(super) fn collect_form_item_rooted_chain_roots(
         let Some(attribute) = attribute_metadata_owners_by_id.get(attribute_id) else {
             continue;
         };
+        // Items.<table>.CurrentData carries only the table ID and the member
+        // marker. Resolve the register family through the table's own binding.
+        if let [collection, register] = members
+            && let Some(reference) = attribute.exact_single_type_reference.as_deref()
+            && let Some(("RegisterRecords", owner)) =
+                form_register_collection(reference, collection, register, object_refs)
+            && let Some(("InformationRegister", name)) = owner.split_once('.')
+            && !name.contains('.')
+            && let Some(table) = indexes.table_name_by_id.get(table_id)
+        {
+            for (marker, member) in INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES {
+                indexes
+                    .type_link_data_path_by_table_column
+                    .entry((table_id.clone(), marker.to_owned()))
+                    .or_insert_with(|| format!("Items.{table}.CurrentData.{member}"));
+            }
+        }
         if let Some((_, attribute_path)) = walk_form_bound_chain_members(
             members,
             attribute_id,
@@ -12540,13 +12561,26 @@ pub(super) fn collect_form_child_item_indexes_with_object_refs(
         let Some(column_name) = column_name.as_ref() else {
             continue;
         };
+        // A bound field may be named independently of its metadata column.
+        // Only use a UUID pair that identifies this owner's exact section.
+        let member = indexes
+            .bound_attribute_id_by_table_id
+            .get(table_id)
+            .and_then(|id| attribute_metadata_owners_by_id.get(id))
+            .and_then(|owner| {
+                current_data_metadata_member(
+                    owner,
+                    table_binding_key,
+                    column_binding_key,
+                    object_refs,
+                )
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| normalize_form_table_column_name(table_name, column_name));
         insert_unambiguous_form_binding(
             &mut table_current_data_routes,
             (table_id.clone(), column_binding_key.clone()),
-            format!(
-                "Items.{table_name}.CurrentData.{}",
-                normalize_form_table_column_name(table_name, column_name)
-            ),
+            format!("Items.{table_name}.CurrentData.{member}"),
         );
     }
     for ((table_id, column_binding_key), column_name) in
@@ -25735,6 +25769,28 @@ fn form_bound_chain_segment_fields(field: &str) -> Option<Vec<&str>> {
     (count.trim().parse::<usize>().ok()? == segments.len()).then(|| segments.to_vec())
 }
 
+fn form_register_collection<'a>(
+    value_type: &str,
+    collection: &[&str],
+    register: &[&str],
+    object_refs: &'a BTreeMap<String, String>,
+) -> Option<(&'static str, &'a str)> {
+    let [collection_marker] = collection else {
+        return None;
+    };
+    let collection_name = form_object_standard_property_name(
+        value_type,
+        collection_marker.trim().parse::<i64>().ok()?,
+    )?;
+    let [register_marker, register_uuid] = register else {
+        return None;
+    };
+    register_marker.trim().parse::<i64>().ok()?;
+    let register_uuid = parse_non_zero_uuid(register_uuid.trim())?;
+    let register_reference = object_refs.get(&register_uuid)?;
+    Some((collection_name, register_reference))
+}
+
 /// The record set of one register a document object writes its movements into.
 ///
 /// The chain is `{K,{attribute},{-8},{0,<register uuid>}[,{terminal}]}`: the
@@ -25769,19 +25825,8 @@ fn resolve_form_document_register_records_data_path(
     let [collection, register, rest @ ..] = members else {
         return None;
     };
-    let [collection_marker] = collection.as_slice() else {
-        return None;
-    };
-    let collection_name = form_object_standard_property_name(
-        value_type,
-        collection_marker.trim().parse::<i64>().ok()?,
-    )?;
-    let [register_marker, register_uuid] = register.as_slice() else {
-        return None;
-    };
-    register_marker.trim().parse::<i64>().ok()?;
-    let register_uuid = parse_non_zero_uuid(register_uuid.trim())?;
-    let register_reference = object_refs.get(&register_uuid)?;
+    let (collection_name, register_reference) =
+        form_register_collection(value_type, collection, register, object_refs)?;
     let (register_family, register_name) = register_reference.split_once('.')?;
     if register_name.contains('.') || !form_register_family_holds_document_records(register_family)
     {
@@ -25842,7 +25887,7 @@ fn resolve_form_document_register_records_data_path(
                         // chain has reached; a field of some other register
                         // named by the same marker would spell a path that
                         // register has no column for.
-                        if owner_reference != *register_reference {
+                        if owner_reference != register_reference {
                             return None;
                         }
                         format!("{relative_path}{suffix}")
@@ -25930,12 +25975,10 @@ const CALCULATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 11] = 
 /// that carries it, `ДвиженияАналитикиБюджетовРегистратор` of that same form.
 /// No marker is spelled two ways.
 ///
-/// The numbering is the family's own and cannot be borrowed across families:
-/// `-2` is `Period` here and `Recorder` on a calculation register. `Active` is
-/// a member the family has but no corpus binding names, so it has no evidenced
-/// marker here and the slot stays unresolved rather than being guessed.
-const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 3] =
-    [("-4", "LineNumber"), ("-3", "Recorder"), ("-2", "Period")];
+/// The record-set editor in #1117 also addresses the Active attribute.
+/// Its marker belongs to this register family, not to a calculation register.
+const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 4] =
+    ibcmd_1c_vocab::INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES;
 
 /// The register family and metadata reference a `cfg:<Family>RecordSet.<Name>`
 /// form-attribute type names.
@@ -26700,7 +26743,19 @@ fn walk_form_bound_chain_members(
                         let name = form_standard_attribute_name_for_type_reference(
                             reference,
                             marker.trim(),
-                        )?;
+                        )
+                        .or_else(|| {
+                            // The inverse mapping is evidenced for declared columns
+                            // and tabular-section fields. A scalar metadata field
+                            // keeps its narrower family-specific vocabulary.
+                            if let Some(field) = previous_metadata_reference
+                                && parse_metadata_data_path(field)?.role()
+                                    != MetadataDataPathRole::TabularAttribute
+                            {
+                                return None;
+                            }
+                            ibcmd_form_native::referenced_field_name(reference, marker.trim())
+                        })?;
                         // A catalogue's `Owner` reaches its one owner's own
                         // reference, so a further standard member of the
                         // owner can still be named (`….Owner.Owner`).
@@ -28063,8 +28118,12 @@ fn form_standard_attribute_table_for_type_reference(
         }
         (
             GeneratedMetadataOwnerFamily::InformationRegister,
-            GeneratedMetadataOwnerRole::RecordManager | GeneratedMetadataOwnerRole::RecordSet,
+            GeneratedMetadataOwnerRole::RecordManager,
         ) => Some(PERIOD_STANDARD_ATTRIBUTES),
+        (
+            GeneratedMetadataOwnerFamily::InformationRegister,
+            GeneratedMetadataOwnerRole::RecordSet,
+        ) => Some(&INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES),
         (GeneratedMetadataOwnerFamily::Document, GeneratedMetadataOwnerRole::Ref) => {
             Some(DOCUMENT_REF_STANDARD_ATTRIBUTES)
         }
@@ -29122,6 +29181,24 @@ pub(super) fn normalize_form_standard_data_path_name(name: &str) -> String {
         .iter()
         .find_map(|(source, target)| (*source == name).then_some((*target).to_string()))
         .unwrap_or_else(|| name.to_string())
+}
+
+fn current_data_metadata_member<'a>(
+    owner: &FormAttributeMetadataOwner,
+    table_key: &str,
+    column_key: &str,
+    object_refs: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let table = object_refs.get(form_table_uuid_binding_key(table_key)?.strip_prefix("0|")?)?;
+    let column = object_refs.get(form_table_uuid_binding_key(column_key)?.strip_prefix("0|")?)?;
+    let section = parse_metadata_data_path(table)?;
+    if section.role() != MetadataDataPathRole::TabularSection
+        || !form_attribute_matches_metadata_owner(owner, &section.owner_reference())
+    {
+        return None;
+    }
+    let member = column.strip_prefix(table)?.strip_prefix(".Attribute.")?;
+    (!member.is_empty() && !member.contains('.')).then_some(member)
 }
 
 fn form_table_uuid_binding_key(binding_key: &str) -> Option<&str> {

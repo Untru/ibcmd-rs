@@ -731,7 +731,7 @@ impl Descriptor {
             .map_err(EdtError::source)
         };
         let own = uuid(attribute(root, "uuid"))?;
-        let base = if shape.kind == "Subsystem" && base.is_none() {
+        let base = if matches!(shape.kind, "Subsystem" | "Report") && base.is_none() {
             None
         } else {
             Some(uuid(base)?)

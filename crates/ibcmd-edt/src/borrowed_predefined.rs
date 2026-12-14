@@ -70,6 +70,15 @@ impl Predefined {
         Ok(remove_child(&staged, "extension"))
     }
 
+    pub(super) fn require_checked_items(&self) -> Result<(), EdtError> {
+        if self.0.is_empty() || self.0.values().any(|state| *state != "AdoptedCheck") {
+            return Err(EdtError::new(
+                "checked predefined data requires adopted items",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn write_designer(&self, owner: &Path) -> Result<(), EdtError> {
         if self.0.is_empty() {
             return Ok(());

@@ -140,7 +140,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
         prefixes,
         &base_export.0,
         keys_by_output(&report),
-        main.as_ref(),
+        main.as_ref().map(|index| (index, source_version)),
         |image, expected| {
             verify_export(
                 image,
@@ -163,10 +163,18 @@ fn compile_tree_edit_from_export(
     prefixes: &[String],
     base_export: &Path,
     mut keys: BTreeMap<String, String>,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    context: Option<(
+        &crate::mssql_dump::extension::ResolvedIndexes,
+        InfobaseConfigSourceVersion,
+    )>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
-    let full_diff = diff_trees_normalized(base_export, input_dir)?;
+    let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
+    let compile_context = context.map(|(main, version)| {
+        let mut ctx = crate::load::ExtensionCompileContext::new(main);
+        full_diff.omit_restored_register_types(base_export, input_dir, &mut ctx, version);
+        ctx
+    });
     let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
     add_side_file_keys(
         &mut keys,
@@ -239,7 +247,7 @@ fn compile_tree_edit_from_export(
         base_rows,
         &compile_diff,
         &keys,
-        main,
+        compile_context,
     )
     .map_err(|error| {
         let text = error.to_string();
@@ -965,6 +973,13 @@ fn verify_export(
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
                 let accepted = if same_content(path, &left, &right)
+                    || crate::extension::adopted_type_witness::matches_sparse_register(
+                        path,
+                        &left,
+                        &right,
+                        main,
+                        source_version,
+                    )
                     || (path.ends_with("/Ext/Form.xml")
                         && (ibcmd_xml::source_defaults::extension_form_equal(
                             &left,

@@ -940,7 +940,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/business_process_tabular_section_attribute.rs",
-      "sha256": "9673dd85bafad65cda56bff1b9b5ce155a69d673b2c50b80c8e31aad898db0ab"
+      "sha256": "1de04ca1e0b64f123e4fe0d7e33333c98bda835cf2be9d731f35ac7659624ce6"
     },
     {
       "path": "crates/core/src/spec/metadata/business_process_template_ref.rs",
@@ -1132,7 +1132,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/configuration.rs",
-      "sha256": "978004578b8b7886108b79350f2448ab730c66da607f643d9a8ae297c9c65e16"
+      "sha256": "206e40c155ab1db92501509e4d6d6e3fc28a0c0722586c3821d27de3b6b9fdbb"
     },
     {
       "path": "crates/core/src/spec/metadata/constant.rs",
@@ -1156,7 +1156,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/data_processor_tabular_section.rs",
-      "sha256": "27cbe6609542fbfb21c3c820ddfc459f95365984f80c333972efbc6fbb036283"
+      "sha256": "435685dd7da34d2e7eb5da63af32508809adee4bbb42da61a085aec492957359"
     },
     {
       "path": "crates/core/src/spec/metadata/data_processor_tabular_section_attribute.rs",
@@ -1540,7 +1540,7 @@
     },
     {
       "path": "crates/formats-xml/src/characteristics.rs",
-      "sha256": "d27477a1c4453640d8ac4eed0fe0ab1e0fa517ef1b915d23f834e340b47a4641"
+      "sha256": "3fa4f7d5f54243c83c25eb922db6ea4bd2a18b5163d301b98d5fe4a294a14424"
     },
     {
       "path": "crates/formats-xml/src/children.rs",
@@ -2208,7 +2208,7 @@
     },
     {
       "path": "crates/formats/designer/src/metadata/business_process.rs",
-      "sha256": "4f0ad8def29f470ca574f6841af05d33eb09a3a3f1d12d07bd1cf072dbbf1b0b"
+      "sha256": "85a5159bf07e11dd26c8c563061967658f594f1abb7618050b14cbe0e066ee7a"
     },
     {
       "path": "crates/formats/designer/src/metadata/calculation_register.rs",
@@ -2424,7 +2424,7 @@
     },
     {
       "path": "crates/formats/edt/src/metadata/business_process.rs",
-      "sha256": "6de0c9839a1c71ec11305dd65672af8b3883e15c4628b38144e502f3f215e372"
+      "sha256": "03472dca06a9e9599ed786f35e942e688b1772637b1e078049b8934e7d986d51"
     },
     {
       "path": "crates/formats/edt/src/metadata/calculation_register.rs",
@@ -2476,7 +2476,7 @@
     },
     {
       "path": "crates/formats/edt/src/metadata/configuration.rs",
-      "sha256": "edb215eea199e0997b309c965d4f6f822844ba2544d1fac7c8c3ad8e59fdd53b"
+      "sha256": "a6206a6cb0952b9bee0a5afbd48af76b1b8b3b9328bb6d776b13f8316734dcc8"
     },
     {
       "path": "crates/formats/edt/src/metadata/constant.rs",
@@ -2484,7 +2484,7 @@
     },
     {
       "path": "crates/formats/edt/src/metadata/data_processor.rs",
-      "sha256": "6ecf9c883f50c5b1b13c172ee8205bf1f12f6c3d66ebfe384ab82b3961fb768b"
+      "sha256": "5e4e8a66d7c6c224ccc43706b70921f8fb05191677aeef799667d773f5cffbb1"
     },
     {
       "path": "crates/formats/edt/src/metadata/defined_type.rs",

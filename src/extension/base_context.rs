@@ -23,11 +23,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
         .with_context(|| format!("read main configuration {}", path.display()))?;
     let document = MetadataXml::parse(&bytes)?;
     let object = document.object()?;
-    if object.name != "Configuration"
-        || object
-            .path(&["Properties", "ConfigurationExtensionPurpose"])
-            .is_some()
-    {
+    if object.name != "Configuration" || super::build::is_extension_root(object) {
         bail!("--base-source must be a main configuration XML dump, not an extension");
     }
     if document.version() != Some(version.as_str()) {
@@ -56,7 +52,27 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     {
         insert(&mut object_refs, &entry.uuid, entry.full_name.clone())?;
     }
+    // Copied objects may own identically named fields with the same UUID.
+    // Keep their qualified declarations in the source, but never bind a
+    // global UUID lookup to whichever owner happened to be visited last.
+    let mut ambiguous_fields = BTreeMap::<String, String>::new();
     for (name, id) in &index.children {
+        let key = id.to_ascii_lowercase();
+        if let Some(previous) = ambiguous_fields.get(&key) {
+            if !same_field_in_different_owners(previous, name) {
+                bail!("ambiguous main-configuration reference UUID {id}: {previous}, {name}");
+            }
+            continue;
+        }
+        if object_refs
+            .get(&key)
+            .is_some_and(|previous| same_field_in_different_owners(previous, name))
+        {
+            object_refs.remove(&key);
+            role_field_refs.remove(&key);
+            ambiguous_fields.insert(key, name.clone());
+            continue;
+        }
         insert(&mut object_refs, id, name.clone())?;
         let mut parts = name.rsplit('.');
         if let (
@@ -220,6 +236,18 @@ pub(crate) fn require_separate_destination(root: &Path, destination: &Path) -> R
     Ok(())
 }
 
+fn same_field_in_different_owners(left: &str, right: &str) -> bool {
+    fn field(path: &str) -> Option<(&str, &str, &str, &str)> {
+        let mut parts = path.split('.');
+        let result = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        (parts.next().is_none() && matches!(result.2, "Attribute" | "Dimension" | "Resource"))
+            .then_some(result)
+    }
+    matches!((field(left), field(right)),
+        (Some((kind, owner, member, name)), Some((other_kind, other_owner, other_member, other_name)))
+            if kind == other_kind && owner != other_owner && member == other_member && name == other_name)
+}
+
 fn insert(map: &mut BTreeMap<String, String>, id: &str, name: String) -> Result<()> {
     if !is_uuid(id) {
         bail!("invalid main-configuration reference UUID {id}");
@@ -321,6 +349,24 @@ pub(super) fn provider(base: &ResolvedIndexes) -> BaseIndexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_fields_do_not_hide_other_uuid_collisions() {
+        let name = "DataProcessor.First.Attribute.Flag";
+        assert!(same_field_in_different_owners(
+            name,
+            "DataProcessor.Second.Attribute.Flag"
+        ));
+        for other in [
+            "DataProcessor.Second",
+            "Catalog.Second.Attribute.Flag",
+            "DataProcessor.Second.Attribute.Other",
+            "DataProcessor.Second.Dimension.Flag",
+            "DataProcessor.Second.TabularSection.Rows.Attribute.Flag",
+        ] {
+            assert!(!same_field_in_different_owners(name, other));
+        }
+    }
 
     #[test]
     fn reads_catalog_fields_from_the_base_source_by_object_id() {

@@ -22,6 +22,12 @@ pub const TEXT_FILL: &str = "Text";
 pub const ABSOLUTE_FONT: &str = "Absolute";
 
 pub const SHEET_NAMESPACE: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
+pub const UI_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/ui";
+pub const LINE: &str = "line";
+pub const STYLE: &str = "style";
+pub const UI_STYLE: &str = "v8ui:style";
+pub const CELL_LINE_TYPE: &str = "SpreadsheetDocumentCellLineType";
+pub const MAX_CELL_LINES: usize = 2048;
 pub const CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
 pub const FORM_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/logform";
 pub const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
@@ -29,7 +35,7 @@ pub const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 /// Namespace scope of the existing embedded-spreadsheet decoder projection.
 pub fn validation_document(fragment: &str) -> String {
     format!(
-        "<mxl:settings xmlns:mxl=\"{SHEET_NAMESPACE}\" xmlns:v8=\"{CORE_NAMESPACE}\" xmlns:xsi=\"{XSI_NAMESPACE}\">{fragment}</mxl:settings>"
+        "<mxl:settings xmlns:mxl=\"{SHEET_NAMESPACE}\" xmlns:v8=\"{CORE_NAMESPACE}\" xmlns:v8ui=\"{UI_NAMESPACE}\" xmlns:xsi=\"{XSI_NAMESPACE}\">{fragment}</mxl:settings>"
     )
 }
 
@@ -43,11 +49,26 @@ pub fn text_format(
     fill: bool,
     protection: Option<bool>,
 ) -> String {
+    text_format_with_border(font, width, fill, protection, None)
+}
+
+/// The regular cell border occupies all four edge slots of the format.
+pub fn text_format_with_border(
+    font: Option<usize>,
+    width: Option<u32>,
+    fill: bool,
+    protection: Option<bool>,
+    border: Option<usize>,
+) -> String {
     let mut mask = 0;
     let mut values = Vec::new();
     if let Some(font) = font {
         mask |= 1;
         values.push(font.to_string());
+    }
+    if let Some(border) = border {
+        mask |= 0b11110;
+        values.extend(std::iter::repeat_n(border.to_string(), 4));
     }
     if let Some(width) = width {
         mask |= 128;
@@ -96,6 +117,27 @@ pub fn row(index: u32, format: usize, cells: &[(u32, String)]) -> String {
     format!(",{index},{format},{count}{cells}")
 }
 
+/// Inverse of the cell descriptors in ibcmd_moxel::parse_moxel_line_table.
+pub fn cell_line(style: &str, width: u32, gap: bool) -> Option<String> {
+    if width > 1024 {
+        return None;
+    }
+    let code = match style {
+        "None" => 0,
+        "Solid" => 1,
+        "Dotted" => 2,
+        "Double" => 3,
+        "ThinDashed" => 4,
+        "ThickDashed" => 5,
+        "LargeDashed" => 6,
+        _ => return None,
+    };
+    Some(format!(
+        "1,{{4,0,{{0}},{code},{width},0,f527dc88-1d39-40b3-bcbb-d98b690ead68,{}}},0",
+        u8::from(gap)
+    ))
+}
+
 pub struct Document<'a> {
     pub language: &'a str,
     pub default_format: &'a str,
@@ -110,6 +152,15 @@ pub struct Document<'a> {
 
 impl Document<'_> {
     pub fn encode(&self) -> String {
+        self.encode_with_lines(&[])
+    }
+
+    pub fn encode_with_lines(&self, lines: &[String]) -> String {
+        let palette = if lines.is_empty() {
+            "{0}".to_owned()
+        } else {
+            format!("{{{},{}}}", lines.len(), lines.join(","))
+        };
         let formats = self
             .formats
             .iter()
@@ -121,7 +172,7 @@ impl Document<'_> {
             .map(|value| format!(",{value}"))
             .collect::<String>();
         format!(
-            "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{},{},{{0}},0,\
+            "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{},{},{palette},0,\
              {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{},2,{}{},\
              {{{},0,00000000-0000-0000-0000-000000000000,0}},{},0,0,0,0,0,0,0,0,{},{{0}},{{0}},{{0}},\"\",\
              {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\

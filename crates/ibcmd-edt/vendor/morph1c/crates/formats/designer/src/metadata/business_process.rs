@@ -169,6 +169,12 @@ impl LocusMap for DesignerAttribute {
 pub struct DesignerTabularSectionAttribute;
 impl LocusMap for DesignerTabularSectionAttribute {
     fn lookup(&self, field: FieldId) -> Option<FieldProjection> {
+        if field == irc::F_CHOICE_PARAMETERS {
+            return Some(fp(
+                &["ChoiceParameters"],
+                Codec::ChoiceParameters(formats_xml::choice_parameters::ChoiceParametersDialect::Designer),
+            ));
+        }
         base_lookup(field)
     }
 }

@@ -95,7 +95,7 @@ pub const F_DEFAULT_REPORT_SETTINGS_FORM: FieldId = FieldId(26);
 pub const F_DEFAULT_REPORT_APPEARANCE_TEMPLATE: FieldId = FieldId(27);
 /// `defaultDynamicListSettingsForm` — Designer-only ref. Default "".
 pub const F_DEFAULT_DYNAMIC_LIST_SETTINGS_FORM: FieldId = FieldId(28);
-/// `defaultSearchForm` — Designer-only ref. Default "".
+/// `defaultSearchForm` — optional EDT form reference. Default "".
 pub const F_DEFAULT_SEARCH_FORM: FieldId = FieldId(29);
 /// `defaultDataHistoryChangeHistoryForm` — Designer-only ref. Default "".
 pub const F_DEFAULT_DH_CHANGE_HISTORY_FORM: FieldId = FieldId(30);

@@ -84,7 +84,8 @@ pub use standard_attributes::{
     CHART_OF_ACCOUNTS_STANDARD_ATTRIBUTE_DEFINITIONS, CHART_OF_ACCOUNTS_STANDARD_TABULAR_SECTIONS,
     CHART_OF_CALCULATION_TYPES_STANDARD_ATTRIBUTE_DEFINITIONS,
     CHART_OF_CALCULATION_TYPES_STANDARD_TABULAR_SECTIONS, DOCUMENT_STANDARD_ATTRIBUTES,
-    StandardTabularSectionDefinition, accumulation_register_record_set_standard_attribute_name,
+    INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES, StandardTabularSectionDefinition,
+    accumulation_register_record_set_standard_attribute_name,
     chart_of_accounts_sole_standard_tabular_section_name,
     chart_of_accounts_standard_attribute_definitions, chart_of_accounts_standard_tabular_section,
 };

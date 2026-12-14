@@ -508,6 +508,39 @@ pub(crate) fn common_form_state_preserved(source: &[u8], exported: &[u8], active
         .is_some_and(|projection| equal(source, &projection))
 }
 
+/// A sparse adopted root may acquire its default purpose during bootstrap.
+/// Only the one generated Patch node is removed from the readback.
+pub(super) fn implicit_patch_matches(source: &[u8], exported: &[u8]) -> bool {
+    let Ok(metadata) = super::MetadataXml::parse(source) else {
+        return false;
+    };
+    if !metadata.object().is_ok_and(super::implicit_patch_root) {
+        return false;
+    }
+    let Some(output) = Document::parse(exported) else {
+        return false;
+    };
+    let mut purposes = output.nodes.iter().filter(|node| {
+        node.is(MD, b"ConfigurationExtensionPurpose")
+            && output
+                .parent(node)
+                .filter(|properties| properties.is(MD, b"Properties"))
+                .and_then(|properties| output.parent(properties))
+                .is_some_and(|owner| owner.parent == Some(0) && owner.is(MD, b"Configuration"))
+    });
+    let Some(purpose) = purposes.next() else {
+        return false;
+    };
+    if purposes.next().is_some()
+        || &exported[purpose.span()]
+            != b"<ConfigurationExtensionPurpose>Patch</ConfigurationExtensionPurpose>"
+    {
+        return false;
+    }
+    apply_replacements(exported, vec![(purpose.span(), b"")])
+        .is_some_and(|projection| ibcmd_xml::equal_ignoring_source_formatting(source, &projection))
+}
+
 fn compare(
     source: &[u8],
     exported: &[u8],
@@ -1198,4 +1231,22 @@ mod tests {
             None
         ));
     }
+}
+
+#[test]
+fn patch_default_does_not_mask_other_root_differences() {
+    let source = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="11111111-1111-4111-8111-111111111111"><Properties><Name>Probe</Name><ObjectBelonging>Adopted</ObjectBelonging><ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode></Properties></Configuration></MetaDataObject>"#;
+    let output = source.replace(
+        "</Properties>",
+        "<ConfigurationExtensionPurpose>Patch</ConfigurationExtensionPurpose></Properties>",
+    );
+    let same = |a: &str, b: &str| implicit_patch_matches(a.as_bytes(), b.as_bytes());
+    assert!(same(source, &output));
+    assert!(!same(source, &output.replace("Probe", "Other")));
+    assert!(!same(source, &output.replace("Patch", "AddOn")));
+    assert!(!same(
+        &source.replace("Adopted", "Own"),
+        &output.replace("Adopted", "Own")
+    ));
+    assert!(!same(&output, &output));
 }

@@ -63,8 +63,18 @@ pub(crate) fn prepare(
     descriptors.sort();
     for path in descriptors {
         let relative = path.strip_prefix(source)?;
-        let restored =
-            restore_descriptor(&path, witness.as_deref(), base, relative, version, &mut ids);
+        let restored = fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| {
+                restore_descriptor(
+                    &bytes,
+                    witness.as_deref(),
+                    base,
+                    relative,
+                    version,
+                    &mut ids,
+                )
+            });
         match restored {
             Ok(Some(bytes)) => {
                 prepared.overrides.insert(path, Arc::new(bytes));
@@ -81,17 +91,16 @@ pub(crate) fn prepare(
     Ok(prepared)
 }
 
-fn restore_descriptor(
-    path: &Path,
+pub(crate) fn restore_descriptor(
+    bytes: &[u8],
     witness: Option<&Path>,
     base: Option<&ResolvedIndexes>,
     relative: &Path,
     version: InfobaseConfigSourceVersion,
     ids: &mut BTreeSet<Uuid>,
 ) -> Result<Option<Vec<u8>>> {
-    let bytes = fs::read(path)?;
     if witness.is_none() {
-        let metadata = MetadataXml::parse(&bytes)?;
+        let metadata = MetadataXml::parse(bytes)?;
         let register = metadata.object()?;
         if register
             .path(&["Properties", "ObjectBelonging"])
@@ -101,7 +110,7 @@ fn restore_descriptor(
             return Ok(None);
         }
     }
-    let original = XmlReader::from_slice(&bytes)?;
+    let original = XmlReader::from_slice(bytes)?;
     let object = metadata_object(&original, version, "InformationRegister")?;
     let properties = required_child(object, "Properties")?;
     validate_scope(properties)?;
@@ -134,6 +143,36 @@ fn restore_descriptor(
     }
     ids.extend(generated_ids);
     Ok(Some(bytes))
+}
+
+/// EDT may omit the register's own generated IDs. Reconstruct exactly that
+/// block from a validated readback, then compare the entire descriptor.
+pub(crate) fn matches_sparse_register(
+    path: &str,
+    source: &[u8],
+    exported: &[u8],
+    main: Option<&ResolvedIndexes>,
+    version: InfobaseConfigSourceVersion,
+) -> bool {
+    let Some(main) = main else { return false };
+    if !path
+        .strip_prefix("InformationRegisters/")
+        .is_some_and(|file| !file.contains('/') && file.ends_with(".xml"))
+    {
+        return false;
+    }
+    let (Ok(source), Ok(exported_xml)) = (
+        XmlReader::from_slice(source),
+        XmlReader::from_slice(exported),
+    ) else {
+        return false;
+    };
+    let Ok((expected, ids)) = complete(&source, &exported_xml, version) else {
+        return false;
+    };
+    !ids.iter()
+        .any(|id| main.type_index.contains_key(&id.to_string()))
+        && expected == exported
 }
 
 fn read_witness(root: &Path, relative: &Path) -> Result<Vec<u8>> {

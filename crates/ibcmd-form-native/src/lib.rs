@@ -5670,6 +5670,8 @@ pub struct ConfigurationObject {
     pub owners: Vec<String>,
     /// Every field, keyed by name; a name that two tags share keeps both.
     pub fields: BTreeMap<String, Vec<ConfigurationField>>,
+    /// The register's recorder owns the rows and their activity flag.
+    pub recorder_subordinate: bool,
     /// Each tabular section's own fields.
     pub sections: BTreeMap<String, BTreeMap<String, Vec<ConfigurationField>>>,
     /// A defined type's own `<Properties><Type>`, which a data path walks on
@@ -5847,6 +5849,27 @@ fn data_path_standard_attribute(scope: &str, name: &str) -> Option<&'static str>
     DATA_PATH_STANDARD_ATTRIBUTES
         .iter()
         .find_map(|(entry, member, value)| (*entry == scope && *member == name).then_some(*value))
+}
+
+/// Inverse of the writer's family-specific markers when a chain has
+/// already reached a typed reference column or metadata field. The owning
+/// object's RegisterRecords collection is not a scalar reference member.
+pub fn referenced_field_name(reference: &str, marker: &str) -> Option<&'static str> {
+    let (family, name) = reference.strip_prefix("cfg:")?.split_once('.')?;
+    if name.is_empty() {
+        return None;
+    }
+    let scope = match family {
+        "DocumentRef" => "Document",
+        "CatalogRef" => "Catalog",
+        "BusinessProcessRef" => "BusinessProcess",
+        _ => return None,
+    };
+    DATA_PATH_STANDARD_ATTRIBUTES
+        .iter()
+        .find_map(|&(class, member, code)| {
+            (class == scope && code == marker && member != "RegisterRecords").then_some(member)
+        })
 }
 
 /// The metadata object a declared type names, as `"<Class>.<Name>"`.
@@ -6303,7 +6326,31 @@ fn resolve_data_path_tokens<'a>(
                         let object = keys.iter().find_map(|key| source.object(key))?;
                         let (segment, next) = resolve_metadata_data_path_part(
                             source, &object, &keys, &section, name, extra,
-                        )?;
+                        )
+                        .or_else(|| {
+                            // Record keys and managers share this metadata, but only a
+                            // record set (direct or via document movements) has Active.
+                            let [ty] = attribute?.types.as_slice() else {
+                                return None;
+                            };
+                            let record_set = match prefix.as_slice() {
+                                [_] => ty.starts_with("cfg:InformationRegisterRecordSet."),
+                                [_, collection, _] => {
+                                    collection == "RegisterRecords"
+                                        && ty.starts_with("cfg:DocumentObject.")
+                                }
+                                _ => false,
+                            };
+                            if !record_set || !object.recorder_subordinate || section.is_some() {
+                                return None;
+                            }
+                            ibcmd_1c_vocab::INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES
+                                .iter()
+                                .find_map(|(marker, member)| {
+                                    (*member == name)
+                                        .then(|| (format!("{{{marker}}}"), DataPathContext::Stop))
+                                })
+                        })?;
                         note_data_path_step(|| {
                             Some((
                                 segment.clone(),
@@ -9003,6 +9050,7 @@ mod tests {
                 uuid: "f87d43ef-51a7-4023-8420-68cb17e482c2".to_string(),
                 class: "Document".to_string(),
                 owners: Vec::new(),
+                recorder_subordinate: false,
                 fields: BTreeMap::from([(
                     "Получатели".to_string(),
                     field(
@@ -9209,6 +9257,93 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn information_record_set_active_uses_the_register_marker() {
+        let mut form = form_with(vec![
+            (
+                "Rows",
+                attribute("1", &["cfg:InformationRegisterRecordSet.Rates"]),
+            ),
+            (
+                "Key",
+                attribute("2", &["cfg:InformationRegisterRecordKey.Rates"]),
+            ),
+        ]);
+        form.items.insert(
+            "Grid".into(),
+            DataPathItem {
+                id: "3".into(),
+                data_path: Some("Rows".into()),
+            },
+        );
+        let registry = |recorder_subordinate| {
+            TestConfiguration::new(vec![(
+                "InformationRegister.Rates",
+                ConfigurationObject {
+                    class: "InformationRegister".into(),
+                    recorder_subordinate,
+                    ..ConfigurationObject::default()
+                },
+            )])
+        };
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&registry(false)), "Rows.Active"),
+            None
+        );
+        let configuration = registry(true);
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&configuration), "Rows.Active").as_deref(),
+            Some("{2,{1},{-5}}")
+        );
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&configuration), "Items.Grid.CurrentData.Active"),
+            Some(format!("{{2,{{3,{FORM_ITEM_NAMESPACE_UUID}}},{{-5}}}}"))
+        );
+        for invalid in ["Key.Active", "Rows.Unknown", "Rows.Active.Nested"] {
+            assert_eq!(
+                resolve_form_data_path(&form, Some(&configuration), invalid),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn information_record_set_active_through_document_movements() {
+        let form = form_with(vec![(
+            "Object",
+            attribute("1", &["cfg:DocumentObject.Operation"]),
+        )]);
+        let id = "22222222-2222-4222-8222-222222222222";
+        for dependent in [false, true] {
+            let configuration = TestConfiguration::new(vec![
+                (
+                    "Document.Operation",
+                    ConfigurationObject {
+                        class: "Document".into(),
+                        ..ConfigurationObject::default()
+                    },
+                ),
+                (
+                    "InformationRegister.Rates",
+                    ConfigurationObject {
+                        class: "InformationRegister".into(),
+                        uuid: id.into(),
+                        recorder_subordinate: dependent,
+                        ..ConfigurationObject::default()
+                    },
+                ),
+            ]);
+            assert_eq!(
+                resolve_form_data_path(
+                    &form,
+                    Some(&configuration),
+                    "Object.RegisterRecords.Rates.Active"
+                ),
+                dependent.then(|| format!("{{4,{{1}},{{-8}},{{0,{id}}},{{-5}}}}"))
+            );
+        }
+    }
+
     #[test]
     fn form_scope_calculation_register_record_set_paths_preserve_family_markers() {
         let form = form_with(vec![

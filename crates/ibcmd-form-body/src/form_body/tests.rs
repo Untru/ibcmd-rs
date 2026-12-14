@@ -8148,6 +8148,36 @@ fn indexes_table_current_data_metadata_uuid_bindings_per_table_and_rejects_colli
         Some("Items.ВыбранныеОтправители.CurrentData.Отправитель")
     );
 
+    let owner_table = table.replace("ВыбранныеОтправители", "Rows");
+    let editor = field("149", "EditorOwner").replace("{18,", "{0,");
+    let refs = BTreeMap::from([
+        (
+            table_binding_uuid.to_owned(),
+            "Catalog.Doc.TabularSection.Rows".to_owned(),
+        ),
+        (
+            column_binding_uuid.to_owned(),
+            "Catalog.Doc.TabularSection.Rows.Attribute.Owner".to_owned(),
+        ),
+    ]);
+    let indexes = collect_form_child_item_indexes_with_object_refs(
+        &[&owner_table, &editor],
+        &[data_path_typed_form_attribute(
+            "1",
+            "Object",
+            "cfg:CatalogObject.Doc",
+        )],
+        &refs,
+        None,
+    );
+    assert_eq!(
+        indexes
+            .type_link_data_path_by_table_column
+            .get(&("81".to_owned(), format!("0|{column_binding_uuid}")))
+            .map(String::as_str),
+        Some("Items.Rows.CurrentData.Owner")
+    );
+
     let conflicting = field("150", "ВыбранныеОтправителиДругойОтправитель");
     let ambiguous = collect_form_child_item_indexes_with_object_refs(
         &[table.as_str(), sender.as_str(), conflicting.as_str()],
@@ -19726,6 +19756,49 @@ fn data_path_typed_form_attribute(id: &str, name: &str, reference: &str) -> Form
     attribute
 }
 
+#[test]
+fn saved_field_uses_the_attribute_that_owns_the_save_list() {
+    let id = "e7000000-0022-4000-8000-000000000100";
+    let binding = FormAttributeSaveFieldBinding {
+        key: format!("0|{id}"),
+        metadata_uuid: Some(id.into()),
+        members: Vec::new(),
+        physical_members: Some(format!("0:{id}")),
+    };
+    let mut attrs = [data_path_typed_form_attribute(
+        "1",
+        "Main",
+        "cfg:DataProcessorObject.Test",
+    )];
+    apply_form_attribute_save_field_bindings(
+        &mut attrs,
+        &BTreeMap::from([("Main".into(), vec![binding.clone()])]),
+        &BTreeMap::from([(binding.key, "Other.Period".into())]),
+        &BTreeMap::from([(id.into(), "DataProcessor.Test.Attribute.Period".into())]),
+    );
+    assert_eq!(attrs[0].save_fields, ["Main.Period"]);
+}
+
+#[test]
+fn information_record_set_active_uses_the_register_marker() {
+    let rows =
+        data_path_typed_form_attribute("1", "Rows", "cfg:InformationRegisterRecordSet.Rates");
+    let field = data_path_input_field("21", "RowsАктивность", "{2,{1},{-5}}");
+    let xml = data_path_child_items_xml(&[&field], &[rows], &BTreeMap::new());
+    assert!(xml.contains("<DataPath>Rows.Active</DataPath>"), "{xml}");
+    assert_eq!(
+        form_register_record_set_standard_attribute_name("InformationRegister", "-5"),
+        Some("Active")
+    );
+    assert_eq!(
+        form_standard_attribute_name_for_type_reference(
+            "cfg:InformationRegisterRecordManager.Rates",
+            "-5"
+        ),
+        None
+    );
+}
+
 /// The standard-attribute marker is read against the attribute's own generated
 /// owner type, never against the marker alone.
 ///
@@ -20535,6 +20608,20 @@ fn resolves_the_standard_period_variant_column() {
 #[test]
 fn dereferences_a_declared_column_through_its_own_type_family() {
     for (reference, marker, expected) in [
+        ("cfg:BusinessProcessRef.Flow", "-2", "Заказы.Ссылка.Number"),
+        ("cfg:BusinessProcessRef.Flow", "-3", "Заказы.Ссылка.Date"),
+        ("cfg:BusinessProcessRef.Flow", "-5", "Заказы.Ссылка.Ref"),
+        ("cfg:DocumentRef.Order", "-7", "Заказы.Ссылка.Posted"),
+        ("cfg:DocumentRef.Order", "-4", "Заказы.Ссылка.DeletionMark"),
+        ("cfg:CatalogRef.Items", "-7", "Заказы.Ссылка.DeletionMark"),
+        ("cfg:CatalogRef.Items", "-4", "Заказы.Ссылка.Parent"),
+        ("cfg:CatalogRef.Items", "-8", "Заказы.Ссылка.Ref"),
+        ("cfg:CatalogRef.Items", "-10", "Заказы.Ссылка.Predefined"),
+        (
+            "cfg:CatalogRef.Items",
+            "-13",
+            "Заказы.Ссылка.PredefinedDataName",
+        ),
         (
             "cfg:DocumentRef.ЗаказПоставщику",
             "-2",

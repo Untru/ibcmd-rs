@@ -71,3 +71,9 @@ pub const PRESENTATIONS: &[&str] = &[
     "ExtendedRecordPresentation",
     "Explanation",
 ];
+
+/// The write mode belongs to the register, not to one of its fields.
+pub fn is_write_mode_path(path: &[String]) -> bool {
+    matches!(path, [_, kind, properties, property]
+        if kind == KIND && properties == "Properties" && property == "WriteMode")
+}

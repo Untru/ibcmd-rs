@@ -496,6 +496,7 @@ pub(crate) fn compile_descriptor_with_reference(
         )? as i64);
         fields[44] = Brace::num(match p.child_text("ConfigurationExtensionPurpose") {
             Some("Patch") => 0,
+            None if implicit_patch_root(original) => 0,
             Some("Customization") => 1,
             Some("AddOn") => 2,
             other => bail!("unknown extension purpose {other:?}"),
@@ -708,6 +709,26 @@ fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> R
         replace_headers(f, headers)?;
     }
     Ok(())
+}
+
+/// Trees produced from sparse EDT extensions before the default was emitted
+/// can lack the purpose. Require the extension markers together. An explicit
+/// but invalid purpose must still reach the regular validation.
+fn implicit_patch_root(object: &Element) -> bool {
+    object.name == "Configuration"
+        && is_adopted(object)
+        && object.child("Properties").is_some_and(|p| {
+            p.child("ConfigurationExtensionPurpose").is_none()
+                && p.child_text("ConfigurationExtensionCompatibilityMode")
+                    .is_some_and(|mode| !mode.trim().is_empty())
+        })
+}
+
+pub(crate) fn is_extension_root(object: &Element) -> bool {
+    object
+        .path(&["Properties", "ConfigurationExtensionPurpose"])
+        .is_some()
+        || implicit_patch_root(object)
 }
 
 pub(crate) fn is_adopted(object: &Element) -> bool {
@@ -1125,12 +1146,15 @@ pub(crate) fn verify_source(
                     .strip_prefix("Roles/")
                     .and_then(|path| path.split_once('/'))
                     .is_some_and(|(_, path)| path == "Ext/Rights.xml");
-                !(source_equivalence::native_normalization(expected, actual, base, |name| {
-                    descriptors.index.generated_types.contains_key(name)
-                }) || (n.ends_with("/Ext/Template.xml")
-                    && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
-                        expected, actual,
-                    ))
+                !((n.as_str() == "Configuration.xml"
+                    && source_equivalence::implicit_patch_matches(expected, actual))
+                    || source_equivalence::native_normalization(expected, actual, base, |name| {
+                        descriptors.index.generated_types.contains_key(name)
+                    })
+                    || (n.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
+                            expected, actual,
+                        ))
                     || (n.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(expected, actual))
                     || (n.ends_with("/Ext/Form.xml")

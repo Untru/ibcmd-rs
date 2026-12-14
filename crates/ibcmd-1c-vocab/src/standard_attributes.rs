@@ -81,6 +81,16 @@ pub const CHART_OF_CALCULATION_TYPES_STANDARD_TABULAR_SECTIONS:
     ),
 ];
 
+/// Information register standard markers, keyed by family as in the
+/// metadata writer's information_register_marker and role descriptors.
+/// Record-set fields use the negative marker, never the role ordinal.
+pub const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 4] = [
+    ("-5", "Active"),
+    ("-4", "LineNumber"),
+    ("-3", "Recorder"),
+    ("-2", "Period"),
+];
+
 pub const ACCUMULATION_REGISTER_BALANCE_STANDARD_ATTRIBUTES: [(&str, &str); 5] = [
     ("-9", "RecordType"),
     ("-5", "Active"),

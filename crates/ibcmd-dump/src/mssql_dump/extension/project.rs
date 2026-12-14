@@ -707,6 +707,34 @@ mod tests {
     const EXTENDED_OBJECT: (&str, u8) = ("9595ddd6-e72c-47ad-a156-672db811628c", 2);
 
     #[test]
+    fn adopted_template_state_and_base_are_projected_from_the_storage_tail() {
+        let id = "81390000-0000-4000-8000-000000000003";
+        let base = "640d7486-8abd-40aa-a244-2ed899b7225a";
+        let template = include_str!(
+            "../../../../../tests/fixtures/1c-fixtures/tools/coverage/trial_inputs/reports/1115-template.txt"
+        ).trim();
+        let adopted = super::super::parse_adopted_tail(
+            id,
+            &["1", "2", EXTENDED_OBJECT.0, "2", template, "3", base, "0"],
+            super::super::HeaderSpelling::Current,
+        )
+        .unwrap();
+        let xml = format!(
+            "<MetaDataObject>\r\n\t<Template uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Sheet</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<TemplateType>SpreadsheetDocument</TemplateType>\r\n\t\t</Properties>\r\n\t</Template>\r\n</MetaDataObject>"
+        );
+        let projected = project_object_xml(&xml, &context(adopted.clone())).unwrap();
+        assert!(projected.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(projected.contains(&format!(
+            "<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>"
+        )));
+        assert!(projected.contains("<xr:Property>Template</xr:Property>"));
+        assert!(projected.contains("<xr:State>Extended</xr:State>"));
+        assert!(
+            project_object_xml(&xml.replace("Template", "Document"), &context(adopted)).is_err()
+        );
+    }
+
+    #[test]
     fn adopted_service_modules_get_a_state_and_keep_their_mapping() {
         const MODULE: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
         for kind in ["HTTPService", "WebService"] {

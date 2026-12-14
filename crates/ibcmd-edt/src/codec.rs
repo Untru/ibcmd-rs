@@ -151,6 +151,25 @@ pub(crate) fn validate_project_root(
 ) -> Result<(), EdtError> {
     let extension =
         morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties);
+    // Designer has no section-level fill value on a data processor. The
+    // default is absent from the sparse bag. Never drop a non-default value.
+    for processor in config
+        .objects
+        .iter()
+        .filter(|obj| obj.kind.as_str() == "DataProcessor")
+    {
+        for section in &processor.children {
+            if section.kind.as_str() == "DataProcessor.TabularSection"
+                && section.properties.iter().any(|(field, _)| {
+                    *field == morph1c_core::spec::metadata::data_processor_tabular_section::F_FILL_VALUE
+                })
+            {
+                return Err(EdtError::new(
+                    "DataProcessor.TabularSection has a non-default fillValue without a Designer equivalent",
+                ));
+            }
+        }
+    }
     validate_project_intent(base, nature, extension)
 }
 
@@ -268,6 +287,7 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
         "README.md"
             | ".settings/Default.cset"
             | ".settings/com.e1c.g5.v8.dt.check.prefs"
+            | ".settings/com.e1c.g5.v8.dt.formatter.bsl.prefs"
             | ".settings/com.e1c.langtool.v8.dt.prefs"
             | ".settings/com.e1c.v8codestyle.autosort.prefs"
             | ".settings/com.e1c.v8codestyle.bsl.prefs"
@@ -518,6 +538,49 @@ pub(crate) fn eclipse_project(bytes: &[u8], complete: bool) -> Result<EclipsePro
     })
 }
 
+/// The EDT projection stops visiting predefined items at its first error.
+/// A later sibling then triggers the unclaimed-cell check before the engine
+/// can report that error. Replay just the failed descriptor in the private
+/// snapshot, preserving the full preflight report and its rejection.
+fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> EdtError {
+    use morph1c_pipeline::{ConvertError, KindSupport};
+
+    if let ConvertError::Unsupported(report) = &mut error
+        && report.format == Format::Edt
+    {
+        for entry in &mut report.entries {
+            if entry.kind == "ChartOfCharacteristicTypes"
+                && let KindSupport::ReadError(message) = &mut entry.support
+                && let Some(detail) = predefined_failure(root, message)
+            {
+                *message = detail;
+            }
+        }
+    }
+    EdtError::source(error)
+}
+
+fn predefined_failure(root: &Path, message: &str) -> Option<String> {
+    // The probe identifies the failing descriptor as "<name>: <error>".
+    let (name, reason) = message.split_once(": ")?;
+    if name.is_empty() || !reason.contains("predefined/") {
+        return None;
+    }
+    bounded::component(name).ok()?;
+    let path = root
+        .join("ChartsOfCharacteristicTypes")
+        .join(name)
+        .join(format!("{name}.mdo"));
+    let bytes = std::fs::read(path).ok()?;
+    let descriptor = formats_xml::read::parse(&bytes).ok()?;
+    match formats_xml::predefined_cct::decode_edt(&descriptor.root) {
+        morph1c_core::engine::Decoded::Error(cause) if !reason.contains(&cause) => {
+            Some(format!("{name}: predefined: {cause}. {reason}"))
+        }
+        _ => None,
+    }
+}
+
 /// Stage only a validated, immutable snapshot. Borrowed readers never see the
 /// caller's directory or concurrent mutations. The private codec cannot publish.
 pub(crate) fn read_codec(
@@ -528,7 +591,7 @@ pub(crate) fn read_codec(
     let run = || {
         let (mut config, skipped) =
             morph1c_pipeline::read_config(format, root, &ConvertOptions::default())
-                .map_err(EdtError::source)?;
+                .map_err(|error| codec_read_error(root, error))?;
         if !skipped.is_empty() {
             return Err(EdtError::new("codec unexpectedly skipped metadata"));
         }
@@ -1989,6 +2052,43 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edt_predefined_failure_keeps_the_type_error_before_valid_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ChartsOfCharacteristicTypes/Probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let descriptor = dir.join("Probe.mdo");
+        for wide in [false, true] {
+            let sibling = if wide {
+                r#"<items id="a1000000-0000-4000-8000-000000001202">
+                   <name>Next</name><type><types>Boolean</types></type></items>"#
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:ChartOfCharacteristicTypes xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+    uuid="a1000000-0000-4000-8000-000000001200">
+  <name>Probe</name>
+  <type><types>Boolean</types></type>
+  <predefined>
+    <items id="a1000000-0000-4000-8000-000000001201">
+      <name>First</name><type><types>UnknownType</types></type>
+    </items>{sibling}
+  </predefined>
+</mdclass:ChartOfCharacteristicTypes>"#
+            );
+            std::fs::write(&descriptor, xml).unwrap();
+            let error = read_codec(Format::Edt, root.path(), FormatVersion::new(2, 20))
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(error.matches("unknown EDT type-id").count(), 1, "{error}");
+            assert!(error.contains("UnknownType"), "{error}");
+            assert_eq!(error.contains("source cell(s)"), wide, "{error}");
+        }
+    }
 
     #[test]
     fn dcs_normalizes_physical_line_breaks_but_preserves_character_references() {

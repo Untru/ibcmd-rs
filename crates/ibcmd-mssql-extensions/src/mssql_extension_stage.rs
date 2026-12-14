@@ -29,9 +29,9 @@ const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 5] =
 /// fixtures of upstream PR 387). Both are now evidenced staging formats;
 /// the exact platform capability and format pairing are checked separately.
 const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
-/// Older standalone CFE inputs backed by the platform-made compatibility-form
-/// fixtures. They are readable containers, not evidenced SQL staging targets.
-const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_322];
+/// Older standalone CFE inputs, including observed 216 and 217 manifests
+/// with 80317 (#1108, #1109). This list only governs reading containers.
+const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 4] = [80_317, 80_318, 80_319, 80_322];
 /// Older stored SQL manifests observed during extension dependency scans.
 const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;

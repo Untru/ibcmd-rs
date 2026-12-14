@@ -137,7 +137,13 @@ fn decode_edt_one(el: &Element) -> Result<Vec<PropertyValue>, String> {
             _ if i == 0 || i == 6 => {
                 rec.push(PropertyValue::Str(String::new()));
             }
-            _ if matches!(i, 2 | 4 | 5 | 10 | 11) => {
+            // Sparse bindings omit unset paths. An explicit "0" stays distinct.
+            _ if matches!(
+                EDT_TAGS[i],
+                "typesFilterField" | "dataPathField" | "multipleValuesUseField"
+                    | "objectField" | "valueField" | "multipleValuesKeyField"
+                    | "multipleValuesOrderField"
+            ) => {
                 rec.push(PropertyValue::Str("-1".to_owned()));
             }
             _ if i == 3 => {
