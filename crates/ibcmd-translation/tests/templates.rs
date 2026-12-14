@@ -86,7 +86,7 @@ fn dictionary(root: &Path) -> DictionaryProject {
     for (path, contents) in [
         (
             "src/CommonTemplates/Sheet/Template_ro.lstr",
-            "Row.4.Cell.3.Content=Text fix\nFormats.2.Content=Localized format\n",
+            "Row.4.Cell.3.Content=Text fix\nFormats.1.Content=13\nFormats.2.Content=Localized format\n",
         ),
         (
             "src/Reports/Report/Templates/Schema/Template_ro.lstr",
@@ -117,6 +117,161 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         scopes: &[],
         fill_empty_from_source: false,
     }
+}
+
+#[test]
+fn edt_adds_another_language_to_a_format_without_source_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(temp.path());
+    let mut opts = options(Edt);
+    opts.fill_empty_from_source = true;
+    let sheet = CELL.replace(
+        "</document>",
+        "<format/><format><format/></format></document>",
+    );
+    let first = apply_xml_translations(&source(Edt, &sheet), None, &[project], &opts).unwrap();
+    let mut files = first.tree.entries().to_vec();
+    let config = files
+        .iter_mut()
+        .find(|f| f.path().as_str().ends_with("/Configuration.mdo"))
+        .unwrap();
+    *config = entry(config.path().as_str(), &std::str::from_utf8(config.bytes()).unwrap().replace("</Configuration>", "<languages><name>Russian</name><languageCode>ru</languageCode></languages></Configuration>"));
+    let tree = SourceTree::new(files).unwrap();
+    fs::write(
+        temp.path()
+            .join("src/CommonTemplates/Sheet/Template_ru.lstr"),
+        "Formats.2.Content=Second format\n",
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    opts.target_languages = &["ru"];
+    let result = apply_xml_translations(&tree, None, &dictionaries, &opts).unwrap();
+    let file = result
+        .tree
+        .entries()
+        .iter()
+        .find(|f| f.path().as_str().ends_with(".mxlx"))
+        .unwrap();
+    let xml = std::str::from_utf8(file.bytes()).unwrap();
+    assert!(xml.contains("<v8:lang>ro</v8:lang><v8:content>Localized format</v8:content>"));
+    assert!(xml.contains("<v8:lang>ru</v8:lang><v8:content>Second format</v8:content>"));
+}
+
+#[test]
+fn repeated_dcs_source_fill_preserves_an_existing_translation() {
+    let xml = COMPOSITION.replace(
+        "Sum(Amount)",
+        r#"NStr("en = 'year'") + NStr("en = 'year'; ro = 'existing'")"#,
+    );
+    let tree = source_with_templates(Edt, CELL, &xml);
+    let mut opts = options(Edt);
+    opts.fill_empty_from_source = true;
+    let temp = tempfile::tempdir().unwrap();
+    let without_source = dictionary(temp.path());
+    fs::write(
+        temp.path()
+            .join("src/Reports/Report/Templates/Schema/Template_en.lstr"),
+        "Parameter.Caption.Expr.Expression.NStr.year.Value=year\n",
+    )
+    .unwrap();
+    let with_source = DictionaryProject::read(temp.path(), "Main").unwrap();
+    for project in [without_source, with_source] {
+        let result = apply_xml_translations(&tree, None, &[project], &opts).unwrap();
+        let file = result
+            .tree
+            .entries()
+            .iter()
+            .find(|f| f.path().as_str().ends_with(".dcs"))
+            .unwrap();
+        let output = std::str::from_utf8(file.bytes())
+            .unwrap()
+            .replace("&quot;", "\"");
+        assert!(
+            output.contains(
+                r#"NStr("en = 'year'; ro = 'year'") + NStr("en = 'year'; ro = 'existing'")"#
+            ),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn dcs_validates_format_arguments_before_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp
+        .path()
+        .join("src/Reports/Report/Templates/Schema/Template_ro.lstr");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let xml = COMPOSITION.replace("Sum(Amount)", r#"NStr("en = 'Order %1'")"#);
+    let tree = source_with_templates(Edt, CELL, &xml);
+    let mut opts = options(Edt);
+    let project = |value: &str| {
+        fs::write(
+            &path,
+            format!("Parameter.Caption.Expr.Expression.NStr.Order\\ %1.Value={value}\n"),
+        )
+        .unwrap();
+        [DictionaryProject::read(temp.path(), "Main").unwrap()]
+    };
+    let changed = project("Order %2");
+    assert!(apply_xml_translations(&tree, None, &changed, &opts).is_err());
+    opts.placeholder_policy = ibcmd_translation::NstrPlaceholderPolicy::LanguageTool;
+    let result = apply_xml_translations(&tree, None, &changed, &opts).unwrap();
+    let edit = result
+        .inventory
+        .entries
+        .iter()
+        .find(|item| item.source.as_deref() == Some("Order %1"))
+        .unwrap();
+    assert_eq!(edit.value.as_deref(), Some("Order %2"));
+    assert!(
+        edit.detail
+            .as_deref()
+            .unwrap()
+            .contains("Template_ro.lstr:1")
+    );
+    assert!(apply_xml_translations(&tree, None, &project("Order %(1"), &opts).is_err());
+}
+
+#[test]
+fn dcs_expression_nstr_uses_its_own_key_and_keeps_the_surrounding_expression() {
+    let xml = COMPOSITION
+        .replace("</title></field>", r#"</title><presentationExpression>NStr("en = 'year'") + NStr("en = 'year'; ro = 'an'")</presentationExpression></field>"#)
+        .replace("Sum(Amount)", r#"NStr("en = 'year'")"#)
+        .replace("</DataCompositionSchema>", r#"<calculatedField><dataPath>Period</dataPath><expression>Format(Date, NStr("en = 'DF=''q ""quarter""'''"))</expression></calculatedField></DataCompositionSchema>"#);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp
+        .path()
+        .join("src/Reports/Report/Templates/Schema/Template_ro.lstr");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        r#"DataSet.Rows.Field.Name.Expr.PresentationExpression.NStr.year.Value=an
+Parameter.Caption.Expr.Expression.NStr.year.Value=anul
+Calc.Period.Expr.Expression.NStr.DF\='q\ "quarter"'.Value=DF='q "trimestru"'
+"#,
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let tree = source_with_templates(Edt, CELL, &xml);
+    let result = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    let file = result
+        .tree
+        .entries()
+        .iter()
+        .find(|f| f.path().as_str().ends_with(".dcs"))
+        .unwrap();
+    let output = std::str::from_utf8(file.bytes())
+        .unwrap()
+        .replace("&quot;", "\"");
+    assert!(
+        output.contains(r#"NStr("en = 'year'; ro = 'an'") + NStr("en = 'year'; ro = 'an'")"#),
+        "{output}"
+    );
+    assert!(output.contains(r#"<expression>NStr("en = 'year'; ro = 'anul'")</expression>"#));
+    assert!(output.contains(
+        r#"Format(Date, NStr("en = 'DF=''q ""quarter""'''; ro = 'DF=''q ""trimestru""'''"))"#
+    ));
 }
 
 #[test]
@@ -154,7 +309,7 @@ fn spreadsheet_localizes_format_and_edit_format_without_changing_cell_links() {
     let cell = CELL.replace(
         "</document>",
         &format!(
-            "<format><width>12</width></format><format><format>{value}</format><editFormat>{value}</editFormat></format></document>"
+            "<format><width>12</width><mask><v8:item><v8:lang>en</v8:lang><v8:content>13</v8:content></v8:item></mask></format><format><format>{value}</format><editFormat>{value}</editFormat></format></document>"
         ),
     );
     let temp = tempfile::tempdir().unwrap();
@@ -178,7 +333,105 @@ fn spreadsheet_localizes_format_and_edit_format_without_changing_cell_links() {
             2
         );
         assert!(content.contains("<width>12</width>"));
+        assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>13</v8:content>"));
         assert!(content.contains("<f>2</f><parameter>SameName</parameter>"));
+    }
+}
+
+#[test]
+fn spreadsheet_fills_declared_empty_formats_from_context_without_an_english_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    let sheet = CELL.replace(
+        "</document>",
+        concat!(
+            "<format/><format><format/></format>",
+            "<format><format><v8:item><v8:lang>en</v8:lang><v8:content>NF=2</v8:content></v8:item></format>",
+            "<editFormat/></format></document>",
+        ),
+    );
+    let tree = source(Edt, &sheet);
+    let mut opts = options(Edt);
+    opts.fill_empty_from_source = true;
+    let result = apply_xml_translations(&tree, None, &dictionaries, &opts).unwrap();
+    let sheet = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str().ends_with("Sheet/Template.mxlx"))
+        .unwrap();
+    let xml = std::str::from_utf8(sheet.bytes()).unwrap();
+    assert!(xml.contains(concat!(
+        "<format><v8:item><v8:lang>ro</v8:lang>",
+        "<v8:content>Localized format</v8:content></v8:item></format>"
+    )));
+    assert!(xml.contains("<v8:lang>ro</v8:lang><v8:content>NF=2</v8:content>"));
+    assert!(xml.contains("<editFormat/>"));
+    assert!(!xml.contains("<v8:content>13</v8:content>"));
+}
+
+#[test]
+fn composition_localized_values_follow_named_and_indexed_contexts() {
+    let composition = r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"
+        xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:s="http://v8.1c.ru/8.1/data-composition-system/settings">
+        <dataSet><name>Rows</name><field><dataPath>Alias</dataPath><field>Amount</field><appearance>
+            <c:item><c:parameter>Width</c:parameter><c:value>3</c:value></c:item>
+            <c:item><c:parameter>Format</c:parameter><c:value xsi:type="v8:LocalStringType"><v8:item><v8:lang>en</v8:lang><v8:content>NFD=2</v8:content></v8:item></c:value></c:item>
+            <c:item><c:parameter>EditFormat</c:parameter><c:value xsi:type="v8:LocalStringType"><v8:item><v8:lang>en</v8:lang><v8:content>NFD=4</v8:content></v8:item></c:value></c:item>
+            <c:item><c:parameter>Text</c:parameter><c:value xsi:type="v8:LocalStringType"><v8:item><v8:lang>en</v8:lang><v8:content>Label</v8:content></v8:item></c:value></c:item>
+        </appearance></field></dataSet>
+        <template xmlns:a="http://v8.1c.ru/8.1/data-composition-system/area-template">
+            <name>Header</name>
+            <template xsi:type="a:AreaTemplate">
+                <a:item xsi:type="a:TableRow"><a:tableCell><a:item xsi:type="a:Field">
+                    <a:value xsi:type="v8:LocalStringType"><v8:item><v8:lang>en</v8:lang><v8:content>Amount</v8:content></v8:item></a:value>
+                </a:item></a:tableCell></a:item>
+            </template>
+            <parameter xsi:type="a:ExpressionAreaTemplateParameter">
+                <a:name>Mode</a:name><a:expression>&amp;Mode</a:expression>
+            </parameter>
+        </template>
+        <parameter><name>Mode</name><availableValue><presentation><v8:item><v8:lang>en</v8:lang><v8:content>Low</v8:content></v8:item></presentation></availableValue></parameter>
+        <settingsVariant><s:name>View</s:name><s:settings><s:selection>
+            <s:item xsi:type="s:SelectedItemFolder"><s:item xsi:type="s:SelectedItemField"><s:field>Amount</s:field>
+                <s:lwsTitle><v8:item><v8:lang>en</v8:lang><v8:content>Price</v8:content></v8:item></s:lwsTitle>
+            </s:item></s:item>
+        </s:selection></s:settings></settingsVariant>
+    </DataCompositionSchema>"#;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("src/Reports/Report/Templates/Schema");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("Template_ro.lstr"),
+        concat!(
+            "DataSet.Rows.Field.Amount.Appearance.Items.1.Content=ЧДЦ\\=3\n",
+            "DataSet.Rows.Field.Amount.Appearance.Items.2.Content=ЧДЦ\\=5\n",
+            "DataSet.Rows.Field.Amount.Appearance.Items.3.Content=ЧДЦ\\=7\n",
+            "Template.Header.Template.Items.0.Cells.0.Item.0.Content=Sumă\n",
+            "Parameter.Mode.AvailableValues.0.Presentation.Content=Mic\n",
+            "Variant.View.Settings.Selection.Items.0.Items.0.Title.Content=Preț\n",
+        ),
+    )
+    .unwrap();
+    let projects = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, CELL, composition);
+        let translated = apply_xml_translations(&tree, None, &projects, &options(format)).unwrap();
+        let schema = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str().contains("Templates/Schema/"))
+            .unwrap();
+        let text = std::str::from_utf8(schema.bytes()).unwrap();
+        let expected = if format == Edt { "NFD=3" } else { "ЧДЦ=3" };
+        let edit = if format == Edt { "NFD=5" } else { "ЧДЦ=5" };
+        for value in [expected, edit, "ЧДЦ=7", "Mic", "Preț", "Sumă"] {
+            assert!(text.contains(&format!("<v8:content>{value}</v8:content>")));
+        }
+        assert!(text.contains("<c:value>3</c:value>"));
+        assert!(text.contains("<a:expression>&amp;Mode</a:expression>"));
     }
 }
 
@@ -1015,4 +1268,33 @@ fn unrecognized_union_titles_are_reported_without_partially_editing_the_schema()
             3
         );
     }
+}
+
+#[test]
+fn edt_spreadsheet_registers_languages_without_localized_cells() {
+    let sheet = CELL.replace(
+        "<tl><v8:item><v8:lang>en</v8:lang><v8:content>Static</v8:content></v8:item></tl>",
+        "<parameter>Amount</parameter>",
+    );
+    let tree = source(Edt, &sheet);
+    let mut opts = options(Edt);
+    opts.fill_empty_from_source = true;
+    opts.scopes = &["CommonTemplates/Sheet"];
+    let result = apply_xml_translations(&tree, None, &[], &opts).unwrap();
+    let file = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str().ends_with("Sheet/Template.mxlx"))
+        .unwrap();
+    let xml = std::str::from_utf8(file.bytes()).unwrap();
+    assert!(xml.contains("<languageInfo><id>ro</id><code>Romanian</code>"));
+    assert!(xml.contains("<parameter>Amount</parameter>"));
+    assert!(!xml.contains("<v8:lang>"));
+    assert_eq!(result.changed, [file.path().clone()]);
+    let again = apply_xml_translations(&result.tree, None, &[], &opts).unwrap();
+    assert!(again.changed.is_empty());
+    opts.scopes = &["CommonTemplates/Other"];
+    let excluded = apply_xml_translations(&tree, None, &[], &opts).unwrap();
+    assert!(excluded.changed.is_empty());
 }

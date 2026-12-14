@@ -32,7 +32,7 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let (mut inventory, mut source_fallbacks) =
+    let (mut inventory, mut source_fallbacks, spreadsheets) =
         preview_selected_with_fallbacks(tree, projects, options, None, |kind| {
             kind != TranslationResourceKind::Module
         })?;
@@ -50,6 +50,9 @@ pub fn apply_xml_translations(
     };
 
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
+    for path in &spreadsheets {
+        plans.entry(path.as_str()).or_default();
+    }
     for edit in &inventory.entries {
         match edit.status {
             PreviewStatus::Translated | PreviewStatus::Cleared => {
@@ -70,7 +73,9 @@ pub fn apply_xml_translations(
                     .or_default()
                     .push((lang, value));
             }
-            PreviewStatus::Conflict | PreviewStatus::ReadError => {
+            PreviewStatus::Conflict
+            | PreviewStatus::ReadError
+            | PreviewStatus::InvalidTranslation => {
                 return Err(format!(
                     "cannot translate {} ({:?}, {:?}): {}",
                     edit.location.source_path,
@@ -127,9 +132,11 @@ pub fn apply_xml_translations(
             entries.push(file.clone());
             continue;
         };
-        let replacement = apply_file(file, fields, options, &languages)
+        let replacement = apply_file(file, fields, options, &languages, &source_fallbacks)
             .map_err(|error| format!("{}: {error}", file.path().as_str()))?;
-        changed.push(file.path().clone());
+        if replacement.bytes() != file.bytes() {
+            changed.push(file.path().clone());
+        }
         entries.push(replacement);
     }
     if !plans.is_empty() {
@@ -274,15 +281,32 @@ fn apply_file(
     mut fields: FieldEdits<'_>,
     options: &PreviewOptions<'_>,
     languages: &BTreeMap<String, RegisteredLanguage>,
+    source_fallbacks: &crate::inventory::SourceFallbacks,
 ) -> Result<SourceEntry, String> {
     let resource = translation_resource(options.format, options.owners[0], file.path())
         .map_err(|error| error.to_string())?
         .ok_or("missing XML dictionary address")?;
     let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
     let root = document.root();
-    if resource.kind == TranslationResourceKind::Template {
+    if matches!(
+        resource.kind,
+        TranslationResourceKind::Template | TranslationResourceKind::Flowchart
+    ) {
         let template = xml_template_fields(root, &resource).map_err(|error| error.to_string())?;
-        let translated = apply_template(root, template, &mut fields, options, languages)?;
+        let translated = apply_template(
+            root,
+            template,
+            &mut fields,
+            options,
+            languages,
+            |key, lang| {
+                source_fallbacks.contains(&(
+                    file.path().as_str().to_owned(),
+                    key.to_owned(),
+                    lang.to_owned(),
+                ))
+            },
+        )?;
         return write_file(file, &document, translated, &fields);
     }
     let properties = match resource.kind {
@@ -362,6 +386,12 @@ fn apply_file(
                 Some(scope) => edt_metadata_field(field, scope),
                 None => canonical_field(field.name().local()),
             };
+            if node.name().local() == "languages"
+                && let Some(scope) = scope
+                && let Some(edits) = fields.remove(field_key("Synonym", prefix.as_deref()).as_str())
+            {
+                update_language_synonyms(output, scope, &edits)?;
+            }
             for field in children(node).filter_map(field_name) {
                 let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str())
                 else {
@@ -396,6 +426,16 @@ fn write_file(
         SourceOperationPolicy::Source,
     )
     .map_err(|error| error.to_string())?;
+    // EDT flowcharts use CRLF even inside multiline text from dictionaries.
+    let bytes = if file.path().as_str().ends_with("/Flowchart.scheme") {
+        String::from_utf8(bytes)
+            .map_err(|error| error.to_string())?
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+            .into_bytes()
+    } else {
+        bytes
+    };
     SourceEntry::from_bytes(file.path().clone(), bytes).map_err(|error| error.to_string())
 }
 
@@ -405,6 +445,7 @@ fn apply_template(
     edits: &mut FieldEdits<'_>,
     options: &PreviewOptions<'_>,
     languages: &BTreeMap<String, RegisteredLanguage>,
+    is_fallback: impl Fn(&str, &str) -> bool,
 ) -> Result<XmlElement, String> {
     let fields = template
         .fields
@@ -431,6 +472,13 @@ fn apply_template(
             .values()
             .flatten()
             .filter_map(|(language, value)| value.map(|_| *language))
+            .chain(languages.keys().map(String::as_str).filter(|code| {
+                options.format == TranslationSourceFormat::Edt
+                    && options
+                        .target_languages
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(code))
+            }))
             .filter(|language| !registered.contains(*language))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -455,18 +503,98 @@ fn apply_template(
     }
     let mut applied = BTreeSet::new();
     let translated = rewrite(root, |node, _, output| {
+        if matches!(node.name().local(), "expression" | "presentationExpression")
+            && let Some((prefix, _)) = fields.get(&std::ptr::from_ref(node))
+        {
+            let mut text = leaf_text(node)?;
+            let literals = crate::bsl::expression_literals(&text, prefix, options.source_language);
+            let mut modified = false;
+            for literal in literals.into_iter().rev() {
+                let Some((&key, targets)) = edits.get_key_value(literal.key.as_str()) else {
+                    continue;
+                };
+                let mut variants = literal.variants;
+                let mut changed = false;
+                for &(language, value) in targets {
+                    if let Some(value) = value {
+                        if variants.get(language).is_some_and(|old| {
+                            old == value || !old.is_empty() && is_fallback(key, language)
+                        }) {
+                            continue;
+                        }
+                        variants.insert(language.to_owned(), value.to_owned());
+                        changed = true;
+                    } else {
+                        changed |= variants.remove(language).is_some();
+                    }
+                }
+                if !changed {
+                    continue;
+                }
+                // DCS expressions keep translations on a single line.
+                let mut values: Vec<_> = variants.into_iter().collect();
+                let count = values.len();
+                values.sort_by_key(|(code, _)| edt_language_bucket(code, count));
+                let encoded = values
+                    .into_iter()
+                    .map(|(code, value)| {
+                        format!(
+                            "{code} = '{}'",
+                            value.replace('\'', "''").replace('"', "\"\"")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                text.replace_range(literal.span, &format!("\"{encoded}\""));
+                applied.insert(key);
+                modified = true;
+            }
+            if modified {
+                output.clear();
+                output.push(XmlNode::Text(XmlText::new(text)));
+            }
+            return Ok(());
+        }
         if let Some((key, scope)) = fields.get(&std::ptr::from_ref(node))
             && let Some(targets) = edits.get(key.as_str())
         {
-            update_pairs(
-                output,
-                |item| {
+            if key.starts_with("Formats.") && children(node).next().is_none() {
+                let prefix = scope
+                    .prefix_for(DESIGNER_DATA_CORE)
+                    .ok_or("spreadsheet format has no data core namespace")?;
+                for &(language, value) in targets {
+                    if let Some(value) = value {
+                        output.push(XmlNode::Element(localized_pair(
+                            &format!("{prefix}:item"),
+                            &format!("{prefix}:lang"),
+                            &format!("{prefix}:content"),
+                            language,
+                            value,
+                        )?));
+                    }
+                }
+            } else {
+                let is_item = |item: &XmlElement| {
                     item.name().local() == "item" && scope.matches(item, Some(DESIGNER_DATA_CORE))
-                },
-                ("lang", "content"),
-                options.source_language,
-                targets,
-            )?;
+                };
+                // A format may contain only the output of a previous language import.
+                let prototype = if key.starts_with("Formats.") {
+                    children(node)
+                        .find(|item| is_item(item))
+                        .and_then(|item| child(item, "lang"))
+                        .map(leaf_text)
+                        .transpose()?
+                } else {
+                    None
+                };
+                update_pairs(
+                    output,
+                    is_item,
+                    ("lang", "content"),
+                    prototype.as_deref().unwrap_or(options.source_language),
+                    targets,
+                )?;
+            }
             // Removing the last language leaves no content. Keep the empty
             // value rather than preserving the old entries' indentation.
             if output.iter().all(|node| {
@@ -647,6 +775,55 @@ fn update_field(
             Ok(())
         }
     }
+}
+
+fn localized_pair(
+    name: &str,
+    lang_tag: &str,
+    value_tag: &str,
+    language: &str,
+    value: &str,
+) -> Result<XmlElement, String> {
+    let mut fields = Vec::new();
+    for (tag, text) in [(lang_tag, language), (value_tag, value)] {
+        fields.push(XmlNode::Element(XmlElement::with_parts(
+            QName::new(tag)?,
+            Vec::new(),
+            vec![XmlNode::Text(XmlText::new(text))],
+        )));
+    }
+    Ok(XmlElement::with_parts(
+        QName::new(name)?,
+        Vec::new(),
+        fields,
+    ))
+}
+
+// A TLX descriptor may supply only a translated synonym or omit the map entirely.
+fn update_language_synonyms(
+    nodes: &mut Vec<XmlNode>,
+    scope: &NamespaceScope<'_>,
+    edits: &[(&str, Option<&str>)],
+) -> Result<(), String> {
+    let synonym = |field: &XmlElement| edt_metadata_field(field, scope) == Some("Synonym");
+    if let Some(key) = nodes.iter().find_map(|node| match node {
+        XmlNode::Element(field) if synonym(field) => child(field, "key"),
+        _ => None,
+    }) {
+        let prototype = leaf_text(key)?;
+        return update_pairs(nodes, synonym, ("key", "value"), &prototype, edits);
+    }
+    let mut position = nodes
+        .iter()
+        .position(|node| matches!(node, XmlNode::Element(field) if field.name().raw() == "name"))
+        .ok_or("language descriptor has no name")?;
+    for &(language, value) in edits {
+        if let Some(value) = value {
+            let pair = localized_pair("synonym", "key", "value", language, value)?;
+            position = insert_after(nodes, position, pair);
+        }
+    }
+    Ok(())
 }
 
 fn update_pairs(

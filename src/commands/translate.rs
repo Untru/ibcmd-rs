@@ -439,7 +439,12 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         source_language: &input.source_language,
         target_languages: &targets,
         storages,
-        key_case: if input.folded_keys {
+        key_case: if input.folded_keys
+            && input.source_format == SourceFormat::Edt
+            && domain == Domain::Interface
+        {
+            KeyCase::LanguageToolFolded
+        } else if input.folded_keys {
             KeyCase::Folded
         } else if input.source_format == SourceFormat::Edt && domain == Domain::Interface {
             KeyCase::LanguageToolContext {
@@ -1043,7 +1048,7 @@ fn localize_adopted_base_form_captions<'a>(
         target_languages: &base_targets,
         storages: base_storages,
         key_case: if folded_keys {
-            KeyCase::Folded
+            KeyCase::LanguageToolFolded
         } else {
             KeyCase::LanguageToolContext {
                 case_sensitive: base_preferences

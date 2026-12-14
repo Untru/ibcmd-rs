@@ -65,7 +65,11 @@ pub enum Storage {
 pub enum KeyCase {
     Exact,
     Folded,
-    LanguageToolContext { case_sensitive: bool },
+    LanguageToolContext {
+        case_sensitive: bool,
+    },
+    /// Keep EDT address rules when case folding is requested for all storages.
+    LanguageToolFolded,
 }
 
 #[derive(Debug)]
@@ -293,8 +297,12 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
     for &owner in lookup.owners {
         for &storage in lookup.storages {
             let native_context = storage == Storage::Context
-                && matches!(lookup.key_case, KeyCase::LanguageToolContext { .. });
+                && matches!(
+                    lookup.key_case,
+                    KeyCase::LanguageToolContext { .. } | KeyCase::LanguageToolFolded
+                );
             let key_case = match lookup.key_case {
+                KeyCase::LanguageToolFolded => KeyCase::Folded,
                 KeyCase::LanguageToolContext {
                     case_sensitive: false,
                 } if native_context => KeyCase::Folded,
