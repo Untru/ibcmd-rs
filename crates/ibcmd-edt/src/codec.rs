@@ -268,6 +268,7 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
         "README.md"
             | ".settings/Default.cset"
             | ".settings/com.e1c.g5.v8.dt.check.prefs"
+            | ".settings/com.e1c.g5.v8.dt.formatter.bsl.prefs"
             | ".settings/com.e1c.langtool.v8.dt.prefs"
             | ".settings/com.e1c.v8codestyle.autosort.prefs"
             | ".settings/com.e1c.v8codestyle.bsl.prefs"

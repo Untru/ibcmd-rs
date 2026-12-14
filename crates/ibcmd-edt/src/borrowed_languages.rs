@@ -18,10 +18,14 @@ const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const XR_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/readable";
 
 // Native XML writes these states after ContainedObject, in this order.
-const CONFIGURATION_MODULES: [(&str, &str); 3] = [
+const EXTENDED_PROPERTIES: [(&str, &str); 7] = [
     ("managedApplicationModule", "ManagedApplicationModule"),
     ("sessionModule", "SessionModule"),
     ("externalConnectionModule", "ExternalConnectionModule"),
+    ("commandInterface", "CommandInterface"),
+    ("mainSectionCommandInterface", "MainSectionCommandInterface"),
+    ("logo", "Logo"),
+    ("splash", "Splash"),
 ];
 
 #[derive(Default)]
@@ -29,7 +33,7 @@ pub(crate) struct BorrowedLanguages {
     pub(crate) codec_input: Option<Vec<u8>>,
     bindings: BTreeMap<String, LanguageBinding>,
     absent_extension_properties: Vec<&'static str>,
-    extended_modules: BTreeSet<&'static str>,
+    extended_properties: BTreeSet<&'static str>,
     default_roles: Option<Vec<String>>,
 }
 
@@ -140,7 +144,21 @@ impl BorrowedLanguages {
                 children,
             )));
         }
-        if !result.bindings.is_empty() || projected_flags.is_some() {
+        // EDT's generated Configuration model defaults an omitted purpose to
+        // Patch. Designer needs it explicitly for extension compilation (#1122).
+        let implicit_patch = child(root, "configurationExtensionPurpose")?.is_none()
+            && child(root, "objectBelonging")?
+                .map(leaf_text)
+                .transpose()?
+                .as_deref()
+                == Some("Adopted");
+        if implicit_patch {
+            nodes.push(XmlNode::Element(value(
+                "configurationExtensionPurpose",
+                "Patch",
+            )?));
+        }
+        if !result.bindings.is_empty() || projected_flags.is_some() || implicit_patch {
             let mut input = root.with_children(nodes);
             if let Some(flags) = projected_flags {
                 input = if flags
@@ -172,8 +190,8 @@ impl BorrowedLanguages {
         for (name, state) in configuration_flags(root, flags)? {
             match state {
                 ConfigurationFlag::Checked => continue,
-                ConfigurationFlag::ExtendedModule(designer) => {
-                    self.extended_modules.insert(designer);
+                ConfigurationFlag::ExtendedProperty(designer) => {
+                    self.extended_properties.insert(designer);
                 }
                 ConfigurationFlag::ExtendedRoles => {
                     let mut roles = Vec::new();
@@ -321,7 +339,7 @@ impl BorrowedLanguages {
             properties = replace_child(&properties, list.with_children(nodes));
         }
         let mut configuration = replace_child(configuration, properties);
-        if !self.extended_modules.is_empty() {
+        if !self.extended_properties.is_empty() {
             let internal_info = child(&configuration, "InternalInfo")?
                 .ok_or_else(|| EdtError::new("generated extension has no InternalInfo"))?;
             if namespace(&[root, &configuration, internal_info], Some("xr")) != Some(XR_NAMESPACE)
@@ -338,8 +356,8 @@ impl BorrowedLanguages {
             } else {
                 XmlNode::Text(XmlText::new("\r\n\t\t"))
             };
-            for (_, name) in CONFIGURATION_MODULES {
-                if !self.extended_modules.contains(name) {
+            for (_, name) in EXTENDED_PROPERTIES {
+                if !self.extended_properties.contains(name) {
                     continue;
                 }
                 let state =
@@ -370,7 +388,7 @@ impl BorrowedLanguages {
 
 pub(crate) enum ConfigurationFlag {
     Checked,
-    ExtendedModule(&'static str),
+    ExtendedProperty(&'static str),
     ExtendedRoles,
 }
 
@@ -405,9 +423,9 @@ pub(crate) fn configuration_flags<'a>(
         };
         require_unqualified_element(&frames, field)?;
         let name = field.name().raw();
-        let module = CONFIGURATION_MODULES.iter().find(|(edt, _)| *edt == name);
-        let state = match (name, leaf_text(field)?.as_str(), module) {
-            (_, "Extended", Some((_, designer))) => ConfigurationFlag::ExtendedModule(designer),
+        let property = EXTENDED_PROPERTIES.iter().find(|(edt, _)| *edt == name);
+        let state = match (name, leaf_text(field)?.as_str(), property) {
+            (_, "Extended", Some((_, designer))) => ConfigurationFlag::ExtendedProperty(designer),
             ("defaultRoles", "Extended", None) => ConfigurationFlag::ExtendedRoles,
             (_, "Checked", None) if EXTENSION_WITNESSED_FLAGS.contains(&name) => {
                 ConfigurationFlag::Checked

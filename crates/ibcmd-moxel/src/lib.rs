@@ -1555,7 +1555,9 @@ pub struct MoxelGanttChart {
     draw_empty: bool,
     time_scale: MoxelGanttTimeScale,
     back_interval_ticks: u64,
+    keep_scale_variant: &'static str,
     fixed_variant_measure: &'static str,
+    auto_full_interval: bool,
     full_interval_begin: String,
     full_interval_end: String,
     visual_begin: String,
@@ -7927,14 +7929,15 @@ fn parse_moxel_gantt_chart(
     }
     let draw_empty = parse_moxel_chart_bool(fields.get(6)?)?;
     let time_scale = parse_gantt_time_scale(fields.get(7)?)?;
-    // `keepScaleVariant`: only `"2"` (`AllData`) observed on either record.
-    if fields.get(8)?.trim() != "2" {
-        return None;
-    }
+    // The same Gantt wrapper codes as the form chart reader and writer.
+    let keep_scale_variant = match fields.get(8)?.trim() {
+        "2" => "AllData",
+        "3" => "Auto",
+        _ => return None,
+    };
     let fixed_variant_measure = moxel_gantt_time_measure(fields.get(9)?)?;
-    // `fixedVariantInterval` (`1`) and `autoFullInterval` (`true`): literals,
-    // unvaried between the two records.
-    if fields.get(10)?.trim() != "1" || fields.get(11)?.trim() != "1" {
+    let auto_full_interval = parse_moxel_chart_bool(fields.get(11)?)?;
+    if fields.get(10)?.trim() != "1" {
         return None;
     }
     let full_interval_begin = parse_moxel_gantt_date(fields.get(12)?)?;
@@ -8030,7 +8033,9 @@ fn parse_moxel_gantt_chart(
         draw_empty,
         time_scale,
         back_interval_ticks,
+        keep_scale_variant,
         fixed_variant_measure,
+        auto_full_interval,
         full_interval_begin,
         full_interval_end,
         visual_begin,
@@ -14874,10 +14879,10 @@ fn push_moxel_gantt_chart_xml_with_policy(
     push_moxel_chart_text_indented(xml, "currentLevel", gantt.time_scale.current_level, 4);
     xml.push_str("\t\t\t</d3p1:timeScale>\r\n");
 
-    push_moxel_chart_literal_indented(xml, "keepScaleVariant", "AllData", 3);
+    push_moxel_chart_literal_indented(xml, "keepScaleVariant", gantt.keep_scale_variant, 3);
     push_moxel_chart_literal_indented(xml, "fixedVariantMeasure", gantt.fixed_variant_measure, 3);
     push_moxel_chart_text_indented(xml, "fixedVariantInterval", 1, 3);
-    push_moxel_chart_bool_indented(xml, "autoFullInterval", true, 3);
+    push_moxel_chart_bool_indented(xml, "autoFullInterval", gantt.auto_full_interval, 3);
     push_moxel_chart_literal_indented(xml, "fullIntervalBegin", &gantt.full_interval_begin, 3);
     push_moxel_chart_literal_indented(xml, "fullIntervalEnd", &gantt.full_interval_end, 3);
     push_moxel_chart_literal_indented(xml, "visualBegin", &gantt.visual_begin, 3);
