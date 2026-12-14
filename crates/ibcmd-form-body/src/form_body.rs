@@ -17229,11 +17229,12 @@ fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
     }
     // Sparse folder lists can carry all root options alone. The full list
     // record also stores both refresh settings and can omit the references.
+    let has_root_key = |key: TableRootBagKey| keys.contains(key.key().to_string().as_str());
     let explicit_list = keys.contains(TableBagKey::AutoRefresh.key())
         && keys.contains(TableBagKey::AutoRefreshPeriod.key())
-        && keys.contains(TableBagKey::RestoreCurrentRow.key())
-        && keys.contains(TableRootBagKey::ShowRoot.key().to_string().as_str())
-        && keys.contains(TableRootBagKey::AllowRootChoice.key().to_string().as_str());
+        && has_root_key(TableRootBagKey::RestoreCurrentRow)
+        && has_root_key(TableRootBagKey::ShowRoot)
+        && has_root_key(TableRootBagKey::AllowRootChoice);
     if !explicit_list && !keys.contains(TableBagKey::Period.key()) {
         item.period.get_or_insert_with(|| FormTablePeriod {
             variant: "Custom",
@@ -17250,10 +17251,10 @@ fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
     if !explicit_list && !keys.contains(TableBagKey::TopLevelParent.key()) {
         item.top_level_parent_nil.get_or_insert(true);
     }
-    if !keys.contains(TableRootBagKey::ShowRoot.key().to_string().as_str()) {
+    if !has_root_key(TableRootBagKey::ShowRoot) {
         item.show_root.get_or_insert(true);
     }
-    if !keys.contains(TableRootBagKey::AllowRootChoice.key().to_string().as_str()) {
+    if !has_root_key(TableRootBagKey::AllowRootChoice) {
         item.allow_root_choice.get_or_insert(false);
     }
     if !keys.contains(TableBagKey::UpdateOnDataChange.key()) {
