@@ -465,6 +465,14 @@ pub(crate) fn preview_selected_with_fallbacks(
                                             Outcome::Translated(translation),
                                             false,
                                         );
+                                        // A source dictionary also fills only missing NStr variants.
+                                        if is_expression {
+                                            source_fallbacks.insert((
+                                                file.path().as_str().to_owned(),
+                                                key.clone(),
+                                                target.to_owned(),
+                                            ));
+                                        }
                                     }
                                     Outcome::Conflict(origins) => {
                                         apply_lookup(&mut entry, Outcome::Conflict(origins), false);

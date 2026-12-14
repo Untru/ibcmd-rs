@@ -167,21 +167,32 @@ fn repeated_dcs_source_fill_preserves_an_existing_translation() {
     let mut opts = options(Edt);
     opts.fill_empty_from_source = true;
     let temp = tempfile::tempdir().unwrap();
-    let result = apply_xml_translations(&tree, None, &[dictionary(temp.path())], &opts).unwrap();
-    let file = result
-        .tree
-        .entries()
-        .iter()
-        .find(|f| f.path().as_str().ends_with(".dcs"))
-        .unwrap();
-    let output = std::str::from_utf8(file.bytes())
-        .unwrap()
-        .replace("&quot;", "\"");
-    assert!(
-        output
-            .contains(r#"NStr("en = 'year'; ro = 'year'") + NStr("en = 'year'; ro = 'existing'")"#),
-        "{output}"
-    );
+    let without_source = dictionary(temp.path());
+    fs::write(
+        temp.path()
+            .join("src/Reports/Report/Templates/Schema/Template_en.lstr"),
+        "Parameter.Caption.Expr.Expression.NStr.year.Value=year\n",
+    )
+    .unwrap();
+    let with_source = DictionaryProject::read(temp.path(), "Main").unwrap();
+    for project in [without_source, with_source] {
+        let result = apply_xml_translations(&tree, None, &[project], &opts).unwrap();
+        let file = result
+            .tree
+            .entries()
+            .iter()
+            .find(|f| f.path().as_str().ends_with(".dcs"))
+            .unwrap();
+        let output = std::str::from_utf8(file.bytes())
+            .unwrap()
+            .replace("&quot;", "\"");
+        assert!(
+            output.contains(
+                r#"NStr("en = 'year'; ro = 'year'") + NStr("en = 'year'; ro = 'existing'")"#
+            ),
+            "{output}"
+        );
+    }
 }
 
 #[test]
