@@ -19758,7 +19758,8 @@ fn data_path_typed_form_attribute(id: &str, name: &str, reference: &str) -> Form
 
 #[test]
 fn information_record_set_active_uses_the_register_marker() {
-    let rows = data_path_typed_form_attribute("1", "Rows", "cfg:InformationRegisterRecordSet.Rates");
+    let rows =
+        data_path_typed_form_attribute("1", "Rows", "cfg:InformationRegisterRecordSet.Rates");
     let field = data_path_input_field("21", "RowsАктивность", "{2,{1},{-5}}");
     let xml = data_path_child_items_xml(&[&field], &[rows], &BTreeMap::new());
     assert!(xml.contains("<DataPath>Rows.Active</DataPath>"), "{xml}");
@@ -19767,7 +19768,10 @@ fn information_record_set_active_uses_the_register_marker() {
         Some("Active")
     );
     assert_eq!(
-        form_standard_attribute_name_for_type_reference("cfg:InformationRegisterRecordManager.Rates", "-5"),
+        form_standard_attribute_name_for_type_reference(
+            "cfg:InformationRegisterRecordManager.Rates",
+            "-5"
+        ),
         None
     );
 }

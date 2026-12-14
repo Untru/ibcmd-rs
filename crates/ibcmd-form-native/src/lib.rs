@@ -5670,6 +5670,8 @@ pub struct ConfigurationObject {
     pub owners: Vec<String>,
     /// Every field, keyed by name; a name that two tags share keeps both.
     pub fields: BTreeMap<String, Vec<ConfigurationField>>,
+    /// The register's recorder owns the rows and their activity flag.
+    pub recorder_subordinate: bool,
     /// Each tabular section's own fields.
     pub sections: BTreeMap<String, BTreeMap<String, Vec<ConfigurationField>>>,
     /// A defined type's own `<Properties><Type>`, which a data path walks on
@@ -6303,7 +6305,25 @@ fn resolve_data_path_tokens<'a>(
                         let object = keys.iter().find_map(|key| source.object(key))?;
                         let (segment, next) = resolve_metadata_data_path_part(
                             source, &object, &keys, &section, name, extra,
-                        )?;
+                        )
+                        .or_else(|| {
+                            // Keep the fallback local to a single record-set
+                            // attribute. Keys and record managers share the same
+                            // metadata object but have different members.
+                            if !object.recorder_subordinate || index != 1 || section.is_some() {
+                                return None;
+                            }
+                            let [ty] = attribute?.types.as_slice() else {
+                                return None;
+                            };
+                            ty.strip_prefix("cfg:InformationRegisterRecordSet.")?;
+                            ibcmd_1c_vocab::INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES
+                                .iter()
+                                .find_map(|(marker, member)| {
+                                    (*member == name)
+                                        .then(|| (format!("{{{marker}}}"), DataPathContext::Stop))
+                                })
+                        })?;
                         note_data_path_step(|| {
                             Some((
                                 segment.clone(),
@@ -9003,6 +9023,7 @@ mod tests {
                 uuid: "f87d43ef-51a7-4023-8420-68cb17e482c2".to_string(),
                 class: "Document".to_string(),
                 owners: Vec::new(),
+                recorder_subordinate: false,
                 fields: BTreeMap::from([(
                     "Получатели".to_string(),
                     field(
@@ -9212,22 +9233,39 @@ mod tests {
     #[test]
     fn information_record_set_active_uses_the_register_marker() {
         let form = form_with(vec![
-            ("Rows", attribute("1", &["cfg:InformationRegisterRecordSet.Rates"])),
-            ("Key", attribute("2", &["cfg:InformationRegisterRecordKey.Rates"])),
+            (
+                "Rows",
+                attribute("1", &["cfg:InformationRegisterRecordSet.Rates"]),
+            ),
+            (
+                "Key",
+                attribute("2", &["cfg:InformationRegisterRecordKey.Rates"]),
+            ),
         ]);
-        let configuration = TestConfiguration::new(vec![(
-            "InformationRegister.Rates",
-            ConfigurationObject {
-                class: "InformationRegister".into(),
-                ..ConfigurationObject::default()
-            },
-        )]);
+        let registry = |recorder_subordinate| {
+            TestConfiguration::new(vec![(
+                "InformationRegister.Rates",
+                ConfigurationObject {
+                    class: "InformationRegister".into(),
+                    recorder_subordinate,
+                    ..ConfigurationObject::default()
+                },
+            )])
+        };
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&registry(false)), "Rows.Active"),
+            None
+        );
+        let configuration = registry(true);
         assert_eq!(
             resolve_form_data_path(&form, Some(&configuration), "Rows.Active").as_deref(),
             Some("{2,{1},{-5}}")
         );
         for invalid in ["Key.Active", "Rows.Unknown", "Rows.Active.Nested"] {
-            assert_eq!(resolve_form_data_path(&form, Some(&configuration), invalid), None);
+            assert_eq!(
+                resolve_form_data_path(&form, Some(&configuration), invalid),
+                None
+            );
         }
     }
 

@@ -25943,12 +25943,10 @@ const CALCULATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 11] = 
 /// that carries it, `ДвиженияАналитикиБюджетовРегистратор` of that same form.
 /// No marker is spelled two ways.
 ///
-/// The numbering is the family's own and cannot be borrowed across families:
-/// `-2` is `Period` here and `Recorder` on a calculation register. `Active` is
-/// a member the family has but no corpus binding names, so it has no evidenced
-/// marker here and the slot stays unresolved rather than being guessed.
-const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 3] =
-    [("-4", "LineNumber"), ("-3", "Recorder"), ("-2", "Period")];
+/// The record-set editor in #1117 also addresses the Active attribute.
+/// Its marker belongs to this register family, not to a calculation register.
+const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 4] =
+    ibcmd_1c_vocab::INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES;
 
 /// The register family and metadata reference a `cfg:<Family>RecordSet.<Name>`
 /// form-attribute type names.
@@ -28076,8 +28074,12 @@ fn form_standard_attribute_table_for_type_reference(
         }
         (
             GeneratedMetadataOwnerFamily::InformationRegister,
-            GeneratedMetadataOwnerRole::RecordManager | GeneratedMetadataOwnerRole::RecordSet,
+            GeneratedMetadataOwnerRole::RecordManager,
         ) => Some(PERIOD_STANDARD_ATTRIBUTES),
+        (
+            GeneratedMetadataOwnerFamily::InformationRegister,
+            GeneratedMetadataOwnerRole::RecordSet,
+        ) => Some(&INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES),
         (GeneratedMetadataOwnerFamily::Document, GeneratedMetadataOwnerRole::Ref) => {
             Some(DOCUMENT_REF_STANDARD_ATTRIBUTES)
         }
