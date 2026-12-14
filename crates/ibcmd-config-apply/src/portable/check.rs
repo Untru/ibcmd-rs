@@ -288,6 +288,7 @@ struct Provider<'a, 'r> {
     file_help: bool,
     changed_help: RefCell<BTreeSet<String>>,
     template_owners: RefCell<BTreeMap<String, String>>,
+    cf_placeholder_body: Option<String>,
     profile: BootstrapProfile,
     compatibility: u32,
     file_role_rights: Option<&'r str>,
@@ -318,6 +319,7 @@ impl<'a, 'r> Provider<'a, 'r> {
             file_help,
             changed_help: RefCell::default(),
             template_owners: RefCell::default(),
+            cf_placeholder_body: None,
             profile,
             file_role_rights,
             compatibility: parse_version_plain(
@@ -362,6 +364,7 @@ impl<'a, 'r> Provider<'a, 'r> {
     fn validate_template_versions(&self, inputs: &Inputs) -> Result<()> {
         let changed = self.changed.borrow();
         for (owner, body) in self.template_owners.borrow().iter() {
+            let placeholder = self.cf_placeholder_body.as_ref() == Some(body);
             for name in [owner, body] {
                 let before = inputs
                     .old_versions
@@ -372,8 +375,8 @@ impl<'a, 'r> Provider<'a, 'r> {
                     .get(name)
                     .context("scalar template has no staged version entry")?;
                 ensure!(
-                    !uuid::Uuid::parse_str(before)?.is_nil()
-                        && !uuid::Uuid::parse_str(after)?.is_nil()
+                    uuid::Uuid::parse_str(before)?.is_nil() == placeholder
+                        && uuid::Uuid::parse_str(after)?.is_nil() == placeholder
                         && (!changed.contains(body) || before != after),
                     "selected scalar template owner/body version is nil or did not advance: {name}"
                 );
@@ -406,16 +409,21 @@ impl<'a, 'r> Provider<'a, 'r> {
             .context("existing CommonTemplate route has no prior body")?;
         // An unrelated module edit advances the generation of the entire
         // configuration. Compare only the two bound template identities.
+        let placeholder = self.cf_placeholder_body.as_deref() == Some(name);
         let retained = [owner, name].iter().all(|&key| {
             inputs.old_versions.get(key).is_some_and(|version| {
                 inputs.new_versions.get(key) == Some(version)
-                    && uuid::Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())
+                    && uuid::Uuid::parse_str(version).is_ok_and(|id| id.is_nil() == placeholder)
             })
         });
-        if retained
+        let copy = retained
             && self.old.same_row_parts(self.staged, owner)
-            && self.old.same_row_parts(self.staged, name)
-        {
+            && self.old.same_row_parts(self.staged, name);
+        ensure!(
+            !placeholder || copy,
+            "unversioned CF template requires an exact copy"
+        );
+        if copy {
             validate_retained_template_copy(
                 self.profile,
                 self.compatibility,
@@ -1063,6 +1071,55 @@ pub(super) fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result
             || placeholders == BTreeSet::from([service::ROOT, service::VERSION])))
 }
 
+/// The CF converter clears the stamps of two uncounted archive entries,
+/// inserts the two empty service stamps and sorts the resulting inventory.
+/// A template can retain these placeholders only as a complete owner/body
+/// pair in a proved identical reimport. The source archive's original order
+/// is no longer present in the database.
+fn cf_placeholder_body(old: &Rows<'_>, inputs: &Inputs) -> Result<Option<String>> {
+    use ibcmd_restructure::brace::NIL_UUID;
+    let versions = &inputs.old_versions;
+    if versions.len() != old.rows.len()
+        || versions != &inputs.new_versions
+        || [service::ROOT, service::VERSION]
+            .iter()
+            .any(|&key| versions.get(key).map(String::as_str) != Some(NIL_UUID))
+    {
+        return Ok(None);
+    }
+    let mut empty = versions
+        .iter()
+        .filter_map(|(key, version)| (version == NIL_UUID && !is_service(key)).then_some(key));
+    let (Some(owner), Some(body), None) = (empty.next(), empty.next(), empty.next()) else {
+        return Ok(None);
+    };
+    if !matches!(parse_row_name(body), RowName::Body { owner: id, .. } if id == owner) {
+        return Ok(None);
+    }
+    let ordered = crate::mssql_config_apply::versions::parse_versions_plain(
+        &old.plain(service::VERSIONS)?
+            .context("missing CF versions map")?,
+    )?;
+    let Some(stamp) = versions.get(service::VERSIONS) else {
+        return Ok(None);
+    };
+    let stamp = uuid::Uuid::parse_str(stamp)?;
+    if stamp.is_nil()
+        || stamp == ordered.generation
+        || ordered
+            .entries
+            .iter()
+            .zip(old.rows.values())
+            .any(|((key, id), parts)| {
+                parts.first().is_none_or(|row| row.name != *key)
+                    || (key != service::VERSIONS && *id == stamp)
+            })
+    {
+        return Ok(None);
+    }
+    Ok(Some(body.clone()))
+}
+
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
@@ -1085,7 +1142,10 @@ pub(super) fn check_change(
             .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
         "metadata descriptor changes require a typed service transition"
     );
-    let provider = Provider::new(&old, &staged, profile, file_help, file_role_rights)?;
+    let mut provider = Provider::new(&old, &staged, profile, file_help, file_role_rights)?;
+    if mode == OrdinaryStage::IdenticalReimport {
+        provider.cf_placeholder_body = cf_placeholder_body(&old, &inputs)?;
+    }
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(

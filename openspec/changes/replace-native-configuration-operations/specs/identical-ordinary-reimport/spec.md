@@ -45,6 +45,17 @@ template version checks even when all stored bytes are equal.
 - **WHEN** both active and staged copies carry the same invalid template
 - **THEN** apply refuses without changing the database, backup or stage
 
+#### Scenario: Reimport the two uncounted entries of an ordinary CF
+- **GIVEN** the exact converted inventory with zero root and version
+  stamps, a fresh versions stamp, and exactly two unversioned content
+  entries for a declared CommonTemplate and its body
+- **WHEN** a complete identical File or PostgreSQL stage retains every
+  physical part, its generation and the explicit empty deletion marker
+- **THEN** the planner SHALL validate the typed descriptor and complete
+  stored body before preserving both zero stamps
+- **AND** single or unrelated placeholders, damaged bodies and changed
+  generations SHALL NOT receive this copy admission
+
 #### Scenario: Refresh service stamps from an imported CF archive
 - **GIVEN** a complete active map with the CF converter's zero root and
   version identities and a populated versions identity
