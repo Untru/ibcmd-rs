@@ -19,7 +19,6 @@ pub const SLICE_LAST_NAME: &str = "SliceLast";
 pub const RUSSIAN_SLICE_LAST: &str = "СрезПоследних";
 pub const RECORD_SET_TYPE_SET: &str = "07a69271-b204-40d7-842e-a5ce48c0c9bc";
 pub const RECORD_SET_SLOT: u32 = 4;
-pub const WRITE_MODE_XML: &str = "WriteMode";
 pub const WRITE_MODE_PROPERTY: &str = "7";
 pub const INDEPENDENT: &str = "Independent";
 pub const SUBORDINATE: &str = "RecorderSubordinate";
@@ -72,3 +71,9 @@ pub const PRESENTATIONS: &[&str] = &[
     "ExtendedRecordPresentation",
     "Explanation",
 ];
+
+/// The write mode belongs to the register, not to one of its fields.
+pub fn is_write_mode_path(path: &[String]) -> bool {
+    matches!(path, [_, kind, properties, property]
+        if kind == KIND && properties == "Properties" && property == "WriteMode")
+}

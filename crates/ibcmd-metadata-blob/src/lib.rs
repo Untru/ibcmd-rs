@@ -6842,13 +6842,10 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
                     }
                 }
                 use ibcmd_schema::information_register;
-                if depth == 4
-                    && object.class == information_register::KIND
-                    && path[2] == "Properties"
-                    && path[3] == information_register::WRITE_MODE_XML
-                {
+                if information_register::is_write_mode_path(&path) {
                     object.recorder_subordinate = value == information_register::SUBORDINATE;
-                } else if depth == 5 && path[2] == "Properties" && path[3] == "Owners" {
+                }
+                if depth == 5 && path[2] == "Properties" && path[3] == "Owners" {
                     if !value.is_empty() {
                         object.owners.push(value);
                     }
