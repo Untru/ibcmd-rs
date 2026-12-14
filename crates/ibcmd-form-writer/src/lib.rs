@@ -716,8 +716,8 @@ struct FormXmlControlBorder {
     valid: bool,
     /// The `width` attribute, stored verbatim at tuple member 4.
     width: String,
-    /// `<Border ref="style:ControlBorder"/>`, which stores `{3,1,{-18},1,1,0}`.
-    reference: bool,
+    /// A six-member reference tuple, including the explicit zero reference.
+    reference: Option<&'static str>,
 }
 
 /// A `<Picture>` a form item names, as the XML spells it.
@@ -4561,7 +4561,7 @@ fn native_choice_list(
 /// `<AutoShowClearButtonMode>` and `<AutoShowOpenButtonMode>` (`Always` 1,
 /// `FilledOnly` 2), `<AutoCorrectionOnTextInput>` and
 /// `<SpellCheckingOnTextInput>` (`Use` 1, `DontUse` 2), a constant 0, and
-/// `<SpecialTextInputMode>` (`Email` 4, `PhoneNumber` 5, `Digits` 6); 0 when
+/// `<SpecialTextInputMode>` (codes shared with the reader); 0 when
 /// absent. Another spelling is refused.
 fn native_text_input_tail(item: &FormXmlChildItem) -> Result<[&'static str; 8]> {
     let code = |name: &str, table: &[(&str, &'static str)]| -> Result<&'static str> {
@@ -4586,7 +4586,7 @@ fn native_text_input_tail(item: &FormXmlChildItem) -> Result<[&'static str; 8]> 
         code("AutoCapitalizationOnTextInput", &[("Sentences", "3")])?,
         code(
             "SpecialTextInputMode",
-            &[("Email", "4"), ("PhoneNumber", "5"), ("Digits", "6")],
+            ibcmd_form_schema::FormInputFieldExtendedOptionSlot::SPECIAL_TEXT_INPUT_MODES,
         )?,
         code("OnScreenKeyboardReturnKeyText", &[("Done", "7")])?,
         // Slot 63 `<AutofillHint>` (FullName 1), behind the slot 62 sub-tuple.
@@ -5588,9 +5588,7 @@ fn native_field_payload(
 ///   image, or a `<Ref>` that does not resolve;
 /// - a `<NonselectedPictureText>`, which member 5 of a picture's payload holds
 ///   as a localized string the parser does not collect;
-/// - a `<Border>` outside the measured shape -- `width` other than 1, or one
-///   that names a style item instead of a style, which stores a six-member
-///   tuple of its own;
+/// - a `<Border>` outside the measured style and reference shapes;
 /// - `<HorizontalAlign>Left`, `<VerticalAlign>Auto` and `<PictureSize>RealSize`,
 ///   none of which either corpus stores anywhere;
 /// - an `<Event>` whose name the event table does not hold.
@@ -5699,14 +5697,7 @@ fn native_decoration_number<'a>(
 
 /// The `<Border>` of an item, in the shape its payload stores it.
 ///
-/// `parse_form_xml_control_border` already keeps only the shape the corpus
-/// stores -- `<Border width="1">` with one `<v8ui:style
-/// xsi:type="v8ui:ControlBorderType">` inside and nothing else -- and drops
-/// the element to `None` otherwise. That is the guard: an item whose
-/// `<Border>` is there but did not survive the parse is refused, because the
-/// eight records of the two corpora with another width store that width at
-/// member 4 and the two that name a style item store a tuple of a different
-/// shape.
+/// A malformed or duplicate border must never fall back to the absent default.
 fn native_item_control_border(item: &FormXmlChildItem) -> Result<String> {
     if !item.control_border_seen {
         return ibcmd_form_native::format_native_control_border(None, "1")
@@ -5717,8 +5708,8 @@ fn native_item_control_border(item: &FormXmlChildItem) -> Result<String> {
         .as_ref()
         .filter(|border| border.valid)
         .ok_or_else(|| anyhow!("<{}> names a <Border> the writer cannot place", item.tag))?;
-    if border.reference {
-        return Ok("{3,1,{-18},1,1,0}".to_string());
+    if let Some(reference) = border.reference {
+        return Ok(reference.to_owned());
     }
     let style = border
         .style
@@ -9423,7 +9414,8 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                 {
                     if local == "style" && !border.style_seen {
                         border.style_seen = true;
-                        border.valid &= form_xml_control_border_style_attrs_are_valid(&event)?;
+                        border.valid &= border.reference.is_none()
+                            && form_xml_control_border_style_attrs_are_valid(&event)?;
                         text_value.clear();
                     } else {
                         border.valid = false;
@@ -9831,7 +9823,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     // Only the self-closed style reference is a whole border.
                     let border = parse_form_xml_control_border(&event)?;
                     item.control_border =
-                        (!item.control_border_seen && border.reference && border.valid)
+                        (!item.control_border_seen && border.reference.is_some() && border.valid)
                             .then_some(border);
                     item.control_border_seen = true;
                 } else if path_ends_with_for_child_control_border(&path, &current_child_items)
@@ -13895,7 +13887,8 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     {
                         if let Some(item) = current_child_items.last_mut()
                             && !item.control_border.as_ref().is_some_and(|border| {
-                                border.valid && border.style_seen && border.style.is_some()
+                                border.valid
+                                    && (border.reference.is_some() || border.style.is_some())
                             })
                         {
                             item.control_border = None;
@@ -14330,11 +14323,11 @@ fn parse_form_xml_control_border(event: &BytesStart<'_>) -> Result<FormXmlContro
             _ => valid = false,
         }
     }
-    // Widths 0, 1, 3 and 5 occur and each is stored as spelled; the only
-    // reference either corpus spells is the style's own border.
-    let is_reference = reference.is_some();
-    valid &= if is_reference {
-        reference.as_deref() == Some("style:ControlBorder") && width.is_none() && gap.is_none()
+    let tuple = reference
+        .as_deref()
+        .and_then(FormControlBorderSchema::reference_tuple);
+    valid &= if reference.is_some() {
+        tuple.is_some() && width.is_none() && gap.is_none()
     } else {
         width.as_deref().is_some_and(|value| {
             !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
@@ -14345,7 +14338,7 @@ fn parse_form_xml_control_border(event: &BytesStart<'_>) -> Result<FormXmlContro
         style_seen: false,
         valid,
         width: width.unwrap_or_else(|| "1".to_string()),
-        reference: is_reference,
+        reference: tuple,
     })
 }
 
