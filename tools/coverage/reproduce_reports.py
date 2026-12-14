@@ -127,12 +127,15 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
         if label == "1118-unknown-type-wide" and result.returncode == 2 and not outcome:
             if "2992 source cell(s)" in log and "unknown EDT type-id" not in log:
                 status = "masked-diagnostic"
-        if label == "1116-repeat" and previous and result.returncode == 2 and not outcome:
+        if label == "1116-repeat":
+            status = "unexpected"
             try:
                 errors = json.loads(log).get("errors", [])
             except json.JSONDecodeError:
                 errors = []
-            if [e["code"] for e in errors] == ["no_changes"] and (root / "old.cfe").read_bytes() == previous:
+            if (result.returncode == 2 and not output.exists() and previous
+                    and [e["code"] for e in errors] == ["no_changes"]
+                    and (root / "old.cfe").read_bytes() == previous):
                 status = "unchanged"
                 outcome = previous
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
@@ -278,6 +281,19 @@ def check_adoption(check):
                 raise RuntimeError(f"{label} changed more than the owner binding")
 
 
+def check_external_source(source, back):
+    # The generator joins the four Table references without a line break.
+    def descriptors(tree, tables):
+        return {path: data.replace(b"\r\n", b"\n").replace(
+                    b"</Table><Table>", b"</Table>\n\t\t\t<Table>")
+                for path, data in tree.items()
+                if path.startswith("ExternalDataSources/") and ("/Tables/" in path) == tables}
+
+    for tables, kind in ((False, "ExternalDataSource"), (True, "Table")):
+        if descriptors(source, tables) != descriptors(back, tables):
+            raise RuntimeError(f"{kind} descriptors changed after bootstrap and export")
+
+
 def check_reports(check):
     plain = {label: check(label, EDT, source) for label, source in trials.plain_cases()}
     if plain["1111-formatter"] and plain["1111-formatter"] != plain["control-Catalog"]:
@@ -339,7 +355,11 @@ def check_reports(check):
         raise RuntimeError("owned attribute controls changed the local attribute")
     check_forms(check, "8.3.27.2214", "8.3.27")
     for label, source in trials.sources():
-        check(label, BOOT, source)
+        blob = check(label, BOOT, source)
+        if blob:
+            back = check(label + "-export", "cf export --platform 8.3.27 input.cf out", blob)
+            if back:
+                check_external_source(source, back)
     for label, base, source in trials.context_cases():
         built = check(label, CONTEXT, source, base=base)
         if label == "1122-no-purpose" and built:
