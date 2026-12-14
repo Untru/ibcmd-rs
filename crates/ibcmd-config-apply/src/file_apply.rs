@@ -83,7 +83,7 @@ pub fn apply_with_structural_build(
         expected.require_first(&raw.configuration)?;
     }
     let (source, pending_files) = repair::resume(&mut session, raw)?;
-    let state = source.configuration.validate_for_portable_apply()?;
+    let state = source.configuration.validate_for_publication()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
         result.nothing_to_apply = true;
@@ -284,7 +284,7 @@ pub fn apply_plan(
     plan.require_context_binding(source.source_identity())?;
     let first = source
         .configuration
-        .validate_for_portable_apply()?
+        .validate_for_publication()?
         .is_first_application();
     ensure!(
         first || plan.context_binding().is_some(),

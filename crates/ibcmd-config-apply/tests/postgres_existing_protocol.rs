@@ -855,6 +855,8 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
             (Scenario::Success, Some("next")),
             (Scenario::Success, Some("identical-bad")),
             (Scenario::Success, Some("identical-good")),
+            (Scenario::Success, Some("reimport-bad")),
+            (Scenario::Success, Some("reimport-good")),
             (Scenario::Success, Some("unknown-suffix")),
             (Scenario::Success, Some("owner")),
             (Scenario::Success, Some("version")),
@@ -872,6 +874,25 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                     let record = before.staged.iter_mut().find(|r| r.name == body).unwrap();
                     record.bytes.pop();
                     record.data_size = record.bytes.len() as u64;
+                }
+                Some("reimport-bad" | "reimport-good") => {
+                    if invalid == Some("reimport-bad") {
+                        let record = before.active.iter_mut().find(|r| r.name == body).unwrap();
+                        record.bytes.push(0);
+                        record.data_size = record.bytes.len() as u64;
+                    }
+                    before.staged.clone_from(&before.active);
+                    let mut marker = before
+                        .active
+                        .iter()
+                        .find(|r| r.name == "root")
+                        .unwrap()
+                        .clone();
+                    marker.name = "deleted".into();
+                    marker.attributes = 0;
+                    marker.bytes = ibcmd_module_blob::deleted_row(&[]).unwrap();
+                    marker.data_size = marker.bytes.len() as u64;
+                    before.staged.push(marker);
                 }
                 Some("identical-bad") => {
                     // A different selected template really changes. This one
@@ -960,7 +981,7 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                 _ => {}
             }
             let successful = scenario == Scenario::Success
-                && (invalid.is_none() || invalid == Some("identical-good"));
+                && matches!(invalid, None | Some("identical-good" | "reimport-good"));
             let initial = before.clone();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = PgTarget::new(
@@ -1018,6 +1039,9 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                 assert!(published.staged.is_empty());
                 let mut expected = keyed(&before.active);
                 expected.extend(keyed(&before.staged));
+                if invalid == Some("reimport-good") {
+                    assert!(expected.remove(&("deleted", 0)).is_some());
+                }
                 assert_eq!(keyed(&published.active), expected);
                 assert_eq!(published.params, before.params);
                 assert_eq!(published.published_schema, before.published_schema);

@@ -348,7 +348,7 @@ pub(super) fn resume(
     raw: FileSnapshot,
 ) -> Result<(FileSnapshot, Option<PendingFiles>)> {
     if !has_clones(&raw.configuration) {
-        raw.configuration.validate_for_portable_apply()?;
+        raw.configuration.validate_for_publication()?;
         return Ok((raw, None));
     }
     let old = require_core_schema(&raw.configuration)?;

@@ -249,6 +249,50 @@ fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// A full import of precisely the active configuration may carry the same
+/// versions map and complete ordinary rows with freshly prepared timestamps.
+/// Native applies those headers and consumes the explicit empty deletion
+/// list. A sparse, changed, or extra row carrying a reused generation is not
+/// such a stage, even if its versions map alone claims to be unchanged.
+fn prove_identical_ordinary_stage(active: &RowGroups<'_>, staged: &RowGroups<'_>) -> Result<()> {
+    const EMPTY_DELETION_LIST: &[u8] = b"\xef\xbb\xbf0";
+    let deleted = ibcmd_restructure::service_cache::configuration_rows::DELETED;
+    ensure!(
+        !active.contains_key(deleted) && active.len().checked_add(1) == Some(staged.len()),
+        "staged generation reuses an active generation without a complete identical inventory"
+    );
+    let marker = staged
+        .get(deleted)
+        .context("same-generation stage has no explicit deletion list")?;
+    let row = marker.get(&0).context("missing deletion marker head")?;
+    ensure!(
+        marker.len() == 1
+            && row.name == deleted
+            && row.attributes == 0
+            && inflate_complete_row(&row.bytes)? == EMPTY_DELETION_LIST,
+        "same-generation stage requires the explicit empty deletion marker"
+    );
+    for (name, before) in active {
+        crate::cancel::check()?;
+        let after = staged
+            .get(name)
+            .context("same-generation stage omitted an active row")?;
+        ensure!(
+            before.len() == after.len()
+                && before.iter().all(|(part, previous)| {
+                    after.get(part).is_some_and(|next| {
+                        previous.name == next.name
+                            && previous.attributes == next.attributes
+                            && previous.data_size == next.data_size
+                            && previous.bytes == next.bytes
+                    })
+                }),
+            "same-generation stage changed stored data or non-clock headers for {name}"
+        );
+    }
+    Ok(())
+}
+
 fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
     let bytes = logical_row(groups, "versions")
         .with_context(|| format!("{table} holds no versions row"))?;
@@ -284,6 +328,17 @@ impl ConfigurationSnapshot {
     /// existing ordinary configuration. The first/generated and dynamic
     /// snapshot contract remains the exact-count `validate` path.
     pub(crate) fn validate_for_portable_apply(&self) -> Result<PortableConfigurationState> {
+        self.validate_ordinary_stage(false)
+    }
+
+    /// The locked File/PostgreSQL writers can consume a complete, identical
+    /// reimport. Recovery, selected staging and strict readers cannot use this
+    /// exception to accept a reused generation.
+    pub(crate) fn validate_for_publication(&self) -> Result<PortableConfigurationState> {
+        self.validate_ordinary_stage(true)
+    }
+
+    fn validate_ordinary_stage(&self, allow_identical: bool) -> Result<PortableConfigurationState> {
         match self.validate() {
             Ok(state) => Ok(state.into()),
             Err(error) if self.active.is_empty() => Err(error),
@@ -304,9 +359,37 @@ impl ConfigurationSnapshot {
                     .map(|versions| uuid::Uuid::parse_str(&versions.generation))
                     .transpose()?;
                 ensure!(
-                    staged.is_none_or(|generation| !generation.is_nil() && generation != active),
-                    "ordinary native staged generation is nil or reuses the active generation"
+                    staged.is_none_or(|generation| !generation.is_nil()),
+                    "ordinary native staged generation is nil"
                 );
+                if staged == Some(active) {
+                    let first = self
+                        .active
+                        .first()
+                        .context("missing active configuration")?;
+                    let supported_clocks = self.active.iter().chain(&self.staged).all(|part| {
+                        matches!(
+                            (&part.creation, &part.modified, &first.creation),
+                            (
+                                StoredTimestamp::File(_),
+                                StoredTimestamp::File(_),
+                                StoredTimestamp::File(_)
+                            ) | (
+                                StoredTimestamp::PostgreSql(_),
+                                StoredTimestamp::PostgreSql(_),
+                                StoredTimestamp::PostgreSql(_)
+                            )
+                        )
+                    });
+                    ensure!(
+                        allow_identical && supported_clocks,
+                        "ordinary native staged generation reuses the active generation"
+                    );
+                    prove_identical_ordinary_stage(
+                        &group_rows("Config", &self.active)?,
+                        &group_rows("ConfigSave", &self.staged)?,
+                    )?;
+                }
                 Ok(PortableConfigurationState {
                     active: Some(active),
                     staged,

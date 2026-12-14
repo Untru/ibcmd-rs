@@ -64,6 +64,7 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     enum_order: EnumOrderBackend,
+    mssql_service_refresh: bool,
     file_role_rights: Option<String>,
     eds_field: Option<EdsPublication>,
     file_report_schema: Option<super::ReportSchemaPublication>,
@@ -94,6 +95,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             enum_order: EnumOrderBackend::Disabled,
+            mssql_service_refresh: false,
             file_role_rights: None,
             eds_field: None,
             file_report_schema: None,
@@ -118,6 +120,11 @@ impl ChangeContext {
     pub(crate) fn with_postgres_enum_order(mut self, mobile_generation: Uuid) -> Self {
         self.enum_order = EnumOrderBackend::PostgreSql;
         self.mobile_generation = mobile_generation;
+        self
+    }
+
+    pub(crate) fn with_mssql_service_refresh(mut self) -> Self {
+        self.mssql_service_refresh = true;
         self
     }
 
@@ -202,7 +209,7 @@ pub fn plan_change(
         source.fingerprint()? == context.source,
         "existing publication context belongs to a different snapshot"
     );
-    let state = source.validate_for_portable_apply()?;
+    let state = source.validate_for_publication()?;
     ensure!(
         state.active.is_some(),
         "existing publication requires an applied configuration"
@@ -224,6 +231,22 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require a shared change-registration transition"
     );
+    let identical = state.active == Some(staged);
+    if identical {
+        let file_or_postgres = matches!(
+            now,
+            StoredTimestamp::File(_) | StoredTimestamp::PostgreSql(_)
+        ) && !matches!(context.enum_order, EnumOrderBackend::SqlServer);
+        ensure!(
+            file_or_postgres
+                && context.structural.is_none()
+                && context.eds_field.is_none()
+                && context.file_role_rights.is_none()
+                && context.file_report_schema.is_none()
+                && context.retained_template_omission.is_none(),
+            "identical reimport cannot carry a separate publication plan"
+        );
+    }
     let enum_order = match context.enum_order {
         EnumOrderBackend::File if context.structural.is_some() => {
             super::check::enum_order(source, context.profile, true, "File")?
@@ -258,11 +281,20 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
+        use super::check::OrdinaryStage;
+        let mode = if identical {
+            OrdinaryStage::IdenticalReimport
+        } else if context.mssql_service_refresh && matches!(now, StoredTimestamp::SqlServer(_)) {
+            OrdinaryStage::SqlModuleOrRefresh
+        } else {
+            OrdinaryStage::Change
+        };
         help = check_change(
             source,
             context.profile,
             matches!(now, StoredTimestamp::File(_)) && context.file_role_rights.is_none(),
             context.file_role_rights.as_deref(),
+            mode,
         )?;
         None
     };

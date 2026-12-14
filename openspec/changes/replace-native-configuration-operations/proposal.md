@@ -30,3 +30,12 @@ recovery states; extension routes also require the external `rac` program.
   selected-object writer rather than a separate backend format.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.
+
+### Reimport of the complete active ordinary configuration (#817)
+
+A direct export followed by a full XML import may retain the active
+generation. The File and PostgreSQL publishers need to distinguish an
+identical, complete preparation from a collision that changes storage.
+
+Also classify the three-row SQL Server service refresh observed on
+8.5.1.1529 separately from a full same-generation reimport.
