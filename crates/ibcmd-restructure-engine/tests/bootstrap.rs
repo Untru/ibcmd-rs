@@ -281,6 +281,7 @@ struct SourceAdditions {
     explained_tables: bool,
     business_task: Option<business_task::Mode>,
     exchange: bool,
+    second_language: Option<&'static str>,
 }
 
 fn source_with_additions(
@@ -691,6 +692,28 @@ fn source_with_additions(
     }
     if let Some(case) = additions.document_family {
         case.extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(code) = additions.second_language {
+        let (name, original) = match profile {
+            BootstrapProfile::Platform83 => ("English", "en"),
+            BootstrapProfile::Platform85 => ("Русский", "ru"),
+        };
+        let path = PathBuf::from("Languages").join(format!("{name}.xml"));
+        let xml = std::fs::read_to_string(business_task::public(profile).join(&path))
+            .unwrap()
+            .replace(
+                &format!("<LanguageCode>{original}</LanguageCode>"),
+                &format!("<LanguageCode>{code}</LanguageCode>"),
+            );
+        files.push((source.join(path), Arc::new(xml.into_bytes())));
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace(
+                "</Language>",
+                &format!("</Language><Language>{name}</Language>"),
+            )
+            .into_bytes();
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.exchange {

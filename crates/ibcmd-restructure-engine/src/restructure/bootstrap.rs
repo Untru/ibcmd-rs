@@ -89,6 +89,19 @@ pub enum BootstrapProfile {
 }
 
 impl BootstrapProfile {
+    /// Both combined writer sets carry this additional language inventory.
+    /// The single-language datasets use the same compatibility boundary.
+    const SQL_SERVER_EXCHANGE_LANGUAGES: [&'static str; 2] = ["en", "ru"];
+
+    fn supports_sql_server_exchange(self, compatibility: u32, codes: &BTreeSet<String>) -> bool {
+        compatibility == self.version_and_newest().1
+            && (codes.len() == 1
+                || codes
+                    .iter()
+                    .map(String::as_str)
+                    .eq(Self::SQL_SERVER_EXCHANGE_LANGUAGES))
+    }
+
     fn version_and_newest(self) -> (&'static str, u32) {
         match self {
             Self::Platform83 => ("2.20", 80327),
@@ -506,13 +519,19 @@ fn plan_with(
             .iter()
             .any(|(kind, objects)| kind == exchange_plan::KIND && !objects.is_empty())
     {
+        // Bind codes to the staged descriptors, regardless of names or declaration order.
+        let codes = help_search_language_codes(&root_facts, options.profile, |id| {
+            staged
+                .get(id)
+                .copied()
+                .cloned()
+                .context("missing ExchangePlan language descriptor")
+        })?;
         ensure!(
-            root_facts
-                .children
-                .iter()
-                .any(|(kind, objects)| kind == LANGUAGE_KIND && objects.len() == 1)
-                && root_facts.compatibility == options.profile.version_and_newest().1,
-            "first SQL Server ExchangePlan requires a single language and measured compatibility"
+            options
+                .profile
+                .supports_sql_server_exchange(root_facts.compatibility, &codes),
+            "first SQL Server ExchangePlan requires a measured language set and compatibility"
         );
     }
     let declared = declared_separation::inspect(&root_facts, &staged)?;

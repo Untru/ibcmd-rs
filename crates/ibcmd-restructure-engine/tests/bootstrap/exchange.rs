@@ -130,6 +130,59 @@ fn initial_exchange_plans_have_distinct_nodes_and_one_registration() {
 }
 
 #[test]
+fn sql_server_exchange_accepts_the_combined_language_pair_for_each_writer() {
+    let clock = InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let (missing, existing) = match profile {
+            BootstrapProfile::Platform83 => ("en", "ru"),
+            BootstrapProfile::Platform85 => ("ru", "en"),
+        };
+        let source = |code, compatibility_override| {
+            source_with_additions(
+                profile,
+                false,
+                None,
+                false,
+                None,
+                SourceAdditions {
+                    exchange: true,
+                    second_language: Some(code),
+                    compatibility_override,
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let input = source(missing, None);
+        let plan = plan_mssql_exchange(&input, &opts, clock).unwrap();
+        assert_eq!(
+            plan.initial_rows
+                .iter()
+                .filter(|r| r.table().starts_with("_Node"))
+                .count(),
+            plans(profile).count()
+        );
+        assert_eq!(descriptor_names(&input, "Language").len(), 2);
+        for code in ["de", existing] {
+            let other = source(code, None);
+            let Err(error) = plan_mssql_exchange(&other, &opts, clock) else {
+                panic!("unmeasured or duplicate language pair")
+            };
+            assert!(
+                format!("{error:#}").to_lowercase().contains("language"),
+                "{error:#}"
+            );
+        }
+        let old = source(missing, Some("Version8_3_24"));
+        assert!(plan_mssql_exchange(&old, &opts, clock).is_err());
+    }
+}
+
+#[test]
 fn initial_exchange_rejects_unrepresented_content() {
     let profile = BootstrapProfile::Platform85;
     let mut input = input(profile);
