@@ -360,6 +360,7 @@ pub(crate) fn compile_descriptor_with_reference(
         .map(|e| e.text.clone())
         .unwrap_or_default();
     let mut warnings = Vec::new();
+    let mut implicit_bases = BTreeMap::new();
 
     if kind != "Configuration" && has_adopted_nodes(&element) {
         let mut found_in_reference = false;
@@ -367,11 +368,16 @@ pub(crate) fn compile_descriptor_with_reference(
             let extended_uuid = original
                 .path(&["Properties", "ExtendedConfigurationObject"])
                 .map(|e| e.text.as_str());
-            if let Some(ref_element) =
+            if let Some(reference) =
                 ref_cfe.decode_adopted_object(kind, &uuid, is_adopted(&element), extended_uuid)?
             {
                 found_in_reference = true;
-                merge_uncontrolled_properties(&mut element, &ref_element)?;
+                merge_uncontrolled_properties(
+                    &mut element,
+                    &reference.element,
+                    &reference.implicit_bases,
+                    &mut implicit_bases,
+                )?;
             }
         }
         if kind == "CommonForm"
@@ -463,7 +469,7 @@ pub(crate) fn compile_descriptor_with_reference(
     };
     let mut row = crate::metadata_model::compile_object(&object, context)?;
     let mut headers = BTreeMap::new();
-    collect_headers(original, context, &mut headers)?;
+    collect_headers(original, context, &implicit_bases, &mut headers)?;
     if kind == "Configuration" {
         let module = original
             .child("InternalInfo")
@@ -544,6 +550,7 @@ fn state_guid(kind: &str, name: &str) -> Result<&'static str> {
 fn collect_headers(
     e: &Element,
     ctx: &DescriptorContext,
+    implicit_bases: &BTreeMap<String, String>,
     out: &mut BTreeMap<String, Vec<Brace>>,
 ) -> Result<()> {
     if let Some(p) = e.child("Properties") {
@@ -655,6 +662,7 @@ fn collect_headers(
             }
             tail.push(Brace::uuid(
                 p.child_text("ExtendedConfigurationObject")
+                    .or_else(|| implicit_bases.get(&uuid).map(String::as_str))
                     .unwrap_or(crate::metadata_model::brace::NIL_UUID),
             ));
             tail.push(Brace::num(widened.len() as i64));
@@ -667,7 +675,7 @@ fn collect_headers(
     for c in &e.children {
         if c.name == "ChildObjects" {
             for child in &c.children {
-                collect_headers(child, ctx, out)?;
+                collect_headers(child, ctx, implicit_bases, out)?;
             }
         }
     }
@@ -737,8 +745,31 @@ fn format_synthesized_properties(names: &[String]) -> String {
 /// child objects (matched by UUID) from a verified reference CFE element while
 /// keeping every explicit XML override and every `<ChildObjects>` addition,
 /// edit, or removal.
-fn merge_uncontrolled_properties(target: &mut Element, reference: &Element) -> Result<()> {
+fn merge_uncontrolled_properties(
+    target: &mut Element,
+    reference: &Element,
+    stored_bases: &BTreeMap<String, String>,
+    implicit_bases: &mut BTreeMap<String, String>,
+) -> Result<()> {
     if is_adopted(target) && target.name != "Configuration" {
+        // Only carry bindings across matched nodes under the same owner.
+        // Adding the UUID to Properties would also turn on property control.
+        let id = target
+            .attr("uuid")
+            .context("adopted object uuid")?
+            .to_ascii_lowercase();
+        if let Some(base) = stored_bases.get(&id) {
+            if let Some(explicit) = target.path(&["Properties", "ExtendedConfigurationObject"]) {
+                if !explicit.text.trim().eq_ignore_ascii_case(base) {
+                    bail!(
+                        "--source-cfe adopted {} ({id}) has a different base identity",
+                        target.name
+                    );
+                }
+            } else {
+                implicit_bases.insert(id, base.clone());
+            }
+        }
         if let (Some(target_props), Some(ref_props)) = (
             target.children.iter_mut().find(|c| c.name == "Properties"),
             reference.child("Properties"),
@@ -790,7 +821,7 @@ fn merge_uncontrolled_properties(target: &mut Element, reference: &Element) -> R
                 continue;
             };
             if let Some(ref_child) = ref_children.get(&(child.name.clone(), child_uuid)) {
-                merge_uncontrolled_properties(child, ref_child)?;
+                merge_uncontrolled_properties(child, ref_child, stored_bases, implicit_bases)?;
             }
         }
     }
@@ -1428,7 +1459,13 @@ mod tests {
         let xml = "<MetaDataObject><Configuration uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Test</Name><Comment/><DefaultSearchForm/><DefaultStyle/></Properties></Configuration></MetaDataObject>";
         let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
         let mut headers = BTreeMap::new();
-        collect_headers(doc.object().unwrap(), &context, &mut headers).unwrap();
+        collect_headers(
+            doc.object().unwrap(),
+            &context,
+            &BTreeMap::new(),
+            &mut headers,
+        )
+        .unwrap();
         let header = headers.values().next().unwrap();
         let encoded = format!("{header:?}");
         assert!(encoded.contains("5e3c8a23-7453-4785-a338-2c0d78700e74"));

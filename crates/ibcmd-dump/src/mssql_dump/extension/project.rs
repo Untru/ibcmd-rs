@@ -3,8 +3,8 @@
 //!
 //! The ordinary converters print an object as if it were the extension's own:
 //! every property of its kind. The platform prints an adopted object with
-//! `ObjectBelonging`, `Name`, `Comment`, `ExtendedConfigurationObject` when the
-//! mapping is not by identity, and only the properties the object's header
+//! `ObjectBelonging`, `Name`, `Comment`, `ExtendedConfigurationObject` when its
+//! property is controlled, and only the properties the object's header
 //! lists (see the module documentation of the parent module); the blocks
 //! (modules, forms, rights, command interfaces) an extension overrides appear
 //! as `xr:PropertyState` under `InternalInfo`.
@@ -17,9 +17,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PREDECESSOR;
 
 use super::properties::{Meaning, meaning};
-use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOTIFY};
+use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
 /// object.
@@ -238,6 +239,21 @@ impl Projector<'_> {
                     header.uuid
                 )
             })?;
+            if *state == STATE_NOT_CONTROLLED {
+                // MdExtensionObjectWriter.isCheckedOrExtended excludes None for
+                // controlled properties. It neither overrides the base value
+                // nor contributes an xr:PropertyState to this object.
+                if !matches!(
+                    meaning,
+                    Meaning::Property(_) | Meaning::PropertyWithState(_)
+                ) {
+                    bail!(
+                        "adopted {element} {}: unexpected uncontrolled property {guid}",
+                        header.uuid
+                    );
+                }
+                continue;
+            }
             if *state == STATE_NOTIFY {
                 match meaning {
                     Meaning::Property("Source") if element == "EventSubscription" => {
@@ -317,7 +333,10 @@ impl Projector<'_> {
                 }
             }
         }
-        if extended_object != header.extended_object.is_some() {
+        // The stored UUID still identifies the base for inherited metadata.
+        // MdExtensionObjectWriter.isEnabledExtendedConfigurationObjectProperty
+        // gates the XML member on its property entry, not on that lookup key.
+        if extended_object && header.extended_object.is_none() {
             bail!(
                 "adopted {element} {}: ExtendedConfigurationObject and its property entry disagree",
                 header.uuid
@@ -415,7 +434,8 @@ impl Projector<'_> {
                     }
                 }
             }
-            if tag == "Comment"
+            if tag == EXTENDED_OBJECT_PREDECESSOR
+                && extended_object
                 && let Some(base) = header.extended_object.as_deref()
             {
                 output.push(format!(
@@ -617,6 +637,43 @@ mod tests {
     }
 
     #[test]
+    fn uncontrolled_return_values_reuse_is_not_exported_as_checked() {
+        const REUSE: &str = "07ddee68-6fc0-4b88-9616-7792446d12b8";
+        let header = module_header();
+        let id = &header.uuid;
+        let base = header.extended_object.as_deref().unwrap();
+        let xml = MODULE_XML.replace(
+            "\t\t</Properties>",
+            "\t\t\t<ReturnValuesReuse>DontUse</ReturnValuesReuse>\r\n\t\t</Properties>",
+        );
+        let parse = |guid, state| {
+            super::super::parse_adopted_tail(
+                id,
+                &["1", "2", EXTENDED_OBJECT.0, "2", guid, state, base, "0"],
+                super::super::HeaderSpelling::Current,
+            )
+        };
+        let project = |guid, state| project_object_xml(&xml, &context(parse(guid, state)?));
+        let inherited = project(REUSE, "0").unwrap();
+        assert!(inherited.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(inherited.contains(base));
+        assert!(!inherited.contains("ReturnValuesReuse"));
+        assert!(
+            project(REUSE, "2")
+                .unwrap()
+                .contains("<ReturnValuesReuse>DontUse</ReturnValuesReuse>")
+        );
+        assert!(project(REUSE, "7").is_err());
+        assert!(project("00000000-1111-2222-3333-444444444444", "0").is_err());
+        assert!(project("d5963243-262e-4398-b4d7-fb16d06484f6", "0").is_err());
+        let conflict = |fields: &[&str]| {
+            super::super::parse_adopted_tail(id, fields, super::super::HeaderSpelling::Current)
+        };
+        assert!(conflict(&["1", "2", REUSE, "0", REUSE, "2", base, "0"]).is_err());
+        assert!(conflict(&["1", "1", REUSE, "0", base, "1", REUSE, "3", "1"]).is_err());
+    }
+
+    #[test]
     fn extended_module_synonym_state_precedes_module_state() {
         let mut header = module_header();
         header.properties.push((
@@ -648,6 +705,59 @@ mod tests {
     }
 
     const EXTENDED_OBJECT: (&str, u8) = ("9595ddd6-e72c-47ad-a156-672db811628c", 2);
+
+    #[test]
+    fn adopted_service_modules_get_a_state_and_keep_their_mapping() {
+        const MODULE: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
+        for kind in ["HTTPService", "WebService"] {
+            let id = "81390000-0000-4000-8000-000000000003";
+            let xml = format!(
+                "<MetaDataObject>\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Service</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            );
+            let plain = header(id, &[EXTENDED_OBJECT]);
+            let before = project_object_xml(&xml, &context(plain)).unwrap();
+            assert!(!before.contains("<xr:Property>Module</xr:Property>"));
+            let adopted = header(id, &[EXTENDED_OBJECT, (MODULE, STATE_EXTENDED)]);
+            let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+            assert!(projected.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(projected.contains("<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>"));
+            assert!(projected.contains(
+                "<xr:Property>Module</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>"
+            ));
+            assert_eq!(
+                super::super::properties::guid_for(kind, "Module"),
+                Some(MODULE)
+            );
+        }
+        assert_eq!(meaning("Catalog", MODULE), None);
+    }
+
+    #[test]
+    fn base_mapping_is_retained_but_only_controlled_mappings_are_printed() {
+        for kind in ["Catalog", "Document", "Enum", "CommonModule"] {
+            let id = "81390000-0000-4000-8000-000000000003";
+            let xml = format!(
+                "<MetaDataObject>\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Sample</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            );
+            let mapped = header(id, &[]);
+            let ctx = context(mapped.clone());
+            let projected = project_object_xml(&xml, &ctx).unwrap();
+            assert!(projected.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(!projected.contains("ExtendedConfigurationObject"));
+            assert_eq!(
+                ctx.adopted(id).unwrap().extended_object,
+                mapped.extended_object
+            );
+            let controlled = header(id, &[EXTENDED_OBJECT]);
+            let explicit = project_object_xml(&xml, &context(controlled.clone())).unwrap();
+            assert!(explicit.contains("<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>"));
+            let missing = AdoptedHeader {
+                extended_object: None,
+                ..controlled
+            };
+            assert!(project_object_xml(&xml, &context(missing)).is_err());
+        }
+    }
 
     #[test]
     fn notify_adopted_attribute_is_projected_and_other_objects_refuse_it() {
@@ -862,7 +972,9 @@ mod tests {
         const ID: &str = "81390000-0000-4000-8000-000000000003";
         const SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
         let fields = ["1", "1", SOURCE, "4", super::super::NIL_UUID, "0"];
-        let header = super::super::parse_adopted_tail(ID, &fields, false).unwrap();
+        let header =
+            super::super::parse_adopted_tail(ID, &fields, super::super::HeaderSpelling::Current)
+                .unwrap();
         let xml = |kind| {
             format!(
                 "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>OnWrite</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Source/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"

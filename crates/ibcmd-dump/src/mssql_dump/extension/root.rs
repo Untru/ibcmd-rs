@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 
 use super::properties::{Meaning, meaning};
-use super::{ExtensionContext, STATE_EXTENDED};
+use super::{ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::mssql_dump::{
     format_full_metadata_source_xml, insert_configuration_internal_info_xml,
@@ -341,9 +341,6 @@ fn sort_root_states(states: &mut [(&'static str, &'static str)]) {
             .unwrap_or(usize::MAX)
     });
 }
-
-/// A listed property the extension does not control (see `properties`).
-const STATE_NOT_CONTROLLED: u8 = 0;
 
 /// `{N,{"#",1708fdaa-...,<purpose>}...}` as the `UsePurposes` element: `1` is
 /// the platform application, `2` the mobile one.
