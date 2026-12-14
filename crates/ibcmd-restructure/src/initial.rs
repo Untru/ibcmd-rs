@@ -1,4 +1,4 @@
-//! Configuration-generated records for a newly created physical relation.
+//! Configuration-generated records for new tables and measured core relations.
 //!
 //! The values below are measured reference/ordinal and singleton defaults,
 //! not SQL expressions. A new storage role requires its own native evidence.
@@ -8,6 +8,69 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 use crate::schema::{Column, PhysicalTable, SqlType};
+use ibcmd_schema::websocket_client::WebSocketClientLayout as Wsc;
+
+fn is_websocket_user_name(table: &PhysicalTable, column: &Column) -> bool {
+    table.name == Wsc::PHYSICAL_CORE_TABLE
+        && column.name == Wsc::USER_NAME_COLUMN
+        && column.sql_type == SqlType::NVarChar(Wsc::USER_NAME_LENGTH)
+}
+
+/// The two measured first-publication profiles have one existing WSC
+/// relation, without indexes. No application table may be substituted.
+pub fn websocket_client_definition(schema: &crate::schema::DbSchema) -> Result<PhysicalTable> {
+    let types = [
+        (SqlType::Binary(16), false),
+        (SqlType::NVarChar(Wsc::KEY_LENGTH), false),
+        (SqlType::Binary(16), false),
+        (SqlType::NVarChar(Wsc::URL_LENGTH), false),
+        (SqlType::Boolean, false),
+        (SqlType::VarBinaryMax, false),
+        (SqlType::NVarChar(Wsc::USER_NAME_LENGTH), true),
+        (SqlType::Boolean, false),
+    ];
+    let expected = PhysicalTable {
+        name: Wsc::PHYSICAL_CORE_TABLE.into(),
+        columns: Wsc::CORE_COLUMNS
+            .into_iter()
+            .zip(types)
+            .map(|(name, (sql_type, nullable))| Column {
+                name: name.into(),
+                sql_type,
+                nullable,
+                identity: false,
+            })
+            .collect(),
+        inline_pk: None,
+        indexes: Vec::new(),
+        implicit_prefix: 0,
+    };
+    let physical = crate::schema::physical_tables(&schema.named(Wsc::CORE_TABLE)?)?;
+    ensure!(
+        physical == [expected.clone()],
+        "existing WebSocketClients definition differs from the measured core relation"
+    );
+    Ok(expected)
+}
+
+/// Existing core seeds are deliberately not admitted by the created-table
+/// validator. A new existing-relation seed requires its own measured layout
+/// and transactional preimage/recovery semantics.
+pub fn validate_existing_initial_tables(schema: &[u8], groups: &[InitialTableRows]) -> Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let [group] = groups else {
+        anyhow::bail!("unmeasured existing core seed relations")
+    };
+    let definition = websocket_client_definition(&crate::schema::DbSchema::parse(schema)?)?;
+    group.validate(&definition)?;
+    ensure!(
+        !group.rows().is_empty(),
+        "empty existing WebSocketClients seed"
+    );
+    Ok(())
+}
 
 /// The measured singleton key is ASCII '1', not the type discriminator.
 pub const CONSTANT_RECORD_KEY_BYTES: &[u8] = b"1";
@@ -295,7 +358,7 @@ impl InitialTableRows {
             );
             ensure!(
                 !column.identity
-                    && !column.nullable
+                    && (!column.nullable || is_websocket_user_name(definition, column))
                     && (matches!(
                         column.sql_type,
                         SqlType::Reference
@@ -321,7 +384,8 @@ impl InitialTableRows {
             );
             for (value, column) in row.iter().zip(&definition.columns) {
                 ensure!(
-                    value.fits(column),
+                    value.fits(column)
+                        && (!column.nullable || matches!(value, InitialValue::EmptyString)),
                     "{}: initial record value cannot be represented in {}",
                     self.table(),
                     column.name
@@ -398,6 +462,12 @@ pub fn validate_initial_tables(
     let mut tables = Vec::new();
     tables.try_reserve_exact(definitions.len())?;
     tables.extend(definitions.iter());
+    ensure!(
+        tables
+            .iter()
+            .all(|table| !table.name.eq_ignore_ascii_case(Wsc::PHYSICAL_CORE_TABLE)),
+        "existing WebSocketClients table cannot be created"
+    );
     tables.sort_unstable_by(|a, b| identifier_order(&a.name, &b.name));
     ensure!(
         tables

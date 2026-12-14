@@ -297,3 +297,10 @@ checks the entire nested layout. The shared panel vocabulary additionally
 distinguishes standard definitions from custom ones, because the exporter
 omits unknown definitions claiming standard status. Publication retains
 the original bytes.
+
+The [WebSocket lifecycle](https://github.com/Untru/ibcmd-rs/commit/cdbf05fa7e3953873859fa92c619d4e6cc4668e9)
+uses an existing system table. The planner separates its initial records
+from new tables. Only the measured nullable user name admits a typed empty
+string. The adapters check the empty preimage and bind the inserted rows
+under the same transaction or private File generation. Recovery evidence
+distinguishes the mutation from a metadata-only first publication.

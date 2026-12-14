@@ -123,6 +123,8 @@ struct Manifest<'a> {
     created: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     initial_rows: Option<&'a [ibcmd_restructure::initial::InitialTableRows]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    empty_core_tables: Vec<String>,
     preserved: Vec<TableState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     physical_binding: Option<String>,
@@ -668,6 +670,8 @@ pub(super) fn save(
     let manifest = Manifest {
         format: if existing {
             "ibcmd-postgres-existing-module-preimages-v1"
+        } else if !plan.existing_initial_rows().is_empty() {
+            "ibcmd-postgres-core-seeded-first-preimages-v1"
         } else if !plan.initial_rows().is_empty() {
             "ibcmd-postgres-seeded-first-preimages-v1"
         } else {
@@ -690,6 +694,13 @@ pub(super) fn save(
             .map(|t| t.name.to_ascii_lowercase())
             .collect(),
         initial_rows: (!plan.initial_rows().is_empty()).then_some(plan.initial_rows()),
+        // Service payloads can contain credentials. The seal fingerprints the
+        // entire postimage, so the manifest only needs the empty target names.
+        empty_core_tables: plan
+            .existing_initial_rows()
+            .iter()
+            .map(|group| group.table().to_ascii_lowercase())
+            .collect(),
         preserved: preserved.to_vec(),
         physical_binding: plan.context_binding().map(str::to_owned),
     };

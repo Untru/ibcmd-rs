@@ -57,6 +57,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         || kind == RoleLayout::KIND
         || kind == super::subscriptions::KIND
         || kind == service_relations::BOT_KIND
+        || kind == ibcmd_restructure::service_cache::WebSocketClientLayout::KIND
         || Generated::admitted(kind)
         || matches!(
             kind,

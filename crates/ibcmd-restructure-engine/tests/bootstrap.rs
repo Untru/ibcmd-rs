@@ -76,6 +76,8 @@ mod static_registry_source;
 mod subscriptions;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
+#[path = "bootstrap/websocket_clients.rs"]
+mod websocket_clients;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -240,6 +242,7 @@ struct SourceAdditions {
     characteristic_charts: Option<characteristic_charts::Mode>,
     calculation_charts: Option<calculation_charts::Mode>,
     account_charts: Option<account_charts::Mode>,
+    websocket_clients: bool,
     services: &'static [services::Service],
     styles: bool,
     static_registry: bool,
@@ -605,6 +608,10 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.websocket_clients {
+        websocket_clients::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if !additions.services.is_empty() {

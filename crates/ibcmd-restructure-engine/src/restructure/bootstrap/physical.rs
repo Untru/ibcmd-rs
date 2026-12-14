@@ -33,7 +33,7 @@ use crate::restructure::{
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::schema::common_attribute_layout::DOCUMENT_INDEX_KIND;
 use ibcmd_restructure::service_cache::{
-    CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
+    CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND, WebSocketClientLayout,
 };
 use std::collections::BTreeMap;
 
@@ -234,6 +234,10 @@ pub(super) fn build(
         if has_external_parameters
             || !filters.is_empty()
             || service_tables.count() != 0
+            || all.iter().any(|family| {
+                kind_of_class(&family.class) == Some(WebSocketClientLayout::KIND)
+                    && WebSocketClientLayout::reserves_initial_constants_group(family.objects.len())
+            })
             || generated_owners
                 .iter()
                 .any(generated_types::Generated::reserves_constants)

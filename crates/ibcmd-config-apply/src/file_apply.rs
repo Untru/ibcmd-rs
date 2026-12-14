@@ -319,6 +319,30 @@ pub fn apply_plan(
             tables::initial_records(definition, plan.initial_rows_for(&definition.name))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut existing_records = Vec::new();
+    for group in plan.existing_initial_rows() {
+        ensure!(first, "core seeds require first publication");
+        let definition = tables::definition(
+            &crate::restructure::schema::DbSchema::parse(&output.published_schema)?,
+            group.definition(),
+        )?;
+        session.validate_table_layouts(&[group.table()])?;
+        let actual = session
+            .table(group.table())
+            .context("File initial core seed table is absent")?;
+        ensure!(
+            actual.fields == definition.fields && actual.indexes == definition.indexes,
+            "File existing core seed definition differs from the measured schema"
+        );
+        ensure!(
+            session.rows(group.table())?.is_empty(),
+            "File initial core seed preimage is not empty"
+        );
+        existing_records.push((
+            definition.name.clone(),
+            tables::initial_records(&definition, Some(group))?,
+        ));
+    }
     let rewritten = if plan.structural_plan().is_some() {
         Some(structural::prepare(&mut session, source, plan)?)
     } else {
@@ -379,6 +403,9 @@ pub fn apply_plan(
             definition.name
         );
         mutations.push(Mutation::Define { definition, rows });
+    }
+    for (table, rows) in &existing_records {
+        mutations.push(Mutation::Rows { table, rows });
     }
     if let Some(rewritten) = &rewritten {
         mutations.push(Mutation::Define {

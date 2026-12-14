@@ -26,7 +26,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 use ibcmd_restructure::configuration_service::inflate_complete_row;
-use ibcmd_restructure::initial::{InitialTableRows, validate_initial_tables};
+use ibcmd_restructure::initial::{
+    InitialTableRows, validate_existing_initial_tables, validate_initial_tables,
+};
 use ibcmd_restructure::service_cache::configuration_rows;
 use ibcmd_restructure_engine::restructure::{
     bootstrap::{self, BootstrapInput, BootstrapOptions, BootstrapPlan, ServiceRow},
@@ -50,6 +52,7 @@ pub struct PublicationPlan {
     output: ConfigurationSnapshot,
     created_tables: Vec<PhysicalTable>,
     initial_rows: Vec<InitialTableRows>,
+    existing_initial_rows: Vec<InitialTableRows>,
     structural: Option<crate::restructure::plan::Plan>,
     enum_order: Option<bootstrap::EnumOrderTransition>,
     preserved_platform_state: Vec<&'static str>,
@@ -70,6 +73,10 @@ impl PublicationPlan {
     }
     pub fn initial_rows(&self) -> &[InitialTableRows] {
         &self.initial_rows
+    }
+    /// The existing target must be locked, checked empty and seeded without DDL.
+    pub fn existing_initial_rows(&self) -> &[InitialTableRows] {
+        &self.existing_initial_rows
     }
     pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
         self.structural.as_ref()
@@ -221,6 +228,13 @@ fn plan_first_with(
         options,
     )?;
     validate_initial_tables(&bootstrap.created_tables, &bootstrap.initial_rows)?;
+    validate_existing_initial_tables(&source.published_schema, &bootstrap.existing_initial_rows)?;
+    if !bootstrap.existing_initial_rows.is_empty() {
+        validate_existing_initial_tables(
+            &bootstrap.schema.to_text(),
+            &bootstrap.existing_initial_rows,
+        )?;
+    }
     let mut output = source.clone();
     output.active = std::mem::take(&mut output.staged);
     output
@@ -257,6 +271,7 @@ fn plan_first_with(
         output,
         created_tables: bootstrap.created_tables,
         initial_rows: bootstrap.initial_rows,
+        existing_initial_rows: bootstrap.existing_initial_rows,
         structural: None,
         enum_order: None,
         preserved_platform_state: bootstrap.preserved_platform_state,

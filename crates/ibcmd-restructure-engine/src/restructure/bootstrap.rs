@@ -42,6 +42,7 @@ mod service_tables;
 mod subscriptions;
 mod subsystems;
 mod type_dependencies;
+mod websocket_clients;
 
 pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecycle};
 
@@ -225,6 +226,8 @@ pub struct BootstrapPlan {
     pub created_tables: Vec<PhysicalTable>,
     /// Configuration-generated typed records for the exact created tables.
     pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
+    /// Empty preimage required. These core tables are never created or replaced.
+    pub existing_initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
     /// Declared module assets whose bytes the apply moves unchanged. They
     /// do not contribute schema or service-cache entries. This includes
     /// protected modules; this planner does not rewrite their payloads.
@@ -759,6 +762,12 @@ fn plan_with(
         &staged_external_graphs,
         &context,
         &owned_forms,
+    )?;
+    let existing_initial_rows = websocket_clients::records(
+        &root_facts.children,
+        &staged,
+        &schema,
+        options.mobile_generation,
     )?;
     let mut generated_owners = Vec::new();
     let mut external_owners = Vec::new();
@@ -1389,6 +1398,7 @@ fn plan_with(
         files,
         created_tables: physical.tables,
         initial_rows: physical.initial_rows,
+        existing_initial_rows,
         asset_rows,
         preserved_platform_state: vec![
             "Params .ui licensing records",

@@ -101,6 +101,31 @@ fn source(profile: BootstrapProfile, services: &'static [Service]) -> BootstrapI
     .0
 }
 
+#[test]
+fn ordinary_websocket_clients_reserve_consts_without_existing_rows() {
+    const ORDINARY: &[Service] = &[Service {
+        kind: "WebSocketClient",
+        properties: "<Predefined>false</Predefined><AutoConnect>false</AutoConnect><ServerURL/><User/><Password/><Headers/><UseOSProxy>false</UseOSProxy><UseOSAuthentication>false</UseOSAuthentication><Timeout>30</Timeout>",
+    }];
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = source(profile, ORDINARY);
+        let seed = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seed.names
+                .number_of(ibcmd_restructure::brace::NIL_UUID, "Consts"),
+            Some(53)
+        );
+        assert!(seed.existing_initial_rows.is_empty());
+    }
+}
+
 fn cache(plan: &BootstrapPlan, key: &str) -> Vec<u8> {
     inflate(&plan.params.iter().find(|r| r.name == key).unwrap().bytes).unwrap()
 }

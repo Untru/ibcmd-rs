@@ -778,3 +778,22 @@ application. Reapplying an empty stage SHALL remain a read-only operation.
 - **WHEN** a complete configuration is staged and the active inventory is empty
 - **THEN** the same closed initial planner for the 8.3.27 storage family verifies all objects before publication
 - **AND** a nonempty active inventory cannot use this capability for replacement.
+
+### Requirement: Seed predefined WebSocket clients in the existing core table
+
+First publication SHALL reserve the constants name for a nonempty
+WebSocketClient collection. Only predefined clients SHALL receive
+instances. New application tables and existing core rows SHALL remain
+separate in the publication plan.
+
+#### Scenario: A predefined and an ordinary client are declared
+
+- **WHEN** the measured core relation is empty and the complete declared graph is valid
+- **THEN** publication SHALL write the one typed instance with its metadata identity and connection settings under the same publication lock.
+- **AND** it SHALL preserve the core relation and the ordinary descriptor.
+
+#### Scenario: Existing state or an altered layout
+
+- **WHEN** the target differs from the measured core table or already contains rows
+- **THEN** publication SHALL refuse before mutation.
+- **AND** metadata-only recovery SHALL reject a plan with core records.

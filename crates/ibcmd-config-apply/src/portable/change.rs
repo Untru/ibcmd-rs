@@ -377,6 +377,7 @@ pub fn plan_change(
         output,
         created_tables: Vec::new(),
         initial_rows: Vec::new(),
+        existing_initial_rows: Vec::new(),
         structural,
         enum_order: enum_order.map(|order| order.transition),
         preserved_platform_state: if matches!(context.enum_order, EnumOrderBackend::SqlServer) {

@@ -567,6 +567,49 @@ pub(super) fn verify_preserved(
     Ok(())
 }
 
+pub(super) fn verify_seed_preimage(
+    connection: &mut PgConnection,
+    preserved: &[TableState],
+    group: &InitialTableRows,
+    renderer: &Renderer,
+) -> Result<()> {
+    let before = preserved
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(group.table()))
+        .context("missing PostgreSQL service table preimage")?;
+    ensure!(before.rows == 0, "PostgreSQL service table is not empty");
+    verify_created(connection, group.definition(), renderer, None)
+}
+
+pub(super) fn verify_seeded_publication(
+    connection: &mut PgConnection,
+    preserved: &[TableState],
+    groups: &[InitialTableRows],
+    renderer: &Renderer,
+) -> Result<()> {
+    let mut verified = 0;
+    for table in preserved {
+        if let Some(group) = groups
+            .iter()
+            .find(|group| table.name.eq_ignore_ascii_case(group.table()))
+        {
+            ensure!(
+                table.rows == 0 && definition(connection, &table.name)? == table.definition,
+                "PostgreSQL service table was not empty or changed definition"
+            );
+            verify_created(connection, group.definition(), renderer, Some(group))?;
+            verified += 1;
+        } else {
+            verify_preserved(connection, std::slice::from_ref(table))?;
+        }
+    }
+    ensure!(
+        verified == groups.len(),
+        "missing PostgreSQL service table postimage"
+    );
+    Ok(())
+}
+
 pub(super) fn verify_created(
     connection: &mut PgConnection,
     table: &PhysicalTable,

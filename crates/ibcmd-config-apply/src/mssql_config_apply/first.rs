@@ -265,7 +265,8 @@ fn plan_portable(
                 client,
                 &options.database,
                 storage,
-                !publication.created_tables().is_empty(),
+                !publication.created_tables().is_empty()
+                    || !publication.existing_initial_rows().is_empty(),
             )?;
             (publication, layout)
         }
@@ -397,6 +398,12 @@ fn plan_portable(
     report
         .tables_touched
         .extend(publication.created_tables().iter().map(|t| t.name.clone()));
+    report.tables_touched.extend(
+        publication
+            .existing_initial_rows()
+            .iter()
+            .map(|group| group.table().to_owned()),
+    );
     if let Some(order) = publication.enum_order() {
         report.tables_touched.push(order.before.table().to_owned());
     }
@@ -967,6 +974,12 @@ fn render(
         "first publication has an active configuration"
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;
+    // Take the same exclusive transaction lock used for the postimage before
+    // any DDL or data changes, then prove that the retained target is empty.
+    for group in plan.existing_initial_rows() {
+        assert_initial_records(&mut sql, group.definition(), None, offset.unwrap_or(0))?;
+        assert_seed_target(&mut sql, group.definition())?;
+    }
     for table in plan.created_tables() {
         identifier(&table.name)?;
         for column in &table.columns {
@@ -995,6 +1008,9 @@ fn render(
             insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
         }
     }
+    for group in plan.existing_initial_rows() {
+        insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
+    }
     let output = plan.output();
     let now = output
         .active
@@ -1010,6 +1026,14 @@ fn render(
             &mut sql,
             table,
             plan.initial_rows_for(&table.name),
+            offset.unwrap_or(0),
+        )?;
+    }
+    for group in plan.existing_initial_rows() {
+        assert_initial_records(
+            &mut sql,
+            group.definition(),
+            Some(group),
             offset.unwrap_or(0),
         )?;
     }
@@ -1047,6 +1071,7 @@ fn render_existing_module(
             && source.schema_storage == output.schema_storage
             && plan.created_tables().is_empty()
             && plan.initial_rows().is_empty()
+            && plan.existing_initial_rows().is_empty()
             && plan.structural_plan().is_none(),
         "ordinary existing module plan contains an unclassified structural/service change"
     );
@@ -1176,6 +1201,21 @@ impl PortablePublication {
         if !self.publication.initial_rows().is_empty() {
             manifest["schema_version"] = serde_json::json!(2);
             manifest["initial_rows"] = serde_json::to_value(self.publication.initial_rows())?;
+        }
+        if !self.publication.existing_initial_rows().is_empty() {
+            manifest["schema_version"] = serde_json::json!(3);
+            // Connection payloads can include credentials. Record only the
+            // proven empty preimage and the exact postimage fingerprint.
+            manifest["empty_core_tables"] = serde_json::to_value(
+                self.publication
+                    .existing_initial_rows()
+                    .iter()
+                    .map(|group| group.table())
+                    .collect::<Vec<_>>(),
+            )?;
+            manifest["core_rows_sha256"] = serde_json::json!(hex_lower(&Sha256::digest(
+                serde_json::to_vec(self.publication.existing_initial_rows())?
+            )));
         }
         write(
             "README.txt",

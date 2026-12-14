@@ -23,6 +23,7 @@ pub use ibcmd_schema::metadata_kind::{
 };
 pub use ibcmd_schema::metadata_storage_facts::SETTINGS_STORAGE_KIND;
 pub use ibcmd_schema::subsystem_service_cache;
+pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
 /// Generated category used by the ordinary manager slot in TypeIndex.
 pub const MANAGER_CATEGORY: &str = "Manager";
