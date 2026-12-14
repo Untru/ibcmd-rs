@@ -151,6 +151,25 @@ pub(crate) fn validate_project_root(
 ) -> Result<(), EdtError> {
     let extension =
         morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties);
+    // Designer has no section-level fill value on a data processor. The
+    // default is absent from the sparse bag. Never drop a non-default value.
+    for processor in config
+        .objects
+        .iter()
+        .filter(|obj| obj.kind.as_str() == "DataProcessor")
+    {
+        for section in &processor.children {
+            if section.kind.as_str() == "DataProcessor.TabularSection"
+                && section.properties.iter().any(|(field, _)| {
+                    *field == morph1c_core::spec::metadata::data_processor_tabular_section::F_FILL_VALUE
+                })
+            {
+                return Err(EdtError::new(
+                    "DataProcessor.TabularSection has a non-default fillValue without a Designer equivalent",
+                ));
+            }
+        }
+    }
     validate_project_intent(base, nature, extension)
 }
 

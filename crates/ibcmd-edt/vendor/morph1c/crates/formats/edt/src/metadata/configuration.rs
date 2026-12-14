@@ -89,6 +89,7 @@ impl LocusMap for EdtConfiguration {
             cfg::F_DEFAULT_REPORT_SETTINGS_FORM => {
                 fp(&["defaultReportSettingsForm"], Codec::PlainText)
             }
+            cfg::F_DEFAULT_SEARCH_FORM => fp(&["defaultSearchForm"], Codec::PlainText),
             cfg::F_USED_MOBILE_FUNCTIONALITIES => fp(
                 &["usedMobileApplicationFunctionalities"],
                 Codec::MobileFunctionalities(ConfigDialect::Edt),
@@ -217,6 +218,7 @@ static EDT_ORDER: &[FieldId] = &[
     cfg::F_DEFAULT_REPORT_FORM,
     cfg::F_DEFAULT_REPORT_VARIANT_FORM,
     cfg::F_DEFAULT_REPORT_SETTINGS_FORM,
+    cfg::F_DEFAULT_SEARCH_FORM,
     cfg::F_USED_MOBILE_FUNCTIONALITIES,
     cfg::F_ALLOWED_INCOMING_SHARE_TYPES,
     cfg::F_WINDOWS_OPEN_VARIANT,

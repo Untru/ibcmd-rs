@@ -170,3 +170,31 @@ Behaviour is closed (unknown node/attribute/value → typed error):
 - One new dependency: `unicode-normalization = "0.1"` for the NFC path match. The
   package was already present transitively in the dependency graph
   (stringprep/ibcmd-postgres), so no new package or version enters the SBOM.
+
+## EDT sparse metadata and business process row parameters (#1112, #1118)
+
+Approved scope for #1123 on 2026-12-14, based on the pinned upstream snapshot
+and the changes through dcac7b4dc. The patch is limited to the eight files
+below under `crates/ibcmd-edt/vendor/morph1c/crates/`. Their content hashes
+are in `LOCAL-FILES.json`. The upstream revision and licence are unchanged.
+
+- `core/src/spec/metadata/configuration.rs` and
+  `formats/edt/src/metadata/configuration.rs` expose the existing
+  DefaultSearchForm reference on the EDT side.
+- `core/src/spec/metadata/business_process_tabular_section_attribute.rs`
+  and `formats/{edt,designer}/src/metadata/business_process.rs` use the
+  existing typed choice-parameter list for row attributes. The root
+  attribute mapping is unchanged.
+- `formats-xml/src/characteristics.rs` assigns the metadata writer's unset
+  marker to omitted objectField and valueField. Explicit zeroes and paths
+  remain distinct. Key and type fields remain required.
+- `core/src/spec/metadata/data_processor_tabular_section.rs` and
+  `formats/edt/src/metadata/data_processor.rs` accept the implicit and
+  explicit undefined section default. The host rejects a non-default value
+  before publication because no corresponding Designer section property
+  was established. Column defaults are handled independently.
+
+Nested predefined folders with explicit empty types are a separate control.
+That sample already converted on the previous build. No predefined codec or
+Designer section layout was changed. See `tools/coverage/report-reproduction.md`
+and `crates/ibcmd-edt/tests/edt_sparse_preflight_fixes.rs` for reproduction.
