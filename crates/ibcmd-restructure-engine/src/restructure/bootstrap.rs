@@ -1165,6 +1165,13 @@ fn plan_with(
         .filter(|form| form.is_managed)
         .map(|form| form.header.uuid.as_str())
         .collect();
+    let legacy_account_rowversion = account_charts::bind_legacy(
+        &mut account_charts,
+        root_facts.compatibility,
+        &mut identities,
+        exchange_seed,
+        external_source_scope != NestedExternalSources::Disabled,
+    )?;
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
@@ -1258,6 +1265,18 @@ fn plan_with(
                 );
                 forms::validate_body(staged[name], &context)
                     .with_context(|| format!("invalid form bundle {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == account_charts::KIND && route.role() == SourceAssetRole::Predefined {
+                // The value tree was proved against its chart and bound to
+                // the backend-specific initial row before retaining the asset.
+                ensure!(
+                    account_charts
+                        .iter()
+                        .any(|c| c.facts.uuid == owner && c.has_predefined()),
+                    "unbound predefined account asset"
+                );
                 asset_rows.push(name.clone());
                 continue;
             }
@@ -1374,6 +1393,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            legacy_account_rowversion,
             calculation_registers: &calculation_registers,
             accounting_registers: &accounting_registers,
             filters: &filters,

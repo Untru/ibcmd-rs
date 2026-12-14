@@ -1,4 +1,6 @@
 //! Measured first-publication ChartOfAccounts layout, both supported profiles.
+pub const LEGACY_COMPATIBILITY: &str = "Version8_1";
+pub const AUTOMATIC_UPDATE: &str = "Auto";
 pub const KIND: &str = "ChartOfAccounts";
 pub const CLASS: &str = "238e7e88-3c5f-48b2-8a3b-81ebbecb20ed";
 pub const TABLE_KIND: &str = "Acc";

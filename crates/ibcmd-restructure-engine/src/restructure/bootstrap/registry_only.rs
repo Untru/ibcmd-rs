@@ -729,6 +729,8 @@ pub(super) fn verify(
                     candidate.header.clone(),
                     &candidate.tree,
                     names,
+                    &compiler,
+                    staged,
                 )?);
             } else if candidate.kind == super::characteristic_charts::KIND {
                 characteristic_chart = Some(super::characteristic_charts::decode(
@@ -849,10 +851,17 @@ pub(super) fn verify(
                 .with_context(|| format!("invalid initial Style body {name}"))?;
                 continue;
             }
-            let admitted_asset = (descriptor.common_command.is_some()
+            let admitted_asset = (descriptor
+                .account_chart
+                .as_ref()
+                .is_some_and(|chart| chart.has_predefined())
                 && SourceAssetRegistry
-                    .route_by_suffix(COMMON_COMMAND_KIND, suffix)
-                    .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
+                    .route_by_suffix(super::account_charts::KIND, suffix)
+                    .is_some_and(|route| route.role() == SourceAssetRole::Predefined))
+                || (descriptor.common_command.is_some()
+                    && SourceAssetRegistry
+                        .route_by_suffix(COMMON_COMMAND_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
                 || (descriptor.common_form.is_some()
                     && SourceAssetRegistry
                         .route_by_suffix(COMMON_FORM_KIND, suffix)

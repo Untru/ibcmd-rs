@@ -744,6 +744,24 @@ fn source_with_additions(
                 );
             }
         }
+        if additions.account_charts == Some(account_charts::Mode::Legacy)
+            && entry.kind == "ChartOfAccounts"
+        {
+            let owner =
+                ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&xml).unwrap();
+            let body = ibcmd_metadata_model::metadata_model::bodies_predefined::predefined_row(
+                &entry.kind,
+                owner.object().unwrap(),
+                &account_charts::legacy_path(profile),
+                &context,
+            )
+            .unwrap()
+            .unwrap();
+            staged_rows.insert(
+                format!("{}.9", entry.uuid),
+                deflate(&ibcmd_restructure::brace::serialize_row(&body)).unwrap(),
+            );
+        }
         if entry.kind == "CommonModule" {
             let text = std::fs::read(
                 fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),

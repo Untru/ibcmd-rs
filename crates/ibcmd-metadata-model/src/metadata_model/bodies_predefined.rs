@@ -443,6 +443,103 @@ fn standard_prefix(uri: &str) -> Option<&'static str> {
 // ChartOfAccounts
 // ---------------------------------------------------------------------------
 
+/// One on-balance active root account in a legacy chart without extra
+/// dimensions, account flags or ordering. Its UUID is the actual reference.
+pub struct PredefinedAccount {
+    pub id: String,
+    pub code: String,
+    pub description: String,
+}
+
+/// Decode only the data-bearing values. Rebuild the entire tree through
+/// the source writer to prove the schema, root, types, row counters, flags
+/// and absence of subaccounts before any application records are seeded.
+pub fn verified_legacy_account(
+    owner: &Element,
+    context: &DescriptorContext,
+    row: &Brace,
+) -> Result<PredefinedAccount> {
+    fn fields(node: &Brace) -> Result<&[Brace]> {
+        node.as_list()
+            .context("missing predefined account value list")
+    }
+    fn string(node: &Brace) -> Result<&str> {
+        let [_, text] = fields(node)? else {
+            bail!("invalid predefined account text value")
+        };
+        text.as_str().context("missing predefined account text")
+    }
+    let [_, tree] = fields(row)? else {
+        bail!("invalid predefined account tree")
+    };
+    let [_, _, data] = fields(tree)? else {
+        bail!("invalid predefined account columns")
+    };
+    let [.., roots, _, _] = fields(data)? else {
+        bail!("missing predefined account root")
+    };
+    let [_, _, root] = fields(roots)? else {
+        bail!("expected one predefined account root")
+    };
+    let children = fields(root)?
+        .last()
+        .context("empty predefined account root")?;
+    let [_, _, item] = fields(children)? else {
+        bail!("expected a single predefined account")
+    };
+    let [_, _, _, reference, name, code, description, ..] = fields(item)? else {
+        bail!("incomplete predefined account row")
+    };
+    let [_, _, value] = fields(reference)? else {
+        bail!("missing predefined account reference")
+    };
+    let [_, id] = fields(value)? else {
+        bail!("invalid predefined account reference")
+    };
+    let id = id.as_atom().context("missing predefined account UUID")?;
+    let name = string(name)?;
+    super::common::validate_registry_identity(name, &[])?;
+    let code = string(code)?;
+    let description = string(description)?;
+    let props = owner
+        .child("Properties")
+        .context("missing chart properties")?;
+    if code.is_empty()
+        || description.is_empty()
+        || text(props, "PredefinedDataUpdate") != ibcmd_schema::account_chart::AUTOMATIC_UPDATE
+        || number_prop(props, "OrderLength")? != 0
+    {
+        bail!("unmeasured legacy account initialization")
+    }
+    let element = Element {
+        name: "Item".into(),
+        attrs: vec![("id".into(), id.into())],
+        children: [
+            ("Name", name),
+            ("Code", code),
+            ("Description", description),
+            ("AccountType", "Active"),
+            ("OffBalance", "false"),
+        ]
+        .into_iter()
+        .map(|(name, value)| Element {
+            name: name.into(),
+            text: value.into(),
+            ..Default::default()
+        })
+        .collect(),
+        ..Default::default()
+    };
+    if &account_row(owner, text(props, "Name"), &[&element], context)? != row {
+        bail!("unrepresented predefined account layout or value")
+    }
+    Ok(PredefinedAccount {
+        id: id.into(),
+        code: code.into(),
+        description: description.into(),
+    })
+}
+
 /// `{2,{1,<columns>,<rows>}}`: ref, name, code, description, account type,
 /// off-balance, the extra dimension types (a value table, or `{"U"}` when the
 /// chart declares no `<ExtDimensionTypes>`), one boolean column per accounting

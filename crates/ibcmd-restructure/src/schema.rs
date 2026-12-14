@@ -435,7 +435,7 @@ impl IndexEntry {
 }
 
 mod account_chart;
-pub use account_chart::account_chart_entry;
+pub use account_chart::{account_chart_entry, legacy_account_chart_entry};
 pub use ibcmd_schema::account_chart as account_chart_layout;
 mod accounting_register;
 pub use accounting_register::{

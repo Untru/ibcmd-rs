@@ -81,6 +81,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub legacy_account_rowversion: Option<ibcmd_restructure::initial::InitialValue>,
     pub calculation_registers: &'a [super::calculation_registers::Register],
     pub accounting_registers: &'a [super::accounting_registers::AccountingRegister],
     pub filters: &'a [super::filter_criteria::Filter],
@@ -123,6 +124,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        legacy_account_rowversion,
         calculation_registers,
         accounting_registers,
         filters,
@@ -856,7 +858,9 @@ pub(super) fn build(
             &mut tables,
         )?;
     }
+    let mut initial_rows = Vec::new();
     for chart in account_charts {
+        let start = tables.len();
         chart.append_tables(
             &running.names_after,
             &context.refs,
@@ -864,8 +868,13 @@ pub(super) fn build(
             &mut schema,
             &mut tables,
         )?;
+        let [table] = &tables[start..] else {
+            anyhow::bail!("unexpected account chart relation count")
+        };
+        if let Some(row) = chart.initial_row(table, legacy_account_rowversion.as_ref())? {
+            initial_rows.push(row);
+        }
     }
-    let mut initial_rows = Vec::new();
     for register in accounting_registers {
         register.append_tables(
             &running.names_after,

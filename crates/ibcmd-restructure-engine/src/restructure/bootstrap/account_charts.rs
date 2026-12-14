@@ -1,5 +1,5 @@
 //! Initial account-chart relations and services, with a closed measured
-//! descriptor graph (no extra dimension types or application data yet).
+//! descriptor graph and the measured legacy predefined account.
 use crate::{
     restructure::{
         caches::{
@@ -26,13 +26,21 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
-    common::Header, export::ObjectNames, xml::MetadataXml, xml_names::is_ncname,
+    DescriptorContext,
+    bodies_predefined::{PredefinedAccount, predefined_suffix, verified_legacy_account},
+    brace::parse_row_strict,
+    common::Header,
+    export::ObjectNames,
+    xml::MetadataXml,
+    xml_names::is_ncname,
 };
 use ibcmd_restructure::{
     brace::Brace,
+    configuration_service::inflate_complete_row,
+    initial::{InitialTableRows, InitialValue},
     schema::{
         DbSchema, FieldEntry, PhysicalTable, TableView, account_chart_entry,
-        account_chart_layout as l, physical_tables,
+        account_chart_layout as l, legacy_account_chart_entry, physical_tables,
     },
     service_cache::TYPE_SET_ORDER,
 };
@@ -48,6 +56,8 @@ pub(super) struct AccountChart {
     order_length: u32,
     include_help: bool,
     standard_commands: bool,
+    predefined: Option<PredefinedAccount>,
+    legacy: bool,
 }
 
 pub(super) fn decode(
@@ -55,6 +65,8 @@ pub(super) fn decode(
     header: Header,
     tree: &Brace,
     names: ObjectNames,
+    compiler: &DescriptorContext,
+    staged: &std::collections::BTreeMap<String, &Vec<u8>>,
 ) -> Result<AccountChart> {
     let facts = ObjectFacts::parse(KIND, tree)?;
     ensure!(
@@ -169,7 +181,17 @@ pub(super) fn decode(
         listed == generated_identities && names.types.len() * 2 == generated_identities.len(),
         "account chart generated graph differs"
     );
+    let suffix = predefined_suffix(KIND).context("missing account predefined asset route")?;
+    let predefined = staged
+        .get(&format!("{}.{suffix}", facts.uuid))
+        .map(|blob| {
+            let raw = parse_row_strict(&inflate_complete_row(blob)?)?;
+            verified_legacy_account(object, compiler, &raw)
+        })
+        .transpose()?;
     Ok(AccountChart {
+        predefined,
+        legacy: false,
         facts,
         slots,
         code_length,
@@ -180,7 +202,72 @@ pub(super) fn decode(
     })
 }
 
+/// A generated rowversion must be tied to exactly one new record.
+/// Each measured legacy graph contains at most one populated chart.
+pub(super) fn bind_legacy(
+    charts: &mut [AccountChart],
+    compatibility: u32,
+    identities: &mut BTreeSet<Uuid>,
+    seed: Option<super::exchange_plan::Seed>,
+    postgres: bool,
+) -> Result<Option<InitialValue>> {
+    let legacy = ibcmd_metadata_model::metadata_model::root::export::version_text(compatibility)
+        == l::LEGACY_COMPATIBILITY;
+    let mut rowversion = None;
+    for chart in charts {
+        chart.legacy = legacy;
+        let Some(account) = &chart.predefined else {
+            continue;
+        };
+        ensure!(
+            legacy && rowversion.is_none(),
+            "unsupported predefined account compatibility or graph"
+        );
+        let id = super::wire_uuid(&account.id)?;
+        ensure!(
+            identities.insert(id),
+            "predefined account aliases another metadata identity"
+        );
+        rowversion = Some(match seed {
+            Some(super::exchange_plan::Seed::File(_)) => InitialValue::FileRowVersion,
+            Some(super::exchange_plan::Seed::SqlServer(_)) => InitialValue::SqlServerRowVersion,
+            Some(super::exchange_plan::Seed::Postgres(_)) => InitialValue::PostgresRowVersion,
+            None if postgres => InitialValue::PostgresRowVersion,
+            None => anyhow::bail!("predefined account requires a target backend"),
+        });
+    }
+    Ok(rowversion)
+}
+
 impl AccountChart {
+    pub(super) fn has_predefined(&self) -> bool {
+        self.predefined.is_some()
+    }
+
+    pub(super) fn initial_row(
+        &self,
+        table: &PhysicalTable,
+        rowversion: Option<&InitialValue>,
+    ) -> Result<Option<InitialTableRows>> {
+        let Some(item) = &self.predefined else {
+            return Ok(None);
+        };
+        let id = super::wire_uuid(&item.id)?;
+        let values = vec![
+            InitialValue::reference(id.as_bytes()),
+            rowversion
+                .context("missing initial account rowversion")?
+                .clone(),
+            InitialValue::Boolean(false),
+            InitialValue::Boolean(true),
+            InitialValue::Reference([0; 16]),
+            InitialValue::Text(item.code.clone()),
+            InitialValue::Text(item.description.clone()),
+            InitialValue::UnsignedDecimal(0),
+            InitialValue::Boolean(false),
+        ];
+        Ok(Some(InitialTableRows::new(table, vec![values])?))
+    }
     pub(super) fn record(
         &self,
         classes: &mut Vec<String>,
@@ -256,15 +343,24 @@ impl AccountChart {
                 pattern_types(&field.pattern, refs)?,
             ));
         }
-        let entry = account_chart_entry(
-            names
-                .number_of(&self.facts.uuid, l::TABLE_KIND)
-                .context("account chart table number missing")?,
-            self.code_length,
-            self.description_length,
-            self.order_length,
-            shared,
-        )?;
+        let number = names
+            .number_of(&self.facts.uuid, l::TABLE_KIND)
+            .context("account chart table number missing")?;
+        let entry = if self.legacy {
+            ensure!(
+                self.order_length == 0 && shared.is_empty(),
+                "unmeasured legacy account chart fields"
+            );
+            legacy_account_chart_entry(number, self.code_length, self.description_length)?
+        } else {
+            account_chart_entry(
+                number,
+                self.code_length,
+                self.description_length,
+                self.order_length,
+                shared,
+            )?
+        };
         tables.extend(physical_tables(&TableView::new(&entry)?)?);
         schema.append_initial(entry)?;
         Ok(())

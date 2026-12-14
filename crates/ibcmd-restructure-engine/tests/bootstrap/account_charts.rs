@@ -24,6 +24,7 @@ pub(super) enum Mode {
     AllShared,
     ChartFirstShared,
     ZeroCode,
+    Legacy,
 }
 
 fn public(profile: BootstrapProfile) -> PathBuf {
@@ -35,6 +36,14 @@ fn public(profile: BootstrapProfile) -> PathBuf {
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ))
 }
+pub(super) fn legacy_path(profile: BootstrapProfile) -> PathBuf {
+    public(profile)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("corpus-legacy-compat81-configuration/native/ChartsOfAccounts/CovLegacyCoa.xml")
+}
 pub(super) fn extend_source(
     profile: BootstrapProfile,
     source: &std::path::Path,
@@ -42,6 +51,21 @@ pub(super) fn extend_source(
     files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
     mode: Mode,
 ) {
+    if mode == Mode::Legacy {
+        let data = std::fs::read(legacy_path(profile)).unwrap();
+        *configuration = String::from_utf8(configuration.clone())
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<ChartOfAccounts>CovLegacyCoa</ChartOfAccounts></ChildObjects>",
+            )
+            .into_bytes();
+        files.push((
+            source.join("ChartsOfAccounts/CovLegacyCoa.xml"),
+            Arc::new(data),
+        ));
+        return;
+    }
     let tree = public(profile);
     let config =
         MetadataXml::parse(&std::fs::read(tree.join("Configuration.xml")).unwrap()).unwrap();
@@ -80,6 +104,7 @@ fn staged(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
         None,
         SourceAdditions {
             account_charts: Some(mode),
+            compatibility_override: (mode == Mode::Legacy).then_some("Version8_1"),
             common_attributes: matches!(mode, Mode::AllShared | Mode::ChartFirstShared)
                 .then_some(common_attribute_source::Mode::Automatic),
             ..Default::default()
@@ -407,6 +432,135 @@ fn account_charts_match_first_shared_field_and_refuse_unmeasured_zero_code_layou
                 }
             )
             .is_err()
+        );
+    }
+}
+
+#[test]
+fn legacy_predefined_account_matches_tracked_native_file_postimage() {
+    use ibcmd_restructure::initial::{InitialDateTime, InitialValue};
+    use ibcmd_restructure_engine::restructure::bootstrap::plan_file_exchange;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = staged(profile, Mode::Legacy);
+        let owner = &descriptor_names(&input, KIND)[0];
+        let key = format!("{owner}.9");
+        // Measured in tests/fixtures/file-infobase/compat81-mixed-case.1CD.gz.
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(inflate(&input.staged_rows[&key]).unwrap())
+            ),
+            "4ffa1d6b0c4217008091b77bcd88d5518a0d789083b8f7f28049a8e6ddcd8435"
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let clock = InitialDateTime::new([2026, 1, 1, 0, 0, 0]).unwrap();
+        let result = plan_file_exchange(&input, &opts, clock).unwrap();
+        assert!(result.asset_rows.contains(&key));
+        let table = format!("Acc{}", result.names.number_of(owner, TABLE).unwrap());
+        let mut raw = result
+            .schema
+            .tables()
+            .iter()
+            .find(|t| t.as_list().unwrap()[0].as_str() == Some(&table))
+            .unwrap()
+            .clone();
+        normalize(&mut raw, &table, "unused");
+        raw.as_list_mut().unwrap()[2] = Brace::num(0);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(serialize_row(&raw))),
+            "6b99eed75c56008269bbf0a4cc26d93d35e8e625d2cadb635662b7d3d20983e7"
+        );
+        let seed = result
+            .initial_rows
+            .iter()
+            .find(|group| group.table() == format!("_{table}"))
+            .unwrap();
+        assert_eq!(
+            seed.rows(),
+            [vec![
+                InitialValue::Reference([
+                    179, 234, 71, 246, 133, 97, 208, 236, 91, 179, 23, 125, 166, 243, 85, 92
+                ]),
+                InitialValue::FileRowVersion,
+                InitialValue::Boolean(false),
+                InitialValue::Boolean(true),
+                InitialValue::Reference([0; 16]),
+                InitialValue::Text("01".into()),
+                InitialValue::Text("CovAccount".into()),
+                InitialValue::UnsignedDecimal(0),
+                InitialValue::Boolean(false),
+            ]]
+        );
+        use ibcmd_restructure_engine::restructure::bootstrap::{
+            plan_mssql_exchange, plan_postgres_first,
+        };
+        for (candidate, version) in [
+            (
+                plan_mssql_exchange(&input, &opts, clock).unwrap(),
+                InitialValue::SqlServerRowVersion,
+            ),
+            (
+                plan_postgres_first(&input, &opts).unwrap(),
+                InitialValue::PostgresRowVersion,
+            ),
+        ] {
+            let records = candidate
+                .initial_rows
+                .iter()
+                .find(|group| group.table() == format!("_{table}"))
+                .unwrap();
+            let mut expected = seed.rows()[0].clone();
+            expected[1] = version;
+            assert_eq!(records.rows(), [expected]);
+        }
+    }
+}
+
+#[test]
+fn legacy_account_rejects_unknown_row_aliases_and_bad_widths() {
+    use ibcmd_restructure_engine::restructure::bootstrap::plan_postgres_first;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = staged(profile, Mode::Legacy);
+        let owner = descriptor_names(&input, KIND)[0].clone();
+        let key = format!("{owner}.9");
+        let original = String::from_utf8(inflate(&input.staged_rows[&key]).unwrap()).unwrap();
+        for changed in [
+            original.replace("a6f3555c-177d-5bb3-b3ea-47f68561d0ec", &owner),
+            original.replace("\"01\"", "\"0123456789\""),
+            original.replace("\"CovAccount\"", "\"MoreThanTwentyFiveCharactersHere\""),
+            original.replace("{\"B\",0}", "{\"B\",1}"),
+            original.replace("{\"N\",0}", "{\"N\",1}"),
+            format!("{original}{{0}}"),
+        ] {
+            assert_ne!(changed, original);
+            input
+                .staged_rows
+                .insert(key.clone(), deflate(changed.as_bytes()).unwrap());
+            regenerate_versions(&mut input);
+            assert!(plan_postgres_first(&input, &opts).is_err());
+        }
+        input.staged_rows.insert(
+            key.clone(),
+            deflate(original.replace("\"01\"", "\"02\"").as_bytes()).unwrap(),
+        );
+        regenerate_versions(&mut input);
+        let changed = plan_postgres_first(&input, &opts).unwrap();
+        let table = format!("_Acc{}", changed.names.number_of(&owner, TABLE).unwrap());
+        let seed = changed
+            .initial_rows
+            .iter()
+            .find(|g| g.table() == table)
+            .unwrap();
+        assert_eq!(
+            seed.rows()[0][5],
+            ibcmd_restructure::initial::InitialValue::Text("02".into())
         );
     }
 }

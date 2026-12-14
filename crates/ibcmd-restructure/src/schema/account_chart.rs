@@ -8,6 +8,34 @@ pub fn account_chart_entry(
     order_length: u32,
     shared: Vec<FieldEntry>,
 ) -> Result<Brace> {
+    chart_entry(
+        number,
+        code_length,
+        description_length,
+        order_length,
+        shared,
+        false,
+    )
+}
+
+/// Version8_1 marks a predefined row with IsMetadata and uses the item UUID
+/// as ID. There is no separate PredefinedID column or corresponding index.
+pub fn legacy_account_chart_entry(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+) -> Result<Brace> {
+    chart_entry(number, code_length, description_length, 0, Vec::new(), true)
+}
+
+fn chart_entry(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+    order_length: u32,
+    shared: Vec<FieldEntry>,
+    legacy: bool,
+) -> Result<Brace> {
     anyhow::ensure!(
         number > 0
             && number <= i64::MAX as u64
@@ -32,7 +60,11 @@ pub fn account_chart_entry(
         reference("ID", 2),
         field("Version", "V", 0),
         field("Marked", "L", 0),
-        field("PredefinedID", "B", 16),
+        if legacy {
+            field("IsMetadata", "L", 0)
+        } else {
+            field("PredefinedID", "B", 16)
+        },
         reference("ParentID", 3),
         string("Code", code_length),
         string("Description", description_length),
@@ -42,13 +74,20 @@ pub fn account_chart_entry(
     }
     fields.extend([field("Kind", "N", 1), field("OffBalance", "L", 0)]);
     fields.extend(shared);
-    let mut indexes = vec![
-        index_brace("ByPredefinedIDNotUniq", false, &["PredefinedID"]),
+    let mut indexes = Vec::new();
+    if !legacy {
+        indexes.push(index_brace(
+            "ByPredefinedIDNotUniq",
+            false,
+            &["PredefinedID"],
+        ));
+    }
+    indexes.extend([
         index_brace("ByCode", true, &["Code", "ID"]),
         index_brace("ByParentCode", true, &["ParentID", "Code", "ID"]),
         index_brace("ByDescr", true, &["Description", "ID"]),
         index_brace("ByParentDescr", true, &["ParentID", "Description", "ID"]),
-    ];
+    ]);
     if order_length > 0 {
         indexes.extend([
             index_brace("ByOrder", true, &["OrderField", "ID"]),

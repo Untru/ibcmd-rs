@@ -854,3 +854,15 @@ and generate matching XDTO properties and typed current-node defaults.
 - **THEN** their node relations share its field number and store a typed empty string after all standard fields
 - **AND** indexed fields reference the same declared ByField number and the node identity
 - **AND** a data separator, an unrepresentable field or a duplicate property stops publication.
+
+### Requirement: Initial Version8_1 predefined account
+
+The bootstrap planner SHALL reproduce the legacy IsMetadata account relation and initialize the one measured flat predefined account from its verified value tree, preserving the descriptor-bound body.
+
+#### Scenario: Publish the measured legacy account
+- **WHEN** Version8_1 supplies one active, on-balance root account without extra dimensions, flags or order
+- **THEN** its relation SHALL match the legacy schema, the first row SHALL use the item's reference, code, description and flags, and the predefined asset SHALL be retained
+
+#### Scenario: Reject a mismatched or unsupported value tree
+- **WHEN** the row shape, account graph, code or description width, update mode or owner compatibility is outside the verified layout
+- **THEN** publication SHALL be refused before creating the table or seeding the account
