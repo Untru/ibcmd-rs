@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub enum Mode {
     Unused,
     Automatic,
+    InactiveSeparation(&'static str),
     Indexed,
     Explicit,
     Exclude,
@@ -59,7 +60,7 @@ pub fn append(
         | Mode::EscapedName
         | Mode::ValidName
         | Mode::Collision => &[("CovTemplate", 0x820001)],
-        Mode::Automatic => &[("CovAutoUse_Use", 0x820002)],
+        Mode::Automatic | Mode::InactiveSeparation(_) => &[("CovAutoUse_Use", 0x820002)],
         Mode::Indexed => &[
             ("CovAutoUse_Use", 0x820002),
             ("CovIndexing_IndexWithAdditionalOrder", 0x820003),
@@ -73,6 +74,11 @@ pub fn append(
         let mut xml = String::from_utf8(bytes.clone())
             .unwrap()
             .replace(old, &Uuid::from_u128(id).to_string());
+        if let Mode::InactiveSeparation(property) = mode {
+            let before = format!("<{property}>DontUse</{property}>");
+            assert!(xml.contains(&before));
+            xml = xml.replace(&before, &format!("<{property}>Separate</{property}>"));
+        }
         if id == 0x820003 {
             xml = xml.replace("<AutoUse>DontUse</AutoUse>", "<AutoUse>Use</AutoUse>");
         }

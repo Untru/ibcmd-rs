@@ -8,6 +8,13 @@ each applicable shared field and measured index identity once and include its
 typed physical fields and XDTO properties in the admitted owner family. It SHALL
 not change existing incremental admission or infer a separator system schema.
 
+#### Scenario: Inactive separation options
+
+- **GIVEN** an ordinary shared attribute with DataSeparation disabled and no separation references
+- **WHEN** the descriptor retains a Separate setting for users, authentication or configuration extensions
+- **THEN** the original setting SHALL survive publication without introducing separator fields or changing the ordinary schema, indexes and service records
+- **AND** active separation, unknown settings and conditional separation remain outside this route.
+
 #### Scenario: Ordinary shared fields and indexes
 
 - **GIVEN** a complete ordinary first configuration with common attributes and admitted physical owners

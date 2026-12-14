@@ -333,3 +333,47 @@ fn initial_common_attributes_follow_physical_owner_first_use() {
         refusals.join("; ")
     );
 }
+
+#[test]
+fn inactive_separation_options_do_not_allocate_a_separator() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let control = common_input(profile, Mode::Automatic, false);
+        let reference = plan(&control, &opts).unwrap();
+        for property in [
+            "UsersSeparation",
+            "AuthenticationSeparation",
+            "ConfigurationExtensionsSeparation",
+        ] {
+            let input = common_input(profile, Mode::InactiveSeparation(property), false);
+            let id = Uuid::from_u128(0x820002).to_string();
+            assert_ne!(input.staged_rows[&id], control.staged_rows[&id]);
+            let original = input.staged_rows.clone();
+            let actual = plan(&input, &opts)
+                .unwrap_or_else(|error| panic!("{profile:?} {property} {error:#}"));
+            assert_eq!(input.staged_rows, original);
+            assert_eq!(actual.schema.to_text(), reference.schema.to_text());
+            assert_eq!(actual.names.to_text(), reference.names.to_text());
+            // DBNamesVersion and the generation list get independent UUIDs.
+            for (output, expected) in [
+                (&actual.files, &reference.files),
+                (&actual.params, &reference.params),
+            ] {
+                assert_eq!(output.len(), expected.len());
+                for (row, baseline) in output.iter().zip(expected) {
+                    assert_eq!(row.name, baseline.name);
+                    if row.name.ends_with(".si") || row.name == "DBNames" {
+                        assert!(
+                            row.bytes == baseline.bytes,
+                            "changed {} with {property}",
+                            row.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -364,14 +364,19 @@ pub(super) fn verify(
                         "initial common attribute separation reference is not implemented"
                     );
                 }
+                // With DataSeparation off these preferences survive in the
+                // descriptor only. They do not select a separator schema.
                 for property in [
                     "UsersSeparation",
                     "AuthenticationSeparation",
                     "ConfigurationExtensionsSeparation",
                 ] {
                     ensure!(
-                        properties.child_text(property) == Some("DontUse"),
-                        "initial common attribute separation setting is not implemented"
+                        matches!(
+                            properties.child_text(property),
+                            Some("DontUse" | "Separate")
+                        ),
+                        "unknown common attribute separation preference {property}"
                     );
                 }
                 let content = properties
