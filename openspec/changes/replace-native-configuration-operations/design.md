@@ -97,3 +97,14 @@ preserves the original bytes. Re-encoding an exported form would discard
 physical information that XML cannot express. Help and localized
 presentations use the same ordering as the other initial owners. The
 Windows default-button fixture supplies an independent cache comparison.
+
+## First publication of physical owners with managed forms
+
+Reuse the owner and service measurements from a7160a594, including the ten
+role cases and the collisions between roles. Read form IDs through the same
+complete collection census as the inline physical members. Keep the ordered
+declarations for registry and property generation. Rebuild each stored
+form descriptor through the closed compiler and require the exact parsed
+tree, then verify the separate managed bundle through the common form reader.
+Only this initial plan accounts for the consumed collection in the physical
+builder. An incremental create must still reject undeclared side effects.

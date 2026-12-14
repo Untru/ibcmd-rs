@@ -15,7 +15,8 @@ pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
     CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
     CONSTANT_CLASS, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, SCHEDULED_JOB_KIND, StaticRegistryKind,
+    FORM_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, SCHEDULED_JOB_KIND,
+    StaticRegistryKind,
 };
 pub use ibcmd_schema::subsystem_service_cache;
 
@@ -412,3 +413,45 @@ mod tests {
         assert_eq!(TYPE_SET_ORDER.len(), 26);
     }
 }
+
+/// An owned form referenced by its owner's default/auxiliary form role.
+/// Native27 six-body-role controls produce no key without an owner reference;
+/// ten isolated role assignments and all ten pairwise collisions establish
+/// the keys, codes and priority below. Retained27/85 list forms agree.
+pub const OWNED_FORM_REFERENCED_PROPERTY: &str = "1";
+pub const OWNED_FORM_ROLE_PROPERTY: &str = "16";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedFormRole {
+    Object,
+    List,
+    Choice,
+    Folder,
+    FolderChoice,
+}
+impl OwnedFormRole {
+    pub const fn wire_code(self) -> i64 {
+        match self {
+            Self::Object => 0,
+            Self::Folder => 1,
+            Self::List => 4,
+            Self::Choice => 5,
+            Self::FolderChoice => 6,
+        }
+    }
+}
+
+/// Priority differs from numeric code order (List/Choice beat Folder).
+/// An owner schema without a named property does not participate in it.
+pub const OWNED_FORM_REFERENCES: &[(&str, OwnedFormRole)] = &[
+    ("DefaultObjectForm", OwnedFormRole::Object),
+    ("AuxiliaryObjectForm", OwnedFormRole::Object),
+    ("DefaultListForm", OwnedFormRole::List),
+    ("AuxiliaryListForm", OwnedFormRole::List),
+    ("DefaultChoiceForm", OwnedFormRole::Choice),
+    ("AuxiliaryChoiceForm", OwnedFormRole::Choice),
+    ("DefaultFolderForm", OwnedFormRole::Folder),
+    ("AuxiliaryFolderForm", OwnedFormRole::Folder),
+    ("DefaultFolderChoiceForm", OwnedFormRole::FolderChoice),
+    ("AuxiliaryFolderChoiceForm", OwnedFormRole::FolderChoice),
+];

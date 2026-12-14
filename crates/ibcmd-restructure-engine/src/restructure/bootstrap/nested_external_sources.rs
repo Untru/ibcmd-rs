@@ -1434,10 +1434,17 @@ fn bind_retained_graph(
         selected.contains_key(&owner),
         "retained EDS owner is absent from the declared configuration"
     );
-    let graph = super::registry_only::verify(&root_tree, &children, &staged, &selected, &context)?
-        .remove(&owner)
-        .and_then(|descriptor| descriptor.external_graph)
-        .context("retained EDS graph has no complete typed projection")?;
+    let graph = super::registry_only::verify(
+        &root_tree,
+        &children,
+        &staged,
+        &selected,
+        &context,
+        &Default::default(),
+    )?
+    .remove(&owner)
+    .and_then(|descriptor| descriptor.external_graph)
+    .context("retained EDS graph has no complete typed projection")?;
     let root_class = super::collections(&root_tree)
         .into_iter()
         .find(|collection| super::kind_of_class(&collection.class) == Some(root::KIND))

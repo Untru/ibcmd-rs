@@ -236,10 +236,14 @@ fn form_record(node: &Brace, context: &ExportContext) -> Result<(Header, Element
     }
     let head = header(item(fields, 1)?)?;
     let stored = list(item(fields, 4)?)?;
-    let count = number(item(stored, 0)?)? as usize;
+    let (count, values) = stored
+        .split_first()
+        .ok_or_else(|| anyhow!("missing use purposes count"))?;
+    let count =
+        usize::try_from(number(count)?).map_err(|_| anyhow!("invalid use purposes count"))?;
     let mut purposes = el("UsePurposes");
-    for purpose in stored
-        .get(1..1 + count)
+    for purpose in values
+        .get(..count)
         .ok_or_else(|| anyhow!("short use purposes"))?
     {
         let parts = list(purpose)?;

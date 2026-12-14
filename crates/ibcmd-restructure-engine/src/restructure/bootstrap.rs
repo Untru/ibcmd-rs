@@ -22,6 +22,7 @@ mod functional_options;
 mod generated_types;
 mod information_registers;
 mod nested_external_sources;
+mod owned_forms;
 mod physical;
 mod registry_only;
 mod resources;
@@ -452,11 +453,11 @@ fn plan_with(
     }
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
-    if has_external_sources && external_source_scope == NestedExternalSources::Initial {
-        for section in configuration_section_ids(&root)? {
-            identities.insert(wire_uuid(&section)?);
-        }
+    // These contained objects reserve identities even without external sources.
+    for section in configuration_section_ids(&root)? {
+        identities.insert(wire_uuid(&section)?);
     }
+    let mut owned_forms = owned_forms::InitialOwnedForms::default();
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
@@ -508,9 +509,25 @@ fn plan_with(
                 names.full_name
             );
             if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
-                ibcmd_restructure::descriptor::layout(kind)
-                    .context("missing reference descriptor layout")?
-                    .validate_initial_members(&tree, context.compat >= Compat(8, 3, 27))?;
+                let layout = ibcmd_restructure::descriptor::layout(kind)
+                    .context("missing reference descriptor layout")?;
+                if let Some(forms) =
+                    layout.initial_members_and_forms(&tree, context.compat >= Compat(8, 3, 27))?
+                {
+                    for id in &forms.ids {
+                        ensure!(
+                            identities.insert(wire_uuid(id)?),
+                            "owned Form has more than one metadata owner"
+                        );
+                    }
+                    owned_forms.bind_owner(
+                        object,
+                        &names.full_name,
+                        forms,
+                        &staged,
+                        &mut context,
+                    )?;
+                }
                 let members = Members::parse(kind, &tree)?;
                 // Independent schema-backed names and cache-model readers
                 // must describe exactly the same inline ownership graph.
@@ -694,6 +711,7 @@ fn plan_with(
         &staged,
         &staged_external_graphs,
         &context,
+        &owned_forms,
     )?;
     let mut generated_owners = Vec::new();
     let mut external_owners = Vec::new();
@@ -716,6 +734,10 @@ fn plan_with(
         root_facts.module_group_uuid.clone(),
         "Configuration".to_owned(),
     )]);
+    for id in owned_forms.ids() {
+        descriptors.insert(id.to_owned());
+        kinds.insert(id.to_owned(), protocol::FORM_KIND.to_owned());
+    }
     let class_by_kind = collections(&root)
         .into_iter()
         .map(|collection| {
@@ -878,7 +900,8 @@ fn plan_with(
                         facts.uuid == object,
                         "{kind} descriptor identity differs from staged row {object}"
                     );
-                    let members = Members::parse(&kind, &tree)?;
+                    let mut members = Members::parse(&kind, &tree)?;
+                    owned_forms.account_for_physical(&object, &mut members)?;
                     ensure!(
                         members.others.is_empty(),
                         "nested assets are outside the ordinary first-configuration scope"
@@ -890,6 +913,7 @@ fn plan_with(
                         &members,
                         &uuid,
                     )?);
+                    records.extend(owned_forms.records(&object, &mut classes)?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -969,6 +993,16 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == protocol::FORM_KIND {
+                // Every declared descriptor and required body passed the closed
+                // graph verifier. Only the measured body route can be retained.
+                ensure!(
+                    route.role() == SourceAssetRole::FormModule,
+                    "unsupported owned Form asset"
+                );
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == COMMON_FORM_KIND {
                 ensure!(
                     route.role() == SourceAssetRole::FormModule && managed_forms.contains(owner),
@@ -1071,6 +1105,9 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             common_forms: &common_forms,
+            owned_forms: &owned_forms,
+            owned_form_help: owned_forms
+                .role_entries(physical_objects.iter().map(|(_, facts, _)| facts))?,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
             external_graphs: &external_graphs,

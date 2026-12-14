@@ -386,3 +386,6 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7-common-form (#817). Verify the initial CommonForm descriptor,
   body inventory, complete managed envelope and service cache against
   the retained file fixture and the XML/CF first-application matrix.
+
+- [ ] 7-owned-forms (#817). Verify first publication of managed catalog
+  and document forms, including the legacy object-binding controls, on each backend.

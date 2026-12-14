@@ -408,3 +408,21 @@ does not change identifier requirements for other metadata families.
 - **WHEN** the initial planner checks the command
 - **THEN** it SHALL check the revision-specific length and both appended option values
 - **AND** it SHALL read the current row setting before the appended options and reject truncated or extended records.
+
+### Requirement: Bind managed forms of initial physical owners
+
+Initial application SHALL bind separately stored managed Catalog and Document
+forms to one checked owner, including their descriptors, bodies, identities,
+registry entries and service roles. Incremental creation remains independent.
+
+#### Scenario: First managed form of a catalog or document
+- **GIVEN** a declared form with its complete descriptor and managed bundle
+- **WHEN** the schema and service plan is built for either platform profile
+- **THEN** the form belongs to its parent after inline members in the registry
+- **AND** referenced forms have measured role properties after the physical owners
+- **AND** the original payload is retained without allocating any form column
+
+#### Scenario: Invalid ownership or incomplete publication
+- **GIVEN** two owners of a form, a missing or malformed bundle, an unbound role reference, or an unrepresented descriptor field
+- **WHEN** the initial publication is planned
+- **THEN** planning fails before database mutation

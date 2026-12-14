@@ -41,6 +41,13 @@ pub struct EnumValueIdentity<'a> {
     pub name: &'a str,
 }
 
+/// Declared order belongs to the registry. The first-application planner
+/// must still bind every descriptor, body and service property separately.
+pub struct InitialForms {
+    pub class: &'static str,
+    pub ids: Vec<String>,
+}
+
 impl Layout {
     fn initial_collections<'a>(
         &self,
@@ -76,8 +83,35 @@ impl Layout {
     /// attributes and tabular sections. Forms and other owned descriptors
     /// remain a separate first-publication cohort.
     pub fn validate_initial_members(&self, row: &Brace, modern: bool) -> Result<()> {
-        for (_, content, items) in self.initial_collections(row)? {
+        ensure!(
+            self.initial_members_and_forms(row, modern)?.is_none(),
+            "nested metadata outside declared inline first-application scope"
+        );
+        Ok(())
+    }
+
+    pub fn initial_members_and_forms(
+        &self,
+        row: &Brace,
+        modern: bool,
+    ) -> Result<Option<InitialForms>> {
+        let mut forms = None;
+        for (class, content, items) in self.initial_collections(row)? {
             match content {
+                Coll::Forms if !items.is_empty() => {
+                    ensure!(forms.is_none(), "duplicate forms collection");
+                    let mut ids = Vec::with_capacity(items.len());
+                    for item in items {
+                        let id = item.as_atom().context("owned Form ID must be an atom")?;
+                        ensure!(
+                            ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
+                                && !id.eq_ignore_ascii_case(NIL_UUID),
+                            "invalid owned Form ID"
+                        );
+                        ids.push(id.to_ascii_lowercase());
+                    }
+                    forms = Some(InitialForms { class, ids });
+                }
                 Coll::Children("Attribute", wrappers) => {
                     let wrapper = if modern {
                         wrappers.modern
@@ -122,7 +156,7 @@ impl Layout {
                 ),
             }
         }
-        Ok(())
+        Ok(forms)
     }
 
     /// Validate the full collection envelopes for an owner with no children.

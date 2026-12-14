@@ -203,6 +203,7 @@ pub(super) fn verify(
     staged: &BTreeMap<String, &Vec<u8>>,
     external_graphs: &BTreeMap<String, StagedGraph>,
     context: &ExportContext,
+    owned_forms: &super::owned_forms::InitialOwnedForms,
 ) -> Result<HashMap<String, VerifiedDescriptor>> {
     let mut total = 0usize;
     let mut candidate_count = 0usize;
@@ -216,7 +217,7 @@ pub(super) fn verify(
                 .context("registry-only descriptor count is not representable")?;
         }
     }
-    if candidate_count == 0 {
+    if candidate_count == 0 && owned_forms.is_empty() {
         return Ok(HashMap::new());
     }
     let anchor = PathBuf::from("ibcmd-closed-static-registry-descriptors");
@@ -226,6 +227,7 @@ pub(super) fn verify(
         &context.version,
     );
     let mut files = Vec::new();
+    let mut form_paths = BTreeMap::new();
     files.try_reserve_exact(
         total
             .checked_add(1)
@@ -278,6 +280,7 @@ pub(super) fn verify(
             );
             let path = anchor.join(folder).join(format!("{}.xml", header.name));
             files.push((path.clone(), xml.clone()));
+            owned_forms.append_sources(object, &path, &mut files, &mut form_paths);
             if !admitted(kind) {
                 continue;
             }
@@ -443,6 +446,7 @@ pub(super) fn verify(
         }
     }
     let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
+    owned_forms.verify(&compiler, staged, context, &form_paths)?;
     let mut headers = HashMap::new();
     headers.try_reserve(candidates.len())?;
     for candidate in candidates {

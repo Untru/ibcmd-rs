@@ -177,6 +177,28 @@ impl HelpProps {
         serialize_row(&Brace::List(vec![Brace::atom("0"), Brace::List(body)]))
     }
 
+    pub fn owned_form_entry(
+        object: &str,
+        role: ibcmd_restructure::service_cache::OwnedFormRole,
+    ) -> Entry {
+        use ibcmd_restructure::service_cache::{
+            OWNED_FORM_REFERENCED_PROPERTY, OWNED_FORM_ROLE_PROPERTY,
+        };
+        Entry {
+            key: object.to_owned(),
+            props: vec![
+                (
+                    OWNED_FORM_REFERENCED_PROPERTY.to_owned(),
+                    Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+                ),
+                (
+                    OWNED_FORM_ROLE_PROPERTY.to_owned(),
+                    Brace::List(vec![Brace::str("N"), Brace::num(role.wire_code())]),
+                ),
+            ],
+        }
+    }
+
     /// The entry of a catalog as the platform writes it, without property 24.
     pub fn common_form_entry(object: &str, form_type: i64) -> Entry {
         Entry {

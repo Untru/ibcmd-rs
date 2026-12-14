@@ -80,6 +80,8 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub common_forms: &'a [ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts],
+    pub owned_forms: &'a super::owned_forms::InitialOwnedForms,
+    pub owned_form_help: Vec<crate::restructure::caches::help_props::Entry>,
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
     pub external_graphs: &'a [nested_external_sources::Graph],
@@ -109,6 +111,8 @@ pub(super) fn build(
         accumulation_registers,
         command_group_help,
         common_forms,
+        owned_forms,
+        owned_form_help,
         external_owners,
         external_graphs,
         subsystem_help,
@@ -266,7 +270,8 @@ pub(super) fn build(
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
     let mut keyed = Vec::new();
-    for item in created {
+    for mut item in created {
+        owned_forms.account_for_physical(&item.uuid, &mut item.members)?;
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
         let collection = all
             .iter()
@@ -970,6 +975,9 @@ pub(super) fn build(
     external_sources::append_index(external_owners, &all, &mut sections)?;
     nested_external_sources::append_types(external_graphs, &mut sections)?;
     help.entries.extend(external_help.entries);
+    // The form role phase follows the owner families, including command
+    // groups, before type dependencies and the global key (07dbfe433).
+    help.entries.extend(owned_form_help);
     let index = ordered_type_index(sections)?;
     // Native inserts the declared-use dependency tail after the metadata walk.
     let [global] = <[_; 1]>::try_from(global_help)
