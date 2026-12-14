@@ -71,7 +71,9 @@ pub fn html_page_storage_bytes(
     owner: HtmlPageOwner,
     source: Option<&MetadataSourceContext>,
 ) -> Result<Vec<u8>> {
-    html_page_storage_bytes_with_attachments(page, owner, source, |_| false)
+    // The set is unknown: every reference the page makes is taken as present,
+    // which is what a page that names its own attachments means.
+    html_page_storage_bytes_with_attachments(page, owner, source, |_| true)
 }
 
 pub(crate) fn html_page_storage_bytes_with_attachments(
@@ -99,7 +101,15 @@ pub(crate) fn html_page_storage_bytes_with_attachments(
         let value_end = value_start + value_length;
         stored.push_str(&text[offset..value_start]);
         let value = &text[value_start..value_end];
-        match storage_attribute_value(&text, value_start, value, owner, source, &mut names)? {
+        match storage_attribute_value(
+            &text,
+            value_start,
+            value,
+            owner,
+            source,
+            &mut names,
+            &has_attachment,
+        )? {
             Some(rewritten) => stored.push_str(&rewritten),
             None => stored.push_str(value),
         }
@@ -108,7 +118,11 @@ pub(crate) fn html_page_storage_bytes_with_attachments(
     }
     stored.push_str(&text[offset..]);
 
-    let mut read_back = crate::mssql_dump::rewrite_help_links(stored.as_bytes(), &names);
+    let mut read_back = crate::mssql_dump::rewrite_help_links_with_attachments(
+        stored.as_bytes(),
+        &names,
+        &has_attachment,
+    );
     let expected;
     let page = if owner == HtmlPageOwner::Help {
         read_back = crate::mssql_dump::normalize_help_html(read_back, &has_attachment);
@@ -145,8 +159,13 @@ fn storage_attribute_value(
     owner: HtmlPageOwner,
     source: Option<&dyn MetadataSource>,
     names: &mut BTreeMap<String, String>,
+    has_attachment: &impl Fn(&str) -> bool,
 ) -> Result<Option<String>> {
     if let Some(rest) = value.strip_prefix("_files/") {
+        let file = rest.split(['?', '#']).next().unwrap_or_default();
+        if !has_attachment(file) {
+            return Ok(None);
+        }
         return Ok(Some(format!("{}_files/{rest}", owner.document_id())));
     }
     // A standard picture is stored by the negative index or the uuid the
@@ -288,19 +307,36 @@ mod tests {
 
     #[test]
     fn authored_help_reads_back_as_canonical_html() {
-        let authored = b"<!doctype html><HTML><BODY><IMG src=\"_files/Pic1\"></BODY></HTML>";
+        let authored = concat!(
+            "<!doctype html><HTML><BODY>",
+            "<IMG src=\"_files/Pic1\"><IMG src=\"_files/Missing.png\">",
+            "</BODY></HTML>"
+        );
         let has_attachment = |name: &str| name == "Pic1";
         let stored = html_page_storage_bytes_with_attachments(
-            authored,
+            authored.as_bytes(),
             HtmlPageOwner::Help,
             None,
             has_attachment,
         )
         .unwrap();
-        let read_back = crate::mssql_dump::rewrite_help_links(&stored, &BTreeMap::new());
+        let stored_text = String::from_utf8(stored.clone()).unwrap();
+        assert!(
+            stored_text.contains("src=\"038b5c85-fb1c-4082-9c4c-e69f8928bf3a_files/Pic1\""),
+            "{stored_text}"
+        );
+        assert!(
+            stored_text.contains("src=\"_files/Missing.png\""),
+            "{stored_text}"
+        );
+        let read_back = crate::mssql_dump::rewrite_help_links_with_attachments(
+            &stored,
+            &BTreeMap::new(),
+            has_attachment,
+        );
         assert_eq!(
             crate::mssql_dump::normalize_help_html(read_back, has_attachment),
-            b"\xef\xbb\xbf<!DOCTYPE html><html><body><img src=\"_files/Pic1\"></img></body></html>"
+            b"\xef\xbb\xbf<!DOCTYPE html><html><body><img src=\"_files/Pic1\"></img><img src=\"_files/Missing.png\"></img></body></html>"
         );
     }
 

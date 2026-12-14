@@ -23,6 +23,11 @@ const VERSIONS_EMBEDDED_SERVICE_NAMES: [&str; 3] = ["root", "version", "versions
 /// can produce.
 const MANIFEST_SERVICE_NAMES: [&str; 3] = ["root", "version", "versions"];
 
+/// Service entries of a standalone CF storage image. Old containers keep a
+/// `metadata` row instead of `root`; both name service state, not objects, so
+/// the comparison takes whichever of them the image actually holds.
+const CF_IMAGE_SERVICE_NAMES: [&str; 4] = ["root", "metadata", "version", "versions"];
+
 /// A service record that is present in some images and absent in others, so it
 /// is taken *out of* the comparison rather than required by it -- the same
 /// treatment [`is_dynamic_update_entry`] gets, and for the same reason.
@@ -104,7 +109,8 @@ impl VersionsBlobOrigin {
     /// The service entries the storage keeps beside the versioned ones.
     const fn service_names(self) -> &'static [&'static str] {
         match self {
-            Self::MssqlConfigTable | Self::CfStorageImage => &MANIFEST_SERVICE_NAMES,
+            Self::MssqlConfigTable => &MANIFEST_SERVICE_NAMES,
+            Self::CfStorageImage => &CF_IMAGE_SERVICE_NAMES,
             Self::ExtensionConfigInfo => &EXTENSION_SERVICE_NAMES,
         }
     }
@@ -773,21 +779,55 @@ fn validate_versions_inventory(
     file_names: &BTreeSet<String>,
     origin: VersionsBlobOrigin,
 ) -> Result<()> {
-    let version_names = listed_names(versions, origin);
+    // A service row takes part in the comparison only when the image holds it:
+    // old containers keep `metadata` where modern ones keep `root`.
+    let version_names: BTreeSet<&str> = versions
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .chain(
+            origin
+                .service_names()
+                .iter()
+                .filter(|name| {
+                    file_names
+                        .iter()
+                        .any(|file| file.eq_ignore_ascii_case(name))
+                })
+                .copied(),
+        )
+        .collect();
     let manifest_names = manifest_names(file_names.iter().map(String::as_str));
-    if version_names == manifest_names {
+    // CF entry names are case-insensitive: an older container states some
+    // service and body rows in upper case, the rows themselves are stored in
+    // lower case (`BFAE18B6….0` against `bfae18b6….0`).
+    let version_folded: BTreeSet<String> = version_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let manifest_folded: BTreeSet<String> = manifest_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    if version_folded == manifest_folded {
         return Ok(());
     }
 
-    let missing = manifest_names
-        .difference(&version_names)
+    let missing = manifest_folded
+        .difference(&version_folded)
         .take(8)
-        .copied()
+        .cloned()
         .collect::<Vec<_>>();
-    let unknown = version_names
-        .difference(&manifest_names)
+    // A standalone CF keeps the `versions` row the platform last wrote. An
+    // entry the image no longer holds is stale service state, and the
+    // platform's own export still publishes the row as stored; only a stored
+    // row the manifest does not list makes the image unreadable.
+    if missing.is_empty() && origin == VersionsBlobOrigin::CfStorageImage {
+        return Ok(());
+    }
+    let unknown = version_folded
+        .difference(&manifest_folded)
         .take(8)
-        .copied()
+        .cloned()
         .collect::<Vec<_>>();
     bail!(
         "Config versions/manifest inventory mismatch: missing versions [{}], unknown versions [{}]",
@@ -1367,6 +1407,20 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
+        validate_versions_inventory(&versions, &names, VersionsBlobOrigin::CfStorageImage).unwrap();
+    }
+
+    #[test]
+    fn uppercase_legacy_service_rows_match_the_cf_inventory() {
+        let versions = vec![ConfigVersionEntry {
+            id: "object.0".to_owned(),
+            version: config_version(Uuid::from_u128(1)),
+            counted: true,
+        }];
+        let names = ["OBJECT.0", "ROOT", "METADATA", "VERSION", "VERSIONS"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
         validate_versions_inventory(&versions, &names, VersionsBlobOrigin::CfStorageImage).unwrap();
     }
 

@@ -111,6 +111,12 @@ pub fn foreign_references(
         types,
         external_report_owner: (main.kind == super::ExternalKind::Report)
             .then(|| main.object_id.clone()),
+        self_objects: [main.main_uuid.clone(), main.object_id.clone()]
+            .into_iter()
+            .collect(),
+        // The load path's base tree is in the configuration layout and keeps
+        // the internal spelling; the standalone export sets this below.
+        external_self: None,
     }
 }
 
@@ -194,7 +200,12 @@ pub fn export_if_external(
         }
     }
 
-    let mut report = mssql_dump::export_packed_entries_to_source(
+    // A standalone export writes a resolved help link to the object itself in
+    // the external spelling; the load path's configuration-layout base tree
+    // keeps the internal one (`foreign_references` leaves `external_self`
+    // empty).
+    foreign.external_self = Some(format!("{}.{}", main.kind.internal_kind(), main.name));
+    let mut report = mssql_dump::export_packed_entries_to_source_without_dump_info(
         archive.source_profile().as_str(),
         adapted,
         output_dir,
@@ -278,28 +289,25 @@ fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
     unreachable!()
 }
 
-/// Renames object references in every XML/HTML file under `dir`. A file that
-/// is not UTF-8 (a legacy help page the pipeline writes through unchanged) is
-/// left as it is.
+/// Renames object references in every XML file under `dir`. A file that is
+/// not UTF-8 is left as it is.
+///
+/// Help and HTML template pages are not touched here: the dumper has already
+/// written the external spelling into the references it resolved
+/// (`ForeignReferences::external_self`), and a link the storage kept as
+/// readable text must stay as stored.
 fn rename_tree(dir: &Path, main: &ExternalMain) -> Result<()> {
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry?;
         let path = entry.path();
-        let renamable = path
-            .extension()
-            .is_some_and(|ext| ext == "xml" || ext == "html");
-        if !(entry.file_type().is_file() && renamable) {
+        if !(entry.file_type().is_file() && path.extension().is_some_and(|ext| ext == "xml")) {
             continue;
         }
         let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let renamed = if path.extension().is_some_and(|ext| ext == "html") {
-            rename::to_external_html_references(text, main.kind, &main.name)
-        } else {
-            rename::to_external_references(text, main.kind, &main.name)
-        };
+        let renamed = rename::to_external_references(text, main.kind, &main.name);
         if renamed != text {
             fs::write(path, renamed)
                 .with_context(|| format!("failed to write {}", path.display()))?;
@@ -465,6 +473,8 @@ mod tests {
             foreign.objects["73380bb1-bee3-4b73-a3df-1dbea99011d2"],
             "DataProcessor.Ввод"
         );
+        // The base tree `adapt` exports is in the configuration layout.
+        assert!(foreign.external_self.is_none());
     }
 
     /// The any-reference type set is not spelled here: a file exported on its

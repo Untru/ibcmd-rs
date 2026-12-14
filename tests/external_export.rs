@@ -65,6 +65,56 @@ fn assert_exports_to(input: &std::path::Path, expected: &std::path::Path, tag: &
     assert_tree_eq(expected, &out);
 }
 
+/// A clean-room processor whose help page links to itself with the readable
+/// spelling the platform keeps (it does not resolve an external object's own
+/// name), links to a configuration object the tree does not have, and names
+/// one attachment the help set holds and one it does not. The page is also an
+/// old, unclosed HTML document the platform canonicalizes. The self link must
+/// stay readable: only a link the storage resolved to the object is written
+/// in the external spelling. Fixture: `_onecdec/make_help_fixture.py`.
+#[test]
+fn help_page_links_and_canonical_html_match_native_dump() {
+    let dir = fixture("help_links");
+    assert_exports_to(&dir.join("input.epf"), &dir.join("expected"), "help-links");
+}
+
+/// The older `versions` row names the main row and the object id separately;
+/// the platform merges them and writes the base tree. Fixture:
+/// `_onecdec/make_legacy_metadata_fixtures.py`.
+#[test]
+fn legacy_versions_row_upgrades_like_the_platform() {
+    assert_exports_to(
+        &fixture("legacy/versions").join("input.epf"),
+        &fixture("test_processor").join("expected"),
+        "legacy-versions",
+    );
+}
+
+/// The pre-8.3 data-processor header (`{3,…}`, the old names tuple, no
+/// AuxiliaryForm) upgrades to the base v4 tree.
+#[test]
+fn legacy_v3_header_upgrades_like_the_platform() {
+    assert_exports_to(
+        &fixture("legacy/header_v3").join("input.epf"),
+        &fixture("test_processor").join("expected"),
+        "legacy-header-v3",
+    );
+}
+
+/// The 8.2 attribute bodies (`{10,{2,…}}` and `{2,…}`) and the six-member
+/// tabular section upgrade to the platform's own tree, which drops the
+/// tabular section's standard attributes and gives the number attribute an
+/// undefined fill value.
+#[test]
+fn legacy_attribute_and_tabular_section_layouts_upgrade_like_the_platform() {
+    let dir = fixture("legacy/attributes");
+    assert_exports_to(
+        &dir.join("input.epf"),
+        &dir.join("expected"),
+        "legacy-attributes",
+    );
+}
+
 #[test]
 fn object_module_with_bom_only_text_matches_native_dump() {
     let dir = fixture("variants/bom_only_module");

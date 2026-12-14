@@ -56,6 +56,12 @@ mod java_case_fold;
 
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
+/// Compact `<rowsItem><index>..</index><indexTo>..</indexTo>` ranges expand
+/// into one stored record per row. The sheet decoder bounds a sheet to
+/// 1,000,000 rows (`MAX_MOXEL_ROW_GAP`/height); refuse to expand beyond that
+/// before allocating, so a forged drawing coordinate cannot exhaust memory.
+const MAX_MXL_EXPANDED_ROWS: usize = 1_000_000;
+
 /// The stored body of a `Template.xml`, from `{8,` to the closing brace, with
 /// the platform's line layout (CRLF before every `{` but the first and before
 /// a `}` that closes right behind another).
@@ -526,6 +532,16 @@ fn optional_usize(node: &Node, name: &str, owner: &str) -> Result<Option<usize>>
     node.text_of(name)
         .map(|text| parse_usize(text, &format!("<{owner}><{name}>")))
         .transpose()
+}
+
+fn rows_item_range(item: &Node) -> Result<(usize, usize, usize)> {
+    let index = required_usize(item, "index", "rowsItem")?;
+    let index_to = optional_usize(item, "indexTo", "rowsItem")?.unwrap_or(index);
+    let span = index_to
+        .checked_sub(index)
+        .and_then(|distance| distance.checked_add(1))
+        .ok_or_else(|| anyhow!("<rowsItem> {index}..{index_to} is out of order"))?;
+    Ok((index, index_to, span))
 }
 
 /// A 1C string literal.
@@ -1089,15 +1105,21 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let document = self.document;
         let mut text = String::new();
         let mut count = 0usize;
+        let mut expanded = 0usize;
         let mut last_index: Option<usize> = None;
         for item in &document.rows {
             item.only_children(&["index", "indexTo", "row"], "rowsItem")?;
-            let index = required_usize(item, "index", "rowsItem")?;
-            let index_to = optional_usize(item, "indexTo", "rowsItem")?.unwrap_or(index);
-            if index_to < index || last_index.is_some_and(|last| index <= last) {
+            let (index, index_to, span) = rows_item_range(item)?;
+            if last_index.is_some_and(|last| index <= last) {
                 bail!("<rowsItem> {index}..{index_to} is out of order");
             }
             last_index = Some(index_to);
+            expanded = expanded
+                .checked_add(span)
+                .filter(|&total| total <= MAX_MXL_EXPANDED_ROWS)
+                .ok_or_else(|| {
+                    anyhow!("<rowsItem> ranges expand past the {MAX_MXL_EXPANDED_ROWS}-row limit")
+                })?;
             let row = item
                 .child("row")
                 .ok_or_else(|| anyhow!("<rowsItem> {index} has no <row>"))?;
@@ -1353,15 +1375,23 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         }
         // Rows that name a column set, in row order.
         let mut pairs = Vec::new();
+        let mut pair_count = 0usize;
         for item in &document.rows {
-            let index = required_usize(item, "index", "rowsItem")?;
-            let index_to = optional_usize(item, "indexTo", "rowsItem")?.unwrap_or(index);
+            let (index, index_to, span) = rows_item_range(item)?;
             let Some(row) = item.child("row") else {
                 continue;
             };
             let Some(columns_id) = row.text_of("columnsID") else {
                 continue;
             };
+            pair_count = pair_count
+                .checked_add(span)
+                .filter(|&total| total <= MAX_MXL_EXPANDED_ROWS)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "column-set row pairs expand past the {MAX_MXL_EXPANDED_ROWS}-row limit"
+                    )
+                })?;
             let columns_id = uuid_text(columns_id, "a <row><columnsID>")?;
             let set = ids.iter().position(|id| *id == columns_id).ok_or_else(|| {
                 anyhow!("a row names column set {columns_id}, which the document does not spell")
@@ -3100,6 +3130,20 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn compact_row_range_past_the_sheet_limit_is_refused_before_expansion() {
+        let xml =
+            include_str!("../../../../../tests/fixtures/external/page_breaks/both/Template.xml");
+        let ranged = xml.replacen(
+            "<index>1</index>",
+            "<index>1</index><indexTo>2000000</indexTo>",
+            1,
+        );
+        assert_ne!(ranged, xml);
+        let error = write_native_moxel_body(ranged.as_bytes(), None).unwrap_err();
+        assert!(error.to_string().contains("expand past"), "{error}");
     }
 
     #[test]

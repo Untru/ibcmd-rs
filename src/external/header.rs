@@ -20,6 +20,14 @@
 //! shared fields as their 8.3.27.2342 v4 twins, plus AuxiliaryVariantForm
 //! as the last member (internal Report v20's last member).
 //!
+//! Data processor v3 is the v4 header without its trailing AuxiliaryForm:
+//! `{3,TypeId,ValueId,names,DefaultForm,""}`. It also carries the pre-8.3
+//! names tuple, rewritten into the v4 one the pipeline reads. The platform's
+//! own round trip (native `ibcmd config export` of a v3 file, then
+//! `config import` back) writes v4: the nil uuid it uses for "no auxiliary
+//! form". v3 is therefore an input format only -- a load has no v3 layout to
+//! write into, and the platform would write v4 anyway.
+//!
 //! The internal-only fields (standard commands, help in contents, manager
 //! type ids, extended presentation, explanation) are filled neutrally; the
 //! properties they produce are dropped again from the external root XML.
@@ -31,6 +39,7 @@ use super::{ExternalKind, brace, derived_uuid};
 const DATA_PROCESSOR_COMMANDS: &str = "{45556acb-826a-4f73-898a-6025fc9536e1,0}";
 const REPORT_COMMANDS: &str = "{e7ff38c0-ec3c-47a0-ae90-20c73ca72246,0}";
 const FORMS_COLLECTION: &str = "{d5b0e5ed-256d-401c-9c36-f630cafd8a62";
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternalMain {
@@ -149,6 +158,17 @@ pub fn internal_row_text(main: &ExternalMain) -> Result<String> {
                     h[5]
                 );
             }
+            // v3 has no AuxiliaryForm: the platform's round trip fills the v4
+            // field with the nil uuid a v4 file writes when there is none.
+            // v3 also carries the pre-8.3 names tuple, rewritten to the v4 one.
+            let (names, auxiliary) = match main.header.first().map(String::as_str) {
+                Some("3") => (old_names_to_current(&h[3])?, NIL_UUID.to_owned()),
+                Some("4") => (h[3].clone(), h[6].clone()),
+                revision => bail!(
+                    "external data processor header revision {:?} has no mapped AuxiliaryForm",
+                    revision
+                ),
+            };
             let at = collections
                 .iter()
                 .position(|c| c.starts_with(FORMS_COLLECTION))
@@ -156,7 +176,7 @@ pub fn internal_row_text(main: &ExternalMain) -> Result<String> {
             collections.insert(at, DATA_PROCESSOR_COMMANDS.to_owned());
             format!(
                 "{{17,{},{},\r\n{},{},1,0,{m1},{m2},{},\r\n{{0}},\r\n{{0}}\r\n}}",
-                h[1], h[2], h[3], h[4], h[6]
+                h[1], h[2], names, h[4], auxiliary
             )
         }
         ExternalKind::Report => {
@@ -185,6 +205,31 @@ pub fn internal_row_text(main: &ExternalMain) -> Result<String> {
     ))
 }
 
+/// The names block of a v3 data processor: the pre-8.3 tuple
+/// `{0,{0,{0,0,<id>},"Name",<synonym>,""}}`. The platform's own round trip
+/// (native `ibcmd config export`, then `config import` of that tree) writes the
+/// v4 tuple `{0,{3,{1,0,<id>},"Name",<synonym>,"",0,0,<nil>,0}}`; every added
+/// member is a constant, so the rewrite loses nothing.
+fn old_names_to_current(names: &str) -> Result<String> {
+    let (outer, _) = brace::fields(names, 0).context("names block is not a brace list")?;
+    if outer.len() != 2 || outer[0] != "0" {
+        bail!("legacy names block is not `{{0,<tuple>}}`");
+    }
+    let (tuple, _) =
+        brace::fields(outer[1], 0).context("legacy names tuple is not a brace list")?;
+    if tuple.len() != 5 || tuple[0] != "0" {
+        bail!("legacy names tuple is not `{{0,<id>,\"Name\",<synonym>,\"\"}}`");
+    }
+    let (id, _) = brace::fields(tuple[1], 0).context("legacy names id is not a brace list")?;
+    if id.len() != 3 || id[0] != "0" || id[1] != "0" {
+        bail!("legacy names id is not `{{0,0,<uuid>}}`");
+    }
+    Ok(format!(
+        "{{0,\r\n{{3,\r\n{{1,0,{}}},{},\r\n{},{},0,0,{NIL_UUID},0}}\r\n}}",
+        id[2], tuple[2], tuple[3], tuple[4]
+    ))
+}
+
 /// Byte offset of `inner` (a slice of `outer`) within `outer`.
 fn offset(outer: &str, inner: &str) -> usize {
     inner.as_ptr() as usize - outer.as_ptr() as usize
@@ -206,6 +251,11 @@ pub fn external_main_text(main: &ExternalMain, internal: &str, original: &str) -
         ExternalKind::DataProcessor => {
             if h.len() < 10 || h[0] != "17" {
                 bail!("internal data processor header is not v17");
+            }
+            // v3 is an input format only: the platform writes v4 for it, so a
+            // load has no v3 layout to lay the compiled row into.
+            if main.header.first().is_some_and(|revision| revision == "3") {
+                bail!("external data processor v3 has no load layout: the platform writes v4");
             }
             (
                 vec![h[1], h[2], h[3], h[4], "\"\"", h[9]],
@@ -312,6 +362,49 @@ mod tests {
         )
     }
 
+    /// The names block a v3 file carries: the pre-8.3 tuple the platform's own
+    /// round trip rewrites into the v4 one.
+    const OLD_NAMES: &str = "{0,\r\n{0,\r\n{0,0,bbbbbbbb-0000-0000-0000-000000000002},\"Тест\",\r\n{1,\"ru\",\"Тест\"},\"\"}\r\n}";
+
+    fn data_processor_v3() -> String {
+        let (outer, _) = brace::fields(MAIN_DP, 0).unwrap();
+        let (wrapper, _) = brace::fields(outer[3], 0).unwrap();
+        let (inner, _) = brace::fields(wrapper[1], 0).unwrap();
+        let (header, _) = brace::fields(inner[1], 0).unwrap();
+        MAIN_DP.replace(
+            inner[1],
+            &format!(
+                "{{3,{},{},{OLD_NAMES},{},\"\"}}",
+                header[1], header[2], header[4]
+            ),
+        )
+    }
+
+    #[test]
+    fn data_processor_v3_is_read_into_the_v4_names_and_no_auxiliary_form() {
+        let text = data_processor_v3();
+        let main = parse_main("aaaaaaaa-0000-0000-0000-000000000001", &text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(main.header.len(), 6);
+        assert_eq!(main.object_id, "bbbbbbbb-0000-0000-0000-000000000002");
+        assert_eq!(main.name, "Тест");
+        let internal = internal_row_text(&main).unwrap();
+        let (fields, _) = internal_fields(&internal);
+        assert_eq!(fields[0], "17");
+        // The v3 names tuple is rewritten into the v4 one the pipeline reads.
+        let (outer, _) = brace::fields(MAIN_DP, 0).unwrap();
+        let (wrapper, _) = brace::fields(outer[3], 0).unwrap();
+        let (inner, _) = brace::fields(wrapper[1], 0).unwrap();
+        let (main_header, _) = brace::fields(inner[1], 0).unwrap();
+        assert_eq!(fields[3], main_header[3]);
+        // No AuxiliaryForm in v3: the platform's own round trip writes the
+        // nil uuid a v4 file carries when there is none.
+        assert_eq!(fields[9], "00000000-0000-0000-0000-000000000000");
+        // v3 is an input format: there is no v3 layout to write back into.
+        assert!(external_main_text(&main, &internal, &text).is_err());
+    }
+
     #[test]
     fn report_v5_preserves_auxiliary_variant_form_in_both_directions() {
         let form = "cccccccc-0000-0000-0000-000000000003";
@@ -342,6 +435,8 @@ mod tests {
         let v5 = report_v5(nil);
         for text in [
             MAIN_DP.replacen("{4,", "{5,", 1),
+            MAIN_DP.replacen("{4,", "{3,", 1),
+            data_processor_v3().replacen("{3,", "{3,0,", 1),
             MAIN_REPORT.replacen("{4,", "{5,", 1),
             v5.replacen("{5,", "{4,", 1),
             v5.replacen("{5,", "{6,", 1),

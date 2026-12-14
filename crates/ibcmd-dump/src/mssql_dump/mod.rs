@@ -258,7 +258,7 @@ pub use source_asset_diagnostics::{
 #[doc(hidden)]
 pub use source_assets::{
     help_link_marker_is_anchor, help_standard_picture_negative_index, normalize_help_html,
-    rewrite_help_links,
+    rewrite_help_links, rewrite_help_links_with_attachments,
 };
 
 pub(crate) use form_body::FormItemTraceSink;
@@ -2680,10 +2680,13 @@ pub fn export_verified_ordinary_cf_entries_to_source(
         source_profile,
         entries,
         output_dir,
-        false,
         source_version,
         None,
-        Some(&verified),
+        PackedExportOptions {
+            overwrite: false,
+            write_dump_info: true,
+            verified_cf: Some(&verified),
+        },
     )?;
     let paths = report.complete_source_paths()?.clone();
     Ok((report, paths))
@@ -2702,6 +2705,16 @@ pub struct ForeignReferences {
     pub types: Vec<(String, String, String)>,
     /// Internal row identity of the adapted external report, if present.
     pub external_report_owner: Option<String>,
+    /// The external object's own ids (the storage row's and the adapted
+    /// object's). `copyinfo` names the object itself, and the platform
+    /// requalifies a help link to it as if the storage defined the reference.
+    pub self_objects: BTreeSet<String>,
+    /// The external object's own reference spelled as a configuration object
+    /// (`DataProcessor.X`). A help link the storage itself resolves to it is
+    /// written by the platform in the external spelling
+    /// (`ExternalDataProcessor.X`), while a link the storage kept as readable
+    /// text is copied through unchanged.
+    pub external_self: Option<String>,
 }
 
 /// Same as [`export_packed_cf_archive_to_source`] for `(name, packed payload)`
@@ -2719,21 +2732,54 @@ pub fn export_packed_entries_to_source(
         source_profile,
         entries,
         output_dir,
-        overwrite,
         source_version,
         foreign,
-        None,
+        PackedExportOptions {
+            overwrite,
+            write_dump_info: true,
+            verified_cf: None,
+        },
     )
 }
 
-fn export_packed_entries_to_source_with_receipt(
+/// The same rows without the `ConfigDumpInfo.xml` inventory: a native
+/// external object's dump carries none, and an older container's `versions`
+/// row may omit a row the platform's own export still publishes.
+pub fn export_packed_entries_to_source_without_dump_info(
     source_profile: &str,
     entries: Vec<(String, Vec<u8>)>,
     output_dir: &Path,
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
-    verified_cf: Option<&VerifiedOrdinaryCf>,
+) -> Result<StorageImageSourceExportReport> {
+    export_packed_entries_to_source_with_receipt(
+        source_profile,
+        entries,
+        output_dir,
+        source_version,
+        foreign,
+        PackedExportOptions {
+            overwrite,
+            write_dump_info: false,
+            verified_cf: None,
+        },
+    )
+}
+
+struct PackedExportOptions<'a> {
+    overwrite: bool,
+    write_dump_info: bool,
+    verified_cf: Option<&'a VerifiedOrdinaryCf>,
+}
+
+fn export_packed_entries_to_source_with_receipt(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    foreign: Option<&ForeignReferences>,
+    options: PackedExportOptions<'_>,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -2762,11 +2808,11 @@ fn export_packed_entries_to_source_with_receipt(
         Some(source_profile.to_owned()),
         physical_entries,
         output_dir,
-        overwrite,
+        options.overwrite,
         source_version,
         foreign,
-        true,
-        verified_cf,
+        options.write_dump_info,
+        options.verified_cf,
     )
 }
 
@@ -2833,6 +2879,7 @@ fn export_direct_storage_rows_to_source(
         .map(|failure| (failure.file_name, failure.message))
         .collect::<BTreeMap<_, _>>();
     let notes = export_entry_notes(&dumped.metadata_root_inventory, &dumped.source_assets);
+    let model_diagnostics = dumped.model_diagnostics;
 
     let mut entries = Vec::with_capacity(records.len());
     for record in &records {
@@ -2874,7 +2921,8 @@ fn export_direct_storage_rows_to_source(
             .flatten()
             .cloned()
             .collect::<Vec<_>>();
-        let note = export_entry_note(notes.get(&record.logical_name), &outputs);
+        let note = export_entry_note(notes.get(&record.logical_name), &outputs)
+            .or_else(|| model_diagnostics.get(&record.logical_name).cloned());
         if outputs.is_empty() && !row.is_some_and(|row| row.native_source_asset_omitted) {
             entries.push(StorageExportEntryReport::opaque_packed(
                 record.logical_name.clone(),
@@ -3032,6 +3080,9 @@ fn export_entry_note(notes: Option<&Vec<(String, String)>>, outputs: &[String]) 
 struct DumpedTable {
     rows: Vec<MssqlDumpRowManifest>,
     failed_rows: Vec<FailedDumpRow>,
+    /// Rows the metadata model refused, with its reason: an opaque entry of
+    /// the export report says why instead of the generic "no decoder".
+    model_diagnostics: BTreeMap<String, String>,
     binary_bytes: usize,
     inflated_rows: usize,
     module_text_rows: usize,
@@ -3061,6 +3112,10 @@ struct DumpedRow {
     source_assets: SourceAssetCompletenessReport,
     metadata_xml_diagnostic: Option<MetadataSourceExtractionDiagnostic>,
     model_fallback: Option<String>,
+    /// Why the metadata model refused this row, when it did. Kept apart from
+    /// [`Self::model_fallback`]: that one aborts a `--model-export` run, this
+    /// one names an entry the ordinary export leaves opaque.
+    model_diagnostic: Option<String>,
     timings: MssqlDumpTimingReport,
 }
 
@@ -3430,6 +3485,12 @@ fn dump_table_rows_with_options_mode(
     } = metadata_type_indexes;
     let moxel_generated_types =
         build_moxel_generated_type_index(&type_index, &type_index_collisions);
+    // The names `copyinfo` brings from the configuration an external object was
+    // created in are foreign to the exported storage: the platform keeps a
+    // help link to such an object in its stored `../id…` spelling and only
+    // requalifies a reference the storage itself defines, so remember which
+    // uuids were foreign alone.
+    let mut foreign_only_help_refs = BTreeSet::new();
     let MetadataObjectReferenceIndexes {
         references: object_refs,
         resolutions: _object_ref_resolutions,
@@ -3437,6 +3498,9 @@ fn dump_table_rows_with_options_mode(
         let mut indexes = build_metadata_object_reference_indexes_from_texts(metadata_texts);
         if let Some(foreign) = foreign {
             for (uuid, reference) in &foreign.objects {
+                if !indexes.references.contains_key(uuid) {
+                    foreign_only_help_refs.insert(uuid.clone());
+                }
                 indexes.or_insert(uuid.clone(), reference.clone());
             }
         }
@@ -3603,6 +3667,29 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    let help_refs = {
+        let mut refs = help_refs;
+        for uuid in &foreign_only_help_refs {
+            if foreign.is_some_and(|foreign| foreign.self_objects.contains(uuid)) {
+                continue;
+            }
+            refs.remove(uuid);
+        }
+        // A link the storage resolved to the external object itself is written
+        // by the platform in the external spelling (`ExternalDataProcessor.X`);
+        // a link the storage kept as readable text is copied through as stored
+        // and never reaches this map. Only the substituted references are
+        // renamed, so the two cases stay apart.
+        if let Some(internal) = foreign.and_then(|foreign| foreign.external_self.as_ref()) {
+            let dotted = format!("{internal}.");
+            for reference in refs.values_mut() {
+                if *reference == *internal || reference.starts_with(&dotted) {
+                    reference.insert_str(0, "External");
+                }
+            }
+        }
+        refs
+    };
     let mut metadata_field_declarations = metadata_field_declarations;
     if let Some(extension) = extension::active() {
         extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
@@ -3906,6 +3993,7 @@ fn dump_table_rows_with_options_mode(
     let mut source_asset_completeness = SourceAssetCompletenessReport::default();
     let mut metadata_extraction_diagnostics = BTreeMap::new();
     let mut model_fallbacks = BTreeMap::new();
+    let mut model_diagnostics = BTreeMap::new();
     let mut failed_rows = Vec::new();
     for (row, dumped) in rows.iter().zip(dumped_rows) {
         let dumped = match dumped {
@@ -3930,6 +4018,9 @@ fn dump_table_rows_with_options_mode(
         }
         if let Some(reason) = dumped.model_fallback {
             model_fallbacks.insert(row.file_name.clone(), reason);
+        }
+        if let Some(reason) = dumped.model_diagnostic {
+            model_diagnostics.insert(row.file_name.clone(), reason);
         }
         manifests.push(dumped.manifest);
     }
@@ -4145,6 +4236,7 @@ fn dump_table_rows_with_options_mode(
     Ok(DumpedTable {
         rows: manifests,
         failed_rows,
+        model_diagnostics,
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -4179,6 +4271,7 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
     DumpedTable {
         rows: Vec::new(),
         failed_rows: Vec::new(),
+        model_diagnostics: BTreeMap::new(),
         binary_bytes: 0,
         inflated_rows: 0,
         module_text_rows: 0,
@@ -4334,6 +4427,7 @@ fn dump_table_rows_streamed(
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            model_diagnostics: BTreeMap::new(),
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -5532,6 +5626,7 @@ fn dump_table_rows_streamed(
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            model_diagnostics: BTreeMap::new(),
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -5705,6 +5800,7 @@ fn dump_table_rows_streamed(
     let mut source_asset_completeness = SourceAssetCompletenessReport::default();
     let mut metadata_extraction_diagnostics = BTreeMap::new();
     let mut model_fallbacks = BTreeMap::new();
+    let mut model_diagnostics = BTreeMap::new();
     let mut versions_blob = early_versions_blob;
     let file_name_batches = build_dump_file_name_batches(&headers, &convert_file_names);
     // Each batch is read while the one before it is being converted: the
@@ -5793,6 +5889,9 @@ fn dump_table_rows_streamed(
                 }
                 if let Some(reason) = dumped.model_fallback {
                     model_fallbacks.insert(dumped.manifest.file_name.clone(), reason);
+                }
+                if let Some(reason) = dumped.model_diagnostic {
+                    model_diagnostics.insert(dumped.manifest.file_name.clone(), reason);
                 }
                 timings.add_assign(&dumped.timings);
                 manifests.push(dumped.manifest);
@@ -5996,6 +6095,7 @@ fn dump_table_rows_streamed(
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),
+        model_diagnostics,
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -6772,6 +6872,7 @@ fn dump_table_row_bytes(
     let mut metadata_xml_diagnostic = None;
     let mut model_row = false;
     let mut model_fallback = None;
+    let mut model_diagnostic = None;
     let metadata_xml_relative = if context.extract_metadata_xml {
         let started = Instant::now();
         if let Some(validator) = context.selected_metadata_validator {
@@ -6846,6 +6947,7 @@ fn dump_table_row_bytes(
             Ok(modelled)
         } else if let Some(Err(error)) = modelled {
             model_export::report_fallback(file_name, &error);
+            model_diagnostic = Some(format!("{error:#}"));
             timings.model_fallback_rows += 1;
             let family = context
                 .metadata_texts_by_file_name
@@ -7154,6 +7256,7 @@ fn dump_table_row_bytes(
         source_assets,
         metadata_xml_diagnostic,
         model_fallback,
+        model_diagnostic,
         timings,
     })
 }
@@ -11061,6 +11164,8 @@ fn respell_any_ib_ref_by_compatibility(
             &ForeignReferences {
                 objects: BTreeMap::new(),
                 external_report_owner: None,
+                self_objects: BTreeSet::new(),
+                external_self: None,
                 types: vec![(
                     ANY_IB_REF_TYPE_ID.to_owned(),
                     "cfg:AnyRef".to_owned(),

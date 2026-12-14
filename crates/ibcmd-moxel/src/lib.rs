@@ -1584,6 +1584,10 @@ pub struct MoxelChart {
     cur_series: isize,
     cur_point: usize,
     chart_type: &'static str,
+    /// `circleLabelType`'s stored code (`tail[3]`): `4` is `SeriesPercent`
+    /// (native 8.3.27 of an 8.2 Pie chart); every other observed code is
+    /// `None`.
+    circle_label_type: &'static str,
     labels_location: &'static str,
     title: Vec<MoxelLocalizedValue>,
     is_show_title: bool,
@@ -1615,6 +1619,9 @@ pub struct MoxelChart {
     values_scale_format: Vec<MoxelLocalizedValue>,
     is_auto_series_name: bool,
     is_auto_point_name: bool,
+    /// `maxMode` (`tail[45]`): `1` is `Limited` (native 8.3.27 of an 8.2
+    /// Pie chart); every other observed code is `NotDefined`.
+    max_mode: &'static str,
     max_series: usize,
     base_val: usize,
     is_outline: bool,
@@ -2322,6 +2329,8 @@ fn parse_moxel_spreadsheet_fields(
     let header_footer_slots = parse_moxel_header_footer_slots(&fields);
     let header_footer_format_ref = parse_moxel_uniform_header_footer_format_ref(&fields);
     let drawings = parse_moxel_drawings(&fields, object_refs);
+    extend_moxel_rows_to_drawings(&mut rows, &drawings);
+    compact_moxel_empty_row_ranges(&mut rows);
     // A cell note is a drawing record of its own -- `drawingType` `Comment`,
     // its own `<formatIndex>` -- and the format it names *can* be a drawing
     // format: of the 23 `<format>` elements that publish `<print>` across the
@@ -4033,6 +4042,143 @@ pub fn compact_moxel_empty_row_ranges(rows: &mut Vec<MoxelRow>) {
     *rows = compacted;
 }
 
+/// Extends the sheet with the cell-less rows a drawing that starts below the
+/// last stored row occupies. An 8.2 body stores rows only through 27 while its
+/// chart drawing starts at 28 and spans 28..50; 8.3.27 writes the missing run
+/// as one `<rowsItem><index>28</index><indexTo>50</indexTo>…`. A modern
+/// drawing that starts inside the stored rows (`beginRow` 0 over a row 0)
+/// adds no row.
+fn extend_moxel_rows_to_drawings(rows: &mut Vec<MoxelRow>, drawings: &[MoxelDrawing]) {
+    let Some(last) = rows.last() else {
+        return;
+    };
+    let columns_id = last.columns_id.clone();
+    let start = rows
+        .iter()
+        .map(|row| row.index_to.unwrap_or(row.index))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let Some(end_row) = drawings
+        .iter()
+        .filter(|drawing| {
+            usize::try_from(drawing.begin_row).is_ok_and(|begin_row| begin_row >= start)
+        })
+        .map(|drawing| drawing.end_row.max(drawing.begin_row))
+        .max()
+    else {
+        return;
+    };
+    let Ok(end_row) = usize::try_from(end_row) else {
+        return;
+    };
+    if start <= end_row {
+        rows.push(MoxelRow {
+            index: start,
+            index_to: (end_row > start).then_some(end_row),
+            format_index: 0,
+            source_format_index: None,
+            columns_id,
+            cells: Vec::new(),
+        });
+    }
+    rows.sort_by_key(|row| row.index);
+}
+
+#[cfg(test)]
+mod row_extension_tests {
+    use super::*;
+
+    #[test]
+    fn extends_to_a_huge_drawing_as_one_row_range() {
+        let mut rows = vec![MoxelRow {
+            index: 0,
+            index_to: None,
+            format_index: 0,
+            source_format_index: None,
+            columns_id: None,
+            cells: Vec::new(),
+        }];
+        let drawing = MoxelDrawing {
+            id: 1,
+            format_index: 0,
+            begin_row: 1,
+            begin_row_offset: 0,
+            end_row: i32::MAX,
+            end_row_offset: 0,
+            begin_column: 0,
+            begin_column_offset: 0,
+            end_column: 0,
+            end_column_offset: 0,
+            auto_size: false,
+            z_order: 0,
+            members: MoxelDrawingMembers::default(),
+            kind: MoxelDrawingKind::Shape("Rectangle"),
+        };
+        extend_moxel_rows_to_drawings(&mut rows, &[drawing]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].index, 1);
+        assert_eq!(rows[1].index_to, Some(i32::MAX as usize));
+        assert!(rows[1].cells.is_empty());
+
+        let mut single = vec![MoxelRow {
+            index: 0,
+            index_to: None,
+            format_index: 0,
+            source_format_index: None,
+            columns_id: None,
+            cells: Vec::new(),
+        }];
+        let drawing = MoxelDrawing {
+            id: 1,
+            format_index: 0,
+            begin_row: 1,
+            begin_row_offset: 0,
+            end_row: 1,
+            end_row_offset: 0,
+            begin_column: 0,
+            begin_column_offset: 0,
+            end_column: 0,
+            end_column_offset: 0,
+            auto_size: false,
+            z_order: 0,
+            members: MoxelDrawingMembers::default(),
+            kind: MoxelDrawingKind::Shape("Rectangle"),
+        };
+        extend_moxel_rows_to_drawings(&mut single, &[drawing]);
+        assert_eq!(single.len(), 2);
+        assert_eq!(single[1].index, 1);
+        assert_eq!(single[1].index_to, None);
+
+        let mut existing = vec![MoxelRow {
+            index: 0,
+            index_to: None,
+            format_index: 0,
+            source_format_index: None,
+            columns_id: None,
+            cells: Vec::new(),
+        }];
+        let drawing = MoxelDrawing {
+            id: 1,
+            format_index: 0,
+            begin_row: 0,
+            begin_row_offset: 0,
+            end_row: 2,
+            end_row_offset: 0,
+            begin_column: 0,
+            begin_column_offset: 0,
+            end_column: 0,
+            end_column_offset: 0,
+            auto_size: false,
+            z_order: 0,
+            members: MoxelDrawingMembers::default(),
+            kind: MoxelDrawingKind::Shape("Rectangle"),
+        };
+        extend_moxel_rows_to_drawings(&mut existing, &[drawing]);
+        assert_eq!(existing.len(), 1);
+    }
+}
+
 /// Do two cell-less rows render the same `<row>` payload? The payload is exactly
 /// `columnsID` plus the projection of the format reference, and the projection
 /// reads both the canonical and the source index, so both are compared.
@@ -5206,6 +5352,50 @@ mod native_font_tests {
     }
 
     #[test]
+    fn legacy_system_and_auto_fonts_keep_their_defaults() {
+        assert_eq!(
+            xml("{6,3,0,1}"),
+            Some("\t<font kind=\"AutoFont\"/>\r\n".to_owned())
+        );
+        assert_eq!(
+            xml("{6,1,0,{0},1}"),
+            Some(
+                "\t<font xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" \
+ref=\"sys:DefaultGUIFont\" kind=\"WindowsFont\"/>\r\n"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn v40_chart_fonts_take_the_current_tail() {
+        assert_eq!(
+            upgrade_v40_chart_font("{6,2,62,{-20},110,700,0,0,0,0}").unwrap(),
+            "{7,2,62,{-20},110,700,0,0,0,1,100}"
+        );
+        assert_eq!(
+            upgrade_v40_chart_font("{6,2,0,{-20},1}").unwrap(),
+            "{7,2,0,{-20},1,100}"
+        );
+        assert_eq!(upgrade_v40_chart_font("{7,2,0,{-20},1,100}"), None);
+    }
+
+    #[test]
+    fn legacy_absolute_font_accepts_both_last_members() {
+        let expected = "\t<font faceName=\"Arial\" height=\"8\" bold=\"true\" \
+italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>\r\n";
+        for tail in ["0", "1"] {
+            let record = format!(r#"{{6,0,0,80,0,0,0,700,0,0,0,0,3,2,1,34,"Arial",{tail}}}"#);
+            assert_eq!(xml(&record), Some(expected.to_owned()), "{record}");
+        }
+        // Only the two measured values are the older absolute layout.
+        assert_eq!(
+            xml(r#"{6,0,0,80,0,0,0,700,0,0,0,0,3,2,1,34,"Arial",2}"#),
+            None
+        );
+    }
+
+    #[test]
     fn oem_fixed_font_retains_reference_and_explicit_members() {
         assert_eq!(
             xml("{7,1,3,{1},120,\"Arial\",1,100}"),
@@ -5361,8 +5551,16 @@ pub fn moxel_system_font_index(reference: &str) -> Option<&'static str> {
 
 pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
     let fields = split_1c_braced_fields(text, 0)?;
+    // The 18-member `{6,…}` run is the older absolute font: the platform
+    // publishes it with `scale="100"` and no stored scale member. Its last
+    // member is `0` in the 8.2 external-object corpus and `1` in the corpus
+    // that first named the shape; both dump as the same absolute descriptor
+    // (Arial 8/700/… -> height 8, bold, scale 100), so the value is not a
+    // layout discriminator.
     let legacy_absolute = match fields.first()?.trim() {
-        "6" if fields.len() == 18 && fields[1].trim() == "0" && fields[17].trim() == "1" => true,
+        "6" => {
+            fields.len() == 18 && fields[1].trim() == "0" && matches!(fields[17].trim(), "0" | "1")
+        }
         "7" => false,
         _ => return None,
     };
@@ -5384,6 +5582,14 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
                     Some(format_moxel_font_height(
                         height.trim().parse::<usize>().ok()?,
                     ))
+                }
+                // The older `{6,3,0,1}` writes no scale member and no height.
+                [_, _, mask, tail]
+                    if mask.trim() == "0"
+                        && tail.trim() == "1"
+                        && fields.first().is_some_and(|field| field.trim() == "6") =>
+                {
+                    None
                 }
                 _ => return None,
             };
@@ -5409,7 +5615,7 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
         // publishes unchanged - the arity (`fields.len() == 19`) already
         // names this shape, so an extra equality on an unused field only
         // rejected valid records.
-        "0" if fields.len() == 19 || legacy_absolute => {
+        "0" if legacy_absolute || (fields.len() == 19 && fields.first()?.trim() != "6") => {
             let mask = fields.get(2)?.trim().parse::<usize>().ok()?;
             let height_raw = fields.get(3)?.trim().parse::<usize>().ok()?;
             let weight = fields.get(7)?.trim().parse::<usize>().ok()?;
@@ -5434,6 +5640,9 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
             })
         }
         kind @ ("1" | "2") => {
+            // The older `{6,…}` system/style font writes the tail member but
+            // no scale member; `{6,1,0,{0},1}` is `DefaultGUIFont`.
+            let legacy = fields.first()?.trim() == "6";
             let reference = split_1c_braced_fields(fields.get(3)?, 0)?;
             let (ref_name, kind) = if kind == "1" {
                 if reference.len() != 1 {
@@ -5467,8 +5676,19 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
                 .filter(|bit| moxel_font_mask_has(mask, *bit))
                 .collect::<Vec<_>>();
             // Four framing fields, one field per member bit, then the two
-            // trailing slots the descriptor always carries.
-            if fields.len() != members.len() + 6 || fields.get(fields.len() - 2)?.trim() != "1" {
+            // trailing slots the current descriptor carries (the older one
+            // carries only the tail).
+            let framing = if legacy {
+                members.len() + 5
+            } else {
+                members.len() + 6
+            };
+            if fields.len() != framing
+                || fields
+                    .get(fields.len() - if legacy { 1 } else { 2 })?
+                    .trim()
+                    != "1"
+            {
                 return None;
             }
             let mut face_name = None;
@@ -5494,7 +5714,10 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
                     _ => return None,
                 }
             }
-            let scale = if moxel_font_mask_has(mask, MOXCEL_FONT_SCALE_BIT) {
+            if legacy && moxel_font_mask_has(mask, MOXCEL_FONT_SCALE_BIT) {
+                return None;
+            }
+            let scale = if !legacy && moxel_font_mask_has(mask, MOXCEL_FONT_SCALE_BIT) {
                 Some(fields.last()?.trim().parse::<usize>().ok()?)
             } else {
                 None
@@ -6996,6 +7219,10 @@ fn moxel_chart_type(code: &str) -> Option<&'static str> {
         // and both spell `chartType` code `6`, matching
         // `<d3p1:chartType>Column3D</d3p1:chartType>` in both native exports.
         "6" => Some("Column3D"),
+        // An 8.2 template stores code `12`; native 8.3.27 publishes
+        // `<d3p1:chartType>Pie</d3p1:chartType>`
+        // for it (both the stored `{40,…}` and the platform-rebuilt `{74,…}`).
+        "12" => Some("Pie"),
         // The form chart's table names `2` `Area` (Монитор
         // `Catalogs/Запросы/Forms/ФормаАнализа`).
         "2" => Some("Area"),
@@ -7003,7 +7230,97 @@ fn moxel_chart_type(code: &str) -> Option<&'static str> {
     }
 }
 
+/// The default post block of an empty chart as 8.3.27 writes it. Measured by
+/// round-tripping a stored 8.2 chart through the platform's own
+/// `ibcmd infobase config import --out` (the stored `{11},{40,…}` became
+/// `{11},{74,…}`); the block is the platform's default for an empty chart,
+/// not data copied from the document.
+const V40_CHART_POST: &str = r#"0,{7,3,0,1,100},1,{3,4,{0}},{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e},{3,4,{0}},1,1,1,0,0,95,1e-1,1e-1,3e-2,{4,0,{0},1,1,0,e5cabe59-d992-4d31-8086-3116931aff81,0},{3,0,{0}},2,255,0,0,00000000-0000-0000-0000-000000000000,1,{0,1,0},{0,0},0,{0,0,{0,1,0,1,0},0,0},{0,0,{0,1,0,1,0},0,0},0,0,2,-2,1,10,1,20,0,0,{2,0,0,2,{1,0},{1,4,0.5,0.5,{7,3,0,1,100},{3,4,{0}},{3,4,{0}},1,{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},{3,4,{0}},4,2,0},2,0,0,{3,4,{0}},{7,3,0,1,100},{3,4,{0}},0,{1,0},0,{3,4,{0}},0,0,0,0,0,0},{2,0,0,2,{1,0},{1,4,0.5,0.5,{7,3,0,1,100},{3,4,{0}},{3,4,{0}},1,{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},{3,4,{0}},4,2,0},2,0,0,{3,4,{0}},{7,3,0,1,100},{3,4,{0}},2,{1,0},0,{3,4,{0}},0,0,0,0,0,0},{2,0,0,2,{1,0},{1,4,0.5,0.5,{7,3,0,1,100},{3,4,{0}},{3,4,{0}},1,{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},{3,4,{0}},4,2,0},2,0,0,{3,4,{0}},{7,3,0,1,100},{3,4,{0}},2,{1,0},0,{3,4,{0}},0,0,0,0,0,0},0,0,{3,4,{0}},{3,4,{0}},0,{{3,0,{4163021}},3,0,0,0,"",{1,0},{1,0},{1,0},0},0,0,0.166666666666666666666666667,0,0.833333333333333333333333333,0.05,0,0,0.833333333333333333333333333,0,0,0.95,1,5,1,0,0,0.166666666666667,0,0.833333333333333,0.05,0,0,0.833333333333333,0,0,0.95,{0,0},{0,0},{0,0},{0,0},{0,0,{3,4,{0}},{3,4,{0}},0,0},{0,14,{3,4,{0}},{3,4,{0}},0,0},0,0,{0,0,0,0,0},{0,0,0,0},0,,60,{2,0,0,2,{1,0},{1,4,0.5,0.5,{7,3,0,1,100},{3,4,{0}},{3,4,{0}},1,{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},{3,4,{0}},4,2,0},2,0,0,{3,4,{0}},{7,3,0,1,100},{3,4,{0}},2,{1,0},0,{3,4,{0}},0,0,0,0,0,0},{0,0,{0,1,0,1,0},0,0},0,0,0,0,0,0,0"#;
+
+/// A stored 8.2 chart record `{11},{40,…}` upgraded to the measured
+/// `{11},{74,…}` shape. The platform does exactly this on
+/// `config import --out`: version `40` -> `74`, the two chart fonts
+/// `{6,2,…}` -> `{7,2,…,1,100}`, `{0,0}` -> `{1,0,0,0}`, one legacy
+/// `1,{0}` pair dropped from the tail, and the default post block appended.
+/// Records with a non-empty series/point set or any other shape are refused:
+/// only the empty-chart v40 layout is evidenced.
+fn upgrade_moxel_chart_v40(data: &[&str]) -> Option<String> {
+    if data.len() != 119
+        || data.get(4)?.trim() != "0"
+        || data.get(17)?.trim() != "0"
+        || data.get(87)?.trim() != "{0,0}"
+        || data.get(112)?.trim() != "1"
+        || data.get(113)?.trim() != "{0}"
+    {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(215);
+    fields.push("74".to_string());
+    for value in &data[1..49] {
+        fields.push(value.trim().to_string());
+    }
+    for value in &data[49..=51] {
+        fields.push(upgrade_v40_chart_font(value)?);
+    }
+    for value in &data[52..112] {
+        fields.push(value.trim().to_string());
+    }
+    fields[87] = "{1,0,0,0}".to_string();
+    fields.push("0".to_string());
+    for value in &data[114..119] {
+        fields.push(value.trim().to_string());
+    }
+    fields.push("0".to_string());
+    let mut out = String::with_capacity(2048);
+    out.push_str("{{11},{74");
+    for value in &fields[1..] {
+        out.push(',');
+        out.push_str(value);
+    }
+    out.push(',');
+    out.push_str(V40_CHART_POST);
+    out.push_str("}}");
+    Some(out)
+}
+
+/// A chart font descriptor of the older record: `{6,2,62,{-20},110,700,
+/// 0,0,0,0}` or `{6,2,0,{-20},1}`. The current shape is `{7,…}` with the
+/// tail `1,100` the platform adds on the same round-trip.
+fn upgrade_v40_chart_font(text: &str) -> Option<String> {
+    let fields = split_1c_braced_fields(text, 0)?;
+    if fields.first()?.trim() != "6" {
+        return None;
+    }
+    let mut out = String::from("{7");
+    match fields.len() {
+        10 => {
+            for value in &fields[1..9] {
+                out.push(',');
+                out.push_str(value.trim());
+            }
+            out.push_str(",1,100}");
+        }
+        5 => {
+            for value in &fields[1..5] {
+                out.push(',');
+                out.push_str(value.trim());
+            }
+            out.push_str(",100}");
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelChart> {
+    parse_moxel_chart_with_legacy(text, object_refs, false)
+}
+
+fn parse_moxel_chart_with_legacy(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    legacy_v40: bool,
+) -> Option<MoxelChart> {
     if text.len() > MAX_MOXEL_CHART_BYTES {
         return None;
     }
@@ -7012,6 +7329,10 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         return None;
     }
     let data = split_1c_braced_fields(payload.get(1)?, 0)?;
+    if data.first().is_some_and(|value| value.trim() == "40") {
+        let upgraded = upgrade_moxel_chart_v40(&data)?;
+        return parse_moxel_chart_with_legacy(&upgraded, object_refs, true);
+    }
     // The record's own version. `post`'s fixed part is six slots shorter in
     // 73 than in 74, and nothing else about the record moves.
     //
@@ -7154,6 +7475,10 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     let cur_series = tail.first()?.trim().parse::<isize>().ok()?;
     let cur_point = parse_moxel_chart_usize(tail.get(1)?)?;
     let chart_type = moxel_chart_type(tail.get(2)?)?;
+    let circle_label_type = match tail.get(3)?.trim() {
+        "4" => "SeriesPercent",
+        _ => "None",
+    };
     let labels_location = match tail.get(5)?.trim() {
         "0" => "Edge",
         "4" => "Auto",
@@ -7275,7 +7600,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     //
     // (end of the historical note)
     let elements_is_init = parse_moxel_chart_bool(tail.get(81)?)?;
-    validate_moxel_chart_v74_front(tail)?;
+    validate_moxel_chart_v74_front(tail, legacy_v40)?;
     // The chart's own label, background and text colours were literals every
     // 8.3.27 stand record agreed on (`style:FormTextColor`,
     // `style:FormBackColor`, `#FFFFFF`); the 8.5.1.1150 BSP Gantt templates
@@ -7291,6 +7616,10 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     // `<d3p1:isAutoPointName>true</d3p1:isAutoPointName>` where all 13
     // corpus records store `"0"`/`false` at `tail[44]`.
     let is_auto_point_name = parse_moxel_chart_bool(tail.get(44)?)?;
+    let max_mode = match tail.get(45)?.trim() {
+        "1" => "Limited",
+        _ => "NotDefined",
+    };
     let max_series = parse_moxel_chart_usize(tail.get(46)?)?;
     let base_val = parse_moxel_chart_usize(tail.get(49)?)?;
     let is_outline = parse_moxel_chart_bool(tail.get(50)?)?;
@@ -7512,6 +7841,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         cur_series,
         cur_point,
         chart_type,
+        circle_label_type,
         labels_location,
         title,
         is_show_title,
@@ -7529,6 +7859,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         values_scale_format,
         is_auto_series_name,
         is_auto_point_name,
+        max_mode,
         max_series,
         base_val,
         is_outline,
@@ -8651,7 +8982,7 @@ fn parse_moxel_chart_rectangle(fields: &[&str]) -> Option<MoxelChartRectangle> {
 /// The `tail` slots of the chart colours `MoxelChart::front_colors` holds.
 const MOXEL_CHART_FRONT_COLOR_SLOTS: [usize; 8] = [8, 21, 23, 25, 27, 28, 29, 30];
 
-fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
+fn validate_moxel_chart_v74_front(tail: &[&str], legacy_v40: bool) -> Option<()> {
     // `tail[40]` was a literal `"0"` and is not one:
     // `МакетФакторныйАнализВодопад` stores `"1"`. It is also not
     // `xLabelsOrientation`, whatever its neighbourhood suggests -- `"0"`
@@ -8663,8 +8994,20 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
     if !matches!(tail.get(40)?.trim(), "0" | "1") {
         return None;
     }
+    // The measured 8.2 v40 Pie chart stores `circleLabelType` 4
+    // (`SeriesPercent`) and `maxMode` 1 (`Limited`); current records store
+    // 0/0 (`None`/`NotDefined`), and the compiler's v74 output may carry the
+    // v40 pair. Every other fixed slot is validated below.
+    if legacy_v40 {
+        if tail.get(3)?.trim() != "4" || tail.get(45)?.trim() != "1" {
+            return None;
+        }
+    } else if !matches!(tail.get(3)?.trim(), "0" | "4")
+        || !matches!(tail.get(45)?.trim(), "0" | "1")
+    {
+        return None;
+    }
     let expected = [
-        (3, "0"),
         (4, "\", \""),
         (6, "{1,0}"),
         (7, "{1,0}"),
@@ -8672,7 +9015,6 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
         (10, "0"),
         (26, "0"),
         (41, "{4,0,{0},1,1,0,e5cabe59-d992-4d31-8086-3116931aff81,0}"),
-        (45, "0"),
         (47, "30"),
         (48, "1"),
         (51, "0"),
@@ -12430,7 +12772,13 @@ fn render_moxel_spreadsheet_xml(
     for vertical_unmerge in &spreadsheet.vertical_unmerges {
         push_moxel_vertical_unmerge_xml(&mut xml, vertical_unmerge);
     }
-    for horizontal_unmerge in &spreadsheet.horizontal_unmerges {
+    // The platform writes horizontal unmerges in cell order (row, then
+    // column), whatever order the stored run lists them in; an 8.2 template
+    // stores 9, 7, 6 and 8.3.27 dumps 6, 7, 9.
+    let mut horizontal_unmerges: Vec<&MoxelMerge> =
+        spreadsheet.horizontal_unmerges.iter().collect();
+    horizontal_unmerges.sort_by_key(|merge| (merge.row, merge.column));
+    for horizontal_unmerge in horizontal_unmerges {
         push_moxel_horizontal_unmerge_xml(&mut xml, horizontal_unmerge);
     }
     for named_item in &spreadsheet.named_items {
@@ -14507,7 +14855,7 @@ fn push_moxel_chart_xml_with_automatic_name(
     push_moxel_chart_text(xml, "curSeries", chart.cur_series);
     push_moxel_chart_text(xml, "curPoint", chart.cur_point);
     push_moxel_chart_literal(xml, "chartType", chart.chart_type);
-    push_moxel_chart_literal(xml, "circleLabelType", "None");
+    push_moxel_chart_literal(xml, "circleLabelType", chart.circle_label_type);
     push_moxel_chart_literal(xml, "labelsDelimiter", ", ");
     push_moxel_chart_literal(xml, "labelsLocation", chart.labels_location);
     push_moxel_chart_empty(xml, "lbFormat");
@@ -14590,7 +14938,7 @@ fn push_moxel_chart_xml_with_automatic_name(
     push_moxel_chart_literal(xml, "scaleColor", &chart.scale_color);
     push_moxel_chart_bool(xml, "isAutoSeriesName", chart.is_auto_series_name);
     push_moxel_chart_bool(xml, "isAutoPointName", chart.is_auto_point_name);
-    push_moxel_chart_literal(xml, "maxMode", "NotDefined");
+    push_moxel_chart_literal(xml, "maxMode", chart.max_mode);
     push_moxel_chart_text(xml, "maxSeries", chart.max_series);
     push_moxel_chart_text(xml, "maxSeriesPrc", 30);
     push_moxel_chart_literal(xml, "spaceMode", "Half");
