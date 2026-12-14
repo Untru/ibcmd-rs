@@ -7814,13 +7814,15 @@ fn form_dynamic_list_use_always_universe(
             }
         }
     } else {
-        if extension_export {
-            // An extension's own object-reference index omits unadopted fields
-            // of adopted main tables (and base common attributes), so it cannot
-            // prove an auto-list field unresolvable without false `~` markers.
+        let main_table = settings.main_table.as_deref()?;
+        if extension_export
+            && !FormObjectRefIndex::of(object_ref_index, object_refs)
+                .is_some_and(|index| index.inherited_tables.contains(main_table))
+        {
+            // A standalone extension omits unadopted base fields and cannot
+            // prove an automatic field unresolvable.
             return None;
         }
-        let main_table = settings.main_table.as_deref()?;
         let (kind, rest) = main_table.split_once('.')?;
         if rest.contains('.') {
             // A virtual-table main table on an auto list is unobserved.
@@ -17225,7 +17227,15 @@ fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
         item.auto_refresh_period
             .get_or_insert_with(|| "60".to_owned());
     }
-    if !keys.contains(TableBagKey::Period.key()) {
+    // Sparse folder lists can carry all root options alone. The full list
+    // record also stores both refresh settings and can omit the references.
+    let has_root_key = |key: TableRootBagKey| keys.contains(key.key().to_string().as_str());
+    let explicit_list = keys.contains(TableBagKey::AutoRefresh.key())
+        && keys.contains(TableBagKey::AutoRefreshPeriod.key())
+        && has_root_key(TableRootBagKey::RestoreCurrentRow)
+        && has_root_key(TableRootBagKey::ShowRoot)
+        && has_root_key(TableRootBagKey::AllowRootChoice);
+    if !explicit_list && !keys.contains(TableBagKey::Period.key()) {
         item.period.get_or_insert_with(|| FormTablePeriod {
             variant: "Custom",
             start_date: "0001-01-01T00:00:00".to_owned(),
@@ -17238,13 +17248,13 @@ fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
     if !keys.contains(TableBagKey::RestoreCurrentRow.key()) {
         item.restore_current_row.get_or_insert(false);
     }
-    if !keys.contains(TableBagKey::TopLevelParent.key()) {
+    if !explicit_list && !keys.contains(TableBagKey::TopLevelParent.key()) {
         item.top_level_parent_nil.get_or_insert(true);
     }
-    if !keys.contains(TableRootBagKey::ShowRoot.key().to_string().as_str()) {
+    if !has_root_key(TableRootBagKey::ShowRoot) {
         item.show_root.get_or_insert(true);
     }
-    if !keys.contains(TableRootBagKey::AllowRootChoice.key().to_string().as_str()) {
+    if !has_root_key(TableRootBagKey::AllowRootChoice) {
         item.allow_root_choice.get_or_insert(false);
     }
     if !keys.contains(TableBagKey::UpdateOnDataChange.key()) {

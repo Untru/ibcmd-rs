@@ -314,6 +314,7 @@ fn apply_file(
                 .push(property);
         }
     }
+    let mut applied = BTreeSet::new();
     let skip_base_form =
         properties.is_none() && options.format == TranslationSourceFormat::DesignerXml;
     let translated = rewrite_with_skip(
@@ -326,7 +327,7 @@ fn apply_file(
         |node, parent, output| {
             if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
                 for property in properties {
-                    if let Some(edits) = fields.remove(property.key.as_str()) {
+                    if let Some(edits) = fields.get(property.key.as_str()) {
                         update_pairs(
                             output,
                             |element| {
@@ -335,8 +336,9 @@ fn apply_file(
                             },
                             ("key", "value"),
                             options.source_language,
-                            &edits,
+                            edits,
                         )?;
+                        applied.insert(property.key.as_str());
                     }
                 }
             }
@@ -375,6 +377,7 @@ fn apply_file(
             Ok(())
         },
     )?;
+    fields.retain(|key, _| !applied.contains(key));
     write_file(file, &document, translated, &fields)
 }
 

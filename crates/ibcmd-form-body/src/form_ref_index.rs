@@ -9,10 +9,12 @@
 //! map it was built from; for any other map the readers walk the map as
 //! before.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub struct FormObjectRefIndex<'a> {
     source: &'a BTreeMap<String, String>,
+    /// Adopted tables whose base fields were loaded from the main configuration.
+    pub(crate) inherited_tables: BTreeSet<String>,
     references: HashSet<&'a str>,
     /// `<owner>.<kind>.<name>` references, `kind` and `name` without a dot,
     /// by owner, in the map's key order: `(kind, name, reference)`.
@@ -47,10 +49,16 @@ impl<'a> FormObjectRefIndex<'a> {
         }
         Self {
             source,
+            inherited_tables: BTreeSet::new(),
             references,
             children,
             common_attributes,
         }
+    }
+
+    pub fn with_inherited_tables(mut self, tables: BTreeSet<String>) -> Self {
+        self.inherited_tables = tables;
+        self
     }
 
     /// `index` when it was built from `object_refs` itself.

@@ -909,6 +909,13 @@ fn read_fields(
                     if matches!(property.tag, "format" | "editFormat") {
                         format_keys.insert(property.key.clone());
                     }
+                    // Language Tool keys list titles by attribute and field name, not position.
+                    if property.tag == "content"
+                        && property.key.split('.').nth(2) == Some("Field")
+                        && fields.get(&property.key) == Some(&slots)
+                    {
+                        continue;
+                    }
                     if fields.insert(property.key.clone(), slots).is_some() {
                         return Err(format!(
                             "multiple localized form members for {}",
