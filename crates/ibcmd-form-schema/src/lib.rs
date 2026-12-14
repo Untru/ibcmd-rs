@@ -9113,6 +9113,9 @@ impl FormTableSchema {
             // is written with `<TitleLocation>Left</TitleLocation>`.
             "2" => Some("Left"),
             "3" => Some("Top"),
+            // The table writer (format_table_head) stores Right as 4, matching
+            // EDT FormElementTitleLocation.Right. The table default remains 0.
+            "4" => Some("Right"),
             // Read off the platform, not interpolated: of the 4 543 traced
             // `Table` items of UT 11.5.27.75 exactly one holds `5` here, and
             // the platform writes `<TitleLocation>Bottom</TitleLocation>` on
@@ -10309,6 +10312,24 @@ mod table_tail_property_tests {
         fields[29] = "1"; // FooterHeight
         fields[40] = "0"; // Output
         fields
+    }
+
+    #[test]
+    fn table_title_location_reads_all_sides_and_keeps_the_table_default() {
+        for (raw, expected) in [
+            ("0", None),
+            ("1", Some("Auto")),
+            ("2", Some("Left")),
+            ("3", Some("Top")),
+            ("4", Some("Right")),
+            ("5", Some("Bottom")),
+            ("6", None),
+        ] {
+            let mut fields = table_fields(99);
+            fields[6] = raw;
+            let schema = FormTableSchema::from_raw_layout("55", "Table", &fields).unwrap();
+            assert_eq!(schema.title_location(&fields), expected, "code {raw}");
+        }
     }
 
     #[test]
