@@ -28,6 +28,7 @@ ERROR = {
     "1108-80317": "unsupported storage format 80317",
     "1109-80317": "unsupported storage format 80317",
     "1110-alias": "a choice parameter link names Items.Probe.CurrentData.EditorOwner",
+    "1110-group": "a choice parameter link names Items.Probe.CurrentData.EditorOwner",
     "1110-link": "a choice parameter link names Items.Rows.CurrentData.Owner",
     "1110-input": "<InputField> binds to Rows.RowsNumber",
     "1111-formatter": "com.e1c.g5.v8.dt.formatter.bsl.prefs: unknown EDT project control file",
@@ -134,7 +135,7 @@ def check_forms(check, build, platform):
                 paths = [(field.get("name"), field.findtext("{*}DataPath")) for field in fields]
                 if paths != [("RowsOwner", "Rows.Owner"), ("RowsOwnerItem", "Rows.Item")]:
                     raise RuntimeError("field name replaced a declared column")
-        if label in ("control-1110-member", "1110-alias"):
+        if label in ("control-1110-member", "1110-alias", "1110-group"):
             tree = check(label + "-export", export, blob)
             if tree:
                 form = ET.fromstring(tree[trials.FORM])
