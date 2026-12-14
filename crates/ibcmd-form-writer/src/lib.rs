@@ -1399,18 +1399,13 @@ impl NativeDataPaths<'_> {
         if table.is_empty() || editor.is_empty() || table.contains('.') || editor.contains('.') {
             return None;
         }
-        let mut pending = self.items.iter().collect::<Vec<_>>();
-        let mut found = None;
-        while let Some(item) = pending.pop() {
-            if item.name == table {
-                if found.is_some() || item.tag != FormTableSchema::XML_TAG {
-                    return None;
-                }
-                found = Some(item);
-            }
-            pending.extend(&item.child_items);
+        // The parser also retains each nested item in the flat list. Walking
+        // child_items again would count one table inside a group twice.
+        let mut tables = self.items.iter().filter(|item| item.name == table);
+        let table_item = tables.next()?;
+        if tables.next().is_some() || table_item.tag != FormTableSchema::XML_TAG {
+            return None;
         }
-        let table_item = found?;
         let mut matches = table_item
             .child_items
             .iter()
