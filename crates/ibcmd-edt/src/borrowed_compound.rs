@@ -219,6 +219,7 @@ impl Compound {
             _ => None,
         };
         let mut flags = BTreeSet::new();
+        let mut checked_predefined = false;
         for node in controls.children() {
             let Some(control) = field(node)? else {
                 continue;
@@ -235,7 +236,15 @@ impl Compound {
                     EdtError::new(format!("unsupported adopted {kind} control {field_name}"))
                 })?;
             let expected = if rule.extended { "Extended" } else { "Checked" };
-            if leaf_text(control)? != expected || !flags.insert(rule.designer) {
+            let state = leaf_text(control)?;
+            if kind == "Catalog" && field_name == "predefined" && state == "Checked" {
+                checked_predefined = true;
+            } else if state != expected {
+                return Err(EdtError::new(format!(
+                    "invalid adopted {kind} control {field_name}"
+                )));
+            }
+            if !flags.insert(rule.designer) {
                 return Err(EdtError::new(format!(
                     "invalid adopted {kind} control {field_name}"
                 )));
@@ -305,6 +314,12 @@ impl Compound {
             Forms::prepare(root, &format!("{directory}/{name}"), source, paths, version)?;
         let (staged, children) = Children::prepare(&staged, kind)?;
         let (staged, predefined) = Predefined::prepare(&staged, flags.contains("Predefined"))?;
+        if checked_predefined {
+            predefined.require_checked_items()?;
+            // Checked items carry their own ExtensionState, not an Extended
+            // property state on the owner.
+            flags.remove("Predefined");
+        }
         for (command, extended) in children.command_modules() {
             let path = format!("{directory}/{name}/Commands/{command}/CommandModule.bsl");
             if paths.contains(path.as_str()) != extended {

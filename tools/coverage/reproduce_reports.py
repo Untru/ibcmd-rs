@@ -96,6 +96,14 @@ def run(binary, label, command, source, *, base=None, previous=None):
         if label in guards:
             rejected = result.returncode == 2 and not outcome and guards[label] in log
             status = "rejected-control" if rejected else "unexpected"
+        if label == "1116-repeat" and previous and result.returncode == 2 and not outcome:
+            try:
+                errors = json.loads(log).get("errors", [])
+            except json.JSONDecodeError:
+                errors = []
+            if [e["code"] for e in errors] == ["no_changes"] and (root / "old.cfe").read_bytes() == previous:
+                status = "unchanged"
+                outcome = previous
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
     if root.exists():
         raise RuntimeError(f"scratch not removed: {root}")
@@ -104,7 +112,7 @@ def run(binary, label, command, source, *, base=None, previous=None):
     if status == "unexpected":
         row["detail"] = log[-700:]
     print(json.dumps(row, ensure_ascii=False), flush=True)
-    return status, outcome if status == "ok" else None
+    return status, outcome if status in ("ok", "unchanged") else None
 
 
 def main():
@@ -138,6 +146,15 @@ def main():
                       for e in xml.findall(".//{*}PropertyState")]
             if states != [(name, "Extended") for name in names]:
                 raise RuntimeError(f"{label}: unexpected property states {states}")
+    if edt["1120-predefined"]:
+        items = ET.fromstring(edt["1120-predefined"]["Catalogs/ProbeCatalog/Ext/Predefined.xml"])
+        if [x.text for x in items.findall(".//{*}ExtensionState")] != ["AdoptedCheck"] * 2:
+            raise RuntimeError("checked nested item states did not survive conversion")
+        owner = ET.fromstring(edt["1120-predefined"]["Catalogs/ProbeCatalog.xml"])
+        if any(p.text == "Predefined" for p in owner.findall(".//{*}PropertyState/{*}Property")):
+            raise RuntimeError("checked predefined data was incorrectly marked Extended")
+    if edt["1120-owned"] and edt["1120-owned"] != edt["control-1120-owned"]:
+        raise RuntimeError("owned attribute controls changed the local attribute")
     for generate in (trials.form_cases, trials.sources):
         for label, source in generate():
             blob = check(label, BOOT, source)
@@ -190,7 +207,7 @@ def main():
                         if initial[path] != final[path] or b"GeneratedType" not in final[path]:
                             raise RuntimeError("adopted register changed or lost its type IDs")
     print(json.dumps({"summary": counts}))
-    return int(any(key not in ("ok", "rejected-control") for key in counts))
+    return int(any(key not in ("ok", "rejected-control", "unchanged") for key in counts))
 
 
 if __name__ == "__main__":

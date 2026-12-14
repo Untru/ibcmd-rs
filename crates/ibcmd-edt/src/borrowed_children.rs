@@ -79,12 +79,19 @@ impl Children {
             let base = attribute(element, "extendedConfigurationObject");
             if belonging.is_none() && base.is_none() {
                 let owned = if let Some(controls) = controls {
-                    if kind != "Command" {
-                        return Err(EdtError::new(
-                            "controls without a binding on an owned child",
-                        ));
+                    match kind {
+                        "Command" => normalize_owned_command(frames, element, controls)?,
+                        "Attribute"
+                            if owner == "Document" && parent.name().raw() == "tabularSections" =>
+                        {
+                            normalize_owned_row_attribute(frames, element, controls)?
+                        }
+                        _ => {
+                            return Err(EdtError::new(
+                                "controls without a binding on an owned child",
+                            ));
+                        }
                     }
-                    normalize_owned_command(frames, element, controls)?
                 } else {
                     element.clone()
                 };
@@ -406,6 +413,41 @@ pub(super) fn check_binding_class(
         )));
     }
     Ok(())
+}
+
+// An extension-owned attribute inside an adopted row has no inherited
+// synonym or choice form. The ordinary codec owns both local properties.
+fn normalize_owned_row_attribute(
+    frames: &[&XmlElement],
+    element: &XmlElement,
+    controls: &XmlElement,
+) -> Result<XmlElement, EdtError> {
+    let mut ns = frames.to_vec();
+    ns.extend([element, controls]);
+    require_unqualified_element(frames, element)?;
+    require_unqualified_element(&ns, controls)?;
+    check_binding_class(&ns, controls, "BasicFeatureExtension")?;
+    let mut expected = BTreeSet::from(["synonym", "choiceForm"]);
+    for node in controls.children() {
+        let Some(flag) = field(node)? else { continue };
+        require_unqualified_element(&ns, flag)?;
+        if !expected.remove(flag.name().raw()) || leaf_text(flag)? != "Extended" {
+            return Err(EdtError::new(
+                "unsupported controls for an owned row attribute",
+            ));
+        }
+    }
+    if !expected.is_empty()
+        || !element
+            .children()
+            .iter()
+            .any(|node| matches!(node, XmlNode::Element(el) if el.name().raw() == "synonym"))
+    {
+        return Err(EdtError::new(
+            "incomplete controls for an owned row attribute",
+        ));
+    }
+    Ok(remove_child(element, "extension"))
 }
 
 fn normalize_owned_command(
