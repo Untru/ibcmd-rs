@@ -1,12 +1,16 @@
-//! Complete common resource descriptors and owner-bound scalar payloads.
+//! Complete common resource descriptors and owner-bound payloads.
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl};
 use ibcmd_compiler_families::compiler::families::{
     assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, verify_picture_source},
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
     ObjectXml,
+    bodies_flowchart::{
+        GraphicalLayout, is_graphical_schema_template, validate_graphical_template,
+    },
     bodies_rows::body_row_suffix,
     brace::parse_row_strict,
     common::{CommonPicture, Header, Template, validate_registry_identity},
@@ -15,7 +19,9 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    service_cache::{COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, ScalarTemplateKind},
+    service_cache::{
+        self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, ScalarTemplateKind,
+    },
 };
 use std::path::Path;
 
@@ -23,6 +29,10 @@ use std::path::Path;
 pub(super) enum Body {
     Picture,
     Template(ScalarTemplateKind),
+    Spreadsheet,
+    CompositionSchema,
+    GraphicalSchema(GraphicalLayout),
+    DescriptorOnly,
 }
 
 /// Require complete AST identity via the typed descriptor's inverse writer.
@@ -64,10 +74,23 @@ pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result
                 template.to_common_brace() == tree,
                 "common template has an unrepresented descriptor field"
             );
-            let body = ScalarTemplateKind::from_native_code(template.template_type).context(
-                "initial common template body/service generation for this kind is not implemented",
-            )?;
-            (template.header, Body::Template(body))
+            let body = if mxl::SpreadsheetTemplate::matches_native_code(template.template_type) {
+                Body::Spreadsheet
+            } else if dcs_frame::CompositionSchemaTemplate::matches_native_code(
+                template.template_type,
+            ) {
+                Body::CompositionSchema
+            } else if is_graphical_schema_template(element) {
+                Body::GraphicalSchema(GraphicalLayout::for_target(context))
+            } else if protocol::DescriptorOnlyTemplate::matches_native_code(template.template_type)
+            {
+                Body::DescriptorOnly
+            } else {
+                Body::Template(ScalarTemplateKind::from_native_code(template.template_type).context(
+                    "initial common template body/service generation for this kind is not implemented",
+                )?)
+            };
+            (template.header, body)
         }
         _ => bail!("not an admitted common resource"),
     };
@@ -92,6 +115,28 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
             );
             verify_picture_source(blob)?;
         }
+        Body::DescriptorOnly => bail!("this template type is supported only without a body"),
+        Body::GraphicalSchema(layout) => {
+            ensure!(
+                kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
+                "graphical schema has an undeclared body suffix"
+            );
+            validate_graphical_template(&inflate_complete_row(blob)?, layout)?;
+        }
+        Body::CompositionSchema => {
+            ensure!(
+                kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
+                "data composition schema has an undeclared body suffix"
+            );
+            dcs_frame::verify_publication(&inflate_complete_row(blob)?)?;
+        }
+        Body::Spreadsheet => {
+            ensure!(
+                kind == COMMON_TEMPLATE_KIND && Some(suffix) == body_row_suffix(kind),
+                "spreadsheet row has an undeclared body suffix"
+            );
+            mxl::verify_publication(inflate_complete_row(blob)?)?;
+        }
         Body::Template(template) => {
             ensure!(
                 Some(suffix) == body_row_suffix(kind),
@@ -108,4 +153,336 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_restructure::names::deflate;
+
+    #[test]
+    fn graphical_publication_rejects_newer_color_and_font_storage_on_83() {
+        use ibcmd_metadata_model::metadata_model::{
+            brace::serialize_row, common::up_convert_primitives_8_5_1,
+        };
+        let plain = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/raw/",
+            "ШаблонЭлементаДекорация.scheme.txt"
+        ));
+        let mut converted = parse_row_strict(plain.as_bytes()).unwrap();
+        up_convert_primitives_8_5_1(&mut converted);
+        let modern = deflate(&serialize_row(&converted)).unwrap();
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND).unwrap();
+        use super::super::BootstrapProfile;
+        let verify = |target: BootstrapProfile, blob: &[u8]| {
+            let context = target.context(80327).unwrap();
+            let body = Body::GraphicalSchema(GraphicalLayout::for_target(&context));
+            validate(COMMON_TEMPLATE_KIND, body, suffix, blob)
+        };
+        assert!(verify(BootstrapProfile::Platform83, &modern).is_err());
+        verify(BootstrapProfile::Platform85, &modern).unwrap();
+        verify(
+            BootstrapProfile::Platform85,
+            &deflate(plain.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn graphical_publication_validates_only_the_declared_compressed_body() {
+        let plain = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/raw/",
+            "ШаблонЭлементаДекорация.scheme.txt"
+        ));
+        let blob = deflate(plain.as_bytes()).unwrap();
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND).unwrap();
+        let verify = |raw: &[u8]| {
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::GraphicalSchema(GraphicalLayout::Legacy),
+                suffix,
+                raw,
+            )
+        };
+        verify(&blob).unwrap();
+        assert!(
+            validate(
+                COMMON_PICTURE_KIND,
+                Body::GraphicalSchema(GraphicalLayout::Legacy),
+                suffix,
+                &blob
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::GraphicalSchema(GraphicalLayout::Legacy),
+                "1",
+                &blob
+            )
+            .is_err()
+        );
+        for bytes in [&blob, &deflate(b"").unwrap()] {
+            assert!(validate(COMMON_TEMPLATE_KIND, Body::DescriptorOnly, suffix, bytes).is_err());
+        }
+        assert!(verify(&blob[..blob.len() - 1]).is_err());
+        assert!(verify(&[blob.as_slice(), blob.as_slice()].concat()).is_err());
+        let flat = plain.replace(['\r', '\n'], "");
+        verify(&deflate(flat.as_bytes()).unwrap()).unwrap();
+        for (before, after) in [
+            ("{5,", "{6,"),
+            ("{{1,", "{{0,"),
+            ("20,20,3,6,", "20,20,3,7,"),
+            (r#"7,{"N",10}"#, r#"6,{"N",10}"#),
+            (r#"7,{"N",10}"#, r#"7,{"S","10"}"#),
+            (r#"7,{"N",10}"#, r#"30,{"N",10}"#),
+            ("},1,0,{{4,", "},2,0,{{4,"),
+            ("},1,0,{{4,", "},1,3,{{4,"),
+            ("{{4,0,", "{{4,-1,"),
+            (r#""Декорация",0}"#, r#""..",0}"#),
+            (r#"{1,1,{"ru""#, r#"{1,2,{"ru""#),
+            ("{3,4,{0}}", "{4,4,{0},4}"),
+            ("{-22}", "{-23}"),
+            ("{7,3,0,1,100}", "{7,3,0,1,99}"),
+            ("1,1,1,0,0,0,0,0}", "1,1,1,0,0,0,0,1}"),
+            ("-1,-1,1,0,", "-1,-1,0,0,"),
+            (",0,11,0,0}", ",0,11,0,1}"),
+            (",0,11,0,0}", ",1,11,0,0}"),
+            ("Декорация", "bad\0title"),
+            ("Декорация", "bad\u{fffe}title"),
+            ("}}},1}", "}}},0}"),
+            ("}}},1}", "}}},1}x"),
+            ("{0}", "{{{{{{{{0}}}}}}}}"),
+            ("{5,", "{5,,"),
+        ] {
+            let broken = flat.replacen(before, after, 1);
+            assert_ne!(broken, flat);
+            assert!(
+                verify(&deflate(broken.as_bytes()).unwrap()).is_err(),
+                "{after}"
+            );
+        }
+        let (head, tail) = flat.split_once("},1,0,{{4,").unwrap();
+        let tail = tail.strip_suffix(",1}").unwrap();
+        let pair = |second: &str| format!("{head}}},2,0,{{{{4,{tail},0,{{{{4,{second},2}}");
+        let another = tail.replace("Декорация", "Another");
+        let renumber = |tail: &str| tail.replacen("0,{1,", "1,{1,", 1);
+        verify(&deflate(pair(&renumber(&another)).as_bytes()).unwrap()).unwrap();
+        for second in [another, renumber(tail)] {
+            assert!(verify(&deflate(pair(&second).as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn composition_publication_checks_every_document_and_exact_deflate() {
+        let plain = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/native-evidence/8.3.27.2214/dcs-core/raw/",
+            "f4db0f6c-34f4-4449-995d-6265516e5fa8.0.bin"
+        ));
+        let compressed = deflate(plain).unwrap();
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND).unwrap();
+        let verify =
+            |raw: &[u8]| validate(COMMON_TEMPLATE_KIND, Body::CompositionSchema, suffix, raw);
+        verify(&compressed).unwrap();
+        assert!(
+            validate(
+                COMMON_PICTURE_KIND,
+                Body::CompositionSchema,
+                suffix,
+                &compressed
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::CompositionSchema,
+                "other",
+                &compressed
+            )
+            .is_err()
+        );
+        assert!(verify(&[compressed.as_slice(), b"\0"].concat()).is_err());
+        assert!(verify(&compressed[..compressed.len() - 1]).is_err());
+        let refuse = |buf: &[u8]| assert!(verify(&deflate(buf).unwrap()).is_err());
+        for pos in [0, 4, 8, 16, 24] {
+            let mut changed = *plain;
+            changed[pos] ^= 1;
+            refuse(&changed);
+        }
+        let frames = dcs_frame::read_native_dcs_ranges(plain).unwrap();
+        for range in &frames {
+            let mut changed = *plain;
+            changed[range.start] = b' ';
+            refuse(&changed);
+        }
+        refuse(&plain[frames[0].clone()]);
+        refuse(&plain[..frames[2].start]);
+        refuse(&[plain.as_slice(), b"<another/>"].concat());
+        let xml = std::str::from_utf8(&plain[frames[0].start..]).unwrap();
+        for (original, other) in [
+            ("settingsVariant", "settingsVarianX"),
+            ("Settings", "Settingx"),
+            ("/settings\"", "/sEttings\""),
+            ("SchemaFile", "SchemaList"),
+        ] {
+            let altered = xml.replace(original, other);
+            assert_ne!(xml, altered);
+            let raw = [&plain[..frames[0].start], altered.as_bytes()].concat();
+            refuse(&raw);
+        }
+    }
+
+    #[test]
+    fn spreadsheet_publication_requires_the_legacy_envelope_and_layout_together() {
+        let header = b"MOXCEL\0\x08\0\x01\0\x06\0";
+        let text = concat!(
+            r#"{8,1,6,{"en","en",0,1,"en","English","English"},{1,0},{0},0,"#,
+            "{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},1,2,0,",
+            "{2,0,00000000-0000-0000-0000-000000000000,0},1,0,0,5,0,0,0,0,0,",
+            r#"{0},{0},{0},{0},"",{{0,1,6,{"N",1000}}},"#,
+            "{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000},",
+            r#"0,0,0,0,0,0,0,1,0,1,0,1,{6,0,0,100,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1},"#,
+            r#"0,0,0,2,{3,3,{-1}},{3,3,{-3}},0,0,0,"",0,"#,
+            r#"{2,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,"",0,0,0,0,0,0},{0},0}"#
+        );
+        let verify = |head: &[u8], value: &str| {
+            let bytes = [head, b"\xef\xbb\xbf", value.as_bytes()].concat();
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::Spreadsheet,
+                "0",
+                &deflate(&bytes).unwrap(),
+            )
+        };
+        verify(header, text).unwrap();
+        assert!(verify(mxl::SpreadsheetTemplate::HEADER, text).is_err());
+        for (before, after) in [
+            ("{8,1,6,", "{8,1,12,"),
+            (r#""English"}"#, r#""English",0}"#),
+            ("{2,0,0,100,", "{3,0,0,100,"),
+            ("{0},0}", "{0},0,0,0,1,0,0,0}"),
+            ("{0},0}", "{0}}"),
+        ] {
+            let broken = text.replacen(before, after, 1);
+            assert_ne!(broken, text);
+            assert!(verify(header, &broken).is_err(), "{before}");
+        }
+    }
+
+    #[test]
+    fn spreadsheet_publication_rejects_foreign_or_incomplete_rows() {
+        let plain = [
+            mxl::SpreadsheetTemplate::HEADER,
+            b"\xef\xbb\xbf",
+            br#"{8,1,12,{"en","en",0,1,"en","English","English",0},0,0,1,0,0,0}"#,
+        ]
+        .concat();
+        assert!(mxl::verify_publication(plain).is_err());
+        // Synthetic one-row sheet with two cells, a column set and two palette entries.
+        let plain = [
+            mxl::SpreadsheetTemplate::HEADER, b"\xef\xbb\xbf",
+            concat!(
+               r#"{8,1,12,{"en","en",0,1,"en","English","English",0},{128,72},{0},0,"#,
+               "{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},0,2,1,0,0,2,0,",
+               r#"{16,0,{1,1,{"en","Hello"}},0},2,{16,0,{1,1,{"","Name"}},0},"#,
+               "{3,0,00000000-0000-0000-0000-000000000000,0},0,0,0,0,0,0,0,0,0,",
+               r#"{0},{0},{0},{0},"",{{0,0}},{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000},"#,
+               r#"0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,2,{3,3,{-1}},{3,3,{-3}},0,0,0,"",0,"#,
+               r#"{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,"",0,0,0,0,0,0,0},{0},0,0,0,1,0,0,0}"#
+            ).as_bytes(),
+        ].concat();
+        let blob = deflate(&plain).unwrap();
+        let validate_sheet =
+            |body: &[u8]| validate(COMMON_TEMPLATE_KIND, Body::Spreadsheet, "0", body);
+        validate_sheet(&blob).unwrap();
+        assert!(validate(COMMON_PICTURE_KIND, Body::Spreadsheet, "0", &blob).is_err());
+        assert!(validate(COMMON_TEMPLATE_KIND, Body::Spreadsheet, "1", &blob).is_err());
+        let mut trailing = blob.clone();
+        trailing.push(0);
+        assert!(validate_sheet(&trailing).is_err());
+        assert!(validate_sheet(&blob[..blob.len() - 1]).is_err());
+        let text = String::from_utf8(plain).unwrap();
+        let columns = "{3,0,00000000-0000-0000-0000-000000000000,0},0,0,0";
+        let cell = r#"{16,0,{1,1,{"en","Hello"}},0}"#;
+        let mut accepted = Vec::new();
+        for (key, from, to) in [
+            (
+                "row format",
+                ",0,2,1,0,0,2,0,",
+                ",0,2,1,0,18446744073709551615,2,0,",
+            ),
+            (
+                "column format",
+                columns,
+                "{3,18446744073709551615,00000000-0000-0000-0000-000000000000,0},0,0,0",
+            ),
+            ("printer type", "{{0,0}}", r#"{{0,1,14,{"N",1}}}"#),
+            ("margin type", "{{0,0}}", r#"{{0,1,6,{"S","0"}}}"#),
+            ("duplex type", "{{0,0}}", r#"{{0,1,19,{"N",3}}}"#),
+            ("printer count", "{{0,0}}", "{{0,1}}"),
+            (
+                "printer duplicate",
+                "{{0,0}}",
+                r#"{{0,2,6,{"N",1000},6,{"N",600}}}"#,
+            ),
+            ("printer outer", "{{0,0}}", "{{0,0},1}"),
+            ("UUID", columns, "{3,0,garbage,0},0,0,0"),
+            (
+                "default set",
+                columns,
+                "{3,0,11111111-1111-1111-1111-111111111111,0},0,0,0",
+            ),
+            (
+                "columns index",
+                columns,
+                "{3,0,00000000-0000-0000-0000-000000000000,0},0,0,1,0,0",
+            ),
+            (
+                "extra set",
+                columns,
+                "{3,0,00000000-0000-0000-0000-000000000000,0},0,1,{3,0,00000000-0000-0000-0000-000000000000,0},0",
+            ),
+            ("mask", cell, "{128,0}"),
+            ("missing text", cell, "{16,0}"),
+            ("text count", cell, r#"{16,0,{1,2,{"en","Hello"}},0}"#),
+            ("extra member", cell, r#"{16,0,{1,1,{"en","Hello"}},0,0}"#),
+        ] {
+            let broken = text.replacen(from, to, 1);
+            assert_ne!(broken, text);
+            if validate_sheet(&deflate(broken.as_bytes()).unwrap()).is_ok() {
+                accepted.push(key);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+        let valid=text.replace(columns, "{3,0,00000000-0000-0000-0000-000000000000,0},0,1,{3,0,11111111-1111-1111-1111-111111111111,0},1,0,0")
+               .replace("{{0,0}}",r#"{{0,1,6,{"N",1000}}}"#);
+        validate_sheet(&deflate(valid.as_bytes()).unwrap()).unwrap();
+        let named = text.replace(
+            "{{0,0}}",
+            r#"{{0,4,0,{"S","A4"},14,{"S","name, ""quoted"""},16,{"N",80.5},19,{"N",4}}}"#,
+        );
+        validate_sheet(&deflate(named.as_bytes()).unwrap()).unwrap();
+        for (from, to) in [
+            (r#"{0},{0},{0},{0},"""#, r#"{0},{0},{0},{1},"""#),
+            ("{0},0,0,0,1,0,0,0}", "{1},0,0,0,1,0,0,0}"),
+            ("MOXCEL", "FOXCEL"),
+            ("\u{feff}", ""),
+            ("{8,1,12,", "{8,1,9,"),
+            ("0,1,\"en\"", "0,2,\"en\""),
+            ("1,0,0,0}", "1,0,0,1}"),
+            ("0}", "0}junk"),
+        ] {
+            let broken = text.replace(from, to);
+            assert_ne!(broken, text);
+            assert!(
+                validate_sheet(&deflate(broken.as_bytes()).unwrap()).is_err(),
+                "{to}"
+            );
+        }
+    }
 }

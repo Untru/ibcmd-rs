@@ -35,6 +35,7 @@ const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_
 /// Older stored SQL manifests observed during extension dependency scans.
 const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
+const CONFIGINFO_IDENTITY_MARKER: &str = "2";
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
 const MAX_EXTENSION_ZIPPED_INFO_BYTES: usize = 4_000;
 const MAX_AGGREGATE_LOGICAL_NAME_UNITS: usize = 16 * 1024 * 1024;
@@ -386,7 +387,7 @@ fn write_manifest(
     .expect("writing to String cannot fail");
     write!(
         text,
-        "\r\n{{2,{},{}}},\r\n{{{}",
+        "\r\n{{{CONFIGINFO_IDENTITY_MARKER},{},{}}},\r\n{{{}",
         identity.configuration_id.hyphenated(),
         encode_base64(&identity.descriptor),
         entries.len()
@@ -409,12 +410,7 @@ fn write_manifest(
 pub fn validate_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(
-        bytes,
-        validate_readable_storage_format,
-        true,
-        &mut || Ok(()),
-    )
+    validate_manifest(bytes, ManifestUse::Stage, &mut || Ok(()))
 }
 
 /// Complete read-only Source manifest admission. The bounded stage and
@@ -423,54 +419,39 @@ pub fn validate_source_configinfo_manifest(
     bytes: &[u8],
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(bytes, validate_readable_storage_format, false, check)
+    validate_manifest(bytes, ManifestUse::Source, check)
 }
 
 /// Read a persisted CAS graph without admitting its format for staging, activation or CFE generation.
 pub fn validate_read_only_sql_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(
-        bytes,
-        |storage_format| {
-            if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) {
-                Ok(())
-            } else {
-                validate_readable_storage_format(storage_format)
-            }
-        },
-        true,
-        &mut || Ok(()),
-    )
+    validate_manifest(bytes, ManifestUse::ReadOnlySql, &mut || Ok(()))
 }
 
 /// Validates a standalone CFE's manifest, including evidenced older container
 /// formats. SQL staging and activation retain their existing format gate.
-/// All structural, identity, mapping and digest-width checks remain shared.
+/// Only a standalone container may omit the empty descriptor field entirely.
 #[doc(hidden)]
 pub fn validate_container_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(
-        bytes,
-        |storage_format| {
-            if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) {
-                Ok(())
-            } else {
-                validate_readable_storage_format(storage_format)
-            }
-        },
-        true,
-        &mut || Ok(()),
-    )
+    validate_manifest(bytes, ManifestUse::Container, &mut || Ok(()))
 }
 
-fn validate_manifest_with_format_gate(
+enum ManifestUse {
+    Stage,
+    Source,
+    ReadOnlySql,
+    Container,
+}
+
+fn validate_manifest(
     bytes: &[u8],
-    validate_format: impl FnOnce(u32) -> Result<(), ExtensionStageError>,
-    bounded: bool,
+    usage: ManifestUse,
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    let bounded = !matches!(usage, ManifestUse::Source);
     check().map_err(ExtensionStageError::Io)?;
     if bounded && bytes.len() > MAX_CONFIGINFO_BYTES {
         return Err(ExtensionStageError::LimitExceeded(format!(
@@ -550,18 +531,35 @@ fn validate_manifest_with_format_gate(
     let storage_format = format[0].trim().parse::<u32>().map_err(|_| {
         ExtensionStageError::InvalidConfigInfo("storage format is not an integer".to_owned())
     })?;
-    validate_format(storage_format)?;
+    match usage {
+        ManifestUse::ReadOnlySql
+            if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) => {}
+        ManifestUse::Container
+            if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) => {}
+        _ => validate_readable_storage_format(storage_format)?,
+    }
 
     let identity = split_braced_fields(records[1], check)?;
-    if identity.len() != 3 || identity[0].trim() != "2" {
-        return Err(ExtensionStageError::InvalidConfigInfo(
-            "invalid configuration identity record".to_owned(),
-        ));
-    }
-    let configuration_id = Uuid::parse_str(identity[1].trim()).map_err(|error| {
+    let (configuration, descriptor_text) = match identity.as_slice() {
+        [marker, id, descriptor] if marker.trim() == CONFIGINFO_IDENTITY_MARKER => {
+            (*id, *descriptor)
+        }
+        [marker, id]
+            if marker.trim() == CONFIGINFO_IDENTITY_MARKER
+                && matches!(usage, ManifestUse::Container) =>
+        {
+            (*id, "")
+        }
+        _ => {
+            return Err(ExtensionStageError::InvalidConfigInfo(
+                "invalid configuration identity record".to_owned(),
+            ));
+        }
+    };
+    let configuration_id = Uuid::parse_str(configuration.trim()).map_err(|error| {
         ExtensionStageError::InvalidConfigInfo(format!("invalid configuration UUID: {error}"))
     })?;
-    let descriptor_encoded_len = identity[2]
+    let descriptor_encoded_len = descriptor_text
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .count();
@@ -571,7 +569,7 @@ fn validate_manifest_with_format_gate(
             "configinfo descriptor base64 has {descriptor_encoded_len} characters; maximum is {maximum_descriptor_base64}"
         )));
     }
-    let descriptor = decode_manifest_base64(identity[2], bounded, check)?.ok_or_else(|| {
+    let descriptor = decode_manifest_base64(descriptor_text, bounded, check)?.ok_or_else(|| {
         ExtensionStageError::InvalidConfigInfo("identity descriptor is not base64".to_owned())
     })?;
     if bounded {
@@ -1535,6 +1533,47 @@ mod tests {
             generate_configinfo_manifest(&parsed.identity, &content_rows()).unwrap(),
             plain
         );
+    }
+
+    #[test]
+    fn only_a_standalone_cfe_accepts_a_missing_descriptor_field() {
+        let identity = ConfigInfoIdentity {
+            storage_format: 80_324,
+            descriptor: Vec::new(),
+            ..identity()
+        };
+        let text = String::from_utf8(
+            generate_container_configinfo_manifest(&identity, &content_rows()).unwrap(),
+        )
+        .unwrap();
+        let full = format!("{{2,{},}}", identity.configuration_id);
+        let short = format!("{{2,{}}}", identity.configuration_id);
+        let compact = text.replacen(&full, &short, 1);
+        assert_ne!(compact, text);
+        let expected = validate_configinfo_manifest(text.as_bytes()).unwrap();
+        assert_eq!(
+            validate_container_configinfo_manifest(compact.as_bytes()).unwrap(),
+            expected
+        );
+        assert!(validate_configinfo_manifest(compact.as_bytes()).is_err());
+        assert!(validate_read_only_sql_configinfo_manifest(compact.as_bytes()).is_err());
+        assert!(validate_source_configinfo_manifest(compact.as_bytes(), &mut || Ok(())).is_err());
+
+        for invalid in [
+            "{2}".to_owned(),
+            "{2,}".to_owned(),
+            "{2,not-a-uuid}".to_owned(),
+            format!("{{3,{}}}", identity.configuration_id),
+            format!("{{2,{},!}}", identity.configuration_id),
+            format!("{{2,{},,}}", identity.configuration_id),
+            format!("{{2,{}}}", Uuid::nil()),
+        ] {
+            let malformed = compact.replacen(&short, &invalid, 1);
+            assert!(validate_container_configinfo_manifest(malformed.as_bytes()).is_err());
+        }
+        let bad_digest =
+            compact.replacen(&encode_base64(&expected.entries[0].packed_sha1), "AAAA", 1);
+        assert!(validate_container_configinfo_manifest(bad_digest.as_bytes()).is_err());
     }
 
     #[test]

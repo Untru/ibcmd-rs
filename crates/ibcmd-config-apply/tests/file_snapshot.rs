@@ -1881,3 +1881,139 @@ fn check_existing_file_help_index(case: FileHelpIndexCase) {
     assert!(repeat.nothing_to_apply);
     assert_eq!(fs::read(&file).unwrap(), before_repeat);
 }
+
+#[test]
+fn a_complete_identical_stage_reuses_its_generation_and_promotes_only_stage_headers() {
+    let scratch = staged_tiny();
+    let profile = Some(BootstrapProfile::Platform85);
+    ibcmd_config_apply::file_apply::apply(&scratch.0, profile).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut stage = db.config_rows("CONFIG").unwrap();
+    let params_before = db.config_rows("PARAMS").unwrap();
+    let files_before = db.config_rows("FILES").unwrap();
+    drop(db);
+    let stamp = Timestamp::new(2026, 12, 3, 12, 0, 0).unwrap();
+    for row in &mut stage {
+        row.creation = stamp;
+        row.modified = stamp;
+    }
+    let expected = stage.clone();
+    let deleted = ibcmd_module_blob::deleted_row(&[]).unwrap();
+    stage.push(ConfigRow {
+        file_name: "deleted".into(),
+        part_no: 0,
+        creation: stamp,
+        modified: stamp,
+        attributes: 0,
+        data_size: deleted.len() as u64,
+        binary: deleted,
+    });
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    let result = ibcmd_config_apply::file_apply::apply(&scratch.0, profile).unwrap();
+    assert!(!result.nothing_to_apply);
+    let mut after = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(after.config_rows("CONFIG").unwrap(), expected);
+    assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert_eq!(params_before, after.config_rows("PARAMS").unwrap());
+    let after_files = after.config_rows("FILES").unwrap();
+    assert!(
+        files_before
+            .iter()
+            .filter(|row| !row.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .all(|row| after_files.contains(row))
+    );
+    assert_ne!(files_before, after_files);
+    drop(after);
+    let settled = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    assert!(
+        ibcmd_config_apply::file_apply::apply(&scratch.0, profile)
+            .unwrap()
+            .nothing_to_apply
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), settled);
+}
+
+#[test]
+fn identical_reimport_refuses_incomplete_or_mutated_active_preimages() {
+    let scratch = staged_tiny();
+    let run = || ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE));
+    run().unwrap();
+    let mut stage = FileDb::open(&scratch.0)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let mut deleted = stage.first().unwrap().clone();
+    deleted.file_name = "deleted".into();
+    deleted.part_no = 0;
+    deleted.attributes = 0;
+    deleted.binary = ibcmd_module_blob::deleted_row(&[]).unwrap();
+    deleted.data_size = deleted.binary.len() as u64;
+    stage.push(deleted);
+    let target = stage
+        .iter()
+        .position(|r| r.file_name.ends_with(".0"))
+        .unwrap();
+    let name = stage[target].file_name.clone();
+    for edit in [
+        "missing",
+        "extra",
+        "payload",
+        "case",
+        "attributes",
+        "absent-list",
+        "nonempty-list",
+        "invalid-list",
+    ] {
+        let mut rows = stage.clone();
+        match edit {
+            "missing" => {
+                rows.remove(target);
+            }
+            "extra" => {
+                let mut extra = rows[target].clone();
+                extra.file_name = "2521fb31-b28b-4960-8754-5db238fdb312.0".into();
+                rows.push(extra);
+            }
+            "payload" => {
+                rows[target].binary[0] ^= 1;
+            }
+            "case" => {
+                rows[target].file_name = name.to_ascii_uppercase();
+                assert_ne!(name, rows[target].file_name);
+            }
+            "attributes" => {
+                rows[target].attributes ^= 1;
+            }
+            "absent-list" => {
+                rows.pop();
+            }
+            "nonempty-list" | "invalid-list" => {
+                let marker = rows.last_mut().unwrap();
+                marker.binary = if edit == "nonempty-list" {
+                    ibcmd_module_blob::deleted_row(std::slice::from_ref(&name)).unwrap()
+                } else {
+                    vec![0x11]
+                };
+                marker.data_size = marker.binary.len() as u64;
+            }
+            _ => unreachable!(),
+        }
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &rows)
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        fs::write(&backup, b"prior backup").unwrap();
+        assert!(run().is_err(), "{edit}");
+        assert_eq!(
+            fs::read(scratch.0.join("1Cv8.1CD")).unwrap(),
+            before,
+            "{edit}"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), b"prior backup", "{edit}");
+    }
+}

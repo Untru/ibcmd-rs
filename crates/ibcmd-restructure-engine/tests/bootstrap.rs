@@ -14,12 +14,16 @@ use uuid::Uuid;
 mod accumulation_register_source;
 #[path = "bootstrap/accumulation_registers.rs"]
 mod accumulation_registers;
+#[path = "bootstrap/additional_indexes.rs"]
+mod additional_indexes;
 #[path = "bootstrap/commands.rs"]
 mod commands;
 #[path = "../../../tests/support/common_attribute_source.rs"]
 mod common_attribute_source;
 #[path = "bootstrap/common_attributes.rs"]
 mod common_attributes;
+#[path = "bootstrap/common_forms.rs"]
+mod common_forms;
 #[path = "bootstrap/constants.rs"]
 mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
@@ -44,10 +48,18 @@ mod initial_enums;
 mod initial_resources;
 #[path = "../../../tests/common/initial_subsystems.rs"]
 mod initial_subsystems;
+#[path = "bootstrap/nonpersistent.rs"]
+mod nonpersistent;
+#[path = "bootstrap/owned_forms.rs"]
+mod owned_forms;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
+#[path = "bootstrap/roles.rs"]
+mod roles;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
+#[path = "bootstrap/subscriptions.rs"]
+mod subscriptions;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
 
@@ -209,18 +221,27 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    styles: bool,
     static_registry: bool,
     enums: bool,
     resources: bool,
     constants: bool,
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
+    register_command: bool,
+    register_option: bool,
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
     external_sources: usize,
     compatibility_override: Option<&'static str>,
     subsystems: bool,
+    common_form_descriptors: bool,
+    roles: bool,
+    subscription: Option<(&'static str, &'static str)>,
+    owned_forms: Option<bool>,
+    plain_owners: bool,
+    explained_tables: bool,
 }
 
 fn source_with_additions(
@@ -345,6 +366,11 @@ fn source_with_additions(
                 native.clone()
             };
             let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            if additions.explained_tables {
+                xml = String::from_utf8(xml).unwrap().replace("<Explanation/>",
+                    &format!("<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>{kind}</v8:content></v8:item></Explanation>")
+                ).into_bytes();
+            }
             if let Some(members) = members {
                 let base = match (kind, name) {
                     ("Catalogs", "CovTemplate") => 1000u128,
@@ -369,11 +395,42 @@ fn source_with_additions(
                     members.line_length,
                     members.full_types,
                 ));
+                if let Some(include_help) = additions.owned_forms {
+                    let (owner, form_id) = match kind {
+                        "Catalogs" => ("Catalog", 900000),
+                        "Documents" => ("Document", 900001),
+                        _ => unreachable!(),
+                    };
+                    children.push_str("<Form>OwnedManaged</Form>");
+                    let template = fixtures.join("../1c-fixtures/coverage/8.3.27.2214/corpus-legacy-object-bindings46/native/Catalogs/CovOwnedBindingCatalog/Forms/DeepForm.xml");
+                    let form_xml = std::fs::read_to_string(template)
+                        .unwrap()
+                        .replace(
+                            "9ddd2767-f818-5c73-bca4-12267863e410",
+                            &Uuid::from_u128(form_id).to_string(),
+                        )
+                        .replace("DeepForm", "OwnedManaged")
+                        .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                        .replace(
+                            "<IncludeHelpInContents>false",
+                            &format!("<IncludeHelpInContents>{include_help}"),
+                        );
+                    files.push((
+                        source.join(format!("{kind}/{name}/Forms/OwnedManaged.xml")),
+                        Arc::new(form_xml.into_bytes()),
+                    ));
+                    xml = String::from_utf8(xml).unwrap().replace("<DefaultListForm/>",
+                        &format!("<DefaultListForm>{owner}.{name}.Form.OwnedManaged</DefaultListForm>")).into_bytes();
+                }
                 xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
                     .into_bytes();
             }
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
+    }
+    if additions.styles {
+        styles::extend_styles(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
     }
     let owners = if additions.static_registry {
         let result = static_registry_source::append(
@@ -397,6 +454,17 @@ fn source_with_additions(
             &mut files,
         );
         files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.plain_owners && additions.enums {
+        let (_, body) = files
+            .iter_mut()
+            .find(|(path, _)| path.ends_with("Enums/GeneratedValues.xml"))
+            .unwrap();
+        let old = Uuid::from_u128(initial_enums::OWNER_IDS[1]).to_string();
+        let xml = String::from_utf8((**body).clone())
+            .unwrap()
+            .replace(&old, "00000006-0000-0000-0000-00000000a001");
+        *body = Arc::new(xml.into_bytes());
     }
     if additions.resources {
         initial_resources::append(
@@ -440,6 +508,36 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.register_command {
+        // Restore the complete public register. The existing Types control
+        // deliberately omits its command to measure the field layout alone.
+        let version = if profile == BootstrapProfile::Platform85 {
+            "8.5.1.1529"
+        } else {
+            "8.3.27.2214"
+        };
+        let relative = "InformationRegisters/CovNetworkOptions.xml";
+        let full = fixtures
+            .join("../1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native")
+            .join(relative);
+        let (_, bytes) = files
+            .iter_mut()
+            .find(|(path, _)| path.ends_with(relative))
+            .unwrap();
+        *bytes = Arc::new(std::fs::read(full).unwrap());
+    }
+    if additions.register_option {
+        information_registers::append_option(
+            profile,
+            &source,
+            &fixtures,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if let Some(case) = additions.accumulation_registers {
         accumulation_register_source::append(
             &source,
@@ -463,6 +561,10 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.common_form_descriptors {
+        common_forms::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if let Some(mode) = additions.common_attributes {
         common_attribute_source::append(
             &source,
@@ -484,6 +586,10 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.plain_owners {
+        nonpersistent::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if additions.subsystems {
         initial_subsystems::append(
             &fixtures,
@@ -493,6 +599,14 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(sources) = additions.subscription {
+        subscriptions::append(profile, &source, sources, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.roles {
+        roles::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -515,6 +629,17 @@ fn source_with_additions(
             .unwrap();
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
+        } else if entry.kind == "Form" {
+            let body =
+                format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
+            let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+                body.as_bytes(),
+                (entry.kind == "Form")
+                    .then_some(b"Procedure BootstrapProbe()\nEndProcedure\n".as_slice()),
+                None,
+            )
+            .unwrap();
+            staged_rows.insert(format!("{}.0", entry.uuid), packed.blob);
         }
     }
     if additions.commands == Some(commands::Case::Compact) {
@@ -2935,3 +3060,6 @@ fn initial_generated_type_identity_cannot_alias_metadata() {
         .insert(id, deflate(changed.as_bytes()).unwrap());
     assert!(plan(&input, &options()).is_err());
 }
+
+#[path = "bootstrap/styles.rs"]
+mod styles;

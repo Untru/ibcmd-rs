@@ -42,6 +42,7 @@ pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
 pub const CLASS_ORDER: &[&str] = &[
     "ExchangePlan",
     "Constant",
+    ibcmd_restructure::service_cache::COMMON_FORM_KIND,
     "Catalog",
     "Document",
     "DocumentJournal",

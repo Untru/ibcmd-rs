@@ -52,3 +52,104 @@ impl ScalarTemplateKind {
         }
     }
 }
+
+/// Measured MOXCEL envelope and root fields. The third field is a format
+/// revision, independent of the number of spreadsheet columns.
+pub struct SpreadsheetTemplate;
+impl SpreadsheetTemplate {
+    pub const SIGNATURE: &'static [u8] = b"MOXCEL";
+    pub const HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x0c\0";
+    pub const LEGACY_HEADER: &'static [u8] = b"MOXCEL\0\x08\0\x01\0\x06\0";
+    pub const LEGACY_PRINT: (&'static str, usize) = ("2", 28);
+    pub const CURRENT_PRINT: (&'static str, usize) = ("3", 29);
+    pub const ROOT_MARKER: usize = 0;
+    pub const ROOT_VERSION: usize = 1;
+    pub const REVISION: usize = 2;
+    pub const LANGUAGE: usize = 3;
+    pub const LANGUAGE_COUNT: usize = 3;
+    pub const HEAD: usize = Self::LANGUAGE + 1;
+    pub const HEADER_FOOTERS: usize = 6;
+    pub const AXES: usize = 2;
+    pub const MERGE_TABLES: usize = 3;
+    pub const PRINT_SCALARS: usize = 10;
+
+    /// Member flags in storage order. Picture parameter precedes cell text.
+    pub const CONTROL: usize = 1;
+    pub const VALUE: usize = 1 << 1;
+    pub const DETAIL: usize = 1 << 2;
+    pub const DETAIL_PARAMETER: usize = 1 << 3;
+    pub const PICTURE_PARAMETER: usize = 1 << 6;
+    pub const TEXT: usize = 1 << 4;
+    pub const NOTE: usize = 1 << 5;
+    pub const CELL_MASK: usize = Self::CONTROL
+        | Self::VALUE
+        | Self::DETAIL
+        | Self::DETAIL_PARAMETER
+        | Self::PICTURE_PARAMETER
+        | Self::TEXT
+        | Self::NOTE;
+    pub const PAIR_WIDTH: usize = 2;
+
+    /// Value kinds of the print settings the MXL exporter can represent.
+    pub fn printer_value(key: usize, tag: &str, value: &str) -> bool {
+        match (key, tag) {
+            (0 | 14, "\"S\"") => value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .is_some(),
+            (16 | 17, "\"N\"") => {
+                let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+                !whole.is_empty()
+                    && whole
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|b| b.is_ascii_digit())
+            }
+            (1, "\"N\"") => matches!(value, "1" | "2"),
+            (19, "\"N\"") => matches!(value, "1" | "2" | "4"),
+            (20, "\"N\"") => value == "0",
+            (0 | 2..=13 | 15 | 21, "\"N\"") => value.parse::<usize>().is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Formats, fonts, number formats, value types, controls, palette, pictures.
+    pub const STYLE_TABLES: usize = 7;
+    pub const FIXED_PRINT_FIELDS: [&'static str; 4] = ["0", "0", "\"\"", "0"];
+    pub const TRAILER: [&'static str; 6] = ["0", "0", "1", "0", "0", "0"];
+
+    pub fn matches_native_code(code: i64) -> bool {
+        super::external_named::TEMPLATE_TYPES
+            .iter()
+            .any(|&(name, value)| value == code && name == "SpreadsheetDocument")
+    }
+}
+
+/// Common data composition schema (distinct from an appearance template).
+pub struct CompositionSchemaTemplate;
+
+impl CompositionSchemaTemplate {
+    pub fn matches_native_code(code: i64) -> bool {
+        super::external_named::TEMPLATE_TYPES
+            .iter()
+            .any(|&(name, value)| value == code && name == "DataCompositionSchema")
+    }
+}
+
+/// Families measured as declarations in the common resource registry.
+/// A present body must still be handled by a dedicated payload codec.
+pub struct DescriptorOnlyTemplate;
+
+impl DescriptorOnlyTemplate {
+    pub fn matches_native_code(code: i64) -> bool {
+        super::external_named::TEMPLATE_TYPES
+            .iter()
+            .any(|&(name, value)| {
+                value == code
+                    && matches!(
+                        name,
+                        "HTMLDocument" | "AddIn" | "DataCompositionAppearanceTemplate"
+                    )
+            })
+    }
+}

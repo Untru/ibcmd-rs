@@ -107,9 +107,13 @@ pub fn class_of_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_CLASS),
         "Document" => Some(DOCUMENT_CLASS),
-        EXCHANGE_PLAN_KIND => ibcmd_format_schema::configuration_root::ROOT_CLASSES
-            .iter()
-            .find_map(|&(class, stored_kind)| (stored_kind == kind).then_some(class)),
+        EXCHANGE_PLAN_KIND
+        | ibcmd_restructure::service_cache::REPORT_KIND
+        | ibcmd_restructure::service_cache::DATA_PROCESSOR_KIND => {
+            ibcmd_format_schema::configuration_root::ROOT_CLASSES
+                .iter()
+                .find_map(|&(class, stored_kind)| (stored_kind == kind).then_some(class))
+        }
         _ => None,
     }
 }

@@ -9,7 +9,32 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod historical;
+pub use historical::HistoricalForm;
+mod control_kind;
+pub use control_kind::FormControlKind;
+mod control_frame;
+pub use control_frame::{
+    FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind,
+    FormGroupLocalizedTextRole,
+};
+mod event_collection;
+pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
+mod body_envelope;
 pub mod embedded_spreadsheet;
+mod root_records;
+pub use root_records::{
+    FormRootObjectActionDefaults, FormRootPropertyKind, FormRootTrailerRecords,
+    FormRootTrailerRole, FormRootVariant,
+};
+mod root_prefix;
+pub use body_envelope::{
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, InitialFormAttribute,
+    InitialFormColumn, form_body_initial_footer, form_body_section_records,
+    initial_attribute_entries, initial_attribute_path, initial_attribute_settings,
+    initial_form_parameter, initial_type_member,
+};
+pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
 /// Placeholder for a trailing member a short record or property-bag revision
 /// does not carry.  Deliberately unparseable as a 1C scalar, quoted string or
@@ -40,8 +65,9 @@ pub fn is_empty_form_data_path(path: &str) -> bool {
 }
 
 pub use ibcmd_format_schema::form::{
-    FormRootChildItemsTitleLocationSchema, FormRootV85TrailerMember, FormRootV85TrailerSchema,
-    FormTableHierarchyPanelLocationSchema, FormTableMarkRequiredCompleteSchema,
+    FormRootChildItemsTitleLocationSchema, FormRootV85AppendedRole, FormRootV85TrailerMember,
+    FormRootV85TrailerSchema, FormTableHierarchyPanelLocationSchema,
+    FormTableMarkRequiredCompleteSchema,
 };
 
 /// Selection's boolean Use member in a settings-composer binding. Both
@@ -2058,9 +2084,60 @@ impl<'a> FormCommandSchema<'a> {
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
+    pub const IDENTITY_SLOT: usize = 1;
+    pub const TITLE_SLOT: usize = 3;
+    pub const TOOLTIP_SLOT: usize = 4;
+    pub const USE_RIGHTS_SLOT: usize = 5;
+
+    /// Full tokens for the initial command, before projection to the export
+    /// model can discard a malformed handler or an unknown call type.
+    pub fn initial_strings_are_valid(
+        fields: &[&str],
+        mut string: impl FnMut(&str, bool) -> bool,
+    ) -> bool {
+        const NAME: usize = 2;
+        const PRIMARY: usize = 8;
+        let Some(extra) = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..) else {
+            return false;
+        };
+        let [bindings @ .., _, _] = extra else {
+            return false;
+        };
+        string(fields[NAME], false)
+            && string(fields[PRIMARY], true)
+            && bindings.len().is_multiple_of(2)
+            && bindings
+                .chunks_exact(2)
+                .all(|binding| string(binding[0], false))
+    }
+
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
         19usize.checked_add(bindings.checked_sub(1)?.checked_mul(2)?)
+    }
+
+    /// Initial publication requires both appended values of a revision 11
+    /// command. The shared reader also handles projection-only records from
+    /// adopted commands, where the two values have already been split off.
+    pub fn initial_members(fields: &'a [&'a str]) -> Option<&'a [&'a str]> {
+        let bindings = fields
+            .get(Self::ACTION_BINDING_COUNT_SLOT)?
+            .trim()
+            .parse()
+            .ok()?;
+        let count = Self::member_count_8_3_27(bindings)?;
+        let (base, tail) = fields.split_at_checked(count)?;
+        match (base.first()?.trim(), tail) {
+            ("9", []) => Some(base),
+            ("11", [purpose, selection])
+                if [purpose, selection]
+                    .iter()
+                    .all(|value| matches!(value.trim(), "0" | "1" | "2")) =>
+            {
+                Some(base)
+            }
+            _ => None,
+        }
     }
 
     /// Slot 15 is the command's action-binding count, and each binding past
@@ -2336,6 +2413,20 @@ impl FormRootMobileDeviceCommandBarContentSchema {
     /// previously required matched none of the 25-trailer forms among them,
     /// silently dropping the whole block.
     pub const CONTENT_TRAILER_SLOT: usize = 22;
+    pub const COUNT_SLOT: usize = 1;
+    pub const FIRST_ITEM_SLOT: usize = 2;
+    pub fn item_id<'a>(presentation: &str, value: &[&'a str]) -> Option<&'a str> {
+        match value {
+            [kind, id]
+                if presentation.trim() == "\"\""
+                    && kind.trim() == "\"N\""
+                    && id.trim().parse::<u64>().is_ok() =>
+            {
+                Some(id.trim())
+            }
+            _ => None,
+        }
+    }
 
     /// The content block is validated against the trailer's declared
     /// optional-block count, not against a fixed trailer length.
@@ -6583,6 +6674,10 @@ impl FormRootPropertyBagSchema {
         self.entry_count
     }
 
+    pub const fn value_slot(self, entry_index: usize) -> usize {
+        Self::FIRST_ENTRY_SLOT + entry_index * 2 + 1
+    }
+
     pub const fn key_slot(self, entry_index: usize) -> usize {
         Self::FIRST_ENTRY_SLOT + entry_index * 2
     }
@@ -9113,6 +9208,9 @@ impl FormTableSchema {
             // is written with `<TitleLocation>Left</TitleLocation>`.
             "2" => Some("Left"),
             "3" => Some("Top"),
+            // The table writer (format_table_head) stores Right as 4, matching
+            // EDT FormElementTitleLocation.Right. The table default remains 0.
+            "4" => Some("Right"),
             // Read off the platform, not interpolated: of the 4 543 traced
             // `Table` items of UT 11.5.27.75 exactly one holds `5` here, and
             // the platform writes `<TitleLocation>Bottom</TitleLocation>` on
@@ -9748,6 +9846,10 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    /// The no-period representation written by native_table_property_bag.
+    /// The explicit Custom period carries a separate type and date pair.
+    pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;
+
     pub const fn key(self) -> &'static str {
         match self {
             Self::AutoRefresh => "5",
@@ -10309,6 +10411,65 @@ mod table_tail_property_tests {
         fields[29] = "1"; // FooterHeight
         fields[40] = "0"; // Output
         fields
+    }
+
+    #[test]
+    fn initial_admission_checks_every_counted_table_pair() {
+        let mut fields = table_fields(103);
+        fields[1] = "{1,1}";
+        fields[54..61].copy_from_slice(&[
+            "3",
+            "13",
+            r#"{"U"}"#,
+            "19",
+            r#"{"S",""}"#,
+            "5",
+            r#"{"B",0}"#,
+        ]);
+        fields[61..66].copy_from_slice(&["{0}", "{0}", "0", "0", "0"]);
+        fields[70..73].copy_from_slice(&["{0}", r#""""#, r#""""#]);
+        fields[76..87].copy_from_slice(&[
+            "1", "{0}", "0", "0", "0", "1", "{0}", "1", "{0}", "1", "{0}",
+        ]);
+        let valid = |f: &[&str]| {
+            FormControlFramingSchema::from_raw_layout(f, |slot| {
+                use FormControlMemberKind::*;
+                match f[slot].as_bytes().first() {
+                    Some(b'{') => Record,
+                    Some(b'"') => Quoted,
+                    _ => Number,
+                }
+            })
+            .is_some()
+        };
+        assert!(
+            FormTableSchema::from_raw_layout("55", "Table", &fields).is_some(),
+            "table"
+        );
+        assert!(valid(&fields));
+        for (slot, invalid) in [(55, "bogus"), (57, "13"), (59, "05"), (56, "42")] {
+            let mut bad = fields.clone();
+            bad[slot] = invalid;
+            assert!(!valid(&bad), "field {slot}");
+        }
+    }
+
+    #[test]
+    fn table_title_location_reads_all_sides_and_keeps_the_table_default() {
+        for (raw, expected) in [
+            ("0", None),
+            ("1", Some("Auto")),
+            ("2", Some("Left")),
+            ("3", Some("Top")),
+            ("4", Some("Right")),
+            ("5", Some("Bottom")),
+            ("6", None),
+        ] {
+            let mut fields = table_fields(99);
+            fields[6] = raw;
+            let schema = FormTableSchema::from_raw_layout("55", "Table", &fields).unwrap();
+            assert_eq!(schema.title_location(&fields), expected, "code {raw}");
+        }
     }
 
     #[test]

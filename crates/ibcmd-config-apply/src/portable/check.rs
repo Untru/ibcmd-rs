@@ -29,7 +29,7 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
-    validate_retained_scalar_template_body,
+    validate_retained_scalar_template_body, validate_retained_template_copy,
 };
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
@@ -353,7 +353,7 @@ impl<'a, 'r> Provider<'a, 'r> {
             if let RowName::Body { owner, suffix } = parse_row_name(name)
                 && templates.contains(owner)
             {
-                self.validate_template_body(name, owner, suffix)?;
+                self.validate_template_body(inputs, name, owner, suffix)?;
             }
         }
         Ok(())
@@ -382,7 +382,13 @@ impl<'a, 'r> Provider<'a, 'r> {
         Ok(())
     }
 
-    fn validate_template_body(&self, name: &str, owner: &str, suffix: &str) -> Result<()> {
+    fn validate_template_body(
+        &self,
+        inputs: &Inputs,
+        name: &str,
+        owner: &str,
+        suffix: &str,
+    ) -> Result<()> {
         // The caller binds the declared root owner; the shared apply
         // checker independently resolves it in its complete graph. Never
         // use byte equality alone to admit a physically staged Template.
@@ -394,20 +400,47 @@ impl<'a, 'r> Provider<'a, 'r> {
             .old
             .stored(owner)
             .context("missing retained CommonTemplate descriptor")?;
-        let kind =
-            retained_scalar_template_kind(self.profile, self.compatibility, owner, &descriptor)?;
         let previous = self
             .old
             .stored(name)
             .context("existing CommonTemplate route has no prior body")?;
-        let next = self
-            .staged
-            .stored(name)
-            .context("staged CommonTemplate body vanished")?;
-        validate_retained_scalar_template_body(kind, suffix, &previous)
+        // An unrelated module edit advances the generation of the entire
+        // configuration. Compare only the two bound template identities.
+        let retained = [owner, name].iter().all(|&key| {
+            inputs.old_versions.get(key).is_some_and(|version| {
+                inputs.new_versions.get(key) == Some(version)
+                    && uuid::Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())
+            })
+        });
+        if retained
+            && self.old.same_row_parts(self.staged, owner)
+            && self.old.same_row_parts(self.staged, name)
+        {
+            validate_retained_template_copy(
+                self.profile,
+                self.compatibility,
+                owner,
+                &descriptor,
+                suffix,
+                &previous,
+            )
             .context("invalid retained CommonTemplate body")?;
-        validate_retained_scalar_template_body(kind, suffix, &next)
-            .context("invalid staged CommonTemplate body")?;
+        } else {
+            let kind = retained_scalar_template_kind(
+                self.profile,
+                self.compatibility,
+                owner,
+                &descriptor,
+            )?;
+            let next = self
+                .staged
+                .stored(name)
+                .context("staged CommonTemplate body vanished")?;
+            validate_retained_scalar_template_body(kind, suffix, &previous)
+                .context("invalid retained CommonTemplate body")?;
+            validate_retained_scalar_template_body(kind, suffix, &next)
+                .context("invalid staged CommonTemplate body")?;
+        }
         ensure!(
             self.template_owners
                 .borrow_mut()
@@ -512,11 +545,34 @@ impl RowProvider for Provider<'_, '_> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum OrdinaryStage {
+    Change,
+    IdenticalReimport,
+    SqlModuleOrRefresh,
+}
+
 fn checked_inputs(
     old: &Rows<'_>,
     staged: &Rows<'_>,
     profile: BootstrapProfile,
     file_role_rights: Option<&str>,
+) -> Result<Inputs> {
+    checked_stage(
+        old,
+        staged,
+        profile,
+        file_role_rights,
+        OrdinaryStage::Change,
+    )
+}
+
+fn checked_stage(
+    old: &Rows<'_>,
+    staged: &Rows<'_>,
+    profile: BootstrapProfile,
+    file_role_rights: Option<&str>,
+    mode: OrdinaryStage,
 ) -> Result<Inputs> {
     let old_versions = old.versions()?;
     let new_versions = staged.versions()?;
@@ -527,7 +583,8 @@ fn checked_inputs(
     ensure!(
         !active_generation.is_nil()
             && !staged_generation.is_nil()
-            && active_generation != staged_generation,
+            && (active_generation == staged_generation)
+                == (mode == OrdinaryStage::IdenticalReimport),
         "ordinary module generation is nil or reuses the active generation"
     );
     let members = |versions: &ConfigurationVersions| {
@@ -939,15 +996,83 @@ fn require_no_removed_enum_reference(
     Ok(())
 }
 
+/// The SQL writer can stage only the generation and all three service
+/// stamps when importing an unchanged tree. This is checked *after* the
+/// ordinary inventories, owner, root, profile and semantic verdict. Compare
+/// ordered pairs as well: a normalized map alone loses spelling and order.
+fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
+    use crate::mssql_config_apply::versions::parse_versions_plain;
+    let services = [service::ROOT, service::VERSION, service::VERSIONS];
+    if staged.rows.len() != services.len()
+        || !old.same_row_parts(staged, service::ROOT)
+        || !old.same_row_parts(staged, service::VERSION)
+    {
+        return Ok(false);
+    }
+    for name in services {
+        for rows in [old, staged] {
+            let Some([part]) = rows.rows.get(name).map(Vec::as_slice) else {
+                return Ok(false);
+            };
+            if part.name != name || part.part != 0 || part.attributes != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    let versions = |rows: &Rows<'_>| {
+        parse_versions_plain(
+            &rows
+                .plain(service::VERSIONS)?
+                .context("missing service map")?,
+        )
+    };
+    let before = versions(old)?;
+    let after = versions(staged)?;
+    if before.count != after.count {
+        return Ok(false);
+    }
+    let prior = std::iter::once(before.generation)
+        .chain(before.entries.iter().map(|(_, id)| *id))
+        .collect::<BTreeSet<_>>();
+    // The archive converter fills both omitted embedded stamps with nil.
+    // Its versions row always has a fresh, nonzero identity. A lone nil or
+    // a nil versions stamp is not a complete CF service preimage.
+    let mut placeholders = BTreeSet::new();
+    let mut renewed = BTreeSet::from([after.generation]);
+    if prior.contains(&after.generation) {
+        return Ok(false);
+    }
+    for ((name, previous), (next, id)) in before.entries.iter().zip(&after.entries) {
+        crate::cancel::check()?;
+        if name != next {
+            return Ok(false);
+        }
+        if services.contains(&name.as_str()) {
+            if previous.is_nil() {
+                placeholders.insert(name.as_str());
+            }
+            if id.is_nil() || prior.contains(id) || !renewed.insert(*id) {
+                return Ok(false);
+            }
+        } else if previous != id {
+            return Ok(false);
+        }
+    }
+    Ok(renewed.len() == services.len() + 1
+        && (placeholders.is_empty()
+            || placeholders == BTreeSet::from([service::ROOT, service::VERSION])))
+}
+
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     file_help: bool,
     file_role_rights: Option<&str>,
+    mode: OrdinaryStage,
 ) -> Result<Vec<ServiceRow>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
-    let mut inputs = checked_inputs(&old, &staged, profile, file_role_rights)?;
+    let mut inputs = checked_stage(&old, &staged, profile, file_role_rights, mode)?;
     let removed_rights = if let Some(body) = file_role_rights {
         validate_file_role_rights(&old, &staged, &mut inputs, body)?
     } else {
@@ -983,7 +1108,10 @@ pub(super) fn check_change(
         }
     }
     ensure!(
-        !changed.is_empty() || removed_rights,
+        !changed.is_empty()
+            || removed_rights
+            || mode == OrdinaryStage::IdenticalReimport
+            || (mode == OrdinaryStage::SqlModuleOrRefresh && exact_service_refresh(&old, &staged)?),
         "existing module publication has no changed ordinary module body or admitted scalar template"
     );
     if let Some(body) = file_role_rights {

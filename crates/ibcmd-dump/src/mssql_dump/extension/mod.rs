@@ -69,7 +69,8 @@ pub(crate) const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 /// The white space a stored row puts between the elements of a list.
 const WHITESPACE: [char; 4] = ['\r', '\n', '\t', ' '];
 
-/// `<xr:State>` values of the stored state codes.
+/// Stored property states. An uncontrolled value is inherited from the base.
+const STATE_NOT_CONTROLLED: u8 = 0;
 const STATE_RECORDED: u8 = 2;
 const STATE_EXTENDED: u8 = 3;
 const STATE_NOTIFY: u8 = 4;
@@ -97,6 +98,14 @@ pub(crate) struct AdoptedHeader {
     pub added_values: Vec<(String, u8, String)>,
 }
 
+impl AdoptedHeader {
+    pub(super) fn controls(&self, guid: &str) -> bool {
+        self.properties.iter().any(|(id, state)| {
+            id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
+        })
+    }
+}
+
 /// A descriptor row with its adoption headers normalized.
 #[derive(Debug)]
 pub(crate) struct NormalizedDescriptor {
@@ -104,14 +113,13 @@ pub(crate) struct NormalizedDescriptor {
     pub adopted: Vec<AdoptedHeader>,
 }
 
-/// The two spellings of an md header the platform has used: the `{3,...}` block
-/// of every kind since 8.3.24 and the older `{1,...}` block (a language of a
-/// 8.3.21 extension). Only the identity tuple and the length of an ordinary
-/// tail differ.
+/// The identity tuple and tail fields of an md header depend on its marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderSpelling {
     /// `{3,{1,0,<uuid>},name,synonym,comment,<tail of 4>}`.
     Current,
+    /// `{2,{1,0,<uuid>},name,synonym,comment,<tail of 3>}` ends at the base UUID.
+    WithoutAddedValues,
     /// `{1,{0,0,<uuid>},name,synonym,comment,<tail of 2>}`.
     Older,
 }
@@ -120,6 +128,7 @@ impl HeaderSpelling {
     fn ordinary_tail(self) -> String {
         match self {
             Self::Current => format!("0,0,{NIL_UUID},0"),
+            Self::WithoutAddedValues => format!("0,0,{NIL_UUID}"),
             Self::Older => "0,0".to_owned(),
         }
     }
@@ -127,12 +136,13 @@ impl HeaderSpelling {
     fn opening(self) -> &'static str {
         match self {
             Self::Current => "{3,",
+            Self::WithoutAddedValues => "{2,",
             Self::Older => "{1,",
         }
     }
 }
 
-/// The next `{1,0,<uuid>}` (preceded by `{3,`) or `{0,0,<uuid>}` (preceded by
+/// The next `{1,0,<uuid>}` (preceded by `{3,` or `{2,`) or `{0,0,<uuid>}` (preceded by
 /// `{1,`) at or after `from`: the index of its `{`, the spelling.
 fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
     let mut from = from;
@@ -148,11 +158,17 @@ fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
         };
         let uuid_start = start + 5;
         let bytes = text.as_bytes();
+        let before = text[..start].trim_end_matches(WHITESPACE);
+        let spelling = if spelling == HeaderSpelling::Current
+            && before.ends_with(HeaderSpelling::WithoutAddedValues.opening())
+        {
+            HeaderSpelling::WithoutAddedValues
+        } else {
+            spelling
+        };
         let shaped = bytes.get(uuid_start + 36) == Some(&b'}')
             && is_uuid(&text[uuid_start..uuid_start + 36])
-            && text[..start]
-                .trim_end_matches(WHITESPACE)
-                .ends_with(spelling.opening());
+            && before.ends_with(spelling.opening());
         if shaped {
             return Some((start, spelling));
         }
@@ -163,6 +179,16 @@ fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
 /// Every adopted header of `text` rewritten to the ordinary tail of its
 /// spelling. Text without an adopted header comes back unchanged.
 pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
+    normalize_headers(text, HeaderTarget::Original)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderTarget {
+    Original,
+    ReferenceDecoder,
+}
+
+fn normalize_headers(text: &str, target: HeaderTarget) -> Result<NormalizedDescriptor> {
     let mut adopted = Vec::new();
     let mut output = String::with_capacity(text.len());
     let mut copied = 0usize;
@@ -171,7 +197,7 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
         search = identity_start + 5;
         let uuid = &text[identity_start + 5..identity_start + 41];
         let before = text[..identity_start].trim_end_matches(WHITESPACE);
-        let open = before.len() - 3;
+        let open = before.len() - spelling.opening().len();
         let Some(header_end) = scan_braced_end(text, open) else {
             continue;
         };
@@ -188,9 +214,21 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
             search = header_end.max(search);
             continue;
         }
-        let header = parse_adopted_tail(uuid, &fields, spelling == HeaderSpelling::Older)?;
-        output.push_str(&text[copied..tail_start]);
-        output.push_str(&spelling.ordinary_tail());
+        let header = parse_adopted_tail(uuid, &fields, spelling)?;
+        // The reference name index and ordinary metadata decoder both require
+        // the current header. A validated compact adoption has no added values,
+        // so its ordinary projection can supply the empty count losslessly.
+        let projection = if target == HeaderTarget::ReferenceDecoder
+            && spelling == HeaderSpelling::WithoutAddedValues
+        {
+            HeaderSpelling::Current
+        } else {
+            spelling
+        };
+        output.push_str(&text[copied..open]);
+        output.push_str(projection.opening());
+        output.push_str(&text[before.len()..tail_start]);
+        output.push_str(&projection.ordinary_tail());
         copied = header_end - 1;
         adopted.push(header);
         search = search.max(header_end);
@@ -208,8 +246,11 @@ pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
     })
 }
 
-/// `short_tail`: the older spelling ends after the property entries.
-fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<AdoptedHeader> {
+fn parse_adopted_tail(
+    uuid: &str,
+    fields: &[&str],
+    spelling: HeaderSpelling,
+) -> Result<AdoptedHeader> {
     let field = |index: usize| -> Result<&str> {
         fields
             .get(index)
@@ -228,6 +269,9 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
             field(1)
         )
     })?;
+    if count > fields.len().saturating_sub(2) / 2 {
+        bail!("adopted header {uuid} ends inside its property list");
+    }
     let mut properties = Vec::with_capacity(count);
     let mut index = 2usize;
     for _ in 0..count {
@@ -238,18 +282,32 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
                 field(index + 1)
             )
         })?;
-        let supported_state = matches!(state, STATE_RECORDED | STATE_EXTENDED)
-            || (state == STATE_NOTIFY
-                && (guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
-                    || guid
-                        .eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)));
+        let supported_state = matches!(
+            state,
+            STATE_NOT_CONTROLLED | STATE_RECORDED | STATE_EXTENDED
+        ) || (state == STATE_NOTIFY
+            && (guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
+                || guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)));
         if !is_uuid(guid) || !supported_state {
             bail!("adopted header {uuid} has an unknown property entry {guid},{state}");
         }
         properties.push((guid.to_ascii_lowercase(), state));
         index += 2;
     }
-    if short_tail && index == fields.len() {
+    // Root and object projection use different UUIDs and can run separately.
+    // Reject contradictory states before either path can use the header.
+    let uncontrolled: std::collections::BTreeSet<&str> = properties
+        .iter()
+        .filter(|(_, state)| *state == STATE_NOT_CONTROLLED)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if let Some((guid, _)) = properties
+        .iter()
+        .find(|(id, state)| *state != STATE_NOT_CONTROLLED && uncontrolled.contains(id.as_str()))
+    {
+        bail!("adopted header {uuid} has conflicting states for property {guid}");
+    }
+    if spelling == HeaderSpelling::Older && index == fields.len() {
         return Ok(AdoptedHeader {
             uuid: uuid.to_ascii_lowercase(),
             properties,
@@ -263,13 +321,24 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
     }
     index += 1;
     let extended_object = (extended != NIL_UUID).then(|| extended.to_ascii_lowercase());
-    let added: usize = field(index)?
-        .parse()
-        .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value count"))?;
-    index += 1;
+    let added: usize = if spelling == HeaderSpelling::WithoutAddedValues {
+        0
+    } else {
+        let count = field(index)?
+            .parse()
+            .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value count"))?;
+        index += 1;
+        count
+    };
+    if added > (fields.len() - index) / 3 {
+        bail!("adopted header {uuid} ends inside an added value");
+    }
     let mut added_values = Vec::with_capacity(added);
     for _ in 0..added {
-        let guid = field(index)?;
+        let guid = field(index)?.to_ascii_lowercase();
+        if uncontrolled.contains(guid.as_str()) {
+            bail!("adopted header {uuid} adds a value for uncontrolled property {guid}");
+        }
         let state: u8 = field(index + 1)?
             .parse()
             .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value state"))?;
@@ -277,7 +346,7 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
             .get(index + 2)
             .ok_or_else(|| anyhow!("adopted header {uuid} ends inside an added value"))?
             .trim();
-        added_values.push((guid.to_ascii_lowercase(), state, value.to_owned()));
+        added_values.push((guid, state, value.to_owned()));
         index += 3;
     }
     if index != fields.len() {
@@ -588,10 +657,7 @@ impl ExtensionContext {
 
     pub(crate) fn inherited_common_form_type(&self, uuid: &str) -> Option<super::DeclaredFormType> {
         let form = self.adopted(uuid)?;
-        if form.properties.iter().any(|(id, state)| {
-            id == ibcmd_schema::metadata_kind::COMMON_FORM_TYPE_PROPERTY_ID
-                && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
-        }) {
+        if form.controls(ibcmd_schema::metadata_kind::COMMON_FORM_TYPE_PROPERTY_ID) {
             return None;
         }
         let main_uuid = form
@@ -612,7 +678,11 @@ impl ExtensionContext {
 
         self.adopted.values().filter_map(|header| {
             let inherits_length = tabular_section_inherits_line_number_length(
-                header.properties.iter().map(|(guid, _)| guid.as_str()),
+                header
+                    .properties
+                    .iter()
+                    .filter(|(_, state)| *state != STATE_NOT_CONTROLLED)
+                    .map(|(guid, _)| guid.as_str()),
             );
             inherits_length.then_some(header.uuid.as_str())
         })
@@ -770,9 +840,7 @@ fn effective_catalog_fields(
     let controlled = |property: &str| -> Result<bool> {
         let guid = properties::guid_for("Catalog", property)
             .with_context(|| format!("unknown adopted catalogue property {property}"))?;
-        Ok(header.properties.iter().any(|(id, state)| {
-            id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
-        }))
+        Ok(header.controls(guid))
     };
     Ok(ibcmd_form_body::MetadataTableStandardAttributes {
         code_length: if controlled("CodeLength")? {
@@ -1839,13 +1907,34 @@ struct NormalizedRow {
     root_identity: Option<String>,
 }
 
-/// Rewrites every adopted metadata header in an inflated descriptor text to its
-/// ordinary 9-field tail so standard metadata decoders can read full native
-/// properties from a reference `.cfe` container.
+/// Project adopted headers for the name index of a reference `.cfe`.
 #[doc(hidden)]
 pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    Ok(normalize_descriptor(body)?.text)
+    Ok(normalize_headers(body, HeaderTarget::ReferenceDecoder)?.text)
+}
+
+/// Decode a reference row once, retaining the base identities that have
+/// no XML property. A printed property may be deliberately removed in XML.
+#[doc(hidden)]
+pub fn normalize_reference_descriptor(text: &str) -> Result<(String, BTreeMap<String, String>)> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = normalize_headers(body, HeaderTarget::ReferenceDecoder)?;
+    let mut implicit = BTreeMap::new();
+    for header in normalized.adopted {
+        let Some(base) = header.extended_object else {
+            continue;
+        };
+        if header.properties.iter().any(|(guid, _)| {
+            guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)
+        }) {
+            continue;
+        }
+        if implicit.insert(header.uuid, base).is_some() {
+            bail!("duplicate implicit base mapping in reference descriptor");
+        }
+    }
+    Ok((normalized.text, implicit))
 }
 
 /// Check the standalone CFE configuration root before using its manifest.
@@ -2130,6 +2219,26 @@ fn project_outputs(
 mod tests {
     use super::*;
 
+    #[test]
+    fn conflicting_uncontrolled_properties_are_rejected_before_root_projection() {
+        let guid = properties::guid_for("Configuration", "DefaultRunMode").unwrap();
+        let parse = |fields: &[&str]| parse_adopted_tail(NIL_UUID, fields, HeaderSpelling::Current);
+        assert!(parse(&["1", "1", guid, "0", NIL_UUID, "0"]).is_ok());
+        assert!(parse(&["1", "1", guid, "2", NIL_UUID, "0"]).is_ok());
+        for (first, second) in [("0", "2"), ("3", "0")] {
+            assert!(parse(&["1", "2", guid, first, guid, second, NIL_UUID, "0"]).is_err());
+        }
+        assert!(parse(&["1", "1", guid, "0", NIL_UUID, "1", guid, "3", "1"]).is_err());
+        assert!(
+            parse_adopted_tail(
+                NIL_UUID,
+                &["1", "2", guid, "0", guid, "2"],
+                HeaderSpelling::Older
+            )
+            .is_err()
+        );
+    }
+
     const ADOPTED_MODULE: &str = "{1,\r\n{12,\r\n{3,\r\n{1,0,eb50ccde-ac43-46b8-a693-56b559ca323a},\"Name\",\r\n{0},\"\",1,3,9595ddd6-e72c-47ad-a156-672db811628c,2,d5963243-262e-4398-b4d7-fb16d06484f6,3,c474bab9-d13a-4fbd-bfb0-9214d6dc2fde,2,640d7486-8abd-40aa-a244-2ed899b7225a,0},1,1,1,0,0,0,0,0},0}";
 
     #[test]
@@ -2166,6 +2275,39 @@ mod tests {
             normalized.text,
             "{1,\r\n{12,\r\n{3,\r\n{1,0,eb50ccde-ac43-46b8-a693-56b559ca323a},\"Name\",\r\n{0},\"\",0,0,00000000-0000-0000-0000-000000000000,0},1,1,1,0,0,0,0,0},0}"
         );
+    }
+
+    #[test]
+    fn marker_two_ends_at_the_base_uuid_and_keeps_the_adoption() {
+        let marker_two = ADOPTED_MODULE.replacen("{3,", "{2,", 1);
+        let text = marker_two.replacen("7225a,0}", "7225a}", 1);
+        let normalized = normalize_descriptor(&text).unwrap();
+        assert_eq!(
+            normalized.adopted,
+            normalize_descriptor(ADOPTED_MODULE).unwrap().adopted
+        );
+        assert!(normalized.text.contains(&format!(",0,0,{NIL_UUID}}}")));
+        let current = normalize_descriptor(ADOPTED_MODULE).unwrap().text;
+        assert_eq!(normalize_adopted_descriptor_text(&text).unwrap(), current);
+        assert_eq!(normalize_reference_descriptor(&text).unwrap().0, current);
+        assert!(
+            normalize_descriptor(&normalized.text)
+                .unwrap()
+                .adopted
+                .is_empty()
+        );
+
+        for malformed in [
+            marker_two,
+            text.replacen("{2,", "{3,", 1),
+            text.replacen("7225a}", "bad-id}", 1),
+            text.replacen(",1,3,9595", ",1,4,9595", 1),
+            text.replacen(",1,3,9595", &format!(",1,{},9595", usize::MAX), 1),
+            ADOPTED_MODULE.replacen("7225a,0}", &format!("7225a,{}}}", usize::MAX), 1),
+        ] {
+            assert!(normalize_descriptor(&malformed).is_err(), "{malformed}");
+            assert!(normalize_reference_descriptor(&malformed).is_err());
+        }
     }
 
     #[test]

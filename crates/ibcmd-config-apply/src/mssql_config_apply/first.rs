@@ -282,6 +282,12 @@ fn plan_portable(
                 profile,
                 portable::registration_work(&source)?,
             )?;
+            if mode == Mode::ExistingModule
+                && options.platform_profile
+                    == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529
+            {
+                context = context.with_mssql_service_refresh();
+            }
             if let Some(omission) = omission {
                 context = context.with_retained_template_omission(omission);
             }

@@ -32,12 +32,18 @@ use crate::{
     legacy_version::InfobaseConfigSourceVersion,
     module_blob::inflate_raw,
     mssql_dump::extension::{
-        ResolvedIndexes, normalize_adopted_descriptor_text, validate_cfe_root_descriptor,
+        ResolvedIndexes, normalize_adopted_descriptor_text, normalize_reference_descriptor,
+        validate_cfe_root_descriptor,
     },
     mssql_extension_stage::validate_container_configinfo_manifest,
 };
 
 const REFERENCE_CFE_PROFILE: &str = "storage:cfe-reference";
+
+pub(super) struct ReferenceObject {
+    pub element: Element,
+    pub implicit_bases: BTreeMap<String, String>,
+}
 
 /// Verified read-only index of an original `.cfe` belonging to the extension
 /// currently being built.
@@ -300,13 +306,13 @@ impl ReferenceCfe {
     /// it belongs to the extension with matching kind and adoption identity,
     /// and decodes its full native metadata element (including uncontrolled
     /// properties omitted from 1C extension XML).
-    pub(crate) fn decode_adopted_object(
+    pub(super) fn decode_adopted_object(
         &self,
         kind: &str,
         uuid: &str,
         xml_adopted: bool,
         xml_extended_uuid: Option<&str>,
-    ) -> Result<Option<Element>> {
+    ) -> Result<Option<ReferenceObject>> {
         let uuid_lc = uuid.to_ascii_lowercase();
         let Some(&ref_kind) = self.owned_objects.get(&uuid_lc) else {
             return Ok(None);
@@ -352,9 +358,10 @@ impl ReferenceCfe {
             }
         }
 
-        let normalized = normalize_adopted_descriptor_text(plain_text).with_context(|| {
-            format!("failed to normalize --source-cfe descriptor {kind} ({uuid_lc})")
-        })?;
+        let (normalized, implicit_bases) = normalize_reference_descriptor(plain_text)
+            .with_context(|| {
+                format!("failed to normalize --source-cfe descriptor {kind} ({uuid_lc})")
+            })?;
         let tree = parse_row(normalized.as_bytes()).with_context(|| {
             format!("failed to parse --source-cfe descriptor {kind} ({uuid_lc})")
         })?;
@@ -373,6 +380,9 @@ impl ReferenceCfe {
         let document = MetadataXml::parse(xml.as_bytes()).with_context(|| {
             format!("failed to parse decoded --source-cfe descriptor {kind} ({uuid_lc})")
         })?;
-        Ok(Some(document.object()?.clone()))
+        Ok(Some(ReferenceObject {
+            element: document.object()?.clone(),
+            implicit_bases,
+        }))
     }
 }

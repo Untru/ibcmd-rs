@@ -25,6 +25,20 @@ pub struct ParsedFormBodyBlob {
     pub trailing_fields: usize,
 }
 
+impl ParsedFormBodyBlob {
+    /// Validate the native control graph independently of adoption/attribute
+    /// envelope semantics. Conversion is a temporary view; stored bytes remain
+    /// untouched. Initial publication also validates its complete envelope.
+    pub fn validate_native_layout(&self) -> Result<()> {
+        if crate::layout_8_5_1::is_form_body_8_5_1(self) {
+            let layout = crate::layout_8_5_1::initial_layout(&self.layout)?;
+            crate::strict::validate_root_framing(&layout, false)
+        } else {
+            crate::strict::validate_root_framing(&self.layout, false)
+        }
+    }
+}
+
 /// The container revision a Form body declares in its own first slot.
 ///
 /// Both admitted revisions carry the identical ten-slot container -- marker,
@@ -52,7 +66,11 @@ impl FormBodyRevision {
 pub fn parse_form_body_plain(plain: &str) -> Result<ParsedFormBodyBlob> {
     // An older platform's root-`42` form is read as 8.3.27 re-saves it.
     let upgraded = form_root_42::upgrade_root_42_body(plain);
-    let plain = upgraded.as_deref().unwrap_or(plain);
+    parse_declared_form_body(upgraded.as_deref().unwrap_or(plain))
+}
+
+/// Publication validates the exact stored envelope before any export upgrade.
+pub(crate) fn parse_declared_form_body(plain: &str) -> Result<ParsedFormBodyBlob> {
     let container = FormBodyContainer::parse(plain)?;
     let layout = plain[container.layout_range.clone()].trim().to_string();
     let module_text = parse_1c_quoted_string(plain[container.module_range.clone()].trim())
@@ -97,6 +115,26 @@ pub struct FormBodyContainer {
 }
 
 impl FormBodyContainer {
+    /// Validate unchanged initial storage without making the derived offsets
+    /// of an older layout available to callers as writable source offsets.
+    pub fn validate_retained(
+        plain: &str,
+        type_refs: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let checked = form_root_42::retained::view(plain, type_refs)?;
+        Self::parse_complete(checked.as_deref().unwrap_or(plain), type_refs).map(drop)
+    }
+
+    /// Strict admission for an unchanged, non-adopted initial configuration form.
+    /// The exporter reader `parse` retains its existing tolerant contract.
+    pub fn parse_complete(
+        plain: &str,
+        type_refs: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        crate::strict::validate(plain, type_refs)?;
+        Self::parse(plain)
+    }
+
     pub fn parse(plain: &str) -> Result<Self> {
         let body_start = plain
             .find('{')

@@ -102,6 +102,12 @@ pub fn validate_registry_identity(name: &str, synonyms: &[(String, String)]) -> 
             && chars.all(|ch| ch.is_alphanumeric() || ch == '_'),
         "metadata name is not a 1C identifier"
     );
+    validate_registry_synonyms(synonyms)
+}
+
+/// Validate the registry's shared language keys independently of each
+/// metadata family's name domain.
+pub fn validate_registry_synonyms(synonyms: &[(String, String)]) -> Result<()> {
     let mut languages = std::collections::BTreeSet::new();
     anyhow::ensure!(
         synonyms.iter().all(|(language, _)| {
@@ -467,6 +473,14 @@ pub struct Picture {
 
 impl Picture {
     pub fn from_xml(element: Option<&Element>, context: &DescriptorContext) -> Result<Self> {
+        Self::from_xml_with_codes(element, context, STD_PICTURE_CODES)
+    }
+
+    fn from_xml_with_codes(
+        element: Option<&Element>,
+        context: &DescriptorContext,
+        codes: &[(&str, i64)],
+    ) -> Result<Self> {
         let none = Picture {
             source: PictureSource::None,
             load_transparent: true,
@@ -493,7 +507,7 @@ impl Picture {
             )),
             None => None,
         };
-        let source = picture_source(reference, context)?;
+        let source = picture_source(reference, context, codes)?;
         Ok(Picture {
             source,
             load_transparent,
@@ -544,9 +558,13 @@ const STD_PICTURE_CODES: &[(&str, i64)] = &[
     ("ZoomOut", -15),
 ];
 
-fn picture_source(reference: &str, context: &DescriptorContext) -> Result<PictureSource> {
+fn picture_source(
+    reference: &str,
+    context: &DescriptorContext,
+    codes: &[(&str, i64)],
+) -> Result<PictureSource> {
     if let Some(name) = reference.strip_prefix("StdPicture.") {
-        if let Some(code) = STD_PICTURE_CODES
+        if let Some(code) = codes
             .iter()
             .find_map(|(candidate, code)| (*candidate == name).then_some(*code))
         {
@@ -1199,6 +1217,13 @@ pub struct CommonCommand {
 impl CommonCommand {
     pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
         let p = object.properties()?;
+        // Inline commands use the same picture vocabulary as the register
+        // descriptor codec. Root commands keep their existing wire profile.
+        let picture_codes = if object.kind == ibcmd_schema::metadata_kind::COMMAND_KIND {
+            ibcmd_1c_vocab::PICTURE_CODES
+        } else {
+            STD_PICTURE_CODES
+        };
         let shortcut = match text(p, "Shortcut").trim() {
             "" => brace_list![Brace::num(0), Brace::num(0), Brace::num(0)],
             spelled => literal(
@@ -1211,7 +1236,7 @@ impl CommonCommand {
             group: command_group_uuid(text(p, "Group"), context)?,
             representation: enum_prop(p, "Representation", REPRESENTATIONS)?,
             tooltip: localized_of(p, "ToolTip"),
-            picture: Picture::from_xml(p.child("Picture"), context)?,
+            picture: Picture::from_xml_with_codes(p.child("Picture"), context, picture_codes)?,
             shortcut,
             include_help_in_contents: flag(p, "IncludeHelpInContents")?,
             parameter_type: type_pattern(p.child("CommandParameterType"), context)?,
@@ -2038,6 +2063,35 @@ impl Form {
         };
         brace_list![Brace::num(1), body, Brace::num(0)]
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonFormServiceFacts {
+    pub header: Header,
+    pub include_help_in_contents: bool,
+    pub use_standard_commands: bool,
+    pub form_type: i64,
+    pub is_managed: bool,
+    pub extended_presentation: Localized,
+    pub explanation: Localized,
+}
+pub fn form_type_code(properties: &Element) -> Result<i64> {
+    enum_prop(properties, "FormType", FORM_TYPES)
+}
+pub fn common_form_service_facts(
+    uuid: &str,
+    properties: &Element,
+) -> Result<CommonFormServiceFacts> {
+    let form_type = form_type_code(properties)?;
+    Ok(CommonFormServiceFacts {
+        header: Header::from_properties(uuid, properties),
+        include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
+        use_standard_commands: flag(properties, "UseStandardCommands")?,
+        form_type,
+        is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
+        extended_presentation: localized_of(properties, "ExtendedPresentation"),
+        explanation: localized_of(properties, "Explanation"),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

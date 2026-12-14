@@ -1466,3 +1466,206 @@ fn combined_first_route_requires_original_stage_not_merely_generation() {
         }
     }
 }
+
+fn ordinary_service_refresh_85() -> ConfigurationSnapshot {
+    let mut source = ordinary_existing_module_stage_85();
+    source.staged = source
+        .active
+        .iter()
+        .filter(|row| matches!(row.name.as_str(), "root" | "version" | "versions"))
+        .cloned()
+        .collect();
+    let versions = source
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "versions")
+        .unwrap();
+    versions.bytes = ibcmd_module_blob::patch_versions_blob_bytes(&versions.bytes, &[], true)
+        .unwrap()
+        .blob;
+    versions.data_size = versions.bytes.len() as u64;
+    source
+}
+
+#[test]
+fn ordinary_service_refresh_uses_guarded_sql_without_ddl() {
+    let source = ordinary_service_refresh_85();
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let plan = plan_with_gate(&mock(source), &options, &NeverGate).unwrap();
+    let script = plan.script.as_deref().unwrap();
+    assert!(plan.report.new_generation.is_some());
+    assert!(script.contains("DELETE FROM dbo.ConfigSave;"));
+    assert!(script.contains("COMMIT TRANSACTION;"));
+    assert!(script.contains("portable existing module registration preimage changed"));
+    assert!(!script.contains("INSERT INTO dbo.Params ("));
+    assert!(!script.contains("UPDATE dbo.SchemaStorage SET"));
+    assert!(!script.to_ascii_lowercase().contains("create table dbo."));
+}
+
+#[test]
+fn ordinary_service_refresh_rejects_unaccounted_changes() {
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    for fault in [
+        "missing",
+        "extra",
+        "flags",
+        "version-flags",
+        "object-id",
+        "stale",
+        "reuse",
+    ] {
+        let mut source = ordinary_service_refresh_85();
+        match fault {
+            "missing" => source.staged.retain(|r| r.name != "root"),
+            "extra" => source.staged.push(
+                source
+                    .active
+                    .iter()
+                    .find(|r| r.name.ends_with(".0"))
+                    .unwrap()
+                    .clone(),
+            ),
+            "flags" => {
+                source
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "root")
+                    .unwrap()
+                    .attributes ^= 1
+            }
+            "version-flags" => {
+                source
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "versions")
+                    .unwrap()
+                    .attributes ^= 1
+            }
+            "object-id" | "stale" | "reuse" => {
+                let active = &source
+                    .active
+                    .iter()
+                    .find(|r| r.name == "versions")
+                    .unwrap()
+                    .bytes;
+                let staged = source
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "versions")
+                    .unwrap();
+                staged.bytes = if fault == "reuse" {
+                    active.clone()
+                } else {
+                    let names = if fault == "object-id" {
+                        vec![
+                            source
+                                .active
+                                .iter()
+                                .find(|r| r.name.ends_with(".0"))
+                                .unwrap()
+                                .name
+                                .clone(),
+                        ]
+                    } else {
+                        vec!["version".to_owned()]
+                    };
+                    ibcmd_module_blob::patch_versions_blob_bytes(
+                        active,
+                        &names,
+                        fault == "object-id",
+                    )
+                    .unwrap()
+                    .blob
+                };
+                staged.data_size = staged.bytes.len() as u64;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            plan_with_gate(&mock(source), &options, &NeverGate).is_err(),
+            "{fault}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_service_refresh_recognizes_only_the_cf_placeholder_pair() {
+    use ibcmd_restructure::configuration_service::{
+        convert_cf_versions_for_database, parse_versions_plain,
+    };
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    for fault in ["one-nil", "nil-map", "cf"] {
+        let mut source = ordinary_service_refresh_85();
+        let names = source
+            .active
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<BTreeSet<_>>();
+        let regular = names
+            .iter()
+            .filter(|name| !matches!(name.as_str(), "root" | "version" | "versions"))
+            .collect::<Vec<_>>();
+        let mut archive = format!("{{1,{},\"\",{}", regular.len() + 1, Uuid::new_v4());
+        for name in regular {
+            archive.push_str(&format!(",\"{name}\",{}", Uuid::new_v4()));
+        }
+        archive.push('}');
+        let converted = convert_cf_versions_for_database(
+            archive.as_bytes(),
+            &names,
+            &Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        let map = parse_versions_plain(&converted).unwrap();
+        assert_eq!(map.entries["root"], Uuid::nil().to_string());
+        assert_eq!(map.entries["version"], Uuid::nil().to_string());
+        let active = source
+            .active
+            .iter_mut()
+            .find(|r| r.name == "versions")
+            .unwrap();
+        let mut text = String::from_utf8(converted).unwrap();
+        if fault == "nil-map" {
+            text = text.replace(&map.entries["versions"], &Uuid::nil().to_string());
+        } else if fault == "one-nil" {
+            text = text.replacen(&Uuid::nil().to_string(), &Uuid::new_v4().to_string(), 1);
+        }
+        active.bytes = deflate(text.as_bytes()).unwrap();
+        active.data_size = active.bytes.len() as u64;
+        let next = source
+            .staged
+            .iter_mut()
+            .find(|r| r.name == "versions")
+            .unwrap();
+        next.bytes = ibcmd_module_blob::patch_versions_blob_bytes(&active.bytes, &[], true)
+            .unwrap()
+            .blob;
+        next.data_size = next.bytes.len() as u64;
+        let result = plan_with_gate(&mock(source), &options, &NeverGate);
+        if fault == "cf" {
+            let plan = result.unwrap();
+            assert!(plan.report.new_generation.is_some());
+            assert!(plan.script.unwrap().contains("DELETE FROM dbo.ConfigSave;"));
+        } else {
+            assert!(result.is_err(), "{fault}");
+        }
+    }
+}

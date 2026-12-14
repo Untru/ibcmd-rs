@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod accumulation_registers;
+mod additional_indexes;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -17,15 +18,20 @@ pub use existing_enum_order::{
     project_existing_enum_order,
 };
 mod external_sources;
+mod forms;
 mod functional_options;
 mod generated_types;
 mod information_registers;
 mod nested_external_sources;
+mod nonpersistent;
+mod owned_forms;
 mod physical;
 mod registry_only;
 mod resources;
+mod roles;
 mod scheduled_jobs;
 mod seeds;
+mod subscriptions;
 mod subsystems;
 mod type_dependencies;
 
@@ -34,6 +40,8 @@ pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecy
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
+use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
@@ -44,8 +52,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
+    self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
+    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
     command_service_cache::COMMON_COMMAND_KIND, configuration_rows,
     subsystem_service_cache::SUBSYSTEM_KIND,
 };
@@ -96,15 +104,12 @@ impl BootstrapProfile {
     }
 }
 
-/// The shared measured decoder for an already retained ordinary scalar
-/// CommonTemplate descriptor. Callers must independently bind the root's
-/// owner graph and the exact old/effective descriptor preimages.
-pub fn retained_scalar_template_kind(
+fn retained_template(
     profile: BootstrapProfile,
     compatibility: u32,
     owner: &str,
     descriptor: &[u8],
-) -> Result<protocol::ScalarTemplateKind> {
+) -> Result<resources::Body> {
     let (header, body) = resources::decode(
         COMMON_TEMPLATE_KIND,
         descriptor,
@@ -114,6 +119,34 @@ pub fn retained_scalar_template_kind(
         header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
         "retained CommonTemplate descriptor identity differs"
     );
+    Ok(body)
+}
+
+/// A byte-identical complete reimport still requires typed validation.
+/// The caller proves the retained owner, body, versions and physical parts
+/// are unchanged. No edit is admitted by this check.
+pub fn validate_retained_template_copy(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let body = retained_template(profile, compatibility, owner, descriptor)?;
+    resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+}
+
+/// The shared measured decoder for an already retained ordinary scalar
+/// CommonTemplate descriptor. Callers must independently bind the root's
+/// owner graph and the exact old/effective descriptor preimages.
+pub fn retained_scalar_template_kind(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+) -> Result<protocol::ScalarTemplateKind> {
+    let body = retained_template(profile, compatibility, owner, descriptor)?;
     let resources::Body::Template(kind) = body else {
         bail!("retained descriptor is not a scalar template");
     };
@@ -451,11 +484,11 @@ fn plan_with(
     }
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
-    if has_external_sources && external_source_scope == NestedExternalSources::Initial {
-        for section in configuration_section_ids(&root)? {
-            identities.insert(wire_uuid(&section)?);
-        }
+    // These contained objects reserve identities even without external sources.
+    for section in configuration_section_ids(&root)? {
+        identities.insert(wire_uuid(&section)?);
     }
+    let mut owned_forms = owned_forms::InitialOwnedForms::default();
     let mut qualified_names = BTreeSet::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
@@ -507,9 +540,25 @@ fn plan_with(
                 names.full_name
             );
             if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
-                ibcmd_restructure::descriptor::layout(kind)
-                    .context("missing reference descriptor layout")?
-                    .validate_initial_members(&tree, context.compat >= Compat(8, 3, 27))?;
+                let layout = ibcmd_restructure::descriptor::layout(kind)
+                    .context("missing reference descriptor layout")?;
+                if let Some(forms) =
+                    layout.initial_members_and_forms(&tree, context.compat >= Compat(8, 3, 27))?
+                {
+                    for id in &forms.ids {
+                        ensure!(
+                            identities.insert(wire_uuid(id)?),
+                            "owned Form has more than one metadata owner"
+                        );
+                    }
+                    owned_forms.bind_owner(
+                        object,
+                        &names.full_name,
+                        forms,
+                        &staged,
+                        &mut context,
+                    )?;
+                }
                 let members = Members::parse(kind, &tree)?;
                 // Independent schema-backed names and cache-model readers
                 // must describe exactly the same inline ownership graph.
@@ -693,6 +742,7 @@ fn plan_with(
         &staged,
         &staged_external_graphs,
         &context,
+        &owned_forms,
     )?;
     let mut generated_owners = Vec::new();
     let mut external_owners = Vec::new();
@@ -707,6 +757,8 @@ fn plan_with(
     let mut accumulation_registers = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
+    let mut plain_owners = Vec::new();
+    let mut common_forms = Vec::new();
     let mut all_subsystems = Vec::new();
     let mut scheduled_jobs = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
@@ -714,6 +766,10 @@ fn plan_with(
         root_facts.module_group_uuid.clone(),
         "Configuration".to_owned(),
     )]);
+    for id in owned_forms.ids() {
+        descriptors.insert(id.to_owned());
+        kinds.insert(id.to_owned(), protocol::FORM_KIND.to_owned());
+    }
     let class_by_kind = collections(&root)
         .into_iter()
         .map(|collection| {
@@ -783,6 +839,27 @@ fn plan_with(
                         );
                         external_graphs.push(graph);
                         continue;
+                    }
+                    if let Some(owner) = verified.plain_owner {
+                        ensure!(owner.facts.uuid == object, "plain owner identity differs");
+                        records.push(
+                            crate::restructure::caches::registry::initial_empty_object_record(
+                                &mut classes,
+                                kind,
+                                &owner.facts,
+                                &uuid,
+                            )?,
+                        );
+                        plain_owners.push(owner);
+                        continue;
+                    }
+                    if let Some(form) = verified.common_form {
+                        ensure!(form.header.uuid == object, "common form owner differs");
+                        flags = (
+                            u8::from(form.include_help_in_contents),
+                            u8::from(form.use_standard_commands),
+                        );
+                        common_forms.push(form);
                     }
                     if let Some(constant) = verified.constant {
                         flags.1 = u8::from(constant.use_standard_commands);
@@ -868,7 +945,8 @@ fn plan_with(
                         facts.uuid == object,
                         "{kind} descriptor identity differs from staged row {object}"
                     );
-                    let members = Members::parse(&kind, &tree)?;
+                    let mut members = Members::parse(&kind, &tree)?;
+                    owned_forms.account_for_physical(&object, &mut members)?;
                     ensure!(
                         members.others.is_empty(),
                         "nested assets are outside the ordinary first-configuration scope"
@@ -880,6 +958,7 @@ fn plan_with(
                         &members,
                         &uuid,
                     )?);
+                    records.extend(owned_forms.records(&object, &mut classes)?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -912,6 +991,11 @@ fn plan_with(
         registry_only_headers.is_empty(),
         "unused verified registry-only descriptor"
     );
+    let managed_forms: BTreeSet<_> = common_forms
+        .iter()
+        .filter(|form| form.is_managed)
+        .map(|form| form.header.uuid.as_str())
+        .collect();
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
@@ -932,6 +1016,12 @@ fn plan_with(
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            if additional_indexes::handles(kind, suffix) {
+                additional_indexes::validate(owner, staged[name])
+                    .with_context(|| format!("invalid initial additional-index body {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             if let Some(body) = common_resources.get(owner) {
                 resources::validate(kind, *body, suffix, staged[name])
                     .with_context(|| format!("invalid common resource body {name}"))?;
@@ -951,9 +1041,42 @@ fn plan_with(
                 asset_rows.push(name.clone());
                 continue;
             }
+            if kind == StyleLayout::KIND {
+                // Registry verification already proved the complete body and
+                // its closed references before any service record is emitted.
+                ensure!(suffix == StyleLayout::SUFFIX, "unknown Style row suffix");
+                asset_rows.push(name.clone());
+                continue;
+            }
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == protocol::FORM_KIND {
+                // Every declared descriptor and required body passed the closed
+                // graph verifier. Only the measured body route can be retained.
+                ensure!(
+                    route.role() == SourceAssetRole::FormModule,
+                    "unsupported owned Form asset"
+                );
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == COMMON_FORM_KIND {
+                ensure!(
+                    route.role() == SourceAssetRole::FormModule && managed_forms.contains(owner),
+                    "initial common form body requires a managed declaration"
+                );
+                forms::validate_body(staged[name], &context)
+                    .with_context(|| format!("invalid form bundle {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
+                // Registry verification already bound the retained bytes to
+                // the staged descriptors and their declared inline fields.
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == SUBSYSTEM_KIND && route.role() == SourceAssetRole::CommandInterface {
                 ibcmd_compiler_families::compiler::bodies::command_interface::validate_command_interface_body(
                     staged[name],
@@ -985,16 +1108,9 @@ fn plan_with(
     }
     let mut service = seeds::cache_rows();
     for record in &records {
-        let registry_name = if kinds
-            .get(&record.uuid)
-            .is_some_and(|kind| kind == ibcmd_restructure::schema::common_attribute_layout::KIND)
-        {
-            ibcmd_restructure::schema::common_attribute_layout::KIND
-        } else {
-            &record.name
-        };
-        ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
-            registry_name,
+        registry_only::validate_identity(
+            kinds.get(&record.uuid).map(String::as_str),
+            &record.name,
             &record.synonyms,
         )?;
     }
@@ -1002,7 +1118,16 @@ fn plan_with(
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
-    let command_group_help = command_groups::add(&mut service, &command_groups, &common_commands)?;
+    let owned_commands: Vec<_> = information_registers
+        .iter()
+        .flat_map(|register| &register.commands)
+        .collect();
+    let command_group_help = command_groups::add(
+        &mut service,
+        &command_groups,
+        &common_commands,
+        &owned_commands,
+    )?;
     if !all_subsystems.is_empty() {
         service.insert(
             protocol::CACHE_C40AAFD6,
@@ -1052,6 +1177,11 @@ fn plan_with(
             configuration_uuid: &uuid,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            plain_owners: &plain_owners,
+            common_forms: &common_forms,
+            owned_forms: &owned_forms,
+            owned_form_help: owned_forms
+                .role_entries(physical_objects.iter().map(|(_, facts, _)| facts))?,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
             external_graphs: &external_graphs,

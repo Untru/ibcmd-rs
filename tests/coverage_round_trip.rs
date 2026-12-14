@@ -1777,5 +1777,7 @@ fn dimension_type_reduction_domain_round_trips() {
     }
 }
 
+#[path = "common/coverage_stored_forms.rs"]
+mod coverage_stored_forms;
 #[path = "common/extension_transitions.rs"]
 mod extension_transitions;

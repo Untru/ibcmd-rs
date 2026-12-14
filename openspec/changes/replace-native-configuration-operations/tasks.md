@@ -382,3 +382,49 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [x] 9d. #817. Check the shared first-publication plan on disposable SQL
   targets and verify SQL service readback and repeat behavior.
   See the [SQL measurements](evidence/first-multiple-eds-sql-20261213.md).
+
+- [ ] 7-common-form (#817). Verify the initial CommonForm descriptor,
+  body inventory, complete managed envelope and service cache against
+  the retained file fixture and the XML/CF first-application matrix.
+
+- [x] 7-reimport (#817). Prove complete unchanged ordinary reimports,
+  reject modified or incomplete stages, verify active readback and retry.
+  `file_snapshot`, `catalog_existing_file` and `postgres_existing_protocol`
+  check full reimports, repeated apply and preservation on refusal.
+  `ordinary_service_refresh_` covers SQL service-only plans, including
+  the initial CF placeholder pair. The wider apply matrix remains open.
+
+- [x] 7-spreadsheet (#817). Validate and publish measured common spreadsheet
+  templates and verify ordinary XML and CF cycles on both dialects.
+
+- [x] 7-dcs (#817). Verify ordinary common DataCompositionSchema publication,
+  malformed storage rejection, unchanged replay and both XML and CF routes.
+
+- [x] 7-graphics (#817). Validate common graphical schemes and empty
+  template descriptors on both dialects, reject malformed bodies and
+  verify first publication and repeated application for XML and CF.
+
+- [ ] 7-roles (#817). Verify the first application of declared roles with
+  and without rights on both profiles. Exercise invalid rights and
+  references, byte preservation, unchanged service rows and replay.
+
+- [ ] 7-events (#817). Validate and publish first-application subscriptions on
+  both profiles. Compare against a registry-only control, reject invalid
+  bindings and measure the public fixture cohorts on all three backends.
+
+- [ ] 7-register-commands (#817). Verify inline register commands against
+  the field-only control and measure the full fixture paths independently on
+  File, PostgreSQL and SQL Server.
+
+- [x] Bind initial functional options to measured Boolean register resources and reject unrelated members, ambiguous locations and non-Boolean fields on both profiles.
+
+- [ ] 7-owned-forms (#817). Verify first publication of managed catalog
+  and document forms, including the legacy object-binding controls, on each backend.
+
+- [x] 7. Verify ordinary initial catalog AdditionalIndexes with single, multiple, included-field and malformed controls on both profiles.
+
+- [x] 7-styles (#817). Verify Style descriptors and declared bodies at initial publication, including malformed inputs, on both profiles.
+
+- [ ] 7-plain-owners (#817). Exercise plain Report and DataProcessor
+  publication and rejection controls on both profiles and check fixture
+  imports and exports against the existing references.

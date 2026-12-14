@@ -19338,6 +19338,53 @@ pub mod metadata_storage_facts {
         record.trim() != "{0}"
     }
 
+    /// The independent Style body row, not the StyleItem descriptor's value.
+    /// Platform 8.5 writes revision 2 even under 8.3 compatibility mode.
+    pub struct StyleBodyLayout;
+
+    impl StyleBodyLayout {
+        pub const KIND: &'static str = "Style";
+        pub const ITEM_KIND: &'static str = "StyleItem";
+        pub const SUFFIX: &'static str = "0";
+        pub const XML_DIALECT_83: &'static str = "2.20";
+        pub const XML_DIALECT_85: &'static str = "2.21";
+        pub const XML_ITEM: &'static str = "Item";
+        pub const XML_COLOR: &'static str = "Color";
+        pub const XML_FONT: &'static str = "Font";
+        pub const XML_BORDER: &'static str = "Border";
+        pub const REVISION_83: &'static str = "1";
+        pub const REVISION_85: &'static str = "2";
+        pub const COLOR_REVISION_83: &'static str = "3";
+        pub const COLOR_REVISION_85: &'static str = "4";
+        pub const FONT_REVISION_83: &'static str = "7";
+        pub const FONT_REVISION_85: &'static str = "8";
+        pub const COLOR_RGB: &'static str = "0";
+        pub const COLOR_WINDOWS: &'static str = "1";
+        pub const COLOR_WEB: &'static str = "2";
+        pub const COLOR_STYLE: &'static str = "3";
+        pub const COLOR_AUTO_OR_PALETTE: &'static str = "4";
+        pub const COLOR_PALETTE_TRAILER: &'static str = "5";
+        pub const ZERO: &'static str = "0";
+        pub const ONE: &'static str = "1";
+        pub const VALUE_COLOR: &'static str = "0";
+        pub const VALUE_FONT: &'static str = "1";
+        pub const VALUE_BORDER: &'static str = "2";
+        pub const FONT_ABSOLUTE: &'static str = "0";
+        pub const FONT_WINDOWS: &'static str = "1";
+        pub const FONT_STYLE: &'static str = "2";
+        pub const FONT_AUTO: &'static str = "3";
+        pub const WINDOWS_FONT_GUI: &'static str = "0";
+        pub const WINDOWS_FONT_ANSI_FIXED: &'static str = "2";
+        pub const FONT_FACE: u32 = 1;
+        pub const FONT_HEIGHT: u32 = 2;
+        pub const FONT_WEIGHT: u32 = 4;
+        pub const FONT_ITALIC: u32 = 8;
+        pub const FONT_UNDERLINE: u32 = 16;
+        pub const FONT_STRIKEOUT: u32 = 32;
+        pub const FONT_SCALE: u32 = 512;
+        pub const DIRECT_BORDER_APPEARANCE: &'static str = "00000000-0000-0000-0000-000000000000";
+    }
+
     pub fn style_color_85_layout(fields: &[&str]) -> bool {
         fields.len() == 4
             && fields[0].trim() == "4"
@@ -19477,7 +19524,41 @@ pub mod metadata_storage_facts {
 /// Shared metadata child record shapes and standard-field registries.
 /// The SQL adapter owns byte parsing; these facts also serve metadata writers.
 pub mod metadata_child_storage_facts {
+    /// DBSchema table record. The last field of the fixed core is the
+    /// property count, followed by one key/value pair per property.
+    pub const TABLE_INDEX_LIST: usize = 6;
+    pub const TABLE_PROPERTY_COUNT: usize = 13;
+    pub const TABLE_CORE_LENGTH: usize = TABLE_PROPERTY_COUNT + 1;
+
     pub const FILTER_CRITERION_FORM_COLLECTION: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
+
+    /// Native AdditionalIndexes body and NewGen schema identities.
+    pub const ADDITIONAL_INDEX_CLASS: &str = "4b3b32e1-14f6-4ce8-b4c4-1bc85a74237e";
+    pub const ADDITIONAL_INDEX_FIELD_CLASS: &str = "07c5e7a4-56de-47f1-9895-724a499e8a8c";
+    pub const ADDITIONAL_INDEX_SCHEMA_KEY: &str = "NewGen.AdditionalIndexes";
+    pub const ADDITIONAL_INDEX_TAG: &str = "#";
+    pub const ADDITIONAL_INDEX_VERSION: &str = "1";
+    pub const ADDITIONAL_INDEX_MEMBER_REFERENCE: &str = "0";
+    pub const ADDITIONAL_INDEX_FIELD_KIND: &str = "Fld";
+
+    /// The native storage identity is an ordinal of the table's declared
+    /// additional indexes, not the source object's user-visible name.
+    pub fn additional_index_schema_name(ordinal: usize) -> String {
+        format!("Additional{ordinal}")
+    }
+
+    /// Native catalog additional-index field names differ from XML for
+    /// standard attributes whose physical relation uses another name.
+    pub fn catalog_additional_index_field_name(source: &str) -> &str {
+        match source {
+            "Ref" => "ID",
+            "Parent" => "ParentID",
+            "Owner" => "OwnerID",
+            "IsFolder" => "Folder",
+            "DeletionMark" => "Marked",
+            _ => source,
+        }
+    }
 
     /// Exact owner-family storage elements measured in native CF archives.
     pub fn additional_indexes_body_suffix(owner_kind: &str) -> Option<&'static str> {

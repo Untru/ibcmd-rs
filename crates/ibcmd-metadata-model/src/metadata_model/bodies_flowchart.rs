@@ -30,6 +30,11 @@
 //! for a scheme never edited after deletions (18 of 20 flowcharts, 29 of 64
 //! templates of ERP УХ); the others count deleted items too.
 
+mod picture;
+mod stored;
+
+pub use stored::{GraphicalLayout, validate_graphical_template};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -195,7 +200,20 @@ const SHAPES: &[(&str, i64)] = &[
 
 /// XML spelling of the shape field in a stored graphical-scheme decoration.
 pub fn decoration_shape_name(stored: &str) -> Option<&'static str> {
-    SHAPES
+    stored_name(SHAPES, stored)
+}
+
+/// The grid mode and alignment share their wire codes with the XML writer.
+pub fn grid_mode_name(stored: &str) -> Option<&'static str> {
+    stored_name(DRAW_GRID_MODES, stored)
+}
+
+pub fn vertical_align_name(stored: &str) -> Option<&'static str> {
+    stored_name(VERTICAL_ALIGNS, stored)
+}
+
+fn stored_name(values: &[(&'static str, i64)], stored: &str) -> Option<&'static str> {
+    values
         .iter()
         .find_map(|&(name, code)| (code.to_string() == stored).then_some(name))
 }

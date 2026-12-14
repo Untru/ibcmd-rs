@@ -72,8 +72,9 @@ pub(super) fn add(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     groups: &[CommandGroup],
     commands: &[CommonCommand],
+    owned_commands: &[&CommonCommand],
 ) -> Result<Vec<Entry>> {
-    if groups.is_empty() && commands.is_empty() {
+    if groups.is_empty() && commands.is_empty() && owned_commands.is_empty() {
         return Ok(Vec::new());
     }
     let mut group_help = Vec::new();
@@ -81,6 +82,7 @@ pub(super) fn add(
     let count = commands
         .len()
         .checked_add(groups.len())
+        .and_then(|count| count.checked_add(owned_commands.len()))
         .context("command property count overflow")?;
     i64::try_from(count).context("command property count not representable")?;
     entries.try_reserve_exact(count)?;
@@ -105,6 +107,12 @@ pub(super) fn add(
             key: key.clone(),
             props: vec![typed(layout::TOOLTIP, tooltip)],
         });
+    }
+
+    // Commands owned by registers follow groups in the native insertion
+    // sequence. Equal hash buckets expose any accidental phase reordering.
+    for command in owned_commands {
+        entries.push(super::common_commands::properties(command)?);
     }
 
     // The native command-properties row is a flat keyed property map in the

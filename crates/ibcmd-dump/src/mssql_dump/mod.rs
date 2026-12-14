@@ -7592,11 +7592,9 @@ fn parse_flowchart_scheme(
         parse_flowchart_number(fields.get(graphical_scheme::HORIZONTAL_GRID_STEP)?)?;
     let grid_vertical_step =
         parse_flowchart_number(fields.get(graphical_scheme::VERTICAL_GRID_STEP)?)?;
-    let draw_grid_mode = match fields.get(5)?.trim() {
-        "0" => "None",
-        "3" => "Lines",
-        _ => return None,
-    };
+    let draw_grid_mode = ibcmd_metadata_model::metadata_model::bodies_flowchart::grid_mode_name(
+        fields.get(5)?.trim(),
+    )?;
     let count = fields.get(6)?.trim().parse::<usize>().ok()?;
     if fields.len() != count.checked_mul(2)?.checked_add(7)? {
         return None;
@@ -7942,11 +7940,10 @@ fn parse_flowchart_item_style(
             "2" => "Right",
             _ => return None,
         },
-        vertical_align: match fields.get(7)?.trim() {
-            "0" => "Top",
-            "1" => "Center",
-            _ => return None,
-        },
+        vertical_align:
+            ibcmd_metadata_model::metadata_model::bodies_flowchart::vertical_align_name(
+                fields.get(7)?.trim(),
+            )?,
         picture_location: match fields.get(8)?.trim() {
             "1" => "Left",
             "2" => "Top",

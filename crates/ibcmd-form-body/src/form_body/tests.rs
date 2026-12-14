@@ -9526,6 +9526,35 @@ fn extracts_a_form_command_whose_only_action_is_a_later_binding() {
 }
 
 #[test]
+fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
+    let classic = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let prefix = classic.trim_end_matches('}').replacen("{9,", "{11,", 1);
+    let modern = format!("{prefix},1,0}}");
+    let refs = BTreeMap::new();
+    let admitted = |raw: &str| parse_initial_form_command(raw, &refs).is_some();
+    assert!(admitted(classic));
+    for (from, to) in [
+        (r#",2,0,"AfterHandler""#, r#",2,999,"AfterHandler""#),
+        (r#""AfterHandler""#, r#""AfterHandler" "extra""#),
+        (r#""RunHandler""#, r#""RunHandler" "extra""#),
+        (r#""Run""#, r#""Run" "extra""#),
+    ] {
+        let invalid = classic.replacen(from, to, 1);
+        assert_ne!(invalid, classic);
+        assert!(!admitted(&invalid), "{to}");
+    }
+    assert!(parse_form_command(&format!("{prefix}}}"), &refs).is_some());
+    let command = parse_initial_form_command(&modern, &refs).unwrap();
+    assert_eq!(command.extra_actions, ["AfterHandler"]);
+    assert!(command.current_row_use.is_none());
+    for suffix in ["", ",1", ",1,0,0", ",1,3", ",3,1", ",1,{0}"] {
+        assert!(!admitted(&format!("{prefix}{suffix}}}")), "{suffix}");
+    }
+    assert!(!admitted(&modern.replacen("{11,", "{9,", 1)));
+    assert!(!admitted(&modern.replacen("{11,", "{12,", 1)));
+}
+
+#[test]
 fn extracts_primary_and_later_form_command_actions() {
     let command = parse_form_command(
         r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#,
@@ -27749,4 +27778,145 @@ fn sparse_root_exports_implicit_bar_only_with_complete_framing() {
     ] {
         assert!(extract(&invalid, false).is_none(), "{invalid}");
     }
+}
+
+#[test]
+fn initial_admission_requires_complete_command_titles() {
+    let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let accepts = |s: &str| parse_initial_form_command(s, &BTreeMap::new()).is_some();
+    assert!(accepts(valid));
+    for damaged in ["{1,1},{1,0}", "{1,0},{1,1}"] {
+        let broken = valid.replacen("{1,0},{1,0}", damaged, 1);
+        assert_ne!(valid, broken);
+        assert!(!accepts(&broken));
+    }
+}
+
+#[test]
+fn initial_admission_checks_command_use_rights() {
+    let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let refs = BTreeMap::new();
+    let rights = r#"{0,{0,{"B",1},0}}"#;
+    let with = |value: &str| valid.replacen(rights, value, 1);
+    let default = parse_initial_form_command(valid, &refs).unwrap();
+    assert!(default.use_rights.is_none());
+    let override_only = with(r#"{0,{0,{"B",1},1,409b9a53-7f7e-4178-86c1-33176c7c7a7a,{"B",0}}}"#);
+    let command = parse_initial_form_command(&override_only, &refs).unwrap();
+    assert_eq!(command.use_rights.unwrap().role_values.len(), 1);
+    let malformed = [
+        r#"{0,{0,{"B",1}{999},0}}"#,
+        r#"{0,{0,{"B",1},0}{999}}"#,
+        r#"{0,{0,{"B",1},0}}{999}"#,
+        r#"{0,{0,{"B",1},1,409b9a53-7f7e-4178-86c1-33176c7c7a7a,{"B",0}{999}}}"#,
+    ];
+    let accepted: Vec<_> = malformed
+        .into_iter()
+        .filter(|bad| parse_initial_form_command(&with(bad), &refs).is_some())
+        .collect();
+    assert!(accepted.is_empty(), "unconsumed rights: {accepted:?}");
+    let denied = with(r#"{0,{0,{"B",0},0}}"#);
+    assert!(
+        !parse_initial_form_command(&denied, &refs)
+            .unwrap()
+            .use_rights
+            .unwrap()
+            .common
+    );
+    for bad in [
+        r#"{0,{0,{"B",999},0}}"#,
+        r#"{0,{0,{"B",1},1}}"#,
+        r#"{0,{0,{"B",1},1,409b9a53-7f7e-4178-86c1-33176c7c7a7a,{"B",-1}}}"#,
+    ] {
+        let raw = with(bad);
+        assert_ne!(raw, valid);
+        assert!(parse_form_command(&raw, &refs).is_some());
+        assert!(parse_initial_form_command(&raw, &refs).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn initial_admission_requires_numeric_command_identity() {
+    let valid = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#;
+    let accepts = |s: &str| parse_initial_form_command(s, &BTreeMap::new()).is_some();
+    assert!(accepts(valid));
+    for invalid in ["garbage", "1,2", "0", "-1", "5 extra"] {
+        let broken = valid.replacen("{5,", &format!("{{{invalid},"), 1);
+        assert_ne!(valid, broken);
+        assert!(!accepts(&broken));
+    }
+}
+
+#[test]
+fn initial_admission_rejects_invalid_stored_table_values() {
+    let mut fields = vec!["0"; 103];
+    fields[0] = "55";
+    fields[19] = "10";
+    fields[20] = "10";
+    fields[54..61].copy_from_slice(&[
+        "3",
+        "13",
+        r#"{"U"}"#,
+        "19",
+        r#"{"S",""}"#,
+        "5",
+        r#"{"B",0}"#,
+    ]);
+    assert!(initial_table_properties("55", "Table", &fields));
+    for (key, valid, broken) in [
+        (
+            "3",
+            r##"{"#",c04ead79-749a-4981-915e-6fcb144f44e4,1}"##,
+            r#"{"U"}"#,
+        ),
+        ("4", r#"{"B",1}"#, r#"{"N",2}"#),
+        ("6", r#"{"N",60}"#, r#"{"B",1}"#),
+        ("7", TableBagKey::EMPTY_PERIOD, r#"{"B",1}"#),
+        (
+            "7",
+            r##"{"#",2fdc88ec-7c9b-43cd-8ba5-873f043bdd88,{0,00010101000000,00010101000000}}"##,
+            r#"{"N",0}"#,
+        ),
+        (
+            "8",
+            r##"{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,0}"##,
+            r#"{"U"}"#,
+        ),
+        (
+            "14",
+            r##"{"#",eac7bfa0-10b4-4369-996c-d258871ad519,1}"##,
+            r#"{"U"}"#,
+        ),
+        ("15", r#"{"U"}"#, r#"{"N",1}"#),
+        ("16", r#"{"N",36}"#, r#"{"N",1.1}"#),
+        ("20", r#"{"B",0}"#, r#"{"N",1}"#),
+    ] {
+        let mut pair = fields.clone();
+        pair[59] = key;
+        pair[60] = valid;
+        assert!(
+            initial_table_properties("55", "Table", &pair),
+            "key {key}, {valid}"
+        );
+        pair[60] = broken;
+        assert!(
+            !initial_table_properties("55", "Table", &pair),
+            "key {key}, {broken}"
+        );
+    }
+    for (slot, bad) in [
+        (60, r#"{"B",999}"#),
+        (58, "{999}"),
+        (60, r#"{"S",""}"#),
+        (58, r#"{"S",4}"#),
+    ] {
+        let mut broken = fields.clone();
+        broken[slot] = bad;
+        assert!(!initial_table_properties("55", "Table", &broken), "{bad}");
+    }
+}
+
+#[test]
+fn initial_admission_attribute_count_overflow_is_a_regular_error() {
+    let broken = format!(r#"{{4,0,0,1,"","",{{{}}},{{0}},0}}"#, usize::MAX);
+    assert!(crate::scan_form_attributes_tail_layout(&broken).is_err());
 }

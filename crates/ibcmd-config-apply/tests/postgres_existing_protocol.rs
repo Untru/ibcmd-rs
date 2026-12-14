@@ -78,7 +78,13 @@ fn first_source_with_cohort(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
 ) -> (ConfigurationSnapshot, String) {
-    first_source_with_objects(profile, enums, constants, accumulation, false)
+    first_source_with_objects(profile, enums, constants, accumulation, None)
+}
+
+#[derive(Clone, Copy)]
+enum TemplateSet {
+    Scalar,
+    Spreadsheet,
 }
 
 fn first_source_with_objects(
@@ -86,7 +92,7 @@ fn first_source_with_objects(
     enums: bool,
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
-    templates: bool,
+    templates: Option<TemplateSet>,
 ) -> (ConfigurationSnapshot, String) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -148,10 +154,28 @@ fn first_source_with_objects(
         files[0].1 = Arc::new(bytes.clone());
         config = String::from_utf8(bytes).unwrap();
     }
-    if templates {
+    if matches!(templates, Some(TemplateSet::Scalar)) {
         let mut bytes = config.into_bytes();
         selected_scalar_templates::append(&fixtures, &source, modern, &mut bytes, &mut files);
         config = String::from_utf8(bytes).unwrap();
+    }
+    if matches!(templates, Some(TemplateSet::Spreadsheet)) {
+        let build = if modern { "8.5.1.1150" } else { "8.3.27.2214" };
+        let path = "CommonTemplates/CovMxlFontValue00.xml";
+        let bytes = std::fs::read(
+            fixtures
+                .join("../1c-fixtures/coverage")
+                .join(build)
+                .join("corpus-mxl-font-merge-values/native")
+                .join(path),
+        )
+        .unwrap();
+        config = config.replace(
+            "</ChildObjects>",
+            "<CommonTemplate>CovMxlFontValue00</CommonTemplate></ChildObjects>",
+        );
+        files[0].1 = Arc::new(config.as_bytes().to_vec());
+        files.push((source.join(path), Arc::new(bytes)));
     }
     let context =
         DescriptorContext::with_files(&source, if modern { "2.21" } else { "2.20" }, &files)
@@ -175,6 +199,12 @@ fn first_source_with_objects(
             &entry.uuid,
             deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap()).unwrap(),
         ));
+        if entry.kind == "CommonTemplate" && matches!(templates, Some(TemplateSet::Spreadsheet)) {
+            staged.push(row(
+                &format!("{}.0", entry.uuid),
+                sheet_payload(profile, "CovMxlFontValue00"),
+            ));
+        }
         if entry.kind == "CommonModule" {
             module_name = format!("{}.0", entry.uuid);
             let text = std::fs::read(module.join("Ext/Module.bsl")).unwrap();
@@ -186,7 +216,7 @@ fn first_source_with_objects(
             ));
         }
     }
-    if templates {
+    if matches!(templates, Some(TemplateSet::Scalar)) {
         for (i, (_, _, extension, identity)) in
             selected_scalar_templates::TEMPLATES.iter().enumerate()
         {
@@ -233,7 +263,8 @@ fn scalar_body(extension: &str, bytes: &[u8]) -> Vec<u8> {
 }
 
 fn scalar_fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
-    let (blank, _) = first_source_with_objects(profile, false, false, None, true);
+    let (blank, _) =
+        first_source_with_objects(profile, false, false, None, Some(TemplateSet::Scalar));
     let mut source = plan_first(
         &blank,
         &BootstrapOptions {
@@ -279,6 +310,14 @@ fn scalar_fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
 
 fn fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
     let (blank, module_name) = first_source(profile, false);
+    module_stage(profile, blank, module_name)
+}
+
+fn module_stage(
+    profile: BootstrapProfile,
+    blank: ConfigurationSnapshot,
+    module_name: String,
+) -> ConfigurationSnapshot {
     let clock = StoredTimestamp::PostgreSql(CLOCK.into());
     let plan = plan_first(
         &blank,
@@ -842,6 +881,140 @@ fn keyed(rows: &[StoredRow]) -> BTreeMap<(&str, u32), &StoredRow> {
         .collect()
 }
 
+fn sheet_payload(profile: BootstrapProfile, template: &str) -> Vec<u8> {
+    let build = if profile == BootstrapProfile::Platform85 {
+        "8.5.1.1150"
+    } else {
+        "8.3.27.2214"
+    };
+    let xml = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage")
+            .join(build)
+            .join("corpus-mxl-font-merge-values/native/CommonTemplates")
+            .join(template)
+            .join("Ext/Template.xml"),
+    )
+    .unwrap();
+    ibcmd_compiler::compiler::bodies::mxl_native::pack_moxel_spreadsheet_blob_from_xml(&xml)
+        .unwrap()
+        .blob
+}
+
+#[test]
+fn spreadsheet_copy_with_unrelated_module_edit_requires_stable_owner_and_body() {
+    let _engine = ibcmd_cancel::engine();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let (blank, module) =
+            first_source_with_objects(profile, false, false, None, Some(TemplateSet::Spreadsheet));
+        let mut source = module_stage(profile, blank, module);
+        let original = sheet_payload(profile, "CovMxlFontValue00");
+        let sheet = source.active.iter().find(|r| r.bytes == original).unwrap();
+        let body = sheet.name.clone();
+        let owner = body.strip_suffix(".0").unwrap().to_owned();
+        for name in ["root", "version", &owner, &body] {
+            source.staged.push(
+                source
+                    .active
+                    .iter()
+                    .find(|r| r.name == name)
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        for variant in [
+            "copy",
+            "owner-version",
+            "body-version",
+            "changed-body",
+            "attributes",
+        ] {
+            let mut before = source.clone();
+            let staged = before.staged.iter_mut().find(|r| r.name == body).unwrap();
+            match variant {
+                "changed-body" => {
+                    staged.bytes = sheet_payload(profile, "CovMxlFontValue01");
+                    assert_ne!(staged.bytes, original);
+                    staged.data_size = staged.bytes.len() as u64;
+                }
+                "attributes" => staged.attributes ^= 1,
+                "owner-version" | "body-version" => {
+                    let name = if variant == "owner-version" {
+                        &owner
+                    } else {
+                        &body
+                    };
+                    let versions = before
+                        .staged
+                        .iter_mut()
+                        .find(|r| r.name == "versions")
+                        .unwrap();
+                    versions.bytes = ibcmd_module_blob::patch_versions_blob_bytes(
+                        &versions.bytes,
+                        std::slice::from_ref(name),
+                        false,
+                    )
+                    .unwrap()
+                    .blob;
+                    versions.data_size = versions.bytes.len() as u64;
+                }
+                _ => {}
+            }
+            before.validate().unwrap();
+            let mut durable = before.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = PgTarget::new(
+                &listener.local_addr().unwrap().to_string(),
+                "synthetic",
+                None,
+                None,
+            )
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                let log = serve(
+                    listener.accept().unwrap().0,
+                    &mut durable,
+                    Scenario::Success,
+                );
+                (durable, log)
+            });
+            let scratch = test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+                "ibcmd-pg-existing-sheet-{}",
+                Uuid::new_v4().simple()
+            )));
+            let result = apply(
+                &PgClient::new(target),
+                &Options {
+                    bootstrap: Some(BootstrapOptions {
+                        profile,
+                        ..Default::default()
+                    }),
+                    recovery_root: scratch.join("preimages"),
+                    rehearse: false,
+                },
+            );
+            let (after, log) = worker.join().unwrap();
+            if variant == "copy" {
+                result.unwrap();
+                let mut expected = keyed(&before.active);
+                expected.extend(keyed(&before.staged));
+                assert_eq!(keyed(&after.active), expected);
+                assert!(after.staged.is_empty());
+                assert_eq!(after.published_schema, before.published_schema);
+                assert_eq!(after.schema_storage, before.schema_storage);
+            } else {
+                assert!(result.is_err(), "{profile:?}/{variant}");
+                assert_eq!(before, after);
+                assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+                assert!(
+                    log.iter()
+                        .all(|q| !q.starts_with("DELETE") && !q.starts_with("COPY"))
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
     let _engine = ibcmd_cancel::engine();
@@ -855,6 +1028,8 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
             (Scenario::Success, Some("next")),
             (Scenario::Success, Some("identical-bad")),
             (Scenario::Success, Some("identical-good")),
+            (Scenario::Success, Some("reimport-bad")),
+            (Scenario::Success, Some("reimport-good")),
             (Scenario::Success, Some("unknown-suffix")),
             (Scenario::Success, Some("owner")),
             (Scenario::Success, Some("version")),
@@ -872,6 +1047,25 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                     let record = before.staged.iter_mut().find(|r| r.name == body).unwrap();
                     record.bytes.pop();
                     record.data_size = record.bytes.len() as u64;
+                }
+                Some("reimport-bad" | "reimport-good") => {
+                    if invalid == Some("reimport-bad") {
+                        let record = before.active.iter_mut().find(|r| r.name == body).unwrap();
+                        record.bytes.push(0);
+                        record.data_size = record.bytes.len() as u64;
+                    }
+                    before.staged.clone_from(&before.active);
+                    let mut marker = before
+                        .active
+                        .iter()
+                        .find(|r| r.name == "root")
+                        .unwrap()
+                        .clone();
+                    marker.name = "deleted".into();
+                    marker.attributes = 0;
+                    marker.bytes = ibcmd_module_blob::deleted_row(&[]).unwrap();
+                    marker.data_size = marker.bytes.len() as u64;
+                    before.staged.push(marker);
                 }
                 Some("identical-bad") => {
                     // A different selected template really changes. This one
@@ -960,7 +1154,7 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                 _ => {}
             }
             let successful = scenario == Scenario::Success
-                && (invalid.is_none() || invalid == Some("identical-good"));
+                && matches!(invalid, None | Some("identical-good" | "reimport-good"));
             let initial = before.clone();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = PgTarget::new(
@@ -1018,6 +1212,9 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                 assert!(published.staged.is_empty());
                 let mut expected = keyed(&before.active);
                 expected.extend(keyed(&before.staged));
+                if invalid == Some("reimport-good") {
+                    assert!(expected.remove(&("deleted", 0)).is_some());
+                }
                 assert_eq!(keyed(&published.active), expected);
                 assert_eq!(published.params, before.params);
                 assert_eq!(published.published_schema, before.published_schema);

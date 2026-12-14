@@ -496,6 +496,17 @@ fn assert_refusal(path: &Path, profile: BootstrapProfile, reason: &str) {
 }
 
 fn catalog_with_retained_template(case: &str) {
+    check_retained_template(case, false);
+}
+
+#[test]
+fn identical_reimport_checks_retained_template_bodies_and_stamps() {
+    for case in ["invalid", "unknown-suffix", "nil-version"] {
+        check_retained_template(case, true);
+    }
+}
+
+fn check_retained_template(case: &str, reimport: bool) {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let scratch = fixture();
         stage_cohort(&scratch.0, profile, false, false, true);
@@ -574,6 +585,18 @@ fn catalog_with_retained_template(case: &str) {
             _ => panic!("unknown test case"),
         };
         if let Some(reason) = reason {
+            if reimport {
+                pending.clone_from(&active);
+                let mut marker = pending
+                    .iter()
+                    .find(|r| r.file_name == "root")
+                    .unwrap()
+                    .clone();
+                marker.file_name = "deleted".into();
+                marker.binary = ibcmd_module_blob::deleted_row(&[]).unwrap();
+                marker.data_size = marker.binary.len() as u64;
+                pending.push(marker);
+            }
             open_for_write(&scratch.0)
                 .unwrap()
                 .mutate(&[

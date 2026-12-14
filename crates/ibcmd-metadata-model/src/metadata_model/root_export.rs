@@ -821,7 +821,11 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
                 // CommonAttribute's declared top-level name may itself
                 // contain a period (the root collection proves ownership).
                 .filter(|name| {
-                    if kind == ibcmd_schema::common_attribute::KIND {
+                    if matches!(
+                        kind,
+                        ibcmd_schema::common_attribute::KIND
+                            | ibcmd_schema::metadata_kind::COMMON_FORM_KIND
+                    ) {
                         ibcmd_1c_text::is_source_path_segment(name)
                     } else {
                         !name.is_empty() && !name.contains('.')

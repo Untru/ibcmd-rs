@@ -30,3 +30,35 @@ recovery states; extension routes also require the external `rac` program.
   selected-object writer rather than a separate backend format.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.
+
+### Common forms in the initial configuration (#817)
+
+Include verified common form descriptors and their measured managed
+bundles in the shared File, PostgreSQL and SQL Server first-publication
+plan. A successful stage alone leaves the active configuration unchanged.
+
+### Reimport of the complete active ordinary configuration (#817)
+
+A direct export followed by a full XML import may retain the active
+generation. The File and PostgreSQL publishers need to distinguish an
+identical, complete preparation from a collision that changes storage.
+
+Also classify the three-row SQL Server service refresh observed on
+8.5.1.1529 separately from a full same-generation reimport.
+
+### Spreadsheet publication (#817)
+
+Allow first publication and validated copies of ordinary common spreadsheet
+templates. These source fixtures already stage and export, but active
+publication currently refuses the declared template type.
+
+### Common data composition schemas (#817)
+
+Allow first publication and verified replay of ordinary, framed common
+data composition schemas. The existing writer already stages these bodies.
+
+### Graphical and empty common templates (#817)
+
+Promote validated graphical schemas and retain declared common templates
+that have no body. These inputs already survive staging and export on both
+supported dialects. They currently stop the entire first publication.

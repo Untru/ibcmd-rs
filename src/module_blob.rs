@@ -1628,7 +1628,7 @@ mod tests {
         )?;
         let source = MetadataSourceContext::new(root.clone());
         let xml = br##"<?xml version="1.0" encoding="UTF-8"?>
-<Style xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.21">
+<Style xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.20">
 	<Item name="FormBackColor">
 		<Color>web:Cream</Color>
 	</Item>
@@ -1660,6 +1660,18 @@ mod tests {
             "{{0,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb},1,{7,2,60,{-20},400,0,0,1,1,100}}"
         ));
         assert!(text.ends_with("1,100}}}"));
+
+        // The same mixed style without a brand still uses revision 2 on 8.5.
+        let modern = std::str::from_utf8(xml)?.replace("version=\"2.20\"", "version=\"2.21\"");
+        let packed = super::pack_style_body_blob_from_xml(modern.as_bytes(), Some(&source))?;
+        let text = String::from_utf8(super::inflate_raw(&packed.blob)?)?.replace("\r\n", "");
+        assert!(text.starts_with("\u{feff}{2,5,{{-1},0,{4,2,{20},2}}"));
+        assert!(text.contains("{{-18},2,{3,1,{-18},0,0,0}}"));
+        assert!(text.contains("{{-20},1,{8,2,0,{-20},1,100}}"));
+        assert!(text.contains("{{0,aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa},0,{4,0,{13158655},0}}"));
+        assert!(text.ends_with(
+            "{{0,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb},1,{8,2,60,{-20},400,0,0,1,1,100}},{0}}"
+        ));
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
