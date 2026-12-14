@@ -23,7 +23,9 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
-    configuration_service::{ConfigurationVersions, inflate_complete_row},
+    configuration_service::{
+        ConfigurationVersions, inflate_complete_row, inflate_complete_row_bounded,
+    },
     help_search::{self, HelpDocument},
     service_cache::{
         self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, ScalarTemplateKind,
@@ -172,6 +174,7 @@ pub(super) fn has_help(staged: &BTreeMap<String, &Vec<u8>>, kind: &str, owner: &
 /// Build the literal index from the same staged Help bodies and version IDs
 /// that the transaction promotes to Config. Linguistic expansion is separate.
 pub(super) fn plan_initial_help_search<'a>(
+    existing_files: &BTreeMap<String, &Vec<u8>>,
     staged: &BTreeMap<String, &Vec<u8>>,
     objects: impl IntoIterator<Item = &'a ObjectFacts>,
     language_codes: &BTreeMap<String, String>,
@@ -254,11 +257,12 @@ pub(super) fn plan_initial_help_search<'a>(
             });
         }
         let index = help_search::encode(&documents)?;
-        for (name, payload) in protocol::help_search_file_names(language).into_iter().zip([
-            index.documents,
-            index.postings,
-            index.vocabulary,
-        ]) {
+        let names = protocol::help_search_file_names(language);
+        let payloads = [index.documents, index.postings, index.vocabulary];
+        if !publish_help_index(existing_files, &names, &payloads)? {
+            continue;
+        }
+        for (name, payload) in names.into_iter().zip(payloads) {
             rows.push(ServiceRow {
                 name,
                 bytes: deflate(&payload)?,
@@ -266,6 +270,36 @@ pub(super) fn plan_initial_help_search<'a>(
         }
     }
     Ok(rows)
+}
+
+/// Initial publication owns no previous configuration. Accept all three
+/// empty streams as an initialized index, and leave identical streams
+/// byte-for-byte intact (including their compression and timestamps).
+fn publish_help_index(
+    existing_files: &BTreeMap<String, &Vec<u8>>,
+    names: &[String; 3],
+    payloads: &[Vec<u8>; 3],
+) -> Result<bool> {
+    let stored = names
+        .each_ref()
+        .map(|name| existing_files.get(&name.to_ascii_lowercase()));
+    if stored.iter().all(Option::is_none) {
+        return Ok(true);
+    }
+    let mut empty = true;
+    let mut identical = true;
+    for (stream, expected) in stored.into_iter().zip(payloads) {
+        let stream = stream.context("incomplete existing HelpSearch index")?;
+        let bytes = inflate_complete_row_bounded(stream, expected.len())
+            .context("invalid existing HelpSearch stream")?;
+        empty &= bytes.is_empty();
+        identical &= bytes == *expected;
+    }
+    ensure!(
+        empty || identical,
+        "existing HelpSearch index differs from staged Help"
+    );
+    Ok(!identical)
 }
 
 #[cfg(test)]

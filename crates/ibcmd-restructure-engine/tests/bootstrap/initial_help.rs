@@ -403,3 +403,121 @@ fn initial_html_help_index_preserves_visible_text_after_implicit_head_and_raw_sc
         );
     }
 }
+
+fn with_indexed_catalog(profile: BootstrapProfile, language: &str) -> BootstrapInput {
+    let mut input = object_input(profile, false, Some(1));
+    let owner = descriptor_names(&input, "Catalog").remove(0);
+    let page = ibcmd_1c_text::platform_base64_token(b"<html><body>Topic</body></html>");
+    let body = format!("\u{feff}{{5,1,\"{language}\",\r\n{page},0}}");
+    input
+        .staged_rows
+        .insert(format!("{owner}.1"), deflate(body.as_bytes()).unwrap());
+    regenerate_versions(&mut input);
+    input
+}
+
+#[test]
+fn initial_help_replaces_only_empty_or_identical_master_indexes() {
+    use ibcmd_restructure::service_cache::help_search_file_names;
+    for (profile, language) in [
+        (BootstrapProfile::Platform83, "ru"),
+        (BootstrapProfile::Platform85, "en"),
+    ] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = with_indexed_catalog(profile, language);
+        let keys = help_search_file_names(language);
+        let planned = plan(&input, &options).unwrap();
+        let streams = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            keys.each_ref().map(|name| {
+                let row = plan.files.iter().find(|row| row.name == *name).unwrap();
+                inflate(&row.bytes).unwrap()
+            })
+        };
+        let expected = streams(&planned);
+        assert!(expected.iter().all(|bytes| !bytes.is_empty()));
+        let names = keys.each_ref().map(|name| name.to_uppercase());
+        input.files.insert(
+            format!("userDocs_{language}_0123456789abcdef0123456789abcdef01234567.bin"),
+            vec![42],
+        );
+        input.files.insert("userDocs_de.bin".into(), vec![43]);
+        assert_eq!(streams(&plan(&input, &options).unwrap()), expected);
+        // Raw DEFLATE 03 00 is a complete zero-byte stream. A single
+        // stream does not establish ownership of the other two names.
+        let empty = vec![3, 0];
+        input.files.insert(names[0].clone(), empty.clone());
+        assert!(plan(&input, &options).is_err());
+        for key in &names {
+            input.files.insert(key.clone(), empty.clone());
+        }
+        assert_eq!(streams(&plan(&input, &options).unwrap()), expected);
+        for (name, body) in names.iter().zip(&expected) {
+            input.files.insert(name.clone(), deflate(body).unwrap());
+        }
+        let unchanged = plan(&input, &options).unwrap();
+        assert!(unchanged.files.iter().all(|row| !keys.contains(&row.name)));
+        let mut stale = input.clone();
+        regenerate_versions(&mut stale);
+        assert!(
+            plan(&stale, &options).is_err(),
+            "replaced an index from another generation"
+        );
+        for name in &names {
+            let original = input.files.remove(name).unwrap();
+            for replacement in [
+                None,
+                Some(vec![]),
+                Some([empty.as_slice(), &[0]].concat()),
+                Some(deflate(b"unrecognized").unwrap()),
+                Some(empty.clone()),
+            ] {
+                if let Some(row) = replacement {
+                    input.files.insert(name.clone(), row);
+                }
+                let Err(error) = plan(&input, &options) else {
+                    panic!("overwrote incomplete or unverified index {name}")
+                };
+                assert!(format!("{error:#}").contains("HelpSearch"), "{error:#}");
+            }
+            input.files.insert(name.clone(), original);
+        }
+    }
+}
+
+#[test]
+fn help_language_cannot_address_a_search_shard_or_a_path() {
+    for (profile, code) in [
+        (BootstrapProfile::Platform83, "ru"),
+        (BootstrapProfile::Platform85, "en"),
+    ] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = with_indexed_catalog(profile, code);
+        let language = descriptor_names(&input, "Language").remove(0);
+        let original = String::from_utf8(inflate(&input.staged_rows[&language]).unwrap()).unwrap();
+        let (before, after) = original.rsplit_once(&format!("\"{code}\"")).unwrap();
+        for invalid in [
+            "en_0123456789abcdef0123456789abcdef01234567",
+            "../en",
+            "ru\\en",
+            "en.bin",
+            "en ",
+            "en__us",
+        ] {
+            let modified = format!("{before}\"{invalid}\"{after}");
+            input
+                .staged_rows
+                .insert(language.clone(), deflate(modified.as_bytes()).unwrap());
+            regenerate_versions(&mut input);
+            let Err(error) = plan(&input, &options) else {
+                panic!("invalid HelpSearch language accepted {invalid}")
+            };
+            assert!(format!("{error:#}").contains("HelpSearch"), "{error:#}");
+        }
+    }
+}

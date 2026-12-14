@@ -373,7 +373,7 @@ fn plan_with(
     );
     let staged = normalized("ConfigSave", &input.staged_rows)?;
     let params = normalized("Params", &input.params)?;
-    let files = normalized("Files", &input.files)?;
+    let existing_files = normalized("Files", &input.files)?;
     let schema = DbSchema::parse_strict(&input.schema)?;
     let schema_names = validate_schema_census(&schema)?;
     let names = DbNames::parse_strict(
@@ -409,11 +409,11 @@ fn plan_with(
         "bootstrap found existing service information or extensions"
     );
     ensure!(
-        !files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
+        !existing_files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
         "bootstrap found an existing mobile generation"
     );
     ensure!(
-        !files
+        !existing_files
             .keys()
             .any(|name| external_sources::is_registry_file(name)),
         "bootstrap found an existing external source registry"
@@ -1556,6 +1556,7 @@ fn plan_with(
             |identity| Ok(staged[identity].clone()),
         )?;
         files.extend(resources::plan_initial_help_search(
+            &existing_files,
             &staged,
             physical_objects.iter().map(|(_, facts, _)| facts),
             &language_codes,
@@ -1658,11 +1659,14 @@ fn declared_help_languages<'a>(
         let code = object
             .child("Properties")
             .and_then(|properties| properties.child("LanguageCode"))
-            .map(|code| code.text.trim())
-            .filter(|code| !code.is_empty())
+            .map(|code| code.text.as_str())
             .context("declared HelpSearch Language has no code")?;
         ensure!(
-            codes.insert(code.to_owned()),
+            protocol::valid_help_search_language(code),
+            "invalid HelpSearch Language code"
+        );
+        ensure!(
+            codes.insert(code.to_ascii_lowercase()),
             "duplicate HelpSearch Language code {code}"
         );
         languages.insert(identity.clone(), code.to_owned());

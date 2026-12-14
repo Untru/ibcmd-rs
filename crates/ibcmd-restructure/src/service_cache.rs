@@ -69,6 +69,21 @@ pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
 pub const HELP_SEARCH_FILE_PREFIXES: [&str; 3] = ["userDocs", "userPostings", "userVocabulary"];
 pub const HELP_PAGE_UUID: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
 
+/// A language used in a master Files name must remain a single language
+/// tag. In particular it must not absorb the underscore and SHA-1 suffix
+/// reserved for a separate search shard.
+pub fn valid_help_search_language(language: &str) -> bool {
+    let mut components = language.split(['-', '_']);
+    components
+        .next()
+        .is_some_and(|base| !base.is_empty() && base.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        && components
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && !language.rsplit_once('_').is_some_and(|(_, suffix)| {
+            suffix.len() == 40 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 pub fn help_search_file_names(language: &str) -> [String; 3] {
     HELP_SEARCH_FILE_PREFIXES.map(|prefix| format!("{prefix}_{language}.bin"))
 }
@@ -473,6 +488,26 @@ pub const COMMON_FORM_TYPE_PROPERTY: &str = "15";
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn help_search_language_tags_never_name_shards() {
+        for language in ["en", "RU", "de_DE", "es-419", "zh-Hans-CN"] {
+            assert!(valid_help_search_language(language), "{language}");
+        }
+        for invalid in [
+            "",
+            "_en",
+            "en_",
+            "ru-DE-",
+            "en--US",
+            "en.1",
+            "en/US",
+            "en\\US",
+            "en_0123456789ABCDEF0123456789ABCDEF01234567",
+        ] {
+            assert!(!valid_help_search_language(invalid), "{invalid}");
+        }
+    }
 
     #[test]
     fn every_empty_layout_has_one_versioned_identity() {
