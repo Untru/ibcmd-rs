@@ -180,10 +180,13 @@ fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
     if atom(item(fields, 0)?)? != "4" {
         bail!("not a picture: {}", short(node));
     }
-    if atom(item(fields, 1)?)? == "0" {
+    let present = atom(item(fields, 1)?)?;
+    if present == "0" {
         return Ok(el("Picture"));
     }
     let reference = match list(item(fields, 2)?)? {
+        // PictureSource::Code(0) and PictureSource::None share the {0} payload.
+        [code] if present == "1" && atom(code)? == "0" => "0".to_owned(),
         [code] => {
             let code = number(code)?;
             let name = STD_PICTURE_CODES
@@ -389,6 +392,45 @@ mod tests {
             write_document(&original, version)
         );
         row
+    }
+
+    #[test]
+    fn subsystem_picture_distinguishes_absence_from_a_zero_reference() {
+        use crate::metadata_model::brace::parse_row;
+        use crate::metadata_model::common::Picture;
+
+        let context = context();
+        let empty = element("<Picture/>");
+        let zero = element(
+            "<Picture><xr:Ref>0</xr:Ref><xr:LoadTransparent>false</xr:LoadTransparent></Picture>",
+        );
+        // Matched 2.21 subsystem XML and stored rows distinguish <Picture/>
+        // from an explicit zero reference. The writer also accepts omission.
+        for (xml, raw) in [
+            (None, r#"{4,0,{0},"",-1,-1,1,0,""}"#),
+            (Some(&empty), r#"{4,0,{0},"",-1,-1,1,0,""}"#),
+            (Some(&zero), r#"{4,1,{0},"",-1,-1,0,0,""}"#),
+        ] {
+            let stored = Picture::from_xml(xml, &context).unwrap().to_brace();
+            assert_eq!(stored, parse_row(raw.as_bytes()).unwrap());
+            let decoded = picture(&stored, &NameIndex::default()).unwrap();
+            assert_eq!(
+                write_document(&decoded, &context.version),
+                write_document(xml.unwrap_or(&empty), &context.version)
+            );
+        }
+    }
+
+    #[test]
+    fn subsystem_picture_rejects_unknown_codes() {
+        for raw in [
+            r#"{4,1,{98765},"",-1,-1,0,0,""}"#,
+            r#"{4,2,{0},"",-1,-1,0,0,""}"#,
+        ] {
+            let row = crate::metadata_model::brace::parse_row(raw.as_bytes()).unwrap();
+            let err = picture(&row, &NameIndex::default()).unwrap_err();
+            assert!(err.to_string().contains("unknown picture code"));
+        }
     }
 
     #[test]
