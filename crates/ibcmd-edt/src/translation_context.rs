@@ -12,6 +12,7 @@ pub enum TranslationSourceFormat {
 pub enum TranslationResourceKind {
     Metadata,
     Form,
+    Flowchart,
     Module,
     Template,
 }
@@ -138,6 +139,12 @@ fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
             _ => None,
         };
     }
+    if file == "Flowchart.scheme" && matches!(parts.as_slice(), ["BusinessProcesses", _]) {
+        return Some((
+            TranslationResourceKind::Flowchart,
+            format!("{directory}/Flowchart"),
+        ));
+    }
     if file == "Form.form"
         && (is_form_directory(&parts)
             || matches!(parts.as_slice(), [form @ .., "BaseForm"] if is_form_directory(form)))
@@ -178,6 +185,10 @@ fn designer_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
         return Some((Metadata, format!("{collection}/{name}/{name}")));
     }
     match parts.as_slice() {
+        ["BusinessProcesses", owner, "Ext", "Flowchart.xml"] => Some((
+            TranslationResourceKind::Flowchart,
+            format!("BusinessProcesses/{owner}/Flowchart"),
+        )),
         [directory @ .., "Ext", "Template.xml"] if is_template_directory(directory) => {
             Some((Template, format!("{}/Template", directory.join("/"))))
         }

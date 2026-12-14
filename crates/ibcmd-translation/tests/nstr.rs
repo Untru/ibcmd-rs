@@ -379,6 +379,66 @@ fn contextual_nstr_literals_are_translated_outside_the_builtin_call() {
     assert!(result.text.contains("Other = \"en = 'Saved %1'\";"));
 }
 
+fn edt_options() -> NstrOptions<'static> {
+    NstrOptions {
+        key_case: KeyCase::LanguageToolContext {
+            case_sensitive: false,
+        },
+        target_languages: &["ro", "ru"],
+        fill_from_source: true,
+        ..options()
+    }
+}
+
+#[test]
+fn edt_recognizes_localized_literals_and_fills_missing_languages() {
+    let source = concat!(
+        "Function Caption()\n",
+        "    Fill(Item, \"Title\", \"en = 'Save'\"); // @NStr-2\n",
+        "    Raise \"en = 'Error'\";\n",
+        "    Return \"en = 'Next'\"; // @NStr-1\n",
+        "EndFunction\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dict = dictionary(temp.path(), "Method.Caption.NStr.Save.Lines=Salvare\n");
+    let text = translate_nstr(source, &[dict], &edt_options())
+        .unwrap()
+        .text;
+    assert!(text.contains("ru = 'Save'") && text.contains("ro = 'Salvare'"));
+    assert!(text.contains("ru = 'Error'") && text.contains("ro = 'Next'"));
+}
+
+#[test]
+fn edt_literal_annotations_override_nstr_inference() {
+    let source = concat!(
+        "Procedure Render()\n",
+        "    Add(\"Key\", NStr(\"en = 'Keep'\")); // @NON-NLS-1\n",
+        "    Add(NStr(\"en = 'Skip'\"), \"Key\"); //@NON-NLS-1, @NON-NLS-2\n",
+        "    Add(NStr(\"ru = 'A';\n        |en = 'B'\")); // @query-part\n",
+        "    Raise NStr(\"en = 'Failure'\" + Suffix);\n",
+        "    Add(NStr(\"en = 'Send'\"), \"user@example.org\n        |next line\");\n",
+        "EndProcedure\n",
+    );
+    let text = translate_nstr(source, &[], &edt_options()).unwrap().text;
+    assert!(text.contains("ro = 'Keep'"));
+    assert!(text.contains("NStr(\"en = 'Skip'\")"));
+    assert!(!text.contains("ro = 'B'"));
+    assert!(text.contains("ro = 'Failure'\" + Suffix"));
+    assert!(text.contains("ro = 'Send'") && text.contains("user@example.org"));
+}
+
+#[test]
+fn edt_decimal_ending_in_dot_before_then_starts_a_new_assignment() {
+    let source = "Procedure Save()\nIf Row.Amount = 0. Then\nErrorText = NStr(\"en = 'Empty'\");\nEndIf;\nEndProcedure";
+    let temp = tempfile::tempdir().unwrap();
+    let dict = dictionary(
+        temp.path(),
+        "Method.Save.Var.ErrorText.NStr.Empty.Lines=Gol\n",
+    );
+    let result = translate_nstr(source, &[dict], &edt_options()).unwrap();
+    assert!(result.text.contains("ro = 'Gol'"));
+}
+
 #[test]
 fn edt_assignment_does_not_use_the_method_level_key() {
     let temp = tempfile::tempdir().unwrap();
@@ -389,8 +449,10 @@ fn edt_assignment_does_not_use_the_method_level_key() {
     let source = concat!(
         "Procedure Notice()\n",
         "\tFailure = NStr(\"en = 'Operation failed'\");\n",
-        "\tNotification.Text = NStr(\"en = 'Operation failed'\");\n",
         "\tExplanation = Describe(NStr(\"en = 'Operation failed'\"));\n",
+        "\tNotification.Text = NStr(\"en = 'Operation failed'\");\n",
+        "\tNotification.Text.Value = NStr(\"en = 'Operation failed'\");\n",
+        "\tNotifications[Index] = NStr(\"en = 'Operation failed'\");\n",
         "\tRaise NStr(\"en = 'Operation failed'\");\n",
         "EndProcedure\n",
     );
@@ -402,22 +464,61 @@ fn edt_assignment_does_not_use_the_method_level_key() {
         ..options()
     };
     let result = translate_nstr(source, &projects, &options).unwrap();
-    assert_eq!(
-        result.findings[0].key.as_deref(),
-        Some("Method.Notice.Var.Failure.NStr.Operation failed.Lines")
-    );
-    assert_eq!(
-        result.findings[0].value.as_deref(),
-        Some("Operation failed")
-    );
-    assert!(result.findings[0].origins.is_empty());
-    for finding in &result.findings[1..] {
+    assert_eq!(result.findings.len(), 6);
+    let receivers = ["Failure", "Explanation", "Notification"];
+    for (finding, name) in result.findings.iter().zip(receivers) {
+        let key = format!("Method.Notice.Var.{name}.NStr.Operation failed.Lines");
+        assert_eq!(finding.key.as_deref(), Some(key.as_str()));
+        assert_eq!(finding.value.as_deref(), Some("Operation failed"));
+        assert!(finding.origins.is_empty());
+    }
+    for finding in &result.findings[receivers.len()..] {
         assert_eq!(finding.value.as_deref(), Some("Operațiune eșuată"));
         assert_eq!(
             finding.key.as_deref(),
             Some("Method.Notice.NStr.Operation failed.Lines")
         );
     }
+}
+
+#[test]
+fn edt_nested_assignment_uses_one_key_across_languages() {
+    let temp = tempfile::tempdir().unwrap();
+    let module = temp.path().join("src/CommonModules/Labels");
+    fs::create_dir_all(&module).unwrap();
+    let method = "Method.Notice.NStr.Failed.Lines";
+    let key = "Method.Notice.Var.Detail.NStr.Failed.Lines";
+    fs::write(module.join("Module_ro.lstr"), format!("{method}=Eșec\n")).unwrap();
+    fs::write(
+        module.join("Module_ru.lstr"),
+        format!("{method}=Ошибка\n{key}=Сбой\n"),
+    )
+    .unwrap();
+    let projects = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let source = concat!(
+        "Procedure Notice()\n",
+        "\tDetail = Text.Describe(\n",
+        "\t\tNStr(\"en = 'Failed'\"));\n",
+        "EndProcedure\n",
+    );
+    let options = NstrOptions {
+        key_case: KeyCase::LanguageToolContext {
+            case_sensitive: false,
+        },
+        target_languages: &["ro", "ru"],
+        fill_from_source: true,
+        ..options()
+    };
+    let result = translate_nstr(source, &projects, &options).unwrap();
+    assert!(result.text.contains("ro = 'Failed'"));
+    assert!(result.text.contains("ru = 'Сбой'"));
+    let [ro, ru] = result.findings.as_slice() else {
+        panic!("expected one finding per language");
+    };
+    assert_eq!(ro.key.as_deref(), Some(key));
+    assert!(ro.origins.is_empty());
+    assert_eq!(ru.key.as_deref(), Some(key));
+    assert_eq!(ru.origins[0].line, 2);
 }
 
 #[test]

@@ -18,13 +18,19 @@ use std::rc::Rc;
 pub(crate) const DESIGNER_DATA_CORE: &str = "http://v8.1c.ru/8.1/data/core";
 
 const NESTED_METADATA_SCOPES: &[(&str, &str)] = &[
+    ("AddressingAttribute", "AddressingAttributes"),
     ("Attribute", "Attributes"),
+    ("Column", "Columns"),
     ("Command", "Commands"),
     ("Dimension", "Dimensions"),
     ("EnumValue", "EnumValues"),
     ("Form", "Forms"),
+    ("Language", "Languages"),
     ("Method", "Methods"),
+    ("Operation", "Operations"),
+    ("Parameter", "Parameters"),
     ("Resource", "Resources"),
+    ("StandardAttribute", "StandardAttributes"),
     ("TabularSection", "TabularSections"),
     ("Template", "Templates"),
     ("URLTemplate", "URLTemplates"),
@@ -197,7 +203,7 @@ pub(crate) fn preview_selected(
     include: impl Fn(TranslationResourceKind) -> bool,
 ) -> Result<Inventory, String> {
     preview_selected_with_fallbacks(tree, projects, options, selection, include)
-        .map(|(inventory, _)| inventory)
+        .map(|(inventory, ..)| inventory)
 }
 
 pub(crate) fn preview_selected_with_fallbacks(
@@ -206,7 +212,7 @@ pub(crate) fn preview_selected_with_fallbacks(
     options: &PreviewOptions<'_>,
     selection: Option<&InterfaceSelection>,
     include: impl Fn(TranslationResourceKind) -> bool,
-) -> Result<(Inventory, SourceFallbacks), String> {
+) -> Result<(Inventory, SourceFallbacks, Vec<SourcePath>), String> {
     let owner = options.owners.first().ok_or("missing translation owner")?;
     let source_language = options.source_language.to_ascii_lowercase();
     if !crate::language_code(&source_language) || options.target_languages.is_empty() {
@@ -270,6 +276,7 @@ pub(crate) fn preview_selected_with_fallbacks(
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
     let mut source_fallbacks = SourceFallbacks::new();
+    let mut spreadsheets = Vec::new();
     for file in selected_files {
         if options.format == TranslationSourceFormat::Edt
             && file.path().as_str().starts_with(".ibcmd-provenance/")
@@ -346,12 +353,15 @@ pub(crate) fn preview_selected_with_fallbacks(
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok(ResourceFields {
                 fields,
+                expressions,
                 format_keys,
                 unsupported_commands,
             }) => {
                 let caption = matches!(
                     resource.kind,
-                    TranslationResourceKind::Metadata | TranslationResourceKind::Form
+                    TranslationResourceKind::Metadata
+                        | TranslationResourceKind::Form
+                        | TranslationResourceKind::Flowchart
                 ) || is_form_appearance(resource);
                 let spreadsheet = options.format == TranslationSourceFormat::Edt
                     && file.path().as_str().ends_with(".mxlx");
@@ -360,6 +370,11 @@ pub(crate) fn preview_selected_with_fallbacks(
                 let rebuild_localized = options.format == TranslationSourceFormat::Edt
                     && fill_from_context
                     && (caption || spreadsheet);
+                // MoxelLoadingPostprocessor registers languages on the document,
+                // even when all its cells are parameters with no local strings.
+                if spreadsheet && rebuild_localized {
+                    spreadsheets.push(file.path().clone());
+                }
                 for command in unsupported_commands {
                     for &target in &caption_targets {
                         let mut diagnostic = file_diagnostic(
@@ -373,7 +388,16 @@ pub(crate) fn preview_selected_with_fallbacks(
                         entries.push(diagnostic);
                     }
                 }
-                for (key, variants) in fields {
+                for ((key, variants), is_expression) in fields
+                    .into_iter()
+                    .map(|entry| (entry, false))
+                    .chain(expressions.into_iter().map(|entry| (entry, true)))
+                {
+                    if variants.is_empty() && !rebuild_localized {
+                        continue;
+                    }
+                    let allow_missing_slot = (spreadsheet && key.starts_with("Formats."))
+                        || (key.starts_with("Language.") && key.ends_with(".Synonym"));
                     let normalize_format = english_formats && format_keys.contains(&key);
                     for &target in &caption_targets {
                         let mut entry = PreviewEntry {
@@ -441,6 +465,14 @@ pub(crate) fn preview_selected_with_fallbacks(
                                             Outcome::Translated(translation),
                                             false,
                                         );
+                                        // A source dictionary also fills only missing NStr variants.
+                                        if is_expression {
+                                            source_fallbacks.insert((
+                                                file.path().as_str().to_owned(),
+                                                key.clone(),
+                                                target.to_owned(),
+                                            ));
+                                        }
                                     }
                                     Outcome::Conflict(origins) => {
                                         apply_lookup(&mut entry, Outcome::Conflict(origins), false);
@@ -461,7 +493,9 @@ pub(crate) fn preview_selected_with_fallbacks(
                                     }
                                 }
                             }
-                        } else if entry.previous.is_some() && rebuild_localized {
+                        } else if rebuild_localized
+                            && (entry.previous.is_some() || allow_missing_slot)
+                        {
                             // A context key does not need source text to identify the field.
                             apply_lookup(
                                 &mut entry,
@@ -476,7 +510,31 @@ pub(crate) fn preview_selected_with_fallbacks(
                             );
                             if matches!(entry.status, PreviewStatus::Missing | PreviewStatus::Empty)
                             {
+                                if entry.previous.is_none() {
+                                    continue;
+                                }
                                 entry.status = PreviewStatus::Cleared;
+                            }
+                        }
+                        if is_expression
+                            && let (Some(source), Some(value), Some(origin)) = (
+                                entry.source.as_deref(),
+                                entry.value.as_deref(),
+                                entry.dictionary.first(),
+                            )
+                            && let Some((reason, blocking)) = crate::bsl::placeholder_issue(
+                                &crate::bsl::placeholders(source),
+                                value,
+                                options.placeholder_policy,
+                            )
+                        {
+                            entry.detail = Some(format!(
+                                "{reason} {target} translation from {}:{}",
+                                origin.path.display(),
+                                origin.line
+                            ));
+                            if blocking {
+                                entry.status = PreviewStatus::InvalidTranslation;
                             }
                         }
                         entries.push(entry);
@@ -514,6 +572,7 @@ pub(crate) fn preview_selected_with_fallbacks(
             interface_parts: selection.map(|selection| selection.describe(&targets)),
         },
         source_fallbacks,
+        spreadsheets,
     ))
 }
 
@@ -720,6 +779,7 @@ type Fields = BTreeMap<String, BTreeMap<String, String>>;
 
 struct ResourceFields {
     fields: Fields,
+    expressions: Vec<(String, BTreeMap<String, String>)>,
     format_keys: BTreeSet<String>,
     unsupported_commands: Vec<String>,
 }
@@ -778,6 +838,12 @@ impl<'a> NamespaceScope<'a> {
         uri == expected && (expected.is_some() || prefix.is_none())
     }
 
+    pub(crate) fn prefix_for(&self, namespace: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find_map(|(&prefix, &uri)| (uri == namespace && !prefix.is_empty()).then_some(prefix))
+    }
+
     pub(crate) fn has_type(&self, element: &XmlElement, namespace: &str, local: &str) -> bool {
         element.attributes().iter().any(|attribute| {
             let AttributeKind::Ordinary(name) = attribute.kind() else {
@@ -807,6 +873,7 @@ fn read_fields(
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
+    let mut expressions = Vec::new();
     let mut format_keys = BTreeSet::new();
     let mut unsupported_commands = Vec::new();
     match (resource.kind, options.domain) {
@@ -851,8 +918,26 @@ fn read_fields(
                             &member.scope,
                             |field| edt_metadata_field(field, &member.scope),
                         )?;
+                        // TLX can omit the synonym map. An adopted language without
+                        // a local synonym keeps that property in the base configuration.
+                        if member.element.name().local() == "languages"
+                            && !children(member.element).any(|node| {
+                                node.name().local() == "objectBelonging"
+                                    && leaf_text(node).as_deref() == Ok("Adopted")
+                            })
+                        {
+                            fields
+                                .entry(format!("{}.Synonym", member.prefix))
+                                .or_default();
+                        }
                     }
                 }
+                format_keys.extend(
+                    fields
+                        .keys()
+                        .filter(|key| key.ends_with(".Format") || key.ends_with(".EditFormat"))
+                        .cloned(),
+                );
             } else if resource.key_prefix.is_none() {
                 unsupported_commands = unsupported_designer_commands(
                     root,
@@ -952,11 +1037,28 @@ fn read_fields(
                 }
             }
         }
-        (TranslationResourceKind::Template, Domain::Interface) => {
+        (
+            TranslationResourceKind::Template | TranslationResourceKind::Flowchart,
+            Domain::Interface,
+        ) => {
             for (key, property) in xml_template_fields(root, resource)?.fields {
+                if matches!(
+                    property.element.name().local(),
+                    "expression" | "presentationExpression"
+                ) {
+                    for literal in crate::bsl::expression_literals(
+                        &leaf_text(property.element)?,
+                        &key,
+                        options.source_language,
+                    ) {
+                        // Repeated NStr calls may have different inline translations.
+                        expressions.push((literal.key, literal.variants));
+                    }
+                    continue;
+                }
                 let mut variants = BTreeMap::new();
                 read_wrapped_variants(&mut variants, property.element, &property.scope, &key)?;
-                if variants.is_empty() {
+                if variants.is_empty() && !key.starts_with("Formats.") {
                     continue;
                 }
                 if let Some(previous) = fields.get(&key) {
@@ -968,12 +1070,20 @@ fn read_fields(
                         );
                     }
                 } else {
-                    if is_form_appearance(resource) {
+                    if property.is_format
+                        || is_form_appearance(resource)
+                            && property.element.name().local() == "value"
+                    {
                         format_keys.insert(key.clone());
                     }
                     fields.insert(key, variants);
                 }
             }
+        }
+        (TranslationResourceKind::Flowchart, Domain::Model) => {
+            return Err(TemplateProblem::Unsupported(
+                "flowchart model symbols have no verified extraction",
+            ));
         }
         (TranslationResourceKind::Template, Domain::Model) => {
             return Err(TemplateProblem::Unsupported(
@@ -984,6 +1094,7 @@ fn read_fields(
     }
     Ok(ResourceFields {
         fields,
+        expressions,
         format_keys,
         unsupported_commands,
     })
@@ -1001,6 +1112,9 @@ pub(crate) fn xml_template_fields<'a>(
     root: &'a XmlElement,
     resource: &TranslationResource,
 ) -> Result<template::TemplateFields<'a>, TemplateProblem> {
+    if resource.kind == TranslationResourceKind::Flowchart {
+        return flowchart_fields(root);
+    }
     if !is_form_appearance(resource) {
         return template::fields(root);
     }
@@ -1015,6 +1129,7 @@ pub(crate) fn xml_template_fields<'a>(
     let root = template::TemplateElement {
         element: root,
         scope,
+        is_format: false,
     };
     let mut fields = Vec::new();
     for (item_index, item) in root
@@ -1022,6 +1137,18 @@ pub(crate) fn xml_template_fields<'a>(
         .filter(|item| item.element.name().local() == "item")
         .enumerate()
     {
+        if let Some(presentation) = item.child(SETTINGS_NS, "presentation")
+            && presentation.scope.has_type(
+                presentation.element,
+                DESIGNER_DATA_CORE,
+                "LocalStringType",
+            )
+        {
+            fields.push((
+                format!("Items.{item_index}.Presentation.Content"),
+                presentation,
+            ));
+        }
         let Some(appearance) = item.child(SETTINGS_NS, "appearance") else {
             continue;
         };
@@ -1047,6 +1174,56 @@ pub(crate) fn xml_template_fields<'a>(
                     format!("Items.{item_index}.Appearance.Items.{value_index}.Content"),
                     value,
                 ));
+            }
+        }
+    }
+    Ok(template::TemplateFields {
+        spreadsheet: None,
+        fields,
+    })
+}
+
+// Both EDT .scheme and Designer Flowchart.xml store captions as v8:item lists.
+// SchemeFeatureKeyComputer uses the item's id only when its name is empty.
+fn flowchart_fields(root: &XmlElement) -> Result<template::TemplateFields<'_>, TemplateProblem> {
+    const NS: &str = "http://v8.1c.ru/8.3/xcf/scheme";
+    let scope = NamespaceScope::default().with_element(root);
+    if root.name().local() != "GraphicalSchema" || !scope.matches(root, Some(NS)) {
+        return Err(TemplateProblem::Unsupported(
+            "expected a business process flowchart",
+        ));
+    }
+    let root = template::TemplateElement {
+        element: root,
+        scope,
+        is_format: false,
+    };
+    let mut fields = Vec::new();
+    if let Some(items) = root.child(NS, "Items") {
+        for item in items.children(NS) {
+            let Some(properties) = item.child(NS, "Properties") else {
+                continue;
+            };
+            let name = properties
+                .child(NS, "Name")
+                .map(|name| leaf_text(name.element))
+                .transpose()?
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    item.element.attributes().iter().find_map(|attribute| {
+                    matches!(attribute.kind(), AttributeKind::Ordinary(key) if key.raw() == "id")
+                        .then(|| attribute.value().to_owned())
+                })
+                });
+            for tag in ["Title", "ToolTip"] {
+                if let Some(property) = properties.child(NS, tag)
+                    && property.child(DESIGNER_DATA_CORE, "item").is_some()
+                {
+                    let name = name
+                        .as_deref()
+                        .ok_or("localized flowchart item has no name or id".to_string())?;
+                    fields.push((format!("Item.{name}.{tag}"), property));
+                }
             }
         }
     }
@@ -1116,11 +1293,20 @@ pub(crate) fn edt_metadata_members(
                 element.name().local(),
             ) {
                 (true, _, "attributes") | (false, "tabularSections", "attributes") => "Attribute",
+                (true, _, "addressingAttributes") => "AddressingAttribute",
+                (true, _, "columns") => "Column",
                 (true, _, "commands") => "Command",
                 (true, _, "dimensions") => "Dimension",
                 (true, _, "enumValues") => "EnumValue",
                 (true, _, "forms") => "Form",
+                (true, "Configuration", "languages") if child(element, "name").is_some() => {
+                    "Language"
+                }
+                (true, _, "operations") => "Operation",
+                (false, "operations", "parameters") => "Parameter",
                 (true, _, "resources") => "Resource",
+                (true, _, "standardAttributes")
+                | (false, "tabularSections", "standardAttributes") => "StandardAttribute",
                 (true, _, "tabularSections") => "TabularSection",
                 (true, _, "templates") => "Template",
                 (true, _, "urlTemplates") => "URLTemplate",
@@ -1128,9 +1314,9 @@ pub(crate) fn edt_metadata_members(
                 _ => continue,
             };
             let scope = scope.with_element(element);
-            let has_fields =
-                children(element).any(|field| edt_metadata_field(field, &scope).is_some());
-            let has_members = matches!(class, "TabularSection" | "URLTemplate");
+            let has_fields = class == "Language"
+                || children(element).any(|field| edt_metadata_field(field, &scope).is_some());
+            let has_members = matches!(class, "TabularSection" | "URLTemplate" | "Operation");
             if !has_fields && !has_members {
                 continue;
             }
@@ -1164,7 +1350,18 @@ pub(crate) fn edt_metadata_field(
         return None;
     }
     match field.name().local() {
+        "briefInformation" => Some("BriefInformation"),
+        "copyright" => Some("Copyright"),
         "detailedInformation" => Some("DetailedInformation"),
+        "vendorInformationAddress" => Some("VendorInformationAddress"),
+        "objectPresentation" => Some("ObjectPresentation"),
+        "extendedObjectPresentation" => Some("ExtendedObjectPresentation"),
+        "listPresentation" => Some("ListPresentation"),
+        "extendedListPresentation" => Some("ExtendedListPresentation"),
+        "recordPresentation" => Some("RecordPresentation"),
+        "extendedRecordPresentation" => Some("ExtendedRecordPresentation"),
+        "format" => Some("Format"),
+        "editFormat" => Some("EditFormat"),
         name => canonical_field(name),
     }
 }
@@ -1321,7 +1518,11 @@ pub(crate) fn edt_form_nested_properties(
         }
         add_edt_dynamic_list_titles(attribute, &attribute_scope, &mut properties)?;
     }
-    let mut pending = vec![(root, scope)];
+    let mut pending = vec![(root, scope.clone())];
+    pending.extend(
+        unqualified_children(root, &scope, "autoCommandBar")
+            .map(|bar| (bar, scope.with_element(bar))),
+    );
     while let Some((parent, scope)) = pending.pop() {
         for item in unqualified_children(parent, &scope, "items") {
             let item_scope = scope.with_element(item);
@@ -1329,6 +1530,13 @@ pub(crate) fn edt_form_nested_properties(
             let group = item_scope.has_type(item, FORM_NS, "FormGroup");
             let table = item_scope.has_type(item, FORM_NS, "Table");
             if table {
+                for addition in unqualified_children(item, &item_scope, "searchStringAddition") {
+                    add_edt_form_item_title(
+                        addition,
+                        item_scope.with_element(addition),
+                        &mut properties,
+                    )?;
+                }
                 for addition in unqualified_children(item, &item_scope, "searchControlAddition") {
                     let addition_scope = item_scope.with_element(addition);
                     let kind = unqualified_children(addition, &addition_scope, "type")
@@ -1422,6 +1630,24 @@ pub(crate) fn edt_form_nested_properties(
                         });
                     }
                 }
+            } else if item_scope.has_type(item, FORM_NS, "Decoration") {
+                for extension in unqualified_children(item, &item_scope, "extInfo") {
+                    let extension_scope = item_scope.with_element(extension);
+                    let tag = "nonselectedPictureText";
+                    if extension_scope.has_type(extension, FORM_NS, "PictureDecorationExtInfo")
+                        && unqualified_children(extension, &extension_scope, tag)
+                            .next()
+                            .is_some()
+                    {
+                        let name = edt_form_node_name(item, &item_scope)?;
+                        properties.push(EdtFormProperty {
+                            key: format!("Item.{name}.NonselectedPictureText"),
+                            parent: extension,
+                            tag,
+                            scope: extension_scope,
+                        });
+                    }
+                }
             } else if group {
                 for ext_info in unqualified_children(item, &item_scope, "extInfo") {
                     let ext_scope = item_scope.with_element(ext_info);
@@ -1486,31 +1712,75 @@ fn add_edt_dynamic_list_titles<'a>(
         if !extension_scope.has_type(extension, FORM_NS, "DynamicListExtInfo") {
             continue;
         }
-        for field in unqualified_children(extension, &extension_scope, "fields") {
-            let field_scope = extension_scope.with_element(field);
-            if !field_scope.has_type(field, SCHEMA_NS, "DataCompositionSchemaDataSetField") {
-                continue;
+        let mut add = |item: &'a XmlElement,
+                       item_scope: &NamespaceScope<'a>,
+                       tag,
+                       key: String|
+         -> Result<(), String> {
+            if let Some((value, value_scope)) = edt_dcs_local_value(item, item_scope, tag) {
+                let name = edt_form_node_name(attribute, scope)?;
+                properties.push(EdtFormProperty {
+                    key: format!("Attribute.{name}.{key}.LocalValue.Content"),
+                    parent: value,
+                    tag: "content",
+                    scope: value_scope,
+                });
             }
-            let Some((value, value_scope)) = edt_dcs_local_title(field, &field_scope) else {
-                continue;
-            };
-            let Some(field_name) = unqualified_children(field, &field_scope, "field")
+            Ok(())
+        };
+        // FormFeatureKeyComputer uses named fields and calculated paths, but nested
+        // data sets keep their position in the same fields collection.
+        for (index, field) in
+            unqualified_children(extension, &extension_scope, "fields").enumerate()
+        {
+            let field_scope = extension_scope.with_element(field);
+            let field_key =
+                if field_scope.has_type(field, SCHEMA_NS, "DataCompositionSchemaDataSetField") {
+                    let Some(name) = unqualified_children(field, &field_scope, "field")
+                        .next()
+                        .map(leaf_text)
+                        .transpose()?
+                        .filter(|name| !name.is_empty())
+                    else {
+                        continue;
+                    };
+                    format!("Field.{name}")
+                } else if field_scope.has_type(
+                    field,
+                    SCHEMA_NS,
+                    "DataCompositionSchemaNestedDataSet",
+                ) {
+                    format!("Fields.{index}")
+                } else {
+                    continue;
+                };
+            add(field, &field_scope, "title", format!("{field_key}.Title"))?;
+            for (index, choice) in
+                unqualified_children(field, &field_scope, "availableValues").enumerate()
+            {
+                add(
+                    choice,
+                    &field_scope.with_element(choice),
+                    "presentation",
+                    format!("{field_key}.AvailableValues.{index}.Presentation"),
+                )?;
+            }
+        }
+        for calculated in unqualified_children(extension, &extension_scope, "calculatedFields") {
+            let calculated_scope = extension_scope.with_element(calculated);
+            if let Some(path) = unqualified_children(calculated, &calculated_scope, "dataPath")
                 .next()
                 .map(leaf_text)
                 .transpose()?
-                .filter(|name| !name.is_empty())
-            else {
-                continue;
-            };
-            let attribute_name = edt_form_node_name(attribute, scope)?;
-            properties.push(EdtFormProperty {
-                key: format!(
-                    "Attribute.{attribute_name}.Field.{field_name}.Title.LocalValue.Content"
-                ),
-                parent: value,
-                tag: "content",
-                scope: value_scope,
-            });
+                .filter(|path| !path.is_empty())
+            {
+                add(
+                    calculated,
+                    &calculated_scope,
+                    "title",
+                    format!("Calc.{path}.Title"),
+                )?;
+            }
         }
         for (index, parameter) in
             unqualified_children(extension, &extension_scope, "parameters").enumerate()
@@ -1521,29 +1791,23 @@ fn add_edt_dynamic_list_titles<'a>(
             }) && !parameter_scope.has_type(parameter, SCHEMA_NS, "DataCompositionSchemaParameter") {
                 continue;
             }
-            let Some((value, value_scope)) = edt_dcs_local_title(parameter, &parameter_scope)
-            else {
-                continue;
-            };
-            let attribute_name = edt_form_node_name(attribute, scope)?;
-            properties.push(EdtFormProperty {
-                key: format!(
-                    "Attribute.{attribute_name}.Parameters.{index}.Title.LocalValue.Content"
-                ),
-                parent: value,
-                tag: "content",
-                scope: value_scope,
-            });
+            add(
+                parameter,
+                &parameter_scope,
+                "title",
+                format!("Parameters.{index}.Title"),
+            )?;
         }
     }
     Ok(())
 }
 
-fn edt_dcs_local_title<'a>(
+fn edt_dcs_local_value<'a>(
     item: &'a XmlElement,
     scope: &NamespaceScope<'a>,
+    tag: &'static str,
 ) -> Option<(&'a XmlElement, NamespaceScope<'a>)> {
-    let title = unqualified_children(item, scope, "title").next()?;
+    let title = unqualified_children(item, scope, tag).next()?;
     let title_scope = scope.with_element(title);
     let value = unqualified_children(title, &title_scope, "localValue").next()?;
     let value_scope = title_scope.with_element(value);

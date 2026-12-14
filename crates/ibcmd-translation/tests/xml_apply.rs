@@ -92,6 +92,149 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
 }
 
 #[test]
+fn edt_metadata_flowchart_uses_item_names_and_numeric_ids() {
+    let path = "src/BusinessProcesses/Approval/Flowchart.scheme";
+    let scheme = r#"<GraphicalSchema xmlns="http://v8.1c.ru/8.3/xcf/scheme" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <Items>
+    <Activity id="3"><Properties><Name>Check</Name>
+      <Title><v8:item><v8:lang>en</v8:lang><v8:content>Check</v8:content></v8:item></Title>
+    </Properties></Activity>
+    <ConnectionLine id="4"><Properties>
+      <ToolTip><v8:item><v8:lang>en</v8:lang><v8:content>Yes</v8:content></v8:item></ToolTip>
+    </Properties></ConnectionLine>
+  </Items>
+</GraphicalSchema>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, &scheme.replace('\n', "\r\n")),
+    ])
+    .unwrap();
+    let dict = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/BusinessProcesses/Approval/Flowchart_ro.lstr".to_owned(),
+            b"Item.Check.Title=Verificare\nItem.4.ToolTip=Da\\nNu\n".to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dict], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|e| e.path().as_str() == path)
+        .unwrap();
+    let xml = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(xml.contains("<v8:lang>ro</v8:lang><v8:content>Verificare</v8:content>"));
+    assert!(xml.contains("<v8:lang>ro</v8:lang><v8:content>Da\r\nNu</v8:content>"));
+}
+
+#[test]
+fn edt_metadata_language_synonyms_can_come_only_from_the_dictionary() {
+    let path = "src/Configuration/Configuration.mdo";
+    let tree = SourceTree::new(vec![
+        entry(
+            path,
+            &CONFIG_EDT.replace(
+                "<name>English</name>",
+                "<name>English</name><objectBelonging>Adopted</objectBelonging>",
+            ),
+        ),
+        entry(
+            ".settings/com.e1c.langtool.v8.dt.prefs",
+            "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+        ),
+    ])
+    .unwrap();
+    let dict = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/Configuration/Configuration_ro.lstr".to_owned(),
+            b"Language.Romanian.Synonym=Romana\nLanguage.English.Synonym=Engleza\n".to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dict], &options(Edt)).unwrap();
+    let config = result
+        .tree
+        .entries()
+        .iter()
+        .find(|e| e.path().as_str() == path)
+        .unwrap();
+    let xml = std::str::from_utf8(config.bytes()).unwrap();
+    assert!(xml.contains("<synonym><key>ro</key><value>Romana</value></synonym>"));
+    assert_eq!(xml.matches("<synonym>").count(), 1);
+}
+
+#[test]
+fn edt_metadata_translates_presentations_standard_attributes_and_operation_parameters() {
+    let catalog = r#"<Catalog><name>Orders</name>
+  <objectPresentation><key>en</key><value>Order</value></objectPresentation>
+  <standardAttributes><name>Parent</name>
+    <toolTip><key>en</key><value>Folder</value></toolTip>
+  </standardAttributes>
+  <attributes><name>Paid</name>
+    <format><key>en</key><value>BF=No; BT=Yes</value></format>
+    <editFormat><key>en</key><value>BF=Off; BT=On</value></editFormat>
+  </attributes>
+</Catalog>"#;
+    let service = r#"<WebService><name>Exchange</name>
+  <operations><name>Send</name>
+    <parameters><name>Data</name><synonym><key>en</key><value>Data</value></synonym></parameters>
+  </operations>
+</WebService>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry("src/Catalogs/Orders/Orders.mdo", catalog),
+        entry("src/WebServices/Exchange/Exchange.mdo", service),
+    ])
+    .unwrap();
+    let dict = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([
+            (
+                "src/Catalogs/Orders/Orders_ro.lstr".to_owned(),
+                concat!(
+                    "ObjectPresentation=Comanda\n",
+                    "StandardAttribute.Parent.ToolTip=Dosar\n",
+                    "Attribute.Paid.Format=BF=Nu; BT=Da\n",
+                    "Attribute.Paid.EditFormat=BF=Inactiv; BT=Activ\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ),
+            (
+                "src/WebServices/Exchange/Exchange_ro.lstr".to_owned(),
+                b"Operation.Send.Parameter.Data.Synonym=Date\n".to_vec(),
+            ),
+        ]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dict], &options(Edt)).unwrap();
+    assert_eq!(result.changed.len(), 2);
+    for (tag, value) in [
+        ("objectPresentation", "Comanda"),
+        ("toolTip", "Dosar"),
+        ("format", "BF=Nu; BT=Da"),
+        ("editFormat", "BF=Inactiv; BT=Activ"),
+        ("synonym", "Date"),
+    ] {
+        let expected = format!("<{tag}><key>ro</key><value>{value}</value></{tag}>");
+        assert!(
+            result.tree.entries().iter().any(|file| {
+                std::str::from_utf8(file.bytes())
+                    .unwrap()
+                    .contains(&expected)
+            }),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
 fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() {
     let path = "src/CommonForms/Details/Form.form";
     let form = r#"
@@ -551,6 +694,7 @@ fn edt_conditional_appearance_translates_only_typed_localized_values() {
       <c:value x:type="v:LocalStringType"><v:item><v:lang>en</v:lang><v:content>Foreign</v:content></v:item></c:value>
     </c:item>
   </appearance></item>
+  <item><presentation x:type="v:LocalStringType"><v:item><v:lang>en</v:lang><v:content>Ready</v:content></v:item></presentation></item>
 </ConditionalAppearance>"#;
     let config = CONFIG_EDT.replace(
         "</Configuration>",
@@ -573,6 +717,7 @@ fn edt_conditional_appearance_translates_only_typed_localized_values() {
                 "Items.0.Appearance.Items.0.Content=Unexpected boolean\n",
                 "Items.0.Appearance.Items.1.Content=ЧДЦ=2\n",
                 "Items.0.Appearance.Items.2.Content=Unexpected foreign type\n",
+                "Items.1.Presentation.Content=Gata\n",
             )
             .as_bytes()
             .to_vec(),
@@ -600,6 +745,8 @@ fn edt_conditional_appearance_translates_only_typed_localized_values() {
     assert!(output.contains("<c:value x:type=\"xs:boolean\">false</c:value>"));
     assert!(output.contains("<v:lang>en</v:lang><v:content>Foreign</v:content>"));
     assert!(!output.contains("Unexpected"));
+    assert!(output.contains("<v:lang>ro</v:lang><v:content>Gata</v:content>"));
+    assert!(output.contains("<v:lang>ru</v:lang><v:content>Ready</v:content>"));
     assert_eq!(read(other_path), appearance);
     assert_eq!(result.changed.len(), 1);
 }
@@ -1411,4 +1558,85 @@ fn designer_extension_form_ignores_embedded_base_form_snapshot_members() {
     assert!(live.contains("Lista tradusa"), "{live}");
     assert!(base.contains("Base snapshot list"), "{base}");
     assert!(!base.contains("Lista tradusa"), "{base}");
+}
+
+#[test]
+fn edt_form_nested_translations_use_langtool_keys() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance"
+        xmlns:dcs="http://g5.1c.ru/v8/dt/data-composition-system/schema">
+  <autoCommandBar>
+    <items x:type="f:Button"><name>Connect</name>
+      <extendedTooltip><name>ConnectHelp</name><title><key>en</key><value>Connect now</value></title></extendedTooltip>
+    </items>
+  </autoCommandBar>
+  <items x:type="f:Table"><name>Table</name>
+    <searchStringAddition><name>Find</name><title><key>en</key><value>Search</value></title></searchStringAddition>
+  </items>
+  <items x:type="f:Decoration"><name>Cancel</name>
+    <extInfo x:type="f:PictureDecorationExtInfo">
+      <nonselectedPictureText><key>en</key><value>Cancel change</value></nonselectedPictureText>
+    </extInfo>
+  </items>
+  <attributes><name>Orders</name>
+    <extInfo x:type="f:DynamicListExtInfo">
+      <fields x:type="dcs:DataCompositionSchemaDataSetField"><field>State</field>
+        <availableValues>
+          <presentation><localValue><content><key>en</key><value>Issued</value></content></localValue></presentation>
+        </availableValues>
+      </fields>
+      <fields x:type="dcs:DataCompositionSchemaNestedDataSet"><field>Extras</field>
+        <title><localValue><content><key>en</key><value>Extras</value></content></localValue></title>
+      </fields>
+      <calculatedFields><dataPath>Cost</dataPath>
+        <title><localValue><content><key>en</key><value>Cost</value></content></localValue></title>
+      </calculatedFields>
+    </extInfo>
+  </attributes>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            concat!(
+                "Item.ConnectHelp.Title=Conectați acum\n",
+                "Item.Find.Title=Căutare\n",
+                "Item.Cancel.NonselectedPictureText=Anulați modificarea\n",
+                "Attribute.Orders.Field.State.AvailableValues.0.Presentation.LocalValue.Content=Emis\n",
+                "Attribute.Orders.Fields.1.Title.LocalValue.Content=Suplimente\n",
+                "Attribute.Orders.Calc.Cost.Title.LocalValue.Content=Preț\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    for value in [
+        "Conectați acum",
+        "Căutare",
+        "Anulați modificarea",
+        "Emis",
+        "Suplimente",
+        "Preț",
+    ] {
+        assert!(
+            output.contains(&format!("<key>ro</key><value>{value}</value>")),
+            "{value}"
+        );
+    }
 }

@@ -1699,6 +1699,35 @@ fn edt_inline_base_form_captions_translate_without_prelocalized_base() {
 }
 
 #[test]
+fn folded_edt_keys_preserve_the_assignment_context() {
+    let scratch = crate::common::temp_dir("translation-cli-folded-assignment");
+    let input = scratch.join("input");
+    let module = source(&input, "edt");
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, "Method.Caption.NStr.Failed.Lines=Old\n");
+    fs::write(
+        input.join(&module),
+        "Function Caption() Export\n Detail = Text.Describe(NStr(\"en = 'Failed'\"));\nEndFunction\n",
+    ).unwrap();
+    let output = scratch.join("output");
+    report(
+        run(
+            &input,
+            &dict,
+            "edt",
+            &["--folded-keys", "--fill-empty-from-source", "--output"],
+            Some(&output),
+        ),
+        true,
+    );
+    assert!(
+        fs::read_to_string(output.join(module))
+            .unwrap()
+            .contains("ro = 'Failed'")
+    );
+}
+
+#[test]
 fn fill_empty_from_source_populates_missing_captions_and_nstr_in_both_formats() {
     let scratch = crate::common::temp_dir("translation-cli-fill-empty-from-source");
     let dict = scratch.join("dictionary");
