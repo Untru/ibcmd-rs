@@ -19551,6 +19551,10 @@ pub mod metadata_child_storage_facts {
     /// standard attributes whose physical relation uses another name.
     pub fn catalog_additional_index_field_name(source: &str) -> &str {
         match source {
+            "Ref" => "ID",
+            "Parent" => "ParentID",
+            "Owner" => "OwnerID",
+            "IsFolder" => "Folder",
             "DeletionMark" => "Marked",
             _ => source,
         }
