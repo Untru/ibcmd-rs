@@ -263,7 +263,7 @@ fn session_parameter(payload: &Brace, context: &ExportContext) -> Result<Element
     ))
 }
 
-const SEPARATION: &[(&str, i64)] = &[("DontUse", 0), ("Separate", 1)];
+use ibcmd_schema::common_attribute::SEPARATION_PREFERENCE_CODES as SEPARATION;
 
 /// `{1,<uuid>}` -> the full name it names (empty for the nil uuid).
 fn wrapped_reference(node: &Brace, context: &ExportContext) -> Result<String> {

@@ -153,3 +153,7 @@ impl ContentUse {
         }
     }
 }
+
+/// Flags for users, authentication and configuration extensions. The
+/// wire values are the reverse of the master DataSeparation switch.
+pub const SEPARATION_PREFERENCE_CODES: &[(&str, i64)] = &[("DontUse", 0), ("Separate", 1)];

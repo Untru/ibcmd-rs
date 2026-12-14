@@ -232,7 +232,7 @@ fn common_attribute(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
         enumerated(
             properties.child_text(name),
             name,
-            &[("DontUse", 0), ("Separate", 1)],
+            ibcmd_schema::common_attribute::SEPARATION_PREFERENCE_CODES,
         )
     };
     Ok(row(brace_list![

@@ -384,10 +384,9 @@ pub(super) fn verify(
                     "ConfigurationExtensionsSeparation",
                 ] {
                     ensure!(
-                        matches!(
-                            properties.child_text(property),
-                            Some("DontUse" | "Separate")
-                        ),
+                        ibcmd_restructure::schema::common_attribute_layout::SEPARATION_PREFERENCE_CODES
+                            .iter()
+                            .any(|(value, _)| properties.child_text(property) == Some(*value)),
                         "unknown common attribute separation preference {property}"
                     );
                 }
