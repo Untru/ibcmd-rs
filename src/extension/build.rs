@@ -1146,12 +1146,15 @@ pub(crate) fn verify_source(
                     .strip_prefix("Roles/")
                     .and_then(|path| path.split_once('/'))
                     .is_some_and(|(_, path)| path == "Ext/Rights.xml");
-                !(source_equivalence::native_normalization(expected, actual, base, |name| {
-                    descriptors.index.generated_types.contains_key(name)
-                }) || (n.ends_with("/Ext/Template.xml")
-                    && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
-                        expected, actual,
-                    ))
+                !((n.as_str() == "Configuration.xml"
+                    && source_equivalence::implicit_patch_matches(expected, actual))
+                    || source_equivalence::native_normalization(expected, actual, base, |name| {
+                        descriptors.index.generated_types.contains_key(name)
+                    })
+                    || (n.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
+                            expected, actual,
+                        ))
                     || (n.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(expected, actual))
                     || (n.ends_with("/Ext/Form.xml")
