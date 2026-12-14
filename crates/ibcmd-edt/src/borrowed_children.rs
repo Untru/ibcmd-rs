@@ -359,16 +359,36 @@ pub(crate) fn parse_binding<'a>(
     definition: &'a XmlElement,
     expected_class: &str,
 ) -> Result<(ObjectUuid, ObjectUuid, &'a XmlElement), EdtError> {
+    let (own, base, controls) = parse_owner_binding(ancestors, definition, expected_class)?;
+    let base =
+        base.ok_or_else(|| EdtError::new("adopted object is missing its binding control"))?;
+    Ok((own, base, controls))
+}
+
+pub(super) fn parse_owner_binding<'a>(
+    ancestors: &[&XmlElement],
+    definition: &'a XmlElement,
+    expected_class: &str,
+) -> Result<(ObjectUuid, Option<ObjectUuid>, &'a XmlElement), EdtError> {
     let controls = child(definition, "extension")?
         .ok_or_else(|| EdtError::new("adopted object is missing its controls"))?;
     let mut ns = ancestors.to_vec();
     ns.extend([definition, controls]);
-    let binding = child(controls, "extendedConfigurationObject")?
-        .ok_or_else(|| EdtError::new("adopted object is missing its binding control"))?;
-    require_unqualified_element(&ns, binding)?;
-    if leaf_text(binding)? != "Checked"
-        || required_text(definition, "objectBelonging")? != "Adopted"
+    let binding = child(controls, "extendedConfigurationObject")?;
+    if let Some(control) = binding {
+        require_unqualified_element(&ns, control)?;
+        if leaf_text(control)? != "Checked" {
+            return Err(EdtError::new("invalid adopted object binding control"));
+        }
+    } else if attribute(definition, "extendedConfigurationObject").is_some()
+        || !ancestors.is_empty()
+        || !matches!(expected_class, "CatalogExtension" | "DocumentExtension")
     {
+        return Err(EdtError::new(
+            "adopted object is missing its binding control",
+        ));
+    }
+    if required_text(definition, "objectBelonging")? != "Adopted" {
         return Err(EdtError::new("invalid adopted object binding control"));
     }
     require_unqualified_element(&ns, controls)?;
@@ -379,8 +399,10 @@ pub(crate) fn parse_binding<'a>(
         ObjectUuid::parse(text).map_err(EdtError::source)
     };
     let own = uuid("uuid")?;
-    let base = uuid("extendedConfigurationObject")?;
-    if own == base {
+    let base = binding
+        .map(|_| uuid("extendedConfigurationObject"))
+        .transpose()?;
+    if Some(own) == base {
         return Err(EdtError::new("self-referential adopted object binding"));
     }
     Ok((own, base, controls))
@@ -504,7 +526,7 @@ fn normalize_owned_command(
 
 pub(crate) fn adopted_properties(
     properties: &XmlElement,
-    base: ObjectUuid,
+    base: impl Into<Option<ObjectUuid>>,
     retained: &[&str],
 ) -> Result<XmlElement, EdtError> {
     if child(properties, "ObjectBelonging")?.is_some()
@@ -531,6 +553,9 @@ pub(crate) fn adopted_properties(
         }
     }
     let sparse = insert_before(&sparse, "Name", value("ObjectBelonging", "Adopted")?)?;
+    let Some(base) = base.into() else {
+        return Ok(sparse);
+    };
     let mut nodes = sparse.children().to_vec();
     let i = nodes
         .iter()

@@ -3,7 +3,7 @@ use crate::{
     EdtError,
     borrowed_children::{
         Children, adopted_properties, collection_kind, ensure_declared_child_objects, field,
-        parse_binding,
+        parse_owner_binding,
     },
     borrowed_descriptors::{append_staged_properties, attach_states},
     borrowed_languages::{
@@ -161,7 +161,7 @@ fn validate_checked_enum(name: &str, element: &XmlElement) -> Result<(), EdtErro
 pub(crate) struct Compound {
     pub(crate) input: Vec<u8>,
     kind: &'static str,
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     this_node: Option<ObjectUuid>,
     own: ObjectUuid,
     name: String,
@@ -209,7 +209,7 @@ impl Compound {
                 "adopted owner name differs from its source path",
             ));
         }
-        let (own, base, controls) = parse_binding(&[], root, &format!("{kind}Extension"))?;
+        let (own, base, controls) = parse_owner_binding(&[], root, &format!("{kind}Extension"))?;
         let this_node = match (kind, attribute(root, "thisNode")) {
             ("ExchangePlan", Some(id)) => Some(ObjectUuid::parse(id).map_err(EdtError::source)?),
             ("ExchangePlan", None) => {
@@ -428,14 +428,10 @@ impl Compound {
         let written = serialize(&document.with_root(replace_child(root_node, object)))?;
         fs::write(path, written).map_err(EdtError::source)?;
         let owner = root.join(directory).join(&self.name);
-        if let Some(base_source) = base_source {
-            crate::borrowed_list_paths::write(
-                base_source,
-                &owner,
-                self.kind,
-                &self.name,
-                self.base,
-            )?;
+        // A matching name alone does not identify the borrowed base object.
+        let base_source = base_source.filter(|_| self.base.is_some());
+        if let (Some(base_source), Some(base)) = (base_source, self.base) {
+            crate::borrowed_list_paths::write(base_source, &owner, self.kind, &self.name, base)?;
         }
         self.predefined.write_designer(&owner)?;
         let version = crate::ir_pipeline::format_version_from_profile(profile);
