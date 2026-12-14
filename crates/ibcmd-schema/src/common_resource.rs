@@ -73,6 +73,10 @@ impl SpreadsheetTemplate {
     pub const HEADER_FOOTERS: usize = 6;
     pub const AXES: usize = 2;
     pub const MERGE_TABLES: usize = 3;
+    pub const PRINT_AREA_BOUNDS: usize = 4;
+    /// Repeat row bounds, zero repeat columns and two reserved zeroes,
+    /// followed by four group and header colour indices.
+    pub const PRINT_FIXED_ZEROES: std::ops::Range<usize> = 2..6;
     pub const PRINT_SCALARS: usize = 10;
 
     /// Member flags in storage order. Picture parameter precedes cell text.

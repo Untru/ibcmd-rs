@@ -36,5 +36,9 @@ foreign header, unsupported revision or noncanonical trailer before writing.
 - **WHEN** ordinary publication encounters the measured revision-1 binary header
 - **THEN** it SHALL require the matching root revision, shortened language
   record, complete counted document sections and the two final zero fields
+- **AND** it SHALL require quoted current and default languages, the literal
+  flag 1 and a counted sequence of three strings per language
+- **AND** it SHALL check the print area kind, coordinates and columns UUID,
+  repeat row bounds, zero repeat columns, two reserved zeros and colour indices
 - **AND** it SHALL refuse a partial or extended tail and preserve the
   standalone revision-12 contract

@@ -240,7 +240,15 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
                 && ((legacy.is_none() && language.len() == count * 3 + 5)
                     || (short_language_record && language.len() == count * 3 + 4))
         });
-    if !language_shape_ok {
+    let revision_one_types = matches!(
+        language,
+        [current, default, flag, _, entries @ ..]
+            if current.as_text().is_some()
+                && default.as_text().is_some()
+                && flag.as_token() == Some("1")
+                && entries.iter().all(|entry| entry.as_text().is_some())
+    );
+    if !language_shape_ok || (legacy == Some("1") && !revision_one_types) {
         return Err(MxlCodecError::InvalidShape(
             "MOXCEL language descriptor has an unknown layout".to_string(),
         ));
@@ -458,6 +466,40 @@ fn printer(mut wrapper: Fields<'_>) -> Option<()> {
     settings.done()
 }
 
+fn revision_one_print(fields: &mut Fields<'_>) -> Option<()> {
+    use SpreadsheetTemplate as S;
+    let mut area = fields.record()?;
+    let empty = match area.take()? {
+        "0" => true,
+        "1" | "2" | "3" => false,
+        _ => return None,
+    };
+    for _ in 0..S::PRINT_AREA_BOUNDS {
+        if empty {
+            area.exact("-1")?;
+        } else {
+            area.take()?.parse::<i32>().ok()?;
+        }
+    }
+    let id = area.take()?;
+    if !ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
+        || (empty && ibcmd_1c_text::parse_non_zero_uuid(id).is_some())
+    {
+        return None;
+    }
+    area.done()?;
+    for index in 0..S::PRINT_SCALARS {
+        if index < S::PRINT_FIXED_ZEROES.start {
+            fields.take()?.parse::<i32>().ok()?;
+        } else if S::PRINT_FIXED_ZEROES.contains(&index) {
+            fields.exact("0")?;
+        } else {
+            fields.number()?;
+        }
+    }
+    Some(())
+}
+
 fn columns(fields: &mut Fields<'_>, default: bool) -> Option<String> {
     let mut set = fields.record()?;
     set.number()?;
@@ -536,9 +578,13 @@ fn document_sections(text: &str, legacy: Option<&str>) -> Option<()> {
     fields.pairs()?; // named items
     fields.exact("\"\"")?;
     printer(fields.record()?)?;
-    fields.record()?.number()?; // print area
-    for _ in 0..SpreadsheetTemplate::PRINT_SCALARS {
-        fields.take()?.parse::<i64>().ok()?;
+    if legacy == Some("1") {
+        revision_one_print(&mut fields)?;
+    } else {
+        fields.record()?.number()?; // print area
+        for _ in 0..SpreadsheetTemplate::PRINT_SCALARS {
+            fields.take()?.parse::<i64>().ok()?;
+        }
     }
     for _ in 0..SpreadsheetTemplate::STYLE_TABLES {
         fields.counted(|table| table.record().map(|_| ()))?;
