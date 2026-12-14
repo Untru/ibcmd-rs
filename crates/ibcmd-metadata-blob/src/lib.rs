@@ -719,6 +719,9 @@ impl MetadataSourceContext {
                 && names.next().is_none()
                 && let Some(base) = self.external_configuration_object(reference, &base_uuid)
             {
+                if !declaration.has_write_mode {
+                    local.recorder_subordinate = base.recorder_subordinate;
+                }
                 inherit_configuration_sections(&mut local, &base, &declaration.section_bindings);
                 inherit_configuration_fields(&mut local.fields, &base.fields);
             }
@@ -6704,6 +6707,7 @@ impl PendingConfigurationField {
 /// read the same way, into a table of its own, because a section's fields and
 /// the object's own share a namespace only by accident.
 struct ConfigurationObjectDeclaration {
+    has_write_mode: bool,
     object: ConfigurationObject,
     extended_object_uuid: Option<String>,
     section_bindings: BTreeMap<String, String>,
@@ -6769,6 +6773,7 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
     let mut text_value = String::new();
     let mut object = ConfigurationObject::default();
     let mut adopted = false;
+    let mut has_write_mode = false;
     let mut extended_object_uuid = None;
     let mut current = None::<PendingConfigurationField>;
     let mut nested = None::<PendingConfigurationField>;
@@ -6843,6 +6848,7 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
                 }
                 use ibcmd_schema::information_register;
                 if information_register::is_write_mode_path(&path) {
+                    has_write_mode = true;
                     object.recorder_subordinate = value == information_register::SUBORDINATE;
                 }
                 if depth == 5 && path[2] == "Properties" && path[3] == "Owners" {
@@ -6948,6 +6954,7 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
     Ok(Some(ConfigurationObjectDeclaration {
         object,
         section_bindings,
+        has_write_mode,
         extended_object_uuid: if adopted { extended_object_uuid } else { None },
     }))
 }
@@ -7041,6 +7048,55 @@ pub fn xml_attr_value(event: &BytesStart<'_>, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{deflate_raw, inflate_raw};
+
+    #[test]
+    fn adopted_register_inherits_only_an_omitted_write_mode_from_the_matched_owner() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let base_id = "10000000-0000-4000-8000-000000000001";
+        let own = "20000000-0000-4000-8000-000000000001";
+        let context = |name: &str, uuid: &str, properties: &str| {
+            let dir = root.join(name);
+            let xml = format!(
+                r#"<MetaDataObject><InformationRegister uuid="{uuid}"><Properties><Name>{name}</Name>{properties}</Properties></InformationRegister></MetaDataObject>"#
+            );
+            super::MetadataSourceContext::with_preloaded(
+                dir.clone(),
+                Arc::new(HashMap::from([(
+                    dir.join(format!("InformationRegisters/{name}.xml")),
+                    Arc::new(xml.into_bytes()),
+                )])),
+            )
+        };
+        let base = Arc::new(context(
+            "Original",
+            base_id,
+            "<WriteMode>RecorderSubordinate</WriteMode>",
+        ));
+        for (witness, mode, expected) in [
+            (base_id, "", true),
+            (base_id, "<WriteMode>Independent</WriteMode>", false),
+            (own, "", false),
+        ] {
+            let mut local = context(
+                "Current",
+                own,
+                &format!(
+                    "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{base_id}</ExtendedConfigurationObject>{mode}"
+                ),
+            );
+            local.external_metadata_source = Some(base.clone());
+            local.set_external_references(
+                HashMap::new(),
+                HashMap::from([("InformationRegister.Original".into(), witness.to_owned())]),
+            );
+            let register = local
+                .configuration_object("InformationRegister.Current")
+                .unwrap();
+            assert_eq!(register.recorder_subordinate, expected);
+        }
+    }
 
     #[test]
     fn adopted_form_object_paths_use_members_of_the_exact_main_metadata_owner() {

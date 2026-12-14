@@ -12325,6 +12325,23 @@ pub(super) fn collect_form_item_rooted_chain_roots(
         let Some(attribute) = attribute_metadata_owners_by_id.get(attribute_id) else {
             continue;
         };
+        // Items.<table>.CurrentData carries only the table ID and the member
+        // marker. Resolve the register family through the table's own binding.
+        if let [collection, register] = members
+            && let Some(reference) = attribute.exact_single_type_reference.as_deref()
+            && let Some(("RegisterRecords", owner)) =
+                form_register_collection(reference, collection, register, object_refs)
+            && let Some(("InformationRegister", name)) = owner.split_once('.')
+            && !name.contains('.')
+            && let Some(table) = indexes.table_name_by_id.get(table_id)
+        {
+            for (marker, member) in INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES {
+                indexes
+                    .type_link_data_path_by_table_column
+                    .entry((table_id.clone(), marker.to_owned()))
+                    .or_insert_with(|| format!("Items.{table}.CurrentData.{member}"));
+            }
+        }
         if let Some((_, attribute_path)) = walk_form_bound_chain_members(
             members,
             attribute_id,
@@ -25752,6 +25769,28 @@ fn form_bound_chain_segment_fields(field: &str) -> Option<Vec<&str>> {
     (count.trim().parse::<usize>().ok()? == segments.len()).then(|| segments.to_vec())
 }
 
+fn form_register_collection<'a>(
+    value_type: &str,
+    collection: &[&str],
+    register: &[&str],
+    object_refs: &'a BTreeMap<String, String>,
+) -> Option<(&'static str, &'a str)> {
+    let [collection_marker] = collection else {
+        return None;
+    };
+    let collection_name = form_object_standard_property_name(
+        value_type,
+        collection_marker.trim().parse::<i64>().ok()?,
+    )?;
+    let [register_marker, register_uuid] = register else {
+        return None;
+    };
+    register_marker.trim().parse::<i64>().ok()?;
+    let register_uuid = parse_non_zero_uuid(register_uuid.trim())?;
+    let register_reference = object_refs.get(&register_uuid)?;
+    Some((collection_name, register_reference))
+}
+
 /// The record set of one register a document object writes its movements into.
 ///
 /// The chain is `{K,{attribute},{-8},{0,<register uuid>}[,{terminal}]}`: the
@@ -25786,19 +25825,8 @@ fn resolve_form_document_register_records_data_path(
     let [collection, register, rest @ ..] = members else {
         return None;
     };
-    let [collection_marker] = collection.as_slice() else {
-        return None;
-    };
-    let collection_name = form_object_standard_property_name(
-        value_type,
-        collection_marker.trim().parse::<i64>().ok()?,
-    )?;
-    let [register_marker, register_uuid] = register.as_slice() else {
-        return None;
-    };
-    register_marker.trim().parse::<i64>().ok()?;
-    let register_uuid = parse_non_zero_uuid(register_uuid.trim())?;
-    let register_reference = object_refs.get(&register_uuid)?;
+    let (collection_name, register_reference) =
+        form_register_collection(value_type, collection, register, object_refs)?;
     let (register_family, register_name) = register_reference.split_once('.')?;
     if register_name.contains('.') || !form_register_family_holds_document_records(register_family)
     {
@@ -25859,7 +25887,7 @@ fn resolve_form_document_register_records_data_path(
                         // chain has reached; a field of some other register
                         // named by the same marker would spell a path that
                         // register has no column for.
-                        if owner_reference != *register_reference {
+                        if owner_reference != register_reference {
                             return None;
                         }
                         format!("{relative_path}{suffix}")

@@ -6328,19 +6328,22 @@ fn resolve_data_path_tokens<'a>(
                             source, &object, &keys, &section, name, extra,
                         )
                         .or_else(|| {
-                            // Keep the fallback local to a single record-set
-                            // attribute. Keys and record managers share the same
-                            // metadata object but have different members.
-                            if !object.recorder_subordinate
-                                || prefix.len() != 1
-                                || section.is_some()
-                            {
-                                return None;
-                            }
+                            // Record keys and managers share this metadata, but only a
+                            // record set (direct or via document movements) has Active.
                             let [ty] = attribute?.types.as_slice() else {
                                 return None;
                             };
-                            ty.strip_prefix("cfg:InformationRegisterRecordSet.")?;
+                            let record_set = match prefix.as_slice() {
+                                [_] => ty.starts_with("cfg:InformationRegisterRecordSet."),
+                                [_, collection, _] => {
+                                    collection == "RegisterRecords"
+                                        && ty.starts_with("cfg:DocumentObject.")
+                                }
+                                _ => false,
+                            };
+                            if !record_set || !object.recorder_subordinate || section.is_some() {
+                                return None;
+                            }
                             ibcmd_1c_vocab::INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES
                                 .iter()
                                 .find_map(|(marker, member)| {
@@ -9300,6 +9303,43 @@ mod tests {
             assert_eq!(
                 resolve_form_data_path(&form, Some(&configuration), invalid),
                 None
+            );
+        }
+    }
+
+    #[test]
+    fn information_record_set_active_through_document_movements() {
+        let form = form_with(vec![(
+            "Object",
+            attribute("1", &["cfg:DocumentObject.Operation"]),
+        )]);
+        let id = "22222222-2222-4222-8222-222222222222";
+        for dependent in [false, true] {
+            let configuration = TestConfiguration::new(vec![
+                (
+                    "Document.Operation",
+                    ConfigurationObject {
+                        class: "Document".into(),
+                        ..ConfigurationObject::default()
+                    },
+                ),
+                (
+                    "InformationRegister.Rates",
+                    ConfigurationObject {
+                        class: "InformationRegister".into(),
+                        uuid: id.into(),
+                        recorder_subordinate: dependent,
+                        ..ConfigurationObject::default()
+                    },
+                ),
+            ]);
+            assert_eq!(
+                resolve_form_data_path(
+                    &form,
+                    Some(&configuration),
+                    "Object.RegisterRecords.Rates.Active"
+                ),
+                dependent.then(|| format!("{{4,{{1}},{{-8}},{{0,{id}}},{{-5}}}}"))
             );
         }
     }
