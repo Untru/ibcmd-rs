@@ -67,6 +67,23 @@ pub(super) fn plan(
     plan_portable(client, options, report, staged, storage, Mode::First, None)
 }
 
+/// A refresh-only profile cannot enter the module writer with a body or
+/// descriptor. The complete snapshot is rebound to this inventory before
+/// the shared planner verifies the old and new version maps.
+pub(super) fn admitted_portable_stage(
+    profile: crate::mssql_platform_profile::MssqlNativePlatformProfile,
+    staged: &[RowMeta],
+) -> bool {
+    use configuration_rows::{ROOT, VERSION, VERSIONS};
+    let required = [ROOT, VERSION, VERSIONS];
+    profile.require_portable_existing_module_supported().is_ok()
+        || (profile.require_service_refresh_supported().is_ok()
+            && staged.len() == required.len()
+            && required.iter().all(|name| {
+                staged.iter().any(|row| row.name == *name && row.part == 0)
+            }))
+}
+
 pub(super) fn plan_existing_module(
     client: &dyn SqlClient,
     options: &ConfigApplyOptions,
@@ -74,9 +91,10 @@ pub(super) fn plan_existing_module(
     staged: Vec<RowMeta>,
     storage: &crate::mssql_platform_profile::MssqlStorageVerification,
 ) -> Result<ConfigApplyPlan> {
-    options
-        .platform_profile
-        .require_portable_existing_module_supported()?;
+    ensure!(
+        admitted_portable_stage(options.platform_profile, &staged),
+        "SQL Server profile does not admit this existing configuration inventory"
+    );
     ensure!(
         options.exclusivity == Exclusivity::SqlSessions,
         "portable existing module requires direct exclusive SQL access"
@@ -291,8 +309,9 @@ fn plan_portable(
                 portable::registration_work(&source)?,
             )?;
             if mode == Mode::ExistingModule
-                && options.platform_profile
+                && (options.platform_profile
                     == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529
+                    || options.platform_profile.require_service_refresh_supported().is_ok())
             {
                 context = context.with_mssql_service_refresh();
             }

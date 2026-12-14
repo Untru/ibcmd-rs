@@ -52,3 +52,17 @@ template version checks even when all stored bytes are equal.
   distinct fresh nonzero identities without changing content
 - **THEN** publish the refresh, refusing a single zero placeholder,
   a zero versions identity or any reused service stamp
+
+### Requirement: Exactly scoped SQL Server 8.3.27.2342 service reimport
+
+After a first publication on SQL Server 8.3.27.2342 the engine SHALL
+admit the exact three-row service refresh under the existing portable
+snapshot and postimage guards. It SHALL reject edits, additions or removals
+of metadata, modules, templates and ordinary rows via this capability.
+
+#### Scenario: Reimport an unchanged dump
+
+- **GIVEN** an initialized ordinary generation on verified 8.3.27.2342 storage
+- **WHEN** the root and version are byte-identical and only service identities in the version map are renewed
+- **THEN** publication commits the service rows and consumes the stage without any schema mutation
+- **AND** the profile still rejects ordinary module edits and unrestricted existing-generation publication.

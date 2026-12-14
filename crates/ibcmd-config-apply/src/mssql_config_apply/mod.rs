@@ -1108,11 +1108,7 @@ pub fn plan_with_gate(
                 .as_ref()
                 .is_some_and(existing_catalog::has_changed_catalog)
         {
-            if options
-                .platform_profile
-                .require_portable_existing_module_supported()
-                .is_err()
-            {
+            if !first::admitted_portable_stage(options.platform_profile, &staged) {
                 return Err(generic);
             }
             let mut plan = first::plan_existing_module(client, options, report, staged, &storage)?;

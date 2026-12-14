@@ -1468,7 +1468,10 @@ fn combined_first_route_requires_original_stage_not_merely_generation() {
 }
 
 fn ordinary_service_refresh_85() -> ConfigurationSnapshot {
-    let mut source = ordinary_existing_module_stage_85();
+    service_refresh(ordinary_existing_module_stage_85())
+}
+
+fn service_refresh(mut source: ConfigurationSnapshot) -> ConfigurationSnapshot {
     source.staged = source
         .active
         .iter()
@@ -1668,4 +1671,37 @@ fn ordinary_service_refresh_recognizes_only_the_cf_placeholder_pair() {
             assert!(result.is_err(), "{fault}");
         }
     }
+}
+
+#[test]
+fn sql_2342_refresh_accepts_only_the_service_inventory() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let ordinary = crate::portable::plan_first(
+        &stage_profile(false),
+        &BootstrapOptions { profile: BootstrapProfile::Platform83, ..Default::default() },
+        &StoredTimestamp::SqlServer(CLOCK.into()),
+    ).unwrap().output().clone();
+    let source = service_refresh(ordinary);
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+    let script = plan.script.as_deref().unwrap();
+    assert!(plan.report.new_generation.is_some());
+    assert!(script.contains("DELETE FROM dbo.ConfigSave;"));
+    assert!(script.contains("COMMIT TRANSACTION;"));
+    assert!(!script.to_ascii_lowercase().contains("create table dbo."));
+    assert!(!script.contains("UPDATE dbo.SchemaStorage SET"));
+    assert!(!script.contains("INSERT INTO dbo.Params ("));
+    let mut extra = source.clone();
+    let descriptor = extra.active.iter().find(|r| Uuid::parse_str(&r.name).is_ok()).unwrap().clone();
+    extra.staged.push(descriptor);
+    assert!(plan_with_gate(&mock(extra), &options, &NeverGate).is_err());
+    let mut invalid = source;
+    invalid.staged.iter_mut().find(|r| r.name=="version").unwrap().attributes = 1;
+    assert!(plan_with_gate(&mock(invalid), &options, &NeverGate).is_err());
 }

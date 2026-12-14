@@ -7,6 +7,7 @@
   "capabilities": {
     "mssql.extension.write": "supported",
     "mssql.config.apply.initial": "supported",
+    "mssql.config.apply.service-refresh": "supported",
     "mssql.live.checkpoint": "supported",
     "mssql.main.online.configuration-module-source": "supported",
     "mssql.main.worker.staged-activation": "supported"

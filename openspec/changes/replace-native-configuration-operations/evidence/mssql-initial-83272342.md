@@ -9,7 +9,7 @@ The [archived metadata controls](../../expand-mssql-metadata-generation/evidence
 also document application and independent SQL readback on this build.
 Neither control is a fresh platform comparison for these fixtures.
 
-Only the initial planner is enabled. It verifies this exact fingerprint,
+The initial planner has its own capability. It verifies this exact fingerprint,
 requires an empty active configuration, checks the complete staged graph
 against the 8.3.27 storage model and rechecks the snapshot under lock.
 An empty stage after publication can report no work. Changes to an existing
@@ -22,3 +22,15 @@ The focused check is
 Before this change the capability was absent. The test requires the
 initial capability and separately rejects unrestricted main writes,
 general, dynamic, catalog and portable existing-module application.
+
+## Reimport after first publication
+
+A separate service-refresh capability accepts exactly one part each for
+root, version and versions. The held snapshot must still satisfy the
+portable service refresh proof, including identical root and platform
+version rows, unchanged non-service versions, and fresh distinct service
+generations. A changed body or descriptor cannot enter that path. The
+first publication capability alone grants no refresh permission.
+
+The regression test is
+`cargo test --locked -p ibcmd-config-apply --lib sql_2342_refresh`.
