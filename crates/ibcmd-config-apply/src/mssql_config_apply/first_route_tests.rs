@@ -1802,3 +1802,31 @@ fn sql_2342_distributed_refresh_checks_both_registration_tables_before_and_after
         .attributes = 1;
     assert!(plan_with_gate(&mock(edited), &options, &NeverGate).is_err());
 }
+
+#[test]
+fn first_route_checks_new_tables_together_after_taking_each_lock() {
+    let sql = mock(repair_stage(false));
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_3_27_2214,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let plan = plan_with_gate(&sql, &options, &NeverGate).unwrap();
+    let script = plan.script.unwrap();
+    let locks = "WITH(TABLOCKX,HOLDLOCK) OPTION (EXPAND VIEWS)";
+    assert!(script.matches(locks).count() >= 2);
+    let post = &script[script.rfind(locks).unwrap()..];
+    assert_eq!(post.matches("GROUP BY c.object_id").count(), 1);
+    assert_eq!(post.matches("GROUP BY i.object_id, i.index_id").count(), 1);
+    assert!(post.contains("ORDER BY c.column_id"));
+    assert!(post.contains("ORDER BY ic.key_ordinal"));
+    assert!(post.contains("i.is_primary_key"));
+    assert!(post.contains("i.is_unique"));
+    assert!(post.contains("i.type IN (1, 2)"));
+    let commit = post.find("COMMIT TRANSACTION").unwrap();
+    assert!(post[..commit].contains("THROW 57504"));
+    assert!(post[..commit].contains("FROM @new_expected_keys EXCEPT"));
+    assert!(post[..commit].contains("FROM @new_actual_keys EXCEPT"));
+}

@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
-    extension::assert_structure,
+    extension::{assert_new_structures, assert_structure},
     initial::{InitialDateTime, InitialTableRows, InitialValue},
     schema::{Column, PhysicalTable, SqlType, create_index_sql, create_table_sql},
     service_cache::configuration_rows,
@@ -740,6 +740,21 @@ fn assert_initial_records(
     group: Option<&InitialTableRows>,
     year_offset: i64,
 ) -> Result<()> {
+    assert_record_values(sql, table, group, year_offset)?;
+    if group.is_some() {
+        assert_seed_target(sql, table)?;
+    } else {
+        assert_structure(sql, table, "");
+    }
+    Ok(())
+}
+
+fn assert_record_values(
+    sql: &mut String,
+    table: &PhysicalTable,
+    group: Option<&InitialTableRows>,
+    year_offset: i64,
+) -> Result<()> {
     identifier(&table.name)?;
     if let Some(group) = group {
         group.validate(table)?;
@@ -797,11 +812,6 @@ fn assert_initial_records(
         )?;
     } else {
         writeln!(sql, "EXEC sys.sp_executesql N'{}';", quote_string(&proof))?;
-    }
-    if group.is_some() {
-        assert_seed_target(sql, table)?;
-    } else {
-        assert_structure(sql, table, "");
     }
     Ok(())
 }
@@ -1088,14 +1098,19 @@ fn render(
     services(&mut sql, "Params", &source.params, &output.params)?;
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, source, output);
+    // Acquire the original per-table locks and check the row counts
+    // before sharing catalog scans across the new empty tables. Seeded
+    // and retained tables keep their individual storage barriers.
+    let mut empty = Vec::new();
     for table in plan.created_tables() {
-        assert_initial_records(
-            &mut sql,
-            table,
-            plan.initial_rows_for(&table.name),
-            offset.unwrap_or(0),
-        )?;
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            assert_initial_records(&mut sql, table, Some(group), offset.unwrap_or(0))?;
+        } else {
+            assert_record_values(&mut sql, table, None, offset.unwrap_or(0))?;
+            empty.push(table);
+        }
     }
+    assert_new_structures(&mut sql, &empty);
     for group in plan.existing_initial_rows() {
         assert_initial_records(
             &mut sql,
