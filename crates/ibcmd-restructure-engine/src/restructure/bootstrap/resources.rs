@@ -49,6 +49,15 @@ pub(super) enum Body {
 /// This refuses all unknown envelopes, fields and malformed reserved values,
 /// even if the older exporter could project them into a valid XML document.
 pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result<(Header, Body)> {
+    decode_with_layout(kind, blob, context, GraphicalLayout::for_target(context))
+}
+
+pub(super) fn decode_with_layout(
+    kind: &str,
+    blob: &[u8],
+    context: &ExportContext,
+    graphical_layout: GraphicalLayout,
+) -> Result<(Header, Body)> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
     let xml = write_document(&decode_object(kind, &tree, context)?, &context.version);
     let document = MetadataXml::parse(xml.as_bytes())?;
@@ -91,7 +100,7 @@ pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result
             ) {
                 Body::CompositionSchema
             } else if is_graphical_schema_template(element) {
-                Body::GraphicalSchema(GraphicalLayout::for_target(context))
+                Body::GraphicalSchema(graphical_layout)
             } else if protocol::DescriptorOnlyTemplate::matches_native_code(template.template_type)
             {
                 Body::DescriptorOnly

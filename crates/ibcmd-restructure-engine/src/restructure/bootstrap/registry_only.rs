@@ -10,6 +10,7 @@ use ibcmd_compiler_families::compiler::bodies::style::{
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
+    bodies_flowchart::GraphicalLayout,
     brace::{Brace, parse_row_strict},
     common::{
         Header, style_item_uses_modern_palette, validate_registry_identity,
@@ -229,10 +230,10 @@ fn collect_nested_subsystems(
     Ok(())
 }
 
-// 8.3.27 can read common forms saved under the 8.5 root layout. Keep the
-// selected XML projection, but reconstruct those stored descriptors with
-// the original writer. Any property lost in projection must still fail
-// complete AST equality below.
+// The checked V76 -> 2.20 root projection also occurs with all supported
+// form owners in the bilingual combined configurations. Their storage
+// writer is 8.5 even though metadata and form bodies are read for 8.3.27.
+// Keep the target projection and require the complete AST comparison below.
 fn descriptor_writer<'a>(
     context: &'a ExportContext,
     shape: ConfigurationShape,
@@ -246,23 +247,44 @@ fn descriptor_writer<'a>(
     {
         return &context.version;
     }
-    let mut language = false;
-    let mut forms = false;
+    use ibcmd_restructure::schema::business_task_layout::{BUSINESS_PROCESS, TASK};
+    use ibcmd_restructure::service_cache::{CATALOG_KIND, DATA_PROCESSOR_KIND};
+    let mut kinds = HashSet::new();
+    let mut languages = 0;
     for (kind, ids) in children {
         if ids.is_empty() {
             continue;
         }
-        match kind.as_str() {
-            LANGUAGE_KIND if !language && ids.len() == 1 => language = true,
-            COMMON_FORM_KIND if !forms => forms = true,
-            _ => return &context.version,
+        if !kinds.insert(kind.as_str()) {
+            return &context.version;
+        }
+        if kind == LANGUAGE_KIND {
+            languages = ids.len();
         }
     }
-    if language && forms {
+    let standalone = languages == 1 && kinds.len() == 2;
+    let combined = languages == 2
+        && [
+            CATALOG_KIND,
+            DOCUMENT_KIND,
+            super::document_journals::KIND,
+            REPORT_KIND,
+            DATA_PROCESSOR_KIND,
+            BUSINESS_PROCESS,
+            TASK,
+        ]
+        .into_iter()
+        .all(|kind| kinds.contains(kind));
+    if kinds.contains(COMMON_FORM_KIND) && (standalone || combined) {
         BootstrapProfile::Platform85.version_and_newest().0
     } else {
         &context.version
     }
+}
+
+pub(super) struct VerifiedGraph {
+    pub headers: HashMap<String, VerifiedDescriptor>,
+    pub graphical_layout: GraphicalLayout,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -276,7 +298,7 @@ pub(super) fn verify(
     context: &ExportContext,
     owned_forms: &super::owned_forms::InitialOwnedForms,
     physical_commands: Option<&mut command_groups::PhysicalCommands>,
-) -> Result<HashMap<String, VerifiedDescriptor>> {
+) -> Result<VerifiedGraph> {
     let mut total = 0usize;
     let mut candidate_count = 0usize;
     for (kind, objects) in children {
@@ -290,14 +312,18 @@ pub(super) fn verify(
         }
     }
     if candidate_count == 0 && owned_forms.is_empty() && physical_commands.is_none() {
-        return Ok(HashMap::new());
+        return Ok(VerifiedGraph {
+            headers: HashMap::new(),
+            graphical_layout: GraphicalLayout::for_target(context),
+        });
     }
     let anchor = PathBuf::from("ibcmd-closed-static-registry-descriptors");
     let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
-    let xml = write_document(
-        &decode_object("Configuration", root, context)?,
-        &context.version,
-    );
+    // Decode as the selected target before choosing the physical writer.
+    // In particular, V76 captions and modes that 2.20 would lose are errors.
+    let configuration = decode_object("Configuration", root, context)?;
+    let writer = descriptor_writer(context, shape, children);
+    let xml = write_document(&configuration, writer);
     let mut files = Vec::new();
     let mut form_paths = BTreeMap::new();
     let mut command_candidates = Vec::new();
@@ -328,7 +354,9 @@ pub(super) fn verify(
             let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
             let model = decode_object(kind, &tree, context)
                 .with_context(|| format!("invalid {kind} descriptor {object}"))?;
-            let xml = Arc::new(write_document(&model, &context.version).into_bytes());
+            // The projected properties stay unchanged. The in-memory XML
+            // envelope must match the compiler validating its namespaces.
+            let xml = Arc::new(write_document(&model, writer).into_bytes());
             let document = MetadataXml::parse(&xml)?;
             let element = document.object()?;
             let properties = element
@@ -565,7 +593,6 @@ pub(super) fn verify(
             }
         }
     }
-    let writer = descriptor_writer(context, shape, children);
     let compiler = DescriptorContext::with_closed_files(&anchor, writer, &files, shape)?;
     owned_forms.verify(&compiler, staged, context, &form_paths)?;
     if let Some(commands) = physical_commands {
@@ -856,7 +883,8 @@ pub(super) fn verify(
                     "Style owner has an unmeasured auxiliary asset"
                 );
                 let plain = inflate_complete_row(staged[name])?;
-                style::validate_plaintext(&plain, context.is_xml_2_21(), &|id| {
+                // Style revision and trailer belong to the storage writer.
+                style::validate_plaintext(&plain, compiler.is_xml_2_21(), &|id| {
                     style_items.get(id).copied()
                 })
                 .with_context(|| format!("invalid initial Style body {name}"))?;
@@ -892,7 +920,16 @@ pub(super) fn verify(
             );
         }
     }
-    Ok(headers)
+    // The same verified writer bounds the retained graphical templates.
+    // Never infer an 8.5 layout from a graphical body on its own.
+    Ok(VerifiedGraph {
+        headers,
+        graphical_layout: if writer != context.version {
+            GraphicalLayout::Through85
+        } else {
+            GraphicalLayout::for_target(context)
+        },
+    })
 }
 
 /// Stored common and owned form names have a source-path domain, including punctuation
@@ -922,6 +959,53 @@ pub(super) fn validate_identity(
 mod writer_tests {
     use super::{COMMON_FORM_KIND, ConfigurationShape, LANGUAGE_KIND, descriptor_writer};
     use crate::restructure::bootstrap::BootstrapProfile::{Platform83, Platform85};
+
+    #[test]
+    fn combined_8327_graph_uses_v76_storage_for_reconstruction_only() {
+        use ibcmd_restructure::schema::business_task_layout::{BUSINESS_PROCESS, TASK};
+        use ibcmd_restructure::service_cache::{
+            CATALOG_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND, REPORT_KIND,
+        };
+        let (target, newest) = Platform83.version_and_newest();
+        let context = Platform83.context(newest).unwrap();
+        let (writer, _) = Platform85.version_and_newest();
+        let mixed = [
+            COMMON_FORM_KIND,
+            CATALOG_KIND,
+            DOCUMENT_KIND,
+            REPORT_KIND,
+            DATA_PROCESSOR_KIND,
+            BUSINESS_PROCESS,
+            TASK,
+            super::super::document_journals::KIND,
+        ];
+        let mut children = mixed
+            .into_iter()
+            .map(|kind| (kind.to_owned(), vec![kind.to_owned()]))
+            .collect::<Vec<_>>();
+        children.push((LANGUAGE_KIND.into(), vec!["a".into(), "b".into()]));
+        let v76 = ConfigurationShape::V76;
+        assert_eq!(descriptor_writer(&context, v76, &children), writer);
+        assert_eq!(context.version, target);
+        assert_eq!(
+            descriptor_writer(&context, ConfigurationShape::V68, &children),
+            target
+        );
+        assert_eq!(
+            descriptor_writer(&Platform83.context(80326).unwrap(), v76, &children),
+            target
+        );
+        for kind in mixed {
+            let mut incomplete = children.clone();
+            incomplete.retain(|(class, _)| class != kind);
+            assert_eq!(descriptor_writer(&context, v76, &incomplete), target);
+        }
+        let mut one_language = children.clone();
+        one_language.last_mut().unwrap().1.pop();
+        assert_eq!(descriptor_writer(&context, v76, &one_language), target);
+        children.push(children[0].clone());
+        assert_eq!(descriptor_writer(&context, v76, &children), target);
+    }
 
     #[test]
     fn newer_writer_is_limited_to_the_measured_common_form_graph() {

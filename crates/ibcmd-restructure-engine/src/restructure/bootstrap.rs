@@ -834,7 +834,10 @@ fn plan_with(
         flags: (u8::from(root_facts.include_help_in_contents), 0),
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
-    let mut registry_only_headers = registry_only::verify(
+    let registry_only::VerifiedGraph {
+        headers: mut registry_only_headers,
+        graphical_layout,
+    } = registry_only::verify(
         &root,
         &root_facts.children,
         &staged,
@@ -906,7 +909,8 @@ fn plan_with(
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
                 COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
-                    let (header, body) = resources::decode(&kind, blob, &context)?;
+                    let (header, body) =
+                        resources::decode_with_layout(&kind, blob, &context, graphical_layout)?;
                     ensure!(
                         common_resources.insert(object.clone(), body).is_none(),
                         "duplicate common resource owner"
