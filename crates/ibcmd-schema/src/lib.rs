@@ -19829,3 +19829,4 @@ pub mod document_journal;
 pub mod information_register;
 pub mod information_register_policy;
 pub mod metadata_attribute_body;
+pub mod sequence;

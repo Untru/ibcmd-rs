@@ -18,6 +18,7 @@ mod document_journals;
 mod enumerations;
 mod exchange_plan;
 mod existing_enum_order;
+mod sequences;
 pub use existing_enum_order::{
     EnumOrderProjection, EnumOrderRequest, EnumOrderTransition, EnumOrdinals, EnumValueChange,
     project_existing_enum_order,
@@ -647,8 +648,9 @@ fn plan_with(
             } else if kind == information_registers::KIND
                 || kind == accumulation_registers::KIND
                 || business_task::admitted(kind)
+                || kind == sequences::KIND
             {
-                // The closed owner decoder independently verifies the exact
+                // The closed family decoder independently verifies the exact
                 // member census; bind every member in the global identity graph.
                 for (name, id) in &names.children {
                     ensure!(
@@ -769,6 +771,7 @@ fn plan_with(
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
+    let mut sequences = Vec::new();
     let mut journals = Vec::new();
     let mut characteristic_charts = Vec::new();
     let mut calculation_charts = Vec::new();
@@ -923,6 +926,15 @@ fn plan_with(
                         );
                         records.push(item.record(&mut classes, &uuid)?);
                         journals.push(item);
+                        continue;
+                    }
+                    if let Some(item) = verified.sequence {
+                        ensure!(
+                            item.header.uuid == object,
+                            "sequence identity differs from staged owner"
+                        );
+                        records.extend(item.records(&mut classes, &uuid)?);
+                        sequences.push(item);
                         continue;
                     }
                     if let Some(chart) = verified.account_chart {
@@ -1264,6 +1276,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            sequences: &sequences,
             journals: &journals,
             characteristic_charts: &characteristic_charts,
             calculation_charts: &calculation_charts,

@@ -732,3 +732,19 @@ asset using the configuration module group and the stored panel grammar.
 
 - **WHEN** the role has a foreign owner, the data is truncated or has a suffix, or an unknown panel claims to be standard
 - **THEN** the plan SHALL fail before publication.
+
+### Requirement: Publish document-bound sequences
+
+The first application planner SHALL bind sequence dimensions to declared
+recorder attributes and create the main and boundary relations, service
+type slots, record-set membership and XDTO blocks on both profiles.
+
+#### Scenario: Sequence with a mapped dimension
+- **GIVEN** a staged sequence with a document recorder and a compatible mapped attribute
+- **WHEN** the initial generation is planned
+- **THEN** both relations include the typed dimension and the native indexes, with the recorder represented in the document relationship cache
+
+#### Scenario: Incompatible mapping or missing recorder
+- **GIVEN** a sequence without documents or one whose dimension and mapped member types differ
+- **WHEN** the initial generation is planned
+- **THEN** planning fails before any publication

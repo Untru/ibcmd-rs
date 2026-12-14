@@ -87,6 +87,13 @@ const INITIAL_FAMILIES: &[(&str, &[(&str, u32)])] = &[
     (bt::TASK_REF_SET, &[(bt::TASK, bt::REF_SLOT)]),
     (bt::TASK_OBJECT_SET, &[(bt::TASK, bt::OBJECT_SLOT)]),
     (
+        ibcmd_restructure::schema::sequence_layout::RECORD_SET_TYPE_SET,
+        &[(
+            ibcmd_restructure::schema::sequence_layout::KIND,
+            ibcmd_restructure::schema::sequence_layout::RECORD_SET_SLOT,
+        )],
+    ),
+    (
         ibcmd_restructure::schema::information_register_layout::RECORD_SET_TYPE_SET,
         &[(
             ibcmd_restructure::schema::information_register_layout::KIND,

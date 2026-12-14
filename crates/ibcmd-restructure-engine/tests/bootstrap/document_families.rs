@@ -12,6 +12,7 @@ pub(super) struct Case {
     family: &'static str,
     folder: &'static str,
     omit_registration: bool,
+    dimension_length: Option<u32>,
 }
 
 impl Case {
@@ -47,6 +48,27 @@ impl Case {
                     );
                     assert_ne!(xml, changed);
                     xml = changed;
+                }
+                if let Some(length) = self.dimension_length {
+                    let child = if kind == "Document" {
+                        owner_members::attribute_xml(
+                            &Uuid::from_u128(0x921).to_string(),
+                            "OwnText",
+                            false,
+                        )
+                    } else {
+                        format!(
+                            r#"<Dimension uuid="{}"><Properties><Name>DimensionText</Name><Synonym/><Comment/>
+<Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>{length}</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>
+<DocumentMap><xr:Item xsi:type="xr:MDObjectRef">Document.CovRecorder.Attribute.OwnText</xr:Item></DocumentMap>
+<RegisterRecordsMap/></Properties></Dimension>"#,
+                            Uuid::from_u128(0x922)
+                        )
+                    };
+                    xml = xml.replace(
+                        "<ChildObjects/>",
+                        &format!("<ChildObjects>{child}</ChildObjects>"),
+                    );
                 }
                 files.push((source.join(path), Arc::new(xml.into_bytes())));
                 children.push_str(&format!("<{kind}>{name}</{kind}>"));
@@ -104,6 +126,7 @@ fn document_journals_publish_measured_registration_and_reject_empty_documents() 
         family: "DocumentJournal",
         folder: "DocumentJournals",
         omit_registration: false,
+        dimension_length: None,
     };
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let opts = BootstrapOptions {
@@ -153,5 +176,100 @@ fn document_journals_publish_measured_registration_and_reject_empty_documents() 
             format!("{err:#}").contains("requires a registered document"),
             "{err:#}"
         );
+    }
+}
+
+#[test]
+fn sequences_publish_recorder_and_boundaries_and_verify_dimension_maps() {
+    use ibcmd_restructure_engine::restructure::caches::{
+        type_sets::{TypeSets, member_id},
+        xdto_types::XdtoModel,
+    };
+    let case = Case {
+        family: "Sequence",
+        folder: "Sequences",
+        omit_registration: false,
+        dimension_length: None,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for dimension_length in [None, Some(12)] {
+            let input = Case {
+                dimension_length,
+                ..case
+            }
+            .input(profile);
+            let result = plan(&input, &opts).unwrap();
+            let owner = descriptor_names(&input, "Sequence").pop().unwrap();
+            let recorder = descriptor_names(&input, "Document").pop().unwrap();
+            check_relationship(&result, &owner, &recorder, &[0, 2, 1]);
+            let seq = result.names.number_of(&owner, "Seq").unwrap();
+            let boundary = result.names.number_of(&owner, "SeqB").unwrap();
+            let main = result
+                .created_tables
+                .iter()
+                .find(|t| t.name == format!("_Seq{seq}"))
+                .unwrap();
+            let b = result
+                .created_tables
+                .iter()
+                .find(|t| t.name == format!("_SeqB{boundary}"))
+                .unwrap();
+            assert_eq!(main.indexes.len(), 2);
+            assert_eq!(main.indexes[0].unique, dimension_length.is_none());
+            assert!(main.indexes[1].unique);
+            assert_eq!(b.indexes.len(), usize::from(dimension_length.is_some()));
+            let index = TypeIndex::parse(&cache(&result, rows::TYPE_INDEX)).unwrap();
+            let entry = index
+                .sections
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|e| e.object == owner)
+                .unwrap();
+            let sets = TypeSets::parse(&cache(&result, rows::TYPE_SETS)).unwrap();
+            assert!(sets.sets.iter().any(|(key, members)| {
+                key == "90639d75-0c70-4dce-994e-17840d13a3e3"
+                    && members
+                        .iter()
+                        .any(|item| member_id(item) == Some(entry.types[1].type_id.as_str()))
+            }));
+            let names = NamesTables::parse(&cache(&result, rows::NAMES_TABLES)).unwrap();
+            let typed = names
+                .entries
+                .iter()
+                .filter(|e| e.object == owner)
+                .map(|e| e.table.as_ref().unwrap().number)
+                .collect::<Vec<_>>();
+            assert_eq!(typed, [seq, boundary]);
+            let xdto = XdtoModel::parse(&cache(&result, rows::XDTO)).unwrap().xml;
+            assert!(xdto.contains("SequenceRecord.CovTemplate"));
+            assert!(xdto.contains("SequenceRecordSet.CovTemplate"));
+            assert_eq!(
+                xdto.contains("name=\"DimensionText\""),
+                dimension_length.is_some()
+            );
+        }
+        for (bad, expected) in [
+            (
+                Case {
+                    omit_registration: true,
+                    ..case
+                },
+                "Sequence requires at least one document",
+            ),
+            (
+                Case {
+                    dimension_length: Some(10),
+                    ..case
+                },
+                "Sequence mapped attribute type differs",
+            ),
+        ] {
+            let err = plan(&bad.input(profile), &opts).unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
     }
 }

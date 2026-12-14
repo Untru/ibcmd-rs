@@ -145,7 +145,7 @@ pub fn information_register_xdto_types(
         ibcmd_schema::information_register::KIND,
         name,
         properties,
-        keys,
+        Some(keys),
     )
 }
 
@@ -160,7 +160,7 @@ pub fn accumulation_register_xdto_types(
         ibcmd_schema::accumulation_register::KIND,
         name,
         properties,
-        keys,
+        Some(keys),
     )
 }
 
@@ -193,11 +193,16 @@ pub fn accumulation_record_type_xdto_property() -> String {
     "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"RecordType\" type=\"d4p1:AccumulationRecordType\"/>\r\n".to_owned()
 }
 
+/// A Sequence has record and record-set blocks without a record key.
+pub fn sequence_xdto_types(name: &str, properties: &[String]) -> anyhow::Result<String> {
+    register_xdto_types(ibcmd_schema::sequence::KIND, name, properties, None)
+}
+
 fn register_xdto_types(
     family: &str,
     name: &str,
     properties: &[String],
-    keys: &[String],
+    keys: Option<&[String]>,
 ) -> anyhow::Result<String> {
     const ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
     const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -219,6 +224,10 @@ fn register_xdto_types(
         "\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n"
     ));
     text.push_str(&format!("\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"Record\" type=\"d4p1:{object}.{name}\" lowerBound=\"0\" upperBound=\"{UPPER_BOUND}\"/>\r\n"));
+    let Some(keys) = keys else {
+        text.push_str("\t\t</objectType>\r\n");
+        return Ok(text);
+    };
     text.push_str(&format!(
         "\t\t</objectType>\r\n\t\t<objectType name=\"{family}RecordKey.{name}\">\r\n"
     ));

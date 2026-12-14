@@ -342,6 +342,26 @@ impl XdtoModel {
         Ok(())
     }
 
+    pub(crate) fn append_initial_sequence(
+        &mut self,
+        name: &str,
+        recorder: Option<&str>,
+        properties: &[String],
+    ) -> Result<()> {
+        let recorder = if let Some(recorder) = recorder {
+            let reference = format!("DocumentRef.{recorder}");
+            ensure!(is_ncname(&reference), "invalid Sequence recorder XDTO name");
+            reference_property("Recorder", &reference, false)
+        } else {
+            ibcmd_restructure::service_cache::polymorphic_recorder_xdto_property()
+        };
+        let mut lines = vec![recorder, primitive_property("Period", "xs:dateTime", false)];
+        lines.extend_from_slice(properties);
+        self.append_initial_types(&ibcmd_restructure::service_cache::sequence_xdto_types(
+            name, &lines,
+        )?)
+    }
+
     pub(crate) fn append_initial_information_register(
         &mut self,
         name: &str,

@@ -446,6 +446,9 @@ pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
 mod document_journal;
 pub use document_journal::document_journal_entry;
 pub use ibcmd_schema::document_journal as document_journal_layout;
+mod sequence;
+pub use ibcmd_schema::sequence as sequence_layout;
+pub use sequence::sequence_entries;
 mod accumulation;
 mod information_register;
 pub use accumulation::{

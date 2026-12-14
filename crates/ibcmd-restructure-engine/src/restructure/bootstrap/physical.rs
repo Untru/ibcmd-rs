@@ -80,6 +80,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub sequences: &'a [super::sequences::Sequence],
     pub journals: &'a [super::document_journals::Journal],
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub calculation_charts: &'a [super::calculation_charts::Chart],
@@ -116,6 +117,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        sequences,
         journals,
         characteristic_charts,
         calculation_charts,
@@ -176,6 +178,7 @@ pub(super) fn build(
                         || accumulation_registers
                             .iter()
                             .any(|owner| owner.header.uuid == *id)
+                        || sequences.iter().any(|owner| owner.header.uuid == *id)
                         || calculation_charts
                             .iter()
                             .any(|chart| chart.facts.uuid == *id)
@@ -190,6 +193,9 @@ pub(super) fn build(
             (0..=2).contains(&attribute.indexing),
             "unknown common attribute indexing"
         );
+    }
+    for sequence in sequences {
+        sequence.bind(&created)?;
     }
     for journal in journals {
         journal.bind(&created, &common)?;
@@ -212,6 +218,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && account_charts.is_empty()
+        && sequences.is_empty()
         && journals.is_empty()
         && characteristic_charts.is_empty()
         && calculation_charts.is_empty()
@@ -391,6 +398,9 @@ pub(super) fn build(
                 || accumulation_registers
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || sequences
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || calculation_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid))
@@ -404,6 +414,10 @@ pub(super) fn build(
                 && created.iter().any(|owner| {
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
                 });
+            let sequence_index = attribute.indexing != 0
+                && sequences
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
             let accumulation_index = attribute.indexing == 1
                 && accumulation_registers
                     .iter()
@@ -411,6 +425,7 @@ pub(super) fn build(
             count
                 .checked_add(usize::from(field))?
                 .checked_add(usize::from(document_index))?
+                .checked_add(usize::from(sequence_index))?
                 .checked_add(usize::from(accumulation_index))
         })
         .context("initial common attribute allocation overflow")?;
@@ -448,6 +463,11 @@ pub(super) fn build(
             })
         })
         .and_then(|count| count.checked_add(characteristic_charts.len().checked_mul(2)?))
+        .and_then(|count| {
+            sequences.iter().try_fold(count, |n, owner| {
+                n.checked_add(2)?.checked_add(owner.dimensions.len())
+            })
+        })
         .and_then(|count| count.checked_add(journals.len()))
         .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(common_allocations))
@@ -561,6 +581,9 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.allocate_option(&mut running)?;
     }
+    for sequence in sequences {
+        sequence.allocate(&mut running, &common)?;
+    }
     for chart in characteristic_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
@@ -654,6 +677,9 @@ pub(super) fn build(
             .entry()?,
         );
     }
+    for sequence in sequences {
+        sequence.append_names(&running.names_after, &mut table_names)?;
+    }
     for chart in calculation_charts {
         chart.append_names(&running.names_after, &mut table_names)?;
     }
@@ -698,6 +724,9 @@ pub(super) fn build(
         ..Default::default()
     };
     let context = create::initial_context(&inputs)?;
+    for sequence in sequences {
+        sequence.validate_mapped_types(&created, &context.refs)?;
+    }
     for option in functional_options {
         option.validate_location(constants, information_registers, &context.refs)?;
     }
@@ -796,6 +825,15 @@ pub(super) fn build(
             &mut schema,
             &mut tables,
             &mut initial_rows,
+        )?;
+    }
+    for sequence in sequences {
+        sequence.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
         )?;
     }
     for chart in characteristic_charts {
@@ -1100,10 +1138,25 @@ pub(super) fn build(
         xdto.push(chart.xdto(&context.common, &refs)?);
     }
     super::document_journals::append_caches(journals, &all, &mut sections, &mut synonyms)?;
-    if !journals.is_empty() {
+    super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
+    if !sequences.is_empty() || !journals.is_empty() {
         use ibcmd_restructure::brace::serialize_row;
         use ibcmd_restructure::service_cache::CACHE_59274B8D;
-        let mut relations = vec![Brace::num(0), Brace::atom(journals.len())];
+        let mut relations = vec![
+            Brace::num(0),
+            Brace::atom(
+                sequences
+                    .len()
+                    .checked_add(journals.len())
+                    .context("document relationship count overflow")?,
+            ),
+        ];
+        relations.extend(sequences.iter().map(|item| {
+            Brace::List(vec![
+                Brace::atom(&item.header.uuid),
+                Brace::atom(item.first_document()),
+            ])
+        }));
         relations.extend(journals.iter().map(|item| {
             Brace::List(vec![
                 Brace::atom(&item.header.uuid),
@@ -1275,6 +1328,9 @@ pub(super) fn build(
     }
     for register in accumulation_registers {
         register.append_xdto(&created, &refs, &context.common, &mut model)?;
+    }
+    for sequence in sequences {
+        sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
     }
     constants::append_xdto(constants, &refs, &mut model)?;
     for chart in &deferred {
