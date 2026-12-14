@@ -1691,10 +1691,10 @@ fn native_dynamic_list_field_maps(
             });
         let (references, mut map) = ordered.unwrap_or_else(|| {
             let references = native_dynamic_list_references(properties, &attribute.name, false);
-            let mut map = FieldMap::default();
-            for (_, path) in &references {
-                map.add_path(path);
-            }
+            let automatic = attribute.settings.as_ref().is_some_and(|settings| {
+                settings.manual_query != Some(true) && settings.main_table.is_some()
+            });
+            let map = FieldMap::from_references(&references, automatic);
             (references, map)
         });
         // Plain English standard attributes take their Russian twin.
@@ -3993,28 +3993,23 @@ fn native_table_property_bag(
             "6",
             format!("{{\"N\",{}}}", scalar("AutoRefreshPeriod").unwrap_or("60")),
         ));
-        // Key 7 is the table's `<Period>`, a standard period: `Custom` (the
-        // only variant either corpus spells) is 0, with its two dates. A table
-        // that names none keeps the constant it always stored.
-        bag.push((
-            "7",
-            match item.period.as_ref() {
-                Some(period) => {
-                    let variant = match period.variant.as_deref() {
-                        None | Some("Custom") => "0",
-                        Some(other) => {
-                            return Err(anyhow!("a table period variant {other} is not measured"));
-                        }
-                    };
-                    format!(
-                        "{{\"#\",2fdc88ec-7c9b-43cd-8ba5-873f043bdd88,{{{variant},{},{}}}}}",
-                        period.start_date.as_deref().unwrap_or("00010101000000"),
-                        period.end_date.as_deref().unwrap_or("00010101000000"),
-                    )
+        // An absent Period on an explicit list is not a typed empty value.
+        if let Some(period) = item.period.as_ref() {
+            let variant = match period.variant.as_deref() {
+                None | Some("Custom") => "0",
+                Some(other) => {
+                    return Err(anyhow!("a table period variant {other} is not measured"));
                 }
-                None => "{\"#\",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}".to_string(),
-            },
-        ));
+            };
+            bag.push((
+                TableBagKey::Period.key(),
+                format!(
+                    "{{\"#\",{FORM_STANDARD_PERIOD_UUID},{{{variant},{},{}}}}}",
+                    period.start_date.as_deref().unwrap_or("00010101000000"),
+                    period.end_date.as_deref().unwrap_or("00010101000000"),
+                ),
+            ));
+        }
         bag.push((
             "8",
             choice_folders_entry(scalar("ChoiceFoldersAndItems").unwrap_or("Items"))?,
@@ -26326,6 +26321,33 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_list_writes_only_an_explicit_period() -> anyhow::Result<()> {
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<ChildItems><Table name="List" id="1"><AutoRefresh>false</AutoRefresh></Table></ChildItems></Form>"#
+        );
+        let mut props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let item = &mut props.child_items[0];
+        let period = super::TableBagKey::Period.key();
+        let bag = super::native_table_property_bag(item, &Default::default(), None)?;
+        assert!(!bag.iter().any(|(key, _)| *key == period));
+
+        item.period = Some(super::FormXmlTablePeriod {
+            variant: Some("Custom".into()),
+            start_date: Some("20250101000000".into()),
+            end_date: Some("20250131235959".into()),
+        });
+        let explicit = super::native_table_property_bag(item, &Default::default(), None)?;
+        assert!(explicit.contains(&(
+            period,
+            format!(
+                r##"{{"#",{},{{0,20250101000000,20250131235959}}}}"##,
+                super::FORM_STANDARD_PERIOD_UUID,
+            )
+        )));
         Ok(())
     }
 

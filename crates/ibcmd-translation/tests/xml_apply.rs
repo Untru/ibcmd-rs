@@ -422,15 +422,16 @@ fn edt_group_captions_and_tooltip_holders_use_form_dictionary_keys() {
     assert!(!output.contains("Unsupported format"));
 }
 
-#[test]
-fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
-    let path = "src/CommonForms/Details/Form.form";
-    let form = r#"
+const ORDERS_LIST_FORM: &str = r#"
 <f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance"
         xmlns:dcs="http://g5.1c.ru/v8/dt/data-composition-system/schema" xmlns:foreign="urn:foreign">
   <attributes>
     <name>Orders</name>
     <extInfo x:type="f:DynamicListExtInfo">
+      <fields x:type="dcs:DataCompositionSchemaDataSetField">
+        <dataPath>NumberShown</dataPath><field>OrderNumber</field>
+        <title><localValue><content><key>en</key><value>Number</value></content></localValue></title>
+      </fields>
       <fields x:type="dcs:DataCompositionSchemaDataSetField">
         <dataPath>NumberShown</dataPath><field>OrderNumber</field>
         <title><localValue><content><key>en</key><value>Number</value></content></localValue></title>
@@ -452,9 +453,28 @@ fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
     </extInfo>
   </attributes>
 </f:Form>"#;
+
+#[test]
+fn edt_dynamic_list_rejects_conflicting_titles_for_one_field() {
+    let form = ORDERS_LIST_FORM.replacen("<value>Number</value>", "<value>Other</value>", 1);
+    let tree = SourceTree::new(vec![entry("src/CommonForms/Details/Form.form", &form)]).unwrap();
+    let report = preview(&tree, &[], &options(Edt)).unwrap();
+    let entry = &report.entries[0];
+    assert_eq!(entry.status, PreviewStatus::ReadError);
+    assert_eq!(
+        entry.detail.as_deref(),
+        Some(
+            "multiple localized form members for Attribute.Orders.Field.OrderNumber.Title.LocalValue.Content"
+        )
+    );
+}
+
+#[test]
+fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
+    let path = "src/CommonForms/Details/Form.form";
     let tree = SourceTree::new(vec![
         entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
-        entry(path, form),
+        entry(path, ORDERS_LIST_FORM),
     ])
     .unwrap();
     let dictionary = DictionaryProject::read_snapshot(
@@ -485,9 +505,19 @@ fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
         .find(|file| file.path().as_str() == path)
         .unwrap();
     let output = std::str::from_utf8(output.bytes()).unwrap();
-    assert!(output.contains("<content><key>ro</key><value>Număr</value></content>"));
+    assert_eq!(
+        output
+            .matches("<content><key>ro</key><value>Număr</value></content>")
+            .count(),
+        2
+    );
     assert!(output.contains("<content><key>ro</key><value>Data finală</value></content>"));
-    assert!(output.contains("<dataPath>NumberShown</dataPath><field>OrderNumber</field>"));
+    assert_eq!(
+        output
+            .matches("<dataPath>NumberShown</dataPath><field>OrderNumber</field>")
+            .count(),
+        2
+    );
     assert!(output.contains("<content><key>en</key><value>External</value></content>"));
     assert!(output.contains("<content><key>en</key><value>External parameter</value></content>"));
     for unexpected in [

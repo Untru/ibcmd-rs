@@ -10758,6 +10758,66 @@ pub fn form_planner_standard_command_suffix(uuid: &str) -> Option<&'static str> 
 /// XML element for a chart or chart component border.
 pub const FORM_CHART_BORDER_ELEMENT: &str = "border";
 
+/// Explicit EDT chart settings omitted by the platform for their default
+/// values. A property is only implicit in the scope that declares it.
+#[derive(Clone, Copy)]
+pub enum FormChartEdtDefaults {
+    Chart,
+    Series,
+}
+
+impl FormChartEdtDefaults {
+    pub const SERIES_TEXT: &str = "d4p1:text";
+    pub const SERIES_TEXT_CHANGED: &str = "d4p1:strIsChanged";
+
+    pub fn is_series(name: &str) -> bool {
+        matches!(name, "d4p1:realSeriesData" | "d4p1:realExSeriesData")
+    }
+
+    pub fn is_scale(self, name: &str) -> bool {
+        matches!(self, Self::Chart)
+            && matches!(
+                name,
+                "d4p1:pointsScale"
+                    | "d4p1:valuesScale"
+                    | "d4p1:seriesScale"
+                    | "d4p1:additionalValuesScale"
+            )
+    }
+
+    pub fn scalar(self, name: &str) -> Option<&'static str> {
+        let name = name.strip_prefix("d4p1:")?;
+        match self {
+            Self::Chart => match name {
+                "legendPlacement"
+                | "plotAreaPlacement"
+                | "titleAreaPlacement"
+                | "nonnumericValuesUse"
+                | "pointConnectionAcrossSkippedValues"
+                | "valuesToolTipShowMode"
+                | "valuesToolTipFillType"
+                | "selectionMode"
+                | "pointsDropLinesShowMode"
+                | "valuesDropLinesShowMode"
+                | "valuesEditMode" => Some("Auto"),
+                "distributedKey" | "additionalValuesAxis" => Some(""),
+                "innerRadiusDonutChart" => Some("60"),
+                _ => None,
+            },
+            Self::Series => match name {
+                "showGraphicalDataRepresentationInChartLegend"
+                | "showGraphicalDataRepresentationInChart"
+                | "visualType"
+                | "addType"
+                | "valuesAxisUsage"
+                | "valuesEditMode" => Some("Auto"),
+                "stackGroup" => Some(""),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Chart selection mode measured on the 8.5.1.1529 CovChartSelectionMode form.
 pub struct FormChartSelectionMode;
 impl FormChartSelectionMode {

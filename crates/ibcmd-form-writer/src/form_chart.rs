@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use ibcmd_form_native::{format_native_color, format_native_font};
-use ibcmd_form_schema::{FormChartSelectionMode, FormControlBorderStyle};
+use ibcmd_form_schema::{FormChartEdtDefaults, FormChartSelectionMode, FormControlBorderStyle};
 use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
@@ -91,12 +91,20 @@ pub enum ChartHost {
 /// `<Settings xsi:type="d4p1:Chart">`, the whole element as Form.xml spells
 /// it, to the member-14 value `{0,1,"Chart",{…}}`.
 pub(crate) fn format_form_embedded_chart(settings_xml: &str) -> Result<String> {
-    let value = chart_value(settings_xml, ChartHost::FormAttribute)?;
-    verify_round_trip(
-        settings_xml,
-        &value,
-        ibcmd_form_body::form_body::render_form_chart_settings_value,
-    )?;
+    let mut root = parse_settings(settings_xml, "d4p1:Chart")?;
+    let projected = project_edt_chart_defaults(&mut root)?;
+    let value = encode_chart(&root, ChartHost::FormAttribute)?;
+    let render = ibcmd_form_body::form_body::render_form_chart_settings_value;
+    if projected {
+        let rendered = render(&value)
+            .ok_or_else(|| anyhow!("the exporter cannot read back the chart the writer built"))?;
+        ensure!(
+            root.same_content(&parse_settings(&rendered, "d4p1:Chart")?),
+            "the chart does not export back to the projected EDT settings"
+        );
+    } else {
+        verify_round_trip(settings_xml, &value, render)?;
+    }
     Ok(value)
 }
 
@@ -176,7 +184,11 @@ pub(crate) fn format_form_embedded_flowchart(settings_xml: &str) -> Result<Strin
 /// and checks it against its own exporter instead.
 pub fn chart_value(settings_xml: &str, host: ChartHost) -> Result<String> {
     let root = parse_settings(settings_xml, "d4p1:Chart")?;
-    let record = chart_record(&root, host)?;
+    encode_chart(&root, host)
+}
+
+fn encode_chart(root: &XmlNode, host: ChartHost) -> Result<String> {
+    let record = chart_record(root, host)?;
     Ok(format!(
         "{{0,1,\"Chart\",{{\"#\",{CHART_VALUE_TYPE_UUID},{{11}},{record}}}}}"
     ))
@@ -230,6 +242,86 @@ fn significant_lines(text: &str) -> Vec<&str> {
 // ---------------------------------------------------------------------------
 // The chart record, `{74,…}`.
 // ---------------------------------------------------------------------------
+
+/// The EDT chart writer spells automatic series and scale properties which
+/// the 8.3.27 XML loader leaves implicit. Only fold measured defaults, at the
+/// level that owns them. Other values still go through the chart writer.
+fn project_edt_chart_defaults(root: &mut XmlNode) -> Result<bool> {
+    let mut changed = false;
+    for series in &mut root.children {
+        if !FormChartEdtDefaults::is_series(&series.name) {
+            continue;
+        }
+        changed |= omit_edt_defaults(series, FormChartEdtDefaults::Series)?;
+        // An empty localized series title can be absent from EDT. In the
+        // stored record this still occupies the localized text position.
+        if !series
+            .children
+            .iter()
+            .any(|v| v.name == FormChartEdtDefaults::SERIES_TEXT)
+            && let Some(at) = series
+                .children
+                .iter()
+                .position(|v| v.name == FormChartEdtDefaults::SERIES_TEXT_CHANGED)
+        {
+            series.children.insert(
+                at,
+                XmlNode {
+                    name: FormChartEdtDefaults::SERIES_TEXT.into(),
+                    ..XmlNode::default()
+                },
+            );
+            changed = true;
+        }
+    }
+    changed |= omit_edt_defaults(root, FormChartEdtDefaults::Chart)?;
+    Ok(changed)
+}
+
+fn omit_edt_defaults(node: &mut XmlNode, scope: FormChartEdtDefaults) -> Result<bool> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut changed = false;
+    let mut retained = Vec::new();
+    for child in std::mem::take(&mut node.children) {
+        let omit = if let Some(value) = scope.scalar(&child.name) {
+            leaf(&child)? == value
+        } else if scope.is_scale(&child.name) {
+            is_edt_empty_scale(&child).is_ok()
+        } else {
+            retained.push(child);
+            continue;
+        };
+        ensure!(
+            seen.insert(child.name.clone()),
+            "duplicate chart property <{}>",
+            child.name
+        );
+        if omit {
+            changed = true;
+        } else {
+            retained.push(child);
+        }
+    }
+    node.children = retained;
+    Ok(changed)
+}
+
+fn is_edt_empty_scale(scale: &XmlNode) -> Result<()> {
+    let mut scale = Children::chart(scale)?;
+    let mut area = Children::chart(scale.required("titleArea")?)?;
+    scale.finish()?;
+    exact(area.required("textColor")?, "auto")?;
+    exact(area.required("backColor")?, "auto")?;
+    let border = area.required("border")?;
+    ensure!(
+        attributes_are(border, &[("width", "1")])
+            && style_of(border, "v8ui:ControlBorderType")?
+                == FormControlBorderStyle::WithoutBorder.xml_value(),
+        "non-default scale border"
+    );
+    exact(area.required("borderColor")?, "auto")?;
+    area.finish()
+}
 
 /// One `realSeriesData` or the `realExSeriesData` placeholder.
 struct Series {
@@ -1801,6 +1893,23 @@ pub(super) struct XmlNode {
 }
 
 impl XmlNode {
+    // Indentation is text between children. A leaf's text, including spaces
+    // in a series title or label delimiter, is part of its value.
+    fn same_content(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.attributes == other.attributes
+            && (self.text == other.text
+                || (!self.children.is_empty()
+                    && self.text.trim().is_empty()
+                    && other.text.trim().is_empty()))
+            && self.children.len() == other.children.len()
+            && self
+                .children
+                .iter()
+                .zip(&other.children)
+                .all(|(a, b)| a.same_content(b))
+    }
+
     pub(super) fn attribute(&self, key: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -2389,6 +2498,116 @@ mod tests {
                 .filter(|difference| !is_layout_member(difference))
                 .collect::<Vec<_>>();
             assert!(rest.is_empty(), "{name}: {rest:#?}");
+        }
+    }
+
+    /// EDT emits the chart defaults explicitly, apart from the empty series
+    /// title. The 8.3.27 loader stores these as the zero-series fixture.
+    fn edt_zero_series() -> String {
+        let mut settings = element(LOADED_CHARTS[0].2)
+            .replace("<d4p1:text/>", "")
+            .replace(
+                "</d4p1:realExSeriesData>",
+                r#"<d4p1:showGraphicalDataRepresentationInChartLegend>Auto</d4p1:showGraphicalDataRepresentationInChartLegend>
+<d4p1:showGraphicalDataRepresentationInChart>Auto</d4p1:showGraphicalDataRepresentationInChart>
+<d4p1:visualType>Auto</d4p1:visualType>
+<d4p1:addType>Auto</d4p1:addType>
+<d4p1:valuesAxisUsage>Auto</d4p1:valuesAxisUsage>
+<d4p1:stackGroup/>
+<d4p1:valuesEditMode>Auto</d4p1:valuesEditMode>
+</d4p1:realExSeriesData>"#,
+            );
+        let mut tail = String::new();
+        for scale in [
+            "pointsScale",
+            "valuesScale",
+            "seriesScale",
+            "additionalValuesScale",
+        ] {
+            tail.push_str(&format!(
+                r#"<d4p1:{scale}>
+<d4p1:titleArea>
+<d4p1:textColor>auto</d4p1:textColor>
+<d4p1:backColor>auto</d4p1:backColor>
+<d4p1:border width="1">
+<v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style>
+</d4p1:border>
+<d4p1:borderColor>auto</d4p1:borderColor>
+</d4p1:titleArea>
+</d4p1:{scale}>
+"#
+            ));
+        }
+        tail.push_str(
+            r#"<d4p1:legendPlacement>Auto</d4p1:legendPlacement>
+<d4p1:plotAreaPlacement>Auto</d4p1:plotAreaPlacement>
+<d4p1:titleAreaPlacement>Auto</d4p1:titleAreaPlacement>
+<d4p1:nonnumericValuesUse>Auto</d4p1:nonnumericValuesUse>
+<d4p1:pointConnectionAcrossSkippedValues>Auto</d4p1:pointConnectionAcrossSkippedValues>
+<d4p1:valuesToolTipShowMode>Auto</d4p1:valuesToolTipShowMode>
+<d4p1:valuesToolTipFillType>Auto</d4p1:valuesToolTipFillType>
+<d4p1:selectionMode>Auto</d4p1:selectionMode>
+<d4p1:pointsDropLinesShowMode>Auto</d4p1:pointsDropLinesShowMode>
+<d4p1:valuesDropLinesShowMode>Auto</d4p1:valuesDropLinesShowMode>
+<d4p1:distributedKey/>
+<d4p1:innerRadiusDonutChart>60</d4p1:innerRadiusDonutChart>
+<d4p1:additionalValuesAxis/>
+<d4p1:valuesEditMode>Auto</d4p1:valuesEditMode>
+"#,
+        );
+        settings.insert_str(settings.find("</Settings>").unwrap(), &tail);
+        settings
+    }
+
+    #[test]
+    fn edt_chart_defaults_store_the_native_series_record() {
+        let written = format_form_embedded_chart(&edt_zero_series()).unwrap();
+        assert_eq!(written, flat(LOADED_CHARTS[0].1));
+    }
+
+    #[test]
+    fn edt_chart_defaults_keep_explicit_series_titles() {
+        let native = element(LOADED_CHARTS[1].2);
+        let settings = native.replace("<d4p1:text/>", "").replace(
+            "</d4p1:realSeriesData>",
+            "<d4p1:stackGroup/></d4p1:realSeriesData>",
+        );
+        assert_ne!(settings, native);
+        assert_eq!(
+            format_form_embedded_chart(&settings).unwrap(),
+            format_form_embedded_chart(native).unwrap()
+        );
+    }
+
+    #[test]
+    fn edt_chart_defaults_do_not_drop_nondefaults_or_duplicates() {
+        let settings = edt_zero_series();
+        for (from, to) in [
+            ("<d4p1:visualType>Auto", "<d4p1:visualType>Line"),
+            (
+                "<d4p1:stackGroup/>",
+                "<d4p1:stackGroup>Group</d4p1:stackGroup>",
+            ),
+            (
+                "<d4p1:additionalValuesAxis/>",
+                "<d4p1:additionalValuesAxis axis=\"1\"/>",
+            ),
+            (
+                "<d4p1:innerRadiusDonutChart>60",
+                "<d4p1:innerRadiusDonutChart>61",
+            ),
+            (
+                "<d4p1:distributedKey/>",
+                "<d4p1:distributedKey/><d4p1:distributedKey/>",
+            ),
+            (
+                "<d4p1:additionalValuesScale>\n<d4p1:titleArea>\n<d4p1:textColor>auto",
+                "<d4p1:additionalValuesScale>\n<d4p1:titleArea>\n<d4p1:textColor>#123456",
+            ),
+        ] {
+            let changed = settings.replace(from, to);
+            assert_ne!(settings, changed);
+            assert!(format_form_embedded_chart(&changed).is_err(), "{to}");
         }
     }
 
