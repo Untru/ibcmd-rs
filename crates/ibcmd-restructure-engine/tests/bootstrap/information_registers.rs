@@ -443,3 +443,356 @@ fn unmeasured_register_mutations_fail_closed_before_any_plan() {
         assert!(plan(&periodic_recorder, &opts).is_err());
     }
 }
+
+fn with_command(profile: BootstrapProfile, register_command: bool, mixed: bool) -> BootstrapInput {
+    source_with_additions(
+        profile,
+        false,
+        None,
+        false,
+        None,
+        SourceAdditions {
+            register_command,
+            information_registers: Some(Case::Types),
+            commands: mixed.then_some(commands::Case::GroupsAndCommands),
+            ..Default::default()
+        },
+    )
+    .0
+}
+
+const COMMAND: &str = "7e6d9780-c73d-5a3f-aaa9-6033284b30ec";
+const GROUP: &str = "cb50f5c0-8013-4262-93a2-f0db379d6b6b";
+
+#[test]
+fn register_command_has_typed_properties_without_physical_storage() {
+    use ibcmd_restructure::service_cache::CACHE_E05C0074;
+    use ibcmd_restructure_engine::si;
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for mixed in [false, true] {
+            let control = plan(&with_command(profile, false, mixed), &opts).unwrap();
+            let input = with_command(profile, true, mixed);
+            let owner = register_id(&input, "CovNetworkOptions");
+            let output = plan(&input, &opts).unwrap();
+            assert_eq!(output.schema.to_text(), control.schema.to_text());
+            assert_eq!(output.names, control.names);
+            assert_eq!(output.created_tables, control.created_tables);
+            assert_eq!(output.initial_rows, control.initial_rows);
+            assert_eq!(output.files, control.files);
+            assert_eq!(output.asset_rows, control.asset_rows);
+            let other = |p: &BootstrapPlan| {
+                p.params
+                    .iter()
+                    .filter(|r| {
+                        r.name.ends_with(".si")
+                            && r.name != CACHE_E05C0074
+                            && r.name != rows::REGISTRY
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(other(&output), other(&control));
+            let reg = cache(&output, rows::REGISTRY);
+            let after = si::parse(&reg).unwrap();
+            let before = si::parse(&cache(&control, rows::REGISTRY)).unwrap();
+            let peers = |s: &si::SiMain| {
+                s.records
+                    .iter()
+                    .filter(|r| r.uuid != COMMAND)
+                    .map(|r| {
+                        (
+                            r.uuid.clone(),
+                            r.parent.clone(),
+                            s.classes[r.kind].clone(),
+                            r.name.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(peers(&after), peers(&before));
+            assert_eq!(after.records.len(), before.records.len() + 1);
+            let pos = after.index_of(COMMAND).unwrap();
+            let command = &after.records[pos];
+            assert_eq!(after.subtree_end(after.index_of(&owner).unwrap()), pos + 1);
+            assert_eq!(
+                after.classes[command.kind],
+                "b44ba719-945c-445c-8aab-1088fa4df16e"
+            );
+            assert_eq!(
+                &reg[command.start..command.end],
+                format!(
+                    "{COMMAND},{owner},{},\"ProbeCommand\",\r\n{{1,0}},0,0",
+                    command.kind
+                )
+                .as_bytes()
+            );
+
+            let mut properties = HelpProps::parse(&cache(&output, CACHE_E05C0074)).unwrap();
+            let index = properties
+                .entries
+                .iter()
+                .position(|p| p.key == COMMAND)
+                .unwrap();
+            let entry = properties.entries.remove(index);
+            let parse = |v: &str| parse_row_strict(v.as_bytes()).unwrap();
+            assert_eq!(
+                entry.props,
+                vec![
+                    (
+                        "0".to_owned(),
+                        parse(&format!(
+                            r##"{{"#",3f1668bb-0138-4e30-bfd7-f2112c568774,{{2,{COMMAND},078a6af8-d22c-4248-9c33-7e90075a3d2c}}}}"##
+                        ))
+                    ),
+                    (
+                        "3".to_owned(),
+                        parse(
+                            r##"{"#",e6f51714-91cb-4dce-94fe-90ae3e3e1ad1,{4,1,{0,6b322d7c-3fa2-437d-b311-fd70c4c7ed46},"",-1,-1,1,0,""}}"##
+                        )
+                    ),
+                    (
+                        "8".to_owned(),
+                        parse(&format!(
+                            r##"{{"#",63dda45f-7afe-460a-8044-603c19866864,{{1,{GROUP}}}}}"##
+                        ))
+                    ),
+                ]
+            );
+            let control_props = HelpProps::parse(&cache(&control, CACHE_E05C0074)).unwrap();
+            let by_key = |p: HelpProps| {
+                p.entries
+                    .into_iter()
+                    .map(|r| (r.key, r.props))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(properties.entries.len(), control_props.entries.len());
+            assert_eq!(by_key(properties), by_key(control_props));
+        }
+    }
+}
+
+#[test]
+fn register_command_refuses_unbound_group_alias_or_asset() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = with_command(profile, true, false);
+        let owner = register_id(&input, "CovNetworkOptions");
+        let row = String::from_utf8(inflate(&input.staged_rows[&owner]).unwrap()).unwrap();
+        for bad in [
+            row.replace(GROUP, "5b5c29ee-395a-495c-a832-042436afa626"),
+            row.replace(COMMAND, &owner),
+        ] {
+            assert_ne!(bad, row);
+            let mut invalid = input.clone();
+            invalid
+                .staged_rows
+                .insert(owner.clone(), deflate(bad.as_bytes()).unwrap());
+            plan(&invalid, &opts).expect_err("invalid register command");
+        }
+        let mut extra = input;
+        extra.staged_rows.insert(
+            format!("{COMMAND}.2"),
+            ibcmd_module_blob::pack_module_blob_bytes_base_free(initial_commands::MODULE, None)
+                .unwrap()
+                .blob,
+        );
+        regenerate_versions(&mut extra);
+        plan(&extra, &opts).expect_err("unmeasured owned command module");
+    }
+}
+
+#[test]
+fn owned_command_follows_groups_in_a_shared_service_bucket() {
+    use ibcmd_restructure::service_cache::CACHE_E05C0074;
+
+    // The three Data1 values share the same low six bits. With 23 entries
+    // the native map visits this bucket in reverse insertion order.
+    const OWNED: &str = "7e6d97a4-c73d-5a3f-aaa9-6033284b30ec";
+    const CATEGORY: &str = "94ff2e64-5f34-5c75-858c-d9ec1fdfabac";
+    const COMMON: &str = "dab8eda4-527c-58b9-aa00-13c4e912330a";
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = with_command(profile, true, true);
+        let owner = register_id(&input, "CovNetworkOptions");
+        let row = String::from_utf8(inflate(&input.staged_rows[&owner]).unwrap()).unwrap();
+        assert!(row.contains(COMMAND));
+        input.staged_rows.insert(
+            owner,
+            deflate(row.replace(COMMAND, OWNED).as_bytes()).unwrap(),
+        );
+        let output = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let values = HelpProps::parse(&cache(&output, CACHE_E05C0074)).unwrap();
+        assert_eq!(values.entries.len(), 23);
+        let keys = values
+            .entries
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            keys.windows(3)
+                .any(|window| window == [OWNED, CATEGORY, COMMON]),
+            "{keys:?}"
+        );
+    }
+}
+
+#[test]
+fn register_command_preserves_coded_picture_in_typed_properties() {
+    use ibcmd_restructure::service_cache::CACHE_E05C0074;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = with_command(profile, true, false);
+        let owner = register_id(&input, "CovNetworkOptions");
+        let row = String::from_utf8(inflate(&input.staged_rows[&owner]).unwrap()).unwrap();
+        let source = "{0,6b322d7c-3fa2-437d-b311-fd70c4c7ed46}";
+        assert_eq!(row.matches(source).count(), 1);
+        for code in [-12, -1400, -700] {
+            let mut staged = input.clone();
+            let changed = row.replace(source, &format!("{{{code}}}"));
+            staged
+                .staged_rows
+                .insert(owner.clone(), deflate(changed.as_bytes()).unwrap());
+            let output = plan(
+                &staged,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let properties = HelpProps::parse(&cache(&output, CACHE_E05C0074)).unwrap();
+            let command = properties
+                .entries
+                .iter()
+                .find(|e| e.key == COMMAND)
+                .unwrap();
+            let (_, value) = command.props.iter().find(|(k, _)| k == "3").unwrap();
+            let expected = format!(
+                r##"{{"#",e6f51714-91cb-4dce-94fe-90ae3e3e1ad1,{{4,1,{{{code}}},"",-1,-1,1,0,""}}}}"##
+            );
+            assert_eq!(value, &parse_row_strict(expected.as_bytes()).unwrap());
+        }
+    }
+}
+
+pub(super) fn append_option(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    fixtures: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let version = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let relative = "FunctionalOptions/CovNetworkOption.xml";
+    let path = fixtures
+        .join("../1c-fixtures/coverage")
+        .join(version)
+        .join("combined/native")
+        .join(relative);
+    let mut xml = std::fs::read_to_string(path).unwrap();
+    let from = xml.find("<Content>").unwrap();
+    let end = xml.find("</Content>").unwrap();
+    xml.replace_range(
+        from..end,
+        "<Content><xr:Object>Catalog.CovTemplate</xr:Object>",
+    );
+    files.push((source.join(relative), Arc::new(xml.into_bytes())));
+    *configuration = String::from_utf8(std::mem::take(configuration))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            "<FunctionalOption>CovNetworkOption</FunctionalOption></ChildObjects>",
+        )
+        .into_bytes();
+}
+
+#[test]
+fn functional_option_binds_only_the_registered_boolean_resource() {
+    use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+    const OPTION: &str = "45eb52be-d3c4-56fe-a34d-afff4a0ac89d";
+    const RESOURCE: &str = "353c48bd-9df5-55d0-87d6-676e6a77ba81";
+    const DIMENSION: &str = "212ce815-677b-5240-ace6-fb80ccefde6e";
+    const BINARY_RESOURCE: &str = "8d6391a7-fadf-5d60-bdaf-2c083e4825b7";
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = |register_option| {
+            source_with_additions(
+                profile,
+                false,
+                Some(1),
+                false,
+                None,
+                SourceAdditions {
+                    register_option,
+                    register_command: true,
+                    information_registers: Some(Case::Types),
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let source = input(true);
+        let control = plan(&input(false), &opts).unwrap();
+        let result = plan(&source, &opts)
+            .expect("Boolean register resource is the declared option location");
+        assert_eq!(result.created_tables, control.created_tables);
+        assert_eq!(result.initial_rows, control.initial_rows);
+        assert_eq!(result.schema.to_text(), control.schema.to_text());
+        assert_eq!(result.names, control.names);
+        let catalog = descriptor_names(&source, "Catalog").remove(0);
+        assert_eq!(
+            cache(&result, CACHE_CF8B5E0F),
+            serialize_row(&Brace::List(vec![
+                Brace::num(0),
+                Brace::List(vec![
+                    Brace::num(1),
+                    Brace::atom(&catalog),
+                    Brace::num(1),
+                    Brace::atom(OPTION)
+                ]),
+            ]))
+        );
+        let option = String::from_utf8(inflate(&source.staged_rows[OPTION]).unwrap()).unwrap();
+        assert_eq!(option.matches(RESOURCE).count(), 1);
+        for id in [DIMENSION, BINARY_RESOURCE, COMMAND, NIL_UUID] {
+            let mut changed = source.clone();
+            changed.staged_rows.insert(
+                OPTION.into(),
+                deflate(option.replace(RESOURCE, id).as_bytes()).unwrap(),
+            );
+            let error = plan(&changed, &opts).expect_err("invalid store");
+            if id == DIMENSION {
+                assert!(
+                    format!("{error:#}")
+                        .contains("functional option location has no represented physical store"),
+                    "{error:#}"
+                );
+            }
+            if id == BINARY_RESOURCE {
+                assert!(
+                    format!("{error:#}").contains("functional option requires a boolean store"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+}

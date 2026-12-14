@@ -4,6 +4,10 @@ pub const CLASS: &str = "13134201-f60b-11d5-a3c7-0050bae0a776";
 pub const RESOURCE_CLASS: &str = "13134202-f60b-11d5-a3c7-0050bae0a776";
 pub const DIMENSION_CLASS: &str = "13134203-f60b-11d5-a3c7-0050bae0a776";
 pub const ATTRIBUTE_CLASS: &str = "a2207540-1400-11d6-a3c7-0050bae0a776";
+/// Child class in the registry. The command property map uses the common
+/// command identity class for both common and inline command properties.
+pub const COMMAND_CLASS: &str = "b44ba719-945c-445c-8aab-1088fa4df16e";
+pub const COMMAND_XML: &str = crate::metadata_kind::COMMAND_KIND;
 pub const TABLE_KIND: &str = "InfoRg";
 pub const OPTION_KIND: &str = "InfoRgOpt";
 pub const SLICE_LAST_KIND: &str = "InfoRgSL";

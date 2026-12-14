@@ -28,7 +28,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
-    common::{Header, Localized, validate_registry_identity},
+    common::{CommonCommand, Header, Localized, validate_registry_identity},
     export::ObjectNames,
     types::{builtin_type_qname, type_pattern},
     xml::MetadataXml,
@@ -54,6 +54,7 @@ pub(super) struct Member {
 pub(super) struct InformationRegister {
     pub header: Header,
     pub members: Vec<Member>,
+    pub commands: Vec<CommonCommand>,
     slots: Vec<TypeSlot>,
     periodic: bool,
     subordinate: bool,
@@ -68,6 +69,7 @@ pub(super) struct InformationRegister {
 /// immutable source roundtrip. No new numeric descriptor coordinates.
 pub(super) fn decode(
     xml: &[u8],
+    path: &std::path::Path,
     header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
@@ -148,11 +150,10 @@ pub(super) fn decode(
         });
     }
     let mut members = Vec::new();
+    let mut commands = Vec::new();
     let mut unique_names = BTreeSet::new();
     if let Some(children) = object.child("ChildObjects") {
         for child in &children.children {
-            let kind = MemberKind::from_xml(&child.name)
-                .context("unmeasured information register member class")?;
             let p = child
                 .child("Properties")
                 .context("information register member properties")?;
@@ -172,6 +173,14 @@ pub(super) fn decode(
                 names.children.contains(&(full, member.uuid.clone())),
                 "information register member has no declared owner"
             );
+            if child.name == l::COMMAND_XML {
+                let command =
+                    super::common_commands::decode_element(child, l::COMMAND_XML, path, compiler)?;
+                commands.push(command);
+                continue;
+            }
+            let kind = MemberKind::from_xml(&child.name)
+                .context("unmeasured information register member class")?;
             ensure!(
                 p.child_text("Indexing") == Some(l::NO_INDEX),
                 "indexed information register member requires its own measured layout"
@@ -198,7 +207,7 @@ pub(super) fn decode(
         }
     }
     ensure!(
-        members.len() == names.children.len(),
+        members.len() + commands.len() == names.children.len(),
         "unrepresented information register children"
     );
     ensure!(
@@ -220,6 +229,7 @@ pub(super) fn decode(
     Ok(InformationRegister {
         header,
         members,
+        commands,
         slots,
         periodic,
         subordinate,
@@ -310,6 +320,16 @@ impl InformationRegister {
                 });
             }
         }
+        for child in &self.commands {
+            records.push(NewRecord {
+                uuid: child.header.uuid.clone(),
+                parent: self.header.uuid.clone(),
+                kind: initial_class(classes, l::COMMAND_CLASS)?,
+                name: child.header.name.clone(),
+                synonyms: super::escaped_synonyms(child.header.synonym.clone()),
+                flags: (0, 0),
+            });
+        }
         Ok(records)
     }
     pub(super) fn bind_common(&self, common: &CommonAttributes) -> Result<()> {
@@ -374,6 +394,12 @@ impl InformationRegister {
         }
         Ok(())
     }
+    pub(super) fn resources(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|member| member.kind == MemberKind::Resource)
+    }
+
     pub(super) fn append_tables(
         &self,
         names: &DbNames,

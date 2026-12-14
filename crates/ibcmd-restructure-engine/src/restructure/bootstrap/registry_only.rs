@@ -531,6 +531,7 @@ pub(super) fn verify(
             if candidate.kind == information_registers::KIND {
                 information_register = Some(information_registers::decode(
                     &candidate.xml,
+                    &candidate.path,
                     candidate.header.clone(),
                     names,
                     &compiler,

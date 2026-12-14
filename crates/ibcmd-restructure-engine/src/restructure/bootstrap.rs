@@ -1036,7 +1036,16 @@ fn plan_with(
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
-    let command_group_help = command_groups::add(&mut service, &command_groups, &common_commands)?;
+    let owned_commands: Vec<_> = information_registers
+        .iter()
+        .flat_map(|register| &register.commands)
+        .collect();
+    let command_group_help = command_groups::add(
+        &mut service,
+        &command_groups,
+        &common_commands,
+        &owned_commands,
+    )?;
     if !all_subsystems.is_empty() {
         service.insert(
             protocol::CACHE_C40AAFD6,

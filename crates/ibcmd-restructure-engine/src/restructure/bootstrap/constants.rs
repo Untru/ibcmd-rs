@@ -175,16 +175,7 @@ pub(super) fn append_tables(
     Ok(())
 }
 
-pub(super) fn boolean_store(constant: &Constant, refs: &RefTables) -> Result<bool> {
-    let types = physical_types(constant, refs)?;
-    let field = ibcmd_restructure::schema::FieldEntry::new("Value", false, types);
-    let columns = ibcmd_restructure::schema::field_columns(&field)?;
-    Ok(
-        matches!(columns.as_slice(),[column] if column.sql_type==ibcmd_restructure::schema::SqlType::Boolean),
-    )
-}
-
-fn physical_types(
+pub(super) fn physical_types(
     constant: &Constant,
     refs: &RefTables,
 ) -> Result<Vec<ibcmd_restructure::schema::TypeEntry>> {

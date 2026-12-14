@@ -12,8 +12,51 @@ use uuid::Uuid;
 
 pub(super) struct FunctionalOption {
     pub uuid: String,
-    pub location: String,
+    location: String,
     content: Vec<String>,
+}
+
+impl FunctionalOption {
+    pub(super) fn validate_location(
+        &self,
+        constants: &[super::constants::Constant],
+        registers: &[super::information_registers::InformationRegister],
+        refs: &crate::restructure::entry::RefTables,
+    ) -> Result<()> {
+        use ibcmd_restructure::schema::{FieldEntry, SqlType, field_columns};
+
+        let mut locations = constants
+            .iter()
+            .filter(|item| item.uuid == self.location)
+            .map(|item| (&item.name, super::constants::physical_types(item, refs)))
+            .chain(
+                registers
+                    .iter()
+                    .flat_map(|register| register.resources())
+                    .filter(|member| member.header.uuid == self.location)
+                    .map(|member| {
+                        (
+                            &member.header.name,
+                            crate::restructure::entry::pattern_types(&member.pattern, refs),
+                        )
+                    }),
+            );
+        let (name, types) = locations
+            .next()
+            .context("functional option location has no represented physical store")?;
+        ensure!(
+            locations.next().is_none(),
+            "functional option has ambiguous physical store"
+        );
+        let field = FieldEntry::new(name, false, types?);
+        let columns = field_columns(&field)?;
+        let boolean = matches!(
+            (field.types.as_slice(), columns.as_slice()),
+            ([_], [column]) if column.sql_type == SqlType::Boolean
+        );
+        ensure!(boolean, "functional option requires a boolean store");
+        Ok(())
+    }
 }
 
 pub(super) fn decode(

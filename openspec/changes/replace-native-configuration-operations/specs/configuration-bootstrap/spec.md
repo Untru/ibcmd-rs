@@ -261,7 +261,15 @@ The portable first-publication planner SHALL generate a complete typed
 singleton relation for each admitted Constant. The executor SHALL bind
 each seed, relation definition and complete postimage to the same held
 source and ordinary publication guard. FunctionalOptions SHALL require
-an admitted Boolean Constant location and a closed registered content graph.
+an admitted Boolean Constant or Boolean InformationRegister resource
+location and a closed registered content graph.
+
+#### Scenario: Location on an information register resource
+
+- **GIVEN** an admitted initial register with one Boolean resource referenced by a FunctionalOption, including a register declaring its own command
+- **WHEN** the planner resolves the location and validates the content
+- **THEN** the location binds uniquely to the persistent Boolean field of the registered resource without creating additional physical state
+- **AND** a dimension, an unrepresented location, an aliased metadata identity or a non-Boolean resource is rejected before publication
 
 #### Scenario: Ordinary singleton first application
 
@@ -276,7 +284,7 @@ an admitted Boolean Constant location and a closed registered content graph.
 - **GIVEN** a malformed or unrepresented Constant descriptor, unsupported form or history effect, unresolved/non-Boolean option location, unadmitted content identity or a changed seed preimage/postimage
 - **WHEN** the planner or executor checks the first stage
 - **THEN** it refuses without publication or loss of unrelated data
-- **AND** populated pending-generation repair, register-backed stores and later structural changes remain outside this contract
+- **AND** populated pending-generation repair, unmeasured register-backed stores and later structural changes remain outside this contract
 
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
@@ -362,6 +370,53 @@ This admission excludes updating existing external data sources or connections.
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
 
+### Requirement: Publish common forms on first application
+
+The shared first-application planner SHALL derive CommonForm registry flags,
+form type and localized presentation entries from the verified descriptor.
+It SHALL retain an admitted managed form bundle byte for byte and validate
+all declared roles before it returns a plan. This contract does not change
+the tolerant reader used for standalone export.
+
+#### Scenario: Managed form in an empty infobase
+
+- **GIVEN** an empty target and a complete stage with a managed common form
+- **WHEN** the planner verifies its identity, envelope, sections, root and controls
+- **THEN** it SHALL publish the declared bundle unchanged and reproduce the measured service rows without adding a physical table
+
+#### Scenario: No body declared
+
+- **GIVEN** a verified ordinary or managed CommonForm with no body listed or stored
+- **WHEN** the planner builds its initial service records
+- **THEN** it SHALL retain the form type and presentation without synthesizing a bundle
+
+#### Scenario: Unverified or inconsistent form
+
+- **GIVEN** an inconsistent inventory, an ordinary form body, an unaccounted asset or an unmeasured managed form record
+- **WHEN** the planner inspects the stage
+- **THEN** it SHALL refuse before returning a publication plan and leave active data untouched
+
+### Requirement: Preserve portable common form names and complete command revisions
+
+Initial CommonForm publication SHALL preserve each stored name as a single
+verbatim portable source path segment. It SHALL reject path substitution,
+ambiguous or duplicate names and malformed synonym language keys. This rule
+does not change identifier requirements for other metadata families.
+
+#### Scenario: A stored form name includes a colour value
+
+- **GIVEN** a stored common form name with an embedded number sign
+- **WHEN** a configuration is first applied on either supported family
+- **THEN** the initial registry SHALL retain the entire name
+- **AND** names containing path separators or device aliases SHALL be refused.
+
+#### Scenario: A modern command declares multiple action bindings
+
+- **GIVEN** a modern form command with its declared action bindings
+- **WHEN** the initial planner checks the command
+- **THEN** it SHALL check the revision-specific length and both appended option values
+- **AND** it SHALL read the current row setting before the appended options and reject truncated or extended records.
+
 ### Requirement: Preserve declared Role rights on first application
 
 The initial planner SHALL reconstruct each complete Role descriptor and
@@ -411,3 +466,133 @@ text or claim that a runtime call has succeeded.
 - **GIVEN** a missing or duplicate source, an unmeasured event pairing, an unsuitable handler or an extra asset
 - **WHEN** initial publication is planned
 - **THEN** planning fails before publication without discarding the unrepresented data
+
+### Requirement: Publish inline information register commands
+
+Initial publication SHALL preserve a descriptor-only command owned by a
+verified information register in both the metadata registry and the command
+property map. The command SHALL NOT occupy a register column, index or type
+slot. The planner SHALL check the owner, descriptor identity, references
+and full stored projection before constructing the publication plan.
+
+#### Scenario: Initial register with an inline command
+- **GIVEN** a supported information register with an inline command and no command module
+- **WHEN** the planner verifies its stored graph on either profile
+- **THEN** the registry includes the command after the register fields with the register as parent
+- **AND** the typed command properties follow the common commands and groups in the insertion phase
+- **AND** the register relations and other service rows are unchanged from a matched control
+
+#### Scenario: Invalid inline command
+- **GIVEN** an unresolved command group, an aliased member identity or an extra unrepresented command asset
+- **WHEN** initial publication is planned
+- **THEN** the planner refuses the complete change before any database write
+
+### Requirement: Bind managed forms of initial physical owners
+
+Initial application SHALL bind separately stored managed Catalog and Document
+forms to one checked owner, including their descriptors, bodies, identities,
+registry entries and service roles. Incremental creation remains independent.
+
+#### Scenario: First managed form of a catalog or document
+- **GIVEN** a declared form with its complete descriptor and managed bundle
+- **WHEN** the schema and service plan is built for either platform profile
+- **THEN** the form belongs to its parent after inline members in the registry
+- **AND** referenced forms have measured role properties after the physical owners
+- **AND** the stored name is preserved verbatim as a single portable source path segment, including punctuation such as the color marker `#`
+- **AND** the original payload is retained without allocating any form column
+
+#### Scenario: Invalid ownership or incomplete publication
+- **GIVEN** two owners of a form, a missing or malformed bundle, an unbound role reference, or an unrepresented descriptor field
+- **WHEN** the initial publication is planned
+- **THEN** planning fails before database mutation
+
+### Requirement: Preserve initial deferred catalog indexes
+
+On initial application the planner SHALL bind a Catalog's AdditionalIndexes
+asset to that owner. It SHALL retain its staged body, append the measured
+logical declarations to DBSchema in source order and leave the immediate
+physical table and index plan unchanged.
+
+#### Scenario: Declared standard and owned keys
+
+- **GIVEN** one or more indexes with supported standard keys, allocated attributes and included fields
+- **WHEN** the initial catalog is applied
+- **THEN** the ordered key and include lists reference fields on the owning table
+- **AND** one NewGen.AdditionalIndexes property names precisely the deferred declarations
+- **AND** no deferred index appears in the physical create plan
+
+#### Scenario: Invalid declaration or property
+
+- **GIVEN** an invalid owner, duplicate identity, inconsistent counted body, unknown field or inconsistent index linkage
+- **WHEN** the descriptor or DBSchema is checked
+- **THEN** planning fails before any publication
+- **AND** existing-generation creates do not inherit first-application asset support
+
+### Requirement: Admit complete measured initial Style body records
+
+The initial planner SHALL derive a Style's registry record from its complete
+descriptor, retain only its declared optional body row, and validate that
+body's complete typed grammar, item identities and references against the
+closed StyleItem descriptor inventory. The body revision SHALL follow the
+selected native platform rather than the configuration compatibility mode.
+No physical table or other service cache SHALL be fabricated for Style.
+
+#### Scenario: A first application introduces a Style
+
+- **GIVEN** a complete empty or populated Style descriptor on either measured platform
+- **WHEN** the first-application planner derives the service rows
+- **THEN** the registry includes the Style and its own name
+- **AND** the valid declared body is promoted unchanged if present
+- **AND** measured RGB, web, Windows, automatic and 8.5 palette colors, typed references, fonts, borders and the 8.5 brand record are admitted through the same complete grammar
+- **AND** missing/incorrectly typed references, duplicate items, wrong suffixes, inconsistent counts or unrepresented body fields refuse before publication
+
+#### Scenario: A 2.21 source has no FirstBrand item
+
+- **WHEN** its standalone Style body is packed from XML
+- **THEN** it uses the platform 8.5 body revision and the explicit absent-brand trailer
+- **AND** 2.20 source continues to use its distinct measured revision
+
+### Requirement: Publish plain report and data processor owners
+
+An initial plan SHALL account for each admitted Report and DataProcessor
+in the registry, generated type index, localized presentations and form
+reference properties without allocating application tables.
+
+#### Scenario: Plain owners alone or with ordinary tables
+- **GIVEN** fully reconstructed descriptors with distinct Object and Manager types and no nested assets
+- **WHEN** planning first application on either supported profile
+- **THEN** the type slots follow the measured order, the reference properties are nil, and no owner is present in NamesTables
+
+#### Scenario: Mixed owner explanations
+- **GIVEN** localized explanations on catalogs, documents, reports and processors in the initial root
+- **WHEN** the presentation cache is assembled
+- **THEN** each root identity has its own localized value in the explanation section
+- **AND** the incremental writer still rejects unknown existing keys
+
+#### Scenario: An owner needs an unverified side effect
+- **GIVEN** an owned collection, unresolved form, storage or schema reference, or an aliased generated identity
+- **WHEN** the initial descriptors are verified
+- **THEN** the plan fails before publication
+
+### Requirement: Retain measured historical form bodies in initial publication
+
+The initial planner SHALL validate retained historical managed forms against
+their stored container, root, control and section grammars. A derived view
+used to check typed records SHALL NOT replace stored bytes or change the
+source writer or the XML dialect selected for the target.
+
+#### Scenario: A stored form predates the target dialect
+
+- **GIVEN** a container 2 root 37 HTML field or container 3 root 42 dynamic
+  list table or root 46 standard object field in a supported initial bundle
+- **WHEN** the original records and the complete typed validation view agree
+- **THEN** apply SHALL publish the original bundle with its command bar,
+  navigator where present, visibility and binding records intact.
+
+#### Scenario: Export normalization would hide invalid input
+
+- **GIVEN** an undeclared root pairing, broken command placeholder, invalid
+  historic navigator, unsupported control or a truncated or surplus record
+- **WHEN** the initial planner validates the form
+- **THEN** it SHALL refuse before publication even if the export reader can
+  still emit XML.
