@@ -739,9 +739,10 @@ impl ExtensionContext {
     pub(crate) fn inherit_form_metadata_children(
         &self,
         form_refs: &mut BTreeMap<String, String>,
-    ) -> Result<()> {
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut tables = std::collections::BTreeSet::new();
         let Some(base) = self.base_indexes() else {
-            return Ok(());
+            return Ok(tables);
         };
         let mut inherited = BTreeMap::new();
         for (uuid, header) in &self.adopted {
@@ -761,13 +762,22 @@ impl ExtensionContext {
             if ibcmd_schema::form_metadata_owner_family(base_name) != Some(family) {
                 bail!("adopted form data owner {uuid} has a different base metadata kind");
             }
+            if base.main_source_root.is_some()
+                && matches!(
+                    family,
+                    ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog
+                        | ibcmd_schema::GeneratedMetadataOwnerFamily::Document
+                )
+            {
+                tables.insert(name.clone());
+            }
             let prefix = format!("{base_name}.");
             for (child_id, child_name) in &base.object_refs {
                 let Some(suffix) = child_name.strip_prefix(&prefix) else {
                     continue;
                 };
                 let supported = ibcmd_schema::parse_metadata_data_path(child_name).is_some()
-                    || (family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog
+                    || ((family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog || tables.contains(name))
                         && suffix.split_once('.').is_some_and(|(kind, child)| {
                             !child.is_empty()
                                 && !child.contains('.')
@@ -804,19 +814,21 @@ impl ExtensionContext {
         }
         form_refs.extend(inherited);
         for (uuid, name) in &base.object_refs {
-            if name.split_once('.').is_some_and(|(kind, _)| {
-                matches!(
-                    kind,
-                    ibcmd_schema::metadata_kind::COMMON_PICTURE_KIND
-                        | ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
-                )
-            }) {
+            if (!tables.is_empty() && name.starts_with("CommonAttribute."))
+                || name.split_once('.').is_some_and(|(kind, _)| {
+                    matches!(
+                        kind,
+                        ibcmd_schema::metadata_kind::COMMON_PICTURE_KIND
+                            | ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
+                    )
+                })
+            {
                 form_refs
                     .entry(uuid.clone())
                     .or_insert_with(|| name.clone());
             }
         }
-        Ok(())
+        Ok(tables)
     }
 
     #[expect(dead_code, reason = "moved verbatim in #559; cleanup later")]
@@ -912,7 +924,8 @@ mod effective_catalog_fields_regression {
         let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
         let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
 
-        context.inherit_form_metadata_children(&mut names).unwrap();
+        let tables = context.inherit_form_metadata_children(&mut names).unwrap();
+        assert!(tables.is_empty());
         assert_eq!(names[child], "Catalog.Renamed.Attribute.Field");
     }
 
@@ -934,6 +947,7 @@ mod effective_catalog_fields_regression {
                 added_values: Vec::new(),
             };
             let base = ResolvedIndexes {
+                main_source_root: Some("base".into()),
                 object_refs: [
                     (base_id.to_owned(), format!("{family}.Original")),
                     (child_id.to_owned(), format!("{family}.Original.{suffix}")),
@@ -945,7 +959,12 @@ mod effective_catalog_fields_regression {
             let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
             let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
             let mut names = [(own.to_owned(), format!("{family}.Renamed"))].into();
-            context.inherit_form_metadata_children(&mut names).unwrap();
+            let tables = context.inherit_form_metadata_children(&mut names).unwrap();
+            assert_eq!(
+                tables.contains(&format!("{family}.Renamed")),
+                family == "Document"
+            );
+            assert!(!tables.contains(&format!("{family}.Original")));
             assert_eq!(names[child_id], format!("{family}.Renamed.{suffix}"));
             assert!(!names.contains_key(foreign_id));
         }

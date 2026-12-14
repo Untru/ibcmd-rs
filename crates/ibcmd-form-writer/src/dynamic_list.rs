@@ -147,10 +147,8 @@ pub(crate) struct FieldEntry {
 
 /// The synthetic field map of one dynamic list.
 ///
-/// Entries are keyed by name and variant: plain, or marked with a twin. A
-/// marked entry is always preceded by the plain entry of its name, which
-/// claims the name, so the export reads the marked one as shadowed -- `~`
-/// whatever the list's field universe holds.
+/// A marker can denote a shadowed name or a missing automatic field.
+/// Only the former needs a plain entry to claim its name first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FieldMap {
     pub(crate) entries: Vec<FieldEntry>,
@@ -221,9 +219,6 @@ impl FieldMap {
             }
             return self.entries[*index].id;
         }
-        if variant.is_some() && !self.by_key.contains_key(&(name.to_string(), None)) {
-            self.add_entry(name, None, None, true);
-        }
         let id = self.entries.len() + 1;
         let claim_only = claim && variant.is_none();
         self.entries.push(FieldEntry {
@@ -237,6 +232,29 @@ impl FieldMap {
         id
     }
 
+    pub(crate) fn from_references(references: &[(bool, ListPath)], automatic: bool) -> Self {
+        let mut map = Self::default();
+        for (_, path) in references {
+            // For an unresolved field of an automatic list the main table
+            // determines resolvability. Inventing a plain field here would
+            // bind two ids to a single missing column.
+            if automatic
+                && path.marker
+                && path.twin.is_none()
+                && !path.rest.contains('.')
+                && pseudo_id(&path.rest).is_none()
+                && !references
+                    .iter()
+                    .any(|(_, other)| !other.marker && other.rest == path.rest)
+            {
+                map.add(&path.rest, Some(None), None);
+            } else {
+                map.add_path(path);
+            }
+        }
+        map
+    }
+
     /// Every name a reference walks through, one entry per dotted prefix.
     pub(crate) fn add_path(&mut self, path: &ListPath) {
         let parts = prefixes(&path.rest);
@@ -246,6 +264,7 @@ impl FieldMap {
                 continue;
             }
             if last && path.marker {
+                self.add_entry(prefix, None, None, true);
                 self.add(prefix, Some(path.twin.clone()), path.twin.clone());
             } else {
                 self.add(prefix, None, None);
@@ -1838,6 +1857,22 @@ mod tests {
             ("Code".to_string(), "Код".to_string()),
             ("DeletionMark".to_string(), "ПометкаУдаления".to_string()),
         ])
+    }
+
+    #[test]
+    fn dynamic_list_one_entry_per_unresolved_auto_field() {
+        let paths = [
+            "Список.Ref",
+            "~Список.Missing",
+            "~Список.Missing",
+            "~Список.Other",
+        ]
+        .map(|path| (false, list_path(path)));
+        let map = FieldMap::from_references(&paths, true);
+        assert_eq!(FieldMap::from_references(&paths, false).entries.len(), 5);
+        assert_eq!(map.entries.len(), 3);
+        assert_eq!(map.id_of("Missing", &Some(None)).as_deref(), Some("2"));
+        assert_eq!(map.id_of("Other", &Some(None)).as_deref(), Some("3"));
     }
 
     #[test]
