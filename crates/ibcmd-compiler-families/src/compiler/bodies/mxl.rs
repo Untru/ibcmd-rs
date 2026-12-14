@@ -131,10 +131,19 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
 
     // Only full publication may preserve an evidenced legacy envelope.
     // Never infer an older revision from a missing or malformed trailer.
-    let legacy =
-        layout == Layout::Publication && plain.starts_with(SpreadsheetTemplate::LEGACY_HEADER);
+    let legacy = if layout == Layout::Publication {
+        if plain.starts_with(SpreadsheetTemplate::REVISION_ONE_HEADER) {
+            Some("1")
+        } else if plain.starts_with(SpreadsheetTemplate::LEGACY_HEADER) {
+            Some("6")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let body_start = if layout != Layout::Compatible {
-        if !legacy && !plain.starts_with(SpreadsheetTemplate::HEADER) {
+        if legacy.is_none() && !plain.starts_with(SpreadsheetTemplate::HEADER) {
             return Err(MxlCodecError::UnsupportedLayout(
                 "unknown MOXCEL binary header".to_string(),
             ));
@@ -228,7 +237,7 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
         .and_then(|token| token.parse::<usize>().ok())
         .is_some_and(|count| {
             count <= 64
-                && ((!legacy && language.len() == count * 3 + 5)
+                && ((legacy.is_none() && language.len() == count * 3 + 5)
                     || (short_language_record && language.len() == count * 3 + 4))
         });
     if !language_shape_ok {
@@ -236,10 +245,10 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
             "MOXCEL language descriptor has an unknown layout".to_string(),
         ));
     }
-    if legacy {
+    if let Some(revision) = legacy {
         exact_token(
             &fields[SpreadsheetTemplate::REVISION],
-            "6",
+            revision,
             "MOXCEL legacy revision",
         )?;
     } else if strict {
@@ -471,7 +480,7 @@ fn columns(fields: &mut Fields<'_>, default: bool) -> Option<String> {
 /// The row, column, drawing, group and style tables are adjacent counted
 /// runs, not individually wrapped lists. Require every boundary including
 /// the final trailer; a well-formed prefix and trailer alone are insufficient.
-fn document_sections(text: &str, legacy: bool) -> Option<()> {
+fn document_sections(text: &str, legacy: Option<&str>) -> Option<()> {
     let mut fields = Fields::new(text)?;
     for _ in 0..SpreadsheetTemplate::HEAD {
         fields.take()?;
@@ -534,10 +543,18 @@ fn document_sections(text: &str, legacy: bool) -> Option<()> {
     for _ in 0..SpreadsheetTemplate::STYLE_TABLES {
         fields.counted(|table| table.record().map(|_| ()))?;
     }
+    // Revision 1 ends here, before the print layout and palette overrides
+    // introduced in later revisions. Both scalars are mandatory.
+    if legacy == Some("1") {
+        for expected in SpreadsheetTemplate::REVISION_ONE_TRAILER {
+            fields.exact(expected)?;
+        }
+        return fields.done();
+    }
     for expected in SpreadsheetTemplate::FIXED_PRINT_FIELDS {
         fields.exact(expected)?;
     }
-    let (version, width) = if legacy {
+    let (version, width) = if legacy.is_some() {
         SpreadsheetTemplate::LEGACY_PRINT
     } else {
         SpreadsheetTemplate::CURRENT_PRINT
@@ -548,7 +565,7 @@ fn document_sections(text: &str, legacy: bool) -> Option<()> {
     }
     fields.pairs()?; // palette overrides
     fields.counted(|mask| mask.record().map(|_| ()))?;
-    if legacy {
+    if legacy.is_some() {
         return fields.done();
     }
     for expected in SpreadsheetTemplate::TRAILER {

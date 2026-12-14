@@ -485,6 +485,39 @@ mod tests {
     }
 
     #[test]
+    fn spreadsheet_publication_binds_revision_one_to_the_short_document_tail() {
+        let plain = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-legacy-cf-v81-envelope/input/mxl_rev1.bin",
+        )).unwrap();
+        let verify = |bytes: &[u8]| {
+            validate(
+                COMMON_TEMPLATE_KIND,
+                Body::Spreadsheet,
+                "0",
+                &deflate(bytes).unwrap(),
+            )
+        };
+        verify(&plain).unwrap();
+        assert!(mxl::decode_evidenced_mxl(&deflate(&plain).unwrap()).is_err());
+        let text = String::from_utf8(plain).unwrap();
+        for (from, to) in [
+            ("\x01\0\x01\0", "\x01\0\x06\0"),
+            ("\x01\0\x01\0", "\x01\0\x0c\0"),
+            ("{8,1,1,", "{8,1,6,"),
+            ("{8,1,1,", "{8,1,12,"),
+            ("\"English\"}", "\"English\",0}"),
+            ("\"ru\",1,2,", "\"ru\",1,1,"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,0}"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,0,1}"),
+            ("{-3}\n},0,0,0}", "{-3}\n},0,0,0,\"\",0}"),
+        ] {
+            let bad = text.replace(from, to);
+            assert_ne!(bad, text);
+            assert!(verify(bad.as_bytes()).is_err(), "{to}");
+        }
+    }
+
+    #[test]
     fn spreadsheet_publication_requires_the_legacy_envelope_and_layout_together() {
         let header = b"MOXCEL\0\x08\0\x01\0\x06\0";
         let text = concat!(
