@@ -1120,6 +1120,43 @@ pub fn node_main_entry_with_shape(
     ])
 }
 
+/// Attach declared indexes to a validated schema without changing its properties.
+pub fn append_declared_indexes(table: &mut Brace, declarations: Vec<Brace>) -> Result<()> {
+    let view = TableView::new(table)?;
+    let fields = view
+        .fields()?
+        .into_iter()
+        .map(|field| field.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut names = view
+        .indexes()?
+        .into_iter()
+        .map(|index| index.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    for declaration in &declarations {
+        let index = IndexEntry::parse(declaration)?;
+        if index.fields.is_empty()
+            || !index.fields.iter().all(|field| fields.contains(field))
+            || !names.insert(index.name)
+        {
+            bail!("invalid or duplicate generated declared index");
+        }
+    }
+    let indexes = table
+        .as_list_mut()
+        .and_then(|items| items.get_mut(metadata_child_storage_facts::TABLE_INDEX_LIST))
+        .and_then(Brace::as_list_mut)
+        .context("table index list missing")?;
+    indexes.extend(declarations);
+    let count = indexes
+        .len()
+        .checked_sub(1)
+        .context("table index count missing")?;
+    *indexes.first_mut().context("table index count missing")? = Brace::atom(count);
+    TableView::new(table)?;
+    Ok(())
+}
+
 /// One configuration change register shared by the distributed plans.
 pub fn configuration_change_entry(number: u64) -> Result<Brace> {
     if number == 0 || number > i64::MAX as u64 {

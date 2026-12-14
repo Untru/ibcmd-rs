@@ -569,7 +569,7 @@ pub fn constant(
     })
 }
 
-fn default_attribute_value(column: &Column) -> Result<InitialValue> {
+pub fn default_attribute_value(column: &Column) -> Result<InitialValue> {
     Ok(match column.sql_type {
         SqlType::NVarChar(_) | SqlType::NVarCharMax => InitialValue::EmptyString,
         SqlType::NChar(_) => InitialValue::EmptyFixedString,

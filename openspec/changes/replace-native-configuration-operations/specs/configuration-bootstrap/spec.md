@@ -841,3 +841,16 @@ command properties without changing the owning physical relation.
 - **WHEN** an inline command references a standard group and picture
 - **THEN** the command record is owned by the declaring catalog and its properties enter the command service
 - **AND** identity aliases, malformed collection counts, unknown fields, or unbound references prevent publication.
+
+### Requirement: Bind shared fields to initial exchange nodes
+
+The initial exchange planner SHALL allocate each applicable common attribute
+and its declared index exactly once, bind them to every applicable Node,
+and generate matching XDTO properties and typed current-node defaults.
+
+#### Scenario: Shared string on several exchange plans
+
+- **WHEN** an ordinary automatic string attribute applies to several initial ExchangePlans
+- **THEN** their node relations share its field number and store a typed empty string after all standard fields
+- **AND** indexed fields reference the same declared ByField number and the node identity
+- **AND** a data separator, an unrepresentable field or a duplicate property stops publication.

@@ -142,6 +142,8 @@ impl ExchangePlan {
         number: u64,
         publication: Uuid,
         seed: Seed,
+        names: &crate::restructure::names::DbNames,
+        common: &crate::restructure::common::CommonAttributes,
     ) -> Result<InitialRelation> {
         let (clock, rowversion) = match seed {
             Seed::File(clock) => (clock, InitialValue::FileRowVersion),
@@ -162,34 +164,47 @@ impl ExchangePlan {
             generated != self.this_node,
             "ExchangePlan node reference aliases ThisNode"
         );
-        let schema_entry = node_main_entry_with_shape(
+        let base = node_main_entry_with_shape(
             number,
             self.code_length,
             self.description_length,
             self.code_variable,
         )?;
+        let schema_entry =
+            crate::restructure::entry::node_entry(&base, &self.facts, names, common)?;
+        let base_tables = physical_tables(&TableView::new(&base)?)?;
+        let [standard] = base_tables.as_slice() else {
+            anyhow::bail!("node base is not a single table");
+        };
         let tables = physical_tables(&TableView::new(&schema_entry)?)?;
         let [table] = tables.as_slice() else {
             anyhow::bail!("empty ExchangePlan did not yield one physical node");
         };
-        let records = InitialTableRows::new(
-            table,
-            vec![vec![
-                InitialValue::reference(generated.as_bytes()),
-                rowversion,
-                InitialValue::Boolean(false),
-                if self.code_variable {
-                    InitialValue::EmptyString
-                } else {
-                    InitialValue::EmptyFixedString
-                },
-                InitialValue::EmptyString,
-                InitialValue::ZeroDecimal,
-                InitialValue::ZeroDecimal,
-                InitialValue::Binary16(reference_storage_bytes(self.this_node.as_bytes())),
-                InitialValue::LogicalDateTime(clock),
-            ]],
-        )?;
+        let mut values = vec![
+            InitialValue::reference(generated.as_bytes()),
+            rowversion,
+            InitialValue::Boolean(false),
+            if self.code_variable {
+                InitialValue::EmptyString
+            } else {
+                InitialValue::EmptyFixedString
+            },
+            InitialValue::EmptyString,
+            InitialValue::ZeroDecimal,
+            InitialValue::ZeroDecimal,
+            InitialValue::Binary16(reference_storage_bytes(self.this_node.as_bytes())),
+            InitialValue::LogicalDateTime(clock),
+        ];
+        ensure!(
+            table.name == standard.name
+                && table.columns.starts_with(&standard.columns)
+                && values.len() == standard.columns.len(),
+            "exchange node schema changed the measured standard fields"
+        );
+        for column in table.columns.iter().skip(standard.columns.len()) {
+            values.push(ibcmd_restructure::initial::default_attribute_value(column)?);
+        }
+        let records = InitialTableRows::new(table, vec![values])?;
         Ok(InitialRelation {
             schema_entry,
             records,

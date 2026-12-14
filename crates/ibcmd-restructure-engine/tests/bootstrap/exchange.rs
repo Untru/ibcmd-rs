@@ -155,3 +155,73 @@ fn initial_exchange_rejects_unrepresented_content() {
         "{error:#}"
     );
 }
+
+#[test]
+fn exchange_nodes_store_shared_fields_and_use_the_shared_index_identity() {
+    use common_attribute_source::Mode;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let clock = InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap();
+        for (mode, id, indexed) in [
+            (Mode::Automatic, 0x820002, false),
+            (Mode::PlainIndex, 0x820001, true),
+        ] {
+            let input = source_with_additions(
+                profile,
+                false,
+                None,
+                false,
+                None,
+                SourceAdditions {
+                    exchange: true,
+                    common_attributes: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .0;
+            let owner = uuid::Uuid::from_u128(id).to_string();
+            for result in [
+                plan_file_exchange(&input, &opts, clock),
+                plan_mssql_exchange(&input, &opts, clock),
+                plan_with_exchange(&input, &opts, ExchangeSeed::Postgres(clock), false),
+            ] {
+                let output = result.unwrap();
+                let field = output.names.number_of(&owner, "Fld").unwrap();
+                let index = output.names.number_of(&owner, "ByField");
+                assert_eq!(index.is_some(), indexed);
+                let mut seen = 0;
+                for node in output
+                    .initial_rows
+                    .iter()
+                    .filter(|row| row.table().starts_with("_Node"))
+                {
+                    seen += 1;
+                    let [values] = node.rows() else {
+                        panic!("expected one seeded node")
+                    };
+                    assert_eq!(node.columns().len(), values.len());
+                    assert_eq!(node.columns().last().unwrap().name, format!("_Fld{field}"));
+                    assert_eq!(values.last(), Some(&InitialValue::EmptyString));
+                    if let Some(n) = index {
+                        let schema = output
+                            .schema
+                            .named(node.table().trim_start_matches('_'))
+                            .unwrap();
+                        assert!(
+                            schema
+                                .indexes()
+                                .unwrap()
+                                .iter()
+                                .any(|idx| idx.name == format!("ByField{n}")
+                                    && idx.fields == [format!("Fld{field}"), "ID".to_owned()])
+                        );
+                    }
+                }
+                assert_eq!(seen, plans(profile).count());
+            }
+        }
+    }
+}

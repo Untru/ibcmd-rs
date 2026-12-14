@@ -197,6 +197,7 @@ pub(super) fn build(
                             .any(|chart| chart.facts.uuid == *id)
                         || calculation_registers.iter().any(|r| r.header.uuid == *id)
                         || accounting_registers.iter().any(|r| r.header.uuid == *id)
+                        || exchange_plans.iter().any(|node| node.facts.uuid == *id)
                         || account_charts.iter().any(|chart| chart.facts.uuid == *id)
                         || business_task.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
@@ -438,9 +439,13 @@ pub(super) fn build(
         .attributes
         .iter()
         .try_fold(0usize, |count, attribute| {
-            let field = business_task
+            let exchange_field = exchange_plans
                 .iter()
-                .any(|owner| attribute.applies_to(&owner.header.uuid))
+                .any(|node| attribute.applies_to(&node.facts.uuid));
+            let field = exchange_field
+                || business_task
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || created
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.uuid))
@@ -469,9 +474,10 @@ pub(super) fn build(
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid));
             let document_index = attribute.indexing != 0
-                && created.iter().any(|owner| {
-                    owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
-                });
+                && (exchange_field
+                    || created.iter().any(|owner| {
+                        owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
+                    }));
             let sequence_index = attribute.indexing != 0
                 && sequences
                     .iter()
@@ -558,10 +564,6 @@ pub(super) fn build(
     // First application allocates all main tables before each owner's
     // attributes and sections. Incremental creation has a different order.
     for exchange in exchange_plans {
-        ensure!(
-            common.applying(&exchange.facts.uuid).is_empty(),
-            "unmeasured common attribute on initial empty ExchangePlan"
-        );
         running.allocate(&exchange.facts.uuid, exchange_plan::TABLE_KIND)?;
     }
     for chart in account_charts {
@@ -642,6 +644,19 @@ pub(super) fn build(
     }
     for register in accounting_registers {
         register.allocate_option(&mut running)?;
+    }
+    for plan in exchange_plans {
+        allocate_shared_fields(&plan.facts.uuid, &mut running, &common)?;
+        for attribute in common.applying(&plan.facts.uuid) {
+            if attribute.indexing != 0
+                && running
+                    .names_after
+                    .number_of(&attribute.uuid, DOCUMENT_INDEX_KIND)
+                    .is_none()
+            {
+                running.allocate(&attribute.uuid, DOCUMENT_INDEX_KIND)?;
+            }
+        }
     }
     let registration = distributed
         .then(|| running.allocate(NIL_UUID, exchange_plan::DISTRIBUTED_REGISTER_KIND))
@@ -871,8 +886,13 @@ pub(super) fn build(
     }
     for exchange in exchange_plans {
         let seed = exchange_seed.context("initial ExchangePlan requires a backend clock")?;
-        let generated =
-            exchange.initial_node(node_number(exchange)?, publication_identity, seed)?;
+        let generated = exchange.initial_node(
+            node_number(exchange)?,
+            publication_identity,
+            seed,
+            &running.names_after,
+            &context.common,
+        )?;
         schema.append_initial(generated.schema_entry)?;
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
@@ -1054,11 +1074,32 @@ pub(super) fn build(
                 synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
             }
         }
+        let standard_lines = exchange_plan_standard_properties(&facts.name);
+        let mut occupied = std::collections::BTreeSet::new();
+        let mut attribute_lines = Vec::new();
+        for attribute in context.common.applying(&facts.uuid) {
+            let name = attribute.name.to_lowercase();
+            let token = format!(" name=\"{}\"", ibcmd_1c_text::escape_xml_text(&name));
+            ensure!(
+                occupied.insert(name)
+                    && !standard_lines
+                        .iter()
+                        .any(|line| line.to_lowercase().contains(&token)),
+                "duplicate shared XDTO property in {}",
+                facts.name
+            );
+            attribute_lines.push(attribute_property(
+                &attribute.name,
+                &attribute.pattern,
+                false,
+                &refs,
+            )?);
+        }
         xdto.push(InitialObject {
             family: Family::ExchangePlan,
             name: &facts.name,
-            standard_lines: exchange_plan_standard_properties(&facts.name),
-            attribute_lines: Vec::new(),
+            standard_lines,
+            attribute_lines,
             section_blocks: Vec::new(),
         });
     }
