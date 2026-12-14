@@ -24,6 +24,7 @@ EXPORT = "cf export input.cfe out --platform 8.3.27"
 # Matching it still returns a failing process status.
 ERROR = {
     "1065-217": "SQL staging does not support XML dialect 2.17",
+    "1108-80317": "unsupported storage format 80317",
     "1109-80317": "unsupported storage format 80317",
     "1110-link": "a choice parameter link names Items.Rows.CurrentData.Owner",
     "1110-input": "<InputField> binds to Rows.RowsNumber",
@@ -46,11 +47,12 @@ ERROR = {
     "1120-predefined": "invalid adopted Catalog control predefined",
     "1120-owned": "controls without a binding on an owned child",
     "1121-no-base": "EDT adopted CommonModule has no base UUID",
+    "1122-from-edt": "a main-configuration reference context is only for extensions",
     "1122-no-purpose": "a main-configuration reference context is only for extensions",
 }
-for number, field in [("1113", "commandInterface"), ("1114", "logo")]:
-    for state in ("Checked", "Extended"):
-        ERROR[f"{number}-{state}"] = f"unsupported ConfigurationExtension state for {field}"
+for number, field, variant in [("1113", "commandInterface", "interfaces"), ("1114", "logo", "images")]:
+    for case in ("Extended", variant):
+        ERROR[f"{number}-{case}"] = f"unsupported ConfigurationExtension state for {field}"
 
 
 def tree_files(root):
@@ -116,8 +118,9 @@ def main():
         counts[status] += 1
         return output
 
-    for label, source in trials.plain_cases():
-        check(label, EDT, source)
+    plain = {label: check(label, EDT, source) for label, source in trials.plain_cases()}
+    if plain["1111-formatter"] and plain["1111-formatter"] != plain["control-Catalog"]:
+        raise RuntimeError("workspace preferences changed generated metadata")
     edt = {label: check(label, EDT, source) for label, source in trials.extension_cases()}
     for generate in (trials.form_cases, trials.sources):
         for label, source in generate():
@@ -125,14 +128,17 @@ def main():
     for label, base, source in trials.context_cases():
         check(label, CONTEXT, source, base=base)
 
+    if edt["1122-implicit"]:
+        check("1122-from-edt", CONTEXT, edt["1122-implicit"], base=trials.owners())
+
     exports = {}
     for label, blob in trials.containers():
         tree = check(label, EXPORT, blob)
         if tree:
             tree.pop("ConfigDumpInfo.xml", None)
             exports[label] = tree
-    if not exports.get("control-216") or exports.get("1108-217") != exports.get("control-216"):
-        raise RuntimeError("different source trees for 216 and 217")
+    if not exports.get("control-216") or any(tree != exports["control-216"] for tree in exports.values()):
+        raise RuntimeError("manifest variation changed exported source tree")
 
     start, added = edt["control-extension"], edt["1116-sparse"]
     if start and added:
