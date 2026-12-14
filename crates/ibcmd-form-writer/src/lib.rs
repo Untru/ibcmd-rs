@@ -4004,7 +4004,7 @@ fn native_table_property_bag(
             bag.push((
                 TableBagKey::Period.key(),
                 format!(
-                    "{{\"#\",2fdc88ec-7c9b-43cd-8ba5-873f043bdd88,{{{variant},{},{}}}}}",
+                    "{{\"#\",{FORM_STANDARD_PERIOD_UUID},{{{variant},{},{}}}}}",
                     period.start_date.as_deref().unwrap_or("00010101000000"),
                     period.end_date.as_deref().unwrap_or("00010101000000"),
                 ),
@@ -26321,6 +26321,33 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_list_writes_only_an_explicit_period() -> anyhow::Result<()> {
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<ChildItems><Table name="List" id="1"><AutoRefresh>false</AutoRefresh></Table></ChildItems></Form>"#
+        );
+        let mut props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let item = &mut props.child_items[0];
+        let period = super::TableBagKey::Period.key();
+        let bag = super::native_table_property_bag(item, &Default::default(), None)?;
+        assert!(!bag.iter().any(|(key, _)| *key == period));
+
+        item.period = Some(super::FormXmlTablePeriod {
+            variant: Some("Custom".into()),
+            start_date: Some("20250101000000".into()),
+            end_date: Some("20250131235959".into()),
+        });
+        let explicit = super::native_table_property_bag(item, &Default::default(), None)?;
+        assert!(explicit.contains(&(
+            period,
+            format!(
+                r##"{{"#",{},{{0,20250101000000,20250131235959}}}}"##,
+                super::FORM_STANDARD_PERIOD_UUID,
+            )
+        )));
         Ok(())
     }
 

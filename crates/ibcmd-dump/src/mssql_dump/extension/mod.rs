@@ -814,15 +814,13 @@ impl ExtensionContext {
         }
         form_refs.extend(inherited);
         for (uuid, name) in &base.object_refs {
-            if (!tables.is_empty() && name.starts_with("CommonAttribute."))
-                || name.split_once('.').is_some_and(|(kind, _)| {
-                    matches!(
-                        kind,
-                        ibcmd_schema::metadata_kind::COMMON_PICTURE_KIND
-                            | ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
-                    )
-                })
-            {
+            if name.split_once('.').is_some_and(|(kind, _)| {
+                matches!(
+                    kind,
+                    ibcmd_schema::metadata_kind::COMMON_PICTURE_KIND
+                        | ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
+                ) || (!tables.is_empty() && kind == ibcmd_schema::common_attribute::KIND)
+            }) {
                 form_refs
                     .entry(uuid.clone())
                     .or_insert_with(|| name.clone());

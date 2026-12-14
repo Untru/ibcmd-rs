@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use ibcmd_form_native::{format_native_color, format_native_font};
-use ibcmd_form_schema::{FormChartSelectionMode, FormControlBorderStyle};
+use ibcmd_form_schema::{FormChartEdtDefaults, FormChartSelectionMode, FormControlBorderStyle};
 use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
@@ -249,76 +249,43 @@ fn significant_lines(text: &str) -> Vec<&str> {
 fn project_edt_chart_defaults(root: &mut XmlNode) -> Result<bool> {
     let mut changed = false;
     for series in &mut root.children {
-        if !matches!(
-            series.name.as_str(),
-            "d4p1:realSeriesData" | "d4p1:realExSeriesData"
-        ) {
+        if !FormChartEdtDefaults::is_series(&series.name) {
             continue;
         }
-        changed |= omit_edt_defaults(series, |name| match name {
-            "showGraphicalDataRepresentationInChartLegend"
-            | "showGraphicalDataRepresentationInChart"
-            | "visualType"
-            | "addType"
-            | "valuesAxisUsage"
-            | "valuesEditMode" => Some("Auto"),
-            "stackGroup" => Some(""),
-            _ => None,
-        })?;
+        changed |= omit_edt_defaults(series, FormChartEdtDefaults::Series)?;
         // An empty localized series title can be absent from EDT. In the
         // stored record this still occupies the localized text position.
-        if !series.children.iter().any(|v| v.name == "d4p1:text")
+        if !series
+            .children
+            .iter()
+            .any(|v| v.name == FormChartEdtDefaults::SERIES_TEXT)
             && let Some(at) = series
                 .children
                 .iter()
-                .position(|v| v.name == "d4p1:strIsChanged")
+                .position(|v| v.name == FormChartEdtDefaults::SERIES_TEXT_CHANGED)
         {
             series.children.insert(
                 at,
                 XmlNode {
-                    name: "d4p1:text".into(),
+                    name: FormChartEdtDefaults::SERIES_TEXT.into(),
                     ..XmlNode::default()
                 },
             );
             changed = true;
         }
     }
-    changed |= omit_edt_defaults(root, |name| match name {
-        "legendPlacement"
-        | "plotAreaPlacement"
-        | "titleAreaPlacement"
-        | "nonnumericValuesUse"
-        | "pointConnectionAcrossSkippedValues"
-        | "valuesToolTipShowMode"
-        | "valuesToolTipFillType"
-        | "selectionMode"
-        | "pointsDropLinesShowMode"
-        | "valuesDropLinesShowMode"
-        | "valuesEditMode" => Some("Auto"),
-        "distributedKey" | "additionalValuesAxis" => Some(""),
-        "innerRadiusDonutChart" => Some("60"),
-        _ => None,
-    })?;
+    changed |= omit_edt_defaults(root, FormChartEdtDefaults::Chart)?;
     Ok(changed)
 }
 
-fn omit_edt_defaults(
-    node: &mut XmlNode,
-    default: impl Fn(&str) -> Option<&'static str>,
-) -> Result<bool> {
+fn omit_edt_defaults(node: &mut XmlNode, scope: FormChartEdtDefaults) -> Result<bool> {
     let mut seen = std::collections::BTreeSet::new();
     let mut changed = false;
     let mut retained = Vec::new();
     for child in std::mem::take(&mut node.children) {
-        let name = child.name.strip_prefix("d4p1:").unwrap_or("");
-        let omit = if let Some(value) = default(name) {
+        let omit = if let Some(value) = scope.scalar(&child.name) {
             leaf(&child)? == value
-        } else if node.name == "Settings"
-            && matches!(
-                name,
-                "pointsScale" | "valuesScale" | "seriesScale" | "additionalValuesScale"
-            )
-        {
+        } else if scope.is_scale(&child.name) {
             is_edt_empty_scale(&child).is_ok()
         } else {
             retained.push(child);
@@ -348,7 +315,8 @@ fn is_edt_empty_scale(scale: &XmlNode) -> Result<()> {
     let border = area.required("border")?;
     ensure!(
         attributes_are(border, &[("width", "1")])
-            && style_of(border, "v8ui:ControlBorderType")? == "WithoutBorder",
+            && style_of(border, "v8ui:ControlBorderType")?
+                == FormControlBorderStyle::WithoutBorder.xml_value(),
         "non-default scale border"
     );
     exact(area.required("borderColor")?, "auto")?;
