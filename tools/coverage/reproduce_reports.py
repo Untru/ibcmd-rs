@@ -98,6 +98,8 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
         if result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
             status = "reproduced"
         guards = {
+            "1118-unknown-type": "unknown EDT type-id",
+            "1118-unknown-type-wide": "unknown EDT type-id",
             "1118-fill-nondefault": "non-default fillValue without a Designer equivalent",
             "1110-foreign": "a choice parameter link names Items.Probe.CurrentData.Unrelated",
             "1122-ordinary": "--base-source requires an extension source package",
@@ -106,6 +108,9 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
         if label in guards:
             rejected = result.returncode == 2 and not outcome and guards[label] in log
             status = "rejected-control" if rejected else "unexpected"
+        if label == "1118-unknown-type-wide" and result.returncode == 2 and not outcome:
+            if "2992 source cell(s)" in log and "unknown EDT type-id" not in log:
+                status = "masked-diagnostic"
         if label == "1116-repeat" and previous and result.returncode == 2 and not outcome:
             try:
                 errors = json.loads(log).get("errors", [])
@@ -233,6 +238,12 @@ def check_reports(check):
             raise RuntimeError("wrong row choice parameter")
     if plain["1118-fill"] and plain["1118-fill"] != plain["control-1118-fill"]:
         raise RuntimeError("undefined section default changed the source tree")
+    if plain["control-1118-typed-wide"]:
+        path = "ChartsOfCharacteristicTypes/CovTemplate/Ext/Predefined.xml"
+        root = ET.fromstring(plain["control-1118-typed-wide"][path])
+        names = [node.text for node in root.findall(".//{*}Name")]
+        if names != ["Root", "Group", "Leaf"] + [f"Leaf{i}" for i in range(272)]:
+            raise RuntimeError("predefined siblings were lost or reordered")
     if plain["control-1118-typed-folders"]:
         path = "ChartsOfCharacteristicTypes/CovTemplate/Ext/Predefined.xml"
         root = ET.fromstring(plain["control-1118-typed-folders"][path])
