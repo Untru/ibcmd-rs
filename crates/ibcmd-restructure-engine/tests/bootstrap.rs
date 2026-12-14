@@ -36,6 +36,8 @@ mod constants;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "bootstrap/document_families.rs"]
+mod document_families;
 #[path = "bootstrap/empty_external_sources.rs"]
 mod empty_external_sources;
 #[path = "bootstrap/file_eds.rs"]
@@ -227,6 +229,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    document_family: Option<document_families::Case>,
     characteristic_charts: Option<characteristic_charts::Mode>,
     calculation_charts: Option<calculation_charts::Mode>,
     account_charts: Option<account_charts::Mode>,
@@ -630,6 +633,10 @@ fn source_with_additions(
             &mut files,
             mode,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.document_family {
+        case.extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

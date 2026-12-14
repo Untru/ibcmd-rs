@@ -651,3 +651,18 @@ bind each characteristic type to its declared string pattern and reference.
 - **GIVEN** an unsupported value pattern, folder order or string length
 - **WHEN** the planner builds the first generation
 - **THEN** the operation fails before publication
+
+### Requirement: Publish document journals with measured registration links
+
+The planner SHALL resolve the registered document graph, verify named
+journal types, and produce the corresponding relation and service rows.
+
+#### Scenario: Journal with standard fields
+- **GIVEN** a journal registering a staged document with supported number type and length
+- **WHEN** a first generation is planned on either profile
+- **THEN** it includes the journal table, unique document and date indexes, and the document relationship and type service rows
+
+#### Scenario: Journal without a valid registration
+- **GIVEN** an empty registration, duplicate document, unrepresented column or form
+- **WHEN** the journal is planned
+- **THEN** the entire plan is rejected before publication

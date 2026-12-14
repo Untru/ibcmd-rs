@@ -19823,6 +19823,7 @@ pub mod accumulation_register;
 pub mod calculation_chart;
 pub mod characteristic_chart;
 pub mod dcs_picture_values;
+pub mod document_journal;
 pub mod information_register;
 pub mod information_register_policy;
 pub mod metadata_attribute_body;

@@ -80,6 +80,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub journals: &'a [super::document_journals::Journal],
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub calculation_charts: &'a [super::calculation_charts::Chart],
     pub plain_owners: &'a [super::nonpersistent::Owner],
@@ -114,6 +115,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        journals,
         characteristic_charts,
         calculation_charts,
         command_group_help,
@@ -185,6 +187,9 @@ pub(super) fn build(
             "unknown common attribute indexing"
         );
     }
+    for journal in journals {
+        journal.bind(&created, &common)?;
+    }
     for chart in account_charts {
         chart.bind(&common)?;
     }
@@ -201,6 +206,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && account_charts.is_empty()
+        && journals.is_empty()
         && characteristic_charts.is_empty()
         && calculation_charts.is_empty()
     {
@@ -418,6 +424,7 @@ pub(super) fn build(
             })
         })
         .and_then(|count| count.checked_add(characteristic_charts.len().checked_mul(2)?))
+        .and_then(|count| count.checked_add(journals.len()))
         .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
@@ -500,6 +507,9 @@ pub(super) fn build(
     }
     if pending_external_parameters {
         external_sources::allocate_parameters(&mut running)?;
+    }
+    for journal in journals {
+        journal.allocate(&mut running)?;
     }
     for chart in calculation_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
@@ -610,6 +620,9 @@ pub(super) fn build(
     }
     for chart in calculation_charts {
         chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    for journal in journals {
+        journal.append_names(&running.names_after, &mut table_names)?;
     }
     for register in information_registers {
         register.append_names(&running.names_after, &mut table_names)?;
@@ -732,6 +745,9 @@ pub(super) fn build(
         &mut tables,
         &mut initial_rows,
     )?;
+    for journal in journals {
+        journal.append_tables(&running.names_after, &created, &mut schema, &mut tables)?;
+    }
     for register in information_registers {
         register.append_tables(
             &running.names_after,
@@ -1032,6 +1048,19 @@ pub(super) fn build(
     }
     for chart in characteristic_charts {
         xdto.push(chart.xdto(&context.common, &refs)?);
+    }
+    super::document_journals::append_caches(journals, &all, &mut sections, &mut synonyms)?;
+    if !journals.is_empty() {
+        use ibcmd_restructure::brace::serialize_row;
+        use ibcmd_restructure::service_cache::CACHE_59274B8D;
+        let mut relations = vec![Brace::num(0), Brace::atom(journals.len())];
+        relations.extend(journals.iter().map(|item| {
+            Brace::List(vec![
+                Brace::atom(&item.header.uuid),
+                Brace::atom(item.first_document()),
+            ])
+        }));
+        service.insert(CACHE_59274B8D, serialize_row(&Brace::List(relations)));
     }
     super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
     let mut register_help = Vec::new();

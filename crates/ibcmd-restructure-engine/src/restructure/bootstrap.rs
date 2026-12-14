@@ -13,6 +13,7 @@ mod command_groups;
 mod common_commands;
 mod constants;
 mod declared_separation;
+mod document_journals;
 mod enumerations;
 mod exchange_plan;
 mod existing_enum_order;
@@ -759,6 +760,7 @@ fn plan_with(
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
+    let mut journals = Vec::new();
     let mut characteristic_charts = Vec::new();
     let mut calculation_charts = Vec::new();
     let mut command_groups = Vec::new();
@@ -902,6 +904,15 @@ fn plan_with(
                         records.extend(register.records(&mut classes, &uuid)?);
                         accumulation_registers.try_reserve(1)?;
                         accumulation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(item) = verified.journal {
+                        ensure!(
+                            item.header.uuid == object,
+                            "journal identity differs from staged owner"
+                        );
+                        records.push(item.record(&mut classes, &uuid)?);
+                        journals.push(item);
                         continue;
                     }
                     if let Some(chart) = verified.account_chart {
@@ -1211,6 +1222,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            journals: &journals,
             characteristic_charts: &characteristic_charts,
             calculation_charts: &calculation_charts,
             plain_owners: &plain_owners,
