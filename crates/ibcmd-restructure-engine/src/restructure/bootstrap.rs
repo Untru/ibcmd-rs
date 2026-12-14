@@ -271,7 +271,7 @@ pub fn plan_postgres_first(
     plan_with(input, options, NestedExternalSources::Initial, None)
 }
 
-pub use exchange_plan::Seed as ExchangeSeed;
+pub use exchange_plan::{DISTRIBUTED_REGISTER_KIND, Seed as ExchangeSeed};
 
 /// First publication with an exact exchange-capable target. The structural
 /// build controls the independent nested external-source contract.

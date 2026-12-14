@@ -66,3 +66,16 @@ of metadata, modules, templates and ordinary rows via this capability.
 - **WHEN** the root and version are byte-identical and only service identities in the version map are renewed
 - **THEN** publication commits the service rows and consumes the stage without any schema mutation
 - **AND** the profile still rejects ordinary module edits and unrestricted existing-generation publication.
+
+### Requirement: Keep empty distributed registration unchanged on a service refresh
+
+A SQL Server 8.3.27.2342 service refresh for an unchanged distributed
+configuration SHALL prove the staged service-only transition and the
+presence of both empty physical registration relations. It SHALL hold
+the empty preimage through commit and recheck it after publishing.
+
+#### Scenario: Staged services with a distributed exchange plan
+
+- **WHEN** the stage only renews service identities and the current configuration has a distributed node
+- **THEN** an empty pair of ordinary user registration tables permits service publication without registration DML
+- **AND** missing tables, pending changes, extension properties, or a non-service stage stop publication.

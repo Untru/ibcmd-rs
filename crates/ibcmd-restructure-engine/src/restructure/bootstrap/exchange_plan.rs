@@ -26,7 +26,7 @@ use crate::restructure::caches::{
 
 pub(super) use crate::restructure::caches::root::EXCHANGE_PLAN_KIND as KIND;
 pub(super) const TABLE_KIND: &str = "Node";
-pub(super) const DISTRIBUTED_REGISTER_KIND: &str = "ConfigChngR";
+pub const DISTRIBUTED_REGISTER_KIND: &str = "ConfigChngR";
 pub(super) const CONTENT_SUFFIX: &str = "1";
 
 #[derive(Clone, Copy)]

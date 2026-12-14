@@ -211,6 +211,15 @@ fn existing_binding(
     )
 }
 
+// Both current-node registration relations must be ordinary, visible,
+// empty tables. Recheck under table locks before DML and again afterwards.
+const EMPTY_NODE_REGISTRATION: &str = concat!(
+    "OBJECT_ID(N'dbo._ConfigChngR', N'U') IS NOT NULL AND OBJECT_ID(N'dbo._ConfigChngR_ExtProps', N'U') IS NOT NULL ",
+    "AND NOT EXISTS (SELECT 1 FROM sys.security_predicates WHERE target_object_id IN (OBJECT_ID(N'dbo._ConfigChngR'),OBJECT_ID(N'dbo._ConfigChngR_ExtProps'))) ",
+    "AND NOT EXISTS (SELECT 1 FROM dbo._ConfigChngR WITH (TABLOCKX, HOLDLOCK)) ",
+    "AND NOT EXISTS (SELECT 1 FROM dbo._ConfigChngR_ExtProps WITH (TABLOCKX, HOLDLOCK))"
+);
+
 const NO_REGISTRATION_OBJECTS: &str =
     "OBJECT_ID(N'dbo._ConfigChngR') IS NULL AND OBJECT_ID(N'dbo._ConfigChngR_ExtProps') IS NULL";
 
@@ -259,6 +268,7 @@ fn plan_portable(
     } else {
         None
     };
+    let mut empty_registration = false;
     let (publication, layout) = match mode {
         Mode::First => {
             let bootstrap = BootstrapOptions {
@@ -296,7 +306,25 @@ fn plan_portable(
             (publication, layout)
         }
         Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
-            let registration = client.query_rows(&format!("USE {db}; SELECT CAST(CASE WHEN {NO_REGISTRATION_OBJECTS} THEN 1 ELSE 0 END AS bigint);"), &[])?;
+            let has_nodes = portable::registration_work(&source)?;
+            empty_registration = has_nodes
+                && mode == Mode::ExistingModule
+                && options
+                    .platform_profile
+                    .require_service_refresh_supported()
+                    .is_ok()
+                && portable::distributed_service_refresh(&source)?;
+            let predicate = if empty_registration {
+                EMPTY_NODE_REGISTRATION
+            } else {
+                NO_REGISTRATION_OBJECTS
+            };
+            let registration = client.query_rows(
+                &format!(
+                    "USE {db}; SELECT CAST(CASE WHEN {predicate} THEN 1 ELSE 0 END AS bigint);"
+                ),
+                &[],
+            )?;
             ensure!(
                 registration.len() == 1 && registration[0].i64(0)? == 1,
                 "portable existing module has unclassified registration relations"
@@ -306,7 +334,7 @@ fn plan_portable(
                 &source,
                 existing_binding(&options.database, options.platform_profile, &layout, offset),
                 profile,
-                portable::registration_work(&source)?,
+                has_nodes && !empty_registration,
             )?;
             if mode == Mode::ExistingModule
                 && (options.platform_profile
@@ -359,6 +387,7 @@ fn plan_portable(
                 offset,
                 &layout,
                 ordinal_publication.as_ref(),
+                empty_registration,
             )?
         }
     };
@@ -1091,6 +1120,7 @@ fn render_existing_module(
     offset: Option<i64>,
     layout: &layout::Layout,
     ordinal_publication: Option<&enum_order::Publication<'_>>,
+    empty_registration: bool,
 ) -> Result<String> {
     plan.require_source(source)?;
     plan.require_context_binding(&existing_binding(
@@ -1114,7 +1144,22 @@ fn render_existing_module(
         "ordinary existing module plan contains an unclassified structural/service change"
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;
-    writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
+    let registration_guard = if empty_registration {
+        ensure!(
+            ordinal_publication.is_none()
+                && options
+                    .platform_profile
+                    .require_service_refresh_supported()
+                    .is_ok()
+                && portable::registration_work(source)?
+                && portable::distributed_service_refresh(source)?,
+            "registration guard requires an unchanged distributed service stage"
+        );
+        EMPTY_NODE_REGISTRATION
+    } else {
+        NO_REGISTRATION_OBJECTS
+    };
+    writeln!(sql, "IF NOT ({registration_guard}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
     if let Some(ordinals) = ordinal_publication {
         ordinals.append(&mut sql)?;
         services(&mut sql, "Params", &source.params, &output.params)?;
@@ -1146,7 +1191,7 @@ fn render_existing_module(
     services(&mut sql, "Files", &source.files, &output.files)?;
     assert_snapshot(&mut sql, output)?;
     sql.push_str(&layout.guard_sql());
-    writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module registration preimage changed',1;").unwrap();
+    writeln!(sql, "IF NOT ({registration_guard}) THROW 57304,'portable existing module registration preimage changed',1;").unwrap();
     finish(&mut sql, options.rehearse, ordinal_publication.is_some());
     Ok(sql)
 }

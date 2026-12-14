@@ -1000,7 +1000,7 @@ fn require_no_removed_enum_reference(
 /// stamps when importing an unchanged tree. This is checked *after* the
 /// ordinary inventories, owner, root, profile and semantic verdict. Compare
 /// ordered pairs as well: a normalized map alone loses spelling and order.
-fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
+pub(super) fn exact_service_refresh(old: &Rows<'_>, staged: &Rows<'_>) -> Result<bool> {
     use crate::mssql_config_apply::versions::parse_versions_plain;
     let services = [service::ROOT, service::VERSION, service::VERSIONS];
     if staged.rows.len() != services.len()

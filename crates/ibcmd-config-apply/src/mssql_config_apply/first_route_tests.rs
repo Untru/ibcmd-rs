@@ -71,7 +71,7 @@ fn stage_profile(is85: bool) -> ConfigurationSnapshot {
 }
 
 pub(crate) fn repair_stage(is85: bool) -> ConfigurationSnapshot {
-    stage_profile_with_objects(is85, false, false, None, true)
+    stage_profile_with_objects(is85, false, false, None, true, false)
 }
 
 pub(crate) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
@@ -226,7 +226,7 @@ fn stage_profile_with_cohort(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
 ) -> ConfigurationSnapshot {
-    stage_profile_with_objects(is85, enums, constants, accumulation, false)
+    stage_profile_with_objects(is85, enums, constants, accumulation, false, false)
 }
 
 fn stage_profile_with_objects(
@@ -235,6 +235,7 @@ fn stage_profile_with_objects(
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
     repair: bool,
+    exchange: bool,
 ) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -273,6 +274,22 @@ fn stage_profile_with_objects(
             &mut files,
             case,
         );
+        files[0].1 = Arc::new(config.clone());
+    }
+    if exchange {
+        let relative = "ExchangePlans/CovDistributedInfoBase_true.xml";
+        let native = fixtures.join("../1c-fixtures/coverage/8.3.27.2214/combined/native");
+        files.push((
+            source.join(relative),
+            Arc::new(std::fs::read(native.join(relative)).unwrap()),
+        ));
+        config = String::from_utf8(config)
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<ExchangePlan>CovDistributedInfoBase_true</ExchangePlan></ChildObjects>",
+            )
+            .into_bytes();
         files[0].1 = Arc::new(config.clone());
     }
     if repair {
@@ -1720,4 +1737,50 @@ fn sql_2342_refresh_accepts_only_the_service_inventory() {
         .unwrap()
         .attributes = 1;
     assert!(plan_with_gate(&mock(invalid), &options, &NeverGate).is_err());
+}
+
+#[test]
+fn sql_2342_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let stage = stage_profile_with_objects(false, false, false, None, false, true);
+    let publication = crate::portable::plan_first_mssql_exchange(
+        &stage,
+        &BootstrapOptions {
+            profile: BootstrapProfile::Platform83,
+            ..Default::default()
+        },
+        &StoredTimestamp::SqlServer(CLOCK.into()),
+        ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap(),
+        false,
+    )
+    .unwrap();
+    let source = service_refresh(publication.output().clone());
+    assert!(crate::portable::registration_work(&source).unwrap());
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+    let sql = plan.script.as_deref().unwrap();
+    let start = sql.find("DELETE FROM dbo.Config WHERE").unwrap();
+    let end = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
+    for table in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
+        let held = format!("FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK)");
+        assert!(sql[..start].contains(&held));
+        assert!(sql[end..].contains(&held));
+        for op in ["DELETE FROM", "UPDATE", "INSERT INTO"] {
+            assert!(!sql.contains(&format!("{op} dbo.{table}")));
+        }
+    }
+    let mut edited = source;
+    edited
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "root")
+        .unwrap()
+        .attributes = 1;
+    assert!(plan_with_gate(&mock(edited), &options, &NeverGate).is_err());
 }

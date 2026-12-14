@@ -198,6 +198,36 @@ pub(crate) fn registration_work(source: &ConfigurationSnapshot) -> Result<bool> 
     Ok(work)
 }
 
+/// A service-only stage with identical non-service data cannot create a
+/// Node transition. The SQL adapter separately holds both empty registration
+/// relations for the entire transaction. Keep extension books out of this proof.
+pub(crate) fn distributed_service_refresh(source: &ConfigurationSnapshot) -> Result<bool> {
+    use ibcmd_restructure_engine::restructure::bootstrap::DISTRIBUTED_REGISTER_KIND;
+    let params = Rows::new(&source.params)?;
+    if params
+        .names()
+        .any(|name| name.starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase()))
+    {
+        return Ok(false);
+    }
+    let packed = params.stored(DB_NAMES).context("main DBNames missing")?;
+    let names = DbNames::parse_strict(&inflate_complete_row(&packed)?)?;
+    let mut registers = names
+        .entries
+        .iter()
+        .filter(|e| e.kind.eq_ignore_ascii_case(DISTRIBUTED_REGISTER_KIND));
+    let Some(register) = registers.next() else {
+        return Ok(false);
+    };
+    if registers.next().is_some()
+        || !Uuid::parse_str(&register.uuid)?.is_nil()
+        || register.number == 0
+    {
+        return Ok(false);
+    }
+    super::check::exact_service_refresh(&Rows::new(&source.active)?, &Rows::new(&source.staged)?)
+}
+
 /// File and PostgreSQL can restage the exact same active generation.
 /// validate_for_publication proves complete row/part identity and an empty
 /// deletion marker. Such a stage changes only headers, so the mere presence
