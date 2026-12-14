@@ -538,6 +538,49 @@ pub(crate) fn eclipse_project(bytes: &[u8], complete: bool) -> Result<EclipsePro
     })
 }
 
+/// The EDT projection stops visiting predefined items at its first error.
+/// A later sibling then triggers the unclaimed-cell check before the engine
+/// can report that error. Replay just the failed descriptor in the private
+/// snapshot, preserving the full preflight report and its rejection.
+fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> EdtError {
+    use morph1c_pipeline::{ConvertError, KindSupport};
+
+    if let ConvertError::Unsupported(report) = &mut error
+        && report.format == Format::Edt
+    {
+        for entry in &mut report.entries {
+            if entry.kind == "ChartOfCharacteristicTypes"
+                && let KindSupport::ReadError(message) = &mut entry.support
+                && let Some(detail) = predefined_failure(root, message)
+            {
+                *message = detail;
+            }
+        }
+    }
+    EdtError::source(error)
+}
+
+fn predefined_failure(root: &Path, message: &str) -> Option<String> {
+    // The probe identifies the failing descriptor as "<name>: <error>".
+    let (name, reason) = message.split_once(": ")?;
+    if name.is_empty() || !reason.contains("predefined/") {
+        return None;
+    }
+    bounded::component(name).ok()?;
+    let path = root
+        .join("ChartsOfCharacteristicTypes")
+        .join(name)
+        .join(format!("{name}.mdo"));
+    let bytes = std::fs::read(path).ok()?;
+    let descriptor = formats_xml::read::parse(&bytes).ok()?;
+    match formats_xml::predefined_cct::decode_edt(&descriptor.root) {
+        morph1c_core::engine::Decoded::Error(cause) if !reason.contains(&cause) => {
+            Some(format!("{name}: predefined: {cause}. {reason}"))
+        }
+        _ => None,
+    }
+}
+
 /// Stage only a validated, immutable snapshot. Borrowed readers never see the
 /// caller's directory or concurrent mutations. The private codec cannot publish.
 pub(crate) fn read_codec(
@@ -548,7 +591,7 @@ pub(crate) fn read_codec(
     let run = || {
         let (mut config, skipped) =
             morph1c_pipeline::read_config(format, root, &ConvertOptions::default())
-                .map_err(EdtError::source)?;
+                .map_err(|error| codec_read_error(root, error))?;
         if !skipped.is_empty() {
             return Err(EdtError::new("codec unexpectedly skipped metadata"));
         }
