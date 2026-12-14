@@ -9210,6 +9210,28 @@ mod tests {
         );
     }
     #[test]
+    fn information_record_set_active_uses_the_register_marker() {
+        let form = form_with(vec![
+            ("Rows", attribute("1", &["cfg:InformationRegisterRecordSet.Rates"])),
+            ("Key", attribute("2", &["cfg:InformationRegisterRecordKey.Rates"])),
+        ]);
+        let configuration = TestConfiguration::new(vec![(
+            "InformationRegister.Rates",
+            ConfigurationObject {
+                class: "InformationRegister".into(),
+                ..ConfigurationObject::default()
+            },
+        )]);
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&configuration), "Rows.Active").as_deref(),
+            Some("{2,{1},{-5}}")
+        );
+        for invalid in ["Key.Active", "Rows.Unknown", "Rows.Active.Nested"] {
+            assert_eq!(resolve_form_data_path(&form, Some(&configuration), invalid), None);
+        }
+    }
+
+    #[test]
     fn form_scope_calculation_register_record_set_paths_preserve_family_markers() {
         let form = form_with(vec![
             ("Object", attribute("1", &["cfg:DocumentObject.Operation"])),

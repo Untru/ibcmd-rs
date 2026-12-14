@@ -38,6 +38,7 @@ ERROR = {
     "1116-load": "InformationRegister ProbeSparseHistory has no generated type Record",
     "1117-input": "<InputField> binds to Rows.RowsParent",
     "1117-check": "<CheckBoxField> binds to Object.Rows.RowsPosted",
+    "1117-record-active": "<CheckBoxField> binds to Rows.Active",
     "1117-active": "<CheckBoxField> binds to RecordSet.RecordSetActive",
     "1117-picture": "<PictureField> binds to Object.Rows.RowsImage",
     "1117-sheet": "embedded spreadsheet has an unknown element namespace",
@@ -127,6 +128,14 @@ def check_forms(check, build, platform):
         blob = check(label, boot, source)
         if not blob:
             continue
+        if label in ("control-1117-record-line", "1117-record-active"):
+            tree = check(label + "-export", export, blob)
+            if tree:
+                form = ET.fromstring(tree[trials.FORM])
+                member = "Active" if label == "1117-record-active" else "LineNumber"
+                paths = [node.text for node in form.findall(".//{*}DataPath")]
+                if paths != ["Rows", "Rows." + member]:
+                    raise RuntimeError("register field binding changed")
         if label in ("control-1110-bound-table", "control-1117-bound-tree"):
             tree = check(label + "-export", export, blob)
             if tree:
