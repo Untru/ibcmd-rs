@@ -835,7 +835,7 @@ pub(crate) fn node_entry(
     common: &CommonAttributes,
 ) -> Result<Brace> {
     let mut entry = base.clone();
-    let mut at = ibcmd_restructure::schema::TableView::new(base)?
+    let first = ibcmd_restructure::schema::TableView::new(base)?
         .fields()?
         .len();
     let layout = Layout {
@@ -845,7 +845,7 @@ pub(crate) fn node_entry(
         order_field: Some("Description"),
     };
     let mut declared = Vec::new();
-    for attribute in common.applying(&facts.uuid) {
+    for (at, attribute) in (first..).zip(common.applying(&facts.uuid)) {
         ensure!(
             !attribute.separates_data,
             "unmeasured separating exchange plan common field"
@@ -866,7 +866,6 @@ pub(crate) fn node_entry(
             )?;
         }
         ibcmd_restructure::schema::insert_field(&mut entry, at, &field)?;
-        at += 1;
     }
     ibcmd_restructure::schema::append_declared_indexes(&mut entry, declared)?;
     Ok(entry)

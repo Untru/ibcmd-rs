@@ -477,6 +477,7 @@ struct Mock {
     source: ConfigurationSnapshot,
     stage_drift: bool,
     fail_seed_receipt: bool,
+    registration_pending: bool,
 }
 impl SqlClient for Mock {
     fn dbms(&self) -> Dbms {
@@ -565,7 +566,7 @@ impl SqlClient for Mock {
             && query.contains("_ConfigChngR_ExtProps")
             && query.contains("_ConfigChngR")
         {
-            return emit(vec![integer(1)]);
+            return emit(vec![integer(i64::from(!self.registration_pending))]);
         }
         if query.contains(".dbo.Params WHERE FileName LIKE")
             || query.contains(".dbo.SchemaStorage WHERE Status <> 100")
@@ -706,6 +707,10 @@ impl SqlClient for Mock {
 }
 
 fn mock(source: ConfigurationSnapshot) -> SqlExec {
+    mock_registration(source, false)
+}
+
+fn mock_registration(source: ConfigurationSnapshot, registration_pending: bool) -> SqlExec {
     SqlExec::with_client(
         SqlTarget {
             server: "synthetic".into(),
@@ -717,6 +722,7 @@ fn mock(source: ConfigurationSnapshot) -> SqlExec {
             source,
             stage_drift: false,
             fail_seed_receipt: false,
+            registration_pending,
         }),
     )
 }
@@ -922,6 +928,7 @@ fn first_constant_route_renders_exact_typed_singletons_and_held_postimage() {
                 source,
                 stage_drift: true,
                 fail_seed_receipt: false,
+                registration_pending: false,
             }),
         );
         assert!(plan_with_gate(&sql, &options, &NeverGate).is_err());
@@ -1033,6 +1040,7 @@ fn first_accumulation_option_renders_typed_seed_and_failed_receipt_preserves_rec
                     source,
                     stage_drift: false,
                     fail_seed_receipt: true,
+                    registration_pending: false,
                 }),
             );
             let scratch = TestScratch::adopt(std::env::temp_dir().join(format!(
@@ -1083,6 +1091,7 @@ fn first_constant_route_propagates_failed_seed_receipt_and_retains_preimages() {
                 source,
                 stage_drift: false,
                 fail_seed_receipt: true,
+                registration_pending: false,
             }),
         );
         let scratch = TestScratch::adopt(std::env::temp_dir().join(format!(
@@ -1425,6 +1434,7 @@ fn first_route_refuses_staged_inventory_drift() {
             source: stage(),
             stage_drift: true,
             fail_seed_receipt: false,
+            registration_pending: false,
         }),
     );
     let options = ConfigApplyOptions::new(
@@ -1775,6 +1785,14 @@ fn sql_2342_distributed_refresh_checks_both_registration_tables_before_and_after
             assert!(!sql.contains(&format!("{op} dbo.{table}")));
         }
     }
+    let pending = plan_with_gate(
+        &mock_registration(source.clone(), true),
+        &options,
+        &NeverGate,
+    )
+    .err()
+    .expect("pending changes must prevent planning");
+    assert!(format!("{pending:#}").contains("unclassified registration relations"));
     let mut edited = source;
     edited
         .staged
