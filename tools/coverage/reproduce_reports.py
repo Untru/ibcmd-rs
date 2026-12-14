@@ -1,0 +1,153 @@
+"""Exercise #1123 probes on an explicit ibcmd-rs executable, without a database."""
+import argparse
+from collections import Counter
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from fixture_paths import fixture_root
+
+sys.path.insert(0, str(fixture_root() / "tools/coverage"))
+import report_trials as trials  # noqa: E402
+
+EDT = "convert src out --source-format edt --target-format xml --source-profile edt-2025.2-xml-2.20 --target-profile xml-2.20"
+BOOT = "cf bootstrap --base-free --platform 8.3.27 src out.cf"
+CONTEXT = "cf bootstrap --platform 8.3.27 --base-source base src out.cfe"
+EXPORT = "cf export input.cfe out --platform 8.3.27"
+
+# Classify the original refusal separately from an unrelated regression.
+# Matching it still returns a failing process status.
+ERROR = {
+    "1065-217": "SQL staging does not support XML dialect 2.17",
+    "1109-80317": "unsupported storage format 80317",
+    "1110-link": "a choice parameter link names Items.Rows.CurrentData.Owner",
+    "1110-input": "<InputField> binds to Rows.RowsNumber",
+    "1111-formatter": "com.e1c.g5.v8.dt.formatter.bsl.prefs: unknown EDT project control file",
+    "1112-search": "[defaultSearchForm",
+    "1112-characteristics": "[characteristics/typeField",
+    "1112-choice": "[choiceParameters",
+    "1116-load": "InformationRegister ProbeSparseHistory has no generated type Record",
+    "1117-input": "<InputField> binds to Rows.RowsParent",
+    "1117-check": "<CheckBoxField> binds to Object.Rows.RowsPosted",
+    "1117-active": "<CheckBoxField> binds to RecordSet.RecordSetActive",
+    "1117-picture": "<PictureField> binds to Object.Rows.RowsImage",
+    "1117-sheet": "embedded spreadsheet has an unknown element namespace",
+    "1117-save": "<Save> names Object.Period",
+    "1117-event": "<HTMLDocumentField> names an event the writer cannot place",
+    "1118-fill": "[fillValue",
+    "1118-predefined": "[predefined/items/content",
+    "1118-value-field": "missing required leaf <valueField>",
+    "1119-duplicate": "ambiguous main-configuration reference UUID",
+    "1120-predefined": "invalid adopted Catalog control predefined",
+    "1120-owned": "controls without a binding on an owned child",
+    "1121-no-base": "EDT adopted CommonModule has no base UUID",
+    "1122-no-purpose": "a main-configuration reference context is only for extensions",
+}
+for number, field in [("1113", "commandInterface"), ("1114", "logo")]:
+    for state in ("Checked", "Extended"):
+        ERROR[f"{number}-{state}"] = f"unsupported ConfigurationExtension state for {field}"
+
+
+def tree_files(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in root.rglob("*") if p.is_file()}
+
+
+def run(binary, label, command, source, *, base=None, previous=None):
+    before = shutil.disk_usage(tempfile.gettempdir()).free
+    if before < 256 * 1024**2:
+        raise RuntimeError("need 256 MiB free for the small probe")
+    with tempfile.TemporaryDirectory(prefix="report-trial-") as tmp:
+        root = Path(tmp).resolve()
+        if isinstance(source, bytes):
+            (root / "input.cfe").write_bytes(source)
+        else:
+            for folder, files in (("src", source), ("base", base or {})):
+                for rel, data in files.items():
+                    dest = root / folder / rel
+                    if not dest.resolve().is_relative_to(root / folder):
+                        raise ValueError(rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+        if previous:
+            (root / "old.cfe").write_bytes(previous)
+        env = dict(os.environ, IBCMD_RS_REPORT_ISSUE="0", PATH="", TMP=tmp, TEMP=tmp, TMPDIR=tmp)
+        result = subprocess.run([binary, *command.split()], cwd=root, env=env,
+                                capture_output=True, timeout=90)
+        log = (result.stdout + result.stderr).decode("utf-8", "replace")
+        output = root / ("out" if command in (EDT, EXPORT) else command.split()[-1])
+        outcome = tree_files(output) if output.is_dir() else (
+            output.read_bytes() if output.is_file() else None)
+        status = "ok" if outcome and result.returncode == 0 else "unexpected"
+        if result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
+            status = "reproduced"
+        if label == "1122-ordinary":
+            rejected = (result.returncode == 2 and not outcome and
+                        "--base-source requires an extension source package" in log)
+            status = "rejected-control" if rejected else "unexpected"
+        size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    if root.exists():
+        raise RuntimeError(f"scratch not removed: {root}")
+    row = dict(case=label, status=status, exit=result.returncode, command=command,
+               removed=str(root), bytes=size, free_before=before, free_after=shutil.disk_usage(root.parent).free)
+    if status == "unexpected":
+        row["detail"] = log[-700:]
+    print(json.dumps(row, ensure_ascii=False), flush=True)
+    return status, outcome if status == "ok" else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if binary.name.lower() not in ("ibcmd-rs", "ibcmd-rs.exe"):
+        parser.error("supply ibcmd-rs")
+    print(json.dumps({"sha256": sha256(binary.read_bytes()).hexdigest()}))
+    counts = Counter()
+
+    def check(*args, **kwargs):
+        status, output = run(binary, *args, **kwargs)
+        counts[status] += 1
+        return output
+
+    for label, source in trials.plain_cases():
+        check(label, EDT, source)
+    edt = {label: check(label, EDT, source) for label, source in trials.extension_cases()}
+    for generate in (trials.form_cases, trials.sources):
+        for label, source in generate():
+            check(label, BOOT, source)
+    for label, base, source in trials.context_cases():
+        check(label, CONTEXT, source, base=base)
+
+    exports = {}
+    for label, blob in trials.containers():
+        tree = check(label, EXPORT, blob)
+        if tree:
+            tree.pop("ConfigDumpInfo.xml", None)
+            exports[label] = tree
+    if not exports.get("control-216") or exports.get("1108-217") != exports.get("control-216"):
+        raise RuntimeError("different source trees for 216 and 217")
+
+    start, added = edt["control-extension"], edt["1116-sparse"]
+    if start and added:
+        register = added["InformationRegisters/ProbeSparseHistory.xml"]
+        if b"GeneratedType" in register:
+            raise RuntimeError("sparse conversion introduced generated types")
+        base = trials.register_base()
+        old = check("control-1116-start", CONTEXT, start, base=base)
+        check("control-1116-new", CONTEXT, added, base=base)
+        if old:
+            check("1116-load", "cf load --base old.cfe --base-source base src out.cfe",
+                  added, base=base, previous=old)
+    print(json.dumps({"summary": counts}))
+    return int(any(key not in ("ok", "rejected-control") for key in counts))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
