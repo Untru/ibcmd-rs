@@ -10,7 +10,8 @@ use ibcmd_restructure::{
     service_cache::{DB_NAMES, DB_NAMES_EXTENSION_PREFIX, MOBILE_VERSIONS, configuration_rows},
 };
 use ibcmd_restructure_engine::restructure::{
-    bootstrap::BootstrapProfile, caches::names_tables::kind_names,
+    bootstrap::BootstrapProfile,
+    caches::{names_tables::kind_names, root::EXCHANGE_PLAN_KIND},
 };
 use uuid::Uuid;
 
@@ -180,7 +181,7 @@ pub(crate) fn registration_work(source: &ConfigurationSnapshot) -> Result<bool> 
     );
     // The existing derived-cache schema owns the metadata-family to
     // DBNames storage-role mapping; don't introduce a second name rule.
-    let registration_role = kind_names("ExchangePlan")
+    let registration_role = kind_names(EXCHANGE_PLAN_KIND)
         .context("missing ExchangePlan storage role")?
         .1;
     let mut work = false;
@@ -217,7 +218,7 @@ fn verified_registration(
         bootstrap::DISTRIBUTED_REGISTER_KIND, caches::facts::ObjectFacts,
     };
 
-    let node_kind = kind_names("ExchangePlan")
+    let node_kind = kind_names(EXCHANGE_PLAN_KIND)
         .context("missing ExchangePlan storage role")?
         .1;
     let mut nodes = BTreeSet::new();
@@ -245,7 +246,7 @@ fn verified_registration(
     let mut declared = false;
     let mut distributed = false;
     for (kind, ids) in root.children {
-        if kind != "ExchangePlan" {
+        if kind != EXCHANGE_PLAN_KIND {
             continue;
         }
         for id in ids {
