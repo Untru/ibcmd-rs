@@ -119,9 +119,50 @@ def run(binary, label, command, source, *, base=None, previous=None):
     return status, outcome if status in ("ok", "unchanged") else None
 
 
+def check_forms(check, build, platform):
+    boot = f"cf bootstrap --base-free --platform {platform} src out.cf"
+    export = f"cf export --platform {platform} input.cf out"
+    for label, source in trials.form_cases(build):
+        blob = check(label, boot, source)
+        if not blob:
+            continue
+        if label in ("control-1110-bound-table", "control-1117-bound-tree"):
+            tree = check(label + "-export", export, blob)
+            if tree:
+                form = ET.fromstring(tree[trials.FORM])
+                fields = form.findall(".//{*}Table/{*}ChildItems/{*}InputField")
+                paths = [(field.get("name"), field.findtext("{*}DataPath")) for field in fields]
+                if paths != [("RowsOwner", "Rows.Owner"), ("RowsOwnerItem", "Rows.Item")]:
+                    raise RuntimeError("field name replaced a declared column")
+        if label in ("control-1110-member", "1110-alias"):
+            tree = check(label + "-export", export, blob)
+            if tree:
+                form = ET.fromstring(tree[trials.FORM])
+                links = form.findall(".//{*}ChoiceParameterLinks/{*}Link/{*}DataPath")
+                if [link.text for link in links] != ["Items.Probe.CurrentData.Owner"]:
+                    raise RuntimeError("choice link did not retain its bound column")
+        if label == "1117-sheet":
+            tree = check("1117-sheet-export", export, blob)
+            if tree:
+                form = ET.fromstring(tree[trials.FORM])
+                line = form.find(".//{*}Settings/{*}line")
+                if (line is None or line.get("width") != "1" or line.get("gap") != "false"
+                        or line.findtext("{*}style") != "Solid"
+                        or form.findtext(".//{*}Settings/{*}format/{*}border") != "0"):
+                    raise RuntimeError("cell border or line style changed")
+        if label == "1117-event":
+            tree = check("1117-event-export", export, blob)
+            if tree:
+                form = ET.fromstring(tree[trials.FORM])
+                events = form.findall(".//{*}HTMLDocumentField/{*}Events/{*}Event")
+                if [(e.get("name"), e.text) for e in events] != [("OnChange", "ProbeChange")]:
+                    raise RuntimeError("lost HTML change handler")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--forms-85", action="store_true", help="only replay forms on 8.5.1.1150")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if binary.name.lower() not in ("ibcmd-rs", "ibcmd-rs.exe"):
@@ -134,6 +175,15 @@ def main():
         counts[status] += 1
         return output
 
+    if args.forms_85:
+        check_forms(check, "8.5.1.1150", "8.5.1")
+    else:
+        check_reports(check)
+    print(json.dumps({"summary": counts}))
+    return int(any(key not in ("ok", "rejected-control", "unchanged") for key in counts))
+
+
+def check_reports(check):
     plain = {label: check(label, EDT, source) for label, source in trials.plain_cases()}
     if plain["1111-formatter"] and plain["1111-formatter"] != plain["control-Catalog"]:
         raise RuntimeError("workspace preferences changed generated metadata")
@@ -186,32 +236,9 @@ def main():
             raise RuntimeError("checked predefined data was incorrectly marked Extended")
     if edt["1120-owned"] and edt["1120-owned"] != edt["control-1120-owned"]:
         raise RuntimeError("owned attribute controls changed the local attribute")
-    for generate in (trials.form_cases, trials.sources):
-        for label, source in generate():
-            blob = check(label, BOOT, source)
-            if label in ("control-1110-member", "1110-alias") and blob:
-                tree = check(label + "-export", "cf export input.cf out", blob)
-                if tree:
-                    form = ET.fromstring(tree[trials.FORM])
-                    links = form.findall(".//{*}ChoiceParameterLinks/{*}Link/{*}DataPath")
-                    if [link.text for link in links] != ["Items.Probe.CurrentData.Owner"]:
-                        raise RuntimeError("choice link did not retain its bound column")
-            if label == "1117-sheet" and blob:
-                tree = check("1117-sheet-export", "cf export input.cf out", blob)
-                if tree:
-                    form = ET.fromstring(tree[trials.FORM])
-                    line = form.find(".//{*}Settings/{*}line")
-                    if (line is None or line.get("width") != "1" or line.get("gap") != "false"
-                            or line.findtext("{*}style") != "Solid"
-                            or form.findtext(".//{*}Settings/{*}format/{*}border") != "0"):
-                        raise RuntimeError("cell border or line style changed")
-            if label == "1117-event" and blob:
-                tree = check("1117-event-export", "cf export input.cf out", blob)
-                if tree:
-                    form = ET.fromstring(tree[trials.FORM])
-                    events = form.findall(".//{*}HTMLDocumentField/{*}Events/{*}Event")
-                    if [(e.get("name"), e.text) for e in events] != [("OnChange", "ProbeChange")]:
-                        raise RuntimeError("lost HTML change handler")
+    check_forms(check, "8.3.27.2214", "8.3.27")
+    for label, source in trials.sources():
+        check(label, BOOT, source)
     for label, base, source in trials.context_cases():
         built = check(label, CONTEXT, source, base=base)
         if label == "1122-no-purpose" and built:
@@ -260,8 +287,6 @@ def main():
                         path = "InformationRegisters/ProbeSparseHistory.xml"
                         if initial[path] != final[path] or b"GeneratedType" not in final[path]:
                             raise RuntimeError("adopted register changed or lost its type IDs")
-    print(json.dumps({"summary": counts}))
-    return int(any(key not in ("ok", "rejected-control", "unchanged") for key in counts))
 
 
 if __name__ == "__main__":
