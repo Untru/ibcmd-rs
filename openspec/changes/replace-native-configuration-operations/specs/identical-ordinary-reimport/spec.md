@@ -94,6 +94,10 @@ register and both registration relations are absent. Service refresh SHALL
 require the same strict version map and inventory checks as a distributed
 refresh and SHALL NOT create registration tables.
 
+#### Scenario: Registration inventory contradicts exchange plan descriptors
+- **WHEN** a service-only refresh encounters missing or unrelated node identities or a distributed flag inconsistent with the registration inventory
+- **THEN** reject the refresh before rendering SQL, even when both physical registration tables are absent
+
 #### Scenario: Refresh service rows without distributed registration
 - **WHEN** an ordinary exchange plan is present and only the three service identities and generation change
 - **THEN** verify absence of both relations before planning and on both sides of the held publication

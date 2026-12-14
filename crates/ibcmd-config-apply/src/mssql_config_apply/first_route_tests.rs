@@ -1776,15 +1776,8 @@ fn sql_2342_ordinary_node_refresh_proves_both_registration_relations_absent() {
     );
 }
 
-fn check_node_refresh(platform: MssqlNativePlatformProfile, modern: bool, distributed: bool) {
+fn node_refresh_source(modern: bool, distributed: bool) -> ConfigurationSnapshot {
     use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
-    let mut options = ConfigApplyOptions::new(
-        "synthetic",
-        platform,
-        |_, _| bail!("unused adoption reader"),
-        &UnusedActivation,
-    );
-    options.dry_run = true;
     let plan_name = if distributed {
         "CovDistributedInfoBase_true"
     } else {
@@ -1806,7 +1799,75 @@ fn check_node_refresh(platform: MssqlNativePlatformProfile, modern: bool, distri
         modern,
     )
     .unwrap();
-    let source = service_refresh(publication.output().clone());
+    service_refresh(publication.output().clone())
+}
+
+#[test]
+fn sql_1529_node_refresh_rejects_a_missing_or_foreign_registration_identity() {
+    use ibcmd_restructure::{names::DbNames, service_cache::DB_NAMES};
+    use ibcmd_restructure_engine::restructure::bootstrap::DISTRIBUTED_REGISTER_KIND;
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    for damage in [
+        "missing-register",
+        "orphan-register",
+        "missing-node",
+        "foreign-node",
+    ] {
+        let mut source = node_refresh_source(true, damage != "orphan-register");
+        let row = source
+            .params
+            .iter_mut()
+            .find(|r| r.name.eq_ignore_ascii_case(DB_NAMES))
+            .unwrap();
+        let mut names = DbNames::parse_row(&row.bytes).unwrap();
+        match damage {
+            "missing-register" => names
+                .entries
+                .retain(|entry| entry.kind != DISTRIBUTED_REGISTER_KIND),
+            "orphan-register" => {
+                let n = names.max + 1;
+                names
+                    .append(&uuid::Uuid::nil().to_string(), DISTRIBUTED_REGISTER_KIND, n)
+                    .unwrap();
+            }
+            "missing-node" => names.entries.retain(|entry| entry.kind != "Node"),
+            "foreign-node" => {
+                names
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.kind == "Node")
+                    .unwrap()
+                    .uuid = uuid::Uuid::new_v4().to_string();
+            }
+            _ => unreachable!(),
+        }
+        row.bytes = names.to_row().unwrap();
+        row.data_size = row.bytes.len() as u64;
+        let failure = plan_with_gate(&mock(source), &options, &NeverGate)
+            .err()
+            .expect(damage);
+        assert!(
+            format!("{failure:#}").contains("exchange plan registration"),
+            "{damage}: {failure:#}"
+        );
+    }
+}
+
+fn check_node_refresh(platform: MssqlNativePlatformProfile, modern: bool, distributed: bool) {
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        platform,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let source = node_refresh_source(modern, distributed);
     assert!(crate::portable::registration_work(&source).unwrap());
     let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
     let sql = plan.script.as_deref().unwrap();

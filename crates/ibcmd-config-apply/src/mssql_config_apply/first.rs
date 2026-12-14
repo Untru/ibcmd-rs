@@ -314,8 +314,7 @@ fn plan_portable(
         }
         Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
             let has_nodes = portable::registration_work(&source)?;
-            if has_nodes
-                && mode == Mode::ExistingModule
+            if mode == Mode::ExistingModule
                 && options
                     .platform_profile
                     .require_service_refresh_supported()

@@ -204,43 +204,96 @@ pub(crate) enum ServiceRegistration {
     Distributed,
 }
 
+/// A missing registration table is not evidence of an ordinary plan.
+/// Cross-check the active descriptors with the allocation book before
+/// choosing a physical guard, including when the book has lost all nodes.
+fn verified_registration(
+    active: &Rows<'_>,
+    names: &DbNames,
+) -> Result<Option<ServiceRegistration>> {
+    use ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts;
+    use ibcmd_restructure::{brace::parse_row_strict, configuration_service::parse_root_plain};
+    use ibcmd_restructure_engine::restructure::{
+        bootstrap::DISTRIBUTED_REGISTER_KIND, caches::facts::ObjectFacts,
+    };
+
+    let node_kind = kind_names("ExchangePlan")
+        .context("missing ExchangePlan storage role")?
+        .1;
+    let mut nodes = BTreeSet::new();
+    let mut registered = false;
+    for entry in &names.entries {
+        if entry.kind.eq_ignore_ascii_case(node_kind) {
+            let id = Uuid::parse_str(&entry.uuid)?;
+            ensure!(
+                !id.is_nil() && entry.number > 0 && nodes.insert(id),
+                "invalid node allocation"
+            );
+        } else if entry.kind.eq_ignore_ascii_case(DISTRIBUTED_REGISTER_KIND) {
+            ensure!(
+                !registered && entry.number > 0 && Uuid::parse_str(&entry.uuid)?.is_nil(),
+                "invalid distributed register allocation"
+            );
+            registered = true;
+        }
+    }
+
+    let bytes = |name: &str| active.plain(name)?.context("missing active metadata");
+    let owner = parse_root_plain(&bytes(configuration_rows::ROOT)?)?.configuration_uuid;
+    let root = configuration_service_facts(&parse_row_strict(&bytes(&owner)?)?)?;
+    ensure!(root.uuid == owner, "configuration identity mismatch");
+    let mut declared = false;
+    let mut distributed = false;
+    for (kind, ids) in root.children {
+        if kind != "ExchangePlan" {
+            continue;
+        }
+        for id in ids {
+            ensure!(
+                nodes.remove(&Uuid::parse_str(&id)?),
+                "missing or repeated node"
+            );
+            let object = ObjectFacts::parse(&kind, &parse_row_strict(&bytes(&id)?)?)?;
+            ensure!(object.uuid == id, "exchange plan identity mismatch");
+            declared = true;
+            match object.number("DistributedInfoBase")? {
+                0 => {}
+                1 => distributed = true,
+                _ => anyhow::bail!("invalid distributed flag"),
+            }
+        }
+    }
+    ensure!(
+        nodes.is_empty() && registered == distributed,
+        "registration inventory mismatch"
+    );
+    Ok(declared.then_some(if distributed {
+        ServiceRegistration::Distributed
+    } else {
+        ServiceRegistration::Ordinary
+    }))
+}
+
 /// Renewing service stamps cannot create changes for an exchange plan.
 /// Only a validated service map and one unambiguous main book can select
 /// the physical registration proof the SQL adapter must hold.
 pub(crate) fn service_registration(
     source: &ConfigurationSnapshot,
 ) -> Result<Option<ServiceRegistration>> {
-    use ibcmd_restructure_engine::restructure::bootstrap::DISTRIBUTED_REGISTER_KIND;
-    let params = Rows::new(&source.params)?;
-    if params
-        .names()
-        .any(|name| name.starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase()))
-    {
+    let active = Rows::new(&source.active)?;
+    if !super::check::exact_service_refresh(&active, &Rows::new(&source.staged)?)? {
         return Ok(None);
     }
+    let params = Rows::new(&source.params)?;
+    ensure!(
+        !params
+            .names()
+            .any(|name| name.starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase())),
+        "extension books are outside the exchange plan registration proof"
+    );
     let packed = params.stored(DB_NAMES).context("main DBNames missing")?;
     let names = DbNames::parse_strict(&inflate_complete_row(&packed)?)?;
-    let mut registers = names
-        .entries
-        .iter()
-        .filter(|e| e.kind.eq_ignore_ascii_case(DISTRIBUTED_REGISTER_KIND));
-    let registration = match registers.next() {
-        None => ServiceRegistration::Ordinary,
-        Some(register) => {
-            if registers.next().is_some()
-                || !Uuid::parse_str(&register.uuid)?.is_nil()
-                || register.number == 0
-            {
-                return Ok(None);
-            }
-            ServiceRegistration::Distributed
-        }
-    };
-    let exact = super::check::exact_service_refresh(
-        &Rows::new(&source.active)?,
-        &Rows::new(&source.staged)?,
-    )?;
-    Ok(exact.then_some(registration))
+    verified_registration(&active, &names).context("cannot verify exchange plan registration")
 }
 
 /// File and PostgreSQL can restage the exact same active generation.
