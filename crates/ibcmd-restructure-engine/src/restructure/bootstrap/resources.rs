@@ -336,7 +336,7 @@ mod tests {
             r#"{}<CommonTemplate uuid="00000000-0000-0000-0000-000000000022"><Properties><Name>Drawing</Name><Synonym/><Comment/><TemplateType>GraphicalSchema</TemplateType></Properties></CommonTemplate></MetaDataObject>"#,
             language.split_once("<Language ").unwrap().0
         );
-        let validate = |configuration: &str, omit_language: bool| {
+        let validate = |configuration: &str, omit_language: bool, duplicate: bool| {
             let files = [
                 ("Configuration.xml", configuration),
                 ("Languages/English.xml", &language),
@@ -364,14 +364,37 @@ mod tests {
             }
             let retained = RetainedTemplates::new(Platform83, 80327).unwrap();
             assert_eq!(retained.layout, GraphicalLayout::Legacy);
-            retained.bind_reimport_root(&root.unwrap(), &descriptors)
+            let mut root = root.unwrap();
+            if duplicate {
+                use ibcmd_restructure::brace::Brace;
+                fn repeat_drawing(node: &mut Brace) -> bool {
+                    let Brace::List(values) = node else {
+                        return false;
+                    };
+                    if let [_, count, child] = values.as_mut_slice()
+                        && child.as_atom() == Some("00000000-0000-0000-0000-000000000022")
+                    {
+                        *count = Brace::num(2);
+                        let repeated = child.clone();
+                        values.push(repeated);
+                        return true;
+                    }
+                    values.iter_mut().any(repeat_drawing)
+                }
+                assert!(repeat_drawing(&mut root));
+            }
+            retained.bind_reimport_root(&root, &descriptors)
         };
-        let verified = validate(&configuration, false).unwrap();
+        let verified = validate(&configuration, false, false).unwrap();
         assert_eq!(verified.context.version, "2.20");
         assert_eq!(verified.layout, GraphicalLayout::Through85);
-        assert!(validate(&configuration, true).is_err());
+        assert!(validate(&configuration, true, false).is_err());
+        let invalid = validate(&configuration, false, true)
+            .err()
+            .expect("duplicate Drawing");
+        assert!(format!("{invalid:#}").contains("duplicate retained metadata identity"));
         let caption = configuration.replace("<Caption/>", "<Caption><v8:item><v8:lang>en</v8:lang><v8:content>Caption</v8:content></v8:item></Caption>");
-        assert!(validate(&caption, false).is_err());
+        assert!(validate(&caption, false, false).is_err());
     }
 
     #[test]

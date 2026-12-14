@@ -188,8 +188,19 @@ impl RetainedTemplates {
         self.context
             .names
             .add(&object_names("Configuration", root)?);
+        let mut identities = BTreeSet::from([
+            wire_uuid(&facts.uuid)?,
+            wire_uuid(&facts.module_group_uuid)?,
+        ]);
+        for section in configuration_section_ids(root)? {
+            identities.insert(wire_uuid(&section)?);
+        }
         for (kind, ids) in &facts.children {
             for id in ids {
+                ensure!(
+                    identities.insert(wire_uuid(id)?),
+                    "duplicate retained metadata identity"
+                );
                 let descriptor = descriptors.get(id).context("missing retained descriptor")?;
                 let names = object_names(kind, &parse_row_strict(descriptor)?)?;
                 ensure!(names.uuid == *id, "retained descriptor identity differs");
