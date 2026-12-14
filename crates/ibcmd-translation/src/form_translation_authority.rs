@@ -189,7 +189,7 @@ fn form_location(source: &str) -> Option<(&str, bool)> {
     )
 }
 
-fn requires_matching_caption_plans(key: &str) -> bool {
+fn is_title(key: &str) -> bool {
     key == ROOT_TITLE || (key.starts_with("Item.") && key.ends_with(".Title"))
 }
 
@@ -200,7 +200,7 @@ fn is_choice_caption(key: &str) -> bool {
 fn eligible(entry: &PreviewEntry) -> bool {
     entry.location.key.as_deref().is_some_and(|key| {
         is_choice_caption(key)
-            || requires_matching_caption_plans(key)
+            || is_title(key)
             || key.strip_prefix("Item.").is_some_and(|key| {
                 key.rsplit_once('.').is_some_and(|(_, property)| {
                     matches!(property, "ToolTip" | "Format" | "InputHint" | "EditFormat")
@@ -225,23 +225,13 @@ fn planned_captions(entries: &[PreviewEntry]) -> PlannedCaptions<'_> {
         ) else {
             continue;
         };
-        let value = if is_choice_caption(key) {
-            match entry.status {
-                PreviewStatus::Translated | PreviewStatus::Unchanged
-                    if !entry.dictionary.is_empty() =>
-                {
-                    entry.value.as_deref()
-                }
-                _ => None,
-            }
-        } else if requires_matching_caption_plans(key) {
-            match entry.status {
-                PreviewStatus::Translated => entry.value.as_deref(),
-                PreviewStatus::Cleared => None,
-                _ => continue,
-            }
-        } else {
+        if !eligible(entry) || key.ends_with(".ToolTip") {
             continue;
+        }
+        let value = match entry.status {
+            PreviewStatus::Translated => entry.value.as_deref(),
+            PreviewStatus::Cleared => None,
+            _ => continue,
         };
         result
             .entry(&entry.location.source_path)
@@ -355,13 +345,11 @@ struct Choice {
     key: Option<String>,
     typed_payload: XmlElement,
     captions: Localized,
-    enum_reference: bool,
 }
 
 struct ChoiceList {
     id: u32,
     field_kind: String,
-    radio_path: Option<Vec<ItemIdentity>>,
     choices: Vec<Choice>,
 }
 
@@ -401,14 +389,10 @@ fn property_authority(
         if let (Some(saved), Some(main)) = (saved.simple.get(&key), main.simple.get(&key))
             && !active.values.is_empty()
             && (active.values == saved.values
-                || stale_source_property(&key, &active, saved, main, source_language))
+                || stale_tooltip(&key, &active, saved, main, source_language))
             && active.formatted == saved.formatted
             && active.formatted == main.formatted
             && same_source(&active.values, &main.values, source_language)
-            // FormObjectCounterpartComparer ignores TooltipContainer.toolTip
-            // when detecting changes. Raw authored overrides still belong to the extension.
-            && (!requires_matching_caption_plans(&key)
-                || same_planned_caption(&active.values, active_edits, saved_edits, &key))
         {
             let same_saved_path = active.path == saved.path;
             let update_saved = same_saved_path
@@ -416,7 +400,15 @@ fn property_authority(
                 && input_field_in_added_main_groups(&active.path, &main.path);
             // EDT locates inherited captions by form-wide model identity,
             // even if the control's containers have moved between forms.
-            let title = requires_matching_caption_plans(&key);
+            // FormObjectCounterpartComparer excludes direct tooltips. For other
+            // properties compare the translated maps before inheriting from main.
+            if !update_saved
+                && !key.ends_with(".ToolTip")
+                && !same_planned_caption(&active.values, active_edits, saved_edits, &key)
+            {
+                continue;
+            }
+            let title = is_title(&key);
             let moved_caption = (title || key.ends_with(".ToolTip"))
                 && caption_counterparts(&active.path, &saved.path, &main.path, title);
             if (same_saved_path && active.path == main.path) || update_saved || moved_caption {
@@ -435,14 +427,6 @@ fn property_authority(
             continue;
         };
         let choices = active.choices.iter().zip(&saved.choices).zip(&main.choices);
-        let refresh_stale_caption = stale_enum_choice_caption(
-            &active,
-            saved,
-            main,
-            source_language,
-            active_edits,
-            saved_edits,
-        );
         if active.id != saved.id
             || active.id != main.id
             || active.field_kind != saved.field_kind
@@ -452,7 +436,10 @@ fn property_authority(
             || !choices.clone().all(|((active, saved), main)| {
                 source_elements_equal(&active.typed_payload, &saved.typed_payload)
                     && source_elements_equal(&active.typed_payload, &main.typed_payload)
-                    && (active.captions == saved.captions || refresh_stale_caption)
+                    && active.captions == saved.captions
+                    && active.key.as_deref().is_none_or(|key| {
+                        same_planned_caption(&active.captions, active_edits, saved_edits, key)
+                    })
                     && same_source(&active.captions, &main.captions, source_language)
             })
         {
@@ -495,7 +482,7 @@ fn caption_counterparts(
                 && parents == old_parents))
 }
 
-fn stale_source_property(
+fn stale_tooltip(
     key: &str,
     active: &SimpleProperty,
     saved: &SimpleProperty,
@@ -505,73 +492,9 @@ fn stale_source_property(
     if active.path != saved.path || active.path != main.path || active.values.len() != 1 {
         return false;
     }
-    let source_only = saved.values.len() == 1 && saved.values.contains_key(source_language);
-    let kind = active.path.last().and_then(|item| item.kind.as_deref());
-    match (key.rsplit_once('.').map(|(_, field)| field), kind) {
-        // FormObjectCounterpartComparer excludes direct ToolTip. The two
-        // typed ExtInfo maps are synchronized as contained references.
-        (Some("ToolTip"), _) => saved.values.is_empty() || source_only,
-        (Some("InputHint"), Some("InputField")) => source_only,
-        (Some("Format"), Some("LabelField")) => saved.values.is_empty(),
-        _ => false,
-    }
-}
-
-/// When only the saved source caption of a single radio choice is stale, the
-/// owning radio field can supply the current translations for the same enum.
-fn stale_enum_choice_caption(
-    active: &ChoiceList,
-    saved: &ChoiceList,
-    main: &ChoiceList,
-    source_language: &str,
-    active_edits: Option<&CaptionEdits<'_>>,
-    saved_edits: Option<&CaptionEdits<'_>>,
-) -> bool {
-    let ([active_choice], [saved_choice], [main_choice]) = (
-        active.choices.as_slice(),
-        saved.choices.as_slice(),
-        main.choices.as_slice(),
-    ) else {
-        return false;
-    };
-    let Some(key) = active_choice.key.as_deref() else {
-        return false;
-    };
-    if active.radio_path.is_none()
-        || active.radio_path != saved.radio_path
-        || active.radio_path != main.radio_path
-        || ![active_choice, saved_choice, main_choice]
-            .iter()
-            .all(|choice| choice.enum_reference)
-        || active_choice.captions.len() != 1
-        || saved_choice.captions.len() != 1
-        || !saved_choice
-            .captions
-            .get(source_language)
-            .is_some_and(|source| {
-                !source.trim().is_empty()
-                    && active_choice.captions.get(source_language) != Some(source)
-            })
-    {
-        return false;
-    }
-    let Some((active, saved)) = active_edits
-        .and_then(|edits| edits.get(key))
-        .zip(saved_edits.and_then(|edits| edits.get(key)))
-    else {
-        return false;
-    };
-    let active_targets = active
-        .iter()
-        .filter(|(language, _)| !language.eq_ignore_ascii_case(source_language));
-    let saved_targets = saved
-        .iter()
-        .filter(|(language, _)| !language.eq_ignore_ascii_case(source_language));
-    active_targets.clone().next().is_some()
-        && active_targets
-            .clone()
-            .all(|(_, value)| value.is_some_and(|value| !value.trim().is_empty()))
-        && active_targets.eq(saved_targets)
+    key.ends_with(".ToolTip")
+        && (saved.values.is_empty()
+            || saved.values.len() == 1 && saved.values.contains_key(source_language))
 }
 
 /// EDT matches a form item by model class and name across the whole form.
@@ -722,7 +645,7 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
         };
         *occurrences.entry(name.clone()).or_default() += 1;
         if scope.has_type(item, FORM_NS, "FormField")
-            && let Some(list) = choice_list(item, &scope, &keys, path.as_deref())
+            && let Some(list) = choice_list(item, &scope, &keys)
         {
             found.choices.insert(name, list);
         }
@@ -962,19 +885,11 @@ fn choice_list(
     item: &XmlElement,
     scope: &NamespaceScope<'_>,
     keys: &BTreeMap<*const XmlElement, String>,
-    path: Option<&[ItemIdentity]>,
 ) -> Option<ChoiceList> {
     let ext_info = one_child(item, "extInfo")?;
     let scope = scope.with_element(ext_info);
     let id = text(item, "id")??.parse().ok().filter(|id| *id > 0)?;
     let field_kind = text(item, "type")??;
-    let radio_path = path
-        .filter(|_| {
-            field_kind == "RadioButtonField"
-                && scope.matches(ext_info, None)
-                && scope.has_type(ext_info, FORM_NS, "RadioButtonsFieldExtInfo")
-        })
-        .map(<[ItemIdentity]>::to_vec);
     let choices = children(ext_info)
         .filter(|child| child.name().local() == "choiceList")
         .map(|choice| read_choice(choice, &scope.with_element(choice), keys))
@@ -982,7 +897,6 @@ fn choice_list(
     (!choices.is_empty()).then_some(ChoiceList {
         id,
         field_kind,
-        radio_path,
         choices,
     })
 }
@@ -1013,17 +927,8 @@ fn read_choice(
     {
         return None;
     }
-    let inner = plain_choice_value_child(value, &value_scope);
-    // The EDT ValueWriter uses the same typed empty xs:string for these two
-    // encodings. Canonicalize only the comparison copy, keeping source XML as is.
-    let explicit_empty_string =
-        value_kind == "StringValue" && inner.is_some_and(|inner| inner.children().is_empty());
-    let enum_reference = value_kind == "ReferenceValue"
-        && inner.is_some_and(|inner| {
-            matches!(inner.children(), [XmlNode::Text(text)] if enum_reference_literal(text.value()))
-        })
-        && choice.attributes().is_empty()
-        && children(choice).all(|child| matches!(child.name().raw(), "presentation" | "value"));
+    // An absent string payload and an explicit empty value compare differently
+    // in the EDT model, even when they serialize to the same platform value.
     let mut captions = Localized::new();
     let mut typed = Vec::new();
     for node in choice.children() {
@@ -1031,10 +936,6 @@ fn read_choice(
             && pair.name().local() == "presentation"
         {
             insert_pair(&mut captions, pair, scope)?;
-        } else if explicit_empty_string
-            && matches!(node, XmlNode::Element(element) if std::ptr::eq(element, value))
-        {
-            typed.push(XmlNode::Element(value.with_children(Vec::new())));
         } else {
             typed.push(node.clone());
         }
@@ -1047,38 +948,7 @@ fn read_choice(
         key,
         typed_payload: choice.with_children(typed),
         captions,
-        enum_reference,
     })
-}
-
-fn plain_choice_value_child<'a>(
-    value: &'a XmlElement,
-    scope: &NamespaceScope<'_>,
-) -> Option<&'a XmlElement> {
-    let inner = one_child(value, "value")?;
-    (value.attributes().len() == 1
-        && inner.attributes().is_empty()
-        && scope.matches(inner, None)
-        && value.children().iter().all(|node| match node {
-            XmlNode::Element(element) => std::ptr::eq(element, inner),
-            XmlNode::Text(text) => text.value().trim().is_empty(),
-            _ => false,
-        }))
-    .then_some(inner)
-}
-
-fn enum_reference_literal(reference: &str) -> bool {
-    reference
-        .strip_prefix("Enum.")
-        .and_then(|reference| reference.split_once(".EnumValue."))
-        .is_some_and(|(name, value)| {
-            !name.is_empty()
-                && !value.is_empty()
-                && [name, value].into_iter().all(|part| {
-                    part.chars()
-                        .all(|character| character.is_alphanumeric() || character == '_')
-                })
-        })
 }
 
 #[cfg(test)]
@@ -1134,6 +1004,13 @@ mod tests {
     }
 
     fn translate(active: &str, saved: &str, localized_main: &str, main_id: &str) -> SourceTree {
+        let entries = concat!(
+            "Item.DeliveryMethod.ChoiceList.0.Presentation=Extension pickup\n",
+            "Item.DeliveryMethod.ChoiceList.1.Presentation=Extension delivery\n",
+            "Item.Amount.Format=NZ=Local\n",
+            "Item.Amount.InputHint=Extension hint\n",
+            "Item.Enabled.EditFormat=BF=Local; BT=Local\n",
+        );
         translate_with(
             active,
             saved,
@@ -1142,21 +1019,12 @@ mod tests {
             &["ro"],
             &BTreeMap::from([
                 (
-                    "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
-                    concat!(
-                        "Item.DeliveryMethod.ChoiceList.0.Presentation=Extension pickup\n",
-                        "Item.DeliveryMethod.ChoiceList.1.Presentation=Extension delivery\n",
-                        "Item.Amount.Format=NZ=Local\n",
-                        "Item.Amount.InputHint=Extension hint\n",
-                        "Item.Enabled.EditFormat=BF=Local; BT=Local\n",
-                    )
-                    .as_bytes()
-                    .to_vec(),
+                    PATH.replace("Form.form", "Form_ro.lstr"),
+                    entries.as_bytes().to_vec(),
                 ),
                 (
-                    "src/Documents/TransferOrder/Forms/DocumentForm/BaseForm/Form_ro.lstr".into(),
-                    b"Item.DeliveryMethod.ChoiceList.0.Presentation=Saved dictionary pickup\n"
-                        .to_vec(),
+                    SNAPSHOT.replace("Form.form", "Form_ro.lstr"),
+                    entries.as_bytes().to_vec(),
                 ),
             ]),
         )
@@ -1642,7 +1510,7 @@ mod tests {
         let saved = form_properties(saved.root()).unwrap();
         assert_eq!(
             saved.choices["DeliveryMethod"].choices[0].captions["ro"],
-            "Saved dictionary pickup"
+            "Extension pickup"
         );
     }
 
@@ -1659,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_undefined_from_the_equivalent_spellings_of_empty_string_choices() {
+    fn compares_undefined_omitted_and_explicit_empty_string_choices_separately() {
         let build = |first_value: &str, localized: bool| {
             let first = pair("en", "All");
             let second = pair("en", "Ready");
@@ -1689,7 +1557,8 @@ mod tests {
         let spaces = r#"<value xsi:type="core:StringValue"><value> </value></value>"#;
         let marked = r#"<value xsi:type="core:StringValue"><value xml:space="preserve"/></value>"#;
         for (active, saved, main, inherited) in [
-            (empty, explicit, empty, true),
+            (empty, empty, empty, true),
+            (empty, explicit, empty, false),
             (undefined, undefined, undefined, true),
             (undefined, empty, undefined, false),
             (empty, spaces, empty, false),
@@ -1735,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_a_stale_source_caption_only_for_the_same_single_enum_choice_and_matching_plans() {
+    fn inherits_the_same_enum_choice_only_with_unchanged_source_and_matching_plans() {
         let build = |source: &str, extra: &str, reference: &str| {
             let value = format!(
                 r#"<value xsi:type="core:ReferenceValue"><value>{reference}</value></value>"#
@@ -1790,7 +1659,9 @@ mod tests {
             ])
         };
         for (active, saved, saved_ru, expected) in [
-            (&raw, &saved, "Extension RU", "Main pickup"),
+            (&raw, &raw, "Extension RU", "Main pickup"),
+            (&raw, &saved, "Extension RU", "Extension pickup"),
+            (&raw, &raw, "Different saved RU", "Extension pickup"),
             (&raw, &saved, "Different saved RU", "Extension pickup"),
             (&authored, &saved, "Extension RU", "Extension pickup"),
             (&raw, &changed, "Extension RU", "Extension pickup"),
@@ -1910,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn inherits_typed_current_values_from_an_empty_label_format_and_stale_input_hint() {
+    fn preserves_extension_values_for_an_empty_saved_label_format_and_stale_input_hint() {
         let captions = |name: &str, en: &str, translated: Option<(&str, &str)>| {
             let mut result = format!("<{name}><key>en</key><value>{en}</value></{name}>");
             if let Some((language, value)) = translated {
@@ -1952,7 +1823,7 @@ mod tests {
         let different_fields = saved
             .replace("<id>11</id>", "<id>15</id>")
             .replace("<id>12</id>", "<id>16</id>");
-        let sources = BTreeMap::from([
+        let mut sources: BTreeMap<String, Vec<u8>> = BTreeMap::from([
             (
                 "src/Documents/TransferOrder/Forms/DocumentForm/Form_ru.lstr".into(),
                 format!("Item.Amount.Format={current_format}\n").into_bytes(),
@@ -1962,8 +1833,12 @@ mod tests {
                 b"Item.Employee.InputHint=Position\n".to_vec(),
             ),
         ]);
+        for (path, bytes) in sources.clone() {
+            sources.insert(path.replace("/Form_", "/BaseForm/Form_"), bytes);
+        }
         for (active, saved, expected_format, expected_hint) in [
-            (&active, &saved, base_format, "Funcție"),
+            (&active, &active, base_format, "Funcție"),
+            (&active, &saved, current_format, "Position"),
             (&authored, &saved, current_format, "Position"),
             (&active, &changed_snapshot, current_format, "Position"),
             (&active, &different_fields, current_format, "Position"),
@@ -2100,5 +1975,62 @@ mod tests {
             props.simple["Item.Enabled.EditFormat"].values["ro"],
             "BF=Nu; BT=Da"
         );
+    }
+
+    #[test]
+    fn adopted_input_hint_compares_both_edited_locale_maps() {
+        let raw = simple_form(None);
+        let main = simple_form(Some(("NZ=Principal", "Main hint", "BF=Nu; BT=Da")));
+        let key = "Item.Amount.InputHint";
+        for (active, expected) in [
+            ("Extension hint", "Extension hint"),
+            ("Saved hint", "Main hint"),
+            ("Enter amount", "Main hint"),
+        ] {
+            let sources = BTreeMap::from([
+                (
+                    PATH.replace("Form.form", "Form_ro.lstr"),
+                    format!("{key}={active}\n").into_bytes(),
+                ),
+                (
+                    SNAPSHOT.replace("Form.form", "Form_ro.lstr"),
+                    format!("{key}=Saved hint\n").into_bytes(),
+                ),
+            ]);
+            let tree = translate_with(&raw, &raw, &main, MAIN, &["ro"], &sources);
+            let document = read(&tree, PATH).unwrap();
+            let props = form_properties(document.root()).unwrap();
+            assert_eq!(props.simple[key].values["ro"], expected);
+        }
+    }
+
+    #[test]
+    fn a_changed_choice_translation_keeps_the_whole_extension_list() {
+        let first = pair("en", "Pickup");
+        let second = pair("en", "Delivery");
+        let raw = form(&first, &second);
+        let main = form(
+            &format!("{first}{}", pair("ro", "Main pickup")),
+            &format!("{second}{}", pair("ro", "Main delivery")),
+        );
+        let dictionary = |first| {
+            format!("Item.DeliveryMethod.ChoiceList.0.Presentation={first}\nItem.DeliveryMethod.ChoiceList.1.Presentation=Shared delivery\n").into_bytes()
+        };
+        let sources = BTreeMap::from([
+            (
+                PATH.replace("Form.form", "Form_ro.lstr"),
+                dictionary("Extension pickup"),
+            ),
+            (
+                SNAPSHOT.replace("Form.form", "Form_ro.lstr"),
+                dictionary("Saved pickup"),
+            ),
+        ]);
+        let tree = translate_with(&raw, &raw, &main, MAIN, &["ro"], &sources);
+        let document = read(&tree, PATH).unwrap();
+        let props = form_properties(document.root()).unwrap();
+        let choices = &props.choices["DeliveryMethod"].choices;
+        assert_eq!(choices[0].captions["ro"], "Extension pickup");
+        assert_eq!(choices[1].captions["ro"], "Shared delivery");
     }
 }

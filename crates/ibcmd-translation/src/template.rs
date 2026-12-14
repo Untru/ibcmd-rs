@@ -1,7 +1,9 @@
-use crate::inventory::{NamespaceScope, children, leaf_text};
+use crate::inventory::{DESIGNER_DATA_CORE, NamespaceScope, children, leaf_text};
 use ibcmd_xml::XmlElement;
 
 pub(crate) const MXL_NAMESPACE: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
+const DCS_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
+const DCS_AREA_NAMESPACE: &str = "http://v8.1c.ru/8.1/data-composition-system/area-template";
 const DCS_NAMESPACE: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const DCS_SETTINGS_NAMESPACE: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
 
@@ -34,6 +36,7 @@ pub(crate) struct TemplateFields<'a> {
 pub(crate) struct TemplateElement<'a> {
     pub element: &'a XmlElement,
     pub scope: NamespaceScope<'a>,
+    pub is_format: bool,
 }
 
 impl<'a> TemplateElement<'a> {
@@ -43,6 +46,7 @@ impl<'a> TemplateElement<'a> {
             .map(|element| Self {
                 element,
                 scope: self.scope.with_element(element),
+                is_format: false,
             })
     }
 
@@ -57,6 +61,7 @@ pub(crate) fn fields(root: &XmlElement) -> Result<TemplateFields<'_>, TemplatePr
     let parsed = TemplateElement {
         element: root,
         scope: scope.with_element(root),
+        is_format: false,
     };
     let (spreadsheet, fields) = match root.name().local() {
         "document" if scope.matches(root, Some(MXL_NAMESPACE)) => {
@@ -64,7 +69,7 @@ pub(crate) fn fields(root: &XmlElement) -> Result<TemplateFields<'_>, TemplatePr
             (Some(parsed), fields)
         }
         "DataCompositionSchema" if scope.matches(root, Some(DCS_NAMESPACE)) => {
-            (None, composition_fields(&parsed)?)
+            (None, composition_fields(parsed)?)
         }
         _ => {
             return Err(TemplateProblem::Unsupported(
@@ -148,9 +153,14 @@ fn spreadsheet_fields<'a>(
         .enumerate()
     {
         // The format table is one-based. Language Tool uses the same context
-        // key for displaying and editing a value with this format.
-        for name in ["format", "editFormat"] {
-            if let Some(value) = localized_value(&format, MXL_NAMESPACE, name) {
+        // key for display format, edit format and mask. An explicitly empty
+        // format is addressable even without an inline language entry.
+        let slots = ["format", "editFormat", "mask"].map(|name| format.child(MXL_NAMESPACE, name));
+        // Empty siblings must not receive the display format's source fallback.
+        let populated = |slot: &TemplateElement<'_>| children(slot.element).next().is_some();
+        let has_content = slots.iter().flatten().any(populated);
+        for value in slots.into_iter().flatten() {
+            if !has_content || populated(&value) {
                 fields.push((format!("Formats.{}.Content", index + 1), value));
             }
         }
@@ -171,44 +181,173 @@ fn index(element: &TemplateElement<'_>, tag: &str) -> Result<Option<usize>, Stri
 }
 
 fn composition_fields<'a>(
-    root: &TemplateElement<'a>,
+    root: TemplateElement<'a>,
 ) -> Result<Vec<(String, TemplateElement<'a>)>, TemplateProblem> {
     let mut fields = Vec::new();
-    for element in root.children(DCS_NAMESPACE) {
-        match element.element.name().local() {
-            "dataSet" => composition_dataset_fields(element, &mut fields)?,
-            "parameter" => {
-                if let Some((name, title)) =
-                    named_property(&element, DCS_NAMESPACE, "name", "title")?
-                {
-                    fields.push((format!("Parameter.{name}.Title.Content"), title));
-                }
+    let mut pending = vec![(String::new(), root)];
+    while let Some((key, node)) = pending.pop() {
+        let parent = node.element.name().local();
+        for ns in [
+            DCS_NAMESPACE,
+            DCS_SETTINGS_NAMESPACE,
+            DCS_CORE_NAMESPACE,
+            DCS_AREA_NAMESPACE,
+        ] {
+            // Language Tool indexes a feature's entire list, including untranslated siblings.
+            let mut indices = std::collections::BTreeMap::new();
+            for mut child in node.children(ns) {
+                let tag = child.element.name().local();
+                let next = indices.entry(tag).or_insert(0usize);
+                let index = *next;
+                *next += 1;
+                let suffix = match (ns, tag) {
+                    (DCS_NAMESPACE, "dataSet") => {
+                        composition_dataset_fields(child, format!("{key}DataSet"), &mut pending)?;
+                        continue;
+                    }
+                    // An area template's parameter binds an expression, not a schema caption.
+                    (DCS_NAMESPACE, "parameter")
+                        if matches!(parent, "DataCompositionSchema" | "schema") =>
+                    {
+                        named_key(&child, ns, "name", "Parameter")?
+                    }
+                    (DCS_NAMESPACE, "calculatedField") => {
+                        named_key(&child, ns, "dataPath", "Calc")?
+                    }
+                    (DCS_NAMESPACE, "settingsVariant") => {
+                        named_key(&child, DCS_SETTINGS_NAMESPACE, "name", "Variant")?
+                    }
+                    (DCS_NAMESPACE, "nestedSchema") => named_key(&child, ns, "name", "DCS")?,
+                    (DCS_NAMESPACE, "schema") => "Schema.".into(),
+                    (DCS_NAMESPACE, "template") if parent == "template" => "Template.".into(),
+                    (DCS_NAMESPACE, "template") => named_key(&child, ns, "name", "Template")?,
+                    (DCS_NAMESPACE, "expression" | "presentationExpression") => {
+                        let property = if tag == "expression" {
+                            "Expression"
+                        } else {
+                            "PresentationExpression"
+                        };
+                        fields.push((format!("{key}Expr.{property}"), child));
+                        continue;
+                    }
+                    (DCS_NAMESPACE, "availableValue") => format!("AvailableValues.{index}."),
+                    (DCS_NAMESPACE, "inputParameters") => "InputParameters.".into(),
+                    (DCS_NAMESPACE | DCS_SETTINGS_NAMESPACE, "appearance") => "Appearance.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "settings") => "Settings.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "selection") => "Selection.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "filter") => "Filter.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "conditionalAppearance") => {
+                        "ConditionalAppearance.".into()
+                    }
+                    (DCS_SETTINGS_NAMESPACE, "outputParameters") => "OutputParameters.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "dataParameters") => "DataParameters.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "userFields") => String::new(),
+                    (DCS_SETTINGS_NAMESPACE, "cases") => "Variants.".into(),
+                    (DCS_SETTINGS_NAMESPACE, "row") => format!("Rows.{index}."),
+                    (DCS_SETTINGS_NAMESPACE, "column") => format!("Columns.{index}."),
+                    (DCS_SETTINGS_NAMESPACE, "series") => format!("Series.{index}."),
+                    (DCS_SETTINGS_NAMESPACE, "point") => format!("Points.{index}."),
+                    (DCS_SETTINGS_NAMESPACE, "item") if parent == "userFields" => {
+                        named_key(&child, ns, "dataPath", "UserField")?
+                    }
+                    (DCS_SETTINGS_NAMESPACE, "item") => settings_item_key(&child, index)?,
+                    (DCS_AREA_NAMESPACE, "tableCell") => format!("Cells.{index}."),
+                    (DCS_AREA_NAMESPACE, "item") if parent == "tableCell" => {
+                        format!("Item.{index}.")
+                    }
+                    (DCS_CORE_NAMESPACE, "item") if parent == "item" => {
+                        format!("NestedParameterValues.{index}.")
+                    }
+                    (DCS_CORE_NAMESPACE | DCS_AREA_NAMESPACE, "item") => format!("Items.{index}."),
+                    _ => {
+                        let property = match (ns, tag) {
+                            (DCS_NAMESPACE, "title") | (DCS_SETTINGS_NAMESPACE, "lwsTitle") => {
+                                "Title."
+                            }
+                            (DCS_NAMESPACE | DCS_SETTINGS_NAMESPACE, "presentation") => {
+                                "Presentation."
+                            }
+                            (DCS_SETTINGS_NAMESPACE, "userSettingPresentation") => {
+                                "UserSettingPresentation."
+                            }
+                            (DCS_SETTINGS_NAMESPACE, "lwsPresentationValue") => {
+                                "PresentationValue."
+                            }
+                            (DCS_CORE_NAMESPACE | DCS_AREA_NAMESPACE, "value")
+                                if child.scope.has_type(
+                                    child.element,
+                                    DESIGNER_DATA_CORE,
+                                    "LocalStringType",
+                                ) =>
+                            {
+                                // Only the named format parameters use the project's
+                                // script variant. Other localized values are captions.
+                                if let Some(parameter) = node.child(ns, "parameter") {
+                                    child.is_format = matches!(
+                                        leaf_text(parameter.element)?.as_str(),
+                                        "Format" | "EditFormat"
+                                    );
+                                }
+                                ""
+                            }
+                            _ => continue,
+                        };
+                        if child.child(DESIGNER_DATA_CORE, "item").is_some() {
+                            fields.push((format!("{key}{property}Content"), child));
+                        }
+                        continue;
+                    }
+                };
+                pending.push((format!("{key}{suffix}"), child));
             }
-            "calculatedField" => {
-                if let Some((name, title)) =
-                    named_property(&element, DCS_NAMESPACE, "dataPath", "title")?
-                {
-                    fields.push((format!("Calc.{name}.Title.Content"), title));
-                }
-            }
-            "settingsVariant" => {
-                if let Some((name, title)) =
-                    named_property(&element, DCS_SETTINGS_NAMESPACE, "name", "presentation")?
-                {
-                    fields.push((format!("Variant.{name}.Presentation.Content"), title));
-                }
-            }
-            _ => (),
         }
     }
     Ok(fields)
 }
 
+fn settings_item_key(item: &TemplateElement<'_>, index: usize) -> Result<String, String> {
+    for (kind, prefix) in [
+        ("StructureItemGroup", "Group"),
+        ("StructureItemTable", "Table"),
+        ("StructureItemChart", "Chart"),
+        ("StructureItemNestedObject", "DCSSettings"),
+    ] {
+        if item
+            .scope
+            .has_type(item.element, DCS_SETTINGS_NAMESPACE, kind)
+        {
+            if let Some(name) = item
+                .child(DCS_SETTINGS_NAMESPACE, "name")
+                .map(|name| leaf_text(name.element))
+                .transpose()?
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(format!("{prefix}.{name}."));
+            }
+            return Ok(format!("Items.{index}.{prefix}."));
+        }
+    }
+    Ok(format!("Items.{index}."))
+}
+
+fn named_key(
+    node: &TemplateElement<'_>,
+    namespace: &'static str,
+    name_tag: &str,
+    prefix: &str,
+) -> Result<String, String> {
+    let name = node
+        .child(namespace, name_tag)
+        .ok_or_else(|| format!("localized property has no {name_tag}"))?;
+    Ok(format!("{prefix}.{}.", leaf_text(name.element)?))
+}
+
 fn composition_dataset_fields<'a>(
     dataset: TemplateElement<'a>,
+    key: String,
     fields: &mut Vec<(String, TemplateElement<'a>)>,
 ) -> Result<(), TemplateProblem> {
-    let mut pending = vec![(dataset, "DataSet".to_owned())];
+    let mut pending = vec![(dataset, key)];
     while let Some((dataset, parent_key)) = pending.pop() {
         let Some(name) = dataset.child(DCS_NAMESPACE, "name") else {
             if nested_dataset_has_localized_title(&dataset) {
@@ -232,10 +371,8 @@ fn composition_dataset_fields<'a>(
                 } else {
                     ("Field", "field")
                 };
-            if let Some((name, title)) = named_property(&field, DCS_NAMESPACE, identifier, "title")?
-            {
-                fields.push((format!("{dataset_key}.{kind}.{name}.Title.Content"), title));
-            }
+            let field_key = named_key(&field, DCS_NAMESPACE, identifier, kind)?;
+            fields.push((format!("{dataset_key}.{field_key}"), field));
         }
 
         let union = dataset
@@ -293,19 +430,4 @@ fn localized_value<'a>(
 ) -> Option<TemplateElement<'a>> {
     node.child(namespace, value_tag)
         .filter(|value| children(value.element).any(|item| item.name().local() == "item"))
-}
-
-fn named_property<'a>(
-    node: &TemplateElement<'a>,
-    namespace: &'static str,
-    name_tag: &str,
-    value_tag: &str,
-) -> Result<Option<(String, TemplateElement<'a>)>, String> {
-    let Some(value) = localized_value(node, namespace, value_tag) else {
-        return Ok(None);
-    };
-    let name = node
-        .child(namespace, name_tag)
-        .ok_or_else(|| format!("localized property has no {name_tag}"))?;
-    Ok(Some((leaf_text(name.element)?, value)))
 }

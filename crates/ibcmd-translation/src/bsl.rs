@@ -156,6 +156,7 @@ fn plan_nstr(
                 if is_method_start(keyword) && matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
     });
     let uses_context = options.storages.contains(&Storage::Context);
+    let language_tool = matches!(options.key_case, KeyCase::LanguageToolContext { .. });
     let fill_from_source = options.fill_from_source && uses_context;
     let mut method = None;
     let mut findings = Vec::new();
@@ -215,9 +216,10 @@ fn plan_nstr(
                     ));
                     continue;
                 }
-                if !tokens
-                    .get(index + 3)
-                    .is_some_and(|token| token.is_punctuation(',') || token.is_punctuation(')'))
+                if !language_tool
+                    && !tokens
+                        .get(index + 3)
+                        .is_some_and(|token| token.is_punctuation(',') || token.is_punctuation(')'))
                 {
                     findings.push(unsupported(line, "NStr has a computed first argument"));
                     continue;
@@ -229,7 +231,7 @@ fn plan_nstr(
                 if method.is_some()
                     && uses_context
                     && value.contains('=')
-                    && contextual_literal(&tokens, index) =>
+                    && contextual_literal(&tokens, index, language_tool) =>
             {
                 (token, line_at(&line_starts, token.span.start), true)
             }
@@ -238,6 +240,10 @@ fn plan_nstr(
         let TokenKind::String(value) = &literal.kind else {
             unreachable!("literal candidates are strings");
         };
+        let literal_index = if inferred { index } else { index + 2 };
+        if language_tool && has_other_content_type(module, &line_starts, &tokens, literal_index) {
+            continue;
+        }
         let mut variants = match parse_variants(value) {
             Ok(variants) => variants,
             Err(reason) => {
@@ -270,14 +276,16 @@ fn plan_nstr(
             Cow::Borrowed(source.as_str())
         };
         // A literal nested in another call can still have an assignment address.
-        let literal_index = if inferred { index } else { index + 2 };
         let assignment_key = method.as_ref().and_then(|(name, header)| {
             let header = header.as_ref()?;
             if !uses_context || header.body_start > literal_index {
                 return None;
             }
-            let (receiver, direct) =
-                literal_assignment(module, &tokens[header.body_start..literal_index])?;
+            let receiver = literal_assignment(
+                module,
+                &tokens[header.body_start..literal_index],
+                language_tool,
+            )?;
             let kind = if header.parameters.iter().any(|parameter| {
                 parameter
                     .chars()
@@ -288,8 +296,9 @@ fn plan_nstr(
             } else {
                 "Var"
             };
-            let key = format!("Method.{name}.{kind}.{receiver}.NStr.{source_key}.Lines");
-            Some((key, direct))
+            Some(format!(
+                "Method.{name}.{kind}.{receiver}.NStr.{source_key}.Lines"
+            ))
         });
         let module_level = method.is_none();
         let method_key = match method.as_ref() {
@@ -333,12 +342,13 @@ fn plan_nstr(
                 source: &source,
             };
             let mut key = &method_key;
-            if let Some((assignment_key, direct)) = &assignment_key {
+            if let Some(assignment_key) = &assignment_key {
                 let assignment = Lookup {
                     context: Some((options.resource, assignment_key)),
                     ..request
                 };
-                if *direct && matches!(options.key_case, KeyCase::LanguageToolContext { .. })
+                // EDT computes the address before looking up any language.
+                if language_tool
                     || inferred
                     || !matches!(
                         resolve(
@@ -359,6 +369,7 @@ fn plan_nstr(
             if module_level
                 && (!uses_context || !module_fallback && matches!(outcome, Outcome::Missing))
                 || inferred
+                    && !language_tool
                     && matches!(
                         resolve(
                             projects,
@@ -497,7 +508,47 @@ fn plan_nstr(
     Ok(NstrPlan { edits, findings })
 }
 
-fn contextual_literal(tokens: &[Token<'_>], index: usize) -> bool {
+// EDT numbers string literals on the line containing the annotation.
+// Read only the comment after the last token, never text inside a string.
+fn has_other_content_type(
+    module: &str,
+    starts: &[usize],
+    tokens: &[Token<'_>],
+    index: usize,
+) -> bool {
+    let end = tokens[index].span.end;
+    let line = line_at(starts, end - 1);
+    let limit = starts.get(line).copied().unwrap_or(module.len());
+    if !module[end..limit].contains('@') {
+        return false;
+    }
+    let last = index + tokens[index..].partition_point(|t| t.span.start < limit) - 1;
+    let Some(comment) = module
+        .get(tokens[last].span.end..limit)
+        .and_then(|tail| tail.trim_start().strip_prefix("//"))
+    else {
+        return false;
+    };
+    let ordinal = tokens[..index]
+        .iter()
+        .rev()
+        .take_while(|t| t.span.end > starts[line - 1])
+        .filter(|t| matches!(t.kind, TokenKind::String(_) | TokenKind::PatchedString))
+        .count()
+        + 1;
+    comment
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .any(|word| {
+            let tag = word.to_ascii_lowercase();
+            let (kind, number) = tag
+                .rsplit_once('-')
+                .and_then(|(k, n)| n.parse::<usize>().ok().map(|i| (k, i)))
+                .unwrap_or((&tag, 1));
+            matches!(kind, "@non-nls" | "@query-part") && number == ordinal
+        })
+}
+
+fn contextual_literal(tokens: &[Token<'_>], index: usize, language_tool: bool) -> bool {
     let Some(previous) = index.checked_sub(1).and_then(|index| tokens.get(index)) else {
         return false;
     };
@@ -511,7 +562,7 @@ fn contextual_literal(tokens: &[Token<'_>], index: usize) -> bool {
             matches!(tokens[name].kind, TokenKind::Identifier(name)
                 if matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
         });
-    whole_expression && !builtin_argument
+    (language_tool || whole_expression) && !builtin_argument
 }
 
 struct MethodHeader<'a> {
@@ -570,16 +621,24 @@ fn formal_parameter<'a>(tokens: &[Token<'a>]) -> Option<&'a str> {
     (rest.is_empty() || rest[0].is_punctuation('=')).then_some(name)
 }
 
-fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<(&'a str, bool)> {
+fn literal_assignment<'a>(
+    module: &str,
+    tokens: &[Token<'a>],
+    language_tool: bool,
+) -> Option<&'a str> {
     let start = tokens
         .iter()
         .enumerate()
         .rfind(|(index, token)| {
             token.is_punctuation(';')
-                || (index
-                    .checked_sub(1)
-                    .is_none_or(|previous| !tokens[previous].is_punctuation('.'))
-                    && matches!(token.kind, TokenKind::Identifier(word)
+                || (index.checked_sub(1).is_none_or(|previous| {
+                    !tokens[previous].is_punctuation('.')
+                        || previous > 0
+                            && matches!(
+                                tokens[previous - 1].kind,
+                                TokenKind::Punctuation('0'..='9')
+                            )
+                }) && matches!(token.kind, TokenKind::Identifier(word)
                         if matches!(word.to_lowercase().as_str(),
                             "then" | "else" | "do" | "try" | "except"
                             | "тогда" | "иначе" | "цикл" | "попытка" | "исключение")))
@@ -595,26 +654,18 @@ fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<(&'a str
     let TokenKind::Identifier(name) = first.kind else {
         return None;
     };
-    let qualified = rest.first().is_some_and(|token| token.is_punctuation('.'));
+    // BslKeyComputer peels one field access from the assignment target.
+    // The nesting of calls on the right does not affect this context.
     while let [dot, field, tail @ ..] = rest
         && dot.is_punctuation('.')
         && matches!(field.kind, TokenKind::Identifier(_))
     {
         rest = tail;
+        if language_tool {
+            break;
+        }
     }
-    let (equal, rhs) = rest.split_first()?;
-    if !equal.is_punctuation('=') {
-        return None;
-    }
-    // A simple variable directly assigned a literal has its own context.
-    // Qualified and nested expressions can also have keys at method level.
-    let direct = !qualified
-        && (rhs.is_empty()
-            || matches!(rhs, [function, open]
-                if matches!(function.kind, TokenKind::Identifier(name)
-                    if name.eq_ignore_ascii_case("NStr") || name.to_lowercase() == "нстр")
-                    && open.is_punctuation('(')));
-    Some((name, direct))
+    rest.first()?.is_punctuation('=').then_some(name)
 }
 
 fn unsupported(line: usize, reason: &str) -> NstrFinding {
@@ -832,6 +883,54 @@ struct NstrVariant {
     text: String,
     prefix_lines: Range<usize>,
     text_lines: Range<usize>,
+}
+
+pub(crate) struct ExpressionLiteral {
+    pub key: String,
+    pub span: Range<usize>,
+    pub variants: BTreeMap<String, String>,
+}
+
+/// DcsNStrUtil handles calls with a single literal argument. Each occurrence
+/// has its own span, but repeated text at the same address shares a key.
+pub(crate) fn expression_literals(
+    expression: &str,
+    prefix: &str,
+    source_language: &str,
+) -> Vec<ExpressionLiteral> {
+    let Ok(tokens) = tokenize(expression, &line_starts(expression)) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for call in tokens.windows(4) {
+        let TokenKind::Identifier(name) = call[0].kind else {
+            continue;
+        };
+        if !(name.eq_ignore_ascii_case("NStr") || name.to_lowercase() == "нстр")
+            || !call[1].is_punctuation('(')
+            || !call[3].is_punctuation(')')
+        {
+            continue;
+        }
+        let TokenKind::String(value) = &call[2].kind else {
+            continue;
+        };
+        let Ok(parsed) = parse_variants(value) else {
+            continue;
+        };
+        let variants: BTreeMap<_, _> = parsed.into_iter().map(|v| (v.language, v.text)).collect();
+        if let Some(source) = variants
+            .get(&source_language.to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+        {
+            result.push(ExpressionLiteral {
+                key: format!("{prefix}.NStr.{source}.Value"),
+                span: call[2].span.clone(),
+                variants,
+            });
+        }
+    }
+    result
 }
 
 fn parse_variants(input: &str) -> Result<Vec<NstrVariant>, &'static str> {

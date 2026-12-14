@@ -212,7 +212,7 @@ pub fn translate_model_trees(
                         forms.insert((owner, form), file);
                     }
                 }
-                TranslationResourceKind::Template => {}
+                TranslationResourceKind::Template | TranslationResourceKind::Flowchart => {}
             }
         }
     }
