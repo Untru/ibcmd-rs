@@ -361,3 +361,27 @@ This admission excludes updating existing external data sources or connections.
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Admit complete measured initial Style body records
+
+The initial planner SHALL derive a Style's registry record from its complete
+descriptor, retain only its declared optional body row, and validate that
+body's complete typed grammar, item identities and references against the
+closed StyleItem descriptor inventory. The body revision SHALL follow the
+selected native platform rather than the configuration compatibility mode.
+No physical table or other service cache SHALL be fabricated for Style.
+
+#### Scenario: A first application introduces a Style
+
+- **GIVEN** a complete empty or populated Style descriptor on either measured platform
+- **WHEN** the first-application planner derives the service rows
+- **THEN** the registry includes the Style and its own name
+- **AND** the valid declared body is promoted unchanged if present
+- **AND** measured RGB, web, Windows, automatic and 8.5 palette colors, typed references, fonts, borders and the 8.5 brand record are admitted through the same complete grammar
+- **AND** missing/incorrectly typed references, duplicate items, wrong suffixes, inconsistent counts or unrepresented body fields refuse before publication
+
+#### Scenario: A 2.21 source has no FirstBrand item
+
+- **WHEN** its standalone Style body is packed from XML
+- **THEN** it uses the platform 8.5 body revision and the explicit absent-brand trailer
+- **AND** 2.20 source continues to use its distinct measured revision

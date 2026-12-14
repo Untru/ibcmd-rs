@@ -34,6 +34,7 @@ pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecy
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
@@ -948,6 +949,13 @@ fn plan_with(
                     "initial empty ExchangePlan has an unmeasured asset {name}"
                 );
                 exchange_plan::validate_content(staged[name])?;
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == StyleLayout::KIND {
+                // Registry verification already proved the complete body and
+                // its closed references before any service record is emitted.
+                ensure!(suffix == StyleLayout::SUFFIX, "unknown Style row suffix");
                 asset_rows.push(name.clone());
                 continue;
             }

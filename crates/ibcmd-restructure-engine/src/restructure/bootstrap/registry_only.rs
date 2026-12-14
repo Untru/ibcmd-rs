@@ -1,6 +1,9 @@
 //! Closed, fully reconstructed initial descriptors. Static owners contribute
 //! only a registry row; generated and singleton owners return typed facts.
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::style::{
+    self, Layout as StyleLayout, StyleItemKind,
+};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
@@ -53,6 +56,7 @@ pub(super) fn admitted(kind: &str) -> bool {
                 | SUBSYSTEM_KIND
         )
         || kind == information_registers::KIND
+        || kind == StyleLayout::KIND
         || kind == super::scheduled_jobs::KIND
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
@@ -86,6 +90,7 @@ pub(super) struct VerifiedDescriptor {
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
+    style: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,6 +236,7 @@ pub(super) fn verify(
     candidates.try_reserve_exact(candidate_count)?;
     let mut names = HashSet::new();
     names.try_reserve(total)?;
+    let mut style_items = HashMap::new();
     for (kind, objects) in children {
         if objects.is_empty() {
             continue;
@@ -261,6 +267,18 @@ pub(super) fn verify(
                 header.uuid == *object,
                 "descriptor identity differs from staged owner"
             );
+            if kind == StyleLayout::ITEM_KIND {
+                let kind = match properties.child_text("Type") {
+                    Some(StyleLayout::XML_COLOR) => StyleItemKind::Color,
+                    Some(StyleLayout::XML_FONT) => StyleItemKind::Font,
+                    Some(StyleLayout::XML_BORDER) => StyleItemKind::Border,
+                    _ => anyhow::bail!("unrepresented StyleItem type"),
+                };
+                ensure!(
+                    style_items.insert(object.clone(), kind).is_none(),
+                    "duplicate StyleItem identity"
+                );
+            }
             // Common attributes' native registry names are not BSL identifiers.
             // An applying field is checked against the XML NCName domain by the
             // XDTO writer. Preserve the independent synonym-language checks.
@@ -569,6 +587,7 @@ pub(super) fn verify(
                         common_command,
                         subsystem,
                         scheduled_job,
+                        style: candidate.kind == StyleLayout::KIND,
                     }
                 )
                 .is_none(),
@@ -579,6 +598,18 @@ pub(super) fn verify(
         if let Some((owner, suffix)) = name.rsplit_once('.')
             && let Some(descriptor) = headers.get(owner)
         {
+            if descriptor.style {
+                ensure!(
+                    suffix == StyleLayout::SUFFIX,
+                    "Style owner has an unmeasured auxiliary asset"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                style::validate_plaintext(&plain, context.is_xml_2_21(), &|id| {
+                    style_items.get(id).copied()
+                })
+                .with_context(|| format!("invalid initial Style body {name}"))?;
+                continue;
+            }
             let admitted_asset = (descriptor.common_command.is_some()
                 && SourceAssetRegistry
                     .route_by_suffix(COMMON_COMMAND_KIND, suffix)

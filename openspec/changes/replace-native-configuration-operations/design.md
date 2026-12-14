@@ -87,3 +87,20 @@ must reject the whole batch. Existing Windows identity/DACL and Unix lock,
 mode and ownership tests must remain green on the single-table wrapper.
 The primitive is tested on the repository's synthetic file fixtures and
 does not require any installed platform executable.
+
+## Initial Style descriptor and optional body
+
+Matched, independently applied native Style controls retain the same
+physical schema, DBNames and other service rows as their non-Style
+controls. The registry contains the complete verified Style descriptor;
+its optional separately stored body does not contribute another record.
+The shared compiler-families body admission validates complete counted
+items, every typed value shape and reference ownership against the closed
+StyleItem inventory. It preserves original row bytes, rather than relying
+on the tolerant XML exporter to establish absence of data loss. Named
+schema facts separate the 27/85 revisions, including the 8.5 brand trailer
+and palette color. Native 8.5 uses its own revision even with 8.3
+configuration compatibility. The base-free XML packer makes that choice
+from the declared source dialect, not optional brand presence. Full
+XML/CF/EDT round-tripping of every style value spelling is separate from
+first-application admission of an existing staged native body.

@@ -209,6 +209,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    styles: bool,
     static_registry: bool,
     enums: bool,
     resources: bool,
@@ -374,6 +375,10 @@ fn source_with_additions(
             }
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
+    }
+    if additions.styles {
+        styles::extend_styles(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
     }
     let owners = if additions.static_registry {
         let result = static_registry_source::append(
@@ -2935,3 +2940,6 @@ fn initial_generated_type_identity_cannot_alias_metadata() {
         .insert(id, deflate(changed.as_bytes()).unwrap());
     assert!(plan(&input, &options()).is_err());
 }
+
+#[path = "bootstrap/styles.rs"]
+mod styles;
