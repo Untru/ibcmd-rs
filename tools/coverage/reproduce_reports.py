@@ -27,6 +27,7 @@ ERROR = {
     "1065-217": "SQL staging does not support XML dialect 2.17",
     "1108-80317": "unsupported storage format 80317",
     "1109-80317": "unsupported storage format 80317",
+    "1110-alias": "a choice parameter link names Items.Probe.CurrentData.EditorOwner",
     "1110-link": "a choice parameter link names Items.Rows.CurrentData.Owner",
     "1110-input": "<InputField> binds to Rows.RowsNumber",
     "1111-formatter": "com.e1c.g5.v8.dt.formatter.bsl.prefs: unknown EDT project control file",
@@ -92,6 +93,7 @@ def run(binary, label, command, source, *, base=None, previous=None):
             status = "reproduced"
         guards = {
             "1118-fill-nondefault": "non-default fillValue without a Designer equivalent",
+            "1110-foreign": "a choice parameter link names Items.Probe.CurrentData.Unrelated",
             "1122-ordinary": "--base-source requires an extension source package",
             "1116-missing-base": "main configuration has no information register with adopted UUID",
         }
@@ -187,6 +189,13 @@ def main():
     for generate in (trials.form_cases, trials.sources):
         for label, source in generate():
             blob = check(label, BOOT, source)
+            if label in ("control-1110-member", "1110-alias") and blob:
+                tree = check(label + "-export", "cf export input.cf out", blob)
+                if tree:
+                    form = ET.fromstring(tree[trials.FORM])
+                    links = form.findall(".//{*}ChoiceParameterLinks/{*}Link/{*}DataPath")
+                    if [link.text for link in links] != ["Items.Probe.CurrentData.Owner"]:
+                        raise RuntimeError("choice link did not retain its bound column")
             if label == "1117-sheet" and blob:
                 tree = check("1117-sheet-export", "cf export input.cf out", blob)
                 if tree:
