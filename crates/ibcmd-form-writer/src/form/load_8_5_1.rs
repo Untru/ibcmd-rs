@@ -1939,7 +1939,8 @@ mod tests {
                 </Table>
             </ChildItems>
         </Form>"#;
-        let (xml, _) = down_convert_xml_2_21_form_as(input, None, None, FormLayout::V8_5_1).unwrap();
+        let (xml, _) =
+            down_convert_xml_2_21_form_as(input, None, None, FormLayout::V8_5_1).unwrap();
         crate::validate_form_xml_document(xml.as_bytes()).unwrap();
         assert!(xml.contains("<DataPath>Rows</DataPath>"), "{xml}");
     }
