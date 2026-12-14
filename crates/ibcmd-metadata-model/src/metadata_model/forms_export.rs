@@ -180,20 +180,23 @@ fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
     if atom(item(fields, 0)?)? != "4" {
         bail!("not a picture: {}", short(node));
     }
-    let present = atom(item(fields, 1)?)?;
-    if present == "0" {
+    let present = number(item(fields, 1)?)?;
+    if present == 0 {
         return Ok(el("Picture"));
     }
     let reference = match list(item(fields, 2)?)? {
-        // PictureSource::Code(0) and PictureSource::None share the {0} payload.
-        [code] if present == "1" && atom(code)? == "0" => "0".to_owned(),
         [code] => {
             let code = number(code)?;
-            let name = STD_PICTURE_CODES
-                .iter()
-                .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
-                .ok_or_else(|| anyhow!("unknown picture code {code}"))?;
-            format!("StdPicture.{name}")
+            // PictureSource::Code(0) and PictureSource::None share the {0} payload.
+            if present == 1 && code == 0 {
+                code.to_string()
+            } else {
+                let name = STD_PICTURE_CODES
+                    .iter()
+                    .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
+                    .ok_or_else(|| anyhow!("unknown picture code {code}"))?;
+                format!("StdPicture.{name}")
+            }
         }
         [zero, uuid] if atom(zero)? == "0" => {
             let uuid = atom(uuid)?;
