@@ -88,7 +88,7 @@ of metadata, modules, templates and ordinary rows via this capability.
 
 ### Requirement: Keep empty distributed registration unchanged on a service refresh
 
-A SQL Server 8.3.27.2342 service refresh for an unchanged distributed
+A SQL Server 8.3.27.2342 or 8.5.1.1529 service refresh for an unchanged distributed
 configuration SHALL prove the staged service-only transition and the
 presence of both empty physical registration relations. It SHALL hold
 the empty preimage through commit and recheck it after publishing.

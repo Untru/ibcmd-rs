@@ -337,12 +337,10 @@ fn plan_portable(
                 has_nodes && !empty_registration,
             )?;
             if mode == Mode::ExistingModule
-                && (options.platform_profile
-                    == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529
-                    || options
-                        .platform_profile
-                        .require_service_refresh_supported()
-                        .is_ok())
+                && options
+                    .platform_profile
+                    .require_service_refresh_supported()
+                    .is_ok()
             {
                 context = context.with_mssql_service_refresh();
             }

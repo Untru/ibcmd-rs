@@ -19,13 +19,15 @@
     "mssql.extension.preview": "supported",
     "mssql.config.apply.initial": "supported",
     "mssql.config.apply.existing-catalog": "supported",
-    "mssql.config.apply.existing-module.portable": "supported"
+    "mssql.config.apply.existing-module.portable": "supported",
+    "mssql.config.apply.service-refresh": "supported"
   },
   "evidence": [
     "openspec/changes/preview-mssql-extension-load/design.md",
     "openspec/changes/replace-native-configuration-operations/evidence/initial-mssql-851529-20261203.md",
     "openspec/changes/replace-native-configuration-operations/design-mssql-retained-catalog-1529.md",
     "openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md",
+    "crates/ibcmd-config-apply/src/mssql_config_apply/first_route_tests.rs",
     "tests/fixtures/external/v85_extension/v85_form/input.cfe",
     "tests/fixtures/external/extension_roots/values_v85/input.cfe",
     "_onecdec/make_v85_extension_fixtures.py",

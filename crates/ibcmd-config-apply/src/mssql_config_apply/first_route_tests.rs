@@ -278,7 +278,10 @@ fn stage_profile_with_objects(
     }
     if exchange {
         let relative = "ExchangePlans/CovDistributedInfoBase_true.xml";
-        let native = fixtures.join("../1c-fixtures/coverage/8.3.27.2214/combined/native");
+        let native = fixtures
+            .join("../1c-fixtures/coverage")
+            .join(if is85 { "8.5.1.1529" } else { "8.3.27.2214" })
+            .join("combined/native");
         files.push((
             source.join(relative),
             Arc::new(std::fs::read(native.join(relative)).unwrap()),
@@ -1751,24 +1754,37 @@ fn sql_2342_refresh_accepts_only_the_service_inventory() {
 
 #[test]
 fn sql_2342_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
+    check_distributed_refresh(MssqlNativePlatformProfile::Platform8_3_27_2342, false);
+}
+
+#[test]
+fn sql_1529_distributed_refresh_checks_both_registration_tables_before_and_after_writing() {
+    check_distributed_refresh(MssqlNativePlatformProfile::Platform8_5_1_1529, true);
+}
+
+fn check_distributed_refresh(platform: MssqlNativePlatformProfile, modern: bool) {
     use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
     let mut options = ConfigApplyOptions::new(
         "synthetic",
-        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        platform,
         |_, _| bail!("unused adoption reader"),
         &UnusedActivation,
     );
     options.dry_run = true;
-    let stage = stage_profile_with_objects(false, false, false, None, false, true);
+    let stage = stage_profile_with_objects(modern, false, false, None, false, true);
     let publication = crate::portable::plan_first_mssql_exchange(
         &stage,
         &BootstrapOptions {
-            profile: BootstrapProfile::Platform83,
+            profile: if modern {
+                BootstrapProfile::Platform85
+            } else {
+                BootstrapProfile::Platform83
+            },
             ..Default::default()
         },
         &StoredTimestamp::SqlServer(CLOCK.into()),
         ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap(),
-        false,
+        modern,
     )
     .unwrap();
     let source = service_refresh(publication.output().clone());
