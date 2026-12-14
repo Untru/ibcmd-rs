@@ -26,6 +26,17 @@ const STATIC: &[Service] = &[
     },
 ];
 
+const MANAGERS: &[Service] = &[
+    Service {
+        kind: "WSReference",
+        properties: "<LocationURL/>",
+    },
+    Service {
+        kind: "SettingsStorage",
+        properties: "<DefaultSaveForm/><DefaultLoadForm/><AuxiliarySaveForm/><AuxiliaryLoadForm/>",
+    },
+];
+
 pub(super) fn append(
     services: &[Service],
     source: &std::path::Path,
@@ -43,9 +54,21 @@ pub(super) fn append(
         let name = format!("Example{ordinal}");
         let owner = Uuid::from_u128(0x83cc30fe_acfb_4d56_b7ee_73b4c5452600 + ordinal as u128);
         let properties = service.properties;
+        let internal = if matches!(
+            kind,
+            "WSReference" | "SettingsStorage" | "IntegrationService"
+        ) {
+            let type_id = Uuid::from_u128(owner.as_u128() + 0x1000);
+            let value_id = Uuid::from_u128(owner.as_u128() + 0x2000);
+            format!(
+                r#"<InternalInfo xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"><xr:GeneratedType name="{kind}Manager.{name}" category="Manager"><xr:TypeId>{type_id}</xr:TypeId><xr:ValueId>{value_id}</xr:ValueId></xr:GeneratedType></InternalInfo>"#
+            )
+        } else {
+            String::new()
+        };
         let xml = format!(
             r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{version}">
-            <{kind} uuid="{owner}">
+            <{kind} uuid="{owner}">{internal}
                 <Properties><Name>{name}</Name><Synonym/><Comment/>{properties}</Properties>
                 <ChildObjects/>
             </{kind}>
@@ -80,6 +103,68 @@ fn source(profile: BootstrapProfile, services: &'static [Service]) -> BootstrapI
 
 fn cache(plan: &BootstrapPlan, key: &str) -> Vec<u8> {
     inflate(&plan.params.iter().find(|r| r.name == key).unwrap().bytes).unwrap()
+}
+
+#[test]
+fn service_managers_publish_only_the_declared_type_slot() {
+    use ibcmd_restructure_engine::restructure::caches::type_index::TypeIndex;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let before = plan(&profile_input(profile), &opts).unwrap();
+        for cases in [&MANAGERS[..1], &MANAGERS[1..], MANAGERS] {
+            let input = source(profile, cases);
+            let result = plan(&input, &opts).unwrap();
+            assert_eq!(result.schema.to_text(), before.schema.to_text());
+            assert_eq!(result.created_tables, before.created_tables);
+            assert_eq!(
+                cache(&before, rows::TYPE_SETS),
+                cache(&result, rows::TYPE_SETS)
+            );
+            assert_eq!(
+                cache(&before, rows::HELP_PROPS),
+                cache(&result, rows::HELP_PROPS)
+            );
+            let reserve = cases.iter().any(|s| s.kind == "SettingsStorage");
+            assert_eq!(result.names.max, before.names.max + u64::from(reserve));
+            assert_eq!(
+                result
+                    .names
+                    .number_of(ibcmd_restructure::brace::NIL_UUID, "Consts")
+                    .is_some(),
+                reserve
+            );
+            let index = TypeIndex::parse(&cache(&result, rows::TYPE_INDEX)).unwrap();
+            for service in cases {
+                let owner = descriptor_names(&input, service.kind).pop().unwrap();
+                let entry = index
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries)
+                    .find(|e| e.object == owner)
+                    .unwrap();
+                let [slot] = entry.types.as_slice() else {
+                    panic!("manager slot count")
+                };
+                let id = Uuid::parse_str(&owner).unwrap().as_u128();
+                assert_eq!(slot.index, 0);
+                assert_eq!(slot.type_id, Uuid::from_u128(id + 0x1000).to_string());
+                assert_eq!(slot.value_id, Uuid::from_u128(id + 0x2000).to_string());
+                let mut invalid = input.clone();
+                let raw =
+                    String::from_utf8(inflate(&invalid.staged_rows[&owner]).unwrap()).unwrap();
+                invalid.staged_rows.insert(
+                    owner.clone(),
+                    deflate(raw.replace(&slot.value_id, &owner).as_bytes()).unwrap(),
+                );
+                regenerate_versions(&mut invalid);
+                let error = plan(&invalid, &opts).expect_err("aliased manager value");
+                assert!(format!("{error:#}").contains("identity"), "{error:#}");
+            }
+        }
+    }
 }
 
 #[test]

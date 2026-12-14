@@ -220,7 +220,12 @@ pub(super) fn build(
             "functional option location has no represented physical store"
         );
         let other_allocations = !generated_owners.is_empty() || has_external_parameters;
-        if other_allocations || !scheduled_jobs.is_empty() {
+        if has_external_parameters
+            || generated_owners
+                .iter()
+                .any(generated_types::Generated::reserves_constants)
+            || !scheduled_jobs.is_empty()
+        {
             let next = names
                 .max
                 .checked_add(1)

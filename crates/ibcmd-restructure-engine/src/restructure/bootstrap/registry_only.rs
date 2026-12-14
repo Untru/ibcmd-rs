@@ -27,8 +27,8 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        COMMON_FORM_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FORM_KIND,
-        FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, StaticRegistryKind,
+        COMMON_FORM_KIND, CONSTANT_KIND, DOCUMENT_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
+        LANGUAGE_KIND, StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -55,10 +55,10 @@ pub(super) fn admitted(kind: &str) -> bool {
     StaticRegistryKind::from_kind(kind).is_some()
         || kind == RoleLayout::KIND
         || kind == super::subscriptions::KIND
+        || Generated::admitted(kind)
         || matches!(
             kind,
-            DEFINED_TYPE_KIND
-                | CONSTANT_KIND
+            CONSTANT_KIND
                 | FUNCTIONAL_OPTION_KIND
                 | COMMAND_GROUP_KIND
                 | COMMON_COMMAND_KIND
@@ -423,8 +423,8 @@ pub(super) fn verify(
             let mut register_names = None;
             let mut external = None;
             let external_graph = external_graphs.get(object);
-            let generated = if kind == DEFINED_TYPE_KIND {
-                Some(Generated::decode(identities)?)
+            let generated = if Generated::admitted(kind) {
+                Some(Generated::decode(kind, identities)?)
             } else if kind == ibcmd_restructure::schema::external_data_source_layout::KIND {
                 if let Some(graph) = external_graph {
                     files.extend(graph.source_files(&anchor, context)?);

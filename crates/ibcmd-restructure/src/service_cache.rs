@@ -18,8 +18,13 @@ pub use ibcmd_schema::metadata_kind::{
     CONSTANT_CLASS, CONSTANT_KIND, DATA_PROCESSOR_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND,
     ENUM_KIND, ENUM_VALUE_KIND, EVENT_SUBSCRIPTION_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
     LANGUAGE_KIND, REPORT_KIND, ROLE_KIND, SCHEDULED_JOB_KIND, StaticRegistryKind,
+    WS_REFERENCE_KIND,
 };
+pub use ibcmd_schema::metadata_storage_facts::SETTINGS_STORAGE_KIND;
 pub use ibcmd_schema::subsystem_service_cache;
+
+/// Generated category used by the ordinary manager slot in TypeIndex.
+pub const MANAGER_CATEGORY: &str = "Manager";
 
 /// Native first-publication HelpProps keys for Report/DataProcessor owners.
 pub const NONPERSISTENT_FORM_PROPERTIES: &[(&str, &str)] =
@@ -47,7 +52,7 @@ pub const CONSTANT_RECORD_KEY_FIELD: &str = "RecordKey";
 pub const CONSTANT_EXTENDED_PRESENTATION: &str = "ExtendedPresentation";
 pub const FUNCTIONAL_OPTION_CONTENT_MEMBER: &str = "Object";
 pub const CONSTANT_GENERATED_CATEGORIES: &[(&str, &str)] = &[
-    ("Manager", "ConstantManager"),
+    (MANAGER_CATEGORY, "ConstantManager"),
     ("ValueManager", "ConstantValueManager"),
     ("ValueKey", "ConstantValueKey"),
 ];

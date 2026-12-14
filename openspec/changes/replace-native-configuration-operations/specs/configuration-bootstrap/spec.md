@@ -684,3 +684,19 @@ stored asset or child is declared.
 
 - **WHEN** the initial planner checks the closed inventory
 - **THEN** it SHALL fail before producing a publication plan.
+
+### Requirement: Manager types for service and storage declarations
+
+First publication SHALL bind the single generated manager of WSReference
+and SettingsStorage to its descriptor and publish it in TypeIndex. Managers
+SHALL contribute no DefinedType pattern or physical table.
+
+#### Scenario: Standalone manager
+
+- **WHEN** a closed SettingsStorage or WSReference reaches first application
+- **THEN** the manager SHALL have slot zero and the global constants name SHALL be reserved for SettingsStorage alone of these two families.
+
+#### Scenario: Duplicate manager identity
+
+- **WHEN** a manager type or value identity aliases any other metadata identity
+- **THEN** application SHALL fail before publication.

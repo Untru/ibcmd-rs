@@ -278,3 +278,9 @@ WebService, SessionParameter and XDTOPackage use the existing static owner
 path. It reconstructs the complete descriptor against the staged root and
 rejects children, generated types and auxiliary bodies. Data separation
 still requires a separate physical lifecycle and fails before publication.
+
+The [standalone and composed manager controls](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-generated-type-cache-families.md)
+place WSReference and SettingsStorage before DefinedType in TypeIndex.
+Only definitions participate in type dependencies. A standalone settings
+storage reserves the global constants name while a WS reference leaves
+the counter unchanged.
