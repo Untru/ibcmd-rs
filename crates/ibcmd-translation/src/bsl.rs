@@ -156,7 +156,10 @@ fn plan_nstr(
                 if is_method_start(keyword) && matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
     });
     let uses_context = options.storages.contains(&Storage::Context);
-    let language_tool = matches!(options.key_case, KeyCase::LanguageToolContext { .. });
+    let language_tool = matches!(
+        options.key_case,
+        KeyCase::LanguageToolContext { .. } | KeyCase::LanguageToolFolded
+    );
     let fill_from_source = options.fill_from_source && uses_context;
     let mut method = None;
     let mut findings = Vec::new();
@@ -423,26 +426,15 @@ fn plan_nstr(
                 Outcome::Translated(entry) => {
                     let value = normalized_line_breaks(&entry.value);
                     finding.origins.push(entry.into());
-                    let actual = placeholders(&value);
-                    let placeholder_error = match (&expected, &actual) {
-                        (None, _) => Some("malformed source placeholder blocks"),
-                        (_, None) => Some("malformed placeholder in"),
-                        (Some(expected), Some(actual)) if expected != actual => {
-                            Some("changed placeholders in")
-                        }
-                        _ => None,
-                    };
-                    if let Some(reason) = placeholder_error {
+                    if let Some((reason, blocking)) =
+                        placeholder_issue(&expected, &value, options.placeholder_policy)
+                    {
                         let message = format!(
                             "{reason} {target} translation from {}:{}",
                             entry.file.display(),
                             entry.line
                         );
-                        let compatible_mismatch = options.placeholder_policy
-                            == NstrPlaceholderPolicy::LanguageTool
-                            && expected.is_some()
-                            && actual.is_some();
-                        if !compatible_mismatch {
+                        if blocking {
                             if apply {
                                 return Err(at(line, message));
                             }
@@ -1110,7 +1102,24 @@ fn encode_literal(variants: &[NstrVariant], literal: &Token<'_>, module: &str) -
     encoded
 }
 
-fn placeholders(text: &str) -> Option<BTreeMap<&str, usize>> {
+/// Shared by BSL modules and embedded NStr calls in data composition expressions.
+pub(crate) fn placeholder_issue(
+    expected: &Option<BTreeMap<&str, usize>>,
+    value: &str,
+    policy: NstrPlaceholderPolicy,
+) -> Option<(&'static str, bool)> {
+    match (expected, placeholders(value)) {
+        (None, _) => Some(("malformed source placeholder blocks", true)),
+        (_, None) => Some(("malformed placeholder in", true)),
+        (Some(expected), Some(actual)) if *expected != actual => Some((
+            "changed placeholders in",
+            policy != NstrPlaceholderPolicy::LanguageTool,
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn placeholders(text: &str) -> Option<BTreeMap<&str, usize>> {
     let mut result = BTreeMap::new();
     let bytes = text.as_bytes();
     let mut offset = 0;

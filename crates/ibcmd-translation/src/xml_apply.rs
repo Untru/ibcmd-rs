@@ -73,7 +73,9 @@ pub fn apply_xml_translations(
                     .or_default()
                     .push((lang, value));
             }
-            PreviewStatus::Conflict | PreviewStatus::ReadError => {
+            PreviewStatus::Conflict
+            | PreviewStatus::ReadError
+            | PreviewStatus::InvalidTranslation => {
                 return Err(format!(
                     "cannot translate {} ({:?}, {:?}): {}",
                     edit.location.source_path,
@@ -130,7 +132,7 @@ pub fn apply_xml_translations(
             entries.push(file.clone());
             continue;
         };
-        let replacement = apply_file(file, fields, options, &languages)
+        let replacement = apply_file(file, fields, options, &languages, &source_fallbacks)
             .map_err(|error| format!("{}: {error}", file.path().as_str()))?;
         if replacement.bytes() != file.bytes() {
             changed.push(file.path().clone());
@@ -279,6 +281,7 @@ fn apply_file(
     mut fields: FieldEdits<'_>,
     options: &PreviewOptions<'_>,
     languages: &BTreeMap<String, RegisteredLanguage>,
+    source_fallbacks: &crate::inventory::SourceFallbacks,
 ) -> Result<SourceEntry, String> {
     let resource = translation_resource(options.format, options.owners[0], file.path())
         .map_err(|error| error.to_string())?
@@ -290,7 +293,20 @@ fn apply_file(
         TranslationResourceKind::Template | TranslationResourceKind::Flowchart
     ) {
         let template = xml_template_fields(root, &resource).map_err(|error| error.to_string())?;
-        let translated = apply_template(root, template, &mut fields, options, languages)?;
+        let translated = apply_template(
+            root,
+            template,
+            &mut fields,
+            options,
+            languages,
+            |key, lang| {
+                source_fallbacks.contains(&(
+                    file.path().as_str().to_owned(),
+                    key.to_owned(),
+                    lang.to_owned(),
+                ))
+            },
+        )?;
         return write_file(file, &document, translated, &fields);
     }
     let properties = match resource.kind {
@@ -429,6 +445,7 @@ fn apply_template(
     edits: &mut FieldEdits<'_>,
     options: &PreviewOptions<'_>,
     languages: &BTreeMap<String, RegisteredLanguage>,
+    is_fallback: impl Fn(&str, &str) -> bool,
 ) -> Result<XmlElement, String> {
     let fields = template
         .fields
@@ -497,12 +514,22 @@ fn apply_template(
                     continue;
                 };
                 let mut variants = literal.variants;
+                let mut changed = false;
                 for &(language, value) in targets {
                     if let Some(value) = value {
+                        if variants.get(language).is_some_and(|old| {
+                            old == value || !old.is_empty() && is_fallback(key, language)
+                        }) {
+                            continue;
+                        }
                         variants.insert(language.to_owned(), value.to_owned());
+                        changed = true;
                     } else {
-                        variants.remove(language);
+                        changed |= variants.remove(language).is_some();
                     }
+                }
+                if !changed {
+                    continue;
                 }
                 // DCS expressions keep translations on a single line.
                 let mut values: Vec<_> = variants.into_iter().collect();
@@ -547,14 +574,24 @@ fn apply_template(
                     }
                 }
             } else {
+                let is_item = |item: &XmlElement| {
+                    item.name().local() == "item" && scope.matches(item, Some(DESIGNER_DATA_CORE))
+                };
+                // A format may contain only the output of a previous language import.
+                let prototype = if key.starts_with("Formats.") {
+                    children(node)
+                        .find(|item| is_item(item))
+                        .and_then(|item| child(item, "lang"))
+                        .map(leaf_text)
+                        .transpose()?
+                } else {
+                    None
+                };
                 update_pairs(
                     output,
-                    |item| {
-                        item.name().local() == "item"
-                            && scope.matches(item, Some(DESIGNER_DATA_CORE))
-                    },
+                    is_item,
                     ("lang", "content"),
-                    options.source_language,
+                    prototype.as_deref().unwrap_or(options.source_language),
                     targets,
                 )?;
             }

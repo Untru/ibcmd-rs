@@ -353,6 +353,7 @@ pub(crate) fn preview_selected_with_fallbacks(
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok(ResourceFields {
                 fields,
+                expressions,
                 format_keys,
                 unsupported_commands,
             }) => {
@@ -387,7 +388,11 @@ pub(crate) fn preview_selected_with_fallbacks(
                         entries.push(diagnostic);
                     }
                 }
-                for (key, variants) in fields {
+                for ((key, variants), is_expression) in fields
+                    .into_iter()
+                    .map(|entry| (entry, false))
+                    .chain(expressions.into_iter().map(|entry| (entry, true)))
+                {
                     if variants.is_empty() && !rebuild_localized {
                         continue;
                     }
@@ -501,6 +506,27 @@ pub(crate) fn preview_selected_with_fallbacks(
                                     continue;
                                 }
                                 entry.status = PreviewStatus::Cleared;
+                            }
+                        }
+                        if is_expression
+                            && let (Some(source), Some(value), Some(origin)) = (
+                                entry.source.as_deref(),
+                                entry.value.as_deref(),
+                                entry.dictionary.first(),
+                            )
+                            && let Some((reason, blocking)) = crate::bsl::placeholder_issue(
+                                &crate::bsl::placeholders(source),
+                                value,
+                                options.placeholder_policy,
+                            )
+                        {
+                            entry.detail = Some(format!(
+                                "{reason} {target} translation from {}:{}",
+                                origin.path.display(),
+                                origin.line
+                            ));
+                            if blocking {
+                                entry.status = PreviewStatus::InvalidTranslation;
                             }
                         }
                         entries.push(entry);
@@ -745,6 +771,7 @@ type Fields = BTreeMap<String, BTreeMap<String, String>>;
 
 struct ResourceFields {
     fields: Fields,
+    expressions: Vec<(String, BTreeMap<String, String>)>,
     format_keys: BTreeSet<String>,
     unsupported_commands: Vec<String>,
 }
@@ -838,6 +865,7 @@ fn read_fields(
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
+    let mut expressions = Vec::new();
     let mut format_keys = BTreeSet::new();
     let mut unsupported_commands = Vec::new();
     match (resource.kind, options.domain) {
@@ -1015,7 +1043,8 @@ fn read_fields(
                         &key,
                         options.source_language,
                     ) {
-                        fields.insert(literal.key, literal.variants);
+                        // Repeated NStr calls may have different inline translations.
+                        expressions.push((literal.key, literal.variants));
                     }
                     continue;
                 }
@@ -1057,6 +1086,7 @@ fn read_fields(
     }
     Ok(ResourceFields {
         fields,
+        expressions,
         format_keys,
         unsupported_commands,
     })

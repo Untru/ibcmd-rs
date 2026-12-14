@@ -120,9 +120,112 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
 }
 
 #[test]
+fn edt_adds_another_language_to_a_format_without_source_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(temp.path());
+    let mut opts = options(Edt);
+    opts.fill_empty_from_source = true;
+    let sheet = CELL.replace(
+        "</document>",
+        "<format/><format><format/></format></document>",
+    );
+    let first = apply_xml_translations(&source(Edt, &sheet), None, &[project], &opts).unwrap();
+    let mut files = first.tree.entries().to_vec();
+    let config = files
+        .iter_mut()
+        .find(|f| f.path().as_str().ends_with("/Configuration.mdo"))
+        .unwrap();
+    *config = entry(config.path().as_str(), &std::str::from_utf8(config.bytes()).unwrap().replace("</Configuration>", "<languages><name>Russian</name><languageCode>ru</languageCode></languages></Configuration>"));
+    let tree = SourceTree::new(files).unwrap();
+    fs::write(
+        temp.path()
+            .join("src/CommonTemplates/Sheet/Template_ru.lstr"),
+        "Formats.2.Content=Second format\n",
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    opts.target_languages = &["ru"];
+    let result = apply_xml_translations(&tree, None, &dictionaries, &opts).unwrap();
+    let file = result
+        .tree
+        .entries()
+        .iter()
+        .find(|f| f.path().as_str().ends_with(".mxlx"))
+        .unwrap();
+    let xml = std::str::from_utf8(file.bytes()).unwrap();
+    assert!(xml.contains("<v8:lang>ro</v8:lang><v8:content>Localized format</v8:content>"));
+    assert!(xml.contains("<v8:lang>ru</v8:lang><v8:content>Second format</v8:content>"));
+}
+
+#[test]
+fn repeated_dcs_source_fill_preserves_an_existing_translation() {
+    let xml = COMPOSITION.replace(
+        "Sum(Amount)",
+        r#"NStr("en = 'year'") + NStr("en = 'year'; ro = 'existing'")"#,
+    );
+    let tree = source_with_templates(Edt, CELL, &xml);
+    let mut opts = options(Edt);
+    opts.fill_empty_from_source = true;
+    let temp = tempfile::tempdir().unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary(temp.path())], &opts).unwrap();
+    let file = result
+        .tree
+        .entries()
+        .iter()
+        .find(|f| f.path().as_str().ends_with(".dcs"))
+        .unwrap();
+    let output = std::str::from_utf8(file.bytes())
+        .unwrap()
+        .replace("&quot;", "\"");
+    assert!(
+        output
+            .contains(r#"NStr("en = 'year'; ro = 'year'") + NStr("en = 'year'; ro = 'existing'")"#),
+        "{output}"
+    );
+}
+
+#[test]
+fn dcs_validates_format_arguments_before_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp
+        .path()
+        .join("src/Reports/Report/Templates/Schema/Template_ro.lstr");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let xml = COMPOSITION.replace("Sum(Amount)", r#"NStr("en = 'Order %1'")"#);
+    let tree = source_with_templates(Edt, CELL, &xml);
+    let mut opts = options(Edt);
+    let project = |value: &str| {
+        fs::write(
+            &path,
+            format!("Parameter.Caption.Expr.Expression.NStr.Order\\ %1.Value={value}\n"),
+        )
+        .unwrap();
+        [DictionaryProject::read(temp.path(), "Main").unwrap()]
+    };
+    let changed = project("Order %2");
+    assert!(apply_xml_translations(&tree, None, &changed, &opts).is_err());
+    opts.placeholder_policy = ibcmd_translation::NstrPlaceholderPolicy::LanguageTool;
+    let result = apply_xml_translations(&tree, None, &changed, &opts).unwrap();
+    let edit = result
+        .inventory
+        .entries
+        .iter()
+        .find(|item| item.source.as_deref() == Some("Order %1"))
+        .unwrap();
+    assert_eq!(edit.value.as_deref(), Some("Order %2"));
+    assert!(
+        edit.detail
+            .as_deref()
+            .unwrap()
+            .contains("Template_ro.lstr:1")
+    );
+    assert!(apply_xml_translations(&tree, None, &project("Order %(1"), &opts).is_err());
+}
+
+#[test]
 fn dcs_expression_nstr_uses_its_own_key_and_keeps_the_surrounding_expression() {
     let xml = COMPOSITION
-        .replace("</title></field>", r#"</title><presentationExpression>NStr("en = 'year'") + NStr("en = 'year'")</presentationExpression></field>"#)
+        .replace("</title></field>", r#"</title><presentationExpression>NStr("en = 'year'") + NStr("en = 'year'; ro = 'an'")</presentationExpression></field>"#)
         .replace("Sum(Amount)", r#"NStr("en = 'year'")"#)
         .replace("</DataCompositionSchema>", r#"<calculatedField><dataPath>Period</dataPath><expression>Format(Date, NStr("en = 'DF=''q ""quarter""'''"))</expression></calculatedField></DataCompositionSchema>"#);
     let temp = tempfile::tempdir().unwrap();
