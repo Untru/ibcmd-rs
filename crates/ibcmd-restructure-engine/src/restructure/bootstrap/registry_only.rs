@@ -15,13 +15,14 @@ use ibcmd_metadata_model::metadata_model::{
         owned_object_names, write_document,
     },
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
+    root::ConfigurationShape,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
         COMMON_FORM_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
-        StaticRegistryKind,
+        LANGUAGE_KIND, StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -192,6 +193,42 @@ fn collect_nested_subsystems(
         )?;
     }
     Ok(())
+}
+
+// 8.3.27 can read common forms saved under the 8.5 root layout. Keep the
+// selected XML projection, but reconstruct those stored descriptors with
+// the original writer. Any property lost in projection must still fail
+// complete AST equality below.
+fn descriptor_writer<'a>(
+    context: &'a ExportContext,
+    shape: ConfigurationShape,
+    children: &[(String, Vec<String>)],
+) -> &'a str {
+    use super::{BootstrapProfile, Compat};
+    let (version, _) = BootstrapProfile::Platform83.version_and_newest();
+    if shape != ConfigurationShape::V76
+        || context.version != version
+        || context.compat != Compat(8, 3, 27)
+    {
+        return &context.version;
+    }
+    let mut language = false;
+    let mut forms = false;
+    for (kind, ids) in children {
+        if ids.is_empty() {
+            continue;
+        }
+        match kind.as_str() {
+            LANGUAGE_KIND if !language && ids.len() == 1 => language = true,
+            COMMON_FORM_KIND if !forms => forms = true,
+            _ => return &context.version,
+        }
+    }
+    if language && forms {
+        BootstrapProfile::Platform85.version_and_newest().0
+    } else {
+        &context.version
+    }
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -442,7 +479,8 @@ pub(super) fn verify(
             }
         }
     }
-    let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
+    let writer = descriptor_writer(context, shape, children);
+    let compiler = DescriptorContext::with_closed_files(&anchor, writer, &files, shape)?;
     let mut headers = HashMap::new();
     headers.try_reserve(candidates.len())?;
     for candidate in candidates {
@@ -620,5 +658,45 @@ pub(super) fn validate_identity(
             validate_registry_synonyms(synonyms)
         }
         _ => validate_registry_identity(name, synonyms),
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::{COMMON_FORM_KIND, ConfigurationShape, LANGUAGE_KIND, descriptor_writer};
+    use crate::restructure::bootstrap::BootstrapProfile::{Platform83, Platform85};
+
+    #[test]
+    fn newer_writer_is_limited_to_the_measured_common_form_graph() {
+        let (_, newest) = Platform83.version_and_newest();
+        let context = Platform83.context(newest).unwrap();
+        let old = Platform83.context(80326).unwrap();
+        let (new_writer, _) = Platform85.version_and_newest();
+        let language = (LANGUAGE_KIND.to_owned(), vec!["lang".to_owned()]);
+        let forms = (
+            COMMON_FORM_KIND.to_owned(),
+            vec!["first".to_owned(), "second".to_owned()],
+        );
+        let cohort = vec![language.clone(), forms.clone()];
+        let shape = ConfigurationShape::V76;
+        assert_eq!(descriptor_writer(&context, shape, &cohort), new_writer);
+        assert_eq!(descriptor_writer(&old, shape, &cohort), old.version);
+        assert_eq!(
+            descriptor_writer(&context, ConfigurationShape::V68, &cohort),
+            context.version
+        );
+        for graph in [
+            vec![forms.clone()],
+            vec![language.clone()],
+            vec![language.clone(), forms.clone(), language.clone()],
+            vec![
+                language.clone(),
+                forms.clone(),
+                ("Catalog".into(), vec!["other".into()]),
+            ],
+            vec![(LANGUAGE_KIND.into(), vec!["a".into(), "b".into()]), forms],
+        ] {
+            assert_eq!(descriptor_writer(&context, shape, &graph), context.version);
+        }
     }
 }
