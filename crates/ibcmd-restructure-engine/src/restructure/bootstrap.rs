@@ -57,11 +57,12 @@ use ibcmd_compiler_families::compiler::families::assets::{
     SourceAssetCodec, SourceAssetRegistry, SourceAssetRole,
 };
 use ibcmd_metadata_model::metadata_model::{
-    brace::NIL_UUID,
+    bodies_flowchart::GraphicalLayout,
+    brace::{Brace, NIL_UUID},
     common::Header,
     export::{ExportContext, NameIndex, decode_object, object_names, write_document},
     objects::parts::Compat,
-    root::export::{configuration_section_ids, configuration_service_facts},
+    root::export::{configuration_section_ids, configuration_service_facts, stored_shape},
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
@@ -149,22 +150,79 @@ fn supported_descriptor_kind(kind: &str) -> bool {
         || kind == exchange_plan::KIND
 }
 
-fn retained_template(
-    profile: BootstrapProfile,
-    compatibility: u32,
-    owner: &str,
-    descriptor: &[u8],
-) -> Result<resources::Body> {
-    let (header, body) = resources::decode(
-        COMMON_TEMPLATE_KIND,
-        descriptor,
-        &profile.context(compatibility)?,
-    )?;
-    ensure!(
-        header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
-        "retained CommonTemplate descriptor identity differs"
-    );
-    Ok(body)
+/// A retained copy uses the target XML dialect for its descriptor. A
+/// verified compatible V76 root can independently bind the physical body.
+pub struct RetainedTemplates {
+    context: ExportContext,
+    layout: GraphicalLayout,
+}
+
+impl RetainedTemplates {
+    pub fn new(profile: BootstrapProfile, compatibility: u32) -> Result<Self> {
+        let context = profile.context(compatibility)?;
+        Ok(Self {
+            layout: GraphicalLayout::for_target(&context),
+            context,
+        })
+    }
+
+    /// Only for an identical reimport with an unchanged root descriptor.
+    /// Re-establish the same root projection as initial publication before
+    /// accepting a retained 8.5 graphical schema on the 8.3.27 target.
+    pub fn bind_reimport_root(
+        mut self,
+        root: &Brace,
+        descriptors: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        let facts = configuration_service_facts(root)?;
+        let writer =
+            registry_only::descriptor_writer(&self.context, stored_shape(root)?, &facts.children);
+        if writer == self.context.version {
+            return Ok(self);
+        }
+        ensure!(
+            facts.compatibility == BootstrapProfile::Platform83.version_and_newest().1
+                && writer == BootstrapProfile::Platform85.version_and_newest().0,
+            "unverified retained template writer"
+        );
+        self.context
+            .names
+            .add(&object_names("Configuration", root)?);
+        for (kind, ids) in &facts.children {
+            for id in ids {
+                let descriptor = descriptors.get(id).context("missing retained descriptor")?;
+                let names = object_names(kind, &parse_row_strict(descriptor)?)?;
+                ensure!(names.uuid == *id, "retained descriptor identity differs");
+                self.context.names.add(&names);
+            }
+        }
+        self.context.names.validate_unique_logical_names()?;
+        decode_object("Configuration", root, &self.context)
+            .context("invalid retained configuration projection")?;
+        self.layout = GraphicalLayout::Through85;
+        Ok(self)
+    }
+
+    fn decode(&self, owner: &str, descriptor: &[u8]) -> Result<resources::Body> {
+        let (header, body) =
+            resources::decode(COMMON_TEMPLATE_KIND, descriptor, &self.context, self.layout)?;
+        ensure!(
+            header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
+            "retained CommonTemplate descriptor identity differs"
+        );
+        Ok(body)
+    }
+
+    pub fn validate_copy(
+        &self,
+        owner: &str,
+        descriptor: &[u8],
+        suffix: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let body = self.decode(owner, descriptor)?;
+        resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+    }
 }
 
 /// A byte-identical complete reimport still requires typed validation.
@@ -178,8 +236,7 @@ pub fn validate_retained_template_copy(
     suffix: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let body = retained_template(profile, compatibility, owner, descriptor)?;
-    resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+    RetainedTemplates::new(profile, compatibility)?.validate_copy(owner, descriptor, suffix, bytes)
 }
 
 /// The shared measured decoder for an already retained ordinary scalar
@@ -191,7 +248,7 @@ pub fn retained_scalar_template_kind(
     owner: &str,
     descriptor: &[u8],
 ) -> Result<protocol::ScalarTemplateKind> {
-    let body = retained_template(profile, compatibility, owner, descriptor)?;
+    let body = RetainedTemplates::new(profile, compatibility)?.decode(owner, descriptor)?;
     let resources::Body::Template(kind) = body else {
         bail!("retained descriptor is not a scalar template");
     };
@@ -915,7 +972,7 @@ fn plan_with(
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
                 COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
                     let (header, body) =
-                        resources::decode_with_layout(&kind, blob, &context, graphical_layout)?;
+                        resources::decode(&kind, blob, &context, graphical_layout)?;
                     ensure!(
                         common_resources.insert(object.clone(), body).is_none(),
                         "duplicate common resource owner"

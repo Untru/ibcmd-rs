@@ -28,8 +28,8 @@ use ibcmd_restructure::{
     service_cache::{COMMON_TEMPLATE_KIND, ROLE_KIND, configuration_rows as service},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
-    validate_retained_scalar_template_body, validate_retained_template_copy,
+    BootstrapProfile, RetainedTemplates, ServiceRow, retained_scalar_template_kind,
+    validate_module_payload, validate_retained_scalar_template_body,
 };
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
@@ -333,7 +333,7 @@ impl<'a, 'r> Provider<'a, 'r> {
     /// Classify every physically staged body of a declared CommonTemplate
     /// even when its bytes are identical. Both ordinary publication routes
     /// must bind the root owner, exact retained descriptor, suffix and codec.
-    fn validate_staged_templates(&self, inputs: &Inputs) -> Result<()> {
+    fn validate_staged_templates(&self, inputs: &Inputs, mode: OrdinaryStage) -> Result<()> {
         let root_owner =
             parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?
                 .configuration_uuid;
@@ -351,11 +351,21 @@ impl<'a, 'r> Provider<'a, 'r> {
             .into_iter()
             .map(|id| id.to_ascii_lowercase())
             .collect();
+        if templates.is_empty() {
+            return Ok(());
+        }
+        let mut retained = RetainedTemplates::new(self.profile, self.compatibility)?;
+        if mode == OrdinaryStage::IdenticalReimport
+            && inputs.old_root == inputs.staged_root
+            && self.old.same_row_parts(self.staged, &root_owner)
+        {
+            retained = retained.bind_reimport_root(&root, &inputs.old_descriptors)?;
+        }
         for name in self.staged.names() {
             if let RowName::Body { owner, suffix } = parse_row_name(name)
                 && templates.contains(owner)
             {
-                self.validate_template_body(inputs, name, owner, suffix)?;
+                self.validate_template_body(inputs, name, owner, suffix, &retained)?;
             }
         }
         Ok(())
@@ -391,6 +401,7 @@ impl<'a, 'r> Provider<'a, 'r> {
         name: &str,
         owner: &str,
         suffix: &str,
+        templates: &RetainedTemplates,
     ) -> Result<()> {
         // The caller binds the declared root owner; the shared apply
         // checker independently resolves it in its complete graph. Never
@@ -424,15 +435,9 @@ impl<'a, 'r> Provider<'a, 'r> {
             "unversioned CF template requires an exact copy"
         );
         if copy {
-            validate_retained_template_copy(
-                self.profile,
-                self.compatibility,
-                owner,
-                &descriptor,
-                suffix,
-                &previous,
-            )
-            .context("invalid retained CommonTemplate body")?;
+            templates
+                .validate_copy(owner, &descriptor, suffix, &previous)
+                .context("invalid retained CommonTemplate body")?;
         } else {
             let kind = retained_scalar_template_kind(
                 self.profile,
@@ -893,7 +898,7 @@ pub(super) fn enum_order(
         }
     }
     let provider = Provider::new(&old, &staged, profile, false, None)?;
-    provider.validate_staged_templates(&inputs)?;
+    provider.validate_staged_templates(&inputs, OrdinaryStage::Change)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         !verdict.incomplete
@@ -1150,7 +1155,7 @@ pub(super) fn check_change(
     if mode == OrdinaryStage::IdenticalReimport {
         provider.cf_placeholder_body = cf_placeholder_body(&old, &inputs)?;
     }
-    provider.validate_staged_templates(&inputs)?;
+    provider.validate_staged_templates(&inputs, mode)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         !verdict.needs_restructuring
@@ -1334,7 +1339,7 @@ pub(super) fn catalog_addition(
     // no changed body is admitted in this structural transition. Equality
     // alone, however, is not the typed admission of a staged template.
     let provider = Provider::new(&old, &staged, profile, false, None)?;
-    provider.validate_staged_templates(&inputs)?;
+    provider.validate_staged_templates(&inputs, OrdinaryStage::Change)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         provider.changed.borrow().is_empty(),

@@ -233,7 +233,7 @@ fn collect_nested_subsystems(
 // The physical writer follows the root layout. Only a V76 root verified by
 // decode_object against the 8.3.27 projection may cross this boundary. Its
 // supported children still undergo the ordinary type and AST checks below.
-fn descriptor_writer<'a>(
+pub(super) fn descriptor_writer<'a>(
     context: &'a ExportContext,
     shape: ConfigurationShape,
     children: &[(String, Vec<String>)],

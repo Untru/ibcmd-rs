@@ -48,11 +48,7 @@ pub(super) enum Body {
 /// Require complete AST identity via the typed descriptor's inverse writer.
 /// This refuses all unknown envelopes, fields and malformed reserved values,
 /// even if the older exporter could project them into a valid XML document.
-pub(super) fn decode(kind: &str, blob: &[u8], context: &ExportContext) -> Result<(Header, Body)> {
-    decode_with_layout(kind, blob, context, GraphicalLayout::for_target(context))
-}
-
-pub(super) fn decode_with_layout(
+pub(super) fn decode(
     kind: &str,
     blob: &[u8],
     context: &ExportContext,
@@ -315,6 +311,68 @@ fn publish_help_index(
 mod tests {
     use super::*;
     use ibcmd_restructure::names::deflate;
+
+    #[test]
+    fn graphical_publication_requires_projectable_retained_root() {
+        use super::super::{BootstrapProfile::Platform83, RetainedTemplates};
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, compile_descriptor, root::ConfigurationShape,
+        };
+        use std::sync::Arc;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/tiny-source");
+        let configuration = std::fs::read_to_string(source.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "<CompatibilityMode>Version8_5_1",
+                "<CompatibilityMode>Version8_3_27",
+            )
+            .replace(
+                "<CommonModule>ФайловаяБазаПроверка</CommonModule>",
+                "<CommonTemplate>Drawing</CommonTemplate>",
+            );
+        let language = std::fs::read_to_string(source.join("Languages/English.xml")).unwrap();
+        let drawing = format!(
+            r#"{}<CommonTemplate uuid="00000000-0000-0000-0000-000000000022"><Properties><Name>Drawing</Name><Synonym/><Comment/><TemplateType>GraphicalSchema</TemplateType></Properties></CommonTemplate></MetaDataObject>"#,
+            language.split_once("<Language ").unwrap().0
+        );
+        let validate = |configuration: &str, omit_language: bool| {
+            let files = [
+                ("Configuration.xml", configuration),
+                ("Languages/English.xml", &language),
+                ("CommonTemplates/Drawing.xml", &drawing),
+            ]
+            .map(|(name, xml)| (source.join(name), Arc::new(xml.as_bytes().to_vec())));
+            let compiler = DescriptorContext::with_closed_files(
+                &source,
+                "2.21",
+                &files,
+                ConfigurationShape::V76,
+            )
+            .unwrap();
+            let mut root = None;
+            let mut descriptors = BTreeMap::new();
+            for entry in compiler.index.objects.values() {
+                let (_, xml) = files.iter().find(|(path, _)| path == &entry.path).unwrap();
+                let descriptor =
+                    compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap();
+                if entry.kind == "Configuration" {
+                    root = Some(parse_row_strict(&descriptor).unwrap());
+                } else if entry.kind != "Language" || !omit_language {
+                    descriptors.insert(entry.uuid.clone(), descriptor);
+                }
+            }
+            let retained = RetainedTemplates::new(Platform83, 80327).unwrap();
+            assert_eq!(retained.layout, GraphicalLayout::Legacy);
+            retained.bind_reimport_root(&root.unwrap(), &descriptors)
+        };
+        let verified = validate(&configuration, false).unwrap();
+        assert_eq!(verified.context.version, "2.20");
+        assert_eq!(verified.layout, GraphicalLayout::Through85);
+        assert!(validate(&configuration, true).is_err());
+        let caption = configuration.replace("<Caption/>", "<Caption><v8:item><v8:lang>en</v8:lang><v8:content>Caption</v8:content></v8:item></Caption>");
+        assert!(validate(&caption, false).is_err());
+    }
 
     #[test]
     fn graphical_publication_rejects_newer_color_and_font_storage_on_83() {
