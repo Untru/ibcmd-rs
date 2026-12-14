@@ -8148,6 +8148,36 @@ fn indexes_table_current_data_metadata_uuid_bindings_per_table_and_rejects_colli
         Some("Items.ВыбранныеОтправители.CurrentData.Отправитель")
     );
 
+    let owner_table = table.replace("ВыбранныеОтправители", "Rows");
+    let editor = field("149", "EditorOwner").replace("{18,", "{0,");
+    let refs = BTreeMap::from([
+        (
+            table_binding_uuid.to_owned(),
+            "Catalog.Doc.TabularSection.Rows".to_owned(),
+        ),
+        (
+            column_binding_uuid.to_owned(),
+            "Catalog.Doc.TabularSection.Rows.Attribute.Owner".to_owned(),
+        ),
+    ]);
+    let indexes = collect_form_child_item_indexes_with_object_refs(
+        &[&owner_table, &editor],
+        &[data_path_typed_form_attribute(
+            "1",
+            "Object",
+            "cfg:CatalogObject.Doc",
+        )],
+        &refs,
+        None,
+    );
+    assert_eq!(
+        indexes
+            .type_link_data_path_by_table_column
+            .get(&("81".to_owned(), format!("0|{column_binding_uuid}")))
+            .map(String::as_str),
+        Some("Items.Rows.CurrentData.Owner")
+    );
+
     let conflicting = field("150", "ВыбранныеОтправителиДругойОтправитель");
     let ambiguous = collect_form_child_item_indexes_with_object_refs(
         &[table.as_str(), sender.as_str(), conflicting.as_str()],

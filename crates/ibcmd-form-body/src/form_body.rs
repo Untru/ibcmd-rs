@@ -12540,13 +12540,26 @@ pub(super) fn collect_form_child_item_indexes_with_object_refs(
         let Some(column_name) = column_name.as_ref() else {
             continue;
         };
+        // A bound field may be named independently of its metadata column.
+        // Only use a UUID pair that identifies this owner's exact section.
+        let member = indexes
+            .bound_attribute_id_by_table_id
+            .get(table_id)
+            .and_then(|id| attribute_metadata_owners_by_id.get(id))
+            .and_then(|owner| {
+                current_data_metadata_member(
+                    owner,
+                    table_binding_key,
+                    column_binding_key,
+                    object_refs,
+                )
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| normalize_form_table_column_name(table_name, column_name));
         insert_unambiguous_form_binding(
             &mut table_current_data_routes,
             (table_id.clone(), column_binding_key.clone()),
-            format!(
-                "Items.{table_name}.CurrentData.{}",
-                normalize_form_table_column_name(table_name, column_name)
-            ),
+            format!("Items.{table_name}.CurrentData.{member}"),
         );
     }
     for ((table_id, column_binding_key), column_name) in
@@ -29122,6 +29135,24 @@ pub(super) fn normalize_form_standard_data_path_name(name: &str) -> String {
         .iter()
         .find_map(|(source, target)| (*source == name).then_some((*target).to_string()))
         .unwrap_or_else(|| name.to_string())
+}
+
+fn current_data_metadata_member<'a>(
+    owner: &FormAttributeMetadataOwner,
+    table_key: &str,
+    column_key: &str,
+    object_refs: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let table = object_refs.get(form_table_uuid_binding_key(table_key)?.strip_prefix("0|")?)?;
+    let column = object_refs.get(form_table_uuid_binding_key(column_key)?.strip_prefix("0|")?)?;
+    let section = parse_metadata_data_path(table)?;
+    if section.role() != MetadataDataPathRole::TabularSection
+        || !form_attribute_matches_metadata_owner(owner, &section.owner_reference())
+    {
+        return None;
+    }
+    let member = column.strip_prefix(table)?.strip_prefix(".Attribute.")?;
+    (!member.is_empty() && !member.contains('.')).then_some(member)
 }
 
 fn form_table_uuid_binding_key(binding_key: &str) -> Option<&str> {
