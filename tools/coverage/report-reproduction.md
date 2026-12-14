@@ -158,6 +158,8 @@ SHA-256 исполняемых файлов
     python -B tools/coverage/reproduce_reports.py BIN
     python -B tools/coverage/reproduce_reports.py BIN --forms-85
     python -B tools/coverage/reproduce_reports.py BIN --adoption
+    python -B tools/coverage/reproduce_reports.py BIN --movements
+    python -B tools/coverage/reproduce_reports.py BIN --register-edit
     cargo test --locked -p ibcmd-rs --lib --no-default-features mssql_extension_tree_load::versioned::
     cargo test --locked --no-fail-fast -p ibcmd-xml -p ibcmd-format-schema -p ibcmd-moxel --test report_trials
 
@@ -165,5 +167,8 @@ SHA-256 исполняемых файлов
 Скрипт выводит JSON для каждого примера и возвращает ненулевой код, пока есть
 воспроизведённый отказ или неожиданный результат. Статус reproduced требует
 код 2, ожидаемую диагностику и отсутствие непустого результата. Для отрицательных
-контролей проверяется точная причина отказа. Для успешных сценариев с обратной
-выгрузкой дополнительно проверяются значения свойств.
+контролей ищется фрагмент ожидаемого сообщения в журнале. Для форм проверяются
+выбранные свойства и привязки. В #1108 и #1109 деревья сравниваются с контрольной
+выгрузкой. Если ошибка одинаково влияет на контроль и вариант, такое сравнение
+её не обнаружит. Отдельная серия восьми выгрузок макетов #1115 в команды выше
+не входит.

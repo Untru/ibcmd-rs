@@ -96,7 +96,8 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
                 dest.write_bytes(data)
         if previous:
             (root / "old.cfe").write_bytes(previous)
-        env = dict(os.environ, IBCMD_RS_REPORT_ISSUE="0", PATH="", TMP=tmp, TEMP=tmp, TMPDIR=tmp)
+        env = dict(os.environ, IBCMD_RS_REPORT_ISSUE="0", IBCMD_RS_TELEMETRY="0",
+                   PATH="", TMP=tmp, TEMP=tmp, TMPDIR=tmp)
         result = subprocess.run([binary, *command.split()], cwd=root, env=env,
                                 capture_output=True, timeout=90)
         log = (result.stdout + result.stderr).decode("utf-8", "replace")
@@ -221,6 +222,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--register-edit", action="store_true", help="edit a form during and after register adoption")
+    modes.add_argument("--movements", action="store_true", help="check recorder document movements on both profiles")
     modes.add_argument("--adoption", action="store_true", help="only replay owner bindings on both profiles")
     modes.add_argument("--forms-85", action="store_true", help="only replay forms on 8.5.1.1150")
     args = parser.parse_args()
@@ -235,7 +238,11 @@ def main():
         counts[status] += 1
         return output
 
-    if args.adoption:
+    if args.register_edit:
+        check_register_edit(check)
+    elif args.movements:
+        check_movements(check)
+    elif args.adoption:
         check_adoption(check)
     elif args.forms_85:
         check_forms(check, "8.5.1.1150", "8.5.1")
@@ -243,6 +250,76 @@ def main():
         check_reports(check)
     print(json.dumps({"summary": counts}))
     return int(any(key not in ("ok", "rejected-control", "unchanged") for key in counts))
+
+
+def check_register_edit(check):
+    """Reference a sparse register in a form, either during adoption or one update later."""
+    key = "CommonForms/Cov_ActivationForm/Ext/Form.xml"
+    register = "InformationRegisters/ProbeSparseHistory.xml"
+    binding = (b'<Attributes>\r\n\t\t<Attribute name="Rows" id="1">\r\n\t\t\t<Type>\r\n'
+               b'\t\t\t\t<v8:Type>cfg:InformationRegisterRecordSet.ProbeSparseHistory</v8:Type>\r\n'
+               b'\t\t\t</Type>\r\n\t\t</Attribute>\r\n\t</Attributes>')
+    for version, edt in (("8.3.27.2214", EDT), ("8.5.1.1150", EDT85)):
+        profile = version.rsplit(".", 1)[0]
+        label = "1116-edit-" + profile
+        donor = trials.DONOR
+        try:
+            if version == "8.5.1.1150":
+                trials.DONOR = trials.ROOT / version
+            base = trials.register_base()
+        finally:
+            trials.DONOR = donor
+        inputs = dict(trials.extension_cases())
+        trees = []
+        for name in ("control-extension", "1116-sparse"):
+            data = inputs[name]
+            pmf = "DT-INF/PROJECT.PMF"
+            data[pmf] = data[pmf].replace(b"8.3.27", profile.encode())
+            if name == "1116-sparse":
+                data = trials.replace(data, trials.CONFIG, b"1.0.0.2", b"1.0.0.3")
+            tree = check(label + "-" + name, edt, data)
+            if not tree:
+                break
+            tree = trials.replace(tree, "Configuration.xml", b"</Language>",
+                                  b"</Language>\r\n\t\t\t<CommonForm>Cov_ActivationForm</CommonForm>")
+            for path in ("CommonForms/Cov_ActivationForm.xml", key):
+                tree[path] = (trials.ROOT / version / "extensions/restructuring/input/baseline" / path).read_bytes()
+            trees.append(tree)
+        if len(trees) != 2:
+            continue
+        start, sparse = trees
+        if b"GeneratedType" in sparse[register]:
+            raise RuntimeError("expected a sparse register")
+        old = check(label + "-start", CONTEXT.replace("8.3.27", profile), start, base=base)
+        if not old:
+            continue
+        load = f"cf load --platform {profile} --base old.cfe --base-source base src out.cfe"
+        export = f"cf export --platform {profile} --base-source base input.cfe out"
+        bound = trials.replace(sparse, key, b"<Attributes/>", binding)
+        check(label + "-together", load, bound, base=base, previous=old)
+        added = check(label + "-register", load, sparse, base=base, previous=old)
+        if added:
+            changed = trials.replace(bound, "Configuration.xml", b"1.0.0.3", b"1.0.0.4")
+            updated = check(label + "-form", load, changed, base=base, previous=added)
+            if updated:
+                before = check(label + "-before", export, added, base=base)
+                after = check(label + "-after", export, updated, base=base)
+                if before and after and (before[register] != after[register]
+                                         or b"GeneratedType" not in after[register]
+                                         or after[key] != changed[key]):
+                    raise RuntimeError("changed register IDs or lost form binding")
+
+
+def check_movements(check):
+    for build in ("8.3.27.2214", "8.5.1.1150"):
+        platform = build.rsplit(".", 1)[0]
+        for member in ("LineNumber", "Active"):
+            label = f"1117-movement-{platform}-{member}"
+            tree = trials.movement_form(build, member)
+            blob = check(label, BOOT.replace("8.3.27", platform), tree)
+            if blob:
+                check(label + "-export", f"cf export --platform {platform} input.cf out",
+                      blob, expected_form=tree[trials.FORM])
 
 
 def check_adoption(check):
