@@ -625,7 +625,14 @@ fn plan_with(
                         "owned Form has more than one metadata owner"
                     );
                 }
-                owned_forms.bind_owner(object, &names.full_name, forms, legacy && kind == CATALOG_KIND, &staged, &mut context)?;
+                owned_forms.bind_owner(
+                    object,
+                    &names.full_name,
+                    forms,
+                    legacy && kind == CATALOG_KIND,
+                    &staged,
+                    &mut context,
+                )?;
             }
             if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
                 let members = Members::parse(kind, &tree)?;

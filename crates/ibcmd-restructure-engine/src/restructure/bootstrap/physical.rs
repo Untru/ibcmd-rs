@@ -482,11 +482,13 @@ pub(super) fn build(
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid));
             let document_index = attribute.indexing != 0
-                && (exchange_field || created.iter().any(|owner| {
-                    owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
-                }) || journals
-                    .iter()
-                    .any(|owner| attribute.applies_to(&owner.header.uuid)));
+                && (exchange_field
+                    || created.iter().any(|owner| {
+                        owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
+                    })
+                    || journals
+                        .iter()
+                        .any(|owner| attribute.applies_to(&owner.header.uuid)));
             let sequence_index = attribute.indexing != 0
                 && sequences
                     .iter()
