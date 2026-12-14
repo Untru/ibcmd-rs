@@ -12,7 +12,8 @@ use crate::{
             type_index::{Entry, Section, TypeSlot},
         },
         common::CommonAttributes,
-        create::Created,
+        create::{self, Created},
+        entry::{pattern_types, verify_index_key},
         names::DbNames,
         object::ObjectKind,
         plan::Running,
@@ -26,7 +27,7 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     brace::NIL_UUID,
     schema::{
-        DbSchema, PhysicalTable, TableView, TypeEntry, document_journal_entry,
+        DbSchema, FieldEntry, PhysicalTable, TableView, TypeEntry, document_journal_entry,
         document_journal_layout as l, physical_tables,
     },
     service_cache::{DOCUMENT_KIND, TYPE_SET_ORDER},
@@ -176,17 +177,24 @@ impl Journal {
             })
             .collect()
     }
-    pub(super) fn bind(&self, created: &[Created], common: &CommonAttributes) -> Result<()> {
+    pub(super) fn bind(&self, created: &[Created]) -> Result<()> {
         self.registered(created)?;
-        ensure!(
-            common.applying(&self.header.uuid).is_empty(),
-            "unrepresented DocumentJournal shared columns"
-        );
         Ok(())
     }
 
-    pub(super) fn allocate(&self, running: &mut Running) -> Result<()> {
+    pub(super) fn allocate(&self, running: &mut Running, common: &CommonAttributes) -> Result<()> {
         running.allocate(&self.header.uuid, l::TABLE_KIND)?;
+        super::physical::allocate_shared_fields(&self.header.uuid, running, common)?;
+        for attribute in common.applying(&self.header.uuid) {
+            if attribute.indexing != 0
+                && running
+                    .names_after
+                    .number_of(&attribute.uuid, l::BY_FIELD)
+                    .is_none()
+            {
+                running.allocate(&attribute.uuid, l::BY_FIELD)?;
+            }
+        }
         Ok(())
     }
     pub(super) fn append_names(&self, names: &DbNames, tables: &mut NamesTables) -> Result<()> {
@@ -212,6 +220,7 @@ impl Journal {
     pub(super) fn append_tables(
         &self,
         names: &DbNames,
+        context: &create::Context,
         created: &[Created],
         schema: &mut DbSchema,
         tables: &mut Vec<PhysicalTable>,
@@ -226,12 +235,44 @@ impl Journal {
             })
             .collect::<Result<Vec<_>>>()?;
         let types = number_types(&registered)?;
+        let mut shared_columns = Vec::new();
+        for attribute in context.common.applying(&self.header.uuid) {
+            let indexing = l::ColumnIndex::from_stored(attribute.indexing)
+                .context("unknown DocumentJournal common attribute indexing")?;
+            let number = names
+                .number_of(&attribute.uuid, "Fld")
+                .context("DocumentJournal shared field number missing")?;
+            let types = pattern_types(&attribute.pattern, &context.refs)?;
+            let field = FieldEntry::new(
+                &format!("Fld{number}"),
+                registered
+                    .iter()
+                    .any(|document| !attribute.applies_to(&document.uuid)),
+                types,
+            );
+            let index = (indexing != l::ColumnIndex::None)
+                .then(|| {
+                    names
+                        .number_of(&attribute.uuid, l::BY_FIELD)
+                        .context("DocumentJournal shared field index missing")
+                })
+                .transpose()?;
+            if index.is_some() {
+                verify_index_key(
+                    &field,
+                    &attribute.name,
+                    "DocumentJournal indexed shared field",
+                )?;
+            }
+            shared_columns.push((field, indexing, index));
+        }
         let entry = document_journal_entry(
             names
                 .number_of(&self.header.uuid, l::TABLE_KIND)
                 .context("DocumentJournal table number missing")?,
             &docs,
             types,
+            shared_columns,
         )?;
         tables.extend(physical_tables(&TableView::new(&entry)?)?);
         schema.append_initial(entry)?;

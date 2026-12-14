@@ -190,6 +190,7 @@ pub(super) fn build(
                         || accumulation_registers
                             .iter()
                             .any(|owner| owner.header.uuid == *id)
+                        || journals.iter().any(|owner| owner.header.uuid == *id)
                         || sequences.iter().any(|owner| owner.header.uuid == *id)
                         || calculation_charts
                             .iter()
@@ -213,7 +214,7 @@ pub(super) fn build(
         sequence.bind(&created)?;
     }
     for journal in journals {
-        journal.bind(&created, &common)?;
+        journal.bind(&created)?;
     }
     for register in calculation_registers {
         register.bind(calculation_charts, &created, &common)?;
@@ -457,6 +458,9 @@ pub(super) fn build(
                 || accumulation_registers
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || journals
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || sequences
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
@@ -476,10 +480,11 @@ pub(super) fn build(
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid));
             let document_index = attribute.indexing != 0
-                && (exchange_field
-                    || created.iter().any(|owner| {
-                        owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
-                    }));
+                && (exchange_field || created.iter().any(|owner| {
+                    owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
+                }) || journals
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid)));
             let sequence_index = attribute.indexing != 0
                 && sequences
                     .iter()
@@ -628,7 +633,7 @@ pub(super) fn build(
         external_sources::allocate_parameters(&mut running)?;
     }
     for journal in journals {
-        journal.allocate(&mut running)?;
+        journal.allocate(&mut running, &common)?;
     }
     service_tables.allocate(&mut running)?;
     for chart in calculation_charts {
@@ -846,7 +851,13 @@ pub(super) fn build(
         external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
     for journal in journals {
-        journal.append_tables(&running.names_after, &created, &mut schema, &mut tables)?;
+        journal.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
     }
     service_tables.append(&running.names_after, &mut schema, &mut tables)?;
     for chart in calculation_charts {

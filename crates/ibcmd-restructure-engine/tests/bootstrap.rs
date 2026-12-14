@@ -66,6 +66,8 @@ mod initial_enums;
 mod initial_resources;
 #[path = "../../../tests/common/initial_subsystems.rs"]
 mod initial_subsystems;
+#[path = "bootstrap/journal_fields.rs"]
+mod journal_fields;
 #[path = "bootstrap/nonpersistent.rs"]
 mod nonpersistent;
 #[path = "bootstrap/owned_forms.rs"]
@@ -243,6 +245,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    journal_fields: Option<journal_fields::Mode>,
     calculation_registers: Option<calculation_registers::Mode>,
     accounting_registers: Option<accounting_registers::Mode>,
     filter_criteria: Option<filter_criteria::Mode>,
@@ -709,6 +712,10 @@ fn source_with_additions(
             &mut files,
             mode,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.journal_fields {
+        journal_fields::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

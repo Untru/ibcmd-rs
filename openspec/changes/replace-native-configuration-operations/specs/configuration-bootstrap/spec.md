@@ -866,3 +866,15 @@ The bootstrap planner SHALL reproduce the legacy IsMetadata account relation and
 #### Scenario: Reject a mismatched or unsupported value tree
 - **WHEN** the row shape, account graph, code or description width, update mode or owner compatibility is outside the verified layout
 - **THEN** publication SHALL be refused before creating the table or seeding the account
+
+### Requirement: Shared document journal fields
+
+First publication SHALL bind journal common attributes to the existing document field and index numbers where available, allocating new numbers only for previously unbound entries. A journal field SHALL be nullable when at least one registered document lacks that common attribute.
+
+#### Scenario: Share the automatically applied journal field
+- **WHEN** the same common attribute applies to the journal and all registered documents
+- **THEN** the journal SHALL reuse the document field and include its non-null type without changing the standard date ordering
+
+#### Scenario: Explicit journal indexing
+- **WHEN** an indexed common attribute applies only to the journal
+- **THEN** the planner SHALL allocate the field and index once, use a nullable field, and compose the measured index according to the indexing mode
