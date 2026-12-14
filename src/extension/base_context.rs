@@ -23,11 +23,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
         .with_context(|| format!("read main configuration {}", path.display()))?;
     let document = MetadataXml::parse(&bytes)?;
     let object = document.object()?;
-    if object.name != "Configuration"
-        || object
-            .path(&["Properties", "ConfigurationExtensionPurpose"])
-            .is_some()
-    {
+    if object.name != "Configuration" || super::build::is_extension_root(object) {
         bail!("--base-source must be a main configuration XML dump, not an extension");
     }
     if document.version() != Some(version.as_str()) {

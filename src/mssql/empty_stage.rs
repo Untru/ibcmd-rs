@@ -222,10 +222,9 @@ impl EmptyStageContext {
             .map(str::to_owned)
             .or(declared_version)
             .ok_or_else(|| anyhow!("Configuration.xml declares no source version"))?;
-        let extension = crate::metadata_model::xml::MetadataXml::parse(&configuration)?
-            .object()?
-            .path(&["Properties", "ConfigurationExtensionPurpose"])
-            .is_some();
+        let extension = crate::extension::build::is_extension_root(
+            crate::metadata_model::xml::MetadataXml::parse(&configuration)?.object()?,
+        );
         let mut facts = configuration_facts(&configuration)?;
         // Body layouts follow the configuration, not the XML dialect: a 2.21
         // tree of an 8.3-compatible configuration stores 8.3 bodies (the

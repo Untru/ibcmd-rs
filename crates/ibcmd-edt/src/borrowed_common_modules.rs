@@ -35,7 +35,7 @@ pub(crate) struct BorrowedCommonModules {
 struct AdoptedModule {
     name: String,
     own: ObjectUuid,
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     controls: ModuleControls,
 }
 
@@ -133,11 +133,11 @@ impl AdoptedModule {
             attribute(root, "uuid").ok_or_else(|| EdtError::new("EDT CommonModule has no UUID"))?,
         )
         .map_err(EdtError::source)?;
-        let base = ObjectUuid::parse(
-            base.ok_or_else(|| EdtError::new("EDT adopted CommonModule has no base UUID"))?,
-        )
-        .map_err(EdtError::source)?;
-        if own == base {
+        let base = base
+            .map(ObjectUuid::parse)
+            .transpose()
+            .map_err(EdtError::source)?;
+        if base.as_ref() == Some(&own) {
             return Err(EdtError::new("EDT CommonModule adopts itself"));
         }
         let flags = flags.ok_or_else(|| EdtError::new("EDT CommonModule has no adoption flags"))?;
@@ -186,9 +186,12 @@ impl AdoptedModule {
                 "generated CommonModule differs from the EDT binding",
             ));
         }
-        let binding = value("ExtendedConfigurationObject", &self.base.to_string())?;
-        let mut properties = insert_before(properties, "Global", binding)?;
-        properties = insert_before(&properties, "Name", value("ObjectBelonging", "Adopted")?)?;
+        let mut properties =
+            insert_before(properties, "Name", value("ObjectBelonging", "Adopted")?)?;
+        if let Some(base) = &self.base {
+            let binding = value("ExtendedConfigurationObject", &base.to_string())?;
+            properties = insert_before(&properties, "Global", binding)?;
+        }
         for (_, field) in CHECKED_FIELDS {
             if !self.controls.checked.contains(&field) {
                 properties = remove_child(&properties, field);
@@ -322,8 +325,15 @@ fn common_module_fields(root: &XmlElement, flags: &XmlElement) -> Result<ModuleC
         }
         result.checked.extend(xml);
     }
-    if !seen.contains("extendedConfigurationObject") {
-        return Err(EdtError::new("EDT CommonModule binding is unchecked"));
+    // EDT also stores adopted modules without a UUID binding. Preserve that
+    // absence only when there is no Checked declaration for the binding.
+    match (
+        attribute(root, "extendedConfigurationObject").is_some(),
+        seen.contains("extendedConfigurationObject"),
+    ) {
+        (true, false) => return Err(EdtError::new("EDT CommonModule binding is unchecked")),
+        (false, true) => return Err(EdtError::new("EDT adopted CommonModule has no base UUID")),
+        _ => {}
     }
     Ok(result)
 }
