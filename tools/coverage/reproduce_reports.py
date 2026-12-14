@@ -187,6 +187,15 @@ def main():
     for generate in (trials.form_cases, trials.sources):
         for label, source in generate():
             blob = check(label, BOOT, source)
+            if label == "1117-sheet" and blob:
+                tree = check("1117-sheet-export", "cf export input.cf out", blob)
+                if tree:
+                    form = ET.fromstring(tree[trials.FORM])
+                    line = form.find(".//{*}Settings/{*}line")
+                    if (line is None or line.get("width") != "1" or line.get("gap") != "false"
+                            or line.findtext("{*}style") != "Solid"
+                            or form.findtext(".//{*}Settings/{*}format/{*}border") != "0"):
+                        raise RuntimeError("cell border or line style changed")
             if label == "1117-event" and blob:
                 tree = check("1117-event-export", "cf export input.cf out", blob)
                 if tree:

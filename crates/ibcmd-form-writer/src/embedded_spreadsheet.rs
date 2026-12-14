@@ -87,6 +87,9 @@ impl Node {
         let name = match namespace(element, &scope) {
             Some(SHEET_NS) => element.name().local().to_string(),
             Some(CORE_NS) => format!("v8:{}", element.name().local()),
+            Some(stored::UI_NAMESPACE) if element.name().local() == "style" => {
+                "v8ui:style".to_owned()
+            }
             _ => bail!("embedded spreadsheet has an unknown element namespace"),
         };
         let mut node = Self {
@@ -100,22 +103,26 @@ impl Node {
                 let (name, value) = match key.prefix() {
                     None => (key.raw().to_string(), attribute.value().to_string()),
                     Some(prefix) => {
+                        let (ns, type_name, canonical) = match node.name.as_str() {
+                            stored::NAMED_ITEM => (SHEET_NS, stored::NAMED_ITEM_CELLS, "mxl"),
+                            "v8ui:style" => (stored::UI_NAMESPACE, stored::CELL_LINE_TYPE, "v8ui"),
+                            _ => {
+                                bail!("embedded spreadsheet has an unsupported qualified attribute")
+                            }
+                        };
                         ensure!(
-                            node.name == stored::NAMED_ITEM
-                                && key.local() == stored::TYPE
+                            key.local() == stored::TYPE
                                 && scope.get(prefix).map(String::as_str) == Some(XSI_NS)
-                                && attribute.value().split_once(':').is_some_and(
-                                    |(prefix, name)| {
-                                        name == stored::NAMED_ITEM_CELLS
-                                            && scope.get(prefix).map(String::as_str)
-                                                == Some(SHEET_NS)
-                                    }
-                                ),
+                                && attribute
+                                    .value()
+                                    .split_once(':')
+                                    .is_some_and(|(prefix, name)| name == type_name
+                                        && scope.get(prefix).map(String::as_str) == Some(ns)),
                             "embedded spreadsheet has an unsupported qualified attribute"
                         );
                         (
                             format!("xsi:{}", stored::TYPE),
-                            format!("mxl:{}", stored::NAMED_ITEM_CELLS),
+                            format!("{canonical}:{type_name}"),
                         )
                     }
                 };
@@ -339,6 +346,7 @@ fn encode(settings: &Node) -> Result<String> {
         "height",
         "vgRows",
         "merge",
+        "line",
         "font",
         "format",
     ])?;
@@ -403,6 +411,14 @@ fn encode(settings: &Node) -> Result<String> {
         height == settings.number("vgRows")?,
         "spreadsheet vgRows does not match height"
     );
+    let mut lines = Vec::new();
+    for line in settings.children.iter().filter(|node| node.name == "line") {
+        ensure!(
+            lines.len() < stored::MAX_CELL_LINES,
+            "too many spreadsheet lines"
+        );
+        lines.push(cell_line(line)?);
+    }
     let fonts = settings
         .children
         .iter()
@@ -413,7 +429,7 @@ fn encode(settings: &Node) -> Result<String> {
         .children
         .iter()
         .filter(|child| child.name == stored::FORMAT)
-        .map(|node| format(node, fonts.len()))
+        .map(|node| format(node, fonts.len(), lines.len()))
         .collect::<Result<Vec<_>>>()?;
     let default_index = settings.number("defaultFormatIndex")? as usize;
     let default_format = formats
@@ -565,11 +581,46 @@ fn encode(settings: &Node) -> Result<String> {
         formats: &formats,
         fonts: &fonts,
     }
-    .encode())
+    .encode_with_lines(&lines))
 }
 
-fn format(node: &Node, fonts: usize) -> Result<String> {
-    node.only(&["font", "fillType", "width"])?;
+fn cell_line(node: &Node) -> Result<String> {
+    let [style] = node.children.as_slice() else {
+        bail!("expected a cell border style");
+    };
+    ensure!(
+        node.text.trim().is_empty()
+            && node.attributes.len() == 2
+            && style.name == "v8ui:style"
+            && style.children.is_empty()
+            && style.attributes.len() == 1
+            && style.attributes.contains_key("xsi:type"),
+        "unsupported sheet line descriptor"
+    );
+    let width = node
+        .attributes
+        .get("width")
+        .ok_or_else(|| anyhow!("missing line width"))?
+        .parse()?;
+    let gap = node
+        .attributes
+        .get("gap")
+        .ok_or_else(|| anyhow!("missing line gap"))?
+        .parse()?;
+    stored::cell_line(&style.text, width, gap).ok_or_else(|| anyhow!("unsupported cell line"))
+}
+
+fn format(node: &Node, fonts: usize, lines: usize) -> Result<String> {
+    node.only(&["font", "border", "fillType", "width"])?;
+    let border = node
+        .one("border")?
+        .map(|_| node.number("border"))
+        .transpose()?
+        .map(|n| n as usize);
+    ensure!(
+        border.is_none_or(|n| n < lines),
+        "format border is outside line table"
+    );
     let font = node
         .one("font")?
         .map(|value| value.value()?.parse::<usize>().map_err(anyhow::Error::from))
@@ -587,7 +638,9 @@ fn format(node: &Node, fonts: usize) -> Result<String> {
         Some(stored::TEXT_FILL) => true,
         _ => bail!("unsupported embedded format fillType"),
     };
-    Ok(stored::text_format(font, width, fill, None))
+    Ok(stored::text_format_with_border(
+        font, width, fill, None, border,
+    ))
 }
 
 fn font(node: &Node) -> Result<String> {
@@ -673,6 +726,27 @@ mod tests {
             .replace("mxl:", "sheet:")
             .replace("xmlns:mxl=", "xmlns:sheet=");
         assert_eq!(with_text_cells(&alias, "Sheet").unwrap(), Some(record));
+    }
+
+    #[test]
+    fn cell_line_roundtrips_only_with_a_matching_format_reference() {
+        let input = form().replace("<Form ", r#"<Form xmlns:ui="http://v8.1c.ru/8.1/data/ui" "#)
+            .replace("<mxl:font faceName", r#"<mxl:line width="1" gap="false"><ui:style xsi:type="ui:SpreadsheetDocumentCellLineType">Solid</ui:style></mxl:line><mxl:font faceName"#)
+            .replace("<mxl:fillType>", "<mxl:border>0</mxl:border><mxl:fillType>");
+        let value = with_text_cells(&input, "Sheet").unwrap().unwrap();
+        assert!(value.contains("f527dc88-1d39-40b3-bcbb-d98b690ead68"));
+        for wrong in [
+            input.replace("data/ui", "data/foreign"),
+            input.replace("Solid", "OtherStyle"),
+            input.replace(
+                "ui:SpreadsheetDocumentCellLineType",
+                "mxl:SpreadsheetDocumentCellLineType",
+            ),
+            input.replace("<mxl:border>0", "<mxl:border>1"),
+            input.replace("<mxl:border>0</mxl:border>", ""),
+        ] {
+            assert!(with_text_cells(&wrong, "Sheet").is_err());
+        }
     }
 
     #[test]
