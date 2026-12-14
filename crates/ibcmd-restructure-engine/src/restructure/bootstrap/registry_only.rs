@@ -28,8 +28,8 @@ use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     schema::service_relations,
     service_cache::{
-        COMMON_FORM_KIND, CONSTANT_KIND, DOCUMENT_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
-        LANGUAGE_KIND, StaticRegistryKind,
+        COMMON_FORM_KIND, CONSTANT_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND, FORM_KIND,
+        FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -489,9 +489,11 @@ pub(super) fn verify(
                 );
             } else if typed_names.is_none() && external_graph.is_none() {
                 ensure!(
-                    element
-                        .child("ChildObjects")
-                        .is_none_or(|node| node.children.is_empty()),
+                    element.child("ChildObjects").is_none_or(|node| {
+                        node.children
+                            .iter()
+                            .all(|child| kind == DATA_PROCESSOR_KIND && child.name == FORM_KIND)
+                    }),
                     "registry-only descriptor has unrepresented child objects"
                 );
             }
@@ -756,6 +758,7 @@ pub(super) fn verify(
                     &candidate.kind,
                     &candidate.tree,
                     object_names(&candidate.kind, &candidate.tree)?,
+                    owned_forms,
                 )
             })
             .transpose()?;

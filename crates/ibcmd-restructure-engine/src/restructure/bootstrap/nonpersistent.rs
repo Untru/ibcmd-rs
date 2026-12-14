@@ -9,7 +9,7 @@ use crate::restructure::caches::{
     type_index::{Entry, Section, TypeSlot},
 };
 use anyhow::{Context, Result, ensure};
-use ibcmd_metadata_model::metadata_model::export::{ObjectNames, names::owned_objects_strict};
+use ibcmd_metadata_model::metadata_model::export::ObjectNames;
 use ibcmd_metadata_model::metadata_model::types::builtin_type_qname;
 use ibcmd_restructure::{
     brace::{Brace, NIL_UUID},
@@ -28,13 +28,18 @@ pub(super) struct Owner {
     slots: Vec<TypeSlot>,
 }
 
-pub(super) fn decode(kind: &str, tree: &Brace, names: ObjectNames) -> Result<Owner> {
+pub(super) fn decode(
+    kind: &str,
+    tree: &Brace,
+    names: ObjectNames,
+    forms: &super::owned_forms::InitialOwnedForms,
+) -> Result<Owner> {
     let facts = ObjectFacts::parse(kind, tree)?;
     ensure!(
         facts.uuid == names.uuid
             && names.children.is_empty()
             && names.type_definition.is_none()
-            && owned_objects_strict(tree)?.is_empty(),
+            && forms.matches_collection(&facts.uuid, tree)?,
         "unrepresented nested report or data processor descriptor"
     );
     for property in [

@@ -570,8 +570,10 @@ fn plan_with(
                 "duplicate qualified metadata name {}",
                 names.full_name
             );
-            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
-                || business_task::admitted(kind)
+            if matches!(
+                kind.as_str(),
+                CATALOG_KIND | DOCUMENT_KIND | protocol::DATA_PROCESSOR_KIND
+            ) || business_task::admitted(kind)
             {
                 let layout = ibcmd_restructure::descriptor::layout(kind)
                     .context("missing reference descriptor layout")?;
@@ -897,14 +899,13 @@ fn plan_with(
                     }
                     if let Some(owner) = verified.plain_owner {
                         ensure!(owner.facts.uuid == object, "plain owner identity differs");
-                        records.push(
-                            crate::restructure::caches::registry::initial_empty_object_record(
-                                &mut classes,
-                                kind,
-                                &owner.facts,
-                                &uuid,
-                            )?,
-                        );
+                        records.push(crate::restructure::caches::registry::initial_object_header(
+                            &mut classes,
+                            kind,
+                            &owner.facts,
+                            &uuid,
+                        )?);
+                        records.extend(owned_forms.records(&object, &mut classes)?);
                         plain_owners.push(owner);
                         continue;
                     }
@@ -1038,14 +1039,12 @@ fn plan_with(
                         exchange.facts.uuid == object,
                         "ExchangePlan identity differs from staged row"
                     );
-                    records.push(
-                        crate::restructure::caches::registry::initial_empty_object_record(
-                            &mut classes,
-                            &kind,
-                            &exchange.facts,
-                            &uuid,
-                        )?,
-                    );
+                    records.push(crate::restructure::caches::registry::initial_object_header(
+                        &mut classes,
+                        &kind,
+                        &exchange.facts,
+                        &uuid,
+                    )?);
                     exchange_plans.push(exchange);
                     continue;
                 }

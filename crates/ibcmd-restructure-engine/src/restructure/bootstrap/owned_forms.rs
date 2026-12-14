@@ -56,6 +56,21 @@ impl InitialOwnedForms {
             .map_or(&[], |range| &self.forms[range.clone()])
     }
 
+    /// Compare the independent ownership census with the exact ordered
+    /// collection already bound to this owner. A Template or other member
+    /// cannot substitute for a Form with the same metadata identity.
+    pub fn matches_collection(&self, owner: &str, tree: &Brace) -> Result<bool> {
+        use ibcmd_metadata_model::metadata_model::export::names::owned_objects_with_classes_strict;
+        let declared = owned_objects_with_classes_strict(tree)?;
+        Ok(declared
+            .iter()
+            .map(|(class, kind, id)| (*class, *kind, id.as_str()))
+            .eq(self
+                .of_owner(owner)
+                .iter()
+                .map(|form| (form.class, FORM_KIND, form.facts.header.uuid.as_str()))))
+    }
+
     pub fn bind_owner(
         &mut self,
         owner: &str,

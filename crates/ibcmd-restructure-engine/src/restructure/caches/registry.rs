@@ -149,9 +149,9 @@ pub fn initial_object_records(
     Ok(records)
 }
 
-/// Bind the sole registry header after the caller has proved all owned
-/// metadata collections are empty.
-pub(crate) fn initial_empty_object_record(
+/// Bind the owner header. The planner appends the verified owned
+/// records immediately after it in declaration order.
+pub(crate) fn initial_object_header(
     classes: &mut Vec<String>,
     kind: &str,
     facts: &ObjectFacts,

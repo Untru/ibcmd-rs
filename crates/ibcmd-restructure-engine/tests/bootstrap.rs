@@ -272,6 +272,7 @@ struct SourceAdditions {
     subscription: Option<(&'static str, &'static str)>,
     owned_forms: Option<bool>,
     plain_owners: bool,
+    processor_forms: bool,
     explained_tables: bool,
     business_task: Option<business_task::Mode>,
     exchange: bool,
@@ -631,6 +632,10 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.processor_forms {
+        nonpersistent::processor_forms(&source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.plain_owners {

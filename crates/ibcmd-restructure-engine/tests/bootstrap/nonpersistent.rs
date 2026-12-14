@@ -357,3 +357,100 @@ fn neither_half_of_a_generated_pair_can_be_a_builtin_type() {
         }
     }
 }
+
+pub(super) fn processor_forms(
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let public = business_task::public(BootstrapProfile::Platform85);
+    let owner = "CovModernOwnedProcessor";
+    let processor = PathBuf::from("DataProcessors").join(owner);
+    let forms = processor.join("Forms");
+    *configuration = String::from_utf8(configuration.clone())
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            &format!("<DataProcessor>{owner}</DataProcessor></ChildObjects>"),
+        )
+        .into_bytes();
+    for path in std::iter::once(processor.with_extension("xml")).chain(
+        std::fs::read_dir(public.join(&forms))
+            .unwrap()
+            .map(|entry| forms.join(entry.unwrap().file_name()))
+            .filter(|file| file.extension().is_some_and(|x| x == "xml")),
+    ) {
+        files.push((
+            source.join(&path),
+            Arc::new(std::fs::read(public.join(path)).unwrap()),
+        ));
+    }
+}
+
+#[test]
+fn processor_managed_forms_belong_to_the_declaring_owner_and_require_their_bodies() {
+    let profile = BootstrapProfile::Platform85;
+    let mut input = source_with_additions(
+        profile,
+        false,
+        None,
+        false,
+        None,
+        SourceAdditions {
+            processor_forms: true,
+            ..Default::default()
+        },
+    )
+    .0;
+    let options = BootstrapOptions {
+        profile,
+        ..options()
+    };
+    let result = plan(&input, &options).unwrap();
+    let registry = ibcmd_restructure_engine::si::parse(
+        &inflate(
+            &result
+                .params
+                .iter()
+                .find(|r| r.name == rows::REGISTRY)
+                .unwrap()
+                .bytes,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let owner = descriptor_names(&input, "DataProcessor").remove(0);
+    let forms =
+        ibcmd_metadata_model::metadata_model::export::names::owned_objects_with_classes_strict(
+            &ibcmd_restructure::brace::parse_row_strict(
+                &inflate(&input.staged_rows[&owner]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(forms.len(), 9);
+    let mut records = registry
+        .records
+        .iter()
+        .filter(|record| record.parent == owner);
+    for (class, kind, id) in &forms {
+        let record = records.next().unwrap();
+        assert_eq!(record.uuid, *id);
+        assert_eq!(registry.classes[record.kind], *class);
+        assert_eq!(*kind, "Form");
+        assert!(result.asset_rows.contains(&format!("{id}.0")));
+    }
+    assert!(records.next().is_none());
+    input
+        .staged_rows
+        .remove(&format!("{}.0", forms[0].2))
+        .unwrap();
+    regenerate_versions(&mut input);
+    let Err(error) = plan(&input, &options) else {
+        panic!("missing managed bundle")
+    };
+    assert!(
+        format!("{error:#}").contains("missing owned Form bundle"),
+        "{error:#}"
+    );
+}
