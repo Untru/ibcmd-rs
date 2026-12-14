@@ -25,16 +25,16 @@ enum FieldType {
     DocumentString(u16),
 }
 
-struct Borrowed {
-    adopted: Uuid,
-    base: Uuid,
-    name: String,
-    controls: Vec<Element>,
+pub(super) struct Borrowed {
+    pub(super) adopted: Uuid,
+    pub(super) base: Uuid,
+    pub(super) name: String,
+    pub(super) controls: Vec<Element>,
     form_path: Option<PathBuf>,
 }
 
 impl Borrowed {
-    fn new(object: &Element, name: String, form_path: Option<PathBuf>) -> Result<Self> {
+    pub(super) fn new(object: &Element, name: String, form_path: Option<PathBuf>) -> Result<Self> {
         let props = object
             .child("Properties")
             .context("borrowed descriptor has no properties")?;
@@ -71,7 +71,7 @@ impl Borrowed {
         })
     }
 
-    fn verify_properties(&self, base: &Element) -> Result<()> {
+    pub(super) fn verify_properties(&self, base: &Element) -> Result<()> {
         let props = base
             .child("Properties")
             .context("active borrowed counterpart has no properties")?;
