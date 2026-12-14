@@ -7680,12 +7680,28 @@ fn read_help_source_parts(
             .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
         let content =
             html_page_storage_bytes_with_attachments(&content, owner, source, |attachment| {
-                files.iter().any(|(name, _)| name == attachment)
+                help_attachment_exists(&files, attachment)
             })
             .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
         pages.push((page, content));
     }
     Ok((pages, files))
+}
+
+fn help_attachment_exists(files: &[(String, Vec<u8>)], attachment: &str) -> bool {
+    if files.iter().any(|(name, _)| name == attachment) {
+        return true;
+    }
+    let sanitized = ibcmd_1c_text::sanitize_source_path_segment(attachment);
+    let trimmed = sanitized.trim_end_matches(['.', ' ']);
+    let normalized = if trimmed.is_empty() {
+        "Unnamed"
+    } else {
+        trimmed
+    };
+    files
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(normalized))
 }
 
 fn infer_help_body_id(properties: &SimpleMetadataXmlProperties) -> String {
@@ -18899,6 +18915,17 @@ mod tests {
         assert!(cut.len() <= ibcmd_core::storage::MAX_STORAGE_PATCH_REASON_BYTES);
         assert!(cut.ends_with(&format!("({} bytes in all)", long.len())));
         assert_eq!(super::bounded_patch_reason("short"), "short");
+    }
+
+    #[test]
+    fn help_attachment_lookup_prefers_the_exact_disk_name() {
+        let on_disk = vec![("Pic1.".to_string(), Vec::new())];
+        assert!(super::help_attachment_exists(&on_disk, "Pic1."));
+        let exported = vec![("Pic1".to_string(), Vec::new())];
+        assert!(super::help_attachment_exists(&exported, "Pic1."));
+        assert!(!super::help_attachment_exists(&on_disk, "Pic1"));
+        let unnamed = vec![("Unnamed".to_string(), Vec::new())];
+        assert!(super::help_attachment_exists(&unnamed, "..."));
     }
 }
 

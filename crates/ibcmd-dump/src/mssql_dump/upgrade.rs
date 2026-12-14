@@ -18,9 +18,18 @@
 //! A record in a version no rule names is left as stored; its reader refuses
 //! it as before (fail closed).
 
+use ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
 use ibcmd_schema::metadata_record_upgrades::{
-    ATTRIBUTE_WRAPPER_UPGRADES, LegacyMetadataRecordLayout, enum_owner_upgrade,
-    history_owner_upgrade, information_register_owner_upgrade,
+    ATTRIBUTE_WRAPPER_UPGRADES, INLINE_ATTRIBUTE_BODY_COLLECTIONS, INLINE_ATTRIBUTE_BODY_LAYOUT,
+    INLINE_ATTRIBUTE_EMPTY_STRING_FILL_TAIL, INLINE_ATTRIBUTE_TARGET_REVISION,
+    INLINE_ATTRIBUTE_UNDEFINED_FILL_TAIL, INLINE_ATTRIBUTE_WRAPPER_TAG, InlineAttributeBodyShape,
+    LEGACY_EXTERNAL_FORM_LAYOUT, LegacyExternalFormKind, LegacyMetadataRecordLayout,
+    TABULAR_SECTION_APPENDED_MEMBERS, TABULAR_SECTION_HEADER_TAG, TABULAR_SECTION_LEGACY_REVISION,
+    TABULAR_SECTION_RECORD_LAYOUT, TABULAR_SECTION_RECORD_MARKER, TABULAR_SECTION_TARGET_REVISION,
+    enum_owner_upgrade, history_owner_upgrade, information_register_owner_upgrade,
+    inline_attribute_body_shape, legacy_external_form_flags_valid,
+    legacy_external_form_header_matches_uuid, legacy_external_form_kind,
+    legacy_tabular_section_identity,
 };
 use std::ops::Range;
 
@@ -247,6 +256,10 @@ pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> 
     let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_old_attribute_wrappers(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
+    let upgraded = upgrade_inline_attribute_bodies(text_now).or(upgraded);
+    let text_now = upgraded.as_deref().unwrap_or(text);
+    let upgraded = upgrade_tabular_section_records(text_now).or(upgraded);
+    let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_catalog_predefined_data_name(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
     // Kinds are told by record version, so these old versions are read by
@@ -257,7 +270,7 @@ pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> 
     let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_information_register_owner(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
-    upgrade_form_record(text_now).or(upgraded)
+    upgrade_form_record(text_now, uuid).or(upgraded)
 }
 
 /// Attribute collections whose old wrapper is a current one without the
@@ -310,6 +323,183 @@ fn upgrade_old_attribute_wrappers(text: &str) -> Option<String> {
     }
     edits.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(text.len() + edits.len() * 2);
+    let mut copied = 0;
+    for (range, replacement) in edits {
+        out.push_str(&text[copied..range.start]);
+        out.push_str(replacement);
+        copied = range.end;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// An attribute collection member whose body is the older record --
+/// `{<tag>,{10,<typed header>}}` or `{<tag>,{2,<md header>,<pattern>}}` --
+/// becomes the current `{27,<typed header>,<defaults>}`.
+///
+/// Evidence: the attributes of 8.2 external objects re-serialized by 8.3.27
+/// keep only the md header and the type pattern and carry the same 21 default
+/// members, the collection keeping its inline members. The platform writes
+/// the body in place, not as a separate entry.
+///
+/// The two older bodies differ in their default fill value. A `{2,…}` body
+/// re-serializes with the empty string of a string attribute
+/// (`<FillValue xsi:type="xs:string"/>`), while a `{10,{2,…}}` body
+/// re-serializes with an undefined one (`<FillValue xsi:nil="true"/>` for
+/// every type).
+fn upgrade_inline_attribute_bodies(text: &str) -> Option<String> {
+    let mut collections: Vec<&str> = INLINE_ATTRIBUTE_BODY_COLLECTIONS.to_vec();
+    for upgrade in ATTRIBUTE_WRAPPER_UPGRADES {
+        if !collections.contains(&upgrade.collection_id) {
+            collections.push(upgrade.collection_id);
+        }
+    }
+    let layout = INLINE_ATTRIBUTE_BODY_LAYOUT;
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for collection in collections {
+        let marker = format!("{{{collection},");
+        for open in unquoted_list_offsets(text, &marker) {
+            let Some((items, _)) = members(text, open) else {
+                continue;
+            };
+            for item in items.iter().skip(layout.collection_item_start) {
+                let Some((member_fields, _)) =
+                    list_open(text, item).and_then(|at| members(text, at))
+                else {
+                    continue;
+                };
+                let Some((wrapper, _)) = member_fields
+                    .first()
+                    .and_then(|first| list_open(text, first))
+                    .and_then(|at| members(text, at))
+                else {
+                    continue;
+                };
+                if wrapper.len() != layout.wrapper_members
+                    || member(text, &wrapper[layout.wrapper_tag_slot])
+                        != INLINE_ATTRIBUTE_WRAPPER_TAG
+                {
+                    continue;
+                }
+                let Some(body_open) = list_open(text, &wrapper[layout.wrapper_body_slot]) else {
+                    continue;
+                };
+                let Some((body, close)) = members(text, body_open) else {
+                    continue;
+                };
+                let body_fields: Vec<&str> = body.iter().map(|range| member(text, range)).collect();
+                // Two older bodies: `{10,{2,<md header>,<pattern>}}` and
+                // `{2,<md header>,<pattern>}`; both state only the header and
+                // the type pattern.
+                let (typed, tail) = match inline_attribute_body_shape(&body_fields) {
+                    Some(InlineAttributeBodyShape::Typed) => (
+                        body_fields[layout.typed_value_slot].to_owned(),
+                        INLINE_ATTRIBUTE_UNDEFINED_FILL_TAIL,
+                    ),
+                    Some(InlineAttributeBodyShape::Raw) => (
+                        format!(
+                            "{{2,{},{}}}",
+                            body_fields[layout.raw_header_slot],
+                            body_fields[layout.raw_pattern_slot]
+                        ),
+                        INLINE_ATTRIBUTE_EMPTY_STRING_FILL_TAIL,
+                    ),
+                    None => continue,
+                };
+                edits.push((
+                    body_open..close + 1,
+                    format!("{{{},{typed},{tail}}}", INLINE_ATTRIBUTE_TARGET_REVISION),
+                ));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(text.len() + edits.len() * 64);
+    let mut copied = 0;
+    for (range, replacement) in edits {
+        if range.start < copied {
+            continue;
+        }
+        out.push_str(&text[copied..range.start]);
+        out.push_str(&replacement);
+        copied = range.end;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// A tabular section record of the older layout
+/// `{2,<ts type>,<ts value>,<row type>,<row value>,<header>}` becomes the
+/// current `{11,…}` with the three appended members the platform writes when
+/// it loads and saves such a record: the fill-checking code `0` (`DontCheck`),
+/// no standard attributes (`{0}`) and an empty tool tip (`{0}`).
+///
+/// Evidence: six 8.2 external objects store every tabular section this way;
+/// 8.3.27's own export of them writes `<FillChecking>DontCheck`, no
+/// `<StandardAttributes>` and an empty `<ToolTip>` -- exactly the XML the
+/// current writer produces from those defaults.
+fn upgrade_tabular_section_records(text: &str) -> Option<String> {
+    let layout = TABULAR_SECTION_RECORD_LAYOUT;
+    let mut edits: Vec<(Range<usize>, &str)> = Vec::new();
+    for open in unquoted_list_offsets(text, TABULAR_SECTION_RECORD_MARKER) {
+        let Some((items, close)) = members(text, open) else {
+            continue;
+        };
+        // Names and references are not uuids, so a header or an attribute
+        // record of another shape never reaches the edit.
+        if items.len() != layout.members
+            || member(text, &items[layout.revision_slot]) != TABULAR_SECTION_LEGACY_REVISION
+            || !items[layout.uuid_start..layout.uuid_end]
+                .iter()
+                .all(|item| is_uuid(member(text, item)))
+        {
+            continue;
+        }
+        let Some(header_open) = list_open(text, &items[layout.header_slot]) else {
+            continue;
+        };
+        let Some((header, _)) = members(text, header_open) else {
+            continue;
+        };
+        // `{0,{0,{0,0,<uuid>},<name>,<synonym>,<comment>}}`.
+        if header
+            .get(layout.header_tag_slot)
+            .is_none_or(|field| member(text, field) != TABULAR_SECTION_HEADER_TAG)
+        {
+            continue;
+        }
+        let Some(body_open) = header
+            .get(layout.header_body_slot)
+            .and_then(|field| list_open(text, field))
+        else {
+            continue;
+        };
+        let Some((body, _)) = members(text, body_open) else {
+            continue;
+        };
+        // The inner header is still the old `{0,{0,0,<uuid>},…}` when this
+        // rule runs on its own, and the current `{3,{1,0,<uuid>},…}` after
+        // `upgrade_header_blocks` has already rewritten it.
+        if !body
+            .get(layout.body_identity_slot)
+            .is_some_and(|field| legacy_tabular_section_identity(member(text, field)))
+        {
+            continue;
+        }
+        edits.push((
+            trimmed(text, &items[layout.revision_slot]),
+            TABULAR_SECTION_TARGET_REVISION,
+        ));
+        edits.push((close..close, TABULAR_SECTION_APPENDED_MEMBERS));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(text.len() + edits.len() * 16);
     let mut copied = 0;
     for (range, replacement) in edits {
         out.push_str(&text[copied..range.start]);
@@ -486,7 +676,7 @@ fn upgrade_legacy_history_owner(text: &str) -> Option<String> {
 /// Evidence: re-serialized by 8.3.27, the 93 forms of two real
 /// configurations stored as 12 came back as 13 with nothing else changed but
 /// their header (upgraded on its own); the 2 common forms likewise.
-fn upgrade_form_record(text: &str) -> Option<String> {
+fn upgrade_form_record(text: &str, uuid: &str) -> Option<String> {
     let root_open = text.find('{')?;
     let (root, _) = members(text, root_open)?;
     if root.len() != 3 || member(text, &root[0]) != "1" {
@@ -511,6 +701,56 @@ fn upgrade_form_record(text: &str) -> Option<String> {
     }
     let form_open = list_open(text, wrapper.get(1)?)?;
     let (form, _) = members(text, form_open)?;
+    // An external object's form of the older store: the ordinary
+    // `{1,{0,{5|7,<header>,<help>}},0}` and the managed
+    // `{1,{1,{0,{9,<header>,<help>,<type>},<presentation>}},0}`. The platform's
+    // own export writes both as the current record with both application
+    // purposes, keeping the wrapper's extended presentation: revisions 5 and
+    // 7 as Ordinary (the type is implicit), revision 9 with the type the
+    // record states. Evidence: every form of the private 8.1/8.2 external
+    // objects; 8.3.27 dumps each with `<FormType>` Ordinary/Managed, the
+    // stored help flag, the stored presentation and those purposes.
+    let layout = LEGACY_EXTERNAL_FORM_LAYOUT;
+    let legacy_form = form
+        .first()
+        .map(|revision| member(text, revision))
+        .and_then(|revision| legacy_external_form_kind(form.len(), revision));
+    if let Some(kind) = legacy_form
+        && member(text, &form[layout.header_slot]).starts_with(layout.header_prefix)
+        && legacy_external_form_header_matches_uuid(member(text, &form[layout.header_slot]), uuid)
+        && member(text, &root[layout.root_condition_slot]) == layout.root_condition_value
+    {
+        let header = member(text, &form[layout.header_slot]);
+        // Revision 7 states the help flag and implies Ordinary; revision 9
+        // states both the help flag and the form type.
+        let (help, form_type) = match kind {
+            LegacyExternalFormKind::Ordinary => (
+                member(text, &form[layout.help_slot]),
+                layout.ordinary_form_type,
+            ),
+            LegacyExternalFormKind::Managed => (
+                member(text, &form[layout.help_slot]),
+                member(text, &form[layout.form_type_slot]),
+            ),
+        };
+        if !legacy_external_form_flags_valid(help, form_type) {
+            return None;
+        }
+        // The wrapper's extended presentation is the user's edit, not a
+        // version artefact: keep it when the record carries one.
+        let presentation = wrapper
+            .get(layout.wrapper_presentation_slot)
+            .map(|range| member(text, range))
+            .filter(|presentation| presentation.starts_with('{'))
+            .unwrap_or(layout.default_presentation);
+        let purposes =
+            format!("{{2,{{\"#\",{USE_PURPOSE_CLASS_ID},1}},{{\"#\",{USE_PURPOSE_CLASS_ID},2}}}}");
+        let record = format!(
+            "{{{},{header},{help},{form_type},{purposes}}}",
+            layout.target_revision
+        );
+        return Some(format!("{{1,{{1,{{0,{record},{presentation}}}}},0}}"));
+    }
     if form.len() != 5
         || member(text, &form[0]) != "12"
         || !member(text, &form[1]).starts_with("{3,")
@@ -932,10 +1172,164 @@ mod tests {
         for extra in ["", ",{0}"] {
             let old = format!("{{1,{{1,{{0,{{12,{header},0,1,{{2,1,2}}}},{{0}}}}{extra}}},{{0}}}}");
             assert_eq!(
-                upgrade_form_record(&old),
+                upgrade_form_record(&old, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"),
                 Some(old.replacen("{12,", "{13,", 1))
             );
         }
+    }
+
+    #[test]
+    fn upgrades_an_ordinary_form_of_the_older_store() {
+        let uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let header =
+            format!("{{3,{{1,0,{uuid}}},\"Форма\",{{1,\"ru\",\"Форма\"}},\"\",0,0,{NIL_UUID},0}}");
+        let old = format!("{{1,{{0,{{7,{header},0}}}},0}}");
+        let upgraded = upgrade_form_record(&old, uuid).unwrap();
+        let class = "1708fdaa-cbce-4289-b373-07a5a74bee91";
+        let purposes = format!("{{2,{{\"#\",{class},1}},{{\"#\",{class},2}}}}");
+        let expected = format!("{{1,{{1,{{0,{{13,{header},0,0,{purposes}}},{{0}}}}}},0}}");
+        assert_eq!(upgraded, expected);
+
+        // A managed form of the same era: `{9,<header>,<help>,<type>}`.
+        let old9 = "{1,{1,{0,{9,HEADER,0,1},{0}}},0}".replace("HEADER", &header);
+        let upgraded9 = upgrade_form_record(&old9, uuid).unwrap();
+        let expected9 = format!("{{1,{{1,{{0,{{13,{header},0,1,{purposes}}},{{0}}}}}},0}}");
+        assert_eq!(upgraded9, expected9);
+
+        // Revision 7 states the help flag too; the type stays Ordinary.
+        let old_help = format!("{{1,{{0,{{7,{header},1}}}},0}}");
+        let upgraded_help = upgrade_form_record(&old_help, uuid).unwrap();
+        let expected_help = format!("{{1,{{1,{{0,{{13,{header},1,0,{purposes}}},{{0}}}}}},0}}");
+        assert_eq!(upgraded_help, expected_help);
+
+        // Revision 5 has the same three members as 7.
+        let old5 = format!("{{1,{{0,{{5,{header},0}}}},0}}");
+        assert_eq!(
+            upgrade_form_record(&old5, uuid).unwrap(),
+            format!("{{1,{{1,{{0,{{13,{header},0,0,{purposes}}},{{0}}}}}},0}}")
+        );
+
+        // The stored header may spell the uuid in upper case.
+        let upper_header = header.to_ascii_uppercase();
+        let old_upper = format!("{{1,{{0,{{7,{upper_header},0}}}},0}}");
+        assert_eq!(
+            upgrade_form_record(&old_upper, uuid).unwrap(),
+            format!("{{1,{{1,{{0,{{13,{upper_header},0,0,{purposes}}},{{0}}}}}},0}}")
+        );
+
+        // A wrapper's extended presentation is kept.
+        let old_presentation =
+            format!("{{1,{{1,{{0,{{9,{header},0,1}},{{1,\"ru\",\"Представление\"}}}}}},0}}");
+        let upgraded_presentation = upgrade_form_record(&old_presentation, uuid).unwrap();
+        let expected_presentation = format!(
+            "{{1,{{1,{{0,{{13,{header},0,1,{purposes}}},{{1,\"ru\",\"Представление\"}}}}}},0}}"
+        );
+        assert_eq!(upgraded_presentation, expected_presentation);
+        // A row whose header names another object is not this form.
+        assert_eq!(
+            upgrade_form_record(&old, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"),
+            None
+        );
+    }
+
+    #[test]
+    fn upgrades_an_inline_attribute_body_of_the_older_store() {
+        let uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let header = format!(
+            "{{3,{{1,0,{uuid}}},\"Реквизит\",{{1,\"ru\",\"Реквизит\"}},\"\",0,0,{NIL_UUID},0}}"
+        );
+        let old = "{1,{ec6bb5e5-b7a8-4d75-bec9-658107a699cf,1,\
+{{0,{10,{2,HEADER,{\"Pattern\",{\"S\"}}}}},0}}}"
+            .replace("HEADER", &header);
+        let upgraded = upgrade_inline_attribute_bodies(&old).unwrap();
+        assert!(upgraded.contains("{27,{2,"), "{upgraded}");
+        assert!(!upgraded.contains("{10,"), "{upgraded}");
+        assert!(upgraded.contains("{\"Pattern\",{\"S\"}}"), "{upgraded}");
+        // The `{10,…}` body keeps an undefined fill value.
+        assert!(upgraded.contains("{\"U\"},0,0,0}"), "{upgraded}");
+        assert!(!upgraded.contains("{\"S\",\"\"}"), "{upgraded}");
+        // The older direct body states the md header and the pattern itself.
+        let old_direct = "{1,{ec6bb5e5-b7a8-4d75-bec9-658107a699cf,1,\
+{{0,{2,HEADER,{\"Pattern\",{\"S\"}}}},0}}}"
+            .replace("HEADER", &header);
+        let upgraded_direct = upgrade_inline_attribute_bodies(&old_direct).unwrap();
+        assert!(upgraded_direct.contains("{27,{2,"), "{upgraded_direct}");
+        assert!(
+            upgraded_direct.contains("{\"Pattern\",{\"S\"}}"),
+            "{upgraded_direct}"
+        );
+        // The direct `{2,…}` body keeps the empty string fill value.
+        assert!(
+            upgraded_direct.contains("{\"S\",\"\"},0,0,0}"),
+            "{upgraded_direct}"
+        );
+        // The same body outside an attribute collection is left as stored.
+        assert_eq!(
+            upgrade_inline_attribute_bodies(&old.replace("ec6bb5e5", "00000000")),
+            None
+        );
+        // Tabular-section attributes of data processors and reports.
+        for collection in [
+            "5d24a9d1-098e-11d6-b9b8-0050bae0a95d",
+            "c339c860-29e2-11d6-a3c7-0050bae0a776",
+        ] {
+            let text = old.replace("ec6bb5e5-b7a8-4d75-bec9-658107a699cf", collection);
+            assert!(
+                upgrade_inline_attribute_bodies(&text)
+                    .unwrap()
+                    .contains("{27,{2,"),
+                "{collection}"
+            );
+        }
+    }
+
+    #[test]
+    fn upgrades_a_tabular_section_record_of_the_older_store() {
+        let old = "{2,dad07aa2-f290-4393-9112-f9f1d1aa1212,\
+7fa09ff4-5608-46ea-8bc5-448db4eda417,c04bfb2a-f13d-4520-8725-6cba7294584c,\
+4790fed3-de21-468b-b8fe-206a8adf3972,\
+{0,{0,{0,0,455f93bc-8189-4538-9b60-8cbaa71a024f},\"УдаляемыеОбъекты\",\
+{1,\"ru\",\"Удаляемые объекты\"},\"\"}}}";
+        let wrapped = format!("{{{{0,{old}}},1,{{5d24a9d1-098e-11d6-b9b8-0050bae0a95d,0}}}}");
+        let upgraded = upgrade_tabular_section_records(&wrapped).unwrap();
+        let expected_record = old.replacen("{2,", "{11,", 1);
+        let expected_record = format!(
+            "{},0,{{0}},{{0}}{}",
+            &expected_record[..expected_record.len() - 1],
+            "}"
+        );
+        assert_eq!(
+            upgraded,
+            format!("{{{{0,{expected_record}}},1,{{5d24a9d1-098e-11d6-b9b8-0050bae0a95d,0}}}}")
+        );
+        // `upgrade_header_blocks` runs first and may already have rewritten
+        // the record's inner header into the current `{3,{1,0,…},…}`.
+        let header_upgraded = old.replacen(
+            "{0,{0,{0,0,455f93bc-8189-4538-9b60-8cbaa71a024f},\"УдаляемыеОбъекты\",\
+{1,\"ru\",\"Удаляемые объекты\"},\"\"}}",
+            "{0,{3,{1,0,455f93bc-8189-4538-9b60-8cbaa71a024f},\"УдаляемыеОбъекты\",\
+{1,\"ru\",\"Удаляемые объекты\"},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}",
+            1,
+        );
+        assert!(header_upgraded.contains("{3,"));
+        assert!(
+            upgrade_tabular_section_records(&header_upgraded)
+                .unwrap()
+                .contains("{11,")
+        );
+        // A record already in the current layout and an attribute body of the
+        // same outer tag are not tabular sections.
+        assert_eq!(
+            upgrade_tabular_section_records(&wrapped.replace("{2,", "{11,")),
+            None
+        );
+        assert_eq!(
+            upgrade_tabular_section_records(
+                "{2,{3,{1,0,455f93bc-8189-4538-9b60-8cbaa71a024f},\"X\",{0},\"\",0,0,\
+00000000-0000-0000-0000-000000000000,0},{\"Pattern\",{\"S\"}}}"
+            ),
+            None
+        );
     }
 
     fn plan(tag: &str, count: usize) -> String {

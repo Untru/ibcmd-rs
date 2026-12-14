@@ -8893,15 +8893,25 @@ fn rewrites_help_attachment_folder_to_the_exported_files_directory() {
     let refs = BTreeMap::new();
     let html = concat!(
         r#"<img src="038b5c85-fb1c-4082-9c4c-e69f8928bf3a_files/error.png"></img>"#,
+        r#"<img src="038b5c85-fb1c-4082-9c4c-e69f8928bf3a_files/a b.png"></img>"#,
         r#"<img src="_files/plain.png"></img>"#,
         r#"<img src="notauuid_files/kept.png"></img>"#,
         r#"<img src="00000000-0000-0000-0000-000000000000_files/kept.png"></img>"#
     );
 
-    let rewritten = String::from_utf8(rewrite_help_links(html.as_bytes(), &refs)).unwrap();
+    let rewritten = String::from_utf8(rewrite_help_links_with_attachments(
+        html.as_bytes(),
+        &refs,
+        |name| name == "error.png" || name == "a b.png" || name == "plain.png",
+    ))
+    .unwrap();
 
     assert!(
         rewritten.contains(r#"<img src="_files/error.png">"#),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains(r#"<img src="_files/a b.png">"#),
         "{rewritten}"
     );
     assert!(rewritten.contains(r#"<img src="_files/plain.png">"#));
@@ -8910,6 +8920,21 @@ fn rewrites_help_attachment_folder_to_the_exported_files_directory() {
         rewritten.contains(r#"<img src="00000000-0000-0000-0000-000000000000_files/kept.png">"#),
         "{rewritten}"
     );
+}
+
+#[test]
+fn keeps_the_storage_folder_of_an_attachment_the_page_set_does_not_hold() {
+    let refs = BTreeMap::new();
+    let html = r#"<img src="038b5c85-fb1c-4082-9c4c-e69f8928bf3a_files/error.png"></img>"#;
+
+    let rewritten = String::from_utf8(rewrite_help_links_with_attachments(
+        html.as_bytes(),
+        &refs,
+        |_| false,
+    ))
+    .unwrap();
+
+    assert_eq!(rewritten, html);
 }
 
 #[test]

@@ -41261,7 +41261,12 @@ fn format_form_chart_settings_body_xml(
         "circleLabelType",
         form_chart_code(
             t.get(3)?,
-            &[("0", "None"), ("1", "Series"), ("7", "ValuePercent")]
+            &[
+                ("0", "None"),
+                ("1", "Series"),
+                ("4", "SeriesPercent"),
+                ("7", "ValuePercent"),
+            ]
         )?
     );
     scalar!(
@@ -41360,7 +41365,7 @@ fn format_form_chart_settings_body_xml(
     scalar!("isAutoPointName", form_chart_bool(t.get(44)?)?);
     scalar!(
         "maxMode",
-        form_chart_code(t.get(45)?, &[("0", "NotDefined")])?
+        form_chart_code(t.get(45)?, &[("0", "NotDefined"), ("1", "Limited")])?
     );
     scalar!("maxSeries", form_chart_integer(t.get(46)?)?);
     scalar!("maxSeriesPrc", form_chart_integer(t.get(47)?)?);

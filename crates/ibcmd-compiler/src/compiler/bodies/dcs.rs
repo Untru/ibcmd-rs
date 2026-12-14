@@ -691,6 +691,7 @@ fn validate_xml_document(
     let mut depth = 0usize;
     let mut nodes = 0usize;
     let mut root_seen = false;
+    let mut settings_variant_depth: Option<usize> = None;
 
     loop {
         let event = reader
@@ -699,6 +700,9 @@ fn validate_xml_document(
         match event {
             Event::Start(event) => {
                 let (namespace, local) = reader.resolve_element(event.name());
+                let is_settings_variant = depth == 1
+                    && local.as_ref() == b"settingsVariant"
+                    && matches!(&namespace, ResolveResult::Bound(bound) if bound.0 == SCHEMA_NS);
                 let has_inline_area_template = event
                     .attributes()
                     .flatten()
@@ -717,7 +721,11 @@ fn validate_xml_document(
                 depth = depth
                     .checked_add(1)
                     .ok_or(DcsCodecError::LimitExceeded("DCS XML depth"))?;
-                if depth > MAX_XML_DEPTH {
+                if is_settings_variant && settings_variant_depth.is_none() {
+                    settings_variant_depth = Some(depth);
+                }
+                let depth_limit = MAX_XML_DEPTH + usize::from(settings_variant_depth.is_some());
+                if depth > depth_limit {
                     return Err(DcsCodecError::LimitExceeded("DCS XML depth"));
                 }
             }
@@ -740,6 +748,9 @@ fn validate_xml_document(
                 )?;
             }
             Event::End(_) => {
+                if settings_variant_depth == Some(depth) {
+                    settings_variant_depth = None;
+                }
                 depth = depth.checked_sub(1).ok_or_else(|| {
                     DcsCodecError::InvalidXml("DCS XML closes above its root".to_string())
                 })?;
@@ -892,6 +903,30 @@ mod tests {
         compile_dcs_schema_template_source_documents_with_references,
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn settings_variant_allows_the_generated_depth_level_only_inside_it() {
+        let validate = |xml: String| {
+            validate_xml_document(xml.as_bytes(), "DataCompositionSchema", Some(SCHEMA_NS))
+        };
+        let wrapped = |depth: usize| {
+            format!(
+                "<DataCompositionSchema xmlns=\"{}\"><settingsVariant>{}{}</settingsVariant></DataCompositionSchema>",
+                String::from_utf8_lossy(SCHEMA_NS),
+                "<x>".repeat(depth),
+                "</x>".repeat(depth)
+            )
+        };
+        assert!(validate(wrapped(255)).is_ok());
+        assert!(validate(wrapped(256)).is_err());
+        let unrelated = format!(
+            "<DataCompositionSchema xmlns=\"{}\">{}{}</DataCompositionSchema>",
+            String::from_utf8_lossy(SCHEMA_NS),
+            "<x>".repeat(256),
+            "</x>".repeat(256)
+        );
+        assert!(validate(unrelated).is_err());
+    }
 
     fn decode_base64_fixture(encoded: &str) -> Vec<u8> {
         let mut output = Vec::new();

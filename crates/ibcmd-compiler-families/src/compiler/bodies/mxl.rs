@@ -222,12 +222,13 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
     // the first's 21 byte-identical read so. Revision `6` too: 49
     // spreadsheets of ЗУП 3.1.18, 20 of them byte-identical read so.
     // Revision `1` (`{8,1,1,…}` from 8.1/8.2-era templates, proven on native
-    // 8.3.27.2214) stores the same shortened language record without closing `0`.
+    // 8.3.27.2214) stores the same shortened language record without closing
+    // `0`; revision `0` (`{8,1,0,…}`, one column) does the same.
     let language = required_list(
         &fields[SpreadsheetTemplate::LANGUAGE],
         "MOXCEL language descriptor",
     )?;
-    let short_language_record = matches!(root_revision, 1 | 6 | 8 | 9);
+    let short_language_record = matches!(root_revision, 0 | 1 | 6 | 8 | 9);
     let language_shape_ok = language.len() >= 5
         && required_token(
             &language[SpreadsheetTemplate::LANGUAGE_COUNT],

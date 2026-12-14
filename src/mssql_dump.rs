@@ -35,11 +35,11 @@ pub(crate) use ibcmd_dump::mssql_dump::{
     help_link_marker_is_anchor, help_standard_picture_negative_index,
     mutate_postgres_active_extension, native_module_file_bytes, normalize_help_html,
     read_config_dump_info_reusing, read_config_dump_info_with_sql, rewrite_help_links,
-    role_rights_xml_from_blob, root_family_folder, trace_form_body_with_context,
-    try_extract_moxel_spreadsheet_xml_with_generated_types, unpack_form_body_module_text,
-    validate_effective_inventory, validate_ordinary_inventory, with_database_table,
-    with_file_db_table, with_main_database_table, with_memory_rows_table, with_rows_dir_table,
-    write_source_xml_file,
+    rewrite_help_links_with_attachments, role_rights_xml_from_blob, root_family_folder,
+    trace_form_body_with_context, try_extract_moxel_spreadsheet_xml_with_generated_types,
+    unpack_form_body_module_text, validate_effective_inventory, validate_ordinary_inventory,
+    with_database_table, with_file_db_table, with_main_database_table, with_memory_rows_table,
+    with_rows_dir_table, write_source_xml_file,
 };
 
 // The exporter's crate-visible re-exports of other crates' items, from their

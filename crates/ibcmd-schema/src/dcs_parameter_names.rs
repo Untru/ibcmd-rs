@@ -12,6 +12,14 @@ pub fn english_name(name: &str) -> Option<&'static str> {
         .find_map(|(russian, english)| (*russian == name).then_some(*english))
 }
 
+/// The Russian spelling of an authenticated standard English parameter key.
+/// The inverse of [`english_name`]; unknown names are not inferred.
+pub fn russian_name(name: &str) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .find_map(|(russian, english)| (*english == name).then_some(*russian))
+}
+
 const NAMES: &[(&str, &str)] = &[
     ("АвтоОтступ", "AutoIndent"),
     ("АвтоПозицияРесурсов", "ResourcesAutoPosition"),

@@ -17,20 +17,45 @@ pub fn rewrite(
     if f.first() != Some(&"1") || f.len() < 2 || (f.len() - 2) % 2 != 0 {
         bail!("unsupported versions layout");
     }
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    // An older container names both the main row and the object id its names
+    // block carries; the adapter stores the row under the object id, so the
+    // two entries meet. The stored row is the main row, and its version is
+    // the one the object id then carries; the older object-id entry is
+    // superseded, whichever of the two the row lists first.
+    let mut pairs: Vec<(String, String, bool)> = Vec::new();
     for pair in f[2..].chunks(2) {
         let name = pair[0].trim_matches('"');
         if drop.contains(&name) {
             continue;
         }
-        let name = rename
+        let renamed = rename
             .iter()
-            .find(|(from, _)| from.eq_ignore_ascii_case(name))
-            .map_or(name, |(_, to)| to);
-        pairs.push((name.to_owned(), pair[1].to_owned()));
+            .find(|(from, _)| from.eq_ignore_ascii_case(name));
+        let name = renamed.map_or(name, |(_, to)| to);
+        if let Some(existing) = pairs
+            .iter_mut()
+            .find(|(existing, _, _)| existing.eq_ignore_ascii_case(name))
+        {
+            match (renamed.is_some(), existing.2) {
+                (true, false) => {
+                    existing.1 = pair[1].to_owned();
+                    existing.2 = true;
+                }
+                (false, true) => {}
+                _ => bail!("Config versions row contains duplicate entry {name}"),
+            }
+            continue;
+        }
+        pairs.push((name.to_owned(), pair[1].to_owned(), renamed.is_some()));
     }
-    pairs.extend(add.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())));
-    let body: Vec<String> = pairs.iter().map(|(n, v)| format!("\"{n}\",{v}")).collect();
+    pairs.extend(
+        add.iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned(), false)),
+    );
+    let body: Vec<String> = pairs
+        .iter()
+        .map(|(n, v, _)| format!("\"{n}\",{v}"))
+        .collect();
     Ok(format!("\u{feff}{{1,{},{}}}", pairs.len(), body.join(",")))
 }
 
@@ -58,5 +83,18 @@ mod tests {
     #[test]
     fn odd_pair_list_fails_closed() {
         assert!(rewrite("{1,1,\"\"}", &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn a_renamed_main_row_supersedes_the_older_object_id_entry() {
+        // An older container lists the object id and the main row separately;
+        // the stored row is the main row, so its version is the object id's.
+        for text in [
+            "{1,4,\"main\",v1,\"obj\",v2,\"root\",v3,\"versions\",v4}",
+            "{1,4,\"obj\",v2,\"main\",v1,\"root\",v3,\"versions\",v4}",
+        ] {
+            let out = rewrite(text, &[("main", "obj")], &["copyinfo"], &[]).unwrap();
+            assert_eq!(out, "\u{feff}{1,3,\"obj\",v1,\"root\",v3,\"versions\",v4}");
+        }
     }
 }

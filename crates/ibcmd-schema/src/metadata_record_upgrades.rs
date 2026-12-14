@@ -167,6 +167,166 @@ pub const ATTRIBUTE_WRAPPER_UPGRADES: &[AttributeWrapperUpgrade] = &[
     },
 ];
 
+/// Attribute collections whose older inline body is `{10,{2,…}}` or
+/// `{2,…}` without a wrapper upgrade: own attributes, plus the
+/// tabular-section attributes of the two kinds `ATTRIBUTE_WRAPPER_UPGRADES`
+/// does not carry (`c339c860-…` is the report tabular-section collection).
+pub const INLINE_ATTRIBUTE_BODY_COLLECTIONS: &[&str] = &[
+    "ec6bb5e5-b7a8-4d75-bec9-658107a699cf",
+    "5d24a9d1-098e-11d6-b9b8-0050bae0a95d",
+    "c339c860-29e2-11d6-a3c7-0050bae0a776",
+];
+
+/// Defaults an older inline attribute body gains when it is rewritten to
+/// `{27,<typed>,<defaults>}`: a `{2,…}` body gets an empty string fill
+/// value, a `{10,{2,…}}` body an undefined one.
+pub const INLINE_ATTRIBUTE_EMPTY_STRING_FILL_TAIL: &str = "0,{0},{0},0,\"\",0,{\"U\"},{\"U\"},0,\
+00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{\"S\",\"\"},0,0,0";
+pub const INLINE_ATTRIBUTE_UNDEFINED_FILL_TAIL: &str = "0,{0},{0},0,\"\",0,{\"U\"},{\"U\"},0,\
+00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{\"U\"},0,0,0";
+
+/// Slots of an inline attribute member whose wrapper is `{0,<body>}`.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineAttributeBodyLayout {
+    pub collection_item_start: usize,
+    pub wrapper_members: usize,
+    pub wrapper_tag_slot: usize,
+    pub wrapper_body_slot: usize,
+    pub typed_value_slot: usize,
+    pub raw_header_slot: usize,
+    pub raw_pattern_slot: usize,
+}
+
+pub const INLINE_ATTRIBUTE_BODY_LAYOUT: InlineAttributeBodyLayout = InlineAttributeBodyLayout {
+    collection_item_start: 2,
+    wrapper_members: 2,
+    wrapper_tag_slot: 0,
+    wrapper_body_slot: 1,
+    typed_value_slot: 1,
+    raw_header_slot: 1,
+    raw_pattern_slot: 2,
+};
+pub const INLINE_ATTRIBUTE_WRAPPER_TAG: &str = "0";
+pub const INLINE_ATTRIBUTE_TARGET_REVISION: &str = "27";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InlineAttributeBodyShape {
+    /// `{10,{2,<md header>,<pattern>}}`
+    Typed,
+    /// `{2,<md header>,<pattern>}`
+    Raw,
+}
+
+pub fn inline_attribute_body_shape(members: &[&str]) -> Option<InlineAttributeBodyShape> {
+    match members {
+        [revision, typed] if *revision == "10" && typed.starts_with("{2,") => {
+            Some(InlineAttributeBodyShape::Typed)
+        }
+        [revision, header, pattern]
+            if *revision == "2" && header.starts_with("{3,") && pattern.starts_with('{') =>
+        {
+            Some(InlineAttributeBodyShape::Raw)
+        }
+        _ => None,
+    }
+}
+
+/// Slots of an older tabular-section record
+/// `{2,<ts type>,<ts value>,<row type>,<row value>,<header>}`.
+#[derive(Clone, Copy, Debug)]
+pub struct TabularSectionRecordLayout {
+    pub members: usize,
+    pub revision_slot: usize,
+    pub uuid_start: usize,
+    pub uuid_end: usize,
+    pub header_slot: usize,
+    pub header_tag_slot: usize,
+    pub header_body_slot: usize,
+    pub body_identity_slot: usize,
+}
+
+pub const TABULAR_SECTION_RECORD_LAYOUT: TabularSectionRecordLayout = TabularSectionRecordLayout {
+    members: 6,
+    revision_slot: 0,
+    uuid_start: 1,
+    uuid_end: 5,
+    header_slot: 5,
+    header_tag_slot: 0,
+    header_body_slot: 1,
+    body_identity_slot: 1,
+};
+pub const TABULAR_SECTION_RECORD_MARKER: &str = "{2,";
+pub const TABULAR_SECTION_LEGACY_REVISION: &str = "2";
+pub const TABULAR_SECTION_HEADER_TAG: &str = "0";
+pub const TABULAR_SECTION_TARGET_REVISION: &str = "11";
+pub const TABULAR_SECTION_APPENDED_MEMBERS: &str = ",0,{0},{0}";
+
+pub fn legacy_tabular_section_identity(identity: &str) -> bool {
+    identity.starts_with("{0,0,") || identity.starts_with("{1,0,")
+}
+
+/// Slots of the older external-object form records:
+/// `{1,{0,{5|7,<header>,<help>}},0}` and
+/// `{1,{1,{0,{9,<header>,<help>,<type>},<presentation>}},0}`.
+#[derive(Clone, Copy, Debug)]
+pub struct LegacyExternalFormLayout {
+    pub revision_slot: usize,
+    pub header_slot: usize,
+    pub help_slot: usize,
+    pub form_type_slot: usize,
+    pub ordinary_members: usize,
+    pub managed_members: usize,
+    pub header_prefix: &'static str,
+    pub ordinary_form_type: &'static str,
+    pub root_condition_slot: usize,
+    pub root_condition_value: &'static str,
+    pub wrapper_presentation_slot: usize,
+    pub default_presentation: &'static str,
+    pub target_revision: &'static str,
+}
+
+pub const LEGACY_EXTERNAL_FORM_LAYOUT: LegacyExternalFormLayout = LegacyExternalFormLayout {
+    revision_slot: 0,
+    header_slot: 1,
+    help_slot: 2,
+    form_type_slot: 3,
+    ordinary_members: 3,
+    managed_members: 4,
+    header_prefix: "{3,",
+    ordinary_form_type: "0",
+    root_condition_slot: 2,
+    root_condition_value: "0",
+    wrapper_presentation_slot: 2,
+    default_presentation: "{0}",
+    target_revision: "13",
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyExternalFormKind {
+    Ordinary,
+    Managed,
+}
+
+pub fn legacy_external_form_kind(members: usize, revision: &str) -> Option<LegacyExternalFormKind> {
+    if members == LEGACY_EXTERNAL_FORM_LAYOUT.ordinary_members && matches!(revision, "5" | "7") {
+        Some(LegacyExternalFormKind::Ordinary)
+    } else if members == LEGACY_EXTERNAL_FORM_LAYOUT.managed_members && revision == "9" {
+        Some(LegacyExternalFormKind::Managed)
+    } else {
+        None
+    }
+}
+
+pub fn legacy_external_form_header_matches_uuid(header: &str, stored_uuid: &str) -> bool {
+    header
+        .to_ascii_lowercase()
+        .contains(&format!("{{1,0,{}}}", stored_uuid.to_ascii_lowercase()))
+}
+
+pub fn legacy_external_form_flags_valid(help: &str, form_type: &str) -> bool {
+    matches!(help, "0" | "1") && matches!(form_type, "0" | "1")
+}
+
 impl AttributeWrapperUpgrade {
     pub fn accepts(&self, revision: &str, members: usize, common_record: &str) -> bool {
         members == self.source_members

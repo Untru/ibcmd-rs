@@ -2866,7 +2866,12 @@ fn write_source_asset_inner(
             let target_profile =
                 ProfileId::parse(&format!("xml-{}", context.source_version.as_str()))
                     .expect("legacy source-version profiles are valid");
-            let content = match body.layout() {
+            let layout = body.layout();
+            let direct_xml = matches!(
+                layout,
+                ibcmd_compiler::compiler::bodies::dcs::DcsBodyLayout::DirectXml
+            );
+            let (content, wrapped) = match layout {
                 ibcmd_compiler::compiler::bodies::dcs::DcsBodyLayout::NativeThreeDocument => {
                     let documents = body.documents();
                     match crate::mssql_dump::dcs::normalize_data_composition_schema_template_documents_with_profiles(
@@ -2876,7 +2881,7 @@ fn write_source_asset_inner(
                         adapter.provider_id(),
                         &target_profile,
                     ) {
-                        Ok(content) => content,
+                        Ok(content) => (content, false),
                         Err(error) => {
                             // The typed step-level reason travels out as this
                             // error's source, so `{error:#}` in the failed-row
@@ -2896,15 +2901,32 @@ fn write_source_asset_inner(
                     }
                 }
                 ibcmd_compiler::compiler::bodies::dcs::DcsBodyLayout::DirectXml => {
-                    body.plaintext().to_vec()
+                    // Non-UTF-8 and current bodies are returned as-is by the
+                    // upgrader; the returned bytes are written unchanged.
+                    let variant = if context.metadata_field_declarations.english_script() {
+                        "Main"
+                    } else {
+                        "Основной"
+                    };
+                    let upgraded = ibcmd_xml::dcs_legacy::upgrade_legacy_direct_schema_with_status(
+                        body.plaintext(),
+                        variant,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to upgrade legacy data-composition source asset {}",
+                            asset.primary_path.display()
+                        )
+                    })?;
+                    (upgraded.bytes, upgraded.wrapped)
                 }
             };
-            let content = if context.metadata_field_declarations.english_script() {
-                ibcmd_xml::dcs_parameters::with_english_parameter_names(&content)
-                    .with_context(|| "failed to write English data-composition parameter names")?
-            } else {
-                content
-            };
+            let content = rewrite_data_composition_parameter_names(
+                content,
+                context.metadata_field_declarations.english_script(),
+                direct_xml,
+                wrapped,
+            )?;
             // A schema stored by 8.5 declares the palette namespace on its
             // settings roots; 8.3.27 writes no such declaration (15 templates
             // of one 8.3.27 corpus, `ExchangePlans/ОбменССайтом/Templates/
@@ -3519,6 +3541,34 @@ fn write_source_asset_inner(
     }
 }
 
+fn rewrite_data_composition_parameter_names(
+    content: Vec<u8>,
+    english: bool,
+    direct_xml: bool,
+    wrapped: bool,
+) -> Result<Vec<u8>> {
+    if direct_xml && std::str::from_utf8(&content).is_err() {
+        return Ok(content);
+    }
+    let result = if english {
+        if wrapped {
+            ibcmd_xml::dcs_parameters::with_english_parameter_names_after_legacy_upgrade(&content)
+        } else {
+            ibcmd_xml::dcs_parameters::with_english_parameter_names(&content)
+        }
+    } else if wrapped {
+        ibcmd_xml::dcs_parameters::with_russian_parameter_names_after_legacy_upgrade(&content)
+    } else {
+        ibcmd_xml::dcs_parameters::with_russian_parameter_names(&content)
+    };
+    result.with_context(|| {
+        format!(
+            "failed to write {} data-composition parameter names",
+            if english { "English" } else { "Russian" }
+        )
+    })
+}
+
 /// Publishes the pictures a graphical scheme carries inline. The platform
 /// puts each beside the scheme file, under the scheme's own stem:
 /// `<stem>/Items/<item name>/Picture.<ext>`. Evidence: ERP УХ
@@ -3610,7 +3660,6 @@ pub(super) struct HelpPage {
 }
 
 pub(super) struct HelpFile {
-    stored_name: String,
     pub(super) file_name: String,
     pub(super) content: Vec<u8>,
 }
@@ -3956,7 +4005,6 @@ fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<Hel
                 return None;
             }
             files.push(HelpFile {
-                stored_name: file_name,
                 file_name: output_name,
                 content: decode_base64_mime(payload)?,
             });
@@ -3978,13 +4026,28 @@ pub(super) fn render_help_page(
     files: &[HelpFile],
     normalize_html: bool,
 ) -> Vec<u8> {
-    let linked = rewrite_help_links(content, refs);
+    // The platform rewrites `<uuid>_files/…` to `_files/…` only when the named
+    // attachment is part of this help set; a page that names a file the set
+    // does not hold keeps the storage spelling. The exported attachment drops
+    // the trailing dots and spaces Windows cannot store, while the link keeps
+    // them, so compare the storage-normalized name.
+    let has_attachment = |name: &str| {
+        let sanitized = sanitize_source_path_segment(name);
+        let trimmed = sanitized.trim_end_matches(['.', ' ']);
+        let name = if trimmed.is_empty() {
+            "Unnamed"
+        } else {
+            trimmed
+        };
+        files
+            .iter()
+            .any(|entry| entry.file_name.eq_ignore_ascii_case(name))
+    };
+    let linked = rewrite_help_links_with_attachments(content, refs, has_attachment);
     if !normalize_html {
         return linked;
     }
-    normalize_help_html(linked, |name| {
-        files.iter().any(|entry| entry.stored_name == name)
-    })
+    normalize_help_html(linked, has_attachment)
 }
 
 /// Normalizes supported complete Help pages after requalifying references.
@@ -3993,14 +4056,29 @@ pub fn normalize_help_html(content: Vec<u8>, has_attachment: impl Fn(&str) -> bo
     help_html::canonicalize(content, has_attachment)
 }
 
-/// Requalifies references in stored help and HTML template pages.
+/// Requalifies references in stored help and HTML template pages. The
+/// attachment set is unknown here, so every `_files/…` is treated as present;
+/// use [`rewrite_help_links_with_attachments`] when the set is known.
 #[doc(hidden)]
 pub fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>) -> Vec<u8> {
+    rewrite_help_links_with_attachments(content, refs, |_| true)
+}
+
+/// [`rewrite_help_links`] for a page whose attachment files are known: the
+/// `<uuid>_files/…` folder becomes `_files/…` only for a file the page's help
+/// set actually holds. The platform leaves a link to a missing attachment in
+/// its stored spelling, and so does this.
+#[doc(hidden)]
+pub fn rewrite_help_links_with_attachments(
+    content: &[u8],
+    refs: &BTreeMap<String, String>,
+    has_attachment: impl Fn(&str) -> bool,
+) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(content) else {
         return content.to_vec();
     };
     let text = rewrite_help_picture_refs(text, refs);
-    let text = rewrite_help_attachment_folder_refs(&text);
+    let text = rewrite_help_attachment_folder_refs(&text, &has_attachment);
     let pattern = "../id";
     let mut output = String::with_capacity(text.len());
     let mut offset = 0usize;
@@ -4127,8 +4205,12 @@ pub(super) fn rewrite_help_picture_refs(text: &str, refs: &BTreeMap<String, Stri
 /// identifier of the owning document (`src="<uuid>_files/name.png"`); the
 /// exported page addresses it relatively (`src="_files/name.png"`). Only an
 /// attribute value that starts with a non-nil UUID immediately followed by
-/// `_files/` is requalified; every other occurrence is copied through.
-pub(super) fn rewrite_help_attachment_folder_refs(text: &str) -> String {
+/// `_files/` is requalified, and only when the named file is part of the
+/// page's help set; every other occurrence is copied through.
+pub(super) fn rewrite_help_attachment_folder_refs(
+    text: &str,
+    has_attachment: impl Fn(&str) -> bool,
+) -> String {
     const MARKER: &str = "_files/";
     const ATTRIBUTE_PREFIX: &str = "=\"";
     const UUID_LEN: usize = 36;
@@ -4146,6 +4228,15 @@ pub(super) fn rewrite_help_attachment_folder_refs(text: &str) -> String {
                 .get(marker_start - UUID_LEN..marker_start)
                 .and_then(parse_non_zero_uuid)
                 .is_some();
+        let qualified = qualified && {
+            let value = &text[marker_start + MARKER.len()..];
+            let value_end = value.find('"').unwrap_or(value.len());
+            let raw = &value[..value_end];
+            let decoded =
+                help_html::decode_html_attribute_value(raw).unwrap_or_else(|| raw.to_owned());
+            let name = decoded.split(['?', '#']).next().unwrap_or_default();
+            has_attachment(name)
+        };
         let copy_end = if qualified {
             marker_start - UUID_LEN
         } else {
@@ -6448,6 +6539,57 @@ mod help_attachment_tests {
     }
 
     #[test]
+    fn attachment_urls_end_at_their_opening_quote() {
+        let uuid = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+        let html = format!(
+            "<img src=\"{uuid}_files/O'Reilly.png\"><img src=\"{uuid}_files/missing.png\">"
+        );
+        let rewritten = rewrite_help_attachment_folder_refs(&html, |name| name == "O'Reilly.png");
+        assert_eq!(
+            rewritten,
+            format!("<img src=\"_files/O'Reilly.png\"><img src=\"{uuid}_files/missing.png\">")
+        );
+    }
+
+    #[test]
+    fn render_help_page_matches_an_unnamed_attachment() {
+        let uuid = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+        let page = format!("<img src=\"{uuid}_files/...\">");
+        let files = [HelpFile {
+            file_name: "Unnamed".to_string(),
+            content: Vec::new(),
+        }];
+        let rendered = render_help_page(page.as_bytes(), &BTreeMap::new(), &files, false);
+        assert_eq!(
+            String::from_utf8(rendered).unwrap(),
+            "<img src=\"_files/...\">"
+        );
+    }
+
+    #[test]
+    fn attachment_lookup_decodes_html_character_references() {
+        let uuid = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+        let html = format!(
+            "<img src=\"{uuid}_files/a&amp;b.png\"><img src=\"{uuid}_files/Pic1&#46;png\">"
+        );
+        let rewritten = rewrite_help_attachment_folder_refs(&html, |name| {
+            name == "a&b.png" || name == "Pic1.png"
+        });
+        assert_eq!(
+            rewritten,
+            "<img src=\"_files/a&amp;b.png\"><img src=\"_files/Pic1&#46;png\">"
+        );
+    }
+
+    #[test]
+    fn attachment_lookup_receives_the_exact_url_name() {
+        let uuid = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+        let html = format!("<img src=\"{uuid}_files/Pic1.\">");
+        let rewritten = rewrite_help_attachment_folder_refs(&html, |name| name == "Pic1.");
+        assert_eq!(rewritten, "<img src=\"_files/Pic1.\">");
+    }
+
+    #[test]
     fn review_help_attachment_names_preserve_native_urls_and_unrelated_text() {
         let html = concat!(
             "<img src=\"_files/Pic1.\"><a href='_files/Pic1.?v=1#part'>local</a>",
@@ -6479,5 +6621,22 @@ mod help_attachment_tests {
         assert_eq!(help.files.len(), 2);
         assert_eq!(help.files[0].file_name, "Картинка1");
         assert_eq!(help.files[1].file_name, "img.png");
+    }
+}
+
+#[cfg(test)]
+mod dcs_parameter_tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_direct_schema_keeps_its_bytes() {
+        let source = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><DataCompositionSchema><v>caf\xe9</v></DataCompositionSchema>";
+        for english in [false, true] {
+            let content =
+                rewrite_data_composition_parameter_names(source.to_vec(), english, true, false)
+                    .unwrap();
+            assert_eq!(content, source);
+            assert!(content.contains(&0xe9));
+        }
     }
 }

@@ -11,10 +11,12 @@ pub enum ExternalArtifactKind {
 }
 
 impl ExternalArtifactKind {
-    /// Exact native external descriptor profiles. Report v5 appends
+    /// Exact native external descriptor profiles. Data processor v3 is the
+    /// v4 header without the trailing AuxiliaryForm; report v5 appends
     /// AuxiliaryVariantForm to the v4 header (8.5.1.1150 coverage corpus).
     pub fn native_header_field_count(self, revision: &str) -> Option<usize> {
         match (self, revision) {
+            (Self::DataProcessor, "3") => Some(6),
             (Self::DataProcessor, "4") => Some(7),
             (Self::Report, "4") => Some(13),
             (Self::Report, "5") => Some(14),

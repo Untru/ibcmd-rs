@@ -424,7 +424,12 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         3,
         code(
             c.required("circleLabelType")?,
-            &[("None", "0"), ("Series", "1"), ("ValuePercent", "7")],
+            &[
+                ("None", "0"),
+                ("Series", "1"),
+                ("SeriesPercent", "4"),
+                ("ValuePercent", "7"),
+            ],
         )?
         .to_string(),
     );
@@ -508,7 +513,11 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
     set(44, boolean(c.required("isAutoPointName")?)?.into());
     set(
         45,
-        code(c.required("maxMode")?, &[("NotDefined", "0")])?.into(),
+        code(
+            c.required("maxMode")?,
+            &[("NotDefined", "0"), ("Limited", "1")],
+        )?
+        .into(),
     );
     set(46, integer(c.required("maxSeries")?)?);
     set(47, integer(c.required("maxSeriesPrc")?)?);
@@ -2664,6 +2673,23 @@ mod tests {
             parse(&format_form_embedded_chart(element(native)).expect("chart is written"));
         assert_eq!(written.list()[3].list()[3].list()[0].leaf(), "74");
         assert_eq!(parse(raw).list()[3].list()[3].list()[0].leaf(), "73");
+    }
+
+    #[test]
+    fn writes_series_percent_and_limited_chart_values() {
+        let native = element(LOADED_CHARTS[0].2);
+        let settings = native
+            .replace(
+                "<d4p1:circleLabelType>None</d4p1:circleLabelType>",
+                "<d4p1:circleLabelType>SeriesPercent</d4p1:circleLabelType>",
+            )
+            .replace(
+                "<d4p1:maxMode>NotDefined</d4p1:maxMode>",
+                "<d4p1:maxMode>Limited</d4p1:maxMode>",
+            );
+        assert_ne!(settings, native);
+        let written = format_form_embedded_chart(&settings).expect("chart writes");
+        assert!(written.contains("\"#\","), "{written}");
     }
 
     #[test]
