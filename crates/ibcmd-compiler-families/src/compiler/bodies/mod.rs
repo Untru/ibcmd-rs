@@ -16,6 +16,7 @@ pub mod dcs_frame;
 pub mod interface_assets;
 pub mod mxl;
 pub mod rights;
+pub mod style;
 
 const SUPPORTED_STORAGE_PROFILE: &str = "storage:mssql-config-configsave";
 

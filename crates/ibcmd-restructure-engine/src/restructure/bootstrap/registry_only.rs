@@ -4,24 +4,31 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::{
     self as rights, Layout as RoleLayout,
 };
+use ibcmd_compiler_families::compiler::bodies::style::{
+    self, Layout as StyleLayout, StyleItemKind,
+};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::{Brace, parse_row_strict},
-    common::{Header, style_item_uses_modern_palette, validate_registry_identity},
+    common::{
+        Header, style_item_uses_modern_palette, validate_registry_identity,
+        validate_registry_synonyms,
+    },
     compile_descriptor,
     export::{
         ExportContext, ObjectNames, decode_object, names::owned_objects_strict, object_names,
         owned_object_names, write_document,
     },
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
+    root::ConfigurationShape,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
-        StaticRegistryKind,
+        COMMON_FORM_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FORM_KIND,
+        FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -55,10 +62,13 @@ pub(super) fn admitted(kind: &str) -> bool {
                 | FUNCTIONAL_OPTION_KIND
                 | COMMAND_GROUP_KIND
                 | COMMON_COMMAND_KIND
+                | COMMON_FORM_KIND
                 | SUBSYSTEM_KIND
         )
         || kind == information_registers::KIND
+        || kind == StyleLayout::KIND
         || kind == super::scheduled_jobs::KIND
+        || super::nonpersistent::admitted(kind)
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
@@ -89,9 +99,12 @@ pub(super) struct VerifiedDescriptor {
     pub accumulation_register: Option<AccumulationRegister>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
+    pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+    pub plain_owner: Option<super::nonpersistent::Owner>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
     role: bool,
+    style: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,6 +208,42 @@ fn collect_nested_subsystems(
     Ok(())
 }
 
+// 8.3.27 can read common forms saved under the 8.5 root layout. Keep the
+// selected XML projection, but reconstruct those stored descriptors with
+// the original writer. Any property lost in projection must still fail
+// complete AST equality below.
+fn descriptor_writer<'a>(
+    context: &'a ExportContext,
+    shape: ConfigurationShape,
+    children: &[(String, Vec<String>)],
+) -> &'a str {
+    use super::{BootstrapProfile, Compat};
+    let (version, _) = BootstrapProfile::Platform83.version_and_newest();
+    if shape != ConfigurationShape::V76
+        || context.version != version
+        || context.compat != Compat(8, 3, 27)
+    {
+        return &context.version;
+    }
+    let mut language = false;
+    let mut forms = false;
+    for (kind, ids) in children {
+        if ids.is_empty() {
+            continue;
+        }
+        match kind.as_str() {
+            LANGUAGE_KIND if !language && ids.len() == 1 => language = true,
+            COMMON_FORM_KIND if !forms => forms = true,
+            _ => return &context.version,
+        }
+    }
+    if language && forms {
+        BootstrapProfile::Platform85.version_and_newest().0
+    } else {
+        &context.version
+    }
+}
+
 /// Require complete stored AST identity after a typed roundtrip in the
 /// actual staged root's layout and closed graph. The tolerant export of a
 /// descriptor alone cannot justify publication.
@@ -204,6 +253,7 @@ pub(super) fn verify(
     staged: &BTreeMap<String, &Vec<u8>>,
     external_graphs: &BTreeMap<String, StagedGraph>,
     context: &ExportContext,
+    owned_forms: &super::owned_forms::InitialOwnedForms,
 ) -> Result<HashMap<String, VerifiedDescriptor>> {
     let mut total = 0usize;
     let mut candidate_count = 0usize;
@@ -217,7 +267,7 @@ pub(super) fn verify(
                 .context("registry-only descriptor count is not representable")?;
         }
     }
-    if candidate_count == 0 {
+    if candidate_count == 0 && owned_forms.is_empty() {
         return Ok(HashMap::new());
     }
     let anchor = PathBuf::from("ibcmd-closed-static-registry-descriptors");
@@ -227,6 +277,7 @@ pub(super) fn verify(
         &context.version,
     );
     let mut files = Vec::new();
+    let mut form_paths = BTreeMap::new();
     files.try_reserve_exact(
         total
             .checked_add(1)
@@ -237,6 +288,7 @@ pub(super) fn verify(
     candidates.try_reserve_exact(candidate_count)?;
     let mut names = HashSet::new();
     names.try_reserve(total)?;
+    let mut style_items = HashMap::new();
     for (kind, objects) in children {
         if objects.is_empty() {
             continue;
@@ -267,16 +319,19 @@ pub(super) fn verify(
                 header.uuid == *object,
                 "descriptor identity differs from staged owner"
             );
-            // Common attributes' native registry names are not BSL identifiers.
-            // An applying field is checked against the XML NCName domain by the
-            // XDTO writer. Preserve the independent synonym-language checks.
-            let registry_name = if kind == ibcmd_restructure::schema::common_attribute_layout::KIND
-            {
-                kind
-            } else {
-                &header.name
-            };
-            validate_registry_identity(registry_name, &header.synonym)?;
+            if kind == StyleLayout::ITEM_KIND {
+                let kind = match properties.child_text("Type") {
+                    Some(StyleLayout::XML_COLOR) => StyleItemKind::Color,
+                    Some(StyleLayout::XML_FONT) => StyleItemKind::Font,
+                    Some(StyleLayout::XML_BORDER) => StyleItemKind::Border,
+                    _ => anyhow::bail!("unrepresented StyleItem type"),
+                };
+                ensure!(
+                    style_items.insert(object.clone(), kind).is_none(),
+                    "duplicate StyleItem identity"
+                );
+            }
+            validate_identity(Some(kind), &header.name, &header.synonym)?;
             ensure!(
                 ibcmd_1c_text::is_source_path_segment(&header.name),
                 "descriptor has an unrepresentable source name"
@@ -288,6 +343,7 @@ pub(super) fn verify(
             );
             let path = anchor.join(folder).join(format!("{}.xml", header.name));
             files.push((path.clone(), xml.clone()));
+            owned_forms.append_sources(object, &path, &mut files, &mut form_paths);
             if !admitted(kind) {
                 continue;
             }
@@ -363,10 +419,10 @@ pub(super) fn verify(
                 }
                 external = Some(external_sources::Owner::decode(identities)?);
                 None
-            } else if kind == CONSTANT_KIND {
+            } else if kind == CONSTANT_KIND || super::nonpersistent::admitted(kind) {
                 ensure!(
                     identities.children.is_empty() && identities.type_definition.is_none(),
-                    "constant has unrepresented child or type definition"
+                    "{kind} has unrepresented child or type definition"
                 );
                 None
             } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
@@ -452,7 +508,9 @@ pub(super) fn verify(
             }
         }
     }
-    let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
+    let writer = descriptor_writer(context, shape, children);
+    let compiler = DescriptorContext::with_closed_files(&anchor, writer, &files, shape)?;
+    owned_forms.verify(&compiler, staged, context, &form_paths)?;
     let role_inventory = candidates
         .iter()
         .any(|candidate| candidate.kind == RoleLayout::KIND)
@@ -553,6 +611,9 @@ pub(super) fn verify(
         let common_command = (candidate.kind == COMMON_COMMAND_KIND)
             .then(|| common_commands::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
+        let common_form = (candidate.kind == COMMON_FORM_KIND)
+            .then(|| super::forms::decode(&candidate.xml))
+            .transpose()?;
         let subsystem = (candidate.kind == SUBSYSTEM_KIND)
             .then(|| subsystems::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
@@ -563,6 +624,15 @@ pub(super) fn verify(
                     &candidate.xml,
                     &candidate.header,
                     &compiler,
+                )
+            })
+            .transpose()?;
+        let plain_owner = super::nonpersistent::admitted(&candidate.kind)
+            .then(|| {
+                super::nonpersistent::decode(
+                    &candidate.kind,
+                    &candidate.tree,
+                    object_names(&candidate.kind, &candidate.tree)?,
                 )
             })
             .transpose()?;
@@ -582,9 +652,12 @@ pub(super) fn verify(
                         accumulation_register,
                         command_group,
                         common_command,
+                        common_form,
                         subsystem,
+                        plain_owner,
                         scheduled_job,
                         role: candidate.kind == RoleLayout::KIND,
+                        style: candidate.kind == StyleLayout::KIND,
                     }
                 )
                 .is_none(),
@@ -611,10 +684,26 @@ pub(super) fn verify(
                     .with_context(|| format!("invalid initial Role rights body {name}"))?;
                 continue;
             }
+            if descriptor.style {
+                ensure!(
+                    suffix == StyleLayout::SUFFIX,
+                    "Style owner has an unmeasured auxiliary asset"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                style::validate_plaintext(&plain, context.is_xml_2_21(), &|id| {
+                    style_items.get(id).copied()
+                })
+                .with_context(|| format!("invalid initial Style body {name}"))?;
+                continue;
+            }
             let admitted_asset = (descriptor.common_command.is_some()
                 && SourceAssetRegistry
                     .route_by_suffix(COMMON_COMMAND_KIND, suffix)
                     .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
+                || (descriptor.common_form.is_some()
+                    && SourceAssetRegistry
+                        .route_by_suffix(COMMON_FORM_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::FormModule))
                 || (descriptor.subsystem.is_some()
                     && SourceAssetRegistry
                         .route_by_suffix(SUBSYSTEM_KIND, suffix)
@@ -626,4 +715,67 @@ pub(super) fn verify(
         }
     }
     Ok(headers)
+}
+
+/// Stored common and owned form names have a source-path domain, including punctuation
+/// written by both platform families. Common attribute fields have their own
+/// NCName check in the XDTO writer. All share the same synonym language rules.
+pub(super) fn validate_identity(
+    kind: Option<&str>,
+    name: &str,
+    synonyms: &[(String, String)],
+) -> Result<()> {
+    match kind {
+        Some(COMMON_FORM_KIND | FORM_KIND) => {
+            ensure!(
+                ibcmd_1c_text::is_source_path_segment(name),
+                "form name is not a portable source path segment"
+            );
+            validate_registry_synonyms(synonyms)
+        }
+        Some(ibcmd_restructure::schema::common_attribute_layout::KIND) => {
+            validate_registry_synonyms(synonyms)
+        }
+        _ => validate_registry_identity(name, synonyms),
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::{COMMON_FORM_KIND, ConfigurationShape, LANGUAGE_KIND, descriptor_writer};
+    use crate::restructure::bootstrap::BootstrapProfile::{Platform83, Platform85};
+
+    #[test]
+    fn newer_writer_is_limited_to_the_measured_common_form_graph() {
+        let (_, newest) = Platform83.version_and_newest();
+        let context = Platform83.context(newest).unwrap();
+        let old = Platform83.context(80326).unwrap();
+        let (new_writer, _) = Platform85.version_and_newest();
+        let language = (LANGUAGE_KIND.to_owned(), vec!["lang".to_owned()]);
+        let forms = (
+            COMMON_FORM_KIND.to_owned(),
+            vec!["first".to_owned(), "second".to_owned()],
+        );
+        let cohort = vec![language.clone(), forms.clone()];
+        let shape = ConfigurationShape::V76;
+        assert_eq!(descriptor_writer(&context, shape, &cohort), new_writer);
+        assert_eq!(descriptor_writer(&old, shape, &cohort), old.version);
+        assert_eq!(
+            descriptor_writer(&context, ConfigurationShape::V68, &cohort),
+            context.version
+        );
+        for graph in [
+            vec![forms.clone()],
+            vec![language.clone()],
+            vec![language.clone(), forms.clone(), language.clone()],
+            vec![
+                language.clone(),
+                forms.clone(),
+                ("Catalog".into(), vec!["other".into()]),
+            ],
+            vec![(LANGUAGE_KIND.into(), vec!["a".into(), "b".into()]), forms],
+        ] {
+            assert_eq!(descriptor_writer(&context, shape, &graph), context.version);
+        }
+    }
 }

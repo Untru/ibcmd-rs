@@ -1587,12 +1587,87 @@ pub fn pack_style_body_blob_from_xml(
     pack_style_body_blob_from_xml_with_base(&[], xml, source)
 }
 
+#[cfg(test)]
+mod style_body_profile_tests {
+    use super::*;
+
+    #[test]
+    fn source_dialect_selects_style_layout_even_without_brand_colour() -> Result<()> {
+        let xml = |dialect| {
+            format!(
+                r##"<Style version="{dialect}"><Item name="FormBackColor"><Color>#112233</Color></Item></Style>"##
+            )
+        };
+        for (dialect, expected, layout85) in [
+            ("2.20", "{1,1,{{-1},0,{3,0,{3351057}}}}", false),
+            ("2.21", "{2,1,{{-1},0,{4,0,{3351057},0}},{0}}", true),
+        ] {
+            let packed = pack_style_body_blob_from_xml(xml(dialect).as_bytes(), None)?;
+            let plain = inflate_raw(&packed.blob)?;
+            let text = String::from_utf8(plain.clone())?.replace(['\r', '\n'], "");
+            assert_eq!(text.trim_start_matches('\u{feff}'), expected);
+            ibcmd_compiler_families::compiler::bodies::style::validate_plaintext(
+                &plain,
+                layout85,
+                &|_| None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn style_paired_value_tags_preserve_both_dialects() -> Result<()> {
+        for dialect in ["2.20", "2.21"] {
+            let xml = format!(
+                r#"<Style version="{dialect}"><Item name="TextFont"><Font ref="style:TextFont" kind="StyleItem"/></Item><Item name="ControlBorder"><Border ref="style:ControlBorder"/></Item></Style>"#
+            );
+            let paired = xml
+                .replacen("/>", "> </Font>", 1)
+                .replace("/>", "></Border>");
+            let pack =
+                |s: &str| inflate_raw(&pack_style_body_blob_from_xml(s.as_bytes(), None)?.blob);
+            assert_eq!(pack(&paired)?, pack(&xml)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn style_rejects_silent_item_loss() {
+        for s in [
+            r#"<Style version="2.21"><Item name="FirstBrand"><Color/></Item></Style>"#,
+            r#"<Style><Item name="TextFont"/></Style>"#,
+            r#"<Style><Item name="TextFont"><Unknown/></Item></Style>"#,
+            r#"<Style><Item name="TextFont"><Font ref="style:TextFont">unknown</Font></Item></Style>"#,
+            r#"<Style><Item name="FormBackColor"><Color>web:Cream</Color><Color>web:Cream</Color></Item></Style>"#,
+            r#"<Style><Item name="FormBackColor"><Color>web:Cream</Color></Item><Item name="FormBackColor"><Color>web:Cream</Color></Item></Style>"#,
+            r#"<Style><Item name="TextFont">"#,
+            r#"<Style/><Style/>"#,
+            r#"<Style version="2.21" version="2.20"/>"#,
+        ] {
+            assert!(
+                pack_style_body_blob_from_xml(s.as_bytes(), None).is_err(),
+                "accepted {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn style_dialect_rejects_unknown_versions_and_legacy_brand() {
+        for (version, item) in [("2.99", "FormBackColor"), ("2.20", "FirstBrand")] {
+            let xml = format!(
+                r##"<Style version="{version}"><Item name="{item}"><Color>#112233</Color></Item></Style>"##
+            );
+            assert!(pack_style_body_blob_from_xml(xml.as_bytes(), None).is_err());
+        }
+    }
+}
+
 pub fn pack_style_body_blob_from_xml_with_base(
     base_blob: &[u8],
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
 ) -> Result<PackedStyleBodyBlob> {
-    let items = parse_style_body_xml_items(xml)?;
+    let (dialect, items) = parse_style_body_xml_items(xml)?;
     let brands = items
         .iter()
         .filter(|item| item.name == "FirstBrand")
@@ -1601,6 +1676,21 @@ pub fn pack_style_body_blob_from_xml_with_base(
         anyhow::bail!("Style body has more than one FirstBrand colour");
     }
     let brand = brands.first().copied();
+    // The row revision follows the exported source dialect, not whether
+    // the optional FirstBrand value happens to be present. Native 8.5
+    // writes revision 2 and an explicit empty brand trailer even when the
+    // configuration's compatibility mode is 8.3.
+    let layout_8_5 = match dialect.as_deref() {
+        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_83) => {
+            if brand.is_some() {
+                anyhow::bail!("FirstBrand is not a 2.20 Style body value");
+            }
+            false
+        }
+        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_85) => true,
+        None => brand.is_some(),
+        Some(other) => anyhow::bail!("unsupported Style body XML dialect {other}"),
+    };
     if !base_blob.is_empty() {
         let formatted_by_key = items
             .iter()
@@ -1666,16 +1756,16 @@ pub fn pack_style_body_blob_from_xml_with_base(
     // shapes). Laid out as the platform stores it: the BOM, every nested
     // record on its own line, a list that ends with one closed on its own line.
     let mut entries = vec![
-        StyleNode::token(if brand.is_some() { "2" } else { "1" }),
+        StyleNode::token(if layout_8_5 { "2" } else { "1" }),
         StyleNode::token((items.len() - usize::from(brand.is_some())).to_string()),
     ];
     for item in &items {
         if item.name == "FirstBrand" {
             continue;
         }
-        entries.push(style_body_item_node(item, source, brand.is_some())?);
+        entries.push(style_body_item_node(item, source, layout_8_5)?);
     }
-    if brand.is_some() {
+    if layout_8_5 {
         entries.push(style_body_brand_node(brand, source)?);
     }
     let mut text = String::from("\u{feff}");
@@ -2199,104 +2289,108 @@ enum StyleBodyXmlValue {
     Border(BTreeMap<String, String>),
 }
 
-fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
+fn parse_style_body_xml_items(xml: &[u8]) -> Result<(Option<String>, Vec<StyleBodyXmlItem>)> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout as Layout;
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
+    // Treat <Font/> and <Font></Font> identically. Commit one complete
+    // value per Item only after its closing tag.
+    reader.config_mut().expand_empty_elements = true;
     let mut path = Vec::<String>::new();
     let mut items = Vec::<StyleBodyXmlItem>::new();
-    let mut item_name = None::<String>;
-    let mut color_text = None::<String>;
+    let mut names = BTreeSet::new();
+    let mut name = None;
+    let mut value = None;
+    let mut dialect = None;
+    let mut root_seen = false;
+    let mut color = None::<String>;
 
     loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(event)) => {
+        match reader.read_event_into(&mut buffer)? {
+            Event::Start(event) => {
                 let local = xml_local_name(event.local_name().as_ref());
-                if path_ends_with(&path, &["Style"]) && local == "Item" {
-                    item_name = xml_attr_value(&event, "name");
-                    color_text = None;
-                } else if path_ends_with(&path, &["Style", "Item"]) && local == "Color" {
-                    color_text = Some(String::new());
+                // Reject malformed and duplicate attributes before using the
+                // shared attribute helpers, which tolerate missing entries.
+                for attr in event.attributes() {
+                    attr?;
+                }
+                match path.as_slice() {
+                    [] if !root_seen && local == Layout::KIND => {
+                        root_seen = true;
+                        dialect = xml_attr_value(&event, "version");
+                    }
+                    [_] if local == Layout::XML_ITEM => {
+                        let key = xml_attr_value(&event, "name")
+                            .filter(|v| !v.trim().is_empty())
+                            .context("Style Item name is missing")?;
+                        ensure!(names.insert(key.clone()), "duplicate Style Item {key}");
+                        name = Some(key);
+                    }
+                    [_, _] if value.is_none() => match local.as_str() {
+                        Layout::XML_COLOR => color = Some(String::new()),
+                        Layout::XML_FONT => {
+                            value = Some(StyleBodyXmlValue::Font(xml_attrs_map(&event)))
+                        }
+                        Layout::XML_BORDER => {
+                            value = Some(StyleBodyXmlValue::Border(xml_attrs_map(&event)))
+                        }
+                        _ => anyhow::bail!("unknown Style Item value {local}"),
+                    },
+                    _ => anyhow::bail!("unexpected Style element {local}"),
                 }
                 path.push(local);
             }
-            Ok(Event::Empty(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if path_ends_with(&path, &["Style", "Item"]) {
-                    if local == "Font" {
-                        let name = item_name
-                            .clone()
-                            .ok_or_else(|| anyhow!("Style Item name is missing"))?;
-                        items.push(StyleBodyXmlItem {
-                            name,
-                            value: StyleBodyXmlValue::Font(xml_attrs_map(&event)),
-                        });
-                    } else if local == "Border" {
-                        let name = item_name
-                            .clone()
-                            .ok_or_else(|| anyhow!("Style Item name is missing"))?;
-                        items.push(StyleBodyXmlItem {
-                            name,
-                            value: StyleBodyXmlValue::Border(xml_attrs_map(&event)),
-                        });
-                    }
+            Event::Text(text) => {
+                let text = text.xml_content()?;
+                if let Some(c) = color.as_mut() {
+                    c.push_str(&text);
+                } else {
+                    ensure!(text.trim().is_empty(), "unexpected Style text");
                 }
             }
-            Ok(Event::Text(text)) => {
-                if path_ends_with(&path, &["Style", "Item", "Color"])
-                    && let Some(value) = color_text.as_mut()
-                {
-                    let text = text.xml_content()?;
-                    let text = unescape(text.as_ref())?;
-                    value.push_str(text.as_ref());
-                }
+            Event::CData(text) => {
+                let c = color.as_mut().context("unexpected Style CDATA")?;
+                c.push_str(&text.xml_content()?);
             }
-            Ok(Event::CData(text)) => {
-                if path_ends_with(&path, &["Style", "Item", "Color"])
-                    && let Some(value) = color_text.as_mut()
-                {
-                    value.push_str(text.xml_content()?.as_ref());
-                }
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                if path_ends_with(&path, &["Style", "Item", "Color"])
-                    && let Some(value) = color_text.as_mut()
-                {
-                    let text = if let Some(ch) = reference.resolve_char_ref()? {
-                        ch.to_string()
-                    } else {
-                        let entity = reference.decode()?;
+            Event::GeneralRef(reference) => {
+                let c = color.as_mut().context("unexpected Style entity")?;
+                if let Some(ch) = reference.resolve_char_ref()? {
+                    c.push(ch);
+                } else {
+                    let entity = reference.decode()?;
+                    c.push_str(
                         resolve_xml_entity(entity.as_ref())
-                            .ok_or_else(|| anyhow!("unrecognized XML entity: {entity}"))?
-                            .to_string()
-                    };
-                    value.push_str(&text);
+                            .with_context(|| format!("unrecognized XML entity: {entity}"))?,
+                    );
                 }
             }
-            Ok(Event::End(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if local == "Color" && path_ends_with(&path, &["Style", "Item", "Color"]) {
-                    let name = item_name
-                        .clone()
-                        .ok_or_else(|| anyhow!("Style Item name is missing"))?;
-                    let value = color_text.take().unwrap_or_default();
+            Event::End(_) => {
+                let tag = path.pop().context("unmatched Style end tag")?;
+                if tag == Layout::XML_COLOR {
+                    let text = color.take().context("missing Style color")?;
+                    ensure!(!text.trim().is_empty(), "empty Style color");
+                    value = Some(StyleBodyXmlValue::Color(text.trim().to_owned()));
+                } else if tag == Layout::XML_ITEM {
                     items.push(StyleBodyXmlItem {
-                        name,
-                        value: StyleBodyXmlValue::Color(value.trim().to_string()),
+                        name: name.take().context("missing Style Item name")?,
+                        value: value.take().context("missing Style Item value")?,
                     });
-                } else if local == "Item" && path_ends_with(&path, &["Style", "Item"]) {
-                    item_name = None;
-                    color_text = None;
                 }
-                let _ = path.pop();
             }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
+            Event::Eof => {
+                ensure!(
+                    root_seen && path.is_empty(),
+                    "missing or incomplete Style root"
+                );
+                break;
+            }
+            Event::Comment(_) | Event::PI(_) => {}
+            Event::Decl(_) if !root_seen => {}
+            _ => anyhow::bail!("unsupported Style XML event"),
         }
         buffer.clear();
     }
-
-    Ok(items)
+    Ok((dialect, items))
 }
 
 fn format_style_body_item(
