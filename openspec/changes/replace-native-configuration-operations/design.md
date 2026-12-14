@@ -88,6 +88,16 @@ mode and ownership tests must remain green on the single-table wrapper.
 The primitive is tested on the repository's synthetic file fixtures and
 does not require any installed platform executable.
 
+## Initial common forms
+
+The registry walk validates each form descriptor before collecting any
+body. The asset registry resolves the body suffix and the shared form
+schema accounts for the records of an admitted bundle. The initial planner
+preserves the original bytes. Re-encoding an exported form would discard
+physical information that XML cannot express. Help and localized
+presentations use the same ordering as the other initial owners. The
+Windows default-button fixture supplies an independent cache comparison.
+
 ### Reimport with an existing generation
 
 Keep strict snapshot, dynamic, selected and SQL Server admission separate.
@@ -105,3 +115,157 @@ after its shared semantic verdict and registration checks, with a new
 generation and three new nonzero service stamps. Preserve the exact ordered
 non-service inventory and stamps, root and version parts and flags.
 Do not admit the reused generation or mix this with other transitions.
+
+### Common spreadsheet body validation (#817)
+
+Use the existing strict MOXCEL reader for the owner's declared body suffix.
+Share the reader below the compiler and restructure engine so that XML and CF
+use the same grammar. Preserve bounded standalone and compatible decode APIs.
+Validate the complete compressed storage stream in the source publication
+path. Retain the common resource descriptor, registry order and service
+invariants. A module edit may advance the generation but must
+preserve both template version entries and all parts of its descriptor and
+body. Scalar template edits keep their existing admission boundary.
+No schema change or extra table is associated with a spreadsheet.
+
+### Earlier spreadsheet records retained from CF
+
+The legacy font and merge corpora for both platform dialects contain
+revision-6 MOXCEL streams. The binary header agrees with the root revision.
+They have the short language record, a revision-2 print record, and end
+after the mask table. Require these boundaries together. Do not relax the
+standalone compiler's revision-12 contract or infer a layout by dropping a
+damaged trailer.
+
+### First publication of common data composition schemas (#817)
+
+Share the existing length-table parser with the compiler. Validate the entire
+DEFLATE stream, the ordered SchemaFile, Settings and terminal SchemaFile roles,
+and the correspondence between direct settings variants and their documents.
+Keep the source compatibility decoder separate. Publish the original bytes
+under the exact declared template owner. No new service rows or SQL structures
+are inferred. This path does not add style resolution, report-owned templates,
+standalone appearance documents or updates of existing schemas.
+Root variants require a name and bind external settings in order. Variants
+in a nested schema keep their settings inline and consume no external
+document. The terminal area-template reader checks
+the completeness of the appearance references before publication.
+
+### Graphical schemas and absent template bodies (#817)
+
+Use the existing template type domain and the same declared owner as the
+writer. The common registry records the descriptor even when the source
+has no body. An unsupported present body still requires its own codec.
+A compressed graphical schema contains a scheme, a counted set of drawings
+and an item counter. Check these structures and embedded pictures before
+publication. Reuse the stored bytes, including the original compressed
+picture data. Re-encoding from XML would lose storage details. Shape
+decorations are independent of business process route points. No route
+tables or database columns are created by this change.
+
+## Initial Role descriptor and rights
+
+The measured configuration retains a scaffold Role. Adding an ordinary
+Role changes the registry, while adding its optional rights body leaves
+the matched service rows unchanged. The first-application measurements
+on 8.3.27.2214 and 8.5.1.1529 are recorded in commit 7ea574024. The
+first/last registry comparison in d8964cb1d clarifies the scaffold.
+
+Reconstruct the full descriptor graph before checking the staged body.
+XML export can omit defaults or unresolved legacy references, so a
+successful export alone cannot justify publishing permissions. The
+compiler and planner share the native body grammar. The planner also
+resolves object and field owners, validates reference families, right
+identifiers, conditions and templates, and preserves the original bytes.
+It does not execute queries or change user membership. Extension-specific
+flags and unresolved identities fail before publication. Replacing
+existing permissions and changing default-role assignments remain
+separate operations.
+
+## Initial event subscriptions
+
+The measured registry-only controls in revision 9bcbfeee0 cover descriptor
+publication on both profiles. Use the closed source inventory and the existing
+strict descriptor round trip for event subscriptions. An event name alone
+does not establish that its source family supports it. Match concrete
+generated types to their staged owners, check the event pairing and require
+the handler module asset. Reject type sets, unresolved owners, malformed
+handlers and additional assets before constructing a plan. The check binds
+the stored handler reference. Runtime invocation and signature validation
+are outside metadata publication.
+
+## Information register command publication
+
+The register controls in a62198267 and the same-bucket command-group
+measurements in 241d8b8f9 place owned commands after groups in the property
+map. Registry order instead follows the individual owner. Keep command
+facts apart from register members and reuse the existing checked command
+codec. Treating the command as a member would create a spurious physical
+field. Dropping it would leave the registry and the property map incomplete.
+Command modules remain subject to the separate asset ownership check.
+
+### Initial functional option stored in an information register
+
+Use the UUID of the verified resource and the physical type expansion used by
+the initial register table writer. Accept only a unique single Boolean field.
+No new relation, column, or row is allocated by the location. The existing
+registered content check and activation protocol apply unchanged.
+
+## First publication of physical owners with managed forms
+
+Reuse the owner and service measurements from a7160a594, including the ten
+role cases and the collisions between roles. Read form IDs through the same
+complete collection census as the inline physical members. Keep the ordered
+declarations for registry and property generation. Rebuild each stored
+form descriptor through the closed compiler and require the exact parsed
+tree, then verify the separate managed bundle through the common form reader.
+Only this initial plan accounts for the consumed collection in the physical
+builder. An incremental create must still reject undeclared side effects.
+
+## Deferred catalog indexes during first publication
+
+Use the initial schema observations from e4993b1ea and 6a32f9414. Check
+the complete AdditionalIndexes body against the parent UUID, the schema
+field vocabulary and the current physical allocation. Preserve declaration
+order and attach the native logical index property to that table only.
+Exclude the verified deferred set when deriving immediate indexes. An
+unresolved or malformed declaration invalidates the plan before execution.
+
+## Initial Style descriptor and optional body
+
+Matched, independently applied native Style controls retain the same
+physical schema, DBNames and other service rows as their non-Style
+controls. The registry contains the complete verified Style descriptor;
+its optional separately stored body does not contribute another record.
+The shared compiler-families body admission validates complete counted
+items, every typed value shape and reference ownership against the closed
+StyleItem inventory. It preserves original row bytes, rather than relying
+on the tolerant XML exporter to establish absence of data loss. Named
+schema facts separate the 27/85 revisions, including the 8.5 brand trailer
+and palette color. Native 8.5 uses its own revision even with 8.3
+configuration compatibility. The base-free XML packer makes that choice
+from the declared source dialect, not optional brand presence. Full
+XML/CF/EDT round-tripping of every style value spelling is separate from
+first-application admission of an existing staged native body.
+
+## Plain report and data processor generation
+
+Reconstruct the complete root descriptors before accepting generated
+Object and Manager pairs. Use the same section builder with and without
+physical owners. Include the localized presentation and explanation in
+the ordered cache. A missing referenced form or composition template
+must never be replaced by a nil value. Nested declarations, modules
+and section-specific generated types require separate evidence.
+
+The earlier measurements in #821 are the source for these service-cache
+phases. See the [composition receipt](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-nonpersistent-composed-20261203.md)
+and [phase ordering](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/crates/ibcmd-schema/src/initial_cache_phases.rs).
+TypeIndex visits reports and processors between ordinary tables and
+registers. Exchange plans follow constants. HelpProps visits processors
+before reports and defers reference-only enumerations until after common
+forms. Those orders feed the GUID map. Its serialized order is different.
+Registry text comes from the stored header to retain multiline synonyms.
+The initial graph has all root owners for ordering explanations, including
+catalogs and documents. Incremental edits retain their existing refusal.
+The historical measurements include additional families and layouts
+outside this change. They are not a new replay of this implementation.

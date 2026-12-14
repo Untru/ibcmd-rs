@@ -685,3 +685,29 @@ in native.rs and `e44af924030fd82991b2ac48d9fb6d35e2d4a29eac39a70e417e53713077f0
 in the platform profile. Like the two inventory entries above, these
 would be newly stale allowances and are not added. The four superseded
 merge-base entries actually removed by the PR remain removed.
+
+## Common spreadsheet publication (#817)
+
+The strict spreadsheet reader moved from the compiler into the shared
+compiler families. Its new module
+`crates/ibcmd-compiler-families/src/compiler/bodies/mxl.rs` joins the
+inventory with zero occurrences. The binary signature now belongs to
+`ibcmd_schema::common_resource::SpreadsheetTemplate`. No routing literal or
+exception was added. All existing file records are preserved.
+
+## Common data composition schema publication (#817)
+
+The shared frame reader in
+`crates/ibcmd-compiler-families/src/compiler/bodies/dcs_frame.rs`
+joins the inventory without exceptions. Length-table arithmetic comes
+from the standalone codec. The existing template enumeration selects the
+body type. All previous file records are unchanged.
+
+## Common graphical schemas (#817)
+
+The stored drawing reader and embedded picture framing in
+`crates/ibcmd-metadata-model/src/metadata_model/bodies_flowchart/`
+join the inventory without exceptions. Record shapes use named fields and
+the existing writer's enumeration domains. The shared graphical scheme
+schema owns the native revisions. The two entries preserve every prior
+file and occurrence.

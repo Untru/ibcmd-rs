@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 
+use ibcmd_compiler_families::compiler::bodies::dcs_frame::{self, DcsFrameError};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::EffectiveProfile;
 use ibcmd_schema::{
@@ -30,9 +31,8 @@ const SCHEMA_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/schema";
 #[cfg(test)]
 const SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
 const APPEARANCE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/appearance-template";
-const MIN_DCS_HEADER_BYTES: usize = 24;
 #[cfg(test)]
-const DCS_HEADER_BYTES: usize = MIN_DCS_HEADER_BYTES;
+const DCS_HEADER_BYTES: usize = dcs_frame::MIN_DCS_HEADER_BYTES;
 const MAX_XML_DEPTH: usize = 256;
 const MAX_XML_NODES: usize = 1_000_000;
 
@@ -641,64 +641,12 @@ fn decode_schema_plain_with_references(
 }
 
 fn decode_schema_plain_framed(plain: Vec<u8>) -> Result<DcsBody, DcsCodecError> {
-    if plain.len() < MIN_DCS_HEADER_BYTES {
-        return Err(DcsCodecError::UnsupportedLayout(
-            "DCS schema header is truncated".to_string(),
-        ));
-    }
-    if read_u32(&plain, 0)? != 0 {
-        return Err(DcsCodecError::UnsupportedLayout(
-            "unknown DCS schema header version".to_string(),
-        ));
-    }
-    let settings_count = usize::try_from(read_u32(&plain, 4)?)
-        .map_err(|_| DcsCodecError::LimitExceeded("DCS settings document count"))?;
-    if settings_count == 0 {
-        return Err(DcsCodecError::UnsupportedLayout(
-            "DCS schema has no settings documents".to_string(),
-        ));
-    }
-    let stored_length_count = settings_count
-        .checked_add(1)
-        .ok_or(DcsCodecError::LimitExceeded("DCS document count"))?;
-    let header_len = stored_length_count
-        .checked_mul(std::mem::size_of::<u64>())
-        .and_then(|lengths| 8usize.checked_add(lengths))
-        .ok_or(DcsCodecError::LimitExceeded("DCS schema header"))?;
-    if header_len >= plain.len() {
-        return Err(DcsCodecError::UnsupportedLayout(
-            "DCS schema header is truncated".to_string(),
-        ));
-    }
-
-    let document_count = settings_count
-        .checked_add(2)
-        .ok_or(DcsCodecError::LimitExceeded("DCS document count"))?;
-    let mut document_start = header_len;
-    let mut document_ranges = Vec::with_capacity(document_count);
-    for index in 0..stored_length_count {
-        let length_offset = index
-            .checked_mul(std::mem::size_of::<u64>())
-            .and_then(|offset| 8usize.checked_add(offset))
-            .ok_or(DcsCodecError::LimitExceeded("DCS document length offset"))?;
-        let length = read_len(&plain, length_offset, "DCS XML document")?;
-        let document_end = document_start
-            .checked_add(length)
-            .ok_or(DcsCodecError::LimitExceeded("DCS document offset"))?;
-        if length == 0 || document_end > plain.len() {
-            return Err(DcsCodecError::UnsupportedLayout(
-                "DCS schema document lengths are invalid".to_string(),
-            ));
-        }
-        document_ranges.push(document_start..document_end);
-        document_start = document_end;
-    }
-    if document_start >= plain.len() {
-        return Err(DcsCodecError::UnsupportedLayout(
-            "DCS schema document lengths are invalid".to_string(),
-        ));
-    }
-    document_ranges.push(document_start..plain.len());
+    let document_ranges =
+        dcs_frame::read_native_dcs_ranges(&plain).map_err(|error| match error {
+            DcsFrameError::UnsupportedLayout(message) => DcsCodecError::UnsupportedLayout(message),
+            DcsFrameError::LimitExceeded(field) => DcsCodecError::LimitExceeded(field),
+        })?;
+    let document_count = document_ranges.len();
     Ok(DcsBody {
         kind: DcsTemplateKind::Schema,
         layout: DcsBodyLayout::NativeThreeDocument,
@@ -716,24 +664,6 @@ fn map_template_error(error: DcsSchemaTemplateError) -> DcsCodecError {
             DcsCodecError::UnsupportedSource(reason)
         }
     }
-}
-
-fn read_u32(input: &[u8], offset: usize) -> Result<u32, DcsCodecError> {
-    let bytes: [u8; 4] = input
-        .get(offset..offset + 4)
-        .ok_or_else(|| DcsCodecError::UnsupportedLayout("truncated DCS header".to_string()))?
-        .try_into()
-        .expect("slice length is checked");
-    Ok(u32::from_le_bytes(bytes))
-}
-
-fn read_len(input: &[u8], offset: usize, field: &'static str) -> Result<usize, DcsCodecError> {
-    let bytes: [u8; 8] = input
-        .get(offset..offset + 8)
-        .ok_or_else(|| DcsCodecError::UnsupportedLayout("truncated DCS header".to_string()))?
-        .try_into()
-        .expect("slice length is checked");
-    usize::try_from(u64::from_le_bytes(bytes)).map_err(|_| DcsCodecError::LimitExceeded(field))
 }
 
 #[cfg(test)]
@@ -1742,8 +1672,8 @@ mod tests {
     #[test]
     fn schema_decoder_rejects_missing_trailing_schema_document() {
         let mut plain = synthetic_schema_plain(&[xml_document(EMPTY_SETTINGS)]);
-        let first_len = read_len(&plain, 8, "first document").unwrap();
-        let settings_len = read_len(&plain, 16, "settings document").unwrap();
+        let first_len = u64::from_le_bytes(plain[8..16].try_into().unwrap()) as usize;
+        let settings_len = u64::from_le_bytes(plain[16..24].try_into().unwrap()) as usize;
         plain.truncate(DCS_HEADER_BYTES + first_len + settings_len);
 
         assert!(matches!(

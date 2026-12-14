@@ -20,7 +20,7 @@ mod form_chart {
 pub mod mxl;
 pub mod mxl_native;
 pub mod predefined;
-pub mod rights;
+pub use ibcmd_compiler_families::compiler::bodies::rights;
 pub mod support;
 pub mod template;
 // `TemplateKind` and its codec error, which `template` re-exports.

@@ -362,6 +362,17 @@ pub(super) fn inflate_source(blob: &[u8]) -> Result<Vec<u8>, NativeError> {
         .map_err(|error| NativeError::Payload(error.to_string()))
 }
 
+/// A graphical template has a bounded item depth but a variable number
+/// of decorations. Keep wrapped picture tokens intact and use the scanner's
+/// input-derived node bound for the entire row.
+pub fn parse_graphical_template(input: &[u8]) -> Result<NativeValue, NativeError> {
+    parse_source_body(
+        input,
+        ibcmd_schema::graphical_scheme::GRAPHICAL_VALUE_DEPTH,
+        node_bound(input),
+    )
+}
+
 /// Validate a complete source row against a family-proved nesting shape before
 /// materializing its tree. Uses the canonical lexical scanner, retains no body,
 /// and imposes no plaintext-byte ceiling. Default/cohort APIs stay unchanged.
@@ -944,6 +955,17 @@ pub fn outline(input: &[u8], head: usize, tail: usize) -> Result<NativeRootOutli
             actual: input.len(),
         });
     }
+    outline_source(input, head, tail)
+}
+
+/// Full source operations already own the complete inflated payload.
+/// Keep the parser, nesting and input-derived node bounds shared with the
+/// bounded reader. Standalone calls still go through its byte limit.
+pub(crate) fn outline_source(
+    input: &[u8],
+    head: usize,
+    tail: usize,
+) -> Result<NativeRootOutline, NativeError> {
     if !input.starts_with(UTF8_BOM) {
         return Err(NativeError::MissingBom);
     }

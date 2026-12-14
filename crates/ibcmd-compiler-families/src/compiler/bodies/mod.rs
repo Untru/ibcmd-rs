@@ -12,7 +12,10 @@ use ibcmd_core::profile::EffectiveProfile;
 use ibcmd_core::version::PlatformBuild;
 
 pub mod command_interface;
+pub mod dcs_frame;
 pub mod interface_assets;
+pub mod mxl;
+pub mod rights;
 
 const SUPPORTED_STORAGE_PROFILE: &str = "storage:mssql-config-configsave";
 

@@ -24,8 +24,10 @@ mod nested_external_sources;
 mod physical;
 mod registry_only;
 mod resources;
+mod roles;
 mod scheduled_jobs;
 mod seeds;
+mod subscriptions;
 mod subsystems;
 mod type_dependencies;
 
@@ -34,6 +36,7 @@ pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecy
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
@@ -96,15 +99,12 @@ impl BootstrapProfile {
     }
 }
 
-/// The shared measured decoder for an already retained ordinary scalar
-/// CommonTemplate descriptor. Callers must independently bind the root's
-/// owner graph and the exact old/effective descriptor preimages.
-pub fn retained_scalar_template_kind(
+fn retained_template(
     profile: BootstrapProfile,
     compatibility: u32,
     owner: &str,
     descriptor: &[u8],
-) -> Result<protocol::ScalarTemplateKind> {
+) -> Result<resources::Body> {
     let (header, body) = resources::decode(
         COMMON_TEMPLATE_KIND,
         descriptor,
@@ -114,6 +114,34 @@ pub fn retained_scalar_template_kind(
         header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
         "retained CommonTemplate descriptor identity differs"
     );
+    Ok(body)
+}
+
+/// A byte-identical complete reimport still requires typed validation.
+/// The caller proves the retained owner, body, versions and physical parts
+/// are unchanged. No edit is admitted by this check.
+pub fn validate_retained_template_copy(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let body = retained_template(profile, compatibility, owner, descriptor)?;
+    resources::validate(COMMON_TEMPLATE_KIND, body, suffix, bytes)
+}
+
+/// The shared measured decoder for an already retained ordinary scalar
+/// CommonTemplate descriptor. Callers must independently bind the root's
+/// owner graph and the exact old/effective descriptor preimages.
+pub fn retained_scalar_template_kind(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+) -> Result<protocol::ScalarTemplateKind> {
+    let body = retained_template(profile, compatibility, owner, descriptor)?;
     let resources::Body::Template(kind) = body else {
         bail!("retained descriptor is not a scalar template");
     };
@@ -954,6 +982,12 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
+                // Registry verification already bound the retained bytes to
+                // the staged descriptors and their declared inline fields.
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == SUBSYSTEM_KIND && route.role() == SourceAssetRole::CommandInterface {
                 ibcmd_compiler_families::compiler::bodies::command_interface::validate_command_interface_body(
                     staged[name],

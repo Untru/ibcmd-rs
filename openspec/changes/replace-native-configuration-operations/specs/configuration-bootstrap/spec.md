@@ -361,3 +361,53 @@ This admission excludes updating existing external data sources or connections.
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Preserve declared Role rights on first application
+
+The initial planner SHALL reconstruct each complete Role descriptor and
+register its identity. Its optional rights body SHALL be validated by the
+shared native rights grammar and bound to the closed staged metadata
+inventory before publication. Declared rights, restriction conditions,
+restriction fields and templates SHALL remain unchanged. A malformed or
+unbound object, right or restriction SHALL fail before publication.
+The measured Role-only change SHALL NOT create schema objects or
+additional service-cache rows.
+
+#### Scenario: First application of empty and populated roles
+
+- **GIVEN** a valid configuration containing an empty role and a role with rights on declared objects
+- **WHEN** the first-application planner generates the new service state
+- **THEN** each role is registered once and the optional validated rights body is preserved unchanged
+- **AND** both the native descriptor and rights references resolve to their exact declared metadata identities
+- **AND** other native service rows and schema remain identical to a matched control without the target Role
+
+#### Scenario: A rights body has a malformed or unbound reference
+
+- **WHEN** the body contains an unknown object, wrong nested slot family, unknown right, malformed restriction or duplicate identity
+- **THEN** the planner refuses the staged configuration without publishing any row
+
+#### Scenario: Duplicate attributes and misplaced permissions
+
+- **WHEN** two stored codes select the same standard attribute on the same owner, a root right is bound to a metadata object or the Configuration has an incomplete launch-mode group
+- **THEN** the planner SHALL refuse the body before publishing any row
+- **AND** complete mode groups, legacy groups without the analytics client and omitted groups anchored by SaveUserData SHALL remain readable
+
+### Requirement: Bind event subscriptions to initial registry owners
+
+For first application on both profiles the planner SHALL publish a measured
+EventSubscription as a registry-only owner after exact descriptor reconstruction
+in the closed staged graph. It SHALL require concrete, distinct source types
+with a measured event and a valid handler identifier owned by a declared common
+module with a stored body. It SHALL NOT infer handler implementations from BSL
+text or claim that a runtime call has succeeded.
+
+#### Scenario: Closed event subscription on a supported source
+- **GIVEN** staged document, catalog or information-register record set sources and a declared common module
+- **WHEN** a subscription with a measured source and event is applied to an empty configuration
+- **THEN** it adds one registry record and preserves the original descriptor
+- **AND** no other service payload, table or schema changes relative to the matched control
+
+#### Scenario: Unbound or ambiguous subscription
+- **GIVEN** a missing or duplicate source, an unmeasured event pairing, an unsuitable handler or an extra asset
+- **WHEN** initial publication is planned
+- **THEN** planning fails before publication without discarding the unrepresented data

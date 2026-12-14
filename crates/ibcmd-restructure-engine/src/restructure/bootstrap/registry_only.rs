@@ -1,6 +1,9 @@
 //! Closed, fully reconstructed initial descriptors. Static owners contribute
 //! only a registry row; generated and singleton owners return typed facts.
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::{
+    self as rights, Layout as RoleLayout,
+};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
@@ -43,6 +46,8 @@ use super::{
 
 pub(super) fn admitted(kind: &str) -> bool {
     StaticRegistryKind::from_kind(kind).is_some()
+        || kind == RoleLayout::KIND
+        || kind == super::subscriptions::KIND
         || matches!(
             kind,
             DEFINED_TYPE_KIND
@@ -86,6 +91,7 @@ pub(super) struct VerifiedDescriptor {
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
+    role: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,6 +453,11 @@ pub(super) fn verify(
         }
     }
     let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
+    let role_inventory = candidates
+        .iter()
+        .any(|candidate| candidate.kind == RoleLayout::KIND)
+        .then(|| super::roles::inventory(&compiler, &files))
+        .transpose()?;
     let mut headers = HashMap::new();
     headers.try_reserve(candidates.len())?;
     for candidate in candidates {
@@ -491,6 +502,9 @@ pub(super) fn verify(
                 "registry-only {} has an unrepresented stored descriptor field or layout",
                 candidate.kind
             );
+        }
+        if candidate.kind == super::subscriptions::KIND {
+            super::subscriptions::validate(&candidate.xml, &compiler, staged)?;
         }
         let constant = if candidate.kind == CONSTANT_KIND {
             Some(constants::decode(
@@ -569,6 +583,7 @@ pub(super) fn verify(
                         common_command,
                         subsystem,
                         scheduled_job,
+                        role: candidate.kind == RoleLayout::KIND,
                     }
                 )
                 .is_none(),
@@ -579,6 +594,22 @@ pub(super) fn verify(
         if let Some((owner, suffix)) = name.rsplit_once('.')
             && let Some(descriptor) = headers.get(owner)
         {
+            if descriptor.role {
+                ensure!(
+                    suffix == RoleLayout::BODY_SUFFIX
+                        && SourceAssetRegistry
+                            .route_by_suffix(RoleLayout::KIND, suffix)
+                            .is_some_and(|route| route.role() == SourceAssetRole::Rights),
+                    "Role owner has an unmeasured auxiliary asset"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                let inventory = role_inventory
+                    .as_ref()
+                    .context("missing closed Role inventory")?;
+                rights::validate_plaintext(&plain, inventory)
+                    .with_context(|| format!("invalid initial Role rights body {name}"))?;
+                continue;
+            }
             let admitted_asset = (descriptor.common_command.is_some()
                 && SourceAssetRegistry
                     .route_by_suffix(COMMON_COMMAND_KIND, suffix)

@@ -78,7 +78,7 @@ pub use dcs_template::{
     compile_dcs_schema_template_source_documents,
     compile_dcs_schema_template_source_documents_with_references,
     compile_dcs_schema_template_source_documents_with_resolvers,
-    detach_dcs_settings_from_source_variants,
+    detach_dcs_settings_from_source_variants, verify_stored_dcs_schema_documents,
 };
 pub use dialect::{
     BomRule, DetectionCandidate, DialectDescriptor, DialectDetection, DialectError,

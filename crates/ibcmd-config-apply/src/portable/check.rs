@@ -29,7 +29,7 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
-    validate_retained_scalar_template_body,
+    validate_retained_scalar_template_body, validate_retained_template_copy,
 };
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
@@ -353,7 +353,7 @@ impl<'a, 'r> Provider<'a, 'r> {
             if let RowName::Body { owner, suffix } = parse_row_name(name)
                 && templates.contains(owner)
             {
-                self.validate_template_body(name, owner, suffix)?;
+                self.validate_template_body(inputs, name, owner, suffix)?;
             }
         }
         Ok(())
@@ -382,7 +382,13 @@ impl<'a, 'r> Provider<'a, 'r> {
         Ok(())
     }
 
-    fn validate_template_body(&self, name: &str, owner: &str, suffix: &str) -> Result<()> {
+    fn validate_template_body(
+        &self,
+        inputs: &Inputs,
+        name: &str,
+        owner: &str,
+        suffix: &str,
+    ) -> Result<()> {
         // The caller binds the declared root owner; the shared apply
         // checker independently resolves it in its complete graph. Never
         // use byte equality alone to admit a physically staged Template.
@@ -394,20 +400,47 @@ impl<'a, 'r> Provider<'a, 'r> {
             .old
             .stored(owner)
             .context("missing retained CommonTemplate descriptor")?;
-        let kind =
-            retained_scalar_template_kind(self.profile, self.compatibility, owner, &descriptor)?;
         let previous = self
             .old
             .stored(name)
             .context("existing CommonTemplate route has no prior body")?;
-        let next = self
-            .staged
-            .stored(name)
-            .context("staged CommonTemplate body vanished")?;
-        validate_retained_scalar_template_body(kind, suffix, &previous)
+        // An unrelated module edit advances the generation of the entire
+        // configuration. Compare only the two bound template identities.
+        let retained = [owner, name].iter().all(|&key| {
+            inputs.old_versions.get(key).is_some_and(|version| {
+                inputs.new_versions.get(key) == Some(version)
+                    && uuid::Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())
+            })
+        });
+        if retained
+            && self.old.same_row_parts(self.staged, owner)
+            && self.old.same_row_parts(self.staged, name)
+        {
+            validate_retained_template_copy(
+                self.profile,
+                self.compatibility,
+                owner,
+                &descriptor,
+                suffix,
+                &previous,
+            )
             .context("invalid retained CommonTemplate body")?;
-        validate_retained_scalar_template_body(kind, suffix, &next)
-            .context("invalid staged CommonTemplate body")?;
+        } else {
+            let kind = retained_scalar_template_kind(
+                self.profile,
+                self.compatibility,
+                owner,
+                &descriptor,
+            )?;
+            let next = self
+                .staged
+                .stored(name)
+                .context("staged CommonTemplate body vanished")?;
+            validate_retained_scalar_template_body(kind, suffix, &previous)
+                .context("invalid retained CommonTemplate body")?;
+            validate_retained_scalar_template_body(kind, suffix, &next)
+                .context("invalid staged CommonTemplate body")?;
+        }
         ensure!(
             self.template_owners
                 .borrow_mut()
