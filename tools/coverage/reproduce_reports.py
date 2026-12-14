@@ -89,9 +89,12 @@ def run(binary, label, command, source, *, base=None, previous=None):
         status = "ok" if outcome and result.returncode == 0 else "unexpected"
         if result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
             status = "reproduced"
-        if label == "1122-ordinary":
-            rejected = (result.returncode == 2 and not outcome and
-                        "--base-source requires an extension source package" in log)
+        guards = {
+            "1122-ordinary": "--base-source requires an extension source package",
+            "1116-missing-base": "main configuration has no information register with adopted UUID",
+        }
+        if label in guards:
+            rejected = result.returncode == 2 and not outcome and guards[label] in log
             status = "rejected-control" if rejected else "unexpected"
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
     if root.exists():
@@ -149,7 +152,11 @@ def main():
         check(label, CONTEXT, source, base=base)
 
     if edt["1122-implicit"]:
-        check("1122-from-edt", CONTEXT, edt["1122-implicit"], base=trials.owners())
+        built = check("1122-from-edt", CONTEXT, edt["1122-implicit"], base=trials.owners())
+        if built:
+            xml = ET.fromstring(edt["1122-implicit"]["Configuration.xml"])
+            if xml.findtext(".//{*}ConfigurationExtensionPurpose") != "Patch":
+                raise RuntimeError("omitted EDT extension purpose did not resolve to Patch")
 
     exports = {}
     for label, blob in trials.containers():
@@ -172,6 +179,7 @@ def main():
             load = "cf load --base old.cfe --base-source base src out.cfe"
             updated = check("1116-load", load, added, base=base, previous=old)
             if updated:
+                check("1116-missing-base", load, added, base=trials.owners(), previous=old)
                 export = "cf export --platform 8.3.27 --base-source base input.cfe out"
                 initial = check("1116-export", export, updated, base=base)
                 repeated = check("1116-repeat", load, added, base=base, previous=updated)

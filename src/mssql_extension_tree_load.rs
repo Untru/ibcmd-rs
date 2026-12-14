@@ -965,6 +965,13 @@ fn verify_export(
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
                 let accepted = if same_content(path, &left, &right)
+                    || crate::extension::adopted_type_witness::matches_sparse_register(
+                        path,
+                        &left,
+                        &right,
+                        main,
+                        source_version,
+                    )
                     || (path.ends_with("/Ext/Form.xml")
                         && (ibcmd_xml::source_defaults::extension_form_equal(
                             &left,

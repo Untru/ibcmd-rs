@@ -468,6 +468,13 @@ fn verify_loaded(
                     fs::read(scratch.0.join(path)).context("exported file")?,
                 );
                 edited_source_matches_export(path, &mine, &theirs)
+                    || crate::extension::adopted_type_witness::matches_sparse_register(
+                        path,
+                        &mine,
+                        &theirs,
+                        main,
+                        source_version,
+                    )
                     || (path.ends_with(".xml")
                         && source_context.as_ref().is_some_and(|context| {
                             crate::extension::build::source_equivalence::native_normalization(
@@ -831,7 +838,23 @@ fn export_and_diff(
                 "the supplied CFE cannot be exported completely with its main-configuration reference context"
             );
         }
-        let diff = diff_trees(&scratch, edited)?;
+        let mut diff = diff_trees(&scratch, edited)?;
+        if main.is_some() {
+            diff.changed.retain(|path| {
+                !path.starts_with("InformationRegisters/")
+                    || !fs::read(edited.join(path)).is_ok_and(|mine| {
+                        fs::read(scratch.join(path)).is_ok_and(|prior| {
+                            crate::extension::adopted_type_witness::matches_sparse_register(
+                                path,
+                                &mine,
+                                &prior,
+                                main,
+                                source_version,
+                            )
+                        })
+                    })
+            });
+        }
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still
         // records the same entry versions in its configinfo manifest.
