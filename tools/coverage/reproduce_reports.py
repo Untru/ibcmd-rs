@@ -17,6 +17,7 @@ sys.path.insert(0, str(fixture_root() / "tools/coverage"))
 import report_trials as trials  # noqa: E402
 
 EDT = "convert src out --source-format edt --target-format xml --source-profile edt-2025.2-xml-2.20 --target-profile xml-2.20"
+EDT85 = EDT.replace("2.20", "2.21")
 BOOT = "cf bootstrap --base-free --platform 8.3.27 src out.cf"
 CONTEXT = "cf bootstrap --platform 8.3.27 --base-source base src out.cfe"
 EXPORT = "cf export input.cfe out --platform 8.3.27"
@@ -59,6 +60,19 @@ for number, field, variant in [("1113", "commandInterface", "interfaces"), ("111
         ERROR[f"{number}-{case}"] = f"unsupported ConfigurationExtension state for {field}"
 
 
+ADOPTION_GUARDS = {}
+for runtime in ("8.3.27", "8.5.1"):
+    for kind in ("catalog", "document", "report"):
+        for partial in ("uuid-only", "checked-only"):
+            ADOPTION_GUARDS[f"1121-{kind}-{partial}-{runtime}"] = (
+                "adopted descriptor is missing a checked property" if kind == "report"
+                else "adopted object is missing its binding control" if partial == "uuid-only"
+                else "adopted object is missing extendedConfigurationObject")
+        ERROR[f"1121-{kind}-implicit-{runtime}"] = (
+            "adopted descriptor is missing a UUID" if kind == "report"
+            else "adopted object is missing its binding control")
+
+
 def tree_files(root):
     return {p.relative_to(root).as_posix(): p.read_bytes()
             for p in root.rglob("*") if p.is_file()}
@@ -86,7 +100,7 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
         result = subprocess.run([binary, *command.split()], cwd=root, env=env,
                                 capture_output=True, timeout=90)
         log = (result.stdout + result.stderr).decode("utf-8", "replace")
-        output = root / ("out" if command in (EDT, EXPORT) else command.split()[-1])
+        output = root / ("out" if command in (EDT, EDT85, EXPORT) else command.split()[-1])
         outcome = tree_files(output) if output.is_dir() else (
             output.read_bytes() if output.is_file() else None)
         status = "ok" if outcome and result.returncode == 0 else "unexpected"
@@ -105,6 +119,8 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
             "1122-ordinary": "--base-source requires an extension source package",
             "1116-missing-base": "main configuration has no information register with adopted UUID",
         }
+        if label in ADOPTION_GUARDS:
+            guards[label] = ADOPTION_GUARDS[label]
         if label in guards:
             rejected = result.returncode == 2 and not outcome and guards[label] in log
             status = "rejected-control" if rejected else "unexpected"
@@ -201,7 +217,9 @@ def check_forms(check, build, platform):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--forms-85", action="store_true", help="only replay forms on 8.5.1.1150")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--adoption", action="store_true", help="only replay owner bindings on both profiles")
+    modes.add_argument("--forms-85", action="store_true", help="only replay forms on 8.5.1.1150")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if binary.name.lower() not in ("ibcmd-rs", "ibcmd-rs.exe"):
@@ -214,12 +232,50 @@ def main():
         counts[status] += 1
         return output
 
-    if args.forms_85:
+    if args.adoption:
+        check_adoption(check)
+    elif args.forms_85:
         check_forms(check, "8.5.1.1150", "8.5.1")
     else:
         check_reports(check)
     print(json.dumps({"summary": counts}))
     return int(any(key not in ("ok", "rejected-control", "unchanged") for key in counts))
+
+
+def check_adoption(check):
+    """Vary the owner binding without changing nested bindings or inventing a base."""
+    inputs = dict(trials.implicit_adoption_cases())
+    for runtime, command in (("8.3.27", EDT), ("8.5.1", EDT85)):
+        for kind in ("Catalog", "Document", "Report"):
+            label = "1121-" + kind.lower()
+            path = f"{kind}s/Probe{kind}.xml"
+            mdo = f"src/{kind}s/Probe{kind}/Probe{kind}.mdo"
+            pmf = "DT-INF/PROJECT.PMF"
+            project = inputs[label + "-explicit"][pmf].replace(b"8.3.27", runtime.encode())
+            pair = []
+            for variant in ("explicit", "implicit"):
+                key = label + "-" + variant
+                tree = inputs[key].copy()
+                tree[pmf] = project
+                pair.append(check(key + "-" + runtime, command, tree))
+            descriptor = inputs[label + "-explicit"][mdo]
+            binding = ET.fromstring(descriptor).attrib["extendedConfigurationObject"]
+            for partial, remove in (
+                ("uuid-only", b"<extendedConfigurationObject>Checked</extendedConfigurationObject>"),
+                ("checked-only", f' extendedConfigurationObject="{binding}"'.encode()),
+            ):
+                broken = {**inputs[label + "-explicit"], pmf: project, mdo: descriptor.replace(remove, b"", 1)}
+                check(f"{label}-{partial}-{runtime}", command, broken)
+            explicit, implicit = pair
+            if not explicit or not implicit:
+                continue
+            marker = f"<ExtendedConfigurationObject>{binding}</ExtendedConfigurationObject>".encode()
+            lines = explicit[path].splitlines(keepends=True)
+            expected = b"".join(line for line in lines if line.strip() != marker)
+            if explicit[path].count(marker) != 1 or marker in expected:
+                raise RuntimeError(f"{label} lost its explicit binding")
+            if {**explicit, path: expected} != implicit:
+                raise RuntimeError(f"{label} changed more than the owner binding")
 
 
 def check_reports(check):
