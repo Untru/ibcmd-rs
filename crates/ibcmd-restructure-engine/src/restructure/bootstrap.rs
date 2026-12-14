@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod accumulation_registers;
+mod additional_indexes;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -960,6 +961,12 @@ fn plan_with(
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            if additional_indexes::handles(kind, suffix) {
+                additional_indexes::validate(owner, staged[name])
+                    .with_context(|| format!("invalid initial additional-index body {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             if let Some(body) = common_resources.get(owner) {
                 resources::validate(kind, *body, suffix, staged[name])
                     .with_context(|| format!("invalid common resource body {name}"))?;
