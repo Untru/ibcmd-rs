@@ -11,7 +11,7 @@
 //! | 5 | `{"B",<Hierarchical>}` | slot `Hierarchical` |
 //! | 6 | `{"N",<HierarchyType>}` | slot `HierarchyType` |
 //! | 21 | `{"N",<SubordinationUse>}` | slot `SubordinationUse` |
-//! | 10 | `{"B",1}` | only when `QuickChoice` is 1 |
+//! | 10 | `{"B",1}` | on first publication, only when the choice mode enables quick choice |
 //! | 0 | `{"S","v8config://v8cfgHelp/mdobject/id<uuid>/038b5c85-fb1c-4082-9c4c-e69f8928bf3a"}` | only when the object has a help page (a `Config` row `<uuid>.1`) |
 //! | 3 | `{"#",fc01b5df-97fe-449b-83d4-218a090e681e,<Ref TypeId>}` | the `Ref` generated type |
 //! | 24 | `{"#",9cd510d6-...,{0,N,{"#",157fa490-...,{1,<set>}}...}}` | the type sets that mention the object; an object nothing refers to has none |
@@ -246,6 +246,34 @@ impl HelpProps {
     }
 
     pub fn catalog_entry(facts: &ObjectFacts, has_help: bool) -> Result<Entry> {
+        Self::catalog_properties(facts, has_help, facts.number("QuickChoice")? == 1)
+    }
+
+    /// A first publication resolves the mode before recording quick choice.
+    /// The boolean selects the default only when both modes are available.
+    pub(crate) fn initial_catalog_entry(facts: &ObjectFacts, has_help: bool) -> Result<Entry> {
+        use ibcmd_restructure::descriptor::{
+            CHOICE_MODE_BOTH_WAYS, CHOICE_MODE_FROM_FORM, CHOICE_MODE_QUICK_CHOICE,
+        };
+        let quick = match facts.number("QuickChoice")? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid catalog QuickChoice flag"),
+        };
+        let enabled = match facts.number("ChoiceMode")? {
+            CHOICE_MODE_FROM_FORM => false,
+            CHOICE_MODE_QUICK_CHOICE => true,
+            CHOICE_MODE_BOTH_WAYS => quick,
+            _ => bail!("unrepresented catalog ChoiceMode"),
+        };
+        Self::catalog_properties(facts, has_help, enabled)
+    }
+
+    fn catalog_properties(
+        facts: &ObjectFacts,
+        has_help: bool,
+        quick_choice: bool,
+    ) -> Result<Entry> {
         let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);
         let mut props = vec![
             ("2".to_owned(), tagged("N", facts.number("EditType")?)),
@@ -256,7 +284,7 @@ impl HelpProps {
                 tagged("N", facts.number("SubordinationUse")?),
             ),
         ];
-        if facts.number("QuickChoice")? == 1 {
+        if quick_choice {
             props.push(("10".to_owned(), tagged("B", 1)));
         }
         if has_help {

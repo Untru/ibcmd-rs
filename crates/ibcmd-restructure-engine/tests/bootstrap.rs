@@ -250,6 +250,7 @@ struct SourceAdditions {
     journal_fields: Option<journal_fields::Mode>,
     calculation_registers: Option<calculation_registers::Mode>,
     accounting_registers: Option<accounting_registers::Mode>,
+    catalog_choice: Option<(&'static str, bool)>,
     filter_criteria: Option<filter_criteria::Mode>,
     document_family: Option<document_families::Case>,
     characteristic_charts: Option<characteristic_charts::Mode>,
@@ -411,6 +412,21 @@ fn source_with_additions(
             if additions.catalog_command && kind == "Catalogs" {
                 let children = commands::catalog_command(profile);
                 xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
+                    .into_bytes();
+            }
+            if kind == "Catalogs"
+                && let Some((mode, quick)) = additions.catalog_choice
+            {
+                xml = String::from_utf8(xml)
+                    .unwrap()
+                    .replace(
+                        "<ChoiceMode>BothWays</ChoiceMode>",
+                        &format!("<ChoiceMode>{mode}</ChoiceMode>"),
+                    )
+                    .replace(
+                        "<QuickChoice>false</QuickChoice>",
+                        &format!("<QuickChoice>{quick}</QuickChoice>"),
+                    )
                     .into_bytes();
             }
             if additions.explained_tables {

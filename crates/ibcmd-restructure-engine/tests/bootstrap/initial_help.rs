@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn catalog_help_quick_choice_is_determined_by_mode_and_boolean() {
+    use ibcmd_restructure::service_cache::rows::HELP_PROPS;
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (mode, quick, expected) in [
+            ("FromForm", false, false),
+            ("FromForm", true, false),
+            ("QuickChoice", false, true),
+            ("QuickChoice", true, true),
+            ("BothWays", false, false),
+            ("BothWays", true, true),
+        ] {
+            let input = source_with_additions(
+                profile,
+                false,
+                Some(1),
+                false,
+                None,
+                SourceAdditions {
+                    catalog_choice: Some((mode, quick)),
+                    ..Default::default()
+                },
+            )
+            .0;
+            let owner = descriptor_names(&input, "Catalog").remove(0);
+            let result = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let row = result
+                .params
+                .iter()
+                .find(|row| row.name == HELP_PROPS)
+                .unwrap();
+            let help = HelpProps::parse(&inflate(&row.bytes).unwrap()).unwrap();
+            let entry = help
+                .entries
+                .iter()
+                .find(|entry| entry.key == owner)
+                .unwrap();
+            assert_eq!(
+                entry.props.iter().any(|(key, _)| key == "10"),
+                expected,
+                "{profile:?} mode={mode}, QuickChoice={quick}"
+            );
+        }
+    }
+}
+
+#[test]
 fn initial_catalog_document_help_bodies_preserve_native_help_reference() {
     use ibcmd_restructure::{brace::Brace, service_cache::rows::HELP_PROPS};
     use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;

@@ -1212,7 +1212,7 @@ pub(super) fn build(
                     object: facts.uuid.clone(),
                     owners: facts.references("Owners")?,
                 });
-                help.entries.push(HelpProps::catalog_entry(
+                help.entries.push(HelpProps::initial_catalog_entry(
                     facts,
                     super::resources::has_help(staged, kind, &facts.uuid),
                 )?);
