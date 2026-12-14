@@ -81,6 +81,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub calculation_registers: &'a [super::calculation_registers::Register],
     pub accounting_registers: &'a [super::accounting_registers::AccountingRegister],
     pub filters: &'a [super::filter_criteria::Filter],
     pub sequences: &'a [super::sequences::Sequence],
@@ -121,6 +122,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        calculation_registers,
         accounting_registers,
         filters,
         sequences,
@@ -191,6 +193,7 @@ pub(super) fn build(
                         || characteristic_charts
                             .iter()
                             .any(|chart| chart.facts.uuid == *id)
+                        || calculation_registers.iter().any(|r| r.header.uuid == *id)
                         || accounting_registers.iter().any(|r| r.header.uuid == *id)
                         || account_charts.iter().any(|chart| chart.facts.uuid == *id)
                         || business_task.iter().any(|owner| owner.header.uuid == *id)),
@@ -206,6 +209,9 @@ pub(super) fn build(
     }
     for journal in journals {
         journal.bind(&created, &common)?;
+    }
+    for register in calculation_registers {
+        register.bind(calculation_charts, &created, &common)?;
     }
     for register in accounting_registers {
         register.bind(account_charts, &created, &common)?;
@@ -228,6 +234,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && account_charts.is_empty()
+        && calculation_registers.is_empty()
         && accounting_registers.is_empty()
         && sequences.is_empty()
         && journals.is_empty()
@@ -386,6 +393,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         accounting_registers,
+        calculation_registers,
         &created,
     )?;
     for register in information_registers {
@@ -443,6 +451,9 @@ pub(super) fn build(
                 || characteristic_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid))
+                || calculation_registers
+                    .iter()
+                    .any(|r| attribute.applies_to(&r.header.uuid))
                 || accounting_registers
                     .iter()
                     .any(|r| attribute.applies_to(&r.header.uuid))
@@ -516,6 +527,7 @@ pub(super) fn build(
                 n.checked_add(register.allocation_count())
             })
         })
+        .and_then(|count| count.checked_add(calculation_registers.len()))
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
@@ -610,6 +622,9 @@ pub(super) fn build(
     for chart in calculation_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
         chart.allocate_displacement(&mut running)?;
+    }
+    for register in calculation_registers {
+        register.allocate(&mut running)?;
     }
     for chart in account_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
@@ -740,6 +755,9 @@ pub(super) fn build(
     for chart in calculation_charts {
         chart.append_names(&running.names_after, &mut table_names)?;
     }
+    for register in calculation_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
     for journal in journals {
         journal.append_names(&running.names_after, &mut table_names)?;
     }
@@ -857,6 +875,15 @@ pub(super) fn build(
             &ibcmd_restructure::schema::TableView::new(&entry)?,
         )?);
         schema.append_initial(entry)?;
+    }
+    for register in calculation_registers {
+        register.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
     }
     for enumeration in enumerations {
         let number = running
@@ -983,6 +1010,7 @@ pub(super) fn build(
     )?;
     super::calculation_charts::append_caches(
         calculation_charts,
+        calculation_registers,
         &all,
         &mut sections,
         &mut sets,
@@ -1396,6 +1424,9 @@ pub(super) fn build(
     for register in accumulation_registers {
         recorders.push(register.recorder_owner(&created)?);
     }
+    for register in calculation_registers {
+        recorders.push(register.recorder_owner(&created)?);
+    }
     for register in accounting_registers {
         recorders.push(register.recorder_owner(&created)?);
     }
@@ -1454,6 +1485,15 @@ pub(super) fn build(
     constants::append_xdto(constants, &refs, &mut model)?;
     for chart in &deferred {
         model.append_deferred_initial_object(chart)?;
+    }
+    for register in calculation_registers {
+        register.append_xdto(
+            calculation_charts,
+            &created,
+            &context.common,
+            &refs,
+            &mut model,
+        )?;
     }
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {

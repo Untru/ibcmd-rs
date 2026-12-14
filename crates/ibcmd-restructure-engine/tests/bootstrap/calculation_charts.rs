@@ -21,7 +21,7 @@ pub(super) enum Mode {
     AllShared,
 }
 
-fn public(profile: BootstrapProfile) -> PathBuf {
+pub(super) fn public(profile: BootstrapProfile) -> PathBuf {
     let platform = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
         BootstrapProfile::Platform85 => "8.5.1.1529",
@@ -80,12 +80,15 @@ fn staged(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
     .0
 }
 
-fn normalize_schema(schema: &ibcmd_restructure::schema::DbSchema, prefix: &str) -> Vec<Brace> {
-    fn normalize(node: &mut Brace) {
+pub(super) fn normalize_schema(
+    schema: &ibcmd_restructure::schema::DbSchema,
+    prefix: &str,
+) -> Vec<Brace> {
+    fn normalize(node: &mut Brace, prefixes: &[&str]) {
         match node {
-            Brace::List(items) => items.iter_mut().for_each(normalize),
+            Brace::List(items) => items.iter_mut().for_each(|item| normalize(item, prefixes)),
             Brace::Str(value) => {
-                for prefix in ["CKindsDN", "CKinds", "Fld"] {
+                for &prefix in prefixes {
                     if value.strip_prefix(prefix).is_some_and(|suffix| {
                         !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
                     }) {
@@ -108,14 +111,19 @@ fn normalize_schema(schema: &ibcmd_restructure::schema::DbSchema, prefix: &str) 
                 return None;
             }
             let mut raw = row.clone();
-            normalize(&mut raw);
+            let prefixes: &[&str] = match prefix {
+                "CKinds" => &["CKindsDN", "CKinds", "Fld"],
+                "CRg" => &["CKinds", "CRg", "Document", "Fld"],
+                _ => panic!("unknown relation prefix {prefix}"),
+            };
+            normalize(&mut raw, prefixes);
             raw.as_list_mut().unwrap()[2] = Brace::num(0);
             Some(raw)
         })
         .collect()
 }
 
-fn xdto_blocks(xml: &str, prefixes: &[&str]) -> String {
+pub(super) fn xdto_blocks(xml: &str, prefixes: &[&str]) -> String {
     let mut result = String::new();
     let mut capture = false;
     for line in xml.split_inclusive('\n') {

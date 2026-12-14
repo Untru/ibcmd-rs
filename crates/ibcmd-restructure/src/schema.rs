@@ -443,7 +443,7 @@ pub use accounting_register::{
 };
 pub use ibcmd_schema::accounting_register as accounting_register_layout;
 mod calculation_chart;
-pub use calculation_chart::calculation_chart_entries;
+pub use calculation_chart::{calculation_chart_entries, calculation_register_entry};
 pub use ibcmd_schema::calculation_chart as calculation_layout;
 mod characteristic_chart;
 pub use characteristic_chart::characteristic_chart_entry;

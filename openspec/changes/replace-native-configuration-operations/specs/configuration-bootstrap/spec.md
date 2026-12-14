@@ -816,3 +816,15 @@ The bootstrap planner SHALL publish the measured zero-extra-dimension chart, rec
 #### Scenario: Reject unsupported accounting movement graphs
 - **WHEN** the register lacks a recorder or its resource is a non-balance resource
 - **THEN** the planner SHALL refuse before publication
+
+### Requirement: Initial calculation register publication
+
+The bootstrap planner SHALL bind supported calculation registers to their verified calculation charts and recorder and publish the corresponding measured relations and service metadata.
+
+#### Scenario: Publish the recorder and calculation chart graph
+- **WHEN** the generated Coverage configuration supplies the supported calculation registers with optional base periods
+- **THEN** the calculation chart and register schemas, recorder links, named type pairs and XDTO types SHALL match the measured layouts
+
+#### Scenario: Reject an incomplete or ambiguous calculation graph
+- **WHEN** a calculation register has no recorder or contains a duplicate generated type identity
+- **THEN** the planner SHALL refuse publication

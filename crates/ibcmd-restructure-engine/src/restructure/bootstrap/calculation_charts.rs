@@ -40,7 +40,7 @@ use crate::{
 };
 
 pub(super) const KIND: &str = l::CHART_KIND;
-fn identity(names: &ObjectNames, expected: &[(&str, u32)]) -> Result<Vec<TypeSlot>> {
+pub(super) fn identity(names: &ObjectNames, expected: &[(&str, u32)]) -> Result<Vec<TypeSlot>> {
     ensure!(
         names.children.is_empty()
             && names.type_definition.is_none()
@@ -81,7 +81,7 @@ fn identity(names: &ObjectNames, expected: &[(&str, u32)]) -> Result<Vec<TypeSlo
     }
     Ok(slots)
 }
-fn flag(props: &Element, name: &str) -> Result<bool> {
+pub(super) fn flag(props: &Element, name: &str) -> Result<bool> {
     props
         .child_text(name)
         .with_context(|| format!("missing calculation {name}"))?
@@ -99,7 +99,7 @@ fn length(props: &Element, name: &str) -> Result<u32> {
     );
     Ok(value)
 }
-fn validate_empty(props: &Element, properties: &[&str]) -> Result<()> {
+pub(super) fn validate_empty(props: &Element, properties: &[&str]) -> Result<()> {
     for name in properties {
         ensure!(
             props
@@ -110,7 +110,11 @@ fn validate_empty(props: &Element, properties: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn validate_shared(uuid: &str, common: &CommonAttributes, standard: &[&str]) -> Result<()> {
+pub(super) fn validate_shared(
+    uuid: &str,
+    common: &CommonAttributes,
+    standard: &[&str],
+) -> Result<()> {
     let mut names = standard
         .iter()
         .map(|n| n.to_ascii_lowercase())
@@ -129,7 +133,7 @@ fn validate_shared(uuid: &str, common: &CommonAttributes, standard: &[&str]) -> 
 }
 // Chart member phases allocate the first shared field before their own
 // displacement relation; other covered owners may already have allocated it.
-fn shared_fields(
+pub(super) fn shared_fields(
     uuid: &str,
     names: &DbNames,
     refs: &RefTables,
@@ -150,7 +154,11 @@ fn shared_fields(
         })
         .collect()
 }
-fn shared_xdto(uuid: &str, common: &CommonAttributes, refs: &RefNames) -> Result<Vec<String>> {
+pub(super) fn shared_xdto(
+    uuid: &str,
+    common: &CommonAttributes,
+    refs: &RefNames,
+) -> Result<Vec<String>> {
     common
         .applying(uuid)
         .into_iter()
@@ -307,34 +315,50 @@ impl Chart {
     }
 }
 
+fn section<'a>(
+    class: &str,
+    owners: impl Iterator<Item = (&'a str, &'a [TypeSlot])>,
+) -> Result<Option<Section>> {
+    let entries = owners.collect::<Vec<_>>();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let order = iteration_order(entries.iter().map(|(id, _)| *id))?;
+    let map = entries
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Ok(Some(Section {
+        class: class.into(),
+        entries: order
+            .into_iter()
+            .map(|id| Entry {
+                object: id.into(),
+                types: map[id].to_vec(),
+            })
+            .collect(),
+    }))
+}
 pub(super) fn append_caches(
     charts: &[Chart],
+    registers: &[super::calculation_registers::Register],
     all: &[Collection],
     sections: &mut Vec<Section>,
     sets: &mut TypeSets,
     synonyms: &mut Synonyms,
     help: &mut HelpProps,
 ) -> Result<()> {
-    if charts.is_empty() {
-        return Ok(());
-    }
-    let order = iteration_order(charts.iter().map(|chart| chart.facts.uuid.as_str()))?;
-    sections.push(Section {
-        class: l::CHART_CLASS.to_owned(),
-        entries: order
-            .into_iter()
-            .map(|uuid| {
-                let chart = charts
-                    .iter()
-                    .find(|c| c.facts.uuid == uuid)
-                    .context("missing calculation chart type index owner")?;
-                Ok(Entry {
-                    object: chart.facts.uuid.clone(),
-                    types: chart.slots.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?,
-    });
+    sections.extend(section(
+        l::CHART_CLASS,
+        charts
+            .iter()
+            .map(|c| (c.facts.uuid.as_str(), c.slots.as_slice())),
+    )?);
+    sections.extend(section(
+        l::REGISTER_CLASS,
+        registers
+            .iter()
+            .map(|r| (r.header.uuid.as_str(), r.slots.as_slice())),
+    )?);
     for chart in charts {
         let facts = &chart.facts;
         sets.add_object(
@@ -342,7 +366,7 @@ pub(super) fn append_caches(
             &chart
                 .slots
                 .iter()
-                .map(|slot| (slot.index, slot.type_id.clone()))
+                .map(|s| (s.index, s.type_id.clone()))
                 .collect::<Vec<_>>(),
         )?;
         help.entries
@@ -351,6 +375,27 @@ pub(super) fn append_caches(
             let pairs = facts.localized(property)?;
             if !pairs.is_empty() {
                 synonyms.add_initial_object(property, &facts.uuid, &pairs, all, &kind_of_class)?;
+            }
+        }
+    }
+    for register in registers {
+        sets.add_object(
+            l::REGISTER_KIND,
+            &register
+                .slots
+                .iter()
+                .map(|s| (s.index, s.type_id.clone()))
+                .collect::<Vec<_>>(),
+        )?;
+        for (property, pairs) in &register.presentations {
+            if !pairs.is_empty() {
+                synonyms.add_initial_object(
+                    property,
+                    &register.header.uuid,
+                    pairs,
+                    all,
+                    &kind_of_class,
+                )?;
             }
         }
     }

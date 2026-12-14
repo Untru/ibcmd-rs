@@ -73,6 +73,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         || kind == super::scheduled_jobs::KIND
         || super::nonpersistent::admitted(kind)
         || kind == super::account_charts::KIND
+        || kind == super::calculation_registers::KIND
         || kind == super::accounting_registers::KIND
         || kind == ibcmd_restructure::service_cache::filter_service_cache::KIND
         || kind == super::sequences::KIND
@@ -109,6 +110,7 @@ pub(super) struct VerifiedDescriptor {
     pub information_register: Option<InformationRegister>,
     pub accumulation_register: Option<AccumulationRegister>,
     pub account_chart: Option<super::account_charts::AccountChart>,
+    pub calculation_register: Option<super::calculation_registers::Register>,
     pub accounting_register: Option<super::accounting_registers::AccountingRegister>,
     pub filter: Option<super::filter_criteria::Filter>,
     pub sequence: Option<super::sequences::Sequence>,
@@ -457,6 +459,7 @@ pub(super) fn verify(
             } else if kind == information_registers::KIND
                 || kind == accumulation_registers::KIND
                 || kind == super::account_charts::KIND
+                || kind == super::calculation_registers::KIND
                 || kind == super::accounting_registers::KIND
                 || kind == ibcmd_restructure::service_cache::filter_service_cache::KIND
                 || kind == super::sequences::KIND
@@ -630,6 +633,7 @@ pub(super) fn verify(
         let mut information_register = None;
         let mut accumulation_register = None;
         let mut account_chart = None;
+        let mut calculation_register = None;
         let mut accounting_register = None;
         let mut filter = None;
         let mut sequence = None;
@@ -687,6 +691,13 @@ pub(super) fn verify(
                 )?);
             } else if candidate.kind == super::accounting_registers::KIND {
                 accounting_register = Some(super::accounting_registers::decode(
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    names,
+                    &compiler,
+                )?);
+            } else if candidate.kind == super::calculation_registers::KIND {
+                calculation_register = Some(super::calculation_registers::decode(
                     &candidate.xml,
                     candidate.header.clone(),
                     names,
@@ -763,6 +774,7 @@ pub(super) fn verify(
                         information_register,
                         accumulation_register,
                         account_chart,
+                        calculation_register,
                         accounting_register,
                         filter,
                         sequence,

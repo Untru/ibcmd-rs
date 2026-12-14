@@ -872,6 +872,50 @@ pub(crate) fn calculation_chart_xdto(
     })
 }
 
+pub(crate) fn calculation_register_xdto(
+    model: &mut XdtoModel,
+    name: &str,
+    recorder: &str,
+    chart: &str,
+    base_period: bool,
+    shared: &[String],
+) -> Result<()> {
+    let recorder_type = format!("DocumentRef.{recorder}");
+    let chart_type = format!("ChartOfCalculationTypesRef.{chart}");
+    ensure!(
+        is_ncname(&recorder_type)
+            && is_ncname(&chart_type)
+            && is_ncname(&format!("CalculationRegisterRecord.{name}")),
+        "invalid calculation register XDTO identity"
+    );
+    let recorder = reference_property("Recorder", &recorder_type, false);
+    let mut properties = vec![
+        recorder.clone(),
+        primitive_property("Active", "xs:boolean", false),
+        primitive_property("RegistrationPeriod", "xs:dateTime", false),
+        reference_property("CalculationType", &chart_type, false),
+        primitive_property("ReversingEntry", "xs:boolean", false),
+    ];
+    if base_period {
+        properties.extend([
+            primitive_property("BegOfBasePeriod", "xs:dateTime", false),
+            primitive_property("EndOfBasePeriod", "xs:dateTime", false),
+        ]);
+    }
+    properties.extend_from_slice(shared);
+    let keys = [
+        recorder,
+        primitive_property("LineNumber", "xs:decimal", false),
+    ];
+    model.append_initial_types(
+        &ibcmd_restructure::service_cache::calculation_register_xdto_types(
+            name,
+            &properties,
+            &keys,
+        )?,
+    )
+}
+
 /// The four native object blocks of an accounting register linked to a
 /// verified recorder and chart. ExtDimensions exists even when the chart
 /// has zero extra dimensions; its Type and Value remain untyped.

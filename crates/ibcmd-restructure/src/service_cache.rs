@@ -166,6 +166,20 @@ pub fn accumulation_register_xdto_types(
     )
 }
 
+/// Standard record, record set and recorder-bound calculation register key.
+pub fn calculation_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    register_xdto_types(
+        ibcmd_schema::calculation_chart::REGISTER_KIND,
+        name,
+        properties,
+        Some(keys),
+    )
+}
+
 /// An accounting register without extra dimensions still exposes the
 /// untyped Type and Value properties in its ExtDimensions block.
 pub fn accounting_register_xdto_types(

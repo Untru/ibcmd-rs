@@ -1,4 +1,4 @@
-//! Exact typed initial calculation-chart relation definitions.
+//! Exact typed initial calculation chart and register relation definitions.
 use super::{FieldEntry, TypeEntry, declared_index_brace as index};
 use crate::{brace::Brace, brace_list};
 use anyhow::{Result, ensure};
@@ -169,4 +169,54 @@ pub fn calculation_chart_entries(
         ));
     }
     Ok(result)
+}
+
+pub fn calculation_register_entry(
+    number: u64,
+    recorder_number: u64,
+    chart_number: u64,
+    base_period: bool,
+    shared: &[FieldEntry],
+) -> Result<Brace> {
+    for n in [number, recorder_number, chart_number] {
+        numbered(n)?;
+    }
+    let name = format!("{}{number}", l::REGISTER_TABLE);
+    let recorder = format!("Document{recorder_number}");
+    let chart = format!("{}{chart_number}", l::CHART_TABLE);
+    let mut fields = vec![
+        field("Period", "T", 0),
+        reference("Recorder", &recorder, 3),
+        field("LineNo", "N", 9),
+        reference("CalcKind", &chart, 3),
+    ];
+    if base_period {
+        fields.extend([field("BPDateFrom", "T", 0), field("BPDateTill", "T", 0)]);
+    }
+    fields.extend([field("Active", "L", 0), field("Storno", "L", 0)]);
+    fields.extend_from_slice(shared);
+    Ok(relation(
+        &name,
+        number,
+        None,
+        &fields,
+        vec![],
+        vec![
+            index("ByPeriodDim", false, false, &["Period"]),
+            super::accumulation::declared_index_with_record_number(
+                "ByRecorder",
+                true,
+                true,
+                true,
+                &["Recorder", "LineNo"],
+            ),
+            index(
+                "ByPRecorder",
+                true,
+                false,
+                &["Period", "Recorder", "LineNo"],
+            ),
+        ],
+        false,
+    ))
 }

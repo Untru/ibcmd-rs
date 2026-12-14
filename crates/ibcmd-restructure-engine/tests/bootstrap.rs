@@ -24,6 +24,8 @@ mod additional_indexes;
 mod business_task;
 #[path = "bootstrap/calculation_charts.rs"]
 mod calculation_charts;
+#[path = "bootstrap/calculation_registers.rs"]
+mod calculation_registers;
 #[path = "bootstrap/characteristic_charts.rs"]
 mod characteristic_charts;
 #[path = "bootstrap/commands.rs"]
@@ -241,6 +243,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    calculation_registers: Option<calculation_registers::Mode>,
     accounting_registers: Option<accounting_registers::Mode>,
     filter_criteria: Option<filter_criteria::Mode>,
     document_family: Option<document_families::Case>,
@@ -685,6 +688,16 @@ fn source_with_additions(
     }
     if let Some(mode) = additions.accounting_registers {
         accounting_registers::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.calculation_registers {
+        calculation_registers::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

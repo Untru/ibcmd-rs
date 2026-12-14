@@ -10,6 +10,7 @@ mod accumulation_registers;
 mod additional_indexes;
 mod business_task;
 mod calculation_charts;
+mod calculation_registers;
 mod characteristic_charts;
 mod command_groups;
 mod common_commands;
@@ -801,6 +802,7 @@ fn plan_with(
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
+    let mut calculation_registers = Vec::new();
     let mut accounting_registers = Vec::new();
     let mut filters = Vec::new();
     let mut sequences = Vec::new();
@@ -980,6 +982,15 @@ fn plan_with(
                         );
                         records.extend(item.records(&mut classes, &uuid)?);
                         accounting_registers.push(item);
+                        continue;
+                    }
+                    if let Some(item) = verified.calculation_register {
+                        ensure!(
+                            item.header.uuid == object,
+                            "calculation_register identity differs from staged owner"
+                        );
+                        records.push(item.record(&mut classes, &uuid)?);
+                        calculation_registers.push(item);
                         continue;
                     }
                     if let Some(chart) = verified.account_chart {
@@ -1322,6 +1333,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            calculation_registers: &calculation_registers,
             accounting_registers: &accounting_registers,
             filters: &filters,
             sequences: &sequences,
