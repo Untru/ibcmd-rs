@@ -72,6 +72,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         || kind == super::scheduled_jobs::KIND
         || super::nonpersistent::admitted(kind)
         || kind == super::account_charts::KIND
+        || kind == ibcmd_restructure::service_cache::filter_service_cache::KIND
         || kind == super::sequences::KIND
         || kind == super::document_journals::KIND
         || kind == super::characteristic_charts::KIND
@@ -93,7 +94,7 @@ struct Candidate {
     reference: Option<String>,
     generated: Option<Generated>,
     external: Option<external_sources::Owner>,
-    register_names: Option<ObjectNames>,
+    typed_names: Option<ObjectNames>,
 }
 
 pub(super) struct VerifiedDescriptor {
@@ -106,6 +107,7 @@ pub(super) struct VerifiedDescriptor {
     pub information_register: Option<InformationRegister>,
     pub accumulation_register: Option<AccumulationRegister>,
     pub account_chart: Option<super::account_charts::AccountChart>,
+    pub filter: Option<super::filter_criteria::Filter>,
     pub sequence: Option<super::sequences::Sequence>,
     pub journal: Option<super::document_journals::Journal>,
     pub characteristic_chart: Option<super::characteristic_charts::Chart>,
@@ -204,7 +206,7 @@ fn collect_nested_subsystems(
             reference: None,
             generated: None,
             external: None,
-            register_names: None,
+            typed_names: None,
         });
         collect_nested_subsystems(
             &child_tree,
@@ -429,7 +431,7 @@ pub(super) fn verify(
                     && identities.full_name == format!("{kind}.{}", header.name),
                 "verified descriptor identity differs from its owner"
             );
-            let mut register_names = None;
+            let mut typed_names = None;
             let mut external = None;
             let external_graph = external_graphs.get(object);
             let generated = if Generated::admitted(kind) {
@@ -452,13 +454,14 @@ pub(super) fn verify(
             } else if kind == information_registers::KIND
                 || kind == accumulation_registers::KIND
                 || kind == super::account_charts::KIND
+                || kind == ibcmd_restructure::service_cache::filter_service_cache::KIND
                 || kind == super::sequences::KIND
                 || kind == super::document_journals::KIND
                 || kind == super::characteristic_charts::KIND
                 || kind == super::calculation_charts::KIND
                 || super::business_task::admitted(kind)
             {
-                register_names = Some(identities);
+                typed_names = Some(identities);
                 None
             } else {
                 ensure!(
@@ -477,7 +480,7 @@ pub(super) fn verify(
                         .all(|child| child.name == SUBSYSTEM_KIND)),
                     "registry-only descriptor has unrepresented child objects"
                 );
-            } else if register_names.is_none() && external_graph.is_none() {
+            } else if typed_names.is_none() && external_graph.is_none() {
                 ensure!(
                     element
                         .child("ChildObjects")
@@ -522,7 +525,7 @@ pub(super) fn verify(
                 reference,
                 generated,
                 external,
-                register_names,
+                typed_names,
             });
             if let Some((owner_tree, owner_dir, owner_full_name)) = subsystem_tree {
                 collect_nested_subsystems(
@@ -623,12 +626,13 @@ pub(super) fn verify(
         let mut information_register = None;
         let mut accumulation_register = None;
         let mut account_chart = None;
+        let mut filter = None;
         let mut sequence = None;
         let mut journal = None;
         let mut characteristic_chart = None;
         let mut calculation_chart = None;
         let mut business_task = None;
-        if let Some(names) = candidate.register_names {
+        if let Some(names) = candidate.typed_names {
             if candidate.kind == information_registers::KIND {
                 information_register = Some(information_registers::decode(
                     &candidate.xml,
@@ -668,6 +672,14 @@ pub(super) fn verify(
                     names,
                     &compiler,
                 )?);
+            } else if candidate.kind == ibcmd_restructure::service_cache::filter_service_cache::KIND
+            {
+                filter = Some(super::filter_criteria::decode(
+                    &candidate.xml,
+                    &candidate.header,
+                    names,
+                    &compiler,
+                )?);
             } else if candidate.kind == super::account_charts::KIND {
                 account_chart = Some(super::account_charts::decode(
                     &candidate.xml,
@@ -690,7 +702,7 @@ pub(super) fn verify(
                     names,
                 )?);
             } else {
-                anyhow::bail!("unclassified physical descriptor");
+                anyhow::bail!("unclassified typed descriptor");
             }
         }
         let command_group = (candidate.kind == COMMAND_GROUP_KIND)
@@ -739,6 +751,7 @@ pub(super) fn verify(
                         information_register,
                         accumulation_register,
                         account_chart,
+                        filter,
                         sequence,
                         journal,
                         characteristic_chart,

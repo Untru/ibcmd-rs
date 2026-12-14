@@ -273,3 +273,53 @@ fn sequences_publish_recorder_and_boundaries_and_verify_dimension_maps() {
         }
     }
 }
+
+#[test]
+fn filter_criteria_preserve_reference_patterns_and_virtual_names() {
+    use ibcmd_metadata_model::metadata_model::export::object_names;
+    use ibcmd_restructure::{brace::parse_row_strict, service_cache::CACHE_0B698DCD};
+    let case = Case {
+        family: "FilterCriterion",
+        folder: "FilterCriteria",
+        omit_registration: false,
+        dimension_length: None,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = case.input(profile);
+        let result = plan(&input, &opts).unwrap();
+        let ids = descriptor_names(&input, case.family);
+        assert_eq!(ids.len(), 2);
+        let doc = descriptor_names(&input, "Document").pop().unwrap();
+        let desc = parse_row_strict(&inflate(&input.staged_rows[&doc]).unwrap()).unwrap();
+        let reference = object_names("Document", &desc)
+            .unwrap()
+            .types
+            .into_iter()
+            .find(|t| t.category == "Ref")
+            .unwrap();
+        let filters = String::from_utf8(cache(&result, CACHE_0B698DCD)).unwrap();
+        assert_eq!(filters.matches(&reference.type_id).count(), ids.len());
+        let index = TypeIndex::parse(&cache(&result, rows::TYPE_INDEX)).unwrap();
+        let names = NamesTables::parse(&cache(&result, rows::NAMES_TABLES)).unwrap();
+        for owner in ids {
+            let named = names.entries.iter().find(|e| e.object == owner).unwrap();
+            assert!(named.table.is_none());
+            assert!(named.name.starts_with("FilterCriterion."));
+            let entry = index
+                .sections
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|e| e.object == owner)
+                .unwrap();
+            assert_eq!(
+                entry.types.iter().map(|s| s.index).collect::<Vec<_>>(),
+                [0, 2]
+            );
+            assert!(filters.contains(&format!("{owner},0,0")));
+        }
+    }
+}

@@ -44,6 +44,8 @@ mod document_families;
 mod empty_external_sources;
 #[path = "bootstrap/file_eds.rs"]
 mod file_eds;
+#[path = "bootstrap/filter_criteria.rs"]
+mod filter_criteria;
 #[path = "../../../tests/support/information_register_source.rs"]
 mod information_register_source;
 #[path = "bootstrap/information_registers.rs"]
@@ -233,6 +235,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    filter_criteria: Option<filter_criteria::Mode>,
     document_family: Option<document_families::Case>,
     characteristic_charts: Option<characteristic_charts::Mode>,
     calculation_charts: Option<calculation_charts::Mode>,
@@ -657,6 +660,10 @@ fn source_with_additions(
     }
     if let Some(mode) = additions.business_task {
         business_task::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.filter_criteria {
+        filter_criteria::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

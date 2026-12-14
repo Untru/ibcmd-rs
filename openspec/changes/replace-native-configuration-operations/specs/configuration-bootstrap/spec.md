@@ -748,3 +748,19 @@ type slots, record-set membership and XDTO blocks on both profiles.
 - **GIVEN** a sequence without documents or one whose dimension and mapped member types differ
 - **WHEN** the initial generation is planned
 - **THEN** planning fails before any publication
+
+### Requirement: Publish measured empty-content filter criteria
+
+The planner SHALL preserve the declared type pattern, standard commands
+flag, virtual name, Manager and List type slots and localized presentation
+order of each verified empty-content criterion on both supported profiles.
+
+#### Scenario: Criterion bound to a document reference
+- **GIVEN** a criterion with an empty content collection and a verified document reference
+- **WHEN** a first application is planned
+- **THEN** it contributes the reference pattern and virtual names without creating a business table
+
+#### Scenario: Unmeasured content or duplicate generated identity
+- **GIVEN** a criterion requiring an unrepresented index or aliasing an existing metadata identity
+- **WHEN** a first application is planned
+- **THEN** the entire plan is rejected before publication

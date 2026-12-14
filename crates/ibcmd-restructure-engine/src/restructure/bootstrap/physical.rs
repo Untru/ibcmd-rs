@@ -80,6 +80,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub filters: &'a [super::filter_criteria::Filter],
     pub sequences: &'a [super::sequences::Sequence],
     pub journals: &'a [super::document_journals::Journal],
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
@@ -117,6 +118,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        filters,
         sequences,
         journals,
         characteristic_charts,
@@ -227,8 +229,10 @@ pub(super) fn build(
             functional_options.is_empty(),
             "functional option location has no represented physical store"
         );
-        let other_allocations = !generated_owners.is_empty() || has_external_parameters;
+        let other_allocations =
+            !generated_owners.is_empty() || has_external_parameters || !filters.is_empty();
         if has_external_parameters
+            || !filters.is_empty()
             || service_tables.count() != 0
             || generated_owners
                 .iter()
@@ -267,6 +271,20 @@ pub(super) fn build(
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             super::nonpersistent::append_type_index(plain_owners, &all, &mut sections)?;
+            if !filters.is_empty() {
+                let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+                let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
+                super::filter_criteria::append(
+                    filters,
+                    &all,
+                    &mut sections,
+                    &mut table_names,
+                    &mut synonyms,
+                    service,
+                )?;
+                service.insert(rows::NAMES_TABLES, table_names.render());
+                service.insert(rows::SYNONYMS, synonyms.render());
+            }
             generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             external_sources::append_index(external_owners, &all, &mut sections)?;
             nested_external_sources::append_types(external_graphs, &mut sections)?;
@@ -1261,6 +1279,17 @@ pub(super) fn build(
     help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     sections.extend(exchange_section);
+    if !filters.is_empty() {
+        super::filter_criteria::append(
+            filters,
+            &all,
+            &mut sections,
+            &mut table_names,
+            &mut synonyms,
+            service,
+        )?;
+        service.insert(rows::NAMES_TABLES, table_names.render());
+    }
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     external_sources::append_index(external_owners, &all, &mut sections)?;
     nested_external_sources::append_types(external_graphs, &mut sections)?;

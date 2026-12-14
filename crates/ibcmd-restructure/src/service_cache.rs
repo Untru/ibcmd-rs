@@ -12,6 +12,7 @@
 pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::common_resource::{DescriptorOnlyTemplate, ScalarTemplateKind};
 pub use ibcmd_schema::event_subscription::initial_event_source;
+pub use ibcmd_schema::filter_service_cache;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
     CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,

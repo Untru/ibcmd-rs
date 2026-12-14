@@ -18,6 +18,7 @@ mod document_journals;
 mod enumerations;
 mod exchange_plan;
 mod existing_enum_order;
+mod filter_criteria;
 mod sequences;
 pub use existing_enum_order::{
     EnumOrderProjection, EnumOrderRequest, EnumOrderTransition, EnumOrdinals, EnumValueChange,
@@ -771,6 +772,7 @@ fn plan_with(
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
+    let mut filters = Vec::new();
     let mut sequences = Vec::new();
     let mut journals = Vec::new();
     let mut characteristic_charts = Vec::new();
@@ -936,6 +938,10 @@ fn plan_with(
                         records.extend(item.records(&mut classes, &uuid)?);
                         sequences.push(item);
                         continue;
+                    }
+                    if let Some(filter) = verified.filter {
+                        flags.1 = u8::from(filter.use_standard_commands);
+                        filters.push(filter);
                     }
                     if let Some(chart) = verified.account_chart {
                         ensure!(
@@ -1276,6 +1282,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            filters: &filters,
             sequences: &sequences,
             journals: &journals,
             characteristic_charts: &characteristic_charts,
