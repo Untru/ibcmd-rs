@@ -66,29 +66,30 @@ fn review_profile_omission_preserves_table_command_ownership() {
 }
 
 #[test]
-fn dynamic_list_explicit_root_keeps_absent_references() {
-    let count_slot = FormTableSchema.counted_property_bag_pair_count_slot();
-    let mut fields = vec!["0"; count_slot];
-    fields.extend([
-        "3",
-        "9",
-        r#"{"B",0}"#,
-        "11",
-        r#"{"B",0}"#,
-        "12",
-        r#"{"B",0}"#,
-    ]);
-    let mut explicit = FormChildItem::default();
-    apply_dynamic_list_defaults(&mut explicit, &fields);
+fn dynamic_list_reconstructs_references_only_for_sparse_records() {
+    let defaults = |record: &str| {
+        let mut fields = vec!["0"; FormTableSchema.counted_property_bag_pair_count_slot()];
+        fields.extend(split_1c_braced_fields(record, 0).unwrap());
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, &fields);
+        item
+    };
+
+    let explicit = defaults(concat!(
+        r##"{9,5,{"B",0},6,{"N",0},8,{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,0},"##,
+        r#"9,{"B",0},11,{"B",0},12,{"B",0},13,{"U"},"#,
+        r##"14,{"#",eac7bfa0-10b4-4369-996c-d258871ad519,0},20,{"B",0}}"##,
+    ));
     assert_eq!(explicit.top_level_parent_nil, None);
     assert_eq!(explicit.period, None);
 
-    fields.truncate(count_slot);
-    fields.push("0");
-    let mut sparse = FormChildItem::default();
-    apply_dynamic_list_defaults(&mut sparse, &fields);
-    assert_eq!(sparse.top_level_parent_nil, Some(true));
-    assert!(sparse.period.is_some());
+    let folders = defaults(
+        r##"{4,8,{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,1},9,{"B",0},11,{"B",1},12,{"B",1}}"##,
+    );
+    for sparse in [folders, defaults("{0}")] {
+        assert_eq!(sparse.top_level_parent_nil, Some(true));
+        assert!(sparse.period.is_some());
+    }
 }
 
 #[test]

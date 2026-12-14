@@ -17227,12 +17227,14 @@ fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
         item.auto_refresh_period
             .get_or_insert_with(|| "60".to_owned());
     }
-    // A fully specified root group distinguishes an omitted reference
-    // from a sparse list whose defaults have to be reconstructed.
-    let explicit_root = keys.contains(TableBagKey::RestoreCurrentRow.key())
+    // Sparse folder lists can carry all root options alone. The full list
+    // record also stores both refresh settings and can omit the references.
+    let explicit_list = keys.contains(TableBagKey::AutoRefresh.key())
+        && keys.contains(TableBagKey::AutoRefreshPeriod.key())
+        && keys.contains(TableBagKey::RestoreCurrentRow.key())
         && keys.contains(TableRootBagKey::ShowRoot.key().to_string().as_str())
         && keys.contains(TableRootBagKey::AllowRootChoice.key().to_string().as_str());
-    if !explicit_root && !keys.contains(TableBagKey::Period.key()) {
+    if !explicit_list && !keys.contains(TableBagKey::Period.key()) {
         item.period.get_or_insert_with(|| FormTablePeriod {
             variant: "Custom",
             start_date: "0001-01-01T00:00:00".to_owned(),
@@ -17245,7 +17247,7 @@ fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
     if !keys.contains(TableBagKey::RestoreCurrentRow.key()) {
         item.restore_current_row.get_or_insert(false);
     }
-    if !explicit_root && !keys.contains(TableBagKey::TopLevelParent.key()) {
+    if !explicit_list && !keys.contains(TableBagKey::TopLevelParent.key()) {
         item.top_level_parent_nil.get_or_insert(true);
     }
     if !keys.contains(TableRootBagKey::ShowRoot.key().to_string().as_str()) {
