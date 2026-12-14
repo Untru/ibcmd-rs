@@ -716,26 +716,20 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
+    for journal in journals {
+        journal.append_tables(&running.names_after, &created, &mut schema, &mut tables)?;
+    }
     service_tables.append(&running.names_after, &mut schema, &mut tables)?;
-    for chart in account_charts {
-        chart.append_tables(
-            &running.names_after,
-            &context.refs,
-            &context.common,
-            &mut schema,
-            &mut tables,
-        )?;
-    }
-    for chart in characteristic_charts {
-        chart.append_tables(
-            &running.names_after,
-            &context.refs,
-            &context.common,
-            &mut schema,
-            &mut tables,
-        )?;
-    }
     for chart in calculation_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for chart in account_charts {
         chart.append_tables(
             &running.names_after,
             &context.refs,
@@ -766,14 +760,6 @@ pub(super) fn build(
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
     }
-    super::scheduled_jobs::append_tables(
-        scheduled_jobs,
-        &running.names_after,
-        publication_identity,
-        &mut schema,
-        &mut tables,
-        &mut initial_rows,
-    )?;
     constants::append_tables(
         constants,
         &running.names_after,
@@ -782,9 +768,6 @@ pub(super) fn build(
         &mut tables,
         &mut initial_rows,
     )?;
-    for journal in journals {
-        journal.append_tables(&running.names_after, &created, &mut schema, &mut tables)?;
-    }
     for register in information_registers {
         register.append_tables(
             &running.names_after,
@@ -815,7 +798,15 @@ pub(super) fn build(
             &mut initial_rows,
         )?;
     }
-    let mut sections = Vec::new();
+    for chart in characteristic_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     for owner in business_task {
         owner.append_tables(
             business_task,
@@ -826,6 +817,15 @@ pub(super) fn build(
             &mut initial_rows,
         )?;
     }
+    super::scheduled_jobs::append_tables(
+        scheduled_jobs,
+        &running.names_after,
+        publication_identity,
+        &mut schema,
+        &mut tables,
+        &mut initial_rows,
+    )?;
+    let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
     let global_help = std::mem::take(&mut help.entries);
