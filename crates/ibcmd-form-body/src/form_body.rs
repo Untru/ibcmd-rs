@@ -26717,6 +26717,15 @@ fn walk_form_bound_chain_members(
                             marker.trim(),
                         )
                         .or_else(|| {
+                            // The inverse mapping is evidenced for declared columns
+                            // and tabular-section fields. A scalar metadata field
+                            // keeps its narrower family-specific vocabulary.
+                            if let Some(field) = previous_metadata_reference
+                                && parse_metadata_data_path(field)?.role()
+                                    != MetadataDataPathRole::TabularAttribute
+                            {
+                                return None;
+                            }
                             ibcmd_form_native::referenced_field_name(reference, marker.trim())
                         })?;
                         // A catalogue's `Owner` reaches its one owner's own

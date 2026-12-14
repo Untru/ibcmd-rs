@@ -6331,7 +6331,10 @@ fn resolve_data_path_tokens<'a>(
                             // Keep the fallback local to a single record-set
                             // attribute. Keys and record managers share the same
                             // metadata object but have different members.
-                            if !object.recorder_subordinate || index != 1 || section.is_some() {
+                            if !object.recorder_subordinate
+                                || prefix.len() != 1
+                                || section.is_some()
+                            {
                                 return None;
                             }
                             let [ty] = attribute?.types.as_slice() else {
@@ -9253,7 +9256,7 @@ mod tests {
     }
     #[test]
     fn information_record_set_active_uses_the_register_marker() {
-        let form = form_with(vec![
+        let mut form = form_with(vec![
             (
                 "Rows",
                 attribute("1", &["cfg:InformationRegisterRecordSet.Rates"]),
@@ -9263,6 +9266,13 @@ mod tests {
                 attribute("2", &["cfg:InformationRegisterRecordKey.Rates"]),
             ),
         ]);
+        form.items.insert(
+            "Grid".into(),
+            DataPathItem {
+                id: "3".into(),
+                data_path: Some("Rows".into()),
+            },
+        );
         let registry = |recorder_subordinate| {
             TestConfiguration::new(vec![(
                 "InformationRegister.Rates",
@@ -9281,6 +9291,10 @@ mod tests {
         assert_eq!(
             resolve_form_data_path(&form, Some(&configuration), "Rows.Active").as_deref(),
             Some("{2,{1},{-5}}")
+        );
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&configuration), "Items.Grid.CurrentData.Active"),
+            Some(format!("{{2,{{3,{FORM_ITEM_NAMESPACE_UUID}}},{{-5}}}}"))
         );
         for invalid in ["Key.Active", "Rows.Unknown", "Rows.Active.Nested"] {
             assert_eq!(
