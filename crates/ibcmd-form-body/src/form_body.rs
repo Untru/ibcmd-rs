@@ -5478,16 +5478,20 @@ pub(super) fn apply_form_attribute_save_field_bindings(
         if let Some(bindings) = save_field_bindings.get(&attribute.name) {
             for binding in bindings {
                 let data_path = if binding.members.is_empty() {
-                    data_path_by_binding_key
-                        .get(&binding.key)
-                        .cloned()
-                        .or_else(|| {
+                    // Two form attributes can expose the same metadata UUID.
+                    // Save belongs to this attribute, even when the only
+                    // editor for that UUID belongs to the other one.
+                    binding
+                        .metadata_uuid
+                        .as_deref()
+                        .and_then(|id| {
                             resolve_form_attribute_save_metadata_path(
                                 &metadata_owner,
-                                binding.metadata_uuid.as_deref()?,
+                                id,
                                 object_refs,
                             )
                         })
+                        .or_else(|| data_path_by_binding_key.get(&binding.key).cloned())
                 } else {
                     // A walk that spells members past the one it binds names a
                     // settings composer and walks it with the same member
@@ -26711,7 +26715,10 @@ fn walk_form_bound_chain_members(
                         let name = form_standard_attribute_name_for_type_reference(
                             reference,
                             marker.trim(),
-                        )?;
+                        )
+                        .or_else(|| {
+                            ibcmd_form_native::referenced_field_name(reference, marker.trim())
+                        })?;
                         // A catalogue's `Owner` reaches its one owner's own
                         // reference, so a further standard member of the
                         // owner can still be named (`….Owner.Owner`).

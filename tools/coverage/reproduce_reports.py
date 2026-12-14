@@ -24,7 +24,6 @@ EXPORT = "cf export input.cfe out --platform 8.3.27"
 # Classify the original refusal separately from an unrelated regression.
 # Matching it still returns a failing process status.
 ERROR = {
-    "1065-217": "SQL staging does not support XML dialect 2.17",
     "1108-80317": "unsupported storage format 80317",
     "1109-80317": "unsupported storage format 80317",
     "1110-alias": "a choice parameter link names Items.Probe.CurrentData.EditorOwner",
@@ -65,7 +64,7 @@ def tree_files(root):
             for p in root.rglob("*") if p.is_file()}
 
 
-def run(binary, label, command, source, *, base=None, previous=None):
+def run(binary, label, command, source, *, base=None, previous=None, expected_form=None):
     before = shutil.disk_usage(tempfile.gettempdir()).free
     if before < 256 * 1024**2:
         raise RuntimeError("need 256 MiB free for the small probe")
@@ -91,6 +90,11 @@ def run(binary, label, command, source, *, base=None, previous=None):
         outcome = tree_files(output) if output.is_dir() else (
             output.read_bytes() if output.is_file() else None)
         status = "ok" if outcome and result.returncode == 0 else "unexpected"
+        if status == "ok" and expected_form is not None:
+            if not isinstance(outcome, dict) or trials.FORM not in outcome:
+                status = "unexpected"
+            elif bindings(outcome[trials.FORM]) != bindings(expected_form):
+                status = "binding-loss"
         if result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
             status = "reproduced"
         guards = {
@@ -121,7 +125,27 @@ def run(binary, label, command, source, *, base=None, previous=None):
     return status, outcome if status in ("ok", "unchanged") else None
 
 
+def check_bindings(check, build, platform):
+    for label, source in trials.reference_cases(build):
+        key = "reference-" + label
+        body = check(key, f"cf bootstrap --base-free --platform {platform} src out.cf", source)
+        if not body:
+            continue
+        check(key + "-export", f"cf export --platform {platform} input.cf out", body,
+              expected_form=source[trials.FORM])
+
+
+def bindings(xml):
+    root = ET.fromstring(xml)
+    paths = [(node.get("name"), node.findtext("{*}DataPath")) for node in root.iter()
+             if node.find("{*}DataPath") is not None]
+    saved = [(attr.get("name"), sorted(f.text for f in attr.findall("{*}Save/{*}Field")))
+             for attr in root.findall(".//{*}Attributes/{*}Attribute")]
+    return paths, saved
+
+
 def check_forms(check, build, platform):
+    check_bindings(check, build, platform)
     boot = f"cf bootstrap --base-free --platform {platform} src out.cf"
     export = f"cf export --platform {platform} input.cf out"
     for label, source in trials.form_cases(build):

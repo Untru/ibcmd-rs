@@ -5851,6 +5851,27 @@ fn data_path_standard_attribute(scope: &str, name: &str) -> Option<&'static str>
         .find_map(|(entry, member, value)| (*entry == scope && *member == name).then_some(*value))
 }
 
+/// Inverse of the writer's family-specific markers when a chain has
+/// already reached a typed reference column or metadata field. The owning
+/// object's RegisterRecords collection is not a scalar reference member.
+pub fn referenced_field_name(reference: &str, marker: &str) -> Option<&'static str> {
+    let (family, name) = reference.strip_prefix("cfg:")?.split_once('.')?;
+    if name.is_empty() {
+        return None;
+    }
+    let scope = match family {
+        "DocumentRef" => "Document",
+        "CatalogRef" => "Catalog",
+        "BusinessProcessRef" => "BusinessProcess",
+        _ => return None,
+    };
+    DATA_PATH_STANDARD_ATTRIBUTES
+        .iter()
+        .find_map(|&(class, member, code)| {
+            (class == scope && code == marker && member != "RegisterRecords").then_some(member)
+        })
+}
+
 /// The metadata object a declared type names, as `"<Class>.<Name>"`.
 fn data_path_object_key(declared_type: &str) -> Option<String> {
     let (head, name) = declared_type.strip_prefix("cfg:")?.split_once('.')?;
