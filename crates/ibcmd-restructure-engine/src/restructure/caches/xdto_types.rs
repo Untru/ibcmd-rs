@@ -273,15 +273,17 @@ impl XdtoModel {
         objects: &[InitialObject<'_>],
         enumerations: &[InitialEnumeration<'_>],
     ) -> Result<Self> {
-        Self::initial_objects_with_calculation_charts(objects, enumerations, &[])
+        Self::initial_objects_with_charts(objects, enumerations, &[], &[])
     }
 
     /// Calculation chart references follow enumerations. The object and
     /// row blocks follow constants in the final service model.
-    pub(crate) fn initial_objects_with_calculation_charts(
+    /// Accounting register blocks immediately follow account chart objects.
+    pub(crate) fn initial_objects_with_charts(
         objects: &[InitialObject<'_>],
         enumerations: &[InitialEnumeration<'_>],
         deferred: &[InitialObject<'_>],
+        accounting: &[String],
     ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
         let mut types = String::new();
@@ -313,8 +315,20 @@ impl XdtoModel {
             );
             types.push_str(&reference_line(object.family, object.name));
         }
-        for object in objects {
+        let account_end = objects
+            .iter()
+            .rposition(|object| object.family == Family::AccountChart);
+        ensure!(
+            accounting.is_empty() || account_end.is_some(),
+            "accounting XDTO blocks require their verified chart family"
+        );
+        for (position, object) in objects.iter().enumerate() {
             types.push_str(&object_block(object));
+            if account_end == Some(position) {
+                for block in accounting {
+                    types.push_str(block);
+                }
+            }
         }
         model.append_initial_types(&types)?;
         Ok(model)
@@ -856,6 +870,49 @@ pub(crate) fn calculation_chart_xdto(
         attribute_lines: attributes,
         section_blocks,
     })
+}
+
+/// The four native object blocks of an accounting register linked to a
+/// verified recorder and chart. ExtDimensions exists even when the chart
+/// has zero extra dimensions; its Type and Value remain untyped.
+pub(crate) fn accounting_register_block(
+    name: &str,
+    correspondence: bool,
+    recorder: &str,
+    account: &str,
+    properties: &[String],
+) -> Result<String> {
+    use ibcmd_restructure::schema::accounting_register_layout as l;
+    let recorder_type = format!("DocumentRef.{recorder}");
+    let account_type = format!("{}.{}", account_layout::REFERENCE_XDTO, account);
+    let record_type = format!("{}.{name}", l::RECORD_XDTO);
+    ensure!(
+        is_ncname(&recorder_type) && is_ncname(&account_type) && is_ncname(&record_type),
+        "invalid accounting register XDTO type or reference name"
+    );
+    let recorder = reference_property("Recorder", &recorder_type, false);
+    let mut record = vec![
+        recorder.clone(),
+        primitive_property("Period", "xs:dateTime", false),
+    ];
+    if !correspondence {
+        record.push(ibcmd_restructure::service_cache::accounting_record_type_xdto_property());
+    }
+    record.push(primitive_property("Active", "xs:boolean", false));
+    if correspondence {
+        record.extend([
+            reference_property("AccountDr", &account_type, false),
+            reference_property("AccountCr", &account_type, false),
+        ]);
+    } else {
+        record.push(reference_property("Account", &account_type, false));
+    }
+    record.extend_from_slice(properties);
+    let key = [
+        recorder,
+        primitive_property("LineNumber", "xs:decimal", false),
+    ];
+    ibcmd_restructure::service_cache::accounting_register_xdto_types(name, &record, &key)
 }
 
 fn core_property(name: &str, type_name: &str, nullable: bool) -> String {

@@ -804,3 +804,15 @@ separate in the publication plan.
 - **WHEN** the target differs from the measured core table or already contains rows
 - **THEN** publication SHALL refuse before mutation.
 - **AND** metadata-only recovery SHALL reject a plan with core records.
+
+### Requirement: Accounting register initial publication
+
+The bootstrap planner SHALL publish the measured zero-extra-dimension chart, recorder and single balance resource graph as movement, balance, optional correspondence and option relations, preserving the native register service metadata.
+
+#### Scenario: Publish register variants with their resolved chart and recorder
+- **WHEN** both generated Coverage profiles supply supported accounting registers, charts, shared attributes and recorders
+- **THEN** tables, named cache pairs, recorder links, XDTO blocks and totals splitting seed rows SHALL match the measured layout
+
+#### Scenario: Reject unsupported accounting movement graphs
+- **WHEN** the register lacks a recorder or its resource is a non-balance resource
+- **THEN** the planner SHALL refuse before publication

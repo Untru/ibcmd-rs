@@ -19820,6 +19820,7 @@ pub mod websocket_client;
 pub mod optional_metadata_collection;
 
 pub mod account_chart;
+pub mod accounting_register;
 pub mod accumulation_register;
 pub mod business_task;
 pub mod calculation_chart;

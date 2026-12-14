@@ -437,6 +437,11 @@ impl IndexEntry {
 mod account_chart;
 pub use account_chart::account_chart_entry;
 pub use ibcmd_schema::account_chart as account_chart_layout;
+mod accounting_register;
+pub use accounting_register::{
+    AccountingRelations, accounting_option_entry, accounting_register_entries,
+};
+pub use ibcmd_schema::accounting_register as accounting_register_layout;
 mod calculation_chart;
 pub use calculation_chart::calculation_chart_entries;
 pub use ibcmd_schema::calculation_chart as calculation_layout;

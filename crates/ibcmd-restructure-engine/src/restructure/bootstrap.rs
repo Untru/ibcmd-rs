@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod account_charts;
+mod accounting_registers;
 mod accumulation_registers;
 mod additional_indexes;
 mod business_task;
@@ -670,6 +671,7 @@ fn plan_with(
             } else if kind == information_registers::KIND
                 || kind == accumulation_registers::KIND
                 || business_task::admitted(kind)
+                || kind == accounting_registers::KIND
                 || kind == sequences::KIND
             {
                 // The closed family decoder independently verifies the exact
@@ -799,6 +801,7 @@ fn plan_with(
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
+    let mut accounting_registers = Vec::new();
     let mut filters = Vec::new();
     let mut sequences = Vec::new();
     let mut journals = Vec::new();
@@ -969,6 +972,15 @@ fn plan_with(
                     if let Some(filter) = verified.filter {
                         flags.1 = u8::from(filter.use_standard_commands);
                         filters.push(filter);
+                    }
+                    if let Some(item) = verified.accounting_register {
+                        ensure!(
+                            item.header.uuid == object,
+                            "accounting_register identity differs from staged owner"
+                        );
+                        records.extend(item.records(&mut classes, &uuid)?);
+                        accounting_registers.push(item);
+                        continue;
                     }
                     if let Some(chart) = verified.account_chart {
                         ensure!(
@@ -1310,6 +1322,7 @@ fn plan_with(
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
+            accounting_registers: &accounting_registers,
             filters: &filters,
             sequences: &sequences,
             journals: &journals,

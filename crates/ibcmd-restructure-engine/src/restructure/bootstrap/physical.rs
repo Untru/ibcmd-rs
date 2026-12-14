@@ -81,6 +81,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub accounting_registers: &'a [super::accounting_registers::AccountingRegister],
     pub filters: &'a [super::filter_criteria::Filter],
     pub sequences: &'a [super::sequences::Sequence],
     pub journals: &'a [super::document_journals::Journal],
@@ -120,6 +121,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         account_charts,
+        accounting_registers,
         filters,
         sequences,
         journals,
@@ -189,6 +191,7 @@ pub(super) fn build(
                         || characteristic_charts
                             .iter()
                             .any(|chart| chart.facts.uuid == *id)
+                        || accounting_registers.iter().any(|r| r.header.uuid == *id)
                         || account_charts.iter().any(|chart| chart.facts.uuid == *id)
                         || business_task.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
@@ -203,6 +206,9 @@ pub(super) fn build(
     }
     for journal in journals {
         journal.bind(&created, &common)?;
+    }
+    for register in accounting_registers {
+        register.bind(account_charts, &created, &common)?;
     }
     for chart in account_charts {
         chart.bind(&common)?;
@@ -222,6 +228,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && account_charts.is_empty()
+        && accounting_registers.is_empty()
         && sequences.is_empty()
         && journals.is_empty()
         && characteristic_charts.is_empty()
@@ -375,7 +382,12 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    information_registers::bind_recorders(information_registers, accumulation_registers, &created)?;
+    information_registers::bind_recorders(
+        information_registers,
+        accumulation_registers,
+        accounting_registers,
+        &created,
+    )?;
     for register in information_registers {
         register.bind_common(&common)?;
     }
@@ -431,6 +443,9 @@ pub(super) fn build(
                 || characteristic_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid))
+                || accounting_registers
+                    .iter()
+                    .any(|r| attribute.applies_to(&r.header.uuid))
                 || account_charts
                     .iter()
                     .any(|chart| attribute.applies_to(&chart.facts.uuid));
@@ -496,6 +511,11 @@ pub(super) fn build(
         })
         .and_then(|count| count.checked_add(journals.len()))
         .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
+        .and_then(|count| {
+            accounting_registers.iter().try_fold(count, |n, register| {
+                n.checked_add(register.allocation_count())
+            })
+        })
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
@@ -594,6 +614,12 @@ pub(super) fn build(
     for chart in account_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
+    for register in accounting_registers {
+        register.allocate(&mut running, &common)?;
+    }
+    for register in accounting_registers {
+        register.allocate_option(&mut running)?;
+    }
     let registration = distributed
         .then(|| running.allocate(NIL_UUID, exchange_plan::DISTRIBUTED_REGISTER_KIND))
         .transpose()?;
@@ -643,6 +669,9 @@ pub(super) fn build(
     for chart in account_charts {
         running.reserve();
         chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    for register in accounting_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
     }
     for owner in business_task {
         owner.append_names(&running.names_after, &mut table_names)?;
@@ -796,6 +825,24 @@ pub(super) fn build(
         )?;
     }
     let mut initial_rows = Vec::new();
+    for register in accounting_registers {
+        register.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for register in accounting_registers {
+        register.append_option(
+            &running.names_after,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
+    }
     for exchange in exchange_plans {
         let seed = exchange_seed.context("initial ExchangePlan requires a backend clock")?;
         let generated =
@@ -926,6 +973,13 @@ pub(super) fn build(
         &mut sets,
         &mut synonyms,
         &mut help,
+    )?;
+    super::accounting_registers::append_caches(
+        accounting_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
     )?;
     super::calculation_charts::append_caches(
         calculation_charts,
@@ -1342,6 +1396,9 @@ pub(super) fn build(
     for register in accumulation_registers {
         recorders.push(register.recorder_owner(&created)?);
     }
+    for register in accounting_registers {
+        recorders.push(register.recorder_owner(&created)?);
+    }
     let recorder_order = created
         .iter()
         .filter(|doc| doc.kind == ObjectKind::Document)
@@ -1378,8 +1435,12 @@ pub(super) fn build(
         .iter()
         .map(|chart| chart.xdto(&context.common, &refs, calculation_charts.len() == 1))
         .collect::<Result<Vec<_>>>()?;
+    let accounting = accounting_registers
+        .iter()
+        .map(|register| register.xdto(account_charts, &created, &refs, &context.common))
+        .collect::<Result<Vec<_>>>()?;
     let mut model =
-        XdtoModel::initial_objects_with_calculation_charts(&xdto, &enum_types, &deferred)?;
+        XdtoModel::initial_objects_with_charts(&xdto, &enum_types, &deferred, &accounting)?;
     nested_external_sources::append_xdto(external_graphs, &mut model)?;
     for register in information_registers {
         register.append_xdto(&created, &refs, &context.common, &mut model)?;

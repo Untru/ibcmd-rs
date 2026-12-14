@@ -166,6 +166,31 @@ pub fn accumulation_register_xdto_types(
     )
 }
 
+/// An accounting register without extra dimensions still exposes the
+/// untyped Type and Value properties in its ExtDimensions block.
+pub fn accounting_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    use ibcmd_schema::accounting_register as layout;
+    let mut text = register_xdto_types(layout::KIND, name, properties, Some(keys))?;
+    let name = ibcmd_1c_text::escape_xml_text(name);
+    text.push_str(&format!(
+        "\t\t<objectType name=\"{}.{name}\">\r\n",
+        layout::EXT_DIMENSIONS_XDTO
+    ));
+    text.push_str("\t\t\t<property name=\"Type\" nillable=\"true\"/>\r\n");
+    text.push_str("\t\t\t<property name=\"Value\" nillable=\"true\"/>\r\n");
+    text.push_str("\t\t</objectType>\r\n");
+    Ok(text)
+}
+
+/// The direction of a movement without correspondence.
+pub fn accounting_record_type_xdto_property() -> String {
+    "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"RecordType\" type=\"d4p1:AccountingRecordType\"/>\r\n".to_owned()
+}
+
 /// Standard polymorphic recorder property in a multi-recorder register.
 pub fn polymorphic_recorder_xdto_property() -> String {
     "\t\t\t<property name=\"Recorder\" nillable=\"true\"/>\r\n".to_owned()

@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/account_charts.rs"]
 mod account_charts;
+#[path = "bootstrap/accounting_registers.rs"]
+mod accounting_registers;
 #[path = "../../../tests/support/accumulation_register_source.rs"]
 mod accumulation_register_source;
 #[path = "bootstrap/accumulation_registers.rs"]
@@ -239,6 +241,7 @@ fn source_with_cohort(
 
 #[derive(Clone, Copy, Default)]
 struct SourceAdditions {
+    accounting_registers: Option<accounting_registers::Mode>,
     filter_criteria: Option<filter_criteria::Mode>,
     document_family: Option<document_families::Case>,
     characteristic_charts: Option<characteristic_charts::Mode>,
@@ -678,6 +681,10 @@ fn source_with_additions(
     }
     if let Some(mode) = additions.filter_criteria {
         filter_criteria::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.accounting_registers {
+        accounting_registers::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.roles {

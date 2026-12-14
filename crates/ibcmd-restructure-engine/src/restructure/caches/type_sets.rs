@@ -107,6 +107,13 @@ const INITIAL_FAMILIES: &[(&str, &[(&str, u32)])] = &[
             ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_SLOT,
         )],
     ),
+    (
+        ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_TYPE_SET,
+        &[(
+            ibcmd_restructure::schema::accounting_register_layout::KIND,
+            ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_SLOT,
+        )],
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
