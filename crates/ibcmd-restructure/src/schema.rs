@@ -1052,8 +1052,20 @@ pub fn enum_main_entry(number: u64) -> Result<Brace> {
 
 /// Native main table of the measured empty ExchangePlan without shared fields.
 pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
+    node_main_entry_with_shape(number, 9, 25, true)
+}
+
+pub fn node_main_entry_with_shape(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+    code_variable: bool,
+) -> Result<Brace> {
     if number == 0 || number > i64::MAX as u64 {
         bail!("exchange plan DBNames number is outside the native range");
+    }
+    if !(1..=36).contains(&code_length) || !(1..=250).contains(&description_length) {
+        bail!("unmeasured exchange plan code or description length");
     }
     let table = format!("Node{number}");
     let field = |name, tag, width| {
@@ -1071,8 +1083,16 @@ pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
             id.to_brace(),
             field("Version", "V", 0),
             field("Marked", "L", 0),
-            field("Code", "S", variable_width(9)),
-            field("Description", "S", variable_width(25)),
+            field(
+                "Code",
+                "S",
+                if code_variable {
+                    variable_width(code_length)
+                } else {
+                    u64::from(code_length)
+                }
+            ),
+            field("Description", "S", variable_width(description_length)),
             field("SentNo", "N", 10),
             field("ReceivedNo", "N", 10),
             field("PredefinedID", "B", 16),
@@ -1084,6 +1104,66 @@ pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
             index_brace("PredefinedID", false, &["PredefinedID"]),
             index_brace("Code", true, &["Code", "ID"]),
             index_brace("Descr", true, &["Description", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// One configuration change register shared by the distributed plans.
+pub fn configuration_change_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("configuration change register number is outside the native range");
+    }
+    let field = |name, nullable, tag, width, reference, mode| {
+        FieldEntry::new(
+            name,
+            nullable,
+            vec![TypeEntry::new(tag, width, 0, reference, mode)],
+        )
+        .to_brace()
+    };
+    let extension = brace_list![
+        Brace::str("ExtProps"),
+        Brace::str("I"),
+        Brace::num(0),
+        Brace::str("ConfigChngR"),
+        brace_list![
+            Brace::num(1),
+            field("FileName", false, "S", 0x8000_0080, "", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ];
+    Ok(brace_list![
+        Brace::str("ConfigChngR"),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(4),
+            field("Node", false, "R", 0, "", 4),
+            field("MessageNo", true, "N", 10, "", 0),
+            field("MDObjID", false, "B", 16, "", 0),
+            field("ID", false, "R", 0, "ConfigChngR", 2)
+        ],
+        brace_list![Brace::num(1), extension],
+        brace_list![
+            Brace::num(2),
+            index_brace("ByNodeMsg", true, &["Node", "MessageNo", "MDObjID"]),
+            index_brace("ByDataKey", true, &["MDObjID", "Node"])
         ],
         Brace::num(1),
         Brace::str("R"),

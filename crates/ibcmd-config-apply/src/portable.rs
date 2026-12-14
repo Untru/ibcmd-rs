@@ -11,8 +11,8 @@ mod help_search;
 mod report_main_schema;
 mod structural;
 mod template_omission;
-pub(crate) use change::registration_work;
 pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
+pub(crate) use change::{node_transition_required, registration_work};
 pub(crate) use check::validate_native_inventory_bindings;
 pub(crate) use check::{compare_held_descriptors, has_descriptor_changes, retained_role_rights};
 pub(crate) use eds_field::EdsPublication;
@@ -24,7 +24,7 @@ pub(crate) use template_omission::{
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::initial::{
     InitialTableRows, validate_existing_initial_tables, validate_initial_tables,
@@ -128,12 +128,55 @@ pub fn plan_first(
     plan_first_with(source, options, now, bootstrap::plan)
 }
 
+/// Some exact targets provide current-node seed semantics independently
+/// of the narrower structural name-allocation and nested-source rules.
+pub(crate) fn exchange_profile(
+    target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+) -> Option<bootstrap::BootstrapProfile> {
+    use crate::mssql_platform_profile::MssqlNativePlatformProfile as Build;
+    use bootstrap::BootstrapProfile as Profile;
+    match target?.native_profile()? {
+        Build::Platform8_3_27_2342 => Some(Profile::Platform83),
+        Build::Platform8_5_1_1150 => Some(Profile::Platform85),
+        _ => None,
+    }
+}
+
+fn postgres_seed_clock(
+    now: &StoredTimestamp,
+) -> Result<ibcmd_restructure::initial::InitialDateTime> {
+    let StoredTimestamp::PostgreSql(text) = now else {
+        anyhow::bail!("PostgreSQL exchange seed requires the PostgreSQL clock");
+    };
+    let seconds = text
+        .strip_suffix(".000000 AD")
+        .context("invalid PostgreSQL publication clock")?;
+    let mut parts = [0; 6];
+    let mut fields = seconds.split(['-', 'T', ':']);
+    for part in &mut parts {
+        *part = fields
+            .next()
+            .context("incomplete PostgreSQL clock")?
+            .parse()?;
+    }
+    let clock = ibcmd_restructure::initial::InitialDateTime::new(parts)?;
+    ensure!(
+        clock.postgres_text() == *text,
+        "noncanonical PostgreSQL publication clock"
+    );
+    Ok(clock)
+}
+
 pub(crate) fn plan_first_postgres(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,
     now: &StoredTimestamp,
+    nested_sources: bool,
 ) -> Result<PublicationPlan> {
-    plan_first_with(source, options, now, bootstrap::plan_postgres_first)
+    let seed = bootstrap::ExchangeSeed::Postgres(postgres_seed_clock(now)?);
+    plan_first_with(source, options, now, |input, options| {
+        bootstrap::plan_with_exchange(input, options, seed, nested_sources)
+    })
 }
 
 pub(crate) fn plan_first_file(
@@ -141,8 +184,10 @@ pub(crate) fn plan_first_file(
     options: &BootstrapOptions,
     now: &StoredTimestamp,
     build: Option<ExistingStructuralBuild>,
+    target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
 ) -> Result<PublicationPlan> {
-    if !build.is_some_and(|build| build.profile() == options.profile) {
+    let structural = build.is_some_and(|build| build.profile() == options.profile);
+    if !structural && exchange_profile(target) != Some(options.profile) {
         return plan_first(source, options, now);
     }
     let StoredTimestamp::File(bytes) = now else {
@@ -150,7 +195,12 @@ pub(crate) fn plan_first_file(
     };
     let clock = ibcmd_restructure::initial::InitialDateTime::from_bcd(*bytes)?;
     plan_first_with(source, options, now, |input, options| {
-        bootstrap::plan_file_exchange(input, options, clock)
+        bootstrap::plan_with_exchange(
+            input,
+            options,
+            bootstrap::ExchangeSeed::File(clock),
+            structural,
+        )
     })
 }
 
@@ -159,9 +209,15 @@ pub(crate) fn plan_first_mssql_exchange(
     options: &BootstrapOptions,
     now: &StoredTimestamp,
     clock: ibcmd_restructure::initial::InitialDateTime,
+    nested_sources: bool,
 ) -> Result<PublicationPlan> {
     plan_first_with(source, options, now, |input, options| {
-        bootstrap::plan_mssql_exchange(input, options, clock)
+        bootstrap::plan_with_exchange(
+            input,
+            options,
+            bootstrap::ExchangeSeed::SqlServer(clock),
+            nested_sources,
+        )
     })
 }
 
@@ -345,6 +401,33 @@ fn merge_services(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_seed_targets_and_postgres_clock_are_exact() {
+        use bootstrap::BootstrapProfile::{Platform83, Platform85};
+        use ibcmd_platform_spec::platform::parse;
+        for (target, expected) in [
+            ("8.3.27.2342", Some(Platform83)),
+            ("8.5.1.1150", Some(Platform85)),
+            ("8.3.27", None),
+            ("8.5.1", None),
+            ("8.3.27.1989", None),
+        ] {
+            assert_eq!(exchange_profile(Some(parse(target).unwrap())), expected);
+        }
+        assert_eq!(exchange_profile(None), None);
+        let clock = |s: &str| postgres_seed_clock(&StoredTimestamp::PostgreSql(s.into()));
+        let text = "2026-12-03T14:30:45.000000 AD";
+        assert_eq!(clock(text).unwrap().postgres_text(), text);
+        for invalid in [
+            "2026-12-03T14:30:45.001000 AD",
+            "2026-02-30T01:02:03.000000 AD",
+            "2026-12-03T14:30:45.000000 BC",
+        ] {
+            assert!(clock(invalid).is_err(), "{invalid}");
+        }
+        assert!(postgres_seed_clock(&StoredTimestamp::File([0; 7])).is_err());
+    }
 
     #[test]
     fn service_parts_carry_total_size_and_preserve_unrelated_rows() {

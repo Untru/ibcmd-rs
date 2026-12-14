@@ -172,6 +172,17 @@ pub fn apply_with_structural_build(
     expected_stage: Option<StageIdentity>,
     structural_build: Option<portable::ExistingStructuralBuild>,
 ) -> Result<Report> {
+    apply_with_target(client, options, expected_stage, structural_build, None)
+}
+
+/// Retain the explicitly resolved target for first-application exchange seeds.
+pub fn apply_with_target(
+    client: &PgClient,
+    options: &Options,
+    expected_stage: Option<StageIdentity>,
+    structural_build: Option<portable::ExistingStructuralBuild>,
+    target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+) -> Result<Report> {
     client.with_session(|connection| {
         // Discovery precedes BEGIN. The transaction locks every existing
         // public table before its first SELECT and binds its actual inventory.
@@ -246,8 +257,10 @@ pub fn apply_with_structural_build(
                 }
             }
             (None, portable::plan_change(source, &facts, &clock)?)
-        } else if structural_build.is_some_and(|build| build.profile() == bootstrap.profile) {
-            (None, portable::plan_first_postgres(transaction.snapshot(), bootstrap, &clock)?)
+        } else if structural_build.is_some_and(|build| build.profile() == bootstrap.profile)
+            || portable::exchange_profile(target) == Some(bootstrap.profile) {
+            let nested = structural_build.is_some_and(|build| build.profile() == bootstrap.profile);
+            (None, portable::plan_first_postgres(transaction.snapshot(), bootstrap, &clock, nested)?)
         } else {
             (None, portable::plan_first(transaction.snapshot(), bootstrap, &clock)?)
         };

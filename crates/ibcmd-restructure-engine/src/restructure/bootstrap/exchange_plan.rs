@@ -1,4 +1,4 @@
-//! First publication of a single empty ordinary exchange plan.
+//! First publication of exchange plans with an empty registration list.
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
@@ -12,7 +12,7 @@ use ibcmd_restructure::{
     initial::{
         InitialDateTime, InitialRelation, InitialTableRows, InitialValue, reference_storage_bytes,
     },
-    schema::{TableView, empty_exchange_node_entry, physical_tables},
+    schema::{TableView, node_main_entry_with_shape, physical_tables},
     service_cache::TYPE_SET_ORDER,
 };
 use sha2::{Digest, Sha256};
@@ -26,17 +26,23 @@ use crate::restructure::caches::{
 
 pub(super) use crate::restructure::caches::root::EXCHANGE_PLAN_KIND as KIND;
 pub(super) const TABLE_KIND: &str = "Node";
+pub(super) const DISTRIBUTED_REGISTER_KIND: &str = "ConfigChngR";
 pub(super) const CONTENT_SUFFIX: &str = "1";
 
 #[derive(Clone, Copy)]
-pub(super) enum Seed {
+pub enum Seed {
     File(InitialDateTime),
     SqlServer(InitialDateTime),
+    Postgres(InitialDateTime),
 }
 
 pub(super) struct ExchangePlan {
     pub facts: ObjectFacts,
     this_node: Uuid,
+    pub distributed: bool,
+    code_length: u32,
+    description_length: u32,
+    code_variable: bool,
 }
 
 pub(super) fn validate_wire(tree: &Brace) -> Result<Uuid> {
@@ -73,17 +79,18 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePla
     decode_object(KIND, &tree, context)?;
     let facts = ObjectFacts::parse(KIND, &tree)?;
     ensure!(
-        facts.number("DistributedInfoBase")? == 0
-            && facts.number("DataHistory")? == 0
-            && facts.number("IncludeConfigurationExtensions")? == 0,
-        "unmeasured distributed, history or extension ExchangePlan effects"
+        facts.number("DataHistory")? == 0 && facts.number("IncludeConfigurationExtensions")? == 0,
+        "unmeasured history or extension ExchangePlan effects"
     );
-    ensure!(
-        facts.number("CodeLength")? == 9
-            && facts.number("DescriptionLength")? == 25
-            && facts.number("CodeAllowedLength")? == 1,
-        "unmeasured empty ExchangePlan field shape"
-    );
+    let flag = |property| match facts.number(property)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => anyhow::bail!("invalid ExchangePlan {property}"),
+    };
+    let distributed = flag("DistributedInfoBase")?;
+    let code_variable = flag("CodeAllowedLength")?;
+    let code_length = u32::try_from(facts.number("CodeLength")?)?;
+    let description_length = u32::try_from(facts.number("DescriptionLength")?)?;
     let slots = reference_type_slots(&facts)?;
     let names = object_names(KIND, &tree)?;
     ensure!(
@@ -106,7 +113,14 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePla
             "reserved ExchangePlan generated type identity"
         );
     }
-    Ok(ExchangePlan { facts, this_node })
+    Ok(ExchangePlan {
+        facts,
+        this_node,
+        distributed,
+        code_length,
+        description_length,
+        code_variable,
+    })
 }
 
 pub(super) fn validate_content(blob: &[u8]) -> Result<()> {
@@ -132,6 +146,7 @@ impl ExchangePlan {
         let (clock, rowversion) = match seed {
             Seed::File(clock) => (clock, InitialValue::FileRowVersion),
             Seed::SqlServer(clock) => (clock, InitialValue::SqlServerRowVersion),
+            Seed::Postgres(clock) => (clock, InitialValue::PostgresRowVersion),
         };
         ensure!(
             !publication.is_nil(),
@@ -147,7 +162,12 @@ impl ExchangePlan {
             generated != self.this_node,
             "ExchangePlan node reference aliases ThisNode"
         );
-        let schema_entry = empty_exchange_node_entry(number)?;
+        let schema_entry = node_main_entry_with_shape(
+            number,
+            self.code_length,
+            self.description_length,
+            self.code_variable,
+        )?;
         let tables = physical_tables(&TableView::new(&schema_entry)?)?;
         let [table] = tables.as_slice() else {
             anyhow::bail!("empty ExchangePlan did not yield one physical node");
@@ -158,7 +178,11 @@ impl ExchangePlan {
                 InitialValue::reference(generated.as_bytes()),
                 rowversion,
                 InitialValue::Boolean(false),
-                InitialValue::EmptyString,
+                if self.code_variable {
+                    InitialValue::EmptyString
+                } else {
+                    InitialValue::EmptyFixedString
+                },
                 InitialValue::EmptyString,
                 InitialValue::ZeroDecimal,
                 InitialValue::ZeroDecimal,

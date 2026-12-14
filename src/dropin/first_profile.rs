@@ -201,11 +201,13 @@ pub(super) fn for_existing_file(
 ) -> Result<(
     Option<BootstrapProfile>,
     Option<ibcmd_config_apply::portable::ExistingStructuralBuild>,
+    Option<PlatformSpec>,
 )> {
     let target = existing_platform(common, config)?;
     Ok((
         target.map(as_profile).transpose()?,
         structural_build_for(target),
+        target,
     ))
 }
 

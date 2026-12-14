@@ -77,6 +77,17 @@ pub fn apply_with_structural_build(
     expected_stage: Option<StageIdentity>,
     structural_build: Option<ExistingStructuralBuild>,
 ) -> Result<FileApplyReport> {
+    apply_with_target(path, profile, expected_stage, structural_build, None)
+}
+
+/// Retain the explicitly resolved target for first-application exchange seeds.
+pub fn apply_with_target(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+    expected_stage: Option<StageIdentity>,
+    structural_build: Option<ExistingStructuralBuild>,
+    target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
     let raw = file::read_physical(&mut session)?;
     if let Some(expected) = expected_stage {
@@ -102,7 +113,13 @@ pub fn apply_with_structural_build(
     };
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = if state.is_first_application() {
-        plan_first_file(&source.configuration, &options, &now, structural_build)?
+        plan_first_file(
+            &source.configuration,
+            &options,
+            &now,
+            structural_build,
+            target,
+        )?
     } else {
         let context =
             read_change_context_with_build(&mut session, &source, profile, structural_build)?;
@@ -141,7 +158,7 @@ pub fn read_change_context_with_build(
     source.require_current(session)?;
     // Existing active/pending extension publication is a separate transition.
     initial::require_environment(session, &source.configuration)?;
-    let mut work = crate::portable::registration_work(&source.configuration)?;
+    let mut work = crate::portable::node_transition_required(&source.configuration)?;
     for role in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
         let names = session
             .tables()

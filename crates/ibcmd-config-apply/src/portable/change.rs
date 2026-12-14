@@ -198,6 +198,19 @@ pub(crate) fn registration_work(source: &ConfigurationSnapshot) -> Result<bool> 
     Ok(work)
 }
 
+/// File and PostgreSQL can restage the exact same active generation.
+/// validate_for_publication proves complete row/part identity and an empty
+/// deletion marker. Such a stage changes only headers, so the mere presence
+/// of a Node needs no transition. The held backend must separately refuse
+/// pending rows in either registration relation, even for identical input.
+pub(crate) fn node_transition_required(source: &ConfigurationSnapshot) -> Result<bool> {
+    if !registration_work(source)? {
+        return Ok(false);
+    }
+    let state = source.validate_for_publication()?;
+    Ok(state.active.is_none() || state.active != state.staged)
+}
+
 /// The measured ordinary module transition. Unclassified metadata, asset,
 /// registration, dynamic and removal operations must take separate routes.
 pub fn plan_change(

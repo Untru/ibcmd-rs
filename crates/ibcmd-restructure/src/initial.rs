@@ -142,6 +142,8 @@ pub enum InitialValue {
     FileRowVersion,
     /// SQL Server assigns this token; the publisher binds the actual value.
     SqlServerRowVersion,
+    /// The initial PostgreSQL row version is the renderer's zero integer.
+    PostgresRowVersion,
     /// An instance identity derived from the original publication generation.
     GeneratedBinary16([u8; 16]),
     ZeroReferenceType,
@@ -247,9 +249,10 @@ impl InitialValue {
                 *precision > 0 && *scale <= *precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
-            (Self::FileRowVersion | Self::SqlServerRowVersion, SqlType::Timestamp) => {
-                column.name.eq_ignore_ascii_case("_Version")
-            }
+            (
+                Self::FileRowVersion | Self::SqlServerRowVersion | Self::PostgresRowVersion,
+                SqlType::Timestamp,
+            ) => column.name.eq_ignore_ascii_case("_Version"),
             (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],
             (Self::ZeroReferenceType, SqlType::Binary(4)) => column.name.ends_with("_RTRef"),
             (Self::Boolean(_), SqlType::Boolean) => true,

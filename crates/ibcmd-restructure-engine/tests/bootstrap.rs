@@ -42,6 +42,8 @@ mod defined_types;
 mod document_families;
 #[path = "bootstrap/empty_external_sources.rs"]
 mod empty_external_sources;
+#[path = "bootstrap/exchange.rs"]
+mod exchange;
 #[path = "bootstrap/file_eds.rs"]
 mod file_eds;
 #[path = "bootstrap/filter_criteria.rs"]
@@ -266,6 +268,7 @@ struct SourceAdditions {
     plain_owners: bool,
     explained_tables: bool,
     business_task: Option<business_task::Mode>,
+    exchange: bool,
 }
 
 fn source_with_additions(
@@ -663,6 +666,10 @@ fn source_with_additions(
     }
     if let Some(case) = additions.document_family {
         case.extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.exchange {
+        exchange::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = additions.business_task {

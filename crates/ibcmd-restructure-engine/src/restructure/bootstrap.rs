@@ -269,6 +269,24 @@ pub fn plan_postgres_first(
     plan_with(input, options, NestedExternalSources::Initial, None)
 }
 
+pub use exchange_plan::Seed as ExchangeSeed;
+
+/// First publication with an exact exchange-capable target. The structural
+/// build controls the independent nested external-source contract.
+pub fn plan_with_exchange(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    seed: ExchangeSeed,
+    nested_sources: bool,
+) -> Result<BootstrapPlan> {
+    let scope = if nested_sources {
+        NestedExternalSources::Initial
+    } else {
+        NestedExternalSources::Disabled
+    };
+    plan_with(input, options, scope, Some(seed))
+}
+
 /// First File publication with the measured exchange seed and nested source layouts.
 /// The File executor requires an exact build before entering this planner.
 pub fn plan_file_exchange(
@@ -472,18 +490,13 @@ fn plan_with(
             .iter()
             .any(|(kind, objects)| kind == exchange_plan::KIND && !objects.is_empty())
     {
-        let mut declared = root_facts
-            .children
-            .iter()
-            .filter(|(_, objects)| !objects.is_empty());
         ensure!(
-            declared.clone().count() == 2
-                && declared.all(|(kind, objects)| {
-                    matches!(kind.as_str(), LANGUAGE_KIND | exchange_plan::KIND)
-                        && objects.len() == 1
-                })
+            root_facts
+                .children
+                .iter()
+                .any(|(kind, objects)| kind == LANGUAGE_KIND && objects.len() == 1)
                 && root_facts.compatibility == options.profile.version_and_newest().1,
-            "first SQL Server ExchangePlan requires the measured standalone cohort and compatibility"
+            "first SQL Server ExchangePlan requires a single language and measured compatibility"
         );
     }
     let declared = declared_separation::inspect(&root_facts, &staged)?;
@@ -525,10 +538,6 @@ fn plan_with(
             let row = inflate_complete_row(blob)?;
             let tree = parse_row_strict(&row)?;
             if kind == exchange_plan::KIND {
-                ensure!(
-                    objects.len() == 1,
-                    "only one initial empty ExchangePlan is measured"
-                );
                 let this_node = exchange_plan::validate_wire(&tree)?;
                 ensure!(
                     identities.insert(this_node),
@@ -777,7 +786,7 @@ fn plan_with(
     let mut physical_objects = Vec::new();
     let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
-    let mut exchange_plan = None;
+    let mut exchange_plans = Vec::new();
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut account_charts = Vec::new();
@@ -1005,7 +1014,7 @@ fn plan_with(
                             &uuid,
                         )?,
                     );
-                    exchange_plan = Some(exchange);
+                    exchange_plans.push(exchange);
                     continue;
                 }
                 ENUM_KIND => {
@@ -1282,7 +1291,8 @@ fn plan_with(
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
-            exchange_plan: exchange_plan.as_ref().zip(exchange_seed),
+            exchange_plans: &exchange_plans,
+            exchange_seed,
             scheduled_jobs: &scheduled_jobs,
             publication_identity: wire_uuid(&staged_versions.generation)?,
             constants: &constants,

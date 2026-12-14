@@ -250,13 +250,20 @@ fn plan_portable(
             use crate::mssql_platform_profile::MssqlNativePlatformProfile as Platform;
             let publication = if matches!(
                 options.platform_profile,
-                Platform::Platform8_3_27_2214 | Platform::Platform8_5_1_1529
+                Platform::Platform8_3_27_2214
+                    | Platform::Platform8_3_27_2342
+                    | Platform::Platform8_5_1_1529
+                    | Platform::Platform8_5_1_1150
             ) {
                 portable::plan_first_mssql_exchange(
                     &source,
                     &bootstrap,
                     &now,
                     logical_seed_clock(&now, offset_value)?,
+                    matches!(
+                        options.platform_profile,
+                        Platform::Platform8_3_27_2214 | Platform::Platform8_5_1_1529
+                    ),
                 )?
             } else {
                 portable::plan_first(&source, &bootstrap, &now)?
@@ -492,6 +499,9 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
         InitialValue::Reference(bytes)
         | InitialValue::Binary16(bytes)
         | InitialValue::GeneratedBinary16(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::PostgresRowVersion => {
+            anyhow::bail!("PostgreSQL rowversion in SQL Server seed")
+        }
         InitialValue::FileRowVersion => anyhow::bail!("File rowversion in SQL Server seed"),
         InitialValue::SqlServerRowVersion => {
             anyhow::bail!("SQL Server rowversion must be assigned by the server")
@@ -566,10 +576,14 @@ fn insert_initial_records(
     if let Some(index) = rowversion {
         let column = &group.columns()[index].name;
         identifier(column)?;
-        sql.push_str("DECLARE @initial_rowversion TABLE (token binary(8) NOT NULL);\n");
+        let relation = group.table();
+        writeln!(
+            sql,
+            "DECLARE @initial_rowversion{relation} TABLE (token binary(8) NOT NULL);"
+        )?;
         write!(
             prefix,
-            " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion(token)"
+            " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion{relation}(token)"
         )?;
     }
     prefix.push_str(" VALUES(");
@@ -720,12 +734,14 @@ fn assert_initial_records(
         }
     }
     if group.and_then(server_rowversion_column).is_some() {
-        sql.push_str(
-            "IF (SELECT COUNT_BIG(*) FROM @initial_rowversion)<>1 OR EXISTS(SELECT 1 FROM @initial_rowversion WHERE token=0x0000000000000000) THROW 57304,'missing generated seed rowversion',1;\nDECLARE @expected_seed_version binary(8)=(SELECT token FROM @initial_rowversion);\n",
-        );
+        let relation = &table.name;
         writeln!(
             sql,
-            "EXEC sys.sp_executesql N'{}',N'@seed_version binary(8)',@seed_version=@expected_seed_version;",
+            "IF (SELECT COUNT_BIG(*) FROM @initial_rowversion{relation})<>1 OR EXISTS(SELECT 1 FROM @initial_rowversion{relation} WHERE token=0x0000000000000000) THROW 57304,'missing generated seed rowversion',1;\nDECLARE @expected_seed_version{relation} binary(8)=(SELECT token FROM @initial_rowversion{relation});",
+        )?;
+        writeln!(
+            sql,
+            "EXEC sys.sp_executesql N'{}',N'@seed_version binary(8)',@seed_version=@expected_seed_version{relation};",
             quote_string(&proof)
         )?;
     } else {
@@ -1306,12 +1322,30 @@ mod tests {
             "(_IDRRef,_Marked,_Code,_Description,_SentNo,_ReceivedNo,_PredefinedID,_LastUpdate)"
         ));
         assert!(sql.contains(
-            "OUTPUT CONVERT(binary(8),inserted._Version) INTO @initial_rowversion(token)"
+            "OUTPUT CONVERT(binary(8),inserted._Version) INTO @initial_rowversion_Node53(token)"
         ));
         assert!(sql.contains("CONVERT(datetime2(0),N'4026-12-03T10:30:00',126)"));
         assert_initial_records(&mut sql, table, Some(&group), 2000)?;
         assert!(sql.contains("CONVERT(binary(8),_Version)=@seed_version"));
-        assert!(sql.contains("@seed_version=@expected_seed_version"));
+        assert!(sql.contains("@seed_version=@expected_seed_version_Node53"));
+        let another = empty_exchange_node_entry(54)?;
+        let other = physical_tables(&TableView::new(&another)?)?;
+        let second = InitialTableRows::new(&other[0], vec![row.clone()])?;
+        insert_initial_records(&mut sql, &second, 2000)?;
+        assert_initial_records(&mut sql, &other[0], Some(&second), 2000)?;
+        for table in ["_Node53", "_Node54"] {
+            assert_eq!(
+                sql.matches(&format!("DECLARE @initial_rowversion{table} TABLE"))
+                    .count(),
+                1
+            );
+            assert_eq!(sql.matches(&format!("@expected_seed_version{table} binary(8)=(SELECT token FROM @initial_rowversion{table})")).count(), 1);
+            assert_eq!(
+                sql.matches(&format!("@seed_version=@expected_seed_version{table};"))
+                    .count(),
+                1
+            );
+        }
 
         assert!(InitialTableRows::new(table, vec![row.clone(), row.clone()]).is_err());
         let mut file_row = row;

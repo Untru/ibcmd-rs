@@ -71,7 +71,8 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
-    pub exchange_plan: Option<(&'a exchange_plan::ExchangePlan, exchange_plan::Seed)>,
+    pub exchange_plans: &'a [exchange_plan::ExchangePlan],
+    pub exchange_seed: Option<exchange_plan::Seed>,
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
     pub publication_identity: uuid::Uuid,
     pub constants: &'a [super::constants::Constant],
@@ -109,7 +110,8 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
-        exchange_plan,
+        exchange_plans,
+        exchange_seed,
         scheduled_jobs,
         publication_identity,
         constants,
@@ -215,7 +217,7 @@ pub(super) fn build(
     if created.is_empty()
         && business_task.is_empty()
         && enumerations.is_empty()
-        && exchange_plan.is_none()
+        && exchange_plans.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
@@ -457,6 +459,7 @@ pub(super) fn build(
             count.checked_add(owner.allocation_count()?)
         })
         .context("initial process/task allocation overflow")?;
+    let distributed = exchange_plans.iter().any(|plan| plan.distributed);
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -475,7 +478,8 @@ pub(super) fn build(
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
-        .and_then(|count| count.checked_add(usize::from(exchange_plan.is_some())))
+        .and_then(|count| count.checked_add(exchange_plans.len()))
+        .and_then(|count| count.checked_add(usize::from(distributed)))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
         .and_then(|count| count.checked_add(accumulation_allocations))
@@ -513,7 +517,7 @@ pub(super) fn build(
     nested_external_sources::allocate_in_owner_order(external_graphs, &mut running)?;
     // First application allocates all main tables before each owner's
     // attributes and sections. Incremental creation has a different order.
-    if let Some((exchange, _)) = exchange_plan {
+    for exchange in exchange_plans {
         ensure!(
             common.applying(&exchange.facts.uuid).is_empty(),
             "unmeasured common attribute on initial empty ExchangePlan"
@@ -590,6 +594,9 @@ pub(super) fn build(
     for chart in account_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
+    let registration = distributed
+        .then(|| running.allocate(NIL_UUID, exchange_plan::DISTRIBUTED_REGISTER_KIND))
+        .transpose()?;
     for item in constants {
         running.allocate(&item.uuid, CONSTANT_TABLE_KIND)?;
         running.allocate(&item.uuid, CONSTANT_VALUE_KIND)?;
@@ -640,15 +647,14 @@ pub(super) fn build(
     for owner in business_task {
         owner.append_names(&running.names_after, &mut table_names)?;
     }
-    let exchange_number = exchange_plan
-        .map(|(exchange, _)| {
-            running
-                .names_after
-                .number_of(&exchange.facts.uuid, exchange_plan::TABLE_KIND)
-                .context("initial ExchangePlan has no Node number")
-        })
-        .transpose()?;
-    if let Some(((exchange, _), table_number)) = exchange_plan.zip(exchange_number) {
+    let node_number = |exchange: &exchange_plan::ExchangePlan| {
+        running
+            .names_after
+            .number_of(&exchange.facts.uuid, exchange_plan::TABLE_KIND)
+            .context("initial ExchangePlan has no Node number")
+    };
+    for exchange in exchange_plans {
+        let table_number = node_number(exchange)?;
         let facts = &exchange.facts;
         table_names.entries.push(
             NewTable {
@@ -790,6 +796,21 @@ pub(super) fn build(
         )?;
     }
     let mut initial_rows = Vec::new();
+    for exchange in exchange_plans {
+        let seed = exchange_seed.context("initial ExchangePlan requires a backend clock")?;
+        let generated =
+            exchange.initial_node(node_number(exchange)?, publication_identity, seed)?;
+        schema.append_initial(generated.schema_entry)?;
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
+    }
+    if let Some(number) = registration {
+        let entry = ibcmd_restructure::schema::configuration_change_entry(number)?;
+        tables.extend(ibcmd_restructure::schema::physical_tables(
+            &ibcmd_restructure::schema::TableView::new(&entry)?,
+        )?);
+        schema.append_initial(entry)?;
+    }
     for enumeration in enumerations {
         let number = running
             .names_after
@@ -801,12 +822,6 @@ pub(super) fn build(
             .map(|value| Ok(*super::wire_uuid(&value.uuid)?.as_bytes()))
             .collect::<Result<Vec<_>>>()?;
         let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
-        schema.insert_rebuilt(generated.schema_entry);
-        tables.push(generated.records.definition().clone());
-        initial_rows.push(generated.records);
-    }
-    if let Some(((exchange, seed), number)) = exchange_plan.zip(exchange_number) {
-        let generated = exchange.initial_node(number, publication_identity, seed)?;
         schema.insert_rebuilt(generated.schema_entry);
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
@@ -923,9 +938,9 @@ pub(super) fn build(
     for owner in business_task {
         xdto.push(owner.xdto(business_task, &refs, &context.common)?);
     }
-    let mut exchange_section = None;
-    let mut exchange_help = None;
-    if let Some((exchange, _)) = exchange_plan {
+    let mut exchange_types = BTreeMap::new();
+    let mut exchange_help = Vec::new();
+    for exchange in exchange_plans {
         let facts = &exchange.facts;
         let types = reference_type_slots(facts)?;
         sets.add_object(
@@ -935,16 +950,8 @@ pub(super) fn build(
                 .map(|slot| (slot.index, slot.type_id.clone()))
                 .collect::<Vec<_>>(),
         )?;
-        exchange_section = Some(Section {
-            class: class_of_kind(exchange_plan::KIND)
-                .context("missing ExchangePlan class")?
-                .to_owned(),
-            entries: vec![Entry {
-                object: facts.uuid.clone(),
-                types,
-            }],
-        });
-        exchange_help = Some(HelpProps::exchange_plan_entry(facts)?);
+        exchange_types.insert(facts.uuid.as_str(), types);
+        exchange_help.push(HelpProps::exchange_plan_entry(facts)?);
         for property in [
             "ListPresentation",
             "ExtendedListPresentation",
@@ -1282,7 +1289,25 @@ pub(super) fn build(
     help.entries.extend(exchange_help);
     help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
-    sections.extend(exchange_section);
+    if !exchange_plans.is_empty() {
+        let order = iteration_order(exchange_plans.iter().map(|plan| plan.facts.uuid.as_str()))?;
+        sections.push(Section {
+            class: class_of_kind(exchange_plan::KIND)
+                .context("missing ExchangePlan class")?
+                .to_owned(),
+            entries: order
+                .into_iter()
+                .map(|id| {
+                    Ok(Entry {
+                        object: id.to_owned(),
+                        types: exchange_types
+                            .remove(id)
+                            .context("missing exchange type slots")?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        });
+    }
     if !filters.is_empty() {
         super::filter_criteria::append(
             filters,
