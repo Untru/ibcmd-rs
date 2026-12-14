@@ -700,3 +700,20 @@ SHALL contribute no DefinedType pattern or physical table.
 
 - **WHEN** a manager type or value identity aliases any other metadata identity
 - **THEN** application SHALL fail before publication.
+
+### Requirement: Initial integration and bot relations
+
+The planner SHALL allocate the three empty relations for every channel-free
+IntegrationService with an empty address and one empty incoming queue per
+Bot, independently of its predefined flag.
+
+#### Scenario: Several service owners
+
+- **WHEN** the initial root contains several integrations and bots
+- **THEN** the owner-specific integration triplets SHALL precede the bot queues in DBNames and DBSchema and each integration SHALL have one manager slot.
+- **AND** the plan SHALL create no messages or bot instances.
+
+#### Scenario: An integration would require an unverified side effect
+
+- **WHEN** a descriptor declares channels, an external address or an auxiliary body
+- **THEN** initial application SHALL refuse before publishing anything.

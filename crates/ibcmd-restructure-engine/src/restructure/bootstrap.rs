@@ -36,6 +36,7 @@ mod resources;
 mod roles;
 mod scheduled_jobs;
 mod seeds;
+mod service_tables;
 mod subscriptions;
 mod subsystems;
 mod type_dependencies;

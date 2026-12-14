@@ -147,6 +147,7 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let service_tables = super::service_tables::Tables::collect(&all)?;
     let plain_help = super::nonpersistent::help(plain_owners)?;
     let form_help = common_forms
         .iter()
@@ -221,6 +222,7 @@ pub(super) fn build(
         );
         let other_allocations = !generated_owners.is_empty() || has_external_parameters;
         if has_external_parameters
+            || service_tables.count() != 0
             || generated_owners
                 .iter()
                 .any(generated_types::Generated::reserves_constants)
@@ -232,6 +234,7 @@ pub(super) fn build(
                 .context("DBNames counter exhausted")?;
             next.checked_add(1 + u64::from(has_external_parameters))
                 .and_then(|end| end.checked_add(u64::try_from(external_allocations).ok()?))
+                .and_then(|end| end.checked_add(u64::try_from(service_tables.count()).ok()?))
                 .and_then(|end| end.checked_add(u64::try_from(scheduled_jobs.len()).ok()?))
                 .filter(|end| *end <= i64::MAX as u64)
                 .context("initial DBNames counter overflow")?;
@@ -243,6 +246,7 @@ pub(super) fn build(
             if has_external_parameters {
                 external_sources::allocate_parameters(&mut running)?;
             }
+            service_tables.allocate(&mut running)?;
             for job in scheduled_jobs {
                 running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
             }
@@ -305,6 +309,7 @@ pub(super) fn build(
         if has_external_parameters {
             external_sources::append_parameters(&names, &mut schema, &mut tables)?;
         }
+        service_tables.append(&names, &mut schema, &mut tables)?;
         let mut initial_rows = Vec::new();
         super::scheduled_jobs::append_tables(
             scheduled_jobs,
@@ -449,6 +454,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(external_allocations))
+        .and_then(|count| count.checked_add(service_tables.count()))
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
@@ -534,6 +540,7 @@ pub(super) fn build(
     for journal in journals {
         journal.allocate(&mut running)?;
     }
+    service_tables.allocate(&mut running)?;
     for chart in calculation_charts {
         allocate_shared_fields(&chart.facts.uuid, &mut running, &common)?;
         chart.allocate_displacement(&mut running)?;
@@ -709,6 +716,7 @@ pub(super) fn build(
     if pending_external_parameters {
         external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
+    service_tables.append(&running.names_after, &mut schema, &mut tables)?;
     for chart in account_charts {
         chart.append_tables(
             &running.names_after,

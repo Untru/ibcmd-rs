@@ -924,6 +924,56 @@ fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&st
 
 pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::external_data_source_children as external_data_source_child_layout;
+pub use ibcmd_schema::service_relations;
+
+/// Empty numbered system relation for a declared integration service or bot.
+pub fn service_relation_entry(layout: &service_relations::Relation, number: u64) -> Result<Brace> {
+    ensure!(
+        number > 0 && number <= i64::MAX as u64,
+        "service DBNames number outside native range"
+    );
+    let fields = layout
+        .fields
+        .iter()
+        .map(|(name, tag, length, precision, nullable)| {
+            FieldEntry::new(
+                name,
+                *nullable,
+                vec![TypeEntry::new(tag, *length, *precision, "", 0)],
+            )
+            .to_brace()
+        });
+    let indexes = layout
+        .indexes
+        .iter()
+        .map(|(name, unique, clustered, fields)| {
+            declared_index_brace(name, *unique, *clustered, fields)
+        });
+    Ok(brace_list![
+        Brace::str(format!("{}{number}", layout.kind)),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(layout.fields.len()))
+                .chain(fields)
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        Brace::List(
+            std::iter::once(Brace::atom(layout.indexes.len()))
+                .chain(indexes)
+                .collect()
+        ),
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
 
 /// Native empty global relation. No existing connection state is interpreted.
 pub fn external_data_source_parameters_entry(number: u64) -> Result<Brace> {

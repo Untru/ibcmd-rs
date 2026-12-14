@@ -106,6 +106,135 @@ fn cache(plan: &BootstrapPlan, key: &str) -> Vec<u8> {
 }
 
 #[test]
+fn initial_bot_queues_and_integration_relations_match_both_profiles() {
+    use ibcmd_restructure_engine::restructure::caches::type_index::TypeIndex;
+    const INTEGRATION: Service = Service {
+        kind: "IntegrationService",
+        properties: "<ExternalIntegrationServiceAddress/>",
+    };
+    const COHORT: &[Service] = &[
+        Service {
+            kind: "Bot",
+            properties: "<Predefined>true</Predefined><Picture/>",
+        },
+        Service {
+            kind: "Bot",
+            properties: "<Predefined>false</Predefined><Picture/>",
+        },
+        INTEGRATION,
+        INTEGRATION,
+        INTEGRATION,
+    ];
+    // Normalized records from the dual-profile controls in #821.
+    let layouts = [
+        (
+            "IntegServiceSettings",
+            r#"{"@NAME@","N",@NUMBER@,"",{2,{"Active",0,{1,{"L",0,0,"",0}},"",0},{"Content",1,{1,{"B",2147483648,0,"",0}},"",0}},{0},{0},1,"S",{0},{0},"",0,0}"#,
+        ),
+        (
+            "IntegServiceMsgBody",
+            r#"{"@NAME@","N",@NUMBER@,"",{4,{"MessageBodyId",0,{1,{"B",16,0,"",0}},"",0},{"MessageBodyPartPosition",0,{1,{"N",10,0,"",0}},"",0},{"MessageBodyPart",0,{1,{"B",2147483648,0,"",0}},"",0},{"ExpirationDate",0,{1,{"T",0,0,"",0}},"",0}},{0},{2,{"MessageBodyIdMessageBodyPartPosition",1,{2,"MessageBodyId","MessageBodyPartPosition"},1,0,0,{0},0,0},{"ExpirationDate",0,{1,"ExpirationDate"},0,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}"#,
+        ),
+        (
+            "IntegServiceExtMsgBody",
+            r#"{"@NAME@","N",@NUMBER@,"",{2,{"MessageBodyKey",0,{1,{"S",2147484160,0,"",0}},"",0},{"ExpirationDate",0,{1,{"T",0,0,"",0}},"",0}},{0},{2,{"MessageBodyKey",1,{1,"MessageBodyKey"},1,0,0,{0},0,0},{"ExpirationDate",0,{1,"ExpirationDate"},0,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}"#,
+        ),
+    ];
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for services in [&COHORT[..2], &COHORT[2..3], COHORT] {
+            let input = source(profile, services);
+            let plan = plan(&input, &opts).unwrap();
+            let managers = TypeIndex::parse(&cache(&plan, rows::TYPE_INDEX)).unwrap();
+            let mut table_names = Vec::new();
+            let owners = |kind| {
+                if services.iter().any(|s| s.kind == kind) {
+                    descriptor_names(&input, kind)
+                } else {
+                    Vec::new()
+                }
+            };
+            for owner in owners("IntegrationService") {
+                let entry = managers
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries)
+                    .find(|e| e.object == owner)
+                    .unwrap();
+                assert_eq!(entry.types.len(), 1);
+                assert_eq!(entry.types[0].index, 0);
+                for (kind, layout) in layouts {
+                    let number = plan.names.number_of(&owner, kind).unwrap();
+                    let name = format!("{kind}{number}");
+                    let expected = layout
+                        .replace("@NAME@", &name)
+                        .replace("@NUMBER@", &number.to_string());
+                    assert_eq!(
+                        plan.schema.tables()[plan.schema.position(&name).unwrap()],
+                        ibcmd_restructure::brace::parse_row_strict(expected.as_bytes()).unwrap()
+                    );
+                    table_names.push((number, name));
+                }
+            }
+            for owner in owners("Bot") {
+                let number = plan.names.number_of(&owner, "EcsBotInQueue").unwrap();
+                let name = format!("EcsBotInQueue{number}");
+                let queue = plan
+                    .created_tables
+                    .iter()
+                    .find(|t| t.name == format!("_{name}"))
+                    .unwrap();
+                assert_eq!(
+                    queue
+                        .columns
+                        .iter()
+                        .map(|c| c.name.to_ascii_lowercase())
+                        .collect::<Vec<_>>(),
+                    [
+                        "_messageid",
+                        "_position",
+                        "_recipientcode",
+                        "_expirationdate",
+                        "_processed",
+                        "_messageheader",
+                        "_messagebody"
+                    ]
+                );
+                assert_eq!(queue.indexes.len(), 2);
+                assert!(queue.indexes.iter().all(|i| i.unique));
+                table_names.push((number, name));
+            }
+            assert_eq!(plan.created_tables.len(), table_names.len());
+            assert!(plan.initial_rows.is_empty());
+            assert!(
+                table_names
+                    .windows(2)
+                    .all(|pair| pair[0].0 + 1 == pair[1].0)
+            );
+            for (actual, (_, name)) in plan.created_tables.iter().zip(table_names) {
+                assert_eq!(actual.name, format!("_{name}"));
+            }
+        }
+        let unresolved = source(
+            profile,
+            &[Service {
+                kind: "IntegrationService",
+                properties: "<ExternalIntegrationServiceAddress>urn:external</ExternalIntegrationServiceAddress>",
+            }],
+        );
+        let failure = plan(&unresolved, &opts).expect_err("accepted unverified service address");
+        assert!(
+            format!("{failure:#}").contains("external address"),
+            "{failure:#}"
+        );
+    }
+}
+
+#[test]
 fn service_managers_publish_only_the_declared_type_slot() {
     use ibcmd_restructure_engine::restructure::caches::type_index::TypeIndex;
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {

@@ -26,6 +26,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
+    schema::service_relations,
     service_cache::{
         COMMON_FORM_KIND, CONSTANT_KIND, DOCUMENT_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
         LANGUAGE_KIND, StaticRegistryKind,
@@ -55,6 +56,7 @@ pub(super) fn admitted(kind: &str) -> bool {
     StaticRegistryKind::from_kind(kind).is_some()
         || kind == RoleLayout::KIND
         || kind == super::subscriptions::KIND
+        || kind == service_relations::BOT_KIND
         || Generated::admitted(kind)
         || matches!(
             kind,
@@ -397,6 +399,12 @@ pub(super) fn verify(
                         .child_text("ConditionalSeparation")
                         .is_some_and(str::is_empty)),
                     "initial common attribute conditional owner use is not implemented"
+                );
+            }
+            if kind == service_relations::INTEGRATION_SERVICE_KIND {
+                ensure!(
+                    properties.child_text(service_relations::ADDRESS) == Some(""),
+                    "initial IntegrationService has an unverified external address"
                 );
             }
             let family = StaticRegistryKind::from_kind(kind);

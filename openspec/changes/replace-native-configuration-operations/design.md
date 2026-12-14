@@ -284,3 +284,9 @@ place WSReference and SettingsStorage before DefinedType in TypeIndex.
 Only definitions participate in type dependencies. A standalone settings
 storage reserves the global constants name while a WS reference leaves
 the counter unchanged.
+
+The [integration triplets](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-multi-services-register-presentations-shared-20261203.md)
+and [bot queues](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-bot-queues-20261203.md)
+follow root order within each family. Both use the same numbered system
+relation layout. The table phase follows catalog and document members.
+The manager index uses the independent hash iteration order.

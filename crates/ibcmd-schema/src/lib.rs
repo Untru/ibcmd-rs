@@ -27,6 +27,7 @@ pub mod form_source_defaults;
 pub mod graphical_scheme;
 pub mod interface;
 pub mod role_rights;
+pub mod service_relations;
 pub mod spreadsheet_value_list;
 pub mod subsystem_service_cache;
 

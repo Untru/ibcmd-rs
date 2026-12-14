@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{export::ObjectNames, types::builtin_type_qname};
 use ibcmd_restructure::{
     brace::Brace,
+    schema::service_relations::INTEGRATION_SERVICE_KIND,
     service_cache::{
         ALL_REFERENCE_TYPE_SET, DEFINED_TYPE_KIND, MANAGER_CATEGORY, SETTINGS_STORAGE_KIND,
         TYPE_SET_ORDER, WS_REFERENCE_KIND,
@@ -24,7 +25,12 @@ use crate::restructure::{
 };
 
 // The measured insertion order precedes the final TypeIndex hash traversal.
-const ORDER: &[&str] = &[WS_REFERENCE_KIND, SETTINGS_STORAGE_KIND, DEFINED_TYPE_KIND];
+const ORDER: &[&str] = &[
+    INTEGRATION_SERVICE_KIND,
+    WS_REFERENCE_KIND,
+    SETTINGS_STORAGE_KIND,
+    DEFINED_TYPE_KIND,
+];
 
 pub(super) struct Generated {
     kind: &'static str,
