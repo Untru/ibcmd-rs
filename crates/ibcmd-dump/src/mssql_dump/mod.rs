@@ -3432,6 +3432,7 @@ fn dump_table_rows_with_options_mode(
         build_moxel_generated_type_index(&type_index, &type_index_collisions);
     let MetadataObjectReferenceIndexes {
         references: object_refs,
+        reused_references,
         resolutions: _object_ref_resolutions,
     } = if extract_metadata_xml || needs_source_layout_refs {
         let mut indexes = build_metadata_object_reference_indexes_from_texts(metadata_texts);
@@ -3734,8 +3735,9 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let form_object_ref_index =
-        FormObjectRefIndex::new(&form_object_refs).with_inherited_tables(inherited_tables);
+    let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs)
+        .with_inherited_tables(inherited_tables)
+        .with_reused_references(reused_references);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
     extend_metadata_owner_value_references(
@@ -4930,6 +4932,7 @@ fn dump_table_rows_streamed(
     let detail_started = PartClock::start();
     let MetadataObjectReferenceIndexes {
         references: object_refs,
+        reused_references,
         resolutions: _object_ref_resolutions,
     } = if (extract_metadata_xml || needs_source_layout_refs)
         && (source_reference_needs.object_refs || build_selected_local_refs)
@@ -5477,8 +5480,9 @@ fn dump_table_rows_streamed(
     } else {
         BTreeSet::new()
     };
-    let form_object_ref_index =
-        FormObjectRefIndex::new(&form_object_refs).with_inherited_tables(inherited_tables);
+    let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs)
+        .with_inherited_tables(inherited_tables)
+        .with_reused_references(reused_references);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
     extend_metadata_owner_value_references(
@@ -10099,6 +10103,7 @@ enum MetadataObjectReferenceResolution {
 #[derive(Default)]
 struct MetadataObjectReferenceIndexes {
     references: BTreeMap<String, String>,
+    reused_references: BTreeMap<String, BTreeSet<String>>,
     resolutions: BTreeMap<String, MetadataObjectReferenceResolution>,
 }
 
@@ -10112,7 +10117,18 @@ impl MetadataObjectReferenceIndexes {
                 ));
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.insert(MetadataObjectReferenceResolution::Ambiguous);
+                // The ordinary lookup keeps its insertion precedence. A form
+                // can disambiguate a repeated child UUID by its owner.
+                let paths = self
+                    .reused_references
+                    .entry(entry.key().clone())
+                    .or_default();
+                if let MetadataObjectReferenceResolution::Unique(first) =
+                    entry.insert(MetadataObjectReferenceResolution::Ambiguous)
+                {
+                    paths.insert(first);
+                }
+                paths.insert(reference.to_owned());
             }
         }
     }

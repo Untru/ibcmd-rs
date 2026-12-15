@@ -30,6 +30,36 @@ use coverage_compare::{
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
 #[test]
+fn saved_fields_round_trip_with_shared_attribute_uuids() {
+    let temp = TempDirectory::new();
+    let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args([
+            "-B",
+            "-X",
+            "utf8",
+            "tools/coverage/reproduce_reports.py",
+            env!("CARGO_BIN_EXE_ibcmd-rs"),
+            "--form-owners",
+        ])
+        .env("TMPDIR", &temp.0)
+        .env("TMP", &temp.0)
+        .env("TEMP", &temp.0)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(stdout.lines().last().unwrap()).unwrap(),
+        serde_json::json!({"summary": {"ok": 24}})
+    );
+}
+
+#[test]
 fn stored_role_right_order_matches_complete_native_rights() {
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 

@@ -10,11 +10,16 @@
 //! before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+pub(crate) type ReusedReferences = BTreeMap<String, BTreeSet<String>>;
 
 pub struct FormObjectRefIndex<'a> {
     source: &'a BTreeMap<String, String>,
     /// Adopted tables whose base fields were loaded from the main configuration.
     pub(crate) inherited_tables: BTreeSet<String>,
+    /// Qualified paths for UUIDs observed more than once in the metadata.
+    pub(crate) reused_references: Arc<ReusedReferences>,
     references: HashSet<&'a str>,
     /// `<owner>.<kind>.<name>` references, `kind` and `name` without a dot,
     /// by owner, in the map's key order: `(kind, name, reference)`.
@@ -50,6 +55,7 @@ impl<'a> FormObjectRefIndex<'a> {
         Self {
             source,
             inherited_tables: BTreeSet::new(),
+            reused_references: Arc::default(),
             references,
             children,
             common_attributes,
@@ -58,6 +64,11 @@ impl<'a> FormObjectRefIndex<'a> {
 
     pub fn with_inherited_tables(mut self, tables: BTreeSet<String>) -> Self {
         self.inherited_tables = tables;
+        self
+    }
+
+    pub fn with_reused_references(mut self, paths: BTreeMap<String, BTreeSet<String>>) -> Self {
+        self.reused_references = Arc::new(paths);
         self
     }
 

@@ -688,6 +688,10 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.trace_sink,
     );
     child_item_indexes.owner_scoped_bindings.extension_export = context.extension_export.is_some();
+    if let Some(index) = FormObjectRefIndex::of(context.object_ref_index, context.object_refs) {
+        child_item_indexes.owner_scoped_bindings.reused_references =
+            Some(Arc::clone(&index.reused_references));
+    }
     child_item_indexes.owner_scoped_bindings.adopted_snapshot =
         adoption.is_some() && context.extension_export.is_some();
     child_item_indexes
@@ -855,6 +859,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         &attribute_save_field_bindings,
         &child_item_indexes.data_path_by_binding_key,
         context.object_refs,
+        context.object_ref_index,
     );
     let mut child_items = extract_form_child_items(
         &form_fields,
@@ -5467,7 +5472,9 @@ pub(super) fn apply_form_attribute_save_field_bindings(
     save_field_bindings: &BTreeMap<String, Vec<FormAttributeSaveFieldBinding>>,
     data_path_by_binding_key: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
+    object_ref_index: Option<&FormObjectRefIndex<'_>>,
 ) {
+    let index = FormObjectRefIndex::of(object_ref_index, object_refs);
     for attribute in attributes {
         let metadata_owner = form_attribute_metadata_owner(attribute);
         let mut seen = attribute
@@ -5477,32 +5484,35 @@ pub(super) fn apply_form_attribute_save_field_bindings(
             .collect::<BTreeSet<_>>();
         if let Some(bindings) = save_field_bindings.get(&attribute.name) {
             for binding in bindings {
+                // A child UUID may occur under several metadata owners. A
+                // binding key alone can then point at an unrelated editor.
+                let id = binding.metadata_uuid.as_deref();
+                let reused = id
+                    .and_then(|id| index?.reused_references.get(id))
+                    .filter(|paths| paths.len() > 1);
+                let resolve = |reference: &String| {
+                    resolve_form_attribute_save_metadata_path(&metadata_owner, reference)
+                };
+                let base = if let Some(paths) = reused {
+                    unique_form_member_reference(paths, |owner| {
+                        form_attribute_matches_metadata_owner(&metadata_owner, owner)
+                    })
+                    .and_then(resolve)
+                } else {
+                    id.and_then(|id| object_refs.get(id)).and_then(resolve)
+                };
                 let data_path = if binding.members.is_empty() {
-                    // Two form attributes can expose the same metadata UUID.
-                    // Save belongs to this attribute, even when the only
-                    // editor for that UUID belongs to the other one.
-                    binding
-                        .metadata_uuid
-                        .as_deref()
-                        .and_then(|id| {
-                            resolve_form_attribute_save_metadata_path(
-                                &metadata_owner,
-                                id,
-                                object_refs,
-                            )
-                        })
-                        .or_else(|| data_path_by_binding_key.get(&binding.key).cloned())
+                    if reused.is_some() {
+                        base
+                    } else {
+                        base.or_else(|| data_path_by_binding_key.get(&binding.key).cloned())
+                    }
                 } else {
                     // A walk that spells members past the one it binds names a
                     // settings composer and walks it with the same member
                     // table an item's bound slot is walked with. The binding
                     // key covers only the first component, so it answers a
                     // shorter path than the entry states and is not asked.
-                    let base = resolve_form_attribute_save_metadata_path(
-                        &metadata_owner,
-                        binding.metadata_uuid.as_deref().unwrap_or_default(),
-                        object_refs,
-                    );
                     base.zip(form_settings_composer_member_walk(&binding.members))
                         .map(|(base, tail)| format!("{base}{tail}"))
                 };
@@ -5553,12 +5563,20 @@ pub(super) fn apply_form_attribute_save_field_bindings(
     }
 }
 
+fn unique_form_member_reference(
+    paths: &BTreeSet<String>,
+    matches_owner: impl Fn(&str) -> bool,
+) -> Option<&String> {
+    let mut candidates = paths.iter().filter(|reference| {
+        form_metadata_data_path_route(reference).is_some_and(|(owner, _)| matches_owner(&owner))
+    });
+    candidates.next().filter(|_| candidates.next().is_none())
+}
+
 fn resolve_form_attribute_save_metadata_path(
     attribute: &FormAttributeMetadataOwner,
-    metadata_uuid: &str,
-    object_refs: &BTreeMap<String, String>,
+    reference: &str,
 ) -> Option<String> {
-    let reference = object_refs.get(metadata_uuid)?;
     let (owner_base, relative_path) = form_metadata_data_path_route(reference)?;
     form_attribute_matches_metadata_owner(attribute, &owner_base)
         .then(|| format!("{}.{}", attribute.name, relative_path))
@@ -11886,6 +11904,7 @@ struct FormAttributeColumnKey {
 
 #[derive(Default)]
 pub(super) struct FormOwnerScopedBindingIndexes {
+    reused_references: Option<Arc<crate::form_ref_index::ReusedReferences>>,
     attribute_columns: BTreeMap<FormAttributeColumnKey, Option<String>>,
     /// Attribute ids whose declared type is exactly the built-in value list.
     /// Column id `0` is only a real column name (`Value`) for those; for every
@@ -26903,7 +26922,21 @@ fn walk_form_bound_chain_members(
                 let marker = marker.trim();
                 marker.parse::<i64>().ok()?;
                 let uuid = parse_non_zero_uuid(uuid.trim())?;
-                let reference = object_refs.get(&uuid)?;
+                // Only the first member belongs to the root type. A later
+                // segment can refer to a column or another object's field.
+                let reference = if index == 0
+                    && let Some(paths) = owner_scoped_bindings
+                        .reused_references
+                        .as_ref()
+                        .and_then(|refs| refs.get(&uuid))
+                        .filter(|paths| paths.len() > 1)
+                    && let Some(base) =
+                        root_type.and_then(form_metadata_owner_base_from_type_reference)
+                {
+                    unique_form_member_reference(paths, |owner| owner == base)?
+                } else {
+                    object_refs.get(&uuid)?
+                };
                 let Some((_, relative_path)) = form_metadata_data_path_route(reference) else {
                     let member = form_common_attribute_member(reference)?;
                     for target in [&mut path, &mut key] {

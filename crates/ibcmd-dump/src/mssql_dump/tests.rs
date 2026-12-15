@@ -19499,6 +19499,22 @@ fn filter_criterion_object_reference_ledger_marks_every_reinsertion_ambiguous() 
 }
 
 #[test]
+fn form_references_retain_all_owners_without_changing_uuid_lookup() {
+    let uuid = "f7c0d611-b5bb-47e8-a611-1e62faf50ee3";
+    let mut index = MetadataObjectReferenceIndexes::default();
+    let first = "DataProcessor.First.Attribute.Begin";
+    let second = "DataProcessor.Second.Attribute.End";
+    index.insert(uuid.into(), first.into());
+    index.or_insert(uuid.into(), second.into());
+    index.or_insert(uuid.to_ascii_uppercase(), first.into());
+    assert_eq!(index.references[uuid], first);
+    assert_eq!(
+        index.reused_references[uuid],
+        BTreeSet::from([first.into(), second.into()])
+    );
+}
+
+#[test]
 fn selected_export_skips_broad_indexes_only_for_self_contained_metadata() {
     let self_contained = vec![MetadataTextRow {
         file_name: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),

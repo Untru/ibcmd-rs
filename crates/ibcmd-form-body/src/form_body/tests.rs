@@ -3097,6 +3097,7 @@ fn resolves_form_attribute_save_field_bindings_for_main_attribute() {
         &save_field_bindings,
         &data_path_by_binding_key,
         &BTreeMap::new(),
+        None,
     );
 
     let object_attribute = attributes
@@ -3167,6 +3168,7 @@ fn unnameable_form_attribute_saved_field_is_written_physically() {
         &save_field_bindings,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     );
 
     assert_eq!(
@@ -19775,8 +19777,47 @@ fn saved_field_uses_the_attribute_that_owns_the_save_list() {
         &BTreeMap::from([("Main".into(), vec![binding.clone()])]),
         &BTreeMap::from([(binding.key, "Other.Period".into())]),
         &BTreeMap::from([(id.into(), "DataProcessor.Test.Attribute.Period".into())]),
+        None,
     );
     assert_eq!(attrs[0].save_fields, ["Main.Period"]);
+}
+
+#[test]
+fn saved_field_requires_one_matching_owner_for_a_reused_child_uuid() {
+    let id = "e7000000-0022-4000-8000-000000000100";
+    let first = "DataProcessor.First.Attribute.Begin";
+    let second = "DataProcessor.Second.Attribute.End";
+    let refs = BTreeMap::from([(id.into(), first.into())]);
+    let binding = FormAttributeSaveFieldBinding {
+        key: format!("0|{id}"),
+        metadata_uuid: Some(id.into()),
+        members: Vec::new(),
+        physical_members: Some(format!("0:{id}")),
+    };
+    let editors = BTreeMap::from([(binding.key.clone(), "Main.Editor".into())]);
+    let bindings = BTreeMap::from([("Main".into(), vec![binding])]);
+    for (other, expected) in [
+        (first, "Main.End".to_owned()),
+        ("DataProcessor.Second.Attribute.Begin", format!("1/0:{id}")),
+    ] {
+        let index = FormObjectRefIndex::new(&refs).with_reused_references(BTreeMap::from([(
+            id.into(),
+            BTreeSet::from([first.into(), second.into(), other.into()]),
+        )]));
+        let mut attrs = [data_path_typed_form_attribute(
+            "1",
+            "Main",
+            "cfg:DataProcessorObject.Second",
+        )];
+        apply_form_attribute_save_field_bindings(
+            &mut attrs,
+            &bindings,
+            &editors,
+            &refs,
+            Some(&index),
+        );
+        assert_eq!(attrs[0].save_fields, [expected]);
+    }
 }
 
 #[test]

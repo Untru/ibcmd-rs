@@ -202,7 +202,7 @@ def check_bindings(check, cases, platform):
 
 def check_form_owners(check, build, platform):
     cases = list(trials.form_owner_cases(build))
-    expected = {f"1147-{mode}-{owner}" for mode in ("distinct", "shared")
+    expected = {f"1147-{mode}-{owner}" for mode in ("distinct", "shared", "shared-renamed")
                 for owner in ("CovTemplate", "CovExplanation_Cov")}
     if len(cases) != len(expected) or {label for label, _ in cases} != expected:
         raise RuntimeError("incomplete form owner controls")
