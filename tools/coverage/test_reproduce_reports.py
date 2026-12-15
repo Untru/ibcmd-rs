@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import reproduce_reports as probes
 
@@ -84,6 +84,31 @@ class ReportOutcomes(unittest.TestCase):
         self.assertEqual(self.classify("1117-save", combined, command=probes.BOOT), "unexpected")
         self.assertEqual(self.classify("1117-save", cause.replace("Period", "Other"), command=probes.BOOT),
                          "unexpected")
+
+    def test_rebuild_uses_export_but_checks_against_original_form(self):
+        form = probes.trials.FORM
+        source = {form: b"original"}
+        exported = {form: b"first export"}
+        calls = []
+
+        def check(label, command, payload, **options):
+            calls.append((payload, options.get("expected_form")))
+            return [b"first.cf", exported, b"second.cf", exported][len(calls) - 1]
+
+        probes.check_bindings(check, [("example", source)], "8.3.27", repeat=True)
+        self.assertEqual(calls, [(source, None), (b"first.cf", b"original"),
+                                 (exported, None), (b"second.cf", b"original")])
+
+    def test_failed_export_is_not_reused_as_an_input(self):
+        source = {probes.trials.FORM: b"original"}
+        check = Mock(side_effect=[b"first.cf", None])
+        probes.check_bindings(check, [("example", source)], "8.5.1", repeat=True)
+        self.assertEqual(check.call_count, 2)
+
+    def test_fresh_suite_requires_all_controls_on_each_profile(self):
+        with patch.object(probes.trials, "fresh_form_cases", return_value=()):
+            with self.assertRaisesRegex(RuntimeError, "incomplete fresh form"):
+                probes.check_fresh_forms(self.fail)
 
     def test_owner_suite_requires_both_owners_and_both_id_cases(self):
         with patch.object(probes.trials, "form_owner_cases", return_value=()):
