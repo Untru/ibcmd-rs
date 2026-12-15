@@ -73,6 +73,7 @@ impl Dependencies {
         registers: &[InformationRegister],
         accumulations: &[AccumulationRegister],
         plain_owners: &[super::nonpersistent::Owner],
+        business_task: &[super::business_task::Owner],
     ) -> Result<Self> {
         let mut uses = Vec::<(String, Vec<String>)>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
@@ -150,6 +151,11 @@ impl Dependencies {
             add_members(&item.uuid, &item.members)?;
         }
         for owner in plain_owners {
+            if let Some(members) = &owner.members {
+                add_members(&owner.facts.uuid, members)?;
+            }
+        }
+        for owner in business_task {
             if let Some(members) = &owner.members {
                 add_members(&owner.facts.uuid, members)?;
             }

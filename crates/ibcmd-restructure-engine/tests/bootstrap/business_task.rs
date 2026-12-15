@@ -17,9 +17,41 @@ use std::path::Path;
 pub(super) enum Mode {
     Plain,
     Singleton,
+    Section { choice: bool },
     Routes,
     Multiline,
     Full,
+}
+
+const ROWS: u128 = 0xa100_0000_0000_4000_8000_0000_0000_1201;
+const FLAG: &str = "b1000000-0000-4000-8000-000000001201";
+const TEST_VALUE: &str = "b1000000-0000-4000-8000-000000001202";
+
+fn section_id(offset: u128) -> String {
+    Uuid::from_u128(ROWS + offset).to_string()
+}
+
+// The two 1112-choice inputs in report_trials.bootstrap_cases() differ
+// only in the enumeration dependency and the choice parameter on Rows.Flag.
+fn process_section(owner: &str, choice: bool) -> String {
+    let mut section = owner_members::section_xml("Documents", owner, ROWS, 5, false)
+        .replace("DocumentTabularSection", "BusinessProcessTabularSection")
+        .replace(&section_id(5), FLAG)
+        .replace("<Name>LineText</Name>", "<Name>Flag</Name>");
+    let start = section.find("<Type>").unwrap();
+    let end = section.find("</Type>").unwrap() + "</Type>".len();
+    section.replace_range(start..end, "<Type><v8:Type>xs:boolean</v8:Type></Type>");
+    if choice {
+        section = section.replace(
+            "<ChoiceParameters/>",
+            concat!(
+                r#"<ChoiceParameters><app:item name="Filter.Kind">"#,
+                r#"<app:value xsi:type="xr:DesignTimeRef">Enum.Kind.EnumValue.Test</app:value>"#,
+                "</app:item></ChoiceParameters>",
+            ),
+        );
+    }
+    section
 }
 
 pub(super) fn public(profile: BootstrapProfile) -> PathBuf {
@@ -45,7 +77,7 @@ pub(super) fn extend_source(
             ("BusinessProcess", "BusinessProcesses", &["CovTemplate"]),
             ("Task", "Tasks", &["CovTask", "CovTemplate"]),
         ],
-        Mode::Singleton => &[
+        Mode::Singleton | Mode::Section { .. } => &[
             ("BusinessProcess", "BusinessProcesses", &["CovTemplate"]),
             ("Task", "Tasks", &["CovTask"]),
         ],
@@ -115,10 +147,28 @@ pub(super) fn extend_source(
         ],
     };
     let mut children = String::new();
+    if let Mode::Section { choice: true } = mode {
+        let template = std::fs::read_to_string(public.join("Enums/CovTemplate.xml")).unwrap();
+        let value = format!(
+            r#"<EnumValue uuid="{TEST_VALUE}"><Properties><Name>Test</Name><Synonym/><Comment/></Properties></EnumValue>"#
+        );
+        let xml = owner_members::append_children(&template.replace("CovTemplate", "Kind"), &value);
+        files.push((source.join("Enums/Kind.xml"), Arc::new(xml.into_bytes())));
+        children.push_str("<Enum>Kind</Enum>");
+    }
     for &(kind, folder, names) in families {
         for &name in names {
             let relative = format!("{folder}/{name}.xml");
             let mut xml = std::fs::read(public.join(&relative)).unwrap();
+            if kind == "BusinessProcess"
+                && let Mode::Section { choice } = mode
+            {
+                xml = owner_members::append_children(
+                    std::str::from_utf8(&xml).unwrap(),
+                    &process_section(name, choice),
+                )
+                .into_bytes();
+            }
             if mode == Mode::Multiline && matches!(name, "CovAddressedProcess" | "CovAddressedTask")
             {
                 xml = String::from_utf8(xml).unwrap()
@@ -129,7 +179,9 @@ pub(super) fn extend_source(
             }
             files.push((source.join(&relative), Arc::new(xml)));
             children.push_str(&format!("<{kind}>{name}</{kind}>"));
-            if kind == "BusinessProcess" && !matches!(mode, Mode::Plain | Mode::Singleton) {
+            if kind == "BusinessProcess"
+                && matches!(mode, Mode::Routes | Mode::Multiline | Mode::Full)
+            {
                 let relative = format!("{folder}/{name}/Ext/Flowchart.xml");
                 if public.join(&relative).is_file() {
                     files.push((
@@ -154,10 +206,17 @@ pub(super) fn extend_source(
             }
         }
     }
-    *configuration = String::from_utf8(configuration.clone())
+    let mut xml = String::from_utf8(configuration.clone())
         .unwrap()
-        .replace("</ChildObjects>", &format!("{children}</ChildObjects>"))
-        .into_bytes();
+        .replace("</ChildObjects>", &format!("{children}</ChildObjects>"));
+    if matches!(mode, Mode::Section { .. }) {
+        // Both compatibility modes stay at 8.3.27 even on the 8.5.1 runtime.
+        xml = xml.replace(
+            "CompatibilityMode>Version8_5_1<",
+            "CompatibilityMode>Version8_3_27<",
+        );
+    }
+    *configuration = xml.into_bytes();
 }
 
 fn input(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
@@ -195,6 +254,149 @@ fn cache<'a>(
     name: &str,
 ) -> &'a [u8] {
     &plan.params.iter().find(|r| r.name == name).unwrap().bytes
+}
+
+#[test]
+fn business_process_section_preserves_boolean_storage_and_types() {
+    use ibcmd_restructure::{
+        descriptor::{Coll, layout},
+        schema::TypeEntry,
+    };
+    use ibcmd_restructure_engine::restructure::caches::{
+        type_index::TypeSlot, xdto_types::XdtoModel,
+    };
+    let (section_class, column_class) = layout("BusinessProcess")
+        .unwrap()
+        .collections
+        .iter()
+        .find_map(|&(class, collection)| match collection {
+            Coll::TabularSections {
+                attribute_class, ..
+            } => Some((class, attribute_class)),
+            _ => None,
+        })
+        .unwrap();
+    let section = section_id(0);
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let bp = owner(profile, "BusinessProcesses", "CovTemplate");
+        let task = owner(profile, "Tasks", "CovTask");
+        for choice in [false, true] {
+            let source = input(profile, Mode::Section { choice });
+            let raw = String::from_utf8(inflate(&source.staged_rows[&bp]).unwrap()).unwrap();
+            assert!(raw.contains(&task));
+            assert_eq!(raw.contains("Filter.Kind"), choice);
+            assert_eq!(raw.contains(TEST_VALUE), choice);
+            let result = plan(
+                &source,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let main = result.names.number_of(&bp, "BPr").unwrap();
+            let vt = result.names.number_of(&section, "VT").unwrap();
+            let line = result.names.number_of(&section, "LineNo").unwrap();
+            let flag = result.names.number_of(FLAG, "Fld").unwrap();
+            let subs = result
+                .schema
+                .named(&format!("BPr{main}"))
+                .unwrap()
+                .subtables()
+                .unwrap();
+            assert_eq!(subs.len(), 1);
+            assert_eq!(subs[0].name(), format!("VT{vt}"));
+            let fields = subs[0].fields().unwrap();
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[0].name, format!("LineNo{line}"));
+            assert_eq!(fields[0].types, [TypeEntry::new("N", 5, 0, "", 0)]);
+            assert_eq!(fields[1].name, format!("Fld{flag}"));
+            assert_eq!(fields[1].types, [TypeEntry::new("L", 0, 0, "", 0)]);
+            let physical = table(&result.created_tables, &format!("_BPr{main}_VT{vt}"));
+            assert_eq!(physical.columns.len(), 4);
+            assert_eq!(physical.columns[2].name, format!("_LineNo{line}"));
+            assert_eq!(physical.columns[2].sql_type, SqlType::Numeric(5, 0));
+            assert_eq!(physical.columns[3].name, format!("_Fld{flag}"));
+            assert_eq!(physical.columns[3].sql_type, SqlType::Boolean);
+            assert_eq!(physical.indexes.len(), 1);
+            let key = &physical.indexes[0];
+            assert!(key.unique && key.clustered);
+            assert_eq!(
+                key.columns,
+                [format!("_BPr{main}_IDRRef"), "_KeyField".to_owned()]
+            );
+
+            let service = |name: &str| inflate(cache(&result, name)).unwrap();
+            let registry = ibcmd_restructure_engine::si::parse(&service(rows::REGISTRY)).unwrap();
+            let record = |uuid: &str| registry.records.iter().find(|r| r.uuid == uuid).unwrap();
+            assert_eq!(record(&section).parent, bp);
+            assert_eq!(registry.classes[record(&section).kind], section_class);
+            assert_eq!(record(FLAG).parent, section);
+            assert_eq!(registry.classes[record(FLAG).kind], column_class);
+            let index = TypeIndex::parse(&service(rows::TYPE_INDEX)).unwrap();
+            let group = index
+                .sections
+                .iter()
+                .find(|s| s.class == section_class)
+                .unwrap();
+            assert_eq!(group.entries.len(), 1);
+            assert_eq!(group.entries[0].object, section);
+            assert_eq!(
+                group.entries[0].types,
+                [0, 1].map(|index| TypeSlot {
+                    type_id: section_id(1 + u128::from(index) * 2),
+                    value_id: section_id(2 + u128::from(index) * 2),
+                    index,
+                })
+            );
+            let xdto = XdtoModel::parse(&service(rows::XDTO)).unwrap().xml;
+            let block = |name: &str| {
+                xdto.split_once(&format!(r#"<objectType name="{name}">"#))
+                    .unwrap()
+                    .1
+                    .split_once("</objectType>")
+                    .unwrap()
+                    .0
+            };
+            assert!(block("BusinessProcessObject.CovTemplate").contains(
+                r#"name="Rows" type="d4p1:BusinessProcessTabularSectionRow.CovTemplate.Rows" lowerBound="0" upperBound="99999""#
+            ));
+            assert!(
+                block("BusinessProcessTabularSectionRow.CovTemplate.Rows")
+                    .contains(r#"name="Flag" type="xs:boolean""#)
+            );
+        }
+    }
+}
+
+#[test]
+fn business_process_section_rejects_missing_aliased_or_unknown_types() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = input(profile, Mode::Section { choice: true });
+        let bp = owner(profile, "BusinessProcesses", "CovTemplate");
+        let raw = String::from_utf8(inflate(&source.staged_rows[&bp]).unwrap()).unwrap();
+        for (from, to) in [
+            (section_id(3), Uuid::nil().to_string()),
+            (section_id(3), section_id(1)),
+            (r#"{"B"}"#.to_owned(), r#"{"Unknown"}"#.to_owned()),
+        ] {
+            assert_eq!(raw.matches(&from).count(), 1);
+            let mut broken = source.clone();
+            broken.staged_rows.insert(
+                bp.clone(),
+                deflate(raw.replace(&from, &to).as_bytes()).unwrap(),
+            );
+            regenerate_versions(&mut broken);
+            plan(
+                &broken,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .expect_err("accepted a damaged process section");
+        }
+    }
 }
 
 #[test]

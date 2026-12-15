@@ -752,6 +752,23 @@ pub fn subtable(
     owner: &str,
     section: &SectionMember,
 ) -> Result<Brace> {
+    subtable_for_owner(names, refs, SectionOwner::Reference(kind), owner, section)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SectionOwner {
+    Reference(Kind),
+    BusinessProcess,
+}
+
+/// Build a nested relation, keeping the document index policy local to documents.
+pub(super) fn subtable_for_owner(
+    names: &DbNames,
+    refs: &RefTables,
+    kind: SectionOwner,
+    owner: &str,
+    section: &SectionMember,
+) -> Result<Brace> {
     let number = names
         .number_of(&section.uuid, "VT")
         .with_context(|| format!("DBNames has no VT number for section {}", section.name))?;
@@ -780,10 +797,10 @@ pub fn subtable(
         // The platform indexes some references to documents in a document's tabular section although the
         // flag says `DontIndex` (two attributes of the БСП demo): what decides it is not known.
         // Explicit Index uses the same measured declared-index rule as other attributes.
-        if types
-            .iter()
-            .any(|entry| entry.tag == "R" && entry.reference.starts_with("Document"))
-            && kind == Kind::Document
+        if types.iter().any(|entry| {
+            entry.tag == TypeEntry::REFERENCE_TAG
+                && entry.reference.starts_with(Kind::Document.table_kind())
+        }) && kind == SectionOwner::Reference(Kind::Document)
         {
             anyhow::ensure!(
                 attribute.indexing == Some(1),

@@ -208,18 +208,29 @@ fn object_records_with(
             attributes,
         )?);
     }
-    let sections = tabular_class(kind).context("the kind has no tabular sections")?;
+    append_section_records(&mut out, resolve, kind, &facts.uuid, &members.sections)?;
+    Ok(out)
+}
+
+pub(crate) fn append_section_records(
+    out: &mut Vec<NewRecord>,
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
+    kind: &str,
+    owner: &str,
+    sections: &[SectionMember],
+) -> Result<()> {
+    let class = tabular_class(kind).context("the kind has no tabular sections")?;
     let (_, section_attributes) = section_layout(kind)?;
-    for section in &members.sections {
+    for section in sections {
         out.extend(section_records(
             resolve,
             section,
-            &facts.uuid,
-            sections,
+            owner,
+            class,
             section_attributes,
         )?);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The registry text with the records of a new object at their place (`predecessor` / `successor`: the

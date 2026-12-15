@@ -749,7 +749,10 @@ fn plan_with(
             }
             if matches!(
                 kind.as_str(),
-                CATALOG_KIND | DOCUMENT_KIND | protocol::DATA_PROCESSOR_KIND
+                CATALOG_KIND
+                    | DOCUMENT_KIND
+                    | protocol::DATA_PROCESSOR_KIND
+                    | ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS
             ) {
                 let members = Members::parse(kind, &tree)?;
                 // Independent schema-backed names and cache-model readers
@@ -771,8 +774,12 @@ fn plan_with(
                         ));
                     }
                 }
-                let commands = if kind == protocol::DATA_PROCESSOR_KIND {
-                    // initial_members_and_forms already rejects processor commands.
+                let commands = if matches!(
+                    kind.as_str(),
+                    protocol::DATA_PROCESSOR_KIND
+                        | ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS
+                ) {
+                    // initial_members_and_forms already rejects commands for these owners.
                     &[][..]
                 } else {
                     ibcmd_restructure::descriptor::layout(kind)

@@ -4,7 +4,7 @@ use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{
     facts::tabular_class,
     help_props::{Entry as HelpEntry, HelpProps},
-    members::catalog_attribute_nullable,
+    members::{SectionMember, catalog_attribute_nullable},
     names_tables::{NamesTables, NewTable},
     order::iteration_order,
     owner_map::{Entry as OwnerEntry, OwnerMap},
@@ -64,6 +64,51 @@ pub(super) fn allocate_shared_fields(
         }
     }
     Ok(())
+}
+
+pub(super) fn section_allocation_count(sections: &[SectionMember]) -> Option<usize> {
+    sections.iter().try_fold(0usize, |count, section| {
+        count.checked_add(2)?.checked_add(section.attributes.len())
+    })
+}
+
+pub(super) fn allocate_sections(running: &mut Running, sections: &[SectionMember]) -> Result<()> {
+    for section in sections {
+        running.allocate(&section.uuid, "VT")?;
+        running.allocate(
+            &section.uuid,
+            ibcmd_restructure::names::LINE_NUMBER_FIELD_KIND,
+        )?;
+        for attribute in &section.attributes {
+            running.allocate(&attribute.uuid, "Fld")?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn append_section_xdto(
+    family: Family,
+    owner: &str,
+    sections: &[SectionMember],
+    refs: &RefNames,
+    attribute_lines: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    let mut section_blocks = Vec::new();
+    for section in sections {
+        attribute_lines.push(section_property_line(
+            family,
+            owner,
+            &section.name,
+            section.line_number_length,
+        ));
+        let lines = section
+            .attributes
+            .iter()
+            .map(|attribute| attribute_property(&attribute.name, &attribute.pattern, false, refs))
+            .collect::<Result<Vec<_>>>()?;
+        section_blocks.push(section_row_block(family, owner, &section.name, &lines));
+    }
+    Ok(section_blocks)
 }
 
 pub(super) struct PhysicalInput<'a, 'b> {
@@ -293,7 +338,7 @@ pub(super) fn build(
             names = running.names_after;
         }
         let type_dependencies =
-            Dependencies::build(&[], &[], &generated_owners, &[], &[], plain_owners)?;
+            Dependencies::build(&[], &[], &generated_owners, &[], &[], plain_owners, &[])?;
         if other_allocations || !plain_owners.is_empty() {
             for owner in &generated_owners {
                 owner.validate_direct_domain(&RefTables::default())?;
@@ -421,6 +466,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         plain_owners,
+        business_task,
     )?;
     let register_allocations = information_registers
         .iter()
@@ -514,17 +560,10 @@ pub(super) fn build(
         .iter()
         .try_fold(1usize, |count, item| {
             let own = item.members.attributes.len();
-            let section_slots = item
-                .members
-                .sections
-                .iter()
-                .try_fold(0usize, |count, section| {
-                    count.checked_add(2)?.checked_add(section.attributes.len())
-                });
             count
                 .checked_add(1)?
                 .checked_add(own)?
-                .checked_add(section_slots?)?
+                .checked_add(section_allocation_count(&item.members.sections)?)?
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
@@ -609,16 +648,7 @@ pub(super) fn build(
             running.allocate(&attribute.uuid, "Fld")?;
         }
         allocate_shared_fields(&item.uuid, &mut running, &common)?;
-        for section in &item.members.sections {
-            running.allocate(&section.uuid, "VT")?;
-            running.allocate(
-                &section.uuid,
-                ibcmd_restructure::names::LINE_NUMBER_FIELD_KIND,
-            )?;
-            for attribute in &section.attributes {
-                running.allocate(&attribute.uuid, "Fld")?;
-            }
-        }
+        allocate_sections(&mut running, &item.members.sections)?;
         if item.kind == ObjectKind::Document {
             for attribute in common.applying(&item.uuid) {
                 if attribute.indexing != 0
@@ -1170,29 +1200,7 @@ pub(super) fn build(
             class: class_of_kind(kind).context("physical class")?.to_owned(),
             entries,
         });
-        let nested = items
-            .iter()
-            .flat_map(|item| item.facts.sections.iter())
-            .collect::<Vec<_>>();
-        if !nested.is_empty() {
-            let order = iteration_order(nested.iter().map(|section| section.uuid.as_str()))?;
-            sections.push(Section {
-                class: tabular_class(kind)
-                    .context("physical tabular class")?
-                    .to_owned(),
-                entries: order
-                    .into_iter()
-                    .map(|uuid| {
-                        section_entry(
-                            nested
-                                .iter()
-                                .find(|section| section.uuid == uuid)
-                                .expect("input tabular section"),
-                        )
-                    })
-                    .collect(),
-            });
-        }
+        append_section_types(kind, items.iter().map(|item| &item.facts), &mut sections)?;
         for item in items {
             let facts = &item.facts;
             let types = reference_type_slots(facts)?
@@ -1271,7 +1279,6 @@ pub(super) fn build(
                     &refs,
                 )?);
             }
-            let mut section_blocks = Vec::new();
             // Shared properties join this owner's exact XDTO namespace,
             // not its tabular-section row namespace.
             let mut occupied = item
@@ -1306,27 +1313,13 @@ pub(super) fn build(
                     &refs,
                 )?);
             }
-            for section in &item.members.sections {
-                attribute_lines.push(section_property_line(
-                    family,
-                    &facts.name,
-                    &section.name,
-                    section.line_number_length,
-                ));
-                let lines = section
-                    .attributes
-                    .iter()
-                    .map(|attribute| {
-                        attribute_property(&attribute.name, &attribute.pattern, false, &refs)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                section_blocks.push(section_row_block(
-                    family,
-                    &facts.name,
-                    &section.name,
-                    &lines,
-                ));
-            }
+            let section_blocks = append_section_xdto(
+                family,
+                &facts.name,
+                &item.members.sections,
+                &refs,
+                &mut attribute_lines,
+            )?;
             xdto.push(InitialObject {
                 family,
                 name: &facts.name,
@@ -1630,6 +1623,35 @@ fn ordered_help(entries: Vec<HelpEntry>) -> Result<HelpProps> {
             })
             .collect::<Result<_>>()?,
     })
+}
+
+pub(super) fn append_section_types<'a>(
+    kind: &str,
+    owners: impl Iterator<Item = &'a crate::restructure::caches::facts::ObjectFacts>,
+    sections: &mut Vec<Section>,
+) -> Result<()> {
+    let nested: Vec<_> = owners.flat_map(|owner| &owner.sections).collect();
+    if nested.is_empty() {
+        return Ok(());
+    }
+    let by_id: BTreeMap<_, _> = nested.iter().map(|s| (s.uuid.as_str(), *s)).collect();
+    let order = iteration_order(nested.iter().map(|s| s.uuid.as_str()))?;
+    let entries = order
+        .into_iter()
+        .map(|id| {
+            by_id
+                .get(id)
+                .map(|s| section_entry(s))
+                .context("missing tabular section")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    sections.push(Section {
+        class: tabular_class(kind)
+            .context("missing section class")?
+            .to_owned(),
+        entries,
+    });
+    Ok(())
 }
 
 fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {

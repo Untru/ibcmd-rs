@@ -70,6 +70,12 @@ export but fail its first application. Include the section, its declared
 attributes and generated types in the shared first-publication plan for
 8.3.27 and 8.5.1.
 
+### Business process tabular sections (#1139)
+
+First application rejects a BusinessProcess with a declared section even
+after import succeeds. Publish the section and its Boolean column on
+8.3.27 and 8.5.1, retaining an optional enumeration choice parameter.
+
 ### Predefined characteristic chart data (#1140)
 
 A chart can retain its predefined tree through a CF round trip and still

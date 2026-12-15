@@ -1,11 +1,10 @@
 //! Initial Report/DataProcessor owners have generated types but no relations.
 //! Only complete descriptors with verified owned forms can enter this phase.
 use crate::restructure::caches::{
-    facts::{ObjectFacts, tabular_class},
+    facts::ObjectFacts,
     help_props::{self, HelpProps},
     members::Members,
     order::iteration_order,
-    plan::section_entry,
     root::{Collection, class_of_kind, kind_of_class},
     synonyms::Synonyms,
     type_index::{Entry, Section, TypeSlot},
@@ -157,30 +156,14 @@ pub(super) fn append_type_index(
             class: class.to_owned(),
             entries,
         });
-        let nested: Vec<_> = owners
-            .iter()
-            .filter(|o| o.facts.kind == kind)
-            .flat_map(|o| &o.facts.sections)
-            .collect();
-        if !nested.is_empty() {
-            let by_id: BTreeMap<_, _> = nested.iter().map(|s| (s.uuid.as_str(), *s)).collect();
-            let order = iteration_order(nested.iter().map(|s| s.uuid.as_str()))?;
-            let entries = order
-                .into_iter()
-                .map(|id| {
-                    by_id
-                        .get(id)
-                        .map(|s| section_entry(s))
-                        .context("missing processor tabular section")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            sections.push(Section {
-                class: tabular_class(kind)
-                    .context("missing processor section class")?
-                    .to_owned(),
-                entries,
-            });
-        }
+        super::physical::append_section_types(
+            kind,
+            owners
+                .iter()
+                .map(|o| &o.facts)
+                .filter(|facts| facts.kind == kind),
+            sections,
+        )?;
     }
     Ok(())
 }

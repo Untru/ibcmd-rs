@@ -26,7 +26,8 @@ pub fn attribute_class(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_ATTRIBUTES),
         "Document" => Some(DOCUMENT_ATTRIBUTES),
-        ibcmd_restructure::service_cache::DATA_PROCESSOR_KIND => layout(kind)?
+        ibcmd_restructure::service_cache::DATA_PROCESSOR_KIND
+        | ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS => layout(kind)?
             .collections
             .iter()
             .find_map(|(class, collection)| {
