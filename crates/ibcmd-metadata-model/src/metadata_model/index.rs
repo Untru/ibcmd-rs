@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use super::audit::descriptor_xmls;
 use super::xml::{Element, MetadataXml};
 use ibcmd_parallel as parallel;
+use ibcmd_schema::{metadata_kind::DATA_PROCESSOR_KIND, metadata_storage_facts::ATTRIBUTE_TAG};
 
 #[derive(Clone, Debug)]
 pub struct ObjectEntry {
@@ -351,7 +352,7 @@ impl ConfigIndex {
                         logical_names.insert(name.to_lowercase()),
                         "ambiguous closed logical metadata name {name}"
                     );
-                    let ids = if item.kind == "DataProcessor" && child.direct_attribute {
+                    let ids = if item.kind == DATA_PROCESSOR_KIND && child.direct_attribute {
                         &mut local_attributes
                     } else {
                         &mut wire_ids
@@ -536,7 +537,7 @@ fn collect_children(
         out.push(ParsedChild {
             name: full.clone(),
             uuid: uuid.to_ascii_lowercase(),
-            direct_attribute: prefix.is_empty() && child.name == "Attribute",
+            direct_attribute: prefix.is_empty() && child.name == ATTRIBUTE_TAG,
         });
         collect_generated(child, generated);
         if let Some(nested) = child.child("ChildObjects") {
