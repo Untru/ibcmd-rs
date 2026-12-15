@@ -435,5 +435,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   tables, then import, apply and export both fill cases on File, PostgreSQL
   and SQL Server with 8.3.27 and 8.5.1. See [evidence](evidence/processor-sections-1138.md).
 
+- [x] 7-process-sections (#1139). Check BusinessProcess section ownership,
+  physical storage, generated types, XDTO and refusal before publication
+  for damaged members. Import, apply and export both 1112 choice controls
+  on File, PostgreSQL and SQL Server with 8.3.27 and 8.5.1.
+  See [evidence](evidence/business-process-sections-1139.md).
+
 - [ ] 7-service-owners (#1103). Verify the closed service descriptors,
   their rejection cases and the initial XML and CF cycles on each backend.

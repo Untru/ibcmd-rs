@@ -283,6 +283,15 @@ ordinary owner members, including the service-only path with no physical
 tables. Preserve the existing restrictions on other nested assets and
 incremental changes. A processor section needs no physical relation.
 
+### Business process tabular sections (#1139)
+
+Bind the section and column to their declaring identities and reuse the
+physical section layout for the process owner. Registry entries alone
+would leave the section without storage. Derive DBNames, DBSchema,
+TypeIndex and XDTO from the same declarations. The choice parameter
+references an enumeration value in metadata. It leaves the column's
+Boolean storage type unchanged. Keep the existing task and route checks.
+
 ### Initial service descriptors (#1103)
 
 The [measured registry cohort](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-registry-only-families.md)

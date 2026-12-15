@@ -260,6 +260,9 @@ pub struct TypeEntry {
 }
 
 impl TypeEntry {
+    /// Reference domain of a DBSchema field, including typed and composite references.
+    pub const REFERENCE_TAG: &'static str = "R";
+
     pub fn new(tag: &str, a: u64, b: u64, reference: &str, k: i64) -> Self {
         Self {
             tag: tag.to_owned(),
@@ -1800,7 +1803,7 @@ pub fn field_columns(field: &FieldEntry) -> Result<Vec<Column>> {
                 ));
             }
             "E" => columns.push(column(format!("{base}_TYPE"), SqlType::Binary(1), false)),
-            "R" => {
+            TypeEntry::REFERENCE_TAG => {
                 if entry.reference.is_empty() {
                     columns.push(column(
                         format!("{base}{}", if multi { "_RTRef" } else { "TRef" }),

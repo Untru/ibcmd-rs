@@ -638,6 +638,26 @@ Server plan without allocating application tables for them.
 - **WHEN** the first-publication plan verifies the processor
 - **THEN** it SHALL refuse before writing configuration, schema or service rows and leave the staged input unchanged
 
+### Requirement: Publish a BusinessProcess section with a Boolean column
+
+First application on 8.3.27 and 8.5.1 SHALL preserve the section and its
+declared column on File, PostgreSQL and SQL Server.
+
+#### Scenario: A Boolean column with or without an enumeration choice parameter
+
+- **GIVEN** a BusinessProcess linked to its Task with a declared tabular section and Boolean column
+- **WHEN** the initial configuration is applied
+- **THEN** DBNames and DBSchema SHALL identify the section table, its process owner and the Boolean field
+- **AND** the physical row key SHALL be unique within the owning process
+- **AND** the registry, TypeIndex and XDTO SHALL preserve member ownership and the declared section and row types
+- **AND** subsequent export SHALL retain the choice parameter when present
+
+#### Scenario: Inconsistent process section
+
+- **GIVEN** a missing or conflicting generated row identity or an unknown column type
+- **WHEN** the first-publication plan verifies the process
+- **THEN** it SHALL refuse before changing configuration, schema, service rows or staged input
+
 ### Requirement: Retain measured historical form bodies in initial publication
 
 The initial planner SHALL validate retained historical managed forms against
