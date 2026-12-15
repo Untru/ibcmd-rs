@@ -3515,6 +3515,7 @@ fn dump_table_rows_with_options_mode(
                                     build_metadata_field_type_reference_index_from_texts(
                                         metadata_texts,
                                         &type_index,
+                                        &reused_references,
                                     )
                                 } else {
                                     BTreeMap::new()
@@ -5002,7 +5003,11 @@ fn dump_table_rows_streamed(
     let build_field_conversion_indexes =
         !inventory_only && extract_metadata_xml && source_reference_needs.field_refs;
     let field_type_refs = Arc::new(if build_field_conversion_indexes {
-        build_metadata_field_type_reference_index_from_texts(&index_metadata_texts, &type_index)
+        build_metadata_field_type_reference_index_from_texts(
+            &index_metadata_texts,
+            &type_index,
+            &reused_references,
+        )
     } else {
         BTreeMap::new()
     });

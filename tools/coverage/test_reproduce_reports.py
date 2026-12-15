@@ -2,8 +2,10 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -39,10 +41,37 @@ class ReportOutcomes(unittest.TestCase):
         self.assertEqual(self.classify("1121-no-base", "missing module"), "unexpected")
 
     def test_missing_type_requires_primary_diagnostic(self):
+        chart = ("  ChartOfCharacteristicTypes       1 object(s)  [BLOCKED: read error: CovTemplate: "
+                 "predefined: <items> predefined node missing <type>. edt: ChartOfCharacteristicTypes: "
+                 "13 source cell(s) not covered by any spec field (no passthrough/Raw allowed — §1.0) "
+                 "— uncovered: [predefined/items/content]]\n")
+        catalog = ("  Catalog                          1 object(s)  [BLOCKED: read error: Probe: "
+                   "edt: envelope mismatch: missing <name> element]\n")
+        supported = "  Configuration                    1 object(s)  [supported]"
+        self.assertEqual(self.classify("1118-predefined", chart + supported), "rejected-control")
+        self.assertEqual(self.classify("1118-predefined", catalog + chart + supported), "unexpected")
         self.assertEqual(self.classify("1118-predefined", "uncovered: [predefined/items/content]"),
                          "unexpected")
-        self.assertEqual(self.classify("1118-predefined", "<items> predefined node missing <type>"),
-                         "rejected-control")
+
+    def test_keep_fixtures_preserves_only_explicit_debug_trials(self):
+        result = subprocess.CompletedProcess([], 2, b"", b"{}")
+        with tempfile.TemporaryDirectory() as parent, patch.object(tempfile, "tempdir", parent):
+            for value in (None, "0", "1"):
+                with self.subTest(value=value), patch.dict(os.environ):
+                    if value is None:
+                        os.environ.pop("IBCMD_TEST_KEEP_FIXTURES", None)
+                    else:
+                        os.environ["IBCMD_TEST_KEEP_FIXTURES"] = value
+                    log = io.StringIO()
+                    with patch.object(probes.subprocess, "run", return_value=result), redirect_stdout(log):
+                        probes.run(Path("ibcmd-rs"), "control", probes.EDT, {"sample.mdo": b"data"})
+                    row = json.loads(log.getvalue())
+                    if value == "1":
+                        self.assertNotIn("removed", row)
+                        self.assertEqual((Path(row["kept"]) / "src/sample.mdo").read_bytes(), b"data")
+                    else:
+                        self.assertNotIn("kept", row)
+                        self.assertFalse(Path(row["removed"]).exists())
 
     def test_missing_table_and_missing_column_are_distinct(self):
         header = "1 rows of the tree cannot be compiled without a base:\n"
