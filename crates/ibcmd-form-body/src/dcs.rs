@@ -1306,14 +1306,12 @@ fn indent_form_list_settings_child_fragment(fragment: &str, indent: &str) -> Str
 /// in a `Settings` root, while the inline position is a bare
 /// `<ConditionalAppearance>` under `<Attributes>` whose children are the
 /// settings-namespace contents of that child. So the whole document is handed
-/// to the writer in the `ListSettings`-child mode -- the vocabulary, the
-/// prefix rules and the style-item resolution are identical -- and the two
+/// to the writer in the `ListSettings`-child mode, with the additional
+/// form-root prefix for an enterprise AccountType comparison. The two
 /// spellings that differ are corrected afterwards: the `Settings` wrapper is
 /// dropped and the child is renamed to the wrapper element the policy names.
 ///
-/// The mode's depth-numbered `dNpM` minting cannot fire here, because it fires
-/// only for a namespace the `Form` root does not declare, and none of the 126
-/// UT payloads declares one anywhere -- root or below. A payload that did
+/// None of the 126 UT payloads requires a generated namespace. A payload that did
 /// would be spelled at the `ListSettings` depth rather than this one, so
 /// instead of trusting that, the whole rewrite is refused when the writer
 /// mints anything at all.
@@ -2137,6 +2135,20 @@ impl<'a> DataCompositionXmlWriter<'a> {
             && self.element_stack.is_empty();
         let mut rendered_attributes = Vec::<(String, String)>::new();
         let mut dynamic_namespaces = Vec::<DcsDynamicNamespace>::new();
+        // 8.5.1.1529 stores AccountType with a local declaration on the
+        // operand, but Form.xml uses the inherited ent prefix. Only the
+        // Attributes fragment has a Settings wrapper around the rule.
+        let account_type_operand = *mode == DataCompositionDocumentMode::FormListSettingsChild
+            && namespace == Some(DCS_SETTINGS_NS)
+            && local == b"right"
+            && self
+                .element_stack
+                .first()
+                .is_some_and(|root| root.local == b"Settings")
+            && self.element_stack.last().is_some_and(|parent| {
+                parent.xsi_type_local.as_deref() == Some("FilterItemComparison")
+            })
+            && data_composition_xsi_type_is(reader, event, ENTERPRISE_NS, b"AccountType")?;
         if *mode == DataCompositionDocumentMode::FormListSettingsChild {
             // A generated prefix in a `ListSettings` child is declared at the
             // point of use and numbered by the element's depth in `Form.xml`,
@@ -2156,6 +2168,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
                     .ok()?
                     .into_owned();
                 if uri.is_empty()
+                    || (account_type_operand && uri.as_bytes() == ENTERPRISE_NS)
                     || form_root_declared_data_composition_prefix(uri.as_bytes()).is_some()
                 {
                     continue;
@@ -2273,7 +2286,12 @@ impl<'a> DataCompositionXmlWriter<'a> {
             } else {
                 value
             };
-            let rendered = if attr_name == "xsi:type" {
+            let rendered = if account_type_operand && attr_name == "xsi:type" {
+                Some(DcsRenderedQName {
+                    value: format!("{}:AccountType", form_root_declared_prefix(ENTERPRISE_NS)?),
+                    declaration: None,
+                })
+            } else if attr_name == "xsi:type" {
                 let rendered = self.render_xsi_type(
                     reader,
                     &value,
@@ -3925,6 +3943,42 @@ mod tests {
 
     use super::*;
     use ibcmd_xml::parse_dcs_settings_children;
+
+    #[test]
+    fn form_attributes_account_type_uses_the_enterprise_prefix_from_the_form_root() {
+        // 8.5.1.1529 stores a local prefix on the right operand. The prefix
+        // number is incidental, the expanded type and the source spelling are not.
+        let storage = r#"<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <conditionalAppearance><item><filter><item xsi:type="FilterItemComparison">
+            <left xsi:type="dcscor:Field">List.Вид</left>
+            <comparisonType>Equal</comparisonType>
+            <right xmlns:d6p1="http://v8.1c.ru/8.1/data/enterprise" xsi:type="d6p1:AccountType">ActivePassive</right>
+            </item></filter></item></conditionalAppearance>
+</Settings>"#;
+        let storage = storage
+            .replace("\n            ", "\n\t")
+            .replace('\n', "\r\n");
+        let render = |xml: &str| {
+            transliterate_form_attributes_conditional_appearance_document(
+                xml.as_bytes(),
+                &BTreeMap::new(),
+                "",
+            )
+        };
+        let source = render(&storage).expect("typed comparison");
+        assert!(source.contains(r#"<dcsset:left xsi:type="dcscor:Field">List.Вид</dcsset:left>"#));
+        assert!(source.contains("<dcsset:comparisonType>Equal</dcsset:comparisonType>"));
+        assert!(
+            source.contains(
+                r#"<dcsset:right xsi:type="ent:AccountType">ActivePassive</dcsset:right>"#
+            )
+        );
+        assert_eq!(render(&storage.replace("d6p1", "other")), Some(source));
+        assert!(render(&storage.replace("enterprise", "unknown")).is_none());
+        assert!(render(&storage.replace("AccountType", "UnknownType")).is_none());
+    }
 
     /// Every normalize step must name itself with a code that is valid in the
     /// shared `ibcmd-core` diagnostic vocabulary, and no two steps may share a
