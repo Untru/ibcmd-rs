@@ -2,6 +2,7 @@
 pub const KIND: &str = "ChartOfCharacteristicTypes";
 pub const CLASS: &str = "82a1b659-b220-4d94-a9bd-14d757b95a48";
 pub const TABLE_KIND: &str = "Chrc";
+pub const STATE_KIND: &str = "ChrcSInf";
 pub const OBJECT_SET: &str = "8f03014d-120b-4706-a0d8-d914e8fb56f3";
 pub const NO_HISTORY: &str = "DontUse";
 pub const WHOLE_CHART_CODE_SERIES: &str = "WholeCharacteristicKind";

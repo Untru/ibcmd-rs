@@ -879,7 +879,14 @@ pub(super) fn insert_initial_records(
                     column.name
                 ),
             };
-            Ok(format!("${}::{cast}", index + 1))
+            let marker = format!("${}::{cast}", index + 1);
+            // A nullable TypeDescription is either NULL or a nonempty,
+            // validated value-storage frame. The driver binds binary parameters.
+            if column.nullable && column.sql_type == SqlType::VarBinaryMax {
+                Ok(format!("NULLIF({marker}, ''::bytea)"))
+            } else {
+                Ok(marker)
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let statement = format!(
@@ -910,6 +917,7 @@ pub(super) fn insert_initial_records(
                 InitialValue::Reference(_)
                 | InitialValue::Binary16(_)
                 | InitialValue::GeneratedBinary16(_)
+                | InitialValue::NullBlob
                 | InitialValue::Blob(_)
                 | InitialValue::ZeroReferenceType
                 | InitialValue::UndefinedValueStorage
@@ -924,6 +932,7 @@ pub(super) fn insert_initial_records(
                 InitialValue::Reference(bytes)
                 | InitialValue::Binary16(bytes)
                 | InitialValue::GeneratedBinary16(bytes) => SqlParam::Binary(bytes),
+                InitialValue::NullBlob => SqlParam::Binary(&[]),
                 InitialValue::Blob(value) => SqlParam::Binary(value),
                 InitialValue::ZeroReferenceType => SqlParam::Binary(&[0; 4]),
                 InitialValue::UndefinedType => SqlParam::Binary(&[1]),
@@ -1021,6 +1030,7 @@ fn verify_initial_records_at(
                 InitialValue::Boolean(value) => row.take_text(index)? == value.to_string(),
                 InitialValue::EmptyString => row.take_text(index)?.is_empty(),
                 InitialValue::Text(value) => row.take_text(index)? == *value,
+                InitialValue::NullBlob => row.values[index].is_null(),
                 InitialValue::Blob(value) => row.take_binary(index)? == *value,
                 InitialValue::EmptyFixedString => {
                     let SqlType::NChar(width) = group.columns()[index].sql_type else {

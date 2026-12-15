@@ -154,6 +154,8 @@ pub enum InitialValue {
     EmptyFixedString,
     /// Exact binary value produced by a typed seed encoder.
     Blob(Vec<u8>),
+    /// A predefined characteristic folder has no TypeDescription.
+    NullBlob,
     UndefinedValueStorage,
     /// A measured logical configuration date, before a backend year offset.
     LogicalDateTime(InitialDateTime),
@@ -262,7 +264,8 @@ impl InitialValue {
             }
             (Self::Text(text), SqlType::NVarCharMax) => !text.contains('\0'),
             (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
-            (Self::Blob(_), SqlType::VarBinaryMax) => true,
+            (Self::Blob(bytes), SqlType::VarBinaryMax) => !column.nullable || !bytes.is_empty(),
+            (Self::NullBlob, SqlType::VarBinaryMax) => column.nullable,
             (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
             (Self::LogicalDateTime(value), SqlType::DateTime2) => value.is_valid(),
             (Self::EmptyDateTime, SqlType::DateTime2) => true,
@@ -312,6 +315,38 @@ pub struct InitialTableRows {
     rows: Vec<Vec<InitialValue>>,
 }
 
+/// Reconstruct the measured chart definition before admitting nullable
+/// type descriptions and more than one generated row version.
+fn is_seeded_chart(table: &PhysicalTable) -> Result<bool> {
+    use crate::schema::{
+        TableView, characteristic_chart_entry, characteristic_chart_layout, physical_tables,
+    };
+    let Some(number) = table
+        .name
+        .strip_prefix('_')
+        .and_then(|name| name.strip_prefix(characteristic_chart_layout::TABLE_KIND))
+        .and_then(|number| number.parse::<u64>().ok())
+    else {
+        return Ok(false);
+    };
+    let width = |name: &str| {
+        table
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .and_then(|column| match column.sql_type {
+                SqlType::NVarChar(width) => Some(width),
+                _ => None,
+            })
+    };
+    let (Some(code), Some(description)) = (width("_Code"), width("_Description")) else {
+        return Ok(false);
+    };
+    let entry = characteristic_chart_entry(number, true, code, false, description, Vec::new())?;
+    let expected = physical_tables(&TableView::new(&entry)?)?;
+    Ok(expected.as_slice() == std::slice::from_ref(table))
+}
+
 impl InitialTableRows {
     pub fn new(definition: &PhysicalTable, rows: Vec<Vec<InitialValue>>) -> Result<Self> {
         let value = Self {
@@ -350,6 +385,7 @@ impl InitialTableRows {
             "{}: initial record columns are empty",
             self.table()
         );
+        let characteristic = is_seeded_chart(definition)?;
         for (index, column) in definition.columns.iter().enumerate() {
             ensure!(
                 !column.name.is_empty()
@@ -361,7 +397,9 @@ impl InitialTableRows {
             );
             ensure!(
                 !column.identity
-                    && (!column.nullable || is_websocket_user_name(definition, column))
+                    && (!column.nullable
+                        || is_websocket_user_name(definition, column)
+                        || characteristic && column.name == "_Type")
                     && (matches!(
                         column.sql_type,
                         SqlType::Reference
@@ -373,7 +411,8 @@ impl InitialTableRows {
                             | SqlType::NChar(1..)
                             | SqlType::DateTime2
                             | SqlType::VarBinaryMax
-                    ) || column.sql_type == SqlType::Timestamp && self.rows.len() == 1),
+                    ) || column.sql_type == SqlType::Timestamp
+                        && (self.rows.len() == 1 || characteristic && !self.rows.is_empty())),
                 "{}: unmeasured initial record column {}",
                 self.table(),
                 column.name
@@ -388,7 +427,13 @@ impl InitialTableRows {
             for (value, column) in row.iter().zip(&definition.columns) {
                 ensure!(
                     value.fits(column)
-                        && (!column.nullable || matches!(value, InitialValue::EmptyString)),
+                        && (!column.nullable
+                            || match value {
+                                InitialValue::EmptyString =>
+                                    is_websocket_user_name(definition, column),
+                                InitialValue::Blob(_) | InitialValue::NullBlob => characteristic,
+                                _ => false,
+                            }),
                     "{}: initial record value cannot be represented in {}",
                     self.table(),
                     column.name

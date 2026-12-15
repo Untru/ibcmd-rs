@@ -766,6 +766,7 @@ pub(super) fn verify(
                     candidate.header.clone(),
                     &candidate.tree,
                     names,
+                    staged,
                 )?);
             } else if candidate.kind == super::calculation_charts::KIND {
                 calculation_chart = Some(super::calculation_charts::decode(
@@ -887,6 +888,13 @@ pub(super) fn verify(
                 && SourceAssetRegistry
                     .route_by_suffix(super::account_charts::KIND, suffix)
                     .is_some_and(|route| route.role() == SourceAssetRole::Predefined))
+                || (descriptor
+                    .characteristic_chart
+                    .as_ref()
+                    .is_some_and(|chart| chart.has_predefined())
+                    && SourceAssetRegistry
+                        .route_by_suffix(super::characteristic_charts::KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::Predefined))
                 || (descriptor.common_command.is_some()
                     && SourceAssetRegistry
                         .route_by_suffix(COMMON_COMMAND_KIND, suffix)

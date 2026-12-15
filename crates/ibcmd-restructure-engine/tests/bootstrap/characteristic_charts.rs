@@ -42,11 +42,19 @@ const TABLE: &str = "Chrc";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Plain,
+    Hierarchical,
     AllShared,
     ChartFirstShared,
     UnsupportedType,
     ZeroCode,
     HierarchyFoldersOff,
+}
+
+fn single_chart(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Hierarchical => "CovHierarchical_true",
+        _ => "CovTemplate",
+    }
 }
 
 fn public(profile: BootstrapProfile) -> PathBuf {
@@ -77,7 +85,7 @@ pub(super) fn extend_source(
             .map(|item| item.text.as_str())
             .collect::<Vec<_>>()
     } else {
-        vec!["CovTemplate"]
+        vec![single_chart(mode)]
     };
     assert_eq!(names.len(), if mode == Mode::AllShared { 16 } else { 1 });
     for name in names {
@@ -124,6 +132,231 @@ fn staged(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
         },
     )
     .0
+}
+
+/// Synthetic 1140-string-folders. Exercise the same XML-to-.7 writer as import.
+fn staged_folders(profile: BootstrapProfile, mode: Mode, length: u32) -> BootstrapInput {
+    use ibcmd_metadata_model::metadata_model::bodies_predefined::{
+        predefined_path, predefined_row,
+    };
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if std::env::var("IBCMD_TEST_KEEP_FIXTURES").as_deref() != Ok("1") {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+    }
+
+    let mut input = staged(profile, mode);
+    let id = descriptor_names(&input, KIND).pop().unwrap();
+    let version = match profile {
+        BootstrapProfile::Platform83 => "2.20",
+        BootstrapProfile::Platform85 => "2.21",
+    };
+    let name = single_chart(mode);
+    let xml =
+        std::fs::read(public(profile).join(format!("ChartsOfCharacteristicTypes/{name}.xml")))
+            .unwrap();
+    let owner = MetadataXml::parse(&xml).unwrap();
+
+    // predefined_row reads only Ext/Predefined.xml from disk.
+    let root = std::env::var_os("IBCMD_TEST_TEMP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("ibcmd-rs-chart-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let scratch = Scratch(root);
+    let path = scratch.0.join(format!("{name}.xml"));
+    let file = predefined_path(&path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let data = format!(
+        r#"<PredefinedData>
+        <Item id="a1000000-0000-4000-8000-000000001200">
+            <Name>Root</Name><Code>01</Code><Description>Root</Description><IsFolder>true</IsFolder><Type/>
+            <ChildItems><Item id="a1000000-0000-4000-8000-000000001211">
+                <Name>Group</Name><Code>02</Code><Description>Group</Description><IsFolder>true</IsFolder><Type/>
+                <ChildItems><Item id="a1000000-0000-4000-8000-000000001212">
+                    <Name>Leaf</Name><Code>03</Code><Description>Leaf</Description>
+                    <Type><Type>xs:string</Type><StringQualifiers><Length>{length}</Length>
+                        <AllowedLength>Variable</AllowedLength></StringQualifiers></Type>
+                </Item></ChildItems>
+            </Item></ChildItems>
+        </Item>
+    </PredefinedData>"#
+    );
+    std::fs::write(file, data).unwrap();
+    let context = DescriptorContext::with_files(&scratch.0, version, &[]).unwrap();
+    let tree = predefined_row(KIND, owner.object().unwrap(), &path, &context)
+        .unwrap()
+        .unwrap();
+    input
+        .staged_rows
+        .insert(format!("{id}.7"), deflate(&serialize_row(&tree)).unwrap());
+    regenerate_versions(&mut input);
+    input
+}
+
+#[test]
+fn predefined_string_folders_materialize_typed_rows_on_each_backend() {
+    use ibcmd_restructure::initial::{
+        InitialDateTime, InitialValue as Value, reference_storage_bytes,
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExchangeSeed, RowVersionBackend, plan_file_exchange, plan_for_backend, plan_mssql_exchange,
+        plan_postgres_first, plan_with_exchange,
+    };
+
+    let ty =
+        parse_row_strict(br##"{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"S",10,1}}}"##)
+            .unwrap();
+    let bytes = serialize_row(&ty);
+    let mut blob = vec![1, 1];
+    blob.extend((bytes.len() as u64).to_le_bytes());
+    blob.extend(bytes);
+    let clock = InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = staged_folders(profile, Mode::Hierarchical, 10);
+        let owner = descriptor_names(&input, KIND).pop().unwrap();
+        let error = plan(&input, &opts).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("predefined characteristics require a target backend"),
+            "{profile:?}: {error:#}"
+        );
+        for (result, version) in [
+            (
+                plan_for_backend(&input, &opts, RowVersionBackend::File),
+                Value::FileRowVersion,
+            ),
+            (
+                plan_for_backend(&input, &opts, RowVersionBackend::Postgres),
+                Value::PostgresRowVersion,
+            ),
+            (
+                plan_for_backend(&input, &opts, RowVersionBackend::SqlServer),
+                Value::SqlServerRowVersion,
+            ),
+            (
+                plan_file_exchange(&input, &opts, clock),
+                Value::FileRowVersion,
+            ),
+            (
+                plan_mssql_exchange(&input, &opts, clock),
+                Value::SqlServerRowVersion,
+            ),
+            (
+                plan_with_exchange(&input, &opts, ExchangeSeed::Postgres(clock), false),
+                Value::PostgresRowVersion,
+            ),
+            (
+                plan_postgres_first(&input, &opts),
+                Value::PostgresRowVersion,
+            ),
+        ] {
+            let result = result.unwrap();
+            assert!(result.asset_rows.contains(&format!("{owner}.7")));
+            let number = result
+                .names
+                .number_of(&owner, "ChrcSInf")
+                .expect("missing chart initialization state");
+            let state = result
+                .initial_rows
+                .iter()
+                .find(|g| g.table() == format!("_ChrcSInf{number}"))
+                .unwrap();
+            assert_eq!(state.rows(), &[vec![Value::Boolean(true)]]);
+            assert_eq!(state.columns().len(), 1);
+            assert_eq!(state.columns()[0].name, "_PDInitialized");
+            assert!(
+                state.definition().inline_pk.is_none() && state.definition().indexes.is_empty()
+            );
+            let table = format!("_Chrc{}", result.names.number_of(&owner, TABLE).unwrap());
+            let group = result
+                .initial_rows
+                .iter()
+                .find(|g| g.table() == table)
+                .unwrap();
+            let column = |name: &str| {
+                group
+                    .columns()
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                    .unwrap()
+            };
+            assert_eq!(group.rows().len(), 3);
+            let mut parent = [0; 16];
+            let mut ids = std::collections::BTreeSet::new();
+            for (row, (suffix, code, description, leaf)) in group.rows().iter().zip([
+                ("1200", "01", "Root", false),
+                ("1211", "02", "Group", false),
+                ("1212", "03", "Leaf", true),
+            ]) {
+                let metadata =
+                    Uuid::parse_str(&format!("a1000000-0000-4000-8000-00000000{suffix}")).unwrap();
+                let stored = reference_storage_bytes(metadata.as_bytes());
+                let Value::Reference(id) = row[column("_IDRRef")] else {
+                    panic!("missing chart reference")
+                };
+                assert_ne!(id, [0; 16]);
+                assert_ne!(id, stored);
+                assert!(ids.insert(id));
+                assert_eq!(row[column("_PredefinedID")], Value::Binary16(stored));
+                assert_eq!(row[column("_ParentIDRRef")], Value::Reference(parent));
+                assert_eq!(row[column("_Version")], version);
+                assert_eq!(row[column("_Marked")], Value::Boolean(false));
+                assert_eq!(row[column("_Folder")], Value::Boolean(leaf));
+                assert_eq!(row[column("_Code")], Value::Text(code.into()));
+                assert_eq!(row[column("_Description")], Value::Text(description.into()));
+                assert_eq!(
+                    row[column("_Type")],
+                    if leaf {
+                        Value::Blob(blob.clone())
+                    } else {
+                        Value::NullBlob
+                    }
+                );
+                parent = id;
+            }
+        }
+    }
+}
+
+#[test]
+fn predefined_string_folders_require_matching_owner() {
+    use ibcmd_restructure::initial::InitialDateTime;
+    use ibcmd_restructure_engine::restructure::bootstrap::plan_file_exchange;
+
+    let clock = InitialDateTime::new([2026, 12, 3, 14, 30, 0]).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for (mode, length, expected) in [
+            (
+                Mode::Plain,
+                10,
+                "predefined folders require a hierarchical characteristic chart",
+            ),
+            (
+                Mode::Hierarchical,
+                11,
+                "predefined characteristic type differs from its owner",
+            ),
+        ] {
+            let input = staged_folders(profile, mode, length);
+            let error = plan_file_exchange(&input, &opts, clock).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{profile:?}/{mode:?}: {error:#}"
+            );
+        }
+    }
 }
 
 /// The native TypeIndex order differs from XML/descriptor generated-pair

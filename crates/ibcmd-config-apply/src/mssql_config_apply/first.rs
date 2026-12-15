@@ -571,6 +571,7 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
             write!(sql, "CONVERT(nvarchar(max),0x{})", hex_upper(&encoded))?;
         }
         InitialValue::Blob(value) => write!(sql, "0x{}", hex_upper(value))?,
+        InitialValue::NullBlob => sql.push_str("NULL"),
         InitialValue::ZeroReferenceType => sql.push_str("0x00000000"),
         InitialValue::UndefinedValueStorage => write!(
             sql,
@@ -599,12 +600,49 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
     Ok(())
 }
 
-fn server_rowversion_column(group: &InitialTableRows) -> Option<usize> {
-    let [row] = group.rows() else {
-        return None;
+#[derive(Clone, Copy)]
+struct SeedVersion<'a> {
+    column: usize,
+    key: Option<&'a str>,
+}
+
+fn seed_version(group: &InitialTableRows) -> Result<Option<SeedVersion<'_>>> {
+    let Some(column) = group
+        .columns()
+        .iter()
+        .position(|c| c.sql_type == SqlType::Timestamp)
+    else {
+        return Ok(None);
     };
-    row.iter()
-        .position(|value| matches!(value, InitialValue::SqlServerRowVersion))
+    for row in group.rows() {
+        match row[column] {
+            InitialValue::SqlServerRowVersion => {}
+            InitialValue::FileRowVersion => anyhow::bail!("File rowversion in SQL Server seed"),
+            InitialValue::PostgresRowVersion => {
+                anyhow::bail!("PostgreSQL rowversion in SQL Server seed")
+            }
+            _ => anyhow::bail!("invalid SQL Server seed rowversion"),
+        }
+    }
+    let key = if group.rows().len() > 1 {
+        let key = group
+            .definition()
+            .inline_pk
+            .as_deref()
+            .context("multiple seed versions require a primary key")?;
+        identifier(key)?;
+        ensure!(
+            group
+                .columns()
+                .iter()
+                .any(|c| c.name == key && c.sql_type == SqlType::Reference),
+            "seed rowversion key must be a reference"
+        );
+        Some(key)
+    } else {
+        None
+    };
+    Ok(Some(SeedVersion { column, key }))
 }
 
 fn insert_initial_records(
@@ -614,7 +652,8 @@ fn insert_initial_records(
 ) -> Result<()> {
     group.validate(group.definition())?;
     identifier(group.table())?;
-    let rowversion = server_rowversion_column(group);
+    let version = seed_version(group)?;
+    let rowversion = version.map(|v| v.column);
     let columns = group
         .columns()
         .iter()
@@ -626,18 +665,29 @@ fn insert_initial_records(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut prefix = format!("INSERT INTO dbo.{} ({})", group.table(), columns.join(","));
-    if let Some(index) = rowversion {
-        let column = &group.columns()[index].name;
+    if let Some(version) = version {
+        let column = &group.columns()[version.column].name;
         identifier(column)?;
         let relation = group.table();
-        writeln!(
-            sql,
-            "DECLARE @initial_rowversion{relation} TABLE (token binary(8) NOT NULL);"
-        )?;
-        write!(
-            prefix,
-            " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion{relation}(token)"
-        )?;
+        if let Some(key) = version.key {
+            writeln!(
+                sql,
+                "DECLARE @initial_rowversion{relation} TABLE (row_id binary(16) NOT NULL PRIMARY KEY,token binary(8) NOT NULL);"
+            )?;
+            write!(
+                prefix,
+                " OUTPUT inserted.{key},CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion{relation}(row_id,token)"
+            )?;
+        } else {
+            writeln!(
+                sql,
+                "DECLARE @initial_rowversion{relation} TABLE (token binary(8) NOT NULL);"
+            )?;
+            write!(
+                prefix,
+                " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion{relation}(token)"
+            )?;
+        }
     }
     prefix.push_str(" VALUES(");
     for row in group.rows() {
@@ -673,6 +723,7 @@ fn initial_predicate(
             write!(sql, "CONVERT(binary(8),{name})=@seed_version")?
         }
         InitialValue::EmptyString => write!(sql, "DATALENGTH({name})=0")?,
+        InitialValue::NullBlob => write!(sql, "{name} IS NULL")?,
         InitialValue::Text(value) => {
             let encoded = value
                 .encode_utf16()
@@ -762,6 +813,7 @@ fn assert_record_values(
         group.validate(table)?;
     }
     let count = group.map_or(0, |group| group.rows().len());
+    let version = group.map(seed_version).transpose()?.flatten();
     let mismatch = if group.is_some() {
         "first publication table differs from initial records"
     } else {
@@ -787,7 +839,10 @@ fn assert_record_values(
                 "SELECT @seed_count=COUNT_BIG(*) FROM dbo.{} WHERE ",
                 table.name
             )?;
-            for (index, (column, value)) in group.columns().iter().zip(*row).enumerate() {
+            let predicates = group.columns().iter().zip(*row).filter(|(_, value)| {
+                count == 1 || !matches!(value, InitialValue::SqlServerRowVersion)
+            });
+            for (index, (column, value)) in predicates.enumerate() {
                 identifier(&column.name)?;
                 if index != 0 {
                     proof.push_str(" AND ");
@@ -801,7 +856,22 @@ fn assert_record_values(
             )?;
         }
     }
-    if group.and_then(server_rowversion_column).is_some() {
+    if let Some(SeedVersion {
+        column,
+        key: Some(key),
+    }) = version
+    {
+        // The receipt lives in the outer batch. Match its keys against the
+        // held table after checking all typed values in the dynamic batch.
+        let relation = &table.name;
+        let column = &table.columns[column].name;
+        identifier(column)?;
+        writeln!(sql, "EXEC sys.sp_executesql N'{}';", quote_string(&proof))?;
+        writeln!(
+            sql,
+            "IF (SELECT COUNT_BIG(*) FROM @initial_rowversion{relation})<>{count} OR EXISTS(SELECT 1 FROM @initial_rowversion{relation} AS expected WHERE expected.token=0x0000000000000000 OR NOT EXISTS(SELECT 1 FROM dbo.{relation} AS actual WHERE actual.{key}=expected.row_id AND CONVERT(binary(8),actual.{column})=expected.token)) THROW 57304,'missing or changed generated seed rowversion',1;"
+        )?;
+    } else if version.is_some() {
         let relation = &table.name;
         writeln!(
             sql,
@@ -1365,6 +1435,66 @@ mod tests {
         sql.clear();
         assert!(initial_value(&mut sql, &InitialValue::LogicalDateTime(date), 6001).is_err());
         assert!(sql.is_empty());
+    }
+
+    #[test]
+    fn characteristic_seed_binds_each_rowversion_to_its_reference() -> Result<()> {
+        use ibcmd_restructure::schema::{TableView, characteristic_chart_entry, physical_tables};
+
+        let chart = characteristic_chart_entry(53, true, 9, false, 25, vec![])?;
+        let tables = physical_tables(&TableView::new(&chart)?)?;
+        let [table] = tables.as_slice() else {
+            anyhow::bail!("expected one characteristic chart relation");
+        };
+        let row = |id: u128| {
+            let folder = id <= 2;
+            vec![
+                InitialValue::Reference(id.to_be_bytes()),
+                InitialValue::SqlServerRowVersion,
+                InitialValue::Boolean(false),
+                InitialValue::Binary16((id + 1000).to_be_bytes()),
+                InitialValue::Reference((id.min(3) - 1).to_be_bytes()),
+                InitialValue::Boolean(!folder),
+                InitialValue::Text(id.to_string()),
+                InitialValue::Text(format!("Item{id}")),
+                if folder {
+                    InitialValue::NullBlob
+                } else {
+                    InitialValue::Blob(vec![1, 1, 2])
+                },
+            ]
+        };
+        // Verification sorts rows, so insertion order cannot identify a token.
+        let group = InitialTableRows::new(table, (1..=275).rev().map(row).collect())?;
+        let mut sql = String::new();
+        insert_initial_records(&mut sql, &group, 2000)?;
+        assert_eq!(
+            sql.matches("OUTPUT inserted._IDRRef,CONVERT(binary(8),inserted._Version)")
+                .count(),
+            275
+        );
+        assert!(!sql.contains("(_IDRRef,_Version,"));
+        assert_eq!(sql.matches(",NULL);").count(), 2);
+        assert_initial_records(&mut sql, table, Some(&group), 2000)?;
+        assert!(sql.contains("COUNT_BIG(*) FROM @initial_rowversion_Chrc53)<>275"));
+        assert!(sql.contains("token=0x0000000000000000"));
+        assert!(sql.contains("actual._IDRRef=expected.row_id"));
+        assert!(sql.contains("CONVERT(binary(8),actual._Version)=expected.token"));
+        assert!(!sql.contains("@seed_version"));
+        assert_eq!(sql.matches("_Type IS NULL").count(), 2);
+        assert_eq!(
+            sql.matches("DATALENGTH(_Type)=3 AND CONVERT(varbinary(max),_Type)=0x010102")
+                .count(),
+            273
+        );
+
+        let mut other = row(2);
+        other[1] = InitialValue::FileRowVersion;
+        let mixed = InitialTableRows::new(table, vec![row(1), other])?;
+        let mut sql = String::new();
+        assert!(insert_initial_records(&mut sql, &mixed, 2000).is_err());
+        assert!(sql.is_empty());
+        Ok(())
     }
 
     #[test]

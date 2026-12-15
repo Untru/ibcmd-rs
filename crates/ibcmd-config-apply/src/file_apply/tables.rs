@@ -68,7 +68,7 @@ pub(super) fn initial_records(
     );
     let mut records = Vec::new();
     records.try_reserve_exact(group.rows().len())?;
-    for row in group.rows() {
+    for (ordinal, row) in group.rows().iter().enumerate() {
         crate::cancel::check()?;
         let mut record = Vec::new();
         record.try_reserve_exact(row.len())?;
@@ -93,7 +93,7 @@ pub(super) fn initial_records(
                 InitialValue::ZeroDecimal => Cell::Number("0".into()),
                 InitialValue::Boolean(value) => Cell::Bool(*value),
                 InitialValue::FileRowVersion => {
-                    Cell::RowVersion(ibcmd_filedb::regenerated_row_version(0)?)
+                    Cell::RowVersion(ibcmd_filedb::regenerated_row_version(ordinal)?)
                 }
                 InitialValue::PostgresRowVersion => {
                     anyhow::bail!("PostgreSQL rowversion in File seed")
@@ -105,6 +105,7 @@ pub(super) fn initial_records(
                     Cell::String(String::new())
                 }
                 InitialValue::Text(value) => Cell::String(value.clone()),
+                InitialValue::NullBlob => Cell::Null,
                 InitialValue::Blob(value) => Cell::Binary(value.clone()),
                 InitialValue::ZeroReferenceType => Cell::Binary(vec![0; 4]),
                 InitialValue::UndefinedValueStorage => {

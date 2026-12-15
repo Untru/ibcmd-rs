@@ -69,3 +69,10 @@ An ordinary DataProcessor with a tabular section can pass import and CF
 export but fail its first application. Include the section, its declared
 attributes and generated types in the shared first-publication plan for
 8.3.27 and 8.5.1.
+
+### Predefined characteristic chart data (#1140)
+
+A chart can retain its predefined tree through a CF round trip and still
+fail first application. Bind the tree to its declaring chart and verify
+the resulting records on 8.3.27 and 8.5.1. Keep the two original
+inconsistent inputs separate from the valid hierarchical control.

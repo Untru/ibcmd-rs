@@ -340,6 +340,14 @@ fn characteristic_row(
     context: &DescriptorContext,
 ) -> Result<Brace> {
     let code = CodeType::of(properties)?;
+    characteristic_tree(
+        properties,
+        code,
+        characteristic_items(items, code, context)?,
+    )
+}
+
+fn characteristic_tree(properties: &Element, code: CodeType, children: Vec<Row>) -> Result<Brace> {
     let columns = vec![
         Column::new(1, "", ref_pattern(), 0),
         Column::new(2, "", simple_pattern("B"), 1),
@@ -370,11 +378,12 @@ fn characteristic_row(
         string_value(""),
         type_description(brace_list![Brace::str("Pattern")]),
     ]);
-    root.children = characteristic_items(items, code, context)?;
+    root.children = children;
     Ok(brace_list![Brace::num(1), value_tree(&columns, &[root])])
 }
 
-fn type_description(pattern: Brace) -> Brace {
+/// Wrap a value pattern in the predefined tree type-description envelope.
+pub fn type_description(pattern: Brace) -> Brace {
     brace_list![Brace::str("#"), Brace::atom(TYPE_DESCRIPTION_TYPE), pattern]
 }
 
@@ -387,19 +396,180 @@ fn characteristic_items(
         .iter()
         .map(|item| {
             let type_el = item.child("Type").map(canonical_type_prefixes);
-            let mut row = Row::new(vec![
-                predefined_ref(&item_id(item)?),
-                bool_value(flag(item, "IsFolder")),
-                string_value(text(item, "Name")),
+            let mut row = characteristic_item(
+                &item_id(item)?,
+                flag(item, "IsFolder"),
+                text(item, "Name"),
                 code.value(item),
-                string_value(text(item, "Description")),
-                type_description(type_pattern(type_el.as_ref(), context)?),
-                number_value("0"),
-            ]);
+                text(item, "Description"),
+                type_pattern(type_el.as_ref(), context)?,
+            );
             row.children = characteristic_items(&child_items(item), code, context)?;
             Ok(row)
         })
         .collect()
+}
+
+fn characteristic_item(
+    id: &str,
+    folder: bool,
+    name: &str,
+    code: Brace,
+    description: &str,
+    value_type: Brace,
+) -> Row {
+    Row::new(vec![
+        predefined_ref(id),
+        bool_value(folder),
+        string_value(name),
+        code,
+        string_value(description),
+        type_description(value_type),
+        number_value("0"),
+    ])
+}
+
+/// One predefined characteristic, using metadata identities for both ends of the parent link.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PredefinedCharacteristic {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub code: String,
+    pub description: String,
+    pub folder: bool,
+    pub pattern: Brace,
+}
+
+/// Read a freshly staged chart tree in parent-first order. Rebuild all columns,
+/// row numbers, typed values and child counts with the same writer as XML import.
+/// The caller binds each leaf pattern to the declared characteristic domain.
+pub fn verified_characteristics(
+    owner: &Element,
+    row: &Brace,
+) -> Result<Vec<PredefinedCharacteristic>> {
+    fn fields(node: &Brace) -> Result<&[Brace]> {
+        node.as_list()
+            .context("missing predefined characteristic value list")
+    }
+    fn string(node: &Brace) -> Result<&str> {
+        let [_, value] = fields(node)? else {
+            bail!("invalid predefined characteristic text value")
+        };
+        value
+            .as_str()
+            .context("missing predefined characteristic text")
+    }
+    fn children(
+        list: &Brace,
+        parent: Option<&str>,
+        out: &mut Vec<PredefinedCharacteristic>,
+    ) -> Result<Vec<Row>> {
+        let [_, _, items @ ..] = fields(list)? else {
+            bail!("invalid predefined characteristic children")
+        };
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let [
+                _,
+                _,
+                _,
+                reference,
+                folder,
+                name,
+                code,
+                description,
+                value_type,
+                _,
+                _,
+                tail @ ..,
+            ] = fields(item)?
+            else {
+                bail!("incomplete predefined characteristic")
+            };
+            let [_, _, value] = fields(reference)? else {
+                bail!("missing predefined characteristic reference")
+            };
+            let [_, id] = fields(value)? else {
+                bail!("invalid predefined characteristic reference")
+            };
+            let id = id
+                .as_atom()
+                .context("missing predefined characteristic UUID")?;
+            if !super::types::is_uuid(id) || id == NIL_UUID {
+                bail!("invalid predefined characteristic UUID")
+            }
+            let folder = folder == &bool_value(true);
+            let name = string(name)?;
+            super::common::validate_registry_identity(name, &[])?;
+            let code = string(code)?;
+            let description = string(description)?;
+            let [_, _, stored] = fields(value_type)? else {
+                bail!("invalid characteristic type description")
+            };
+            let pattern = match fields(stored)? {
+                [_] if folder => pattern(Vec::new()),
+                [_, member] if !folder => pattern(vec![member.clone()]),
+                _ => bail!("invalid folder or leaf type pattern"),
+            };
+            let mut rebuilt = characteristic_item(
+                id,
+                folder,
+                name,
+                string_value(code),
+                description,
+                pattern.clone(),
+            );
+            out.push(PredefinedCharacteristic {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                code: code.into(),
+                description: description.into(),
+                folder,
+                pattern,
+            });
+            match tail {
+                [] => {}
+                [nested] if folder => rebuilt.children = children(nested, Some(id), out)?,
+                _ => bail!("invalid predefined characteristic nesting"),
+            }
+            rows.push(rebuilt);
+        }
+        Ok(rows)
+    }
+
+    let [_, tree] = fields(row)? else {
+        bail!("invalid predefined characteristic tree")
+    };
+    let [_, _, data] = fields(tree)? else {
+        bail!("invalid predefined characteristic columns")
+    };
+    let [.., roots, _, _] = fields(data)? else {
+        bail!("missing predefined characteristic roots")
+    };
+    let [_, _, root] = fields(roots)? else {
+        bail!("expected one predefined characteristic root")
+    };
+    let list = fields(root)?
+        .last()
+        .context("empty predefined characteristic root")?;
+    let props = owner
+        .child("Properties")
+        .context("missing chart properties")?;
+    let mut items = Vec::new();
+    let rows = children(list, None, &mut items)?;
+    if &characteristic_tree(props, CodeType::of(props)?, rows)? != row {
+        bail!("unrepresented predefined characteristic layout or value")
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    for item in &items {
+        if !ids.insert(&item.id) || !names.insert(item.name.to_lowercase()) {
+            bail!("duplicate predefined characteristic identity")
+        }
+    }
+    Ok(items)
 }
 
 /// A `<Type>` whose `v8:Type` names spell their namespace with a prefix of
@@ -1041,5 +1211,98 @@ mod tests {
             error.contains("without ExtDimensionTypes"),
             "unexpected error: {error}"
         );
+    }
+
+    fn chart_tree(version: &str, value_type: &str) -> Result<(Element, Brace)> {
+        let owner = parse_element_tree(format!(r#"<ChartOfCharacteristicTypes><Properties>
+            <Name>CovTemplate</Name><CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength>
+            <Hierarchical>true</Hierarchical><FoldersOnTop>true</FoldersOnTop>{value_type}
+        </Properties></ChartOfCharacteristicTypes>"#).as_bytes())?;
+        let tree = parse_element_tree(format!(r#"<PredefinedData>
+            <Item id="a1000000-0000-4000-8000-000000001200">
+                <Name>Root</Name><Code>01</Code><Description>Root</Description><IsFolder>true</IsFolder><Type/>
+                <ChildItems><Item id="a1000000-0000-4000-8000-000000001211">
+                    <Name>Group</Name><Code>02</Code><Description>Group</Description><IsFolder>true</IsFolder><Type/>
+                    <ChildItems><Item id="a1000000-0000-4000-8000-000000001212">
+                        <Name>Leaf</Name><Code>03</Code><Description>Leaf</Description>{value_type}
+                    </Item></ChildItems>
+                </Item></ChildItems>
+            </Item>
+        </PredefinedData>"#).as_bytes())?;
+        let context = DescriptorContext::with_files(Path::new("."), version, &[])?;
+        let items = tree.children_named("Item").collect::<Vec<_>>();
+        let row = predefined_tree(
+            "ChartOfCharacteristicTypes",
+            &owner,
+            &items,
+            false,
+            &context,
+        )?
+        .unwrap();
+        Ok((owner, row))
+    }
+
+    const CHART_STRING: &str = r#"<Type><Type>xs:string</Type><StringQualifiers><Length>10</Length><AllowedLength>Variable</AllowedLength></StringQualifiers></Type>"#;
+
+    #[test]
+    fn verified_characteristics_preserve_parent_order_and_leaf_patterns() -> Result<()> {
+        const REF: &str = "f913f451-ea5c-4121-8bab-fe671c485e2f";
+        let reference = format!("<Type><TypeId>{REF}</TypeId></Type>");
+        for version in ["2.20", "2.21"] {
+            for (ty, expected) in [
+                (CHART_STRING, string_pattern(10)),
+                (
+                    reference.as_str(),
+                    pattern(vec![brace_list![Brace::str("#"), Brace::uuid(REF)]]),
+                ),
+            ] {
+                let (owner, row) = chart_tree(version, ty)?;
+                let items = verified_characteristics(&owner, &row)?;
+                let [root, group, leaf] = items.as_slice() else {
+                    panic!("incomplete hierarchy")
+                };
+                assert_eq!(root.parent_id, None);
+                assert_eq!(group.parent_id.as_ref(), Some(&root.id));
+                assert_eq!(leaf.parent_id.as_ref(), Some(&group.id));
+                assert!(root.folder && group.folder && !leaf.folder);
+                assert_eq!(group.pattern, pattern(Vec::new()));
+                assert_eq!(
+                    (&*leaf.name, &*leaf.code, &*leaf.description),
+                    ("Leaf", "03", "Leaf")
+                );
+                assert_eq!(leaf.pattern, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_characteristics_reject_corrupt_tree_or_aliased_identities() -> Result<()> {
+        use crate::metadata_model::brace::{parse_row_strict, serialize};
+        let (owner, row) = chart_tree("2.21", CHART_STRING)?;
+        let source = serialize(&row).replace("\r\n", "");
+        for (before, after) in [
+            ("{2,3,7,", "{2,7,7,"),
+            ("{2,2,7,", "{2,2,6,"),
+            (
+                "a1000000-0000-4000-8000-000000001212",
+                "a1000000-0000-4000-8000-000000001200",
+            ),
+            ("a1000000-0000-4000-8000-000000001212", NIL_UUID),
+            (r#"{"B",1},{"S","Group"}"#, r#"{"B",0},{"S","Group"}"#),
+            (r#"{"S",25,1}"#, r#"{"S",26,1}"#),
+            (r#"{"S","Leaf"}"#, r#"{"S","Root"}"#),
+            (r#"{"Pattern",{"S",10,1}}"#, r#"{"Pattern"}"#),
+            (TYPE_DESCRIPTION_TYPE, PREDEFINED_REF_TYPE),
+        ] {
+            let altered = source.replacen(before, after, 1);
+            assert_ne!(source, altered, "missing mutation {before}");
+            let malformed = parse_row_strict(altered.as_bytes())?;
+            assert!(
+                verified_characteristics(&owner, &malformed).is_err(),
+                "accepted change to {before}"
+            );
+        }
+        Ok(())
     }
 }

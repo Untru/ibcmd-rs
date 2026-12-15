@@ -446,7 +446,7 @@ mod calculation_chart;
 pub use calculation_chart::{calculation_chart_entries, calculation_register_entry};
 pub use ibcmd_schema::calculation_chart as calculation_layout;
 mod characteristic_chart;
-pub use characteristic_chart::characteristic_chart_entry;
+pub use characteristic_chart::{characteristic_chart_entry, characteristic_state_entry};
 pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
 mod document_journal;
 pub use document_journal::document_journal_entry;

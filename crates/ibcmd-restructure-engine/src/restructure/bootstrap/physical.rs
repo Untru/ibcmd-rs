@@ -710,7 +710,7 @@ pub(super) fn build(
     allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for chart in characteristic_charts {
-        running.reserve();
+        chart.allocate_state(&mut running)?;
         chart.append_names(&running.names_after, &mut table_names)?;
     }
     // Account charts also reserve a number after Consts, without a DBNames entry.
@@ -1000,6 +1000,7 @@ pub(super) fn build(
         )?;
     }
     for chart in characteristic_charts {
+        let start = tables.len();
         chart.append_tables(
             &running.names_after,
             &context.refs,
@@ -1007,6 +1008,17 @@ pub(super) fn build(
             &mut schema,
             &mut tables,
         )?;
+        let [table] = &tables[start..] else {
+            anyhow::bail!("unexpected characteristic chart relation count");
+        };
+        if let Some(rows) = chart.initial_rows(table, publication_identity)? {
+            initial_rows.push(rows);
+            initial_rows.push(chart.append_state(
+                &running.names_after,
+                &mut schema,
+                &mut tables,
+            )?);
+        }
     }
     for owner in business_task {
         owner.append_tables(

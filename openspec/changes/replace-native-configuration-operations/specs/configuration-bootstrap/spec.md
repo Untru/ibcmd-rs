@@ -951,3 +951,26 @@ The planner SHALL bind a managed journal form to its exact declaring class, name
 #### Scenario: Reject incomplete or foreign declarations
 - **WHEN** the declaring class, owner, form descriptor or form bundle is invalid
 - **THEN** the planner SHALL reject the staged graph before publishing any relation
+
+### Requirement: Publish verified predefined characteristic chart records
+
+First application on 8.3.27 and 8.5.1 SHALL verify a predefined asset
+against its declaring chart before publishing it. The planner SHALL
+preserve the chart's declared hierarchy and value domain.
+
+#### Scenario: Apply a supported hierarchical chart twice
+- **GIVEN** a hierarchical chart with predefined folders and a leaf whose type matches the declared bounded string or single catalog reference
+- **WHEN** the configuration is applied to an empty base
+- **THEN** the published chart and retained asset SHALL agree with the stored item identities, parents, folder flags, codes, descriptions and value types
+- **AND** applying the same configuration again SHALL preserve the records and their versions without duplicates
+- **AND** the chart initialization state SHALL be accessible under the same owner and report initialized
+
+#### Scenario: The supplied tree conflicts with its chart
+- **GIVEN** folders and reference leaves under a nonhierarchical chart with a bounded string type
+- **WHEN** the planner cannot establish a verified representation for that combination
+- **THEN** it SHALL refuse before writing any changes, preserving the incoming tree and owner declaration
+
+#### Scenario: Reject missing ownership or incomplete data
+- **GIVEN** an unbound or unknown asset, an incomplete tree or an ambiguous item identity
+- **WHEN** first application is planned
+- **THEN** the planner SHALL refuse before publishing the configuration or inserting any records

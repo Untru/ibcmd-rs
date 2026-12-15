@@ -437,3 +437,14 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 
 - [ ] 7-service-owners (#1103). Verify the closed service descriptors,
   their rejection cases and the initial XML and CF cycles on each backend.
+
+- [x] 7-chart-predefined-inputs (#1140). Reproduce both original
+  control-1118-typed cases unchanged and establish their independent
+  outcomes on 8.3.27 and 8.5.1. Add a separate consistent hierarchical
+  control with a leaf type in the owner's domain.
+- [x] 7-chart-predefined-rows (#1140). Bind the complete predefined tree
+  to its chart, verify the physical records and exercise rejected assets
+  before publication.
+- [x] 7-chart-predefined-replay (#1140). Check first and repeated application,
+  Chrc rows and export on File, SQL Server and PostgreSQL for both profiles.
+  Read the hierarchy and value types through COM on the File controls.

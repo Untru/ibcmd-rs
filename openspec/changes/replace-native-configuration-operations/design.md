@@ -317,3 +317,29 @@ from new tables. Only the measured nullable user name admits a typed empty
 string. The adapters check the empty preimage and bind the inserted rows
 under the same transaction or private File generation. Recovery evidence
 distinguishes the mutation from a metadata-only first publication.
+
+### Predefined characteristic chart data (#1140)
+
+Resolve the staged .7 asset by the chart UUID and decode the complete
+tree before publication. Check the hierarchy, identities and declared
+value types against the owner. Retain the descriptor and asset together
+with the verified physical records. Accepting only the asset would let
+export succeed even if the application could not read the records.
+
+For the hierarchical Auto profile the owner has a distinct ChrcSInf
+entry in DBNames. Use the chart reservation for that relation and store
+the initialized flag with the main rows. Use the actual backend for
+row versions even on family-only targets without an exchange clock.
+
+Use separate hierarchical charts with a bounded string or a single
+catalog reference inside the owner's domain. Check the actual Chrc rows and read the hierarchy
+and type through a COM connection to the disposable File database.
+Repeat application without changing the source and compare identities,
+parents, types and row versions. Verify physical records on SQL Server
+and PostgreSQL as well.
+
+Keep control-1118-typed-folders and control-1118-typed-wide unchanged.
+Both contain folders and CatalogRef.Probe leaves under a nonhierarchical
+String(10) owner. Establish the independent outcome for each profile
+before treating either acceptance or refusal as verified. Do not infer
+missing hierarchy settings, flatten the tree or substitute a string type.
