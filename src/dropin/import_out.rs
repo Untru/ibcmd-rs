@@ -186,6 +186,12 @@ fn compare_source_files(
             ibcmd_xml::equal_ignoring_source_formatting(&rendered_bytes, &source_bytes)
         } else {
             strict_source_content_equal(relative, &rendered_bytes, &source_bytes)
+                || (kind == "CF"
+                    && relative == "Configuration.xml"
+                    && ibcmd_xml::metadata::matches_configuration_reader_edition(
+                        &source_bytes,
+                        &rendered_bytes,
+                    ))
         };
         ensure!(same, "compiled {kind} differs at {relative}");
     }
