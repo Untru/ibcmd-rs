@@ -2245,6 +2245,7 @@ fn settings_composer_builtin_type_reference(type_id: &str) -> Option<&'static st
 pub(super) fn build_metadata_field_type_reference_index_from_texts(
     rows: &[MetadataTextRow],
     type_index: &BTreeMap<String, String>,
+    reused_references: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeMap<String, String> {
     let per_row = |row: &MetadataTextRow| {
         // Each child's type is read from the values enclosing its header, so
@@ -2264,6 +2265,26 @@ pub(super) fn build_metadata_field_type_reference_index_from_texts(
             let [ConstantValueType::Reference { reference }] = value_types.as_slice() else {
                 continue;
             };
+            // The UUID key alone cannot distinguish different reference
+            // types declared by two owners of a copied attribute.
+            if !reused_references.is_empty()
+                && let Some(paths) = reused_references.get(&header.uuid.to_ascii_lowercase())
+                && paths.len() > 1
+                && let (Some(kind), Some(owner)) = (row.kind.as_deref(), row.header.as_ref())
+                && let Some(path) = standalone_child_reference(
+                    kind,
+                    &owner.name,
+                    &owner.uuid,
+                    &row.text,
+                    marker_start,
+                    &header,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )
+                && paths.contains(&path)
+            {
+                pairs.push((path, reference.clone()));
+            }
             pairs.push((header.uuid, reference.clone()));
         }
         pairs

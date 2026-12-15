@@ -31,7 +31,10 @@ pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_
 
 #[test]
 fn saved_fields_round_trip_with_shared_attribute_uuids() {
-    let temp = TempDirectory::new();
+    let temp = crate::common::Scratch::new("ibcmd-rs-form-owners");
+    if crate::common::keep_fixtures() {
+        eprintln!("form owner fixtures: {}", temp.display());
+    }
     let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args([
             "-B",
@@ -41,9 +44,9 @@ fn saved_fields_round_trip_with_shared_attribute_uuids() {
             env!("CARGO_BIN_EXE_ibcmd-rs"),
             "--form-owners",
         ])
-        .env("TMPDIR", &temp.0)
-        .env("TMP", &temp.0)
-        .env("TEMP", &temp.0)
+        .env("TMPDIR", &temp)
+        .env("TMP", &temp)
+        .env("TEMP", &temp)
         .output()
         .unwrap();
     assert!(
@@ -55,7 +58,7 @@ fn saved_fields_round_trip_with_shared_attribute_uuids() {
     let stdout = String::from_utf8(result.stdout).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(stdout.lines().last().unwrap()).unwrap(),
-        serde_json::json!({"summary": {"ok": 48}})
+        serde_json::json!({"summary": {"ok": 88}})
     );
 }
 

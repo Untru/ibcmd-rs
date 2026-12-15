@@ -1,6 +1,7 @@
 """Exercise #1123 probes on an explicit ibcmd-rs executable, without a database."""
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -96,7 +97,10 @@ def refusal_status(label, code, output, log):
     elif error.get("code") != "conversion.edt-encode-preflight-failed":
         return "unexpected"
     elif label == "1118-predefined":
-        if reason not in message:
+        # One preflight error lists all blocked kinds alongside supported ones.
+        blocked = [line for line in message.splitlines() if "[BLOCKED:" in line]
+        if (len(blocked) != 1 or not blocked[0].lstrip().startswith("ChartOfCharacteristicTypes ")
+                or "[BLOCKED: read error: CovTemplate: predefined: " + reason not in blocked[0]):
             return "unexpected"
     elif not message.endswith(reason):
         return "unexpected"
@@ -125,7 +129,10 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
     before = shutil.disk_usage(tempfile.gettempdir()).free
     if before < 256 * 1024**2:
         raise RuntimeError("need 256 MiB free for the small probe")
-    with tempfile.TemporaryDirectory(prefix="report-trial-") as tmp:
+    keep = os.environ.get("IBCMD_TEST_KEEP_FIXTURES") == "1"
+    trial = (nullcontext(tempfile.mkdtemp(prefix="report-trial-")) if keep
+             else tempfile.TemporaryDirectory(prefix="report-trial-"))
+    with trial as tmp:
         root = Path(tmp).resolve()
         if isinstance(source, bytes):
             (root / ("input.cf" if "input.cf" in command.split() else "input.cfe")).write_bytes(source)
@@ -185,10 +192,11 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
                 status = "unchanged"
                 outcome = previous
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-    if root.exists():
+    if not keep and root.exists():
         raise RuntimeError(f"scratch not removed: {root}")
     row = dict(case=label, status=status, exit=result.returncode, command=command,
-               removed=str(root), bytes=size, free_before=before, free_after=shutil.disk_usage(root.parent).free)
+               bytes=size, free_before=before, free_after=shutil.disk_usage(root.parent).free)
+    row["kept" if keep else "removed"] = str(root)
     if status == "unexpected":
         row["detail"] = log[-700:]
     print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -212,6 +220,11 @@ def check_form_owners(check, build, platform):
         raise RuntimeError("incomplete form owner controls")
     cases.extend(trials.form_column_owner_cases(build))
     cases.extend(trials.form_composite_owner_cases(build))
+    cases.extend(trials.form_linked_owner_cases(build))
+    cases.extend(trials.form_uppercase_owner_cases(build))
+    for owner in ("CovTemplate", "CovExplanation_Cov"):
+        expected.update(f"1147-linked-{mode}-{owner}" for mode in ("both", "first", "second"))
+        expected.update(f"1147-uppercase-{mode}-{owner}" for mode in ("distinct", "shared-renamed"))
     expected.update({"1147-column-distinct", "1147-column-shared",
                      "1147-composite-with-save", "1147-composite-no-save"})
     if len(cases) != len(expected) or {label for label, _ in cases} != expected:

@@ -171,10 +171,12 @@ impl OfflineFormContextFactory {
             );
         }
         let type_index = indexes.references;
-        let object_refs = build_metadata_object_reference_index_from_texts(&metadata);
+        let object_indexes = build_metadata_object_reference_indexes_from_texts(&metadata);
+        let object_refs = object_indexes.references;
         let field_type_refs = Arc::new(build_metadata_field_type_reference_index_from_texts(
             &metadata,
             &type_index,
+            &object_indexes.reused_references,
         ));
         let defined = build_metadata_type_set_leaf_index_from_texts(&metadata, &type_index);
         let information_register_field_refs =
