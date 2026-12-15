@@ -12169,7 +12169,7 @@ mod tests {
         fs::write(
             &xml_path,
             br#"<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.23">
   <Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
     <Properties><Name>Order</Name></Properties>
   </Document>
@@ -12182,7 +12182,7 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.to_string().contains("unsupported metadata XML"));
-        assert!(error.to_string().contains("XML dialect 2.22"));
+        assert!(error.to_string().contains("XML dialect 2.23"));
     }
 
     const MANAGED_FORM_DESCRIPTOR: &[u8] = b"<MetaDataObject><CommonForm><Properties><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>";
@@ -12212,7 +12212,7 @@ mod tests {
             "Item",
         );
         let axes =
-            super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.22").unwrap());
+            super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.23").unwrap());
 
         let error = super::prepare_form_body_row(
             &test_sql(),
@@ -12226,7 +12226,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("unsupported Form body"));
-        assert!(error.to_string().contains("XML dialect 2.22"));
+        assert!(error.to_string().contains("XML dialect 2.23"));
     }
 
     #[test]
