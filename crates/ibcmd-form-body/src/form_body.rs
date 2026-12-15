@@ -20072,7 +20072,7 @@ fn form_item_unnamed_binding_physical_path(
         if let [kind, uuid] = members.as_slice()
             && kind.trim() == "0"
             && let Some(uuid) = parse_non_zero_uuid(uuid.trim())
-            && form_uuid_entry(object_refs, &uuid).is_none()
+            && !object_refs.contains_key(&uuid)
         {
             unnamed = true;
         }
