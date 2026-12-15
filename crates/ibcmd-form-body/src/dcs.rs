@@ -1361,9 +1361,12 @@ pub fn transliterate_form_attributes_conditional_appearance_document(
 /// with, taken from the same policy the typed writer emits against.
 fn form_attributes_conditional_appearance_wrapper_local() -> Option<String> {
     let policy = ibcmd_schema::bundled_dcs_form_attributes_conditional_appearance_policy().ok()?;
-    let qname = policy.wrapper_qname();
-    let local = qname.rsplit_once('}').map(|(_, local)| local)?;
-    (!local.is_empty() && !local.contains(':')).then(|| local.to_string())
+    form_attributes_policy_local(policy.wrapper_qname()).map(str::to_owned)
+}
+
+fn form_attributes_policy_local(expanded: &str) -> Option<&str> {
+    let (_, local) = expanded.rsplit_once('}')?;
+    (!local.is_empty() && !local.contains(':')).then_some(local)
 }
 
 /// Moves a rendered Form-wide conditional appearance from the depth its
@@ -2140,15 +2143,8 @@ impl<'a> DataCompositionXmlWriter<'a> {
         // Attributes fragment has a Settings wrapper around the rule.
         let account_type_operand = *mode == DataCompositionDocumentMode::FormListSettingsChild
             && namespace == Some(DCS_SETTINGS_NS)
-            && local == b"right"
-            && self
-                .element_stack
-                .first()
-                .is_some_and(|root| root.local == b"Settings")
-            && self.element_stack.last().is_some_and(|parent| {
-                parent.xsi_type_local.as_deref() == Some("FilterItemComparison")
-            })
-            && data_composition_xsi_type_is(reader, event, ENTERPRISE_NS, b"AccountType")?;
+            && data_composition_xsi_type_is(reader, event, ENTERPRISE_NS, b"AccountType")?
+            && self.is_form_attributes_comparison_right(local)?;
         if *mode == DataCompositionDocumentMode::FormListSettingsChild {
             // A generated prefix in a `ListSettings` child is declared at the
             // point of use and numbered by the element's depth in `Form.xml`,
@@ -2286,12 +2282,13 @@ impl<'a> DataCompositionXmlWriter<'a> {
             } else {
                 value
             };
-            let rendered = if account_type_operand && attr_name == "xsi:type" {
-                Some(DcsRenderedQName {
-                    value: format!("{}:AccountType", form_root_declared_prefix(ENTERPRISE_NS)?),
-                    declaration: None,
-                })
-            } else if attr_name == "xsi:type" {
+            let rendered = if attr_name == "xsi:type" {
+                if account_type_operand {
+                    let prefix = form_root_declared_prefix(ENTERPRISE_NS)?;
+                    let (_, type_name) = value.split_once(':')?;
+                    rendered_attributes.push((attr_name, format!("{prefix}:{type_name}")));
+                    continue;
+                }
                 let rendered = self.render_xsi_type(
                     reader,
                     &value,
@@ -2761,6 +2758,26 @@ impl<'a> DataCompositionXmlWriter<'a> {
             expanded.namespace = element_namespace.map(<[u8]>::to_vec);
         }
         self.render_expanded_qname(expanded, element_local)
+    }
+
+    fn is_form_attributes_comparison_right(&self, local: &[u8]) -> Option<bool> {
+        let appearance =
+            ibcmd_schema::bundled_dcs_form_attributes_conditional_appearance_policy().ok()?;
+        let filter = ibcmd_schema::bundled_dcs_filter_policy().ok()?;
+        let root = form_attributes_policy_local(appearance.storage_root_qname())?;
+        let comparison = form_attributes_policy_local(filter.comparison_item_type_qname())?;
+        let right = form_attributes_policy_local(filter.right_qname())?;
+        Some(
+            local == right.as_bytes()
+                && self
+                    .element_stack
+                    .first()
+                    .is_some_and(|frame| frame.local == root.as_bytes())
+                && self.element_stack.last().is_some_and(|frame| {
+                    frame.namespace.as_deref() == Some(DCS_SETTINGS_NS)
+                        && frame.xsi_type_local.as_deref() == Some(comparison)
+                }),
+        )
     }
 
     fn render_xsi_type(
