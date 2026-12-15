@@ -788,8 +788,18 @@ fn source_with_additions(
         roles::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
-    let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
+    let context = if matches!(
+        additions.business_task,
+        Some(business_task::Mode::Section { .. })
+    ) {
+        // The 1112 controls keep 8.3.27 compatibility on both runtimes. Compile
+        // EnumValue against the in-memory configuration to use that same revision.
+        DescriptorContext::with_closed_files(&source, version, &files, facts.shape)
+    } else {
+        DescriptorContext::with_files(&source, version, &files)
+    }
+    .unwrap();
     let mut staged_rows = BTreeMap::new();
     staged_rows.insert("root".into(), deflate(&root::root_row(&facts)).unwrap());
     for entry in context.index.objects.values() {

@@ -4,6 +4,7 @@ use crate::{
         caches::{
             facts::ObjectFacts,
             help_props::{Entry as HelpEntry, initial_ref_type_property},
+            members::{Members, SectionMember},
             names_tables::{NamesTables, NewTable, business_process_point_entry},
             order::iteration_order,
             registry::initial_class,
@@ -42,7 +43,7 @@ use ibcmd_restructure::{
         DbSchema, FieldEntry, PhysicalTable, TableView, TaskShape, business_process_entries,
         business_task_layout as l, physical_tables, task_entry,
     },
-    service_cache::{TYPE_PATTERN_CLASS, TYPE_SET_ORDER},
+    service_cache::{TABULAR_SECTION_TAG, TYPE_PATTERN_CLASS, TYPE_SET_ORDER},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -105,6 +106,7 @@ pub(super) struct Owner {
     description_length: u32,
     task: Option<String>,
     addresses: Vec<Address>,
+    pub(super) members: Option<Members>,
     flowchart: Option<ProcessFlowchart>,
     include_help: bool,
     standard_commands: bool,
@@ -222,7 +224,7 @@ pub(super) fn decode(
         l::TASK_SLOTS
     };
     ensure!(
-        names.types.len() == source_slots.len(),
+        names.types.len() == source_slots.len() + 2 * facts.sections.len(),
         "process/task generated type count differs"
     );
     for (generated, (category, index)) in names.types.iter().zip(source_slots) {
@@ -251,6 +253,47 @@ pub(super) fn decode(
             index: *index,
         });
     }
+    // The descriptor index lists the owner slots first, then a section
+    // and row pair for each section. These pairs belong to the section.
+    let members = if kind == Kind::Process && !facts.sections.is_empty() {
+        let members = Members::parse(kind.kind(), tree)?;
+        ensure!(
+            members.attributes.is_empty()
+                && members
+                    .sections
+                    .iter()
+                    .map(|s| (&s.uuid, &s.name))
+                    .eq(facts.sections.iter().map(|s| (&s.uuid, &s.name))),
+            "process section membership differs from descriptor"
+        );
+        for (pair, (ty, value)) in names
+            .types
+            .iter()
+            .skip(source_slots.len())
+            .zip(facts.sections.iter().flat_map(|s| &s.types))
+        {
+            ensure!(
+                &pair.type_id == ty && &pair.value_id == value,
+                "process section types differ from descriptor"
+            );
+            for raw in [ty, value] {
+                let id = super::wire_uuid(raw)?;
+                let builtin = ibcmd_metadata_model::metadata_model::types::builtin_type_qname(
+                    &id.to_string(),
+                )
+                .is_some();
+                ensure!(
+                    !builtin
+                        && generated_identities.insert(id)
+                        && TYPE_SET_ORDER.iter().all(|r| !r.eq_ignore_ascii_case(raw)),
+                    "aliased or reserved process section type"
+                );
+            }
+        }
+        Some(members)
+    } else {
+        None
+    };
     let mut addresses = Vec::new();
     let mut member_names = BTreeSet::new();
     if let Some(children) = object.child("ChildObjects") {
@@ -259,6 +302,11 @@ pub(super) fn decode(
                 // The separately stored managed Form census was already
                 // bound through the exact declaring parent/class before
                 // this owner projection. It creates no application field.
+                continue;
+            }
+            if child.name == TABULAR_SECTION_TAG && members.is_some() {
+                // The bootstrap census checked every section and column
+                // against the owner-qualified descriptor before decoding.
                 continue;
             }
             ensure!(
@@ -313,7 +361,13 @@ pub(super) fn decode(
         }
     }
     ensure!(
-        addresses.len() == names.children.len(),
+        addresses.len()
+            + members
+                .iter()
+                .flat_map(|m| &m.sections)
+                .map(|s| 1 + s.attributes.len())
+                .sum::<usize>()
+            == names.children.len(),
         "unrepresented process/task inline children"
     );
     let flowchart = staged
@@ -350,6 +404,7 @@ pub(super) fn decode(
         description_length,
         task,
         addresses,
+        members,
         flowchart,
         include_help: flag("IncludeHelpInContents")?,
         standard_commands: flag("UseStandardCommands")?,
@@ -388,6 +443,9 @@ pub(super) fn bind(owners: &[Owner], common: &CommonAttributes) -> Result<()> {
     Ok(())
 }
 impl Owner {
+    fn sections(&self) -> &[SectionMember] {
+        self.members.as_ref().map_or(&[], |m| &m.sections)
+    }
     pub(super) fn has_flowchart(&self) -> bool {
         self.kind == Kind::Process && self.flowchart.is_some()
     }
@@ -435,12 +493,22 @@ impl Owner {
                 flags: (0, 0),
             });
         }
+        if !self.sections().is_empty() {
+            crate::restructure::caches::registry::append_section_records(
+                &mut result,
+                &mut |class| initial_class(classes, class),
+                self.kind.kind(),
+                &self.header.uuid,
+                self.sections(),
+            )?;
+        }
         Ok(result)
     }
     pub(super) fn allocation_count(&self) -> Option<usize> {
         1usize
             .checked_add(usize::from(self.kind == Kind::Process))?
-            .checked_add(self.addresses.len())
+            .checked_add(self.addresses.len())?
+            .checked_add(super::physical::section_allocation_count(self.sections())?)
     }
     pub(super) fn allocate_main(&self, running: &mut Running) -> Result<()> {
         running.allocate(&self.header.uuid, self.kind.table())?;
@@ -457,7 +525,8 @@ impl Owner {
         for member in &self.addresses {
             running.allocate(&member.header.uuid, "Fld")?;
         }
-        super::physical::allocate_shared_fields(&self.header.uuid, running, common)
+        super::physical::allocate_shared_fields(&self.header.uuid, running, common)?;
+        super::physical::allocate_sections(running, self.sections())
     }
     fn number(&self, names: &DbNames, kind: &str) -> Result<u64> {
         names
@@ -516,8 +585,9 @@ impl Owner {
             .map(|a| field(&a.uuid, &a.name, &a.pattern))
             .collect::<Result<Vec<_>>>()?;
         let candidates = if self.kind == Kind::Process {
-            let [main, points] = business_process_entries(
-                self.number(names, l::PROCESS_TABLE)?,
+            let main_number = self.number(names, l::PROCESS_TABLE)?;
+            let [mut main, points] = business_process_entries(
+                main_number,
                 self.number(names, l::POINT_TABLE)?,
                 self.number_length,
                 singleton_task(owners)
@@ -525,6 +595,17 @@ impl Owner {
                     .transpose()?,
                 &common,
             )?;
+            let owner = format!("{}{main_number}", l::PROCESS_TABLE);
+            for section in self.sections() {
+                let subtable = crate::restructure::entry::subtable_for_owner(
+                    names,
+                    &context.refs,
+                    crate::restructure::entry::SectionOwner::BusinessProcess,
+                    &owner,
+                    section,
+                )?;
+                ibcmd_restructure::schema::push_subtable(&mut main, subtable)?;
+            }
             vec![main, points]
         } else {
             let processes = self
@@ -693,12 +774,25 @@ impl Owner {
             );
             attribute_lines.push(attribute_property(name, pattern, false, names)?);
         }
+        for section in self.sections() {
+            ensure!(
+                reserved.insert(section.name.to_lowercase()),
+                "duplicate process section property"
+            );
+        }
+        let section_blocks = super::physical::append_section_xdto(
+            family,
+            &self.header.name,
+            self.sections(),
+            names,
+            &mut attribute_lines,
+        )?;
         Ok(InitialObject {
             family,
             name: &self.header.name,
             standard_lines,
             attribute_lines,
-            section_blocks: Vec::new(),
+            section_blocks,
         })
     }
 }
@@ -735,6 +829,11 @@ pub(super) fn append_caches(
                 })
                 .collect(),
         });
+        super::physical::append_section_types(
+            kind.kind(),
+            items.iter().map(|o| &o.facts),
+            sections,
+        )?;
         for owner in items {
             sets.add_object(
                 kind.kind(),
