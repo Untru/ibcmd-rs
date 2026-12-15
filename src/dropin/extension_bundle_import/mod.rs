@@ -103,6 +103,7 @@ impl Archive {
                 version
             }
             Some(version @ Version::V2_21) => version,
+            Some(Version::V2_22) => anyhow::bail!("no measured CFE storage for XML 2.22"),
             None => match manifest.identity().storage_format {
                 Layout::SOURCE_8327_FORMAT => Version::V2_20,
                 Layout::SOURCE_851529_FORMAT => Version::V2_21,

@@ -324,6 +324,7 @@ fn expected_postimage(
                 }
             }
             Version::V2_21 => {}
+            Version::V2_22 => anyhow::bail!("no measured SQL extension activation for XML 2.22"),
         }
     }
     Ok((cas, stage))

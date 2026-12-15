@@ -37,6 +37,7 @@ fn as_profile(platform: PlatformSpec) -> Result<BootstrapProfile> {
     match platform.release() {
         [8, 3, 27] => Ok(BootstrapProfile::Platform83),
         [8, 5, 1] => Ok(BootstrapProfile::Platform85),
+        [8, 5, 4] => Ok(BootstrapProfile::Platform854),
         _ => bail!("first-publication profile is not represented for {platform}"),
     }
 }
@@ -188,9 +189,12 @@ pub(super) fn for_existing(
     common: &Common,
     config: &ConnectionConfig,
 ) -> Result<Option<BootstrapProfile>> {
-    existing_platform(common, config)?
-        .map(as_profile)
-        .transpose()
+    let target = existing_platform(common, config)?;
+    ensure!(
+        config.file_infobase.is_some() || !target.is_some_and(|p| p.release() == [8, 5, 4]),
+        "8.5.4 first publication requires a file database"
+    );
+    target.map(as_profile).transpose()
 }
 
 /// Resolve the declared target once; retain exact structural build separately

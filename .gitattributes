@@ -1,5 +1,8 @@
 tests/fixtures/xml/** -text
 tests/fixtures/native-evidence/** -text whitespace=cr-at-eol
+tests/fixtures/native-evidence/platform-854/*.cf binary
+tests/fixtures/native-evidence/platform-854/*.si binary
+docs/apply/evidence/native-create-8.5.4/*.txt -text whitespace=cr-at-eol
 tests/fixtures/coverage/** -text whitespace=cr-at-eol
 tests/fixtures/coverage-records/** -text whitespace=cr-at-eol
 tests/fixtures/migrations/** -text

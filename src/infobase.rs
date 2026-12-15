@@ -779,7 +779,7 @@ impl InfobaseConfigLoadArgs {
             settings: self.settings.as_deref(),
             native_config: self.native_config.as_deref(),
             format: None,
-            platform: None,
+            platform: self.platform,
             source_version: None,
             db_path: self.db_path.as_deref(),
             dbms: self.dbms.as_deref(),
@@ -1448,7 +1448,15 @@ fn settle_platform(
             crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                // Native 8.5.4 can import the older 2.20 file tree. Keep the
+                // selected writer dialect when compiling its descriptors.
+                let older_file_tree = config.file_infobase.is_some()
+                    && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
+                    && crate::metadata_model::export::tree_version(&source_root).as_deref()
+                        == Some(InfobaseConfigSourceVersion::V2_20.as_str());
+                if !older_file_tree {
+                    crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                }
                 crate::platform::note_export_platform(platform);
                 return Ok(());
             }

@@ -19006,7 +19006,10 @@ pub mod metadata_storage_facts {
 
     /// Direct Form headers have two measured revisions; revision 12 omits the interface mode.
     pub fn direct_form_header_layout(code: Option<&str>, field_count: usize) -> bool {
-        matches!((code, field_count), (Some("12"), 5) | (Some("14"), 6))
+        matches!(
+            (code, field_count),
+            (Some("12"), 5) | (Some("14"), 6) | (Some("15"), 7)
+        )
     }
 
     pub struct GeneratedTabularSectionLayout;
@@ -19666,6 +19669,11 @@ pub mod metadata_child_storage_facts {
         pub application_purposes_slot: Option<usize>,
     }
 
+    pub fn common_template_record(fields: &[&str]) -> bool {
+        matches!(fields, [version, _, _] if version.trim() == "4")
+            || matches!(fields, [version, _, _, flag] if version.trim() == "5" && flag.trim() == "1")
+    }
+
     impl FormMetadataRecordLayout {
         /// Revision 14 appends the 8.5.1 interface mode; earlier records imply Any.
         pub fn interface_mode(fields: &[&str]) -> Option<&'static str> {
@@ -19674,7 +19682,8 @@ pub mod metadata_child_storage_facts {
             };
             match fields.first()?.trim() {
                 "12" | "13" => Some(FORM_INTERFACE_COMPATIBILITY_DEFAULT),
-                "14" => {
+                "15" if fields.len() != 7 || fields[6].trim() != "1" => None,
+                "14" | "15" => {
                     // Older wrapped records without the trailing mode export as Any.
                     // Direct records must first satisfy direct_form_header_layout.
                     let Some(code) = fields.get(5).map(|field| field.trim()) else {
@@ -19691,7 +19700,8 @@ pub mod metadata_child_storage_facts {
 
         pub fn from_fields(fields: &[&str]) -> Option<Self> {
             match fields.first()?.trim() {
-                "13" | "14" => Some(Self {
+                "15" if fields.len() != 7 || fields[6].trim() != "1" => None,
+                "13" | "14" | "15" => Some(Self {
                     application_purposes_slot: None,
                 }),
                 "12" if fields.len() == 5 => Some(Self {

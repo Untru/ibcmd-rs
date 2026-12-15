@@ -138,6 +138,7 @@ fn xml_version(xml: XmlFormat) -> InfobaseConfigSourceVersion {
     match xml {
         XmlFormat::V2_20 => InfobaseConfigSourceVersion::V2_20,
         XmlFormat::V2_21 => InfobaseConfigSourceVersion::V2_21,
+        XmlFormat::V2_22 => InfobaseConfigSourceVersion::V2_22,
     }
 }
 
@@ -145,6 +146,7 @@ fn xml_format(xml: InfobaseConfigSourceVersion) -> XmlFormat {
     match xml {
         InfobaseConfigSourceVersion::V2_20 => XmlFormat::V2_20,
         InfobaseConfigSourceVersion::V2_21 => XmlFormat::V2_21,
+        InfobaseConfigSourceVersion::V2_22 => XmlFormat::V2_22,
     }
 }
 

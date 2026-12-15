@@ -1057,6 +1057,7 @@ const LOAD: Operation = Operation {
 pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
     let common = &request.common;
     InfobaseConfigLoadArgs {
+        platform: common.platform,
         settings: common.settings.clone(),
         native_config: common.native_config.clone(),
         db_path: common.db_path.clone(),

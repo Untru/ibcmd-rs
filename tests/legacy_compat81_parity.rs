@@ -709,3 +709,147 @@ fn legacy_coverage_records_versions_nonfirst_and_5section_exist() {
         "legacy-configuration-5section.txt must start with Configuration header"
     );
 }
+
+#[test]
+fn file_854_native_first_publication_and_legacy_refusal() {
+    use ibcmd_filedb::{Cell, FileDb};
+    let scratch = common::temp_dir("file-854");
+    fs::create_dir_all(&*scratch).unwrap();
+    let fixture = file_ib_fixtures_root()
+        .parent()
+        .unwrap()
+        .join("native-evidence/platform-854");
+    let db_dir = scratch.join("ib");
+    let db = format!("--db-path={}", db_dir.display());
+    let run = |cmd: &mut Command| {
+        let o = cmd
+            .arg("--platform=8.5.4.2072")
+            .arg("--no-prompt")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{cmd:?} failed {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    run(ibcmd_rs().args(["infobase", "create", &db, "--locale=ru_RU"]));
+    let legacy = scratch.join("old.cf");
+    let seed = fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration");
+    fs::write(
+        &legacy,
+        decode_base64(&fs::read(seed.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let file = db_dir.join("1Cv8.1CD");
+    let before = fs::read(&file).unwrap();
+    let refused = ibcmd_rs()
+        .args([
+            "infobase",
+            "config",
+            "load",
+            &db,
+            "--platform=8.5.4",
+            "--no-prompt",
+        ])
+        .arg(&legacy)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Несоответствие режима совместимости"),
+        "{refused:?}"
+    );
+    assert!(before == fs::read(file).unwrap());
+    run(ibcmd_rs()
+        .args(["infobase", "config", "load", &db])
+        .arg(fixture.join("modern.cf")));
+    run(ibcmd_rs().args(["infobase", "config", "apply", &db, "--force"]));
+    let mut database = FileDb::open(&db_dir).unwrap();
+    assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
+    assert!(database.config_rows("CONFIGSAVE").unwrap().is_empty());
+    let schema = Cell::Binary(fs::read(fixture.join("DBSchema.txt")).unwrap());
+    assert!(database.rows("DBSCHEMA").unwrap() == vec![vec![schema.clone()]]);
+    assert!(database.rows("SCHEMASTORAGE").unwrap()[0][2] == schema);
+    for name in ["_Acc59", "_AccSInf61", "_Reference60"] {
+        assert!(database.rows(name).unwrap().is_empty(), "{name}");
+    }
+    let mut count = 0;
+    for row in database.config_rows("PARAMS").unwrap() {
+        let path = if row.file_name == "DBNames" {
+            fixture.join("DBNames.txt")
+        } else if row.file_name.ends_with(".si") {
+            fixture.join(&row.file_name)
+        } else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(row.binary.as_slice())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(fs::read(&path).unwrap() == bytes, "{}", path.display());
+        count += 1;
+    }
+    assert_eq!(count, 17);
+    for marker in &database.rows("SCHEMASTORAGE").unwrap()[0][3..] {
+        assert_eq!(marker, &Cell::Binary(b"\xef\xbb\xbf{0,\r\n{0},0}".to_vec()));
+    }
+    drop(database);
+    let active = scratch.join("active.cf");
+    run(ibcmd_rs()
+        .args(["infobase", "config", "save", "--db", &db])
+        .arg(&active));
+    let tree = scratch.join("xml");
+    run(ibcmd_rs().args(["cf", "export"]).arg(active).arg(&tree));
+    let expected = common::files(&fixture.join("xml"));
+    let actual = common::files(&tree);
+    assert_eq!(expected.len(), 14);
+    assert_eq!(actual.len(), expected.len());
+    for (name, bytes) in expected {
+        assert!(actual[&name] == bytes, "{name}");
+    }
+}
+
+#[test]
+fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
+    let source =
+        fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration/native");
+    let scratch = common::temp_dir("file-854-xml");
+    let input = scratch.join("input");
+    copy_dir_all(&source, &input);
+    for legacy in [true, false] {
+        let path = scratch.join(if legacy { "legacy" } else { "upgraded" });
+        if !legacy {
+            let root = input.join("Configuration.xml");
+            let xml = fs::read_to_string(&root).unwrap();
+            fs::write(&root, xml.replace(">Version8_1<", ">Version8_3_27<")).unwrap();
+        }
+        let output = ibcmd_rs()
+            .args([
+                "infobase",
+                "create",
+                "--locale=ru_RU",
+                "--platform=8.5.4",
+                "--no-prompt",
+                "--apply",
+                "--force",
+            ])
+            .arg(format!("--db-path={}", path.display()))
+            .arg(format!("--import={}", input.display()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), !legacy, "{output:?}");
+        let mut database = ibcmd_filedb::FileDb::open(&path).unwrap();
+        if legacy {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Несоответствие режима совместимости")
+            );
+            assert!(database.config_rows("CONFIG").unwrap().is_empty());
+            assert!(!database.config_rows("CONFIGSAVE").unwrap().is_empty());
+        } else {
+            assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
+            assert!(database.config_rows("CONFIGSAVE").unwrap().is_empty());
+        }
+    }
+}

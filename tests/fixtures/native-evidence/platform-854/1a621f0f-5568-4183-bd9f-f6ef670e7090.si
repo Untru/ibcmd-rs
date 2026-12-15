@@ -1,0 +1,16 @@
+﻿{4,
+{10,cf4abeab-37b2-11d4-940f-008048da11f9,9cd510ce-abfc-11d4-9434-004095e12fc7,37f2fa9a-b276-11d4-9435-004095e12fc7,7dcd43d9-aca5-4926-b549-1842e6a4e8cf,39bddf6a-0c3c-452b-921c-d99cfa1c2f1b,0c89c792-16c3-11d5-b96b-0050bae0a95d,0fe48980-252d-11d6-a3c7-0050bae0a776,cf4abea6-37b2-11d4-940f-008048da11f9,fdf816d2-1ead-11d5-b975-0050bae0a95d,238e7e88-3c5f-48b2-8a3b-81ebbecb20ed},
+{10,d6ef0560-b748-5915-b0d4-b5a291f43f97,00000000-0000-0000-0000-000000000000,0,"CovLegacyCompat81",
+{1,0},0,0,e20754e8-d70a-58cd-a95e-a073dc7fa22b,d6ef0560-b748-5915-b0d4-b5a291f43f97,1,"Русский",
+{1,1,
+{"ru","Русский"}
+},0,0,a1d600be-ecb8-5c46-b938-34b6fe4e35e0,d6ef0560-b748-5915-b0d4-b5a291f43f97,2,"CovLegacySubsystem",
+{1,0},1,1,e0b6a3e3-f2bf-5527-bce8-8fd3e6bdfca6,d6ef0560-b748-5915-b0d4-b5a291f43f97,3,"CovLegacyPicture",
+{1,0},0,0,7e0ac511-47c6-5156-b0fb-71cd7ed99fed,d6ef0560-b748-5915-b0d4-b5a291f43f97,4,"CovLegacyInterface",
+{1,0},0,0,75b24ddb-195f-56c0-a25f-dd8003e1264d,d6ef0560-b748-5915-b0d4-b5a291f43f97,5,"CovLegacyMxl",
+{1,0},0,0,e81f38bd-c080-52cb-902a-96af7474fe2c,d6ef0560-b748-5915-b0d4-b5a291f43f97,6,"CovLegacyModule",
+{1,0},0,0,405c3fa8-424a-5f19-a569-dad1d83fe02a,d6ef0560-b748-5915-b0d4-b5a291f43f97,7,"CovLegacyCatalog",
+{1,0},0,0,9e898ab2-a902-5abc-af75-57fad7d22b54,405c3fa8-424a-5f19-a569-dad1d83fe02a,8,"CovOrdinaryForm",
+{1,0},0,0,b7dffdc9-3b02-5d41-a766-95c4301bc3d8,d6ef0560-b748-5915-b0d4-b5a291f43f97,9,"CovLegacyCoa",
+{1,0},0,0}
+}

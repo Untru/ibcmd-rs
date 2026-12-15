@@ -215,11 +215,8 @@ pub fn validate_service_version_plain(
         version.format == written_format || native_legacy_85,
         "configuration version format differs from its compatibility"
     );
-    let format = match xml_version {
-        "2.20" => ibcmd_platform::XmlFormat::V2_20,
-        "2.21" => ibcmd_platform::XmlFormat::V2_21,
-        other => bail!("unsupported configuration service XML profile {other}"),
-    };
+    let format = ibcmd_platform::XmlFormat::from_dialect(xml_version)
+        .ok_or_else(|| anyhow!("unsupported configuration service XML profile {xml_version}"))?;
     let platform = ibcmd_platform::for_xml_format(format)?;
     anyhow::ensure!(
         compatibility <= platform.compatibility_packed(),
@@ -295,6 +292,28 @@ const PERMISSION_CLASS_ID: &str = ibcmd_format_schema::configuration_root::PERMI
 const SHARE_REQUEST_TYPE_CLASS_ID: &str =
     ibcmd_format_schema::configuration_root::SHARE_REQUEST_TYPE_CLASS_ID;
 
+/// Physical defaults appended after the V76 properties on 8.5.4.2072.
+pub(super) fn v79_tail() -> [Brace; 4] {
+    use ibcmd_format_schema::configuration_root::{V79_OPTION_CLASS, V79_OPTION_KEYS};
+    let mut options = vec![Brace::num(V79_OPTION_KEYS.len() as i64)];
+    for key in V79_OPTION_KEYS {
+        options.push(brace_list![
+            brace_list![Brace::str("N"), Brace::num(key)],
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(V79_OPTION_CLASS),
+                brace_list![Brace::uuid(V79_OPTION_CLASS), Brace::num(0)]
+            ],
+        ]);
+    }
+    [
+        Brace::num(0),
+        Brace::List(options),
+        Brace::num(0),
+        Brace::num(1),
+    ]
+}
+
 fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let properties = object.properties()?;
     let compatibility = compatibility_of(properties)?;
@@ -332,7 +351,7 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                     section.class_id
                 )
             })?;
-        let slots = section
+        let mut slots = section
             .slots
             .iter()
             .filter(|slot| slot_in_shape(slot, shape))
@@ -347,6 +366,21 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                 Brace::List(items)
             })
             .collect::<Vec<_>>();
+        if context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22
+            && matches!(section.wrapper, Wrapper::Properties)
+        {
+            let at = slots
+                .len()
+                .checked_sub(2)
+                .context("missing final configuration slots")?;
+            slots.insert(
+                at,
+                brace_list![
+                    Brace::uuid(ibcmd_format_schema::configuration_root::V79_EMPTY_SLOT),
+                    Brace::num(0)
+                ],
+            );
+        }
         let count = Brace::num(slots.len() as i64);
         let identity = brace_list![Brace::num(1), Brace::num(0), Brace::uuid(contained_id)];
         let body = match section.wrapper {
@@ -696,7 +730,8 @@ fn properties_tuple(
     };
     let compatibility = Brace::num(compatibility as i64);
     validate_interface_edition(p, &context.version)?;
-    let (interface_8_3, interface_8_5_1) = interface_compatibility(p, shape)?;
+    let (interface_8_3, interface_8_5_1) =
+        interface_compatibility(p, shape, context.platform().xml_format())?;
     let nil = Brace::nil_uuid;
     let pair = || brace_list![Brace::num(0), Brace::num(0)];
 
@@ -854,7 +889,15 @@ fn properties_tuple(
             fields.push(localized(p.child("Caption")));
             fields.push(localized(p.child("ShortCaption")));
             fields.push(Brace::num(0));
-            let (dialogs, dont_use) = v76_window_and_migration(p)?;
+            let (dialogs, dont_use) = if context.platform().xml_format()
+                == ibcmd_platform::XmlFormat::V2_22
+                && p.child("ClientApplicationWindowsOpenVariant").is_none()
+                && p.child("Version85InterfaceMigrationMode").is_none()
+            {
+                (1, 1)
+            } else {
+                v76_window_and_migration(p)?
+            };
             fields.push(Brace::num(dialogs));
             fields.push(Brace::num(dont_use));
             // 69 .. 76: the eight auxiliary forms (all empty, checked above).
@@ -862,6 +905,10 @@ fn properties_tuple(
                 fields.push(nil());
             }
         }
+    }
+    if context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22 {
+        fields[0] = Brace::num(79);
+        fields.extend(v79_tail());
     }
     Ok(Brace::List(fields))
 }
@@ -906,7 +953,11 @@ pub(crate) fn validate_interface_edition(p: &Element, dialect: &str) -> Result<(
 
 /// `<InterfaceCompatibilityMode>`: the 8.3 code (field 38) and, for 8.5,
 /// the code of field 62.
-fn interface_compatibility(p: &Element, shape: ConfigurationShape) -> Result<(Brace, Brace)> {
+fn interface_compatibility(
+    p: &Element,
+    shape: ConfigurationShape,
+    format: ibcmd_platform::XmlFormat,
+) -> Result<(Brace, Brace)> {
     let text = match text_of(p, "InterfaceCompatibilityMode") {
         "" => "TaxiEnableVersion8_2",
         text => text,
@@ -914,7 +965,9 @@ fn interface_compatibility(p: &Element, shape: ConfigurationShape) -> Result<(Br
     if shape == ConfigurationShape::V76 {
         use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
         if text == Layout::LEGACY_INTERFACE_MODE
-            && text_of(p, "CompatibilityMode") == Layout::LEGACY_CONFIGURATION_MODE
+            && (text_of(p, "CompatibilityMode") == Layout::LEGACY_CONFIGURATION_MODE
+                || (format == ibcmd_platform::XmlFormat::V2_22
+                    && text_of(p, "CompatibilityMode") == Layout::ELEVATED_CONFIGURATION_MODE))
         {
             return Ok((Brace::num(0), Brace::num(0)));
         }

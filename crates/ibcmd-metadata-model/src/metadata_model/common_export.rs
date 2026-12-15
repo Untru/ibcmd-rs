@@ -161,7 +161,12 @@ fn common_picture(payload: &Brace) -> Result<Element> {
 
 /// `{4,<header>,type}`
 fn common_template(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "4", "CommonTemplate")?;
+    let fields = match list(payload)? {
+        fields if fields.len() == 4 && fields[0] == Brace::num(5) && fields[3] == Brace::num(1) => {
+            fields
+        }
+        _ => record(payload, "4", "CommonTemplate")?,
+    };
     let head = header(item(fields, 1)?)?;
     let properties =
         header_properties(&head)?.child(coded("TemplateType", item(fields, 2)?, TEMPLATE_TYPES)?);

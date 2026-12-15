@@ -848,7 +848,52 @@ fn compile_descriptor_with_layout(
     } else {
         compile_object(&object, context)?
     };
-    Ok(serialize_row(&tree))
+    Ok(serialize_row(&descriptor_for_dialect(
+        tree,
+        &context.version,
+    )))
+}
+
+mod layout_8_5_4 {
+    //! Descriptor revisions measured on native 8.5.4.2072.
+    //! Only rewrite typed metadata records, never arbitrary numeric tuples.
+    use super::Brace;
+
+    fn header(fields: &[Brace]) -> bool {
+        matches!(fields, [tag, Brace::List(id), Brace::Str(_), Brace::List(_), Brace::Str(_), ..]
+        if fields.len() == 9 && *tag == Brace::num(3)
+            && id.len() == 3 && id[0] == Brace::num(1) && id[1] == Brace::num(0)
+            && id[2].as_atom().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()))
+    }
+
+    pub(super) fn upgrade_descriptor(node: &mut Brace) {
+        let Brace::List(fields) = node else { return };
+        if header(fields) {
+            fields[0] = Brace::num(4);
+            fields.extend([Brace::num(0), Brace::num(3)]);
+            return;
+        }
+        if fields.get(1).and_then(Brace::as_list).is_some_and(header) {
+            if fields.len() == 6 && fields[0] == Brace::num(14) {
+                fields[0] = Brace::num(15);
+                fields.push(Brace::num(1));
+            } else if fields.len() == 3 && fields[0] == Brace::num(4) {
+                fields[0] = Brace::num(5);
+                fields.push(Brace::num(1));
+            }
+        }
+        for child in fields {
+            upgrade_descriptor(child);
+        }
+    }
+}
+
+/// Rebuild the descriptor in the target writer layout before comparing all fields.
+pub fn descriptor_for_dialect(mut tree: Brace, version: &str) -> Brace {
+    if version == ibcmd_platform::XmlFormat::V2_22.as_str() {
+        layout_8_5_4::upgrade_descriptor(&mut tree);
+    }
+    tree
 }
 
 /// Dispatches one object to its family.

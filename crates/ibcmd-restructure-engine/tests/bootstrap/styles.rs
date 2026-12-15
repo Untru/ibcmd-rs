@@ -17,10 +17,7 @@ pub(super) fn extend_styles(
     configuration: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
 ) {
-    let platform = match profile {
-        BootstrapProfile::Platform83 => "8.3.27.2214",
-        BootstrapProfile::Platform85 => "8.5.1.1529",
-    };
+    let platform = crate::combined_fixture_build(profile);
     let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));

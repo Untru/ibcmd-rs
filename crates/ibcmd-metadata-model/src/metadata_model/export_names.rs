@@ -278,8 +278,7 @@ fn collect_root_kinds(
 /// members, in document order (the object's header precedes its children's).
 pub fn own_header(row: &Brace) -> Option<(String, String)> {
     let members = row.as_list()?;
-    if members.len() == 9
-        && members.first().and_then(Brace::as_atom) == Some("3")
+    if super::values::header_layout(members)
         && let Some(identity) = members.get(1).and_then(Brace::as_list)
         && identity.len() == 3
         && identity.get(1).and_then(Brace::as_atom) == Some("0")

@@ -52,9 +52,19 @@ pub(crate) struct Header {
     pub comment: String,
 }
 
+/// Revision 4 retains the nine legacy members and appends two flags.
+/// Only the default pair measured in the 8.5.4 corpus can be projected.
+pub(crate) fn header_layout(items: &[Brace]) -> bool {
+    match (items.first().and_then(Brace::as_atom), items.len()) {
+        (Some("3"), 9) => true,
+        (Some("4"), 11) => items[9] == Brace::num(0) && items[10] == Brace::num(3),
+        _ => false,
+    }
+}
+
 pub(crate) fn header(node: &Brace) -> Result<Header> {
     let items = list(node)?;
-    if atom(item(items, 0)?)? != "3" || items.len() != 9 {
+    if !header_layout(items) {
         bail!("not an md header: {}", short(node));
     }
     let identity = list(item(items, 1)?)?;

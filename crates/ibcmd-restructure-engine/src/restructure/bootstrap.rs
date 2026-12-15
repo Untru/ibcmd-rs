@@ -89,6 +89,7 @@ use ibcmd_restructure::schema::external_data_source_layout as external_layout;
 pub enum BootstrapProfile {
     Platform83,
     Platform85,
+    Platform854,
 }
 
 impl BootstrapProfile {
@@ -109,6 +110,7 @@ impl BootstrapProfile {
         match self {
             Self::Platform83 => ("2.20", 80327),
             Self::Platform85 => ("2.21", 80501),
+            Self::Platform854 => ("2.22", 80504),
         }
     }
 
@@ -497,6 +499,7 @@ fn plan_with(
     let params = normalized("Params", &input.params)?;
     let existing_files = normalized("Files", &input.files)?;
     let schema = DbSchema::parse_strict(&input.schema)?;
+    let initial_count = schema.len();
     let schema_names = validate_schema_census(&schema)?;
     let names = DbNames::parse_strict(
         &ibcmd_restructure::configuration_service::inflate_complete_row(
@@ -509,6 +512,20 @@ fn plan_with(
         names.entries.iter().all(|entry| entry.uuid == NIL_UUID),
         "bootstrap found names of an existing application configuration"
     );
+    let file_854 = options.profile == BootstrapProfile::Platform854
+        && matches!(backend, Some(RowVersionBackend::File));
+    if schema.generation().is_some() {
+        const CORE_SCHEMA: &[u8] =
+            include_bytes!("../../../../docs/apply/evidence/native-create-8.5.4/DBSchema.txt");
+        const CORE_NAMES: &[u8] =
+            include_bytes!("../../../../docs/apply/evidence/native-create-8.5.4/DBNames.txt");
+        let known_seed =
+            input.schema.as_slice() == CORE_SCHEMA && names.to_text().as_slice() == CORE_NAMES;
+        ensure!(
+            file_854 && known_seed,
+            "unexpected extended initial storage layout"
+        );
+    }
     let mut name_kinds = BTreeSet::new();
     let mut name_numbers = BTreeSet::new();
     ensure!(
@@ -677,6 +694,11 @@ fn plan_with(
     let mut has_commands = false;
     let legacy =
         root_facts.compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED;
+    ensure!(
+        !(legacy && file_854),
+        "Несоответствие режима совместимости информационной базы. Для изменения режима совместимости используйте платформу 1С:Предприятие версии 8.2 или 8.3."
+    );
+    let file_854_compat_8327 = file_854 && root_facts.compatibility == 80327;
     let mut qualified_names = BTreeSet::new();
     let mut processor_attributes = BTreeMap::new();
     let mut staged_external_graphs = BTreeMap::new();
@@ -743,7 +765,7 @@ fn plan_with(
                     object,
                     &names.full_name,
                     forms,
-                    legacy && kind == CATALOG_KIND,
+                    (legacy || file_854_compat_8327) && kind == CATALOG_KIND,
                     &staged,
                     &mut context,
                 )?;
@@ -1385,6 +1407,7 @@ fn plan_with(
     let legacy_account_rowversion = account_charts::bind_legacy(
         &mut account_charts,
         root_facts.compatibility,
+        file_854_compat_8327,
         &mut identities,
         exchange_seed,
         external_source_scope != NestedExternalSources::Disabled,
@@ -1624,7 +1647,7 @@ fn plan_with(
         );
     }
     let original_names_max = names.max;
-    let physical = physical::build(
+    let mut physical = physical::build(
         physical::PhysicalInput {
             staged: &staged,
             root: &root,
@@ -1638,6 +1661,15 @@ fn plan_with(
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             legacy_catalog: legacy,
+            spreadsheet_help: if file_854_compat_8327 {
+                common_resources
+                    .iter()
+                    .filter(|(_, body)| matches!(body, resources::Body::Spreadsheet))
+                    .map(|(owner, _)| owner.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             account_charts: &account_charts,
@@ -1671,6 +1703,19 @@ fn plan_with(
         &mut service,
         generated_owners,
     )?;
+    if physical.schema.generation().is_some() {
+        // The fixed core inventory was verified byte for byte above.
+        // On first publication 8.5.4 enumerates the two outside groups
+        // in descending order and appends the allocated application names.
+        let core = physical
+            .names
+            .entries
+            .get_mut(..58)
+            .context("incomplete core names")?;
+        core[..9].reverse();
+        core[49..].reverse();
+    }
+    physical.schema.finish_initial_generation(initial_count)?;
     validate_schema_census(&physical.schema)?;
     if external_source_scope == NestedExternalSources::Initial && !external_graphs.is_empty() {
         let help = physical::order_compact_external_help(&service[protocol::rows::HELP_PROPS])?;
