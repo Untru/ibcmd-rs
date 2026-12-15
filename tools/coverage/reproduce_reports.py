@@ -203,13 +203,31 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
     return status, outcome if status in ("ok", "unchanged") else None
 
 
-def check_bindings(check, cases, platform):
+def check_bindings(check, cases, platform, *, repeat=False):
+    boot = f"cf bootstrap --base-free --platform {platform} src out.cf"
+    export = f"cf export --platform {platform} input.cf out"
     for key, source in cases:
-        body = check(key, f"cf bootstrap --base-free --platform {platform} src out.cf", source)
-        if not body:
-            continue
-        check(key + "-export", f"cf export --platform {platform} input.cf out", body,
-              expected_form=source[trials.FORM])
+        tree = source
+        labels = (key, key + "-repeat") if repeat else (key,)
+        for label in labels:
+            body = check(label, boot, tree)
+            if not body:
+                break
+            tree = check(label + "-export", export, body, expected_form=source[trials.FORM])
+            if not tree:
+                break
+
+
+def check_fresh_forms(check):
+    """Rebuild the XML produced by this binary, keeping the original bindings as the oracle."""
+    expected = {"1110-number", "1117-parent", "1117-posted", "1117-active-alone",
+                "1117-period-save", "1117-picture-distinct", "1117-picture-shared",
+                "1117-picture-shadow"}
+    for build, platform in (("8.3.27.2214", "8.3.27"), ("8.5.1.1150", "8.5.1")):
+        cases = list(trials.fresh_form_cases(build))
+        if len(cases) != len(expected) or {label for label, _ in cases} != expected:
+            raise RuntimeError(f"incomplete fresh form controls for {platform}")
+        check_bindings(check, cases, platform, repeat=True)
 
 
 def check_form_owners(check, build, platform):
@@ -347,6 +365,7 @@ def main():
     modes.add_argument("--movements", action="store_true", help="check recorder document movements on both profiles")
     modes.add_argument("--adoption", action="store_true", help="only replay owner bindings on both profiles")
     modes.add_argument("--form-owners", action="store_true", help="check form field ownership on both profiles")
+    modes.add_argument("--fresh-forms", action="store_true", help="rebuild freshly exported form XML on both profiles")
     modes.add_argument("--forms-85", action="store_true", help="only replay forms on 8.5.1.1150")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -371,6 +390,8 @@ def main():
     elif args.form_owners:
         check_form_owners(check, "8.3.27.2214", "8.3.27")
         check_form_owners(check, "8.5.1.1150", "8.5.1")
+    elif args.fresh_forms:
+        check_fresh_forms(check)
     elif args.forms_85:
         check_forms(check, "8.5.1.1150", "8.5.1")
     else:
