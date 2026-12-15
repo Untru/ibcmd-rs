@@ -97,12 +97,21 @@ fn check_role_targets(processor_pair: Option<&'static str>) {
         let original = control_caches.remove(rows::REGISTRY).unwrap();
         assert_ne!(registered, original);
         assert_eq!(populated_caches, control_caches);
+        // Use the correct attribute flag so a bad flag cannot mask an
+        // accidental first-wins lookup of the shared child UUID.
+        let shared = Uuid::from_u128(nonpersistent::OWN_TEXT);
+        let rights = plain.replace(&format!("{catalog},0,0}}"), &format!("{shared},0,1}}"));
+        let mut ambiguous = input.clone();
+        ambiguous
+            .staged_rows
+            .insert(row.clone(), deflate(rights.as_bytes()).unwrap());
+        let failure = plan(&ambiguous, &opts).expect_err("ambiguous role target");
+        assert!(
+            format!("{failure:#}").contains("Role target is not a declared metadata identity"),
+            "{failure:#}"
+        );
         for bad in [
             plain.replace(&catalog, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
-            plain.replace(
-                &catalog,
-                &Uuid::from_u128(nonpersistent::OWN_TEXT).to_string(),
-            ),
             plain.replace(READ, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
             plain.replace(VIEW, READ),
             plain.replace(",0,0}", ",0,2}"),
