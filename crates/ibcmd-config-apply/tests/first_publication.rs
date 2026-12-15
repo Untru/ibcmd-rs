@@ -127,6 +127,7 @@ fn staged_configuration_additions(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let (source, version) = match profile {
         BootstrapProfile::Platform83 => (fixtures.join("empty-xml-8.3.27"), "2.20"),
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
         BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
     };
     let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
@@ -158,6 +159,9 @@ fn staged_configuration_additions(
         for (family, folder) in [("Catalogs", "catalogs"), ("Documents", "documents")] {
             let native = match profile {
                 BootstrapProfile::Platform83 => coverage.join("8.3.27.2342").join(folder),
+                BootstrapProfile::Platform854 => {
+                    unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+                }
                 BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
             };
             let relative = format!("{family}/CovTemplate.xml");
