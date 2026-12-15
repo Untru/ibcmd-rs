@@ -19821,6 +19821,42 @@ fn saved_field_requires_one_matching_owner_for_a_reused_child_uuid() {
 }
 
 #[test]
+fn shared_member_requires_a_unique_owner_in_a_composite_root() {
+    let id = "e7000000-0022-4000-8000-000000000100";
+    let first = "Catalog.First.Attribute.Begin";
+    let second = "Catalog.Second.Attribute.End";
+    let refs = BTreeMap::from([(id.into(), first.into())]);
+    let indexes = FormOwnerScopedBindingIndexes {
+        reused_references: Some(Arc::new(BTreeMap::from([(
+            id.into(),
+            BTreeSet::from([first.into(), second.into()]),
+        )]))),
+        ..Default::default()
+    };
+    for (extra, expected) in [
+        ("xs:string", Some("Main.End")),
+        (
+            "cfg:CatalogRef.First",
+            Some("1/0:e7000000-0022-4000-8000-000000000100"),
+        ),
+    ] {
+        let mut attr = data_path_typed_form_attribute("1", "Main", "cfg:CatalogRef.Second");
+        attr.value_types.push(ConstantValueType::Reference {
+            reference: extra.into(),
+        });
+        let owners = form_attribute_metadata_owners_by_id(&[attr]);
+        let result = resolve_form_bound_chain_member_path(
+            &format!("{{2,{{1}},{{0,{id}}}}}"),
+            &owners,
+            &indexes,
+            &refs,
+            false,
+        );
+        assert_eq!(result.as_deref(), expected);
+    }
+}
+
+#[test]
 fn information_record_set_active_uses_the_register_marker() {
     let rows =
         data_path_typed_form_attribute("1", "Rows", "cfg:InformationRegisterRecordSet.Rates");

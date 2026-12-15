@@ -86,8 +86,12 @@ def refusal_status(label, code, output, log):
         return "unexpected"
     reason = REFUSALS[label]
     if label in INCOMPLETE_FORMS or label == "1110-link":
+        # A single compiler diagnostic can contain multiple failing rows.
+        lines = message.splitlines()
         if (error.get("code") != "base_free_compile_failed"
-                or not message.endswith(reason + ", which the writer cannot place")):
+                or len(lines) != 2
+                or lines[0] != "1 rows of the tree cannot be compiled without a base:"
+                or not lines[1].endswith(": " + reason + ", which the writer cannot place")):
             return "unexpected"
     elif error.get("code") != "conversion.edt-encode-preflight-failed":
         return "unexpected"
@@ -206,7 +210,25 @@ def check_form_owners(check, build, platform):
                 for owner in ("CovTemplate", "CovExplanation_Cov")}
     if len(cases) != len(expected) or {label for label, _ in cases} != expected:
         raise RuntimeError("incomplete form owner controls")
+    cases.extend(trials.form_column_owner_cases(build))
+    cases.extend(trials.form_composite_owner_cases(build))
+    expected.update({"1147-column-distinct", "1147-column-shared",
+                     "1147-composite-with-save", "1147-composite-no-save"})
+    if len(cases) != len(expected) or {label for label, _ in cases} != expected:
+        raise RuntimeError("incomplete column or composite owner controls")
     check_bindings(check, cases, platform)
+    ambiguous = list(trials.form_ambiguous_owner_cases(build))
+    if [key for key, _ in ambiguous] != ["1147-ambiguous-with-save", "1147-ambiguous-no-save"]:
+        raise RuntimeError("incomplete ambiguous owner controls")
+    for key, source in ambiguous:
+        body = check(key, f"cf bootstrap --base-free --platform {platform} src out.cf", source)
+        if body:
+            # The wire carries the common UUID, without a discriminator for the
+            # two processor types. Neither member name is safe to substitute.
+            physical = source[trials.FORM].replace("Объект.СвойПериод".encode(),
+                                                   b"1/0:e7000000-0022-4000-8000-000000000100")
+            check(key + "-export", f"cf export --platform {platform} input.cf out", body,
+                  expected_form=physical)
 
 
 def bindings(xml):
