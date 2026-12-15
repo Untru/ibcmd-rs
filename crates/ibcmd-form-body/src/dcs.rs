@@ -1689,6 +1689,7 @@ struct DcsElementFrame {
     local: Vec<u8>,
     rendered_name: String,
     xsi_type_local: Option<String>,
+    xsi_type_namespace: Option<Vec<u8>>,
     dynamic_namespaces: Vec<DcsDynamicNamespace>,
     is_data_ui_color_value: bool,
     /// The element's `xsi:type` is `{data/core}Type` or `{data/core}TypeSet`,
@@ -2775,6 +2776,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
                     .is_some_and(|frame| frame.local == root.as_bytes())
                 && self.element_stack.last().is_some_and(|frame| {
                     frame.namespace.as_deref() == Some(DCS_SETTINGS_NS)
+                        && frame.xsi_type_namespace.as_deref() == Some(DCS_SETTINGS_NS)
                         && frame.xsi_type_local.as_deref() == Some(comparison)
                 }),
         )
@@ -3097,6 +3099,7 @@ fn data_composition_element_frame(
     written_start: DcsWrittenStart,
 ) -> Option<DcsElementFrame> {
     let mut xsi_type_local = None;
+    let mut xsi_type_namespace = None;
     let mut is_data_ui_color_value = false;
     let mut is_data_core_type_value = false;
     for attribute in event.attributes().with_checks(false) {
@@ -3111,13 +3114,8 @@ fn data_composition_element_frame(
                 && expanded.local == "Color";
             is_data_core_type_value = expanded.namespace.as_deref() == Some(DATA_CORE_NS)
                 && matches!(expanded.local.as_str(), "Type" | "TypeSet");
-            xsi_type_local = Some(
-                value
-                    .rsplit_once(':')
-                    .map(|(_, local)| local)
-                    .unwrap_or(value.as_ref())
-                    .to_string(),
-            );
+            xsi_type_namespace = expanded.namespace;
+            xsi_type_local = Some(expanded.local);
             break;
         }
     }
@@ -3126,6 +3124,7 @@ fn data_composition_element_frame(
         local: local.to_vec(),
         rendered_name: written_start.rendered_name,
         xsi_type_local,
+        xsi_type_namespace,
         dynamic_namespaces: written_start.dynamic_namespaces,
         is_data_ui_color_value,
         is_data_core_type_value,
@@ -3996,6 +3995,16 @@ mod tests {
         assert!(render(&storage.replace("enterprise", "unknown")).is_none());
         assert!(render(&storage.replace("AccountType", "UnknownType")).is_none());
         assert!(render(&storage.replace("FilterItemComparison", "FilterItemGroup")).is_none());
+        let prefixed = storage.replace(
+            r#"xsi:type="FilterItemComparison""#,
+            r#"xmlns:t="http://v8.1c.ru/8.1/data-composition-system/settings" xsi:type="t:FilterItemComparison""#,
+        );
+        assert_eq!(render(&prefixed), render(&storage));
+        let wrong_parent = prefixed.replace(
+            r#"xmlns:t="http://v8.1c.ru/8.1/data-composition-system/settings""#,
+            r#"xmlns:t="http://www.w3.org/2001/XMLSchema""#,
+        );
+        assert!(render(&wrong_parent).is_none());
         assert!(render(&storage.replace("right", "value")).is_none());
 
         // A standalone ListSettings filter still needs its own local prefix.
