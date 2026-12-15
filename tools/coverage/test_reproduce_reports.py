@@ -1,0 +1,62 @@
+"""Test the report runner, including refusal paths that must never publish output."""
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import reproduce_reports as probes
+
+
+class ReportOutcomes(unittest.TestCase):
+    def classify(self, label, reason, *, exit_code=2, publish=None, extra=False, command=probes.EDT):
+        def binary(args, *, cwd, **kwargs):
+            if publish == "empty":
+                (cwd / "out").mkdir()
+            elif publish == "tree":
+                (cwd / "out").mkdir()
+                (cwd / "out" / "Configuration.xml").write_bytes(b"data")
+            error = "base_free_compile_failed" if command == probes.BOOT else "conversion.edt-encode-preflight-failed"
+            errors = [{"code": error, "message": reason}]
+            if extra:
+                errors.append({"code": "other", "message": "unrelated failure"})
+            log = json.dumps({"errors": errors}).encode()
+            return subprocess.CompletedProcess(args, exit_code, b"", log)
+
+        with patch.object(probes.subprocess, "run", binary), redirect_stdout(io.StringIO()):
+            status, _ = probes.run(Path("ibcmd-rs"), label, command, {})
+            return status
+
+    def test_partial_binding_cannot_be_accepted(self):
+        cause = "EDT adopted CommonModule has no base UUID"
+        self.assertEqual(self.classify("1121-no-base", cause), "rejected-control")
+        for changes in ({"exit_code": 0, "publish": "tree"}, {"publish": "empty"},
+                        {"exit_code": 1}, {"extra": True}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.classify("1121-no-base", cause, **changes), "unexpected")
+        self.assertEqual(self.classify("1121-no-base", "missing module"), "unexpected")
+
+    def test_missing_type_requires_primary_diagnostic(self):
+        self.assertEqual(self.classify("1118-predefined", "uncovered: [predefined/items/content]"),
+                         "unexpected")
+        self.assertEqual(self.classify("1118-predefined", "<items> predefined node missing <type>"),
+                         "rejected-control")
+
+    def test_missing_table_and_missing_column_are_distinct(self):
+        cause = "a choice parameter link names Items.Rows.CurrentData.Owner, which the writer cannot place"
+        self.assertEqual(self.classify("1110-link", cause, command=probes.BOOT), "rejected-control")
+        cause = "<Save> names Object.Period, which the writer cannot place"
+        self.assertEqual(self.classify("1117-save", cause, command=probes.BOOT), "rejected-incomplete")
+        self.assertEqual(self.classify("1117-save", cause.replace("Period", "Other"), command=probes.BOOT),
+                         "unexpected")
+
+    def test_owner_suite_requires_both_owners_and_both_id_cases(self):
+        with patch.object(probes.trials, "form_owner_cases", return_value=()):
+            with self.assertRaisesRegex(RuntimeError, "owner"):
+                probes.check_form_owners(self.fail, "8.3.27.2214", "8.3.27")
+
+
+if __name__ == "__main__":
+    unittest.main()
