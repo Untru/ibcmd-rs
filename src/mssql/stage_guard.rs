@@ -959,7 +959,7 @@ fn normalize_native_import_tree_xml<'a>(
     relative: &str,
     tree: &'a [u8],
 ) -> std::borrow::Cow<'a, [u8]> {
-    use ibcmd_xml::import_forms::{ImportDocument, normalize};
+    use ibcmd_xml::import_forms::{ImportDocument, normalize_with_shortcuts};
     let mut out = ibcmd_xml::import_synonyms::without_empty_standard_tabular_synonyms(tree)
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(tree));
@@ -972,11 +972,44 @@ fn normalize_native_import_tree_xml<'a>(
         None
     };
     if let Some(kind) = kind
-        && let Some(normalized) = normalize(out.as_ref(), kind)
+        && let Some(normalized) = normalize_with_shortcuts(out.as_ref(), kind, host_form_shortcut)
     {
         out = std::borrow::Cow::Owned(normalized);
     }
     out
+}
+
+// Decode only known scalar shortcut slots. Require an exact native spelling
+// so a malformed source cannot compare equal through a permissive parser.
+fn host_form_shortcut(owner: &str, value: &str) -> Option<String> {
+    use ibcmd_1c_vocab::{ShortcutModifierStyle, parse_common_command_shortcut_value_with_style};
+    use ibcmd_form_native::format_native_shortcut;
+    if !matches!(
+        owner,
+        "Command"
+            | "Table"
+            | "LabelDecoration"
+            | "PictureDecoration"
+            | "Page"
+            | "UsualGroup"
+            | "InputField"
+            | "LabelField"
+            | "CheckBoxField"
+            | "PictureField"
+            | "RadioButtonField"
+    ) {
+        return None;
+    }
+    let raw = format_native_shortcut(value)?;
+    let host = ShortcutModifierStyle::host();
+    let foreign = match host {
+        ShortcutModifierStyle::Windows => ShortcutModifierStyle::Macos,
+        ShortcutModifierStyle::Macos => ShortcutModifierStyle::Windows,
+    };
+    if parse_common_command_shortcut_value_with_style(&raw, foreign)? != value {
+        return None;
+    }
+    parse_common_command_shortcut_value_with_style(&raw, host)
 }
 
 fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
@@ -2457,6 +2490,74 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn portable_form_shortcuts_compare_only_the_host_spelling() {
+        let path = "CommonForms/Probe/Ext/Form.xml";
+        let form = |key: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><Commands><Command name="Probe" id="1"><Shortcut>{key}</Shortcut></Command></Commands></Form>"#
+            )
+        };
+        for (windows, mac) in [
+            ("Ctrl+S", "Cmd+S"),
+            ("Alt+D", "Option+D"),
+            ("Ctrl+Alt+Shift+Num +", "Cmd+Option+Shift+Num +"),
+        ] {
+            let (host, foreign) = if cfg!(target_os = "macos") {
+                (mac, windows)
+            } else {
+                (windows, mac)
+            };
+            let state = form(host);
+            let tree = form(foreign);
+            let equal =
+                |a: &str, b: &str| strict_source_content_equal(path, a.as_bytes(), b.as_bytes());
+            assert!(equal(&state, &tree), "{foreign}");
+            for (owner, accepted) in [
+                ("Page", true),
+                ("ContextMenu", false),
+                ("CalendarField", false),
+                ("Button", false),
+            ] {
+                let edit = |s: &str| {
+                    s.replace("Commands", "ChildItems")
+                        .replace("Command", owner)
+                };
+                assert_eq!(equal(&edit(&state), &edit(&tree)), accepted, "{owner}");
+            }
+            assert!(compare_content(path, state.as_bytes(), tree.as_bytes()).is_none());
+            assert!(!strict_source_content_equal(
+                "Other.xml",
+                state.as_bytes(),
+                tree.as_bytes()
+            ));
+            for bad in [
+                "Cmd+T",
+                "Option+T",
+                "Cmd+Shift+S",
+                "Ctrl+Option+S",
+                "Cmd+Cmd+S",
+                "Cmd+F13",
+                "S",
+            ] {
+                assert!(!equal(&state, &form(bad)), "{bad}");
+            }
+            for tag in [
+                "Title",
+                "Shortcut xmlns=\"urn:other\"",
+                "Shortcut extra=\"x\"",
+            ] {
+                let edit = |s: &str| {
+                    s.replace("<Shortcut>", &format!("<{tag}>")).replace(
+                        "</Shortcut>",
+                        &format!("</{}>", tag.split_whitespace().next().unwrap()),
+                    )
+                };
+                assert!(!equal(&edit(&state), &edit(&tree)));
+            }
+        }
     }
 
     #[test]

@@ -197,6 +197,16 @@ fn transform(
 /// Unknown namespaces, attributes and non-scalar content stay visible to the
 /// strict comparison. Traversal and namespace scope do not impose a depth cap.
 pub fn normalize(source: &[u8], kind: ImportDocument) -> Option<Vec<u8>> {
+    normalize_with_shortcuts(source, kind, |_, _| None)
+}
+
+/// As `normalize`, allowing the consumer's form codec to project a leaf
+/// shortcut to the spelling of the host that produced the readback.
+pub fn normalize_with_shortcuts(
+    source: &[u8],
+    kind: ImportDocument,
+    project: fn(&str, &str) -> Option<String>,
+) -> Option<Vec<u8>> {
     let document = XmlReader::from_slice(source).ok()?;
     let root = document.root();
     let expected = match kind {
@@ -241,6 +251,11 @@ pub fn normalize(source: &[u8], kind: ImportDocument) -> Option<Vec<u8>> {
             }
         } else {
             let completed = stack.pop()?;
+            let is_shortcut = matches!(kind, ImportDocument::Form)
+                && !family.is_empty()
+                && completed.source.name().local() == "Shortcut"
+                && uri(completed.source, &ns) == family
+                && no_attributes(completed.source);
             let output = transform(
                 completed.source,
                 completed.children,
@@ -251,7 +266,16 @@ pub fn normalize(source: &[u8], kind: ImportDocument) -> Option<Vec<u8>> {
             );
             leave(completed.undo, &mut ns);
             if let Some(parent) = stack.last_mut() {
-                if let Some(output) = output {
+                if let Some(mut output) = output {
+                    if is_shortcut
+                        && uri(parent.source, &ns) == family
+                        && let [XmlNode::Text(value)] = output.children()
+                        && let Some(local) = project(parent.source.name().local(), value.value())
+                        && local != value.value()
+                    {
+                        output = output.with_children(vec![XmlNode::text(local)]);
+                        changed = true;
+                    }
                     parent.children.push(XmlNode::Element(output));
                 }
             } else {

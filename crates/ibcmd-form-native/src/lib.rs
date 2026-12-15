@@ -127,7 +127,20 @@ pub fn format_native_color(
 /// A `<Shortcut>` as a body stores it: `{0,<virtual-key code>,<modifiers>}`,
 /// delegated to the shared bidirectional table in `ibcmd_format_schema::form`.
 pub fn format_native_shortcut(text: &str) -> Option<String> {
-    ibcmd_format_schema::form::format_shortcut_value(text)
+    use ibcmd_1c_vocab::{ShortcutModifierStyle, parse_common_command_shortcut_value_with_style};
+    use ibcmd_format_schema::form::format_shortcut_value;
+
+    if !text.starts_with("Cmd+") && !text.starts_with("Option+") {
+        return format_shortcut_value(text);
+    }
+    // Require a canonical macOS spelling. Mixed and repeated modifiers
+    // must not collapse to the same tuple through the bitmask parser.
+    let windows = text
+        .replacen("Cmd+", "Ctrl+", 1)
+        .replacen("Option+", "Alt+", 1);
+    let raw = format_shortcut_value(&windows)?;
+    let mac = parse_common_command_shortcut_value_with_style(&raw, ShortcutModifierStyle::Macos)?;
+    (mac == text).then_some(raw)
 }
 
 /// One `<Event>` of an item, as the source names it.
@@ -6534,6 +6547,32 @@ fn resolve_metadata_data_path_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_form_shortcuts_preserve_physical_key_and_mask() {
+        for (win, mac, raw) in [
+            ("Ctrl+S", "Cmd+S", "{0,83,8}"),
+            ("Alt+S", "Option+S", "{0,83,16}"),
+            (
+                "Ctrl+Alt+Shift+Num +",
+                "Cmd+Option+Shift+Num +",
+                "{0,107,28}",
+            ),
+        ] {
+            for xml in [win, mac] {
+                assert_eq!(format_native_shortcut(xml).as_deref(), Some(raw));
+            }
+        }
+        for bad in [
+            "Cmd+Alt+S",
+            "Ctrl+Option+S",
+            "Cmd+Cmd+S",
+            "Option+F13",
+            "Cmd+Num 01",
+        ] {
+            assert_eq!(format_native_shortcut(bad), None);
+        }
+    }
 
     #[test]
     fn space_shortcuts_keep_the_measured_key_and_modifiers() {
