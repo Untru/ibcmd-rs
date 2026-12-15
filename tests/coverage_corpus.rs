@@ -3108,6 +3108,88 @@ fn deep_binding_paths_survive_all_public_storage_profiles() {
 }
 
 #[test]
+fn empty_english_sheets_match_native_xml_and_all_moxel_fields() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_form_body::layout_8_5_1::{Node, parse_node};
+
+    fn sheet(node: &Node) -> Option<&Node> {
+        let Node::List(fields) = node else {
+            return None;
+        };
+        if fields.len() == 68
+            && fields[0].as_leaf() == Some("8")
+            && fields[1].as_leaf() == Some("1")
+            && fields[2].as_leaf() == Some("12")
+        {
+            return Some(node);
+        }
+        fields.iter().find_map(sheet)
+    }
+
+    for (platform, version) in [("8.3.27.2342", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-empty-embedded-sheets");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("compiled.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+            .arg(set.join("native"))
+            .arg(&cf)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{platform}: {result:?}");
+        let exported = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        assert!(exported.refusal.is_none(), "{:?}", exported.refusal);
+        let decode = |bytes: Vec<u8>| {
+            ibcmd_cf::archive::decode_packed_archive(
+                std::io::Cursor::new(bytes),
+                ResourceLimits::default(),
+                StorageProfileId::parse("storage:sheet-test").unwrap(),
+            )
+            .unwrap()
+        };
+        let native = decode(decode_base64(
+            &fs::read(set.join("configuration.cf.b64")).unwrap(),
+        ));
+        let compiled = decode(fs::read(&cf).unwrap());
+        let forms = set.join("native/CommonForms");
+        for suffix in ["Empty", "Merged", "Named"] {
+            let name = format!("CovEnglishSheet{suffix}");
+            let path = format!("CommonForms/{name}/Ext/Form.xml");
+            let xml = fs::read(set.join("native").join(&path)).unwrap();
+            assert!(exported.files[&path] == xml, "{platform}/{name}: XML");
+            let desc = fs::read_to_string(forms.join(format!("{name}.xml"))).unwrap();
+            let id = desc
+                .split("uuid=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let key = format!("{id}.0");
+            let physical = |payload: &[u8]| {
+                let raw = ibcmd_module_blob::inflate_raw(payload).unwrap();
+                let node = parse_node(std::str::from_utf8(&raw).unwrap()).unwrap();
+                sheet(&node)
+                    .unwrap_or_else(|| panic!("{platform}/{name}: missing MOXCEL"))
+                    .clone()
+            };
+            let [expected, actual] = [&native, &compiled].map(|archive| {
+                let entry = archive
+                    .entries()
+                    .iter()
+                    .find(|e| e.name() == key)
+                    .unwrap_or_else(|| panic!("{platform}/{name}: missing {key}"));
+                physical(entry.payload())
+            });
+            assert_eq!(expected, actual, "{platform}/{name}");
+        }
+    }
+}
+
+#[test]
 fn embedded_spreadsheet_cells_compile_from_public_native_forms() {
     let coverage = coverage_paths::root().join("coverage");
     let mut paths = Vec::new();
