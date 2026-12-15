@@ -25626,6 +25626,21 @@ mod tests {
     }
 
     #[test]
+    fn existing_layout_resolves_close_without_a_metadata_source() {
+        let close = "Form.StandardCommand.Close";
+        let expected = Some("{0,3772996b-41f4-4c47-a5a8-ea397db424ae}".to_owned());
+        assert_eq!(
+            super::format_form_button_command_reference("", close, &[], None).unwrap(),
+            expected
+        );
+        assert_eq!(
+            super::format_form_new_button_command_reference(close, &[], &Default::default(), None)
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn resolves_cancel_as_a_platform_standard_form_command() {
         assert_eq!(
             super::form_standard_command_uuid("Form.StandardCommand.Cancel"),
