@@ -3995,6 +3995,26 @@ mod tests {
         assert_eq!(render(&storage.replace("d6p1", "other")), Some(source));
         assert!(render(&storage.replace("enterprise", "unknown")).is_none());
         assert!(render(&storage.replace("AccountType", "UnknownType")).is_none());
+        assert!(render(&storage.replace("FilterItemComparison", "FilterItemGroup")).is_none());
+        assert!(render(&storage.replace("right", "value")).is_none());
+
+        // A standalone ListSettings filter still needs its own local prefix.
+        let filter = storage
+            .replace("Settings", "Filter")
+            .replace("<conditionalAppearance><item><filter>", "")
+            .replace("</filter></item></conditionalAppearance>", "");
+        let Some(FormListSettingsChildTransliteration::Fragment(fragment)) =
+            transliterate_form_list_settings_child_document(
+                filter.as_bytes(),
+                FormListSettingsChildKind::Filter,
+                &BTreeMap::new(),
+                "",
+            )
+        else {
+            panic!("standalone filter");
+        };
+        assert!(fragment.contains(r#"="http://v8.1c.ru/8.1/data/enterprise""#));
+        assert!(!fragment.contains("ent:AccountType"));
     }
 
     /// Every normalize step must name itself with a code that is valid in the
