@@ -1,5 +1,37 @@
 use super::*;
 
+/// One initialization flag per non-separated chart with predefined data.
+pub fn characteristic_state_entry(number: u64) -> Result<Brace> {
+    anyhow::ensure!(
+        number > 0 && number <= i64::MAX as u64,
+        "invalid chart state table number"
+    );
+    let initialized = FieldEntry::new(
+        "PDInitialized",
+        false,
+        vec![TypeEntry::new("L", 0, 0, "", 0)],
+    );
+    Ok(brace_list![
+        Brace::str(format!(
+            "{}{number}",
+            characteristic_chart_layout::STATE_KIND
+        )),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(1), initialized.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
 /// The measured reference table of a characteristic chart. Its actual
 /// characteristic value domain is the generated TypeSets pattern, not a
 /// column type: the TypeDescription is stored as a nullable binary body.

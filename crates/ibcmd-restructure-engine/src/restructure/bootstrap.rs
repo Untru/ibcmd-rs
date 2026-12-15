@@ -362,7 +362,30 @@ fn normalized<'a>(
 /// physical schema or caches are not implemented is refused before a plan is
 /// returned; callers must not substitute promotion-only success for that error.
 pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<BootstrapPlan> {
-    plan_with(input, options, NestedExternalSources::Disabled, None)
+    plan_with(input, options, NestedExternalSources::Disabled, None, None)
+}
+
+/// The storage engine determines how each new row acquires its version.
+/// This does not imply support for exchange or nested external sources.
+#[derive(Clone, Copy)]
+pub enum RowVersionBackend {
+    File,
+    SqlServer,
+    Postgres,
+}
+
+pub fn plan_for_backend(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    backend: RowVersionBackend,
+) -> Result<BootstrapPlan> {
+    plan_with(
+        input,
+        options,
+        NestedExternalSources::Disabled,
+        None,
+        Some(backend),
+    )
 }
 
 /// Plan first PostgreSQL publication with the measured external-source layouts.
@@ -371,7 +394,13 @@ pub fn plan_postgres_first(
     input: &BootstrapInput,
     options: &BootstrapOptions,
 ) -> Result<BootstrapPlan> {
-    plan_with(input, options, NestedExternalSources::Initial, None)
+    plan_with(
+        input,
+        options,
+        NestedExternalSources::Initial,
+        None,
+        Some(RowVersionBackend::Postgres),
+    )
 }
 
 pub use exchange_plan::{DISTRIBUTED_REGISTER_KIND, Seed as ExchangeSeed};
@@ -389,7 +418,7 @@ pub fn plan_with_exchange(
     } else {
         NestedExternalSources::Disabled
     };
-    plan_with(input, options, scope, Some(seed))
+    plan_with(input, options, scope, Some(seed), None)
 }
 
 /// First File publication with the measured exchange seed and nested source layouts.
@@ -404,6 +433,7 @@ pub fn plan_file_exchange(
         options,
         NestedExternalSources::Initial,
         Some(exchange_plan::Seed::File(clock)),
+        None,
     )
 }
 
@@ -418,6 +448,7 @@ pub fn plan_mssql_exchange(
         options,
         NestedExternalSources::Initial,
         Some(exchange_plan::Seed::SqlServer(clock)),
+        None,
     )
 }
 
@@ -433,6 +464,7 @@ pub fn plan_postgres_recovery(
         options,
         NestedExternalSources::RetainedRecovery,
         None,
+        Some(RowVersionBackend::Postgres),
     )
 }
 
@@ -448,7 +480,15 @@ fn plan_with(
     options: &BootstrapOptions,
     external_source_scope: NestedExternalSources,
     exchange_seed: Option<exchange_plan::Seed>,
+    backend: Option<RowVersionBackend>,
 ) -> Result<BootstrapPlan> {
+    let backend = exchange_seed
+        .map(|seed| match seed {
+            exchange_plan::Seed::File(_) => RowVersionBackend::File,
+            exchange_plan::Seed::SqlServer(_) => RowVersionBackend::SqlServer,
+            exchange_plan::Seed::Postgres(_) => RowVersionBackend::Postgres,
+        })
+        .or(backend);
     ensure!(
         input.active_rows.is_empty(),
         "bootstrap requires an empty Config"
@@ -1311,6 +1351,9 @@ fn plan_with(
         exchange_seed,
         external_source_scope != NestedExternalSources::Disabled,
     )?;
+    for chart in &mut characteristic_charts {
+        chart.bind_predefined(&mut identities, backend)?;
+    }
     let mut asset_rows = Vec::new();
     let mut help_assets = BTreeSet::new();
     for name in staged.keys() {
@@ -1415,6 +1458,16 @@ fn plan_with(
                 );
                 forms::validate_body(staged[name], &context)
                     .with_context(|| format!("invalid form bundle {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == characteristic_charts::KIND && route.role() == SourceAssetRole::Predefined {
+                ensure!(
+                    characteristic_charts
+                        .iter()
+                        .any(|c| c.facts.uuid == owner && c.has_predefined()),
+                    "unbound predefined characteristic asset"
+                );
                 asset_rows.push(name.clone());
                 continue;
             }

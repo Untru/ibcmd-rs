@@ -127,7 +127,15 @@ pub fn plan_first(
     options: &BootstrapOptions,
     now: &StoredTimestamp,
 ) -> Result<PublicationPlan> {
-    plan_first_with(source, options, now, bootstrap::plan)
+    use bootstrap::RowVersionBackend;
+    let backend = match now {
+        StoredTimestamp::File(_) => RowVersionBackend::File,
+        StoredTimestamp::SqlServer(_) => RowVersionBackend::SqlServer,
+        StoredTimestamp::PostgreSql(_) => RowVersionBackend::Postgres,
+    };
+    plan_first_with(source, options, now, |input, options| {
+        bootstrap::plan_for_backend(input, options, backend)
+    })
 }
 
 /// Some exact targets provide current-node seed semantics independently

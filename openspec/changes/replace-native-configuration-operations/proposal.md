@@ -75,3 +75,10 @@ attributes and generated types in the shared first-publication plan for
 First application rejects a BusinessProcess with a declared section even
 after import succeeds. Publish the section and its Boolean column on
 8.3.27 and 8.5.1, retaining an optional enumeration choice parameter.
+
+### Predefined characteristic chart data (#1140)
+
+A chart can retain its predefined tree through a CF round trip and still
+fail first application. Bind the tree to its declaring chart and verify
+the resulting records on 8.3.27 and 8.5.1. Keep the two original
+inconsistent inputs separate from the valid hierarchical control.
