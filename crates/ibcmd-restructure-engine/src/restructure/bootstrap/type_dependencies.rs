@@ -184,6 +184,21 @@ impl Dependencies {
                 );
             }
         }
+        // A declared-type property has just the member UUID, unlike a registry
+        // record. Even one typed occurrence would attach it to both owners.
+        let mut processor_attributes = BTreeSet::new();
+        for members in plain_owners
+            .iter()
+            .filter_map(|owner| owner.members.as_ref())
+        {
+            for attribute in &members.attributes {
+                ensure!(
+                    processor_attributes.insert(&attribute.uuid)
+                        || !use_positions.contains_key(&attribute.uuid),
+                    "ambiguous processor attribute type dependency"
+                );
+            }
+        }
         Ok(Self { uses, dependants })
     }
 

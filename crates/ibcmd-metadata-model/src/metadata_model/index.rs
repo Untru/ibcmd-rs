@@ -158,10 +158,16 @@ struct Parsed {
     kind: String,
     name: String,
     uuid: String,
-    children: Vec<(String, String)>,
+    children: Vec<ParsedChild>,
     generated: Vec<GeneratedType>,
     type_definition: Option<Element>,
     compatibility_mode: Option<String>,
+}
+
+struct ParsedChild {
+    name: String,
+    uuid: String,
+    direct_attribute: bool,
 }
 
 /// Check the identity census before inserting into any of the tolerant maps.
@@ -173,7 +179,7 @@ fn check_external_sources(parsed: &[Option<Parsed>], configuration: &[u8]) -> Re
     }
     fn identities(item: &Parsed) -> impl Iterator<Item = &str> {
         std::iter::once(item.uuid.as_str())
-            .chain(item.children.iter().map(|(_, id)| id.as_str()))
+            .chain(item.children.iter().map(|child| child.uuid.as_str()))
             .chain(
                 item.generated
                     .iter()
@@ -302,6 +308,7 @@ impl ConfigIndex {
         let mut index = ConfigIndex::default();
         let mut logical_names = HashSet::new();
         let mut wire_ids = HashSet::new();
+        let mut processor_attributes = HashSet::new();
         let mut type_names = HashSet::new();
         for item in parsed {
             let full_name = if item.kind == "Configuration" {
@@ -336,20 +343,27 @@ impl ConfigIndex {
                 );
             }
             full_by_relative.insert(item.relative.clone(), full_name.clone());
-            for (child, uuid) in item.children {
-                let name = format!("{full_name}.{child}");
+            let mut local_attributes = HashSet::new();
+            for child in item.children {
+                let name = format!("{full_name}.{}", child.name);
                 if strict {
                     ensure!(
                         logical_names.insert(name.to_lowercase()),
                         "ambiguous closed logical metadata name {name}"
                     );
+                    let ids = if item.kind == "DataProcessor" && child.direct_attribute {
+                        &mut local_attributes
+                    } else {
+                        &mut wire_ids
+                    };
                     ensure!(
-                        wire_ids.insert(uuid.to_ascii_lowercase()),
+                        ids.insert(child.uuid.clone()),
                         "ambiguous closed child identity"
                     );
                 }
-                index.children.insert(name, uuid);
+                index.children.insert(name, child.uuid);
             }
+            processor_attributes.extend(local_attributes);
             for generated in item.generated {
                 if strict {
                     ensure!(
@@ -386,6 +400,12 @@ impl ConfigIndex {
                 },
             );
         }
+        // Copied processors can share direct attribute IDs. Their fully qualified
+        // names stay distinct, and no other descriptor or member may use these IDs.
+        ensure!(
+            processor_attributes.is_disjoint(&wire_ids),
+            "ambiguous closed child identity"
+        );
         Ok(index)
     }
 
@@ -501,7 +521,7 @@ fn collect_generated(object: &Element, out: &mut Vec<GeneratedType>) {
 fn collect_children(
     child_objects: &Element,
     prefix: &str,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<ParsedChild>,
     generated: &mut Vec<GeneratedType>,
 ) {
     for child in &child_objects.children {
@@ -513,7 +533,11 @@ fn collect_children(
             .map(|name| name.text.as_str())
             .unwrap_or_default();
         let full = format!("{prefix}{}.{name}", child.name);
-        out.push((full.clone(), uuid.to_ascii_lowercase()));
+        out.push(ParsedChild {
+            name: full.clone(),
+            uuid: uuid.to_ascii_lowercase(),
+            direct_attribute: prefix.is_empty() && child.name == "Attribute",
+        });
         collect_generated(child, generated);
         if let Some(nested) = child.child("ChildObjects") {
             collect_children(nested, &format!("{full}."), out, generated);
@@ -529,7 +553,7 @@ mod closed_name_tests {
         name: &str,
         relative: &str,
         uuid: &str,
-        children: Vec<(String, String)>,
+        children: Vec<ParsedChild>,
     ) -> Option<Parsed> {
         Some(Parsed {
             relative: relative.into(),
@@ -553,7 +577,11 @@ mod closed_name_tests {
                         "Owner",
                         "Catalogs/Owner.xml",
                         "owner",
-                        vec![("Attribute.Value".into(), "attribute".into())],
+                        vec![ParsedChild {
+                            name: "Attribute.Value".into(),
+                            uuid: "attribute".into(),
+                            direct_attribute: true,
+                        }],
                     ),
                     parsed(
                         "Catalog",

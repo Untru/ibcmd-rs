@@ -32,6 +32,15 @@ pub(super) fn extend_roles(
 
 #[test]
 fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
+    check_role_targets(None);
+}
+
+#[test]
+fn shared_processor_attributes_do_not_hide_unrelated_role_targets() {
+    check_role_targets(Some("СвойПериод"));
+}
+
+fn check_role_targets(processor_pair: Option<&'static str>) {
     const ROLE: &str = "795a1a36-2756-58bb-92e0-03dd4fa34e13";
     const READ: &str = "1c87578f-9e09-4ec0-a991-5629c87b1588";
     const VIEW: &str = "aa6448f2-be0f-42ea-ba26-1af7f52b5b65";
@@ -45,6 +54,7 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
                 None,
                 SourceAdditions {
                     roles,
+                    processor_pair,
                     ..Default::default()
                 },
             )
@@ -89,6 +99,10 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
         assert_eq!(populated_caches, control_caches);
         for bad in [
             plain.replace(&catalog, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            plain.replace(
+                &catalog,
+                &Uuid::from_u128(nonpersistent::OWN_TEXT).to_string(),
+            ),
             plain.replace(READ, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
             plain.replace(VIEW, READ),
             plain.replace(",0,0}", ",0,2}"),

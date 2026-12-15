@@ -678,6 +678,7 @@ fn plan_with(
     let legacy =
         root_facts.compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED;
     let mut qualified_names = BTreeSet::new();
+    let mut processor_attributes = BTreeMap::new();
     let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
         let supported_kind = supported_descriptor_kind(kind)
@@ -699,7 +700,7 @@ fn plan_with(
                     "ExchangePlan ThisNode aliases another metadata identity"
                 );
             }
-            let names = object_names(kind, &tree)?;
+            let mut names = object_names(kind, &tree)?;
             ensure!(
                 names.uuid == *object,
                 "{kind} descriptor identity {} differs from staged row {object}",
@@ -758,20 +759,43 @@ fn plan_with(
                 // Independent schema-backed names and cache-model readers
                 // must describe exactly the same inline ownership graph.
                 let mut declared = Vec::new();
+                let mut declare =
+                    |name: String, id: String, ids: &mut BTreeSet<Uuid>| -> Result<()> {
+                        ensure!(
+                            ids.insert(wire_uuid(&id)?),
+                            "duplicate initial metadata identity"
+                        );
+                        ensure!(
+                            qualified_names.insert(name.to_lowercase()),
+                            "duplicate qualified metadata name {name}"
+                        );
+                        declared.push((name, id));
+                        Ok(())
+                    };
+                // The registry identifies a processor's direct attributes by (parent, UUID).
+                // Sections, their columns and physical attributes remain globally unique.
+                let mut local_attributes = BTreeSet::new();
+                let attribute_ids = if kind == protocol::DATA_PROCESSOR_KIND {
+                    &mut local_attributes
+                } else {
+                    &mut identities
+                };
                 for attribute in &members.attributes {
-                    declared.push((
+                    declare(
                         format!("{}.Attribute.{}", names.full_name, attribute.name),
                         attribute.uuid.clone(),
-                    ));
+                        attribute_ids,
+                    )?;
                 }
                 for section in &members.sections {
                     let qualified = format!("{}.TabularSection.{}", names.full_name, section.name);
-                    declared.push((qualified.clone(), section.uuid.clone()));
+                    declare(qualified.clone(), section.uuid.clone(), &mut identities)?;
                     for attribute in &section.attributes {
-                        declared.push((
+                        declare(
                             format!("{qualified}.Attribute.{}", attribute.name),
                             attribute.uuid.clone(),
-                        ));
+                            &mut identities,
+                        )?;
                     }
                 }
                 let commands = if matches!(
@@ -790,16 +814,14 @@ fn plan_with(
                 if !commands.is_empty() {
                     has_commands = true;
                     let prefix = format!("{}.{}.", names.full_name, protocol::COMMAND_KIND);
-                    let before = declared.len();
+                    let mut count = 0;
                     for (name, id) in &names.children {
                         if name.starts_with(&prefix) {
-                            declared.push((name.clone(), wire_uuid(id)?.to_string()));
+                            declare(name.clone(), wire_uuid(id)?.to_string(), &mut identities)?;
+                            count += 1;
                         }
                     }
-                    ensure!(
-                        declared.len() - before == commands.len(),
-                        "command ownership census differs"
-                    );
+                    ensure!(count == commands.len(), "command ownership census differs");
                 }
                 let mut indexed = names.children.clone();
                 for (_, id) in &mut indexed {
@@ -811,15 +833,20 @@ fn plan_with(
                     declared == indexed,
                     "inline metadata ownership census differs"
                 );
-                for (name, id) in &declared {
-                    ensure!(
-                        identities.insert(wire_uuid(id)?),
-                        "duplicate initial metadata identity"
-                    );
-                    ensure!(
-                        qualified_names.insert(name.to_lowercase()),
-                        "duplicate qualified metadata name {name}"
-                    );
+                // NameIndex can resolve only a bare UUID. Delay those bindings
+                // until all processors are known, keeping both registry records.
+                if !local_attributes.is_empty() {
+                    for (name, id) in std::mem::take(&mut names.children) {
+                        let uuid = wire_uuid(&id)?;
+                        if local_attributes.contains(&uuid) {
+                            processor_attributes
+                                .entry(uuid)
+                                .and_modify(|binding| *binding = None)
+                                .or_insert(Some(name));
+                        } else {
+                            names.children.push((name, id));
+                        }
+                    }
                 }
             } else if kind == ENUM_KIND {
                 let declared = enumerations::declared(&tree, &context)?;
@@ -925,6 +952,17 @@ fn plan_with(
                 }
             }
             context.names.add(&names);
+        }
+    }
+    // Reserve every distinct processor attribute against all other metadata,
+    // including owners visited before or after its processor.
+    let mut shared_processor_attributes = BTreeSet::new();
+    for (id, binding) in processor_attributes {
+        ensure!(identities.insert(id), "duplicate initial metadata identity");
+        if let Some(name) = binding {
+            context.names.add_named_child(name, id.to_string());
+        } else {
+            shared_processor_attributes.insert(id);
         }
     }
     if !staged_external_graphs.is_empty() {
@@ -1557,26 +1595,29 @@ fn plan_with(
     let subsystem_help = subsystems::help_entries(&all_subsystems);
     let subsystem_explanations = subsystems::explanations(&all_subsystems);
     if !functional_options.is_empty() {
-        let registered = records
-            .iter()
-            .enumerate()
-            .map(|(position, record)| {
-                Ok((
-                    wire_uuid(&record.uuid)?,
-                    (
-                        classes
-                            .get(record.kind)
-                            .context("unbound registry class")?
-                            .as_str(),
-                        position,
-                    ),
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        ensure!(
-            registered.len() == records.len(),
-            "duplicate registered metadata identity"
-        );
+        let mut registered = BTreeMap::new();
+        let processor_attribute_class =
+            crate::restructure::caches::members::attribute_class(protocol::DATA_PROCESSOR_KIND);
+        for (position, record) in records.iter().enumerate() {
+            let id = wire_uuid(&record.uuid)?;
+            let class = classes
+                .get(record.kind)
+                .context("unbound registry class")?
+                .as_str();
+            // Option content carries no owner. Leave both ambiguous records
+            // out of the lookup so a direct reference still fails.
+            if shared_processor_attributes.contains(&id) {
+                ensure!(
+                    Some(class) == processor_attribute_class,
+                    "duplicate registered metadata identity"
+                );
+                continue;
+            }
+            ensure!(
+                registered.insert(id, (class, position)).is_none(),
+                "duplicate registered metadata identity"
+            );
+        }
         service.insert(
             protocol::CACHE_CF8B5E0F,
             functional_options::content_cache(&functional_options, &registered)?,
