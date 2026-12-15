@@ -218,10 +218,45 @@ def check_forms(check, build, platform):
                     raise RuntimeError("lost HTML change handler")
 
 
+def check_edt_bootstrap(check):
+    """#1134. Compile the self-contained variants of the conversion probes."""
+    cases = dict(trials.bootstrap_cases())
+    if len(cases) != 16:
+        raise RuntimeError("expected 16 complete EDT projects")
+    for platform, command in (("8.3.27", EDT), ("8.5.1", EDT85)):
+        for label, project in cases.items():
+            key = f"bootstrap-{platform}-{label}"
+            pmf = "DT-INF/PROJECT.PMF"
+            source = {**project, pmf: project[pmf].replace(b"8.3.27", platform.encode())}
+            xml = check(key, command, source)
+            if not xml:
+                continue
+            package = check(key + "-cf", f"cf bootstrap --base-free --platform {platform} src out.cf", xml)
+            if not package:
+                continue
+            back = check(key + "-xml", f"cf export --platform {platform} input.cf out", package)
+            if not back:
+                continue
+            for tree in (xml, back):
+                tree.pop("ConfigDumpInfo.xml", None)
+            if platform == "8.5.1":
+                # Only the extension compatibility mode follows the reader's
+                # edition on ordinary CF export (docs/bootstrap-package-intent.md).
+                before = b"<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
+                root = xml["Configuration.xml"]
+                if root.count(before) != 1:
+                    raise RuntimeError(f"{key}: expected the authored extension compatibility")
+                xml["Configuration.xml"] = root.replace(before, before.replace(b"Version8_3_27", b"Version8_5_1"))
+            changed = sorted(k for k in xml.keys() | back.keys() if xml.get(k) != back.get(k))
+            if changed:
+                raise RuntimeError(f"{key}: round trip differs in {changed}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--edt-bootstrap", action="store_true", help="round-trip complete EDT projects through CF on both profiles")
     modes.add_argument("--register-edit", action="store_true", help="edit a form during and after register adoption")
     modes.add_argument("--movements", action="store_true", help="check recorder document movements on both profiles")
     modes.add_argument("--adoption", action="store_true", help="only replay owner bindings on both profiles")
@@ -238,7 +273,9 @@ def main():
         counts[status] += 1
         return output
 
-    if args.register_edit:
+    if args.edt_bootstrap:
+        check_edt_bootstrap(check)
+    elif args.register_edit:
         check_register_edit(check)
     elif args.movements:
         check_movements(check)

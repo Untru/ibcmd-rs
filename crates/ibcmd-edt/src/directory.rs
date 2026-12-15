@@ -69,7 +69,7 @@ pub fn convert_base_reference_edt_to_xml(
     let src_dir = pruned_project_dir.join("src");
     disk::ordinary(&src_dir.join("Configuration/Configuration.mdo"), false)?;
     let mut config = codec::read_codec(Format::Edt, &src_dir, version)?;
-    codec::project_designer_script_default(&mut config);
+    codec::project_designer_defaults(&mut config, version, &src_dir)?;
     let owner = stage()?;
     let rendered = owner.path().join("rendered");
     morph1c_core::version::with_roundtrip_target(version, || {
@@ -485,13 +485,7 @@ fn xml_to_edt(
     cleanup_stage(&rebuilt.root)?;
     let project = owner.path().join("project");
     fs::create_dir(&project).map_err(EdtError::source)?;
-    write_with_interfaces(
-        Format::Edt,
-        &config,
-        &project.join("src"),
-        version,
-        &iface_files,
-    )?;
+    codec::write_edt_project(&config, &project.join("src"), version)?;
     interfaces::write_to_dir(&project, interfaces::EDT_PREFIX, &iface_files)?;
     // Identical profile/control serialization to the existing public memory lane.
     codec::write_project_controls(&config, &project, runtime)?;
@@ -688,7 +682,7 @@ fn edt_to_xml(
             original.copy_to(&owner.path().join("restored"))?
         }
         None => {
-            codec::project_designer_script_default(&mut config);
+            codec::project_designer_defaults(&mut config, version, &typed_source.root)?;
             codec::project_designer_root_event_order(&mut config);
             let destination = owner.path().join("rendered");
             if base.is_some() {

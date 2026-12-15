@@ -626,3 +626,152 @@ fn edt_to_cf_direct_route_is_unsupported() {
         assert!(!output.exists());
     }
 }
+
+fn catalog_project(project: &Path, runtime: &str) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/tools/coverage/trial_inputs/reports/Catalog");
+    for relative in [
+        ".project",
+        "src/Configuration/Configuration.mdo",
+        "src/Catalogs/CovTemplate/CovTemplate.mdo",
+    ] {
+        let target = project.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(fixture.join(relative), target).unwrap();
+    }
+    fs::create_dir(project.join("DT-INF")).unwrap();
+    fs::write(
+        project.join("DT-INF/PROJECT.PMF"),
+        format!("Manifest-Version: 1.0\r\nRuntime-Version: {runtime}\r\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn edt_compatibility_8327_on_85_preserves_the_window_mode_through_cf() {
+    let temp = Temp::new("window-mode");
+    let project = temp.0.join("project");
+    catalog_project(&project, "8.5.1");
+    let xml = temp.0.join("xml");
+    success(run(&project, &xml, "edt", "xml", &[]));
+    let cf = temp.0.join("result.cf");
+    let back = temp.0.join("back");
+    for (verb, input, output) in [("bootstrap", &xml, &cf), ("export", &cf, &back)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command.args(["cf", verb]);
+        if verb == "bootstrap" {
+            command.arg("--base-free");
+        }
+        success(
+            command
+                .arg(input)
+                .arg(output)
+                .args(["--platform", "8.5.1"])
+                .env("PATH", "")
+                .output()
+                .unwrap(),
+        );
+    }
+    let expected = fs::read_to_string(xml.join("Configuration.xml")).unwrap();
+    assert!(expected.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+    assert!(expected.contains("<ClientApplicationWindowsOpenVariant>OpenDataInDialogs</ClientApplicationWindowsOpenVariant>"));
+    assert!(
+        expected
+            .contains("<Version85InterfaceMigrationMode>DontUse</Version85InterfaceMigrationMode>")
+    );
+    // Ordinary XML reports the reader edition for extensions, independently
+    // of the configuration mode (see docs/bootstrap-package-intent.md).
+    let authored = "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>";
+    assert!(expected.contains(authored));
+    assert_eq!(
+        fs::read_to_string(back.join("Configuration.xml")).unwrap(),
+        expected.replace(authored, &authored.replace("Version8_3_27", "Version8_5_1"))
+    );
+}
+
+#[test]
+fn edt_window_defaults_respect_explicit_properties_and_target_dialect() {
+    let temp = Temp::new("window-controls");
+    let project = temp.0.join("project");
+    catalog_project(&project, "8.5.1");
+    let path = project.join("src/Configuration/Configuration.mdo");
+    let source = fs::read_to_string(&path).unwrap();
+    for (case, compatibility, extra, windows, migration) in [
+        (
+            "tabs",
+            "8.3.27",
+            "<clientApplicationWindowsOpenVariant>OpenDataInTabs</clientApplicationWindowsOpenVariant>",
+            "OpenDataInTabs",
+            "DontUse",
+        ),
+        (
+            "dialogs",
+            "8.3.27",
+            "<clientApplicationWindowsOpenVariant>OpenDataInDialogs</clientApplicationWindowsOpenVariant>",
+            "OpenDataInDialogs",
+            "DontUse",
+        ),
+        (
+            "explicit-default",
+            "8.3.27",
+            "<version85InterfaceMigrationMode>DontUse</version85InterfaceMigrationMode>",
+            "OpenDataInTabs",
+            "DontUse",
+        ),
+        (
+            "migration",
+            "8.3.27",
+            "<version85InterfaceMigrationMode>Use</version85InterfaceMigrationMode>",
+            "OpenDataInTabs",
+            "Use",
+        ),
+        ("current", "8.5.1", "", "OpenDataInTabs", "DontUse"),
+    ] {
+        let xml = temp.0.join(case);
+        fs::write(
+            &path,
+            source.replace(
+                "<compatibilityMode>8.3.27",
+                &format!("{extra}<compatibilityMode>{compatibility}"),
+            ),
+        )
+        .unwrap();
+        success(run(&project, &xml, "edt", "xml", &[]));
+        let config = fs::read_to_string(xml.join("Configuration.xml")).unwrap();
+        assert!(config.contains(&format!("<ClientApplicationWindowsOpenVariant>{windows}</ClientApplicationWindowsOpenVariant>")), "{case}");
+        assert!(
+            config.contains(&format!(
+                "<Version85InterfaceMigrationMode>{migration}</Version85InterfaceMigrationMode>"
+            )),
+            "{case}"
+        );
+    }
+    let refused = temp.0.join("tabs.cf");
+    let attempt = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "bootstrap", "--base-free", "--platform", "8.5.1"])
+        .arg(temp.0.join("tabs"))
+        .arg(&refused)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+    assert!(!refused.exists());
+    let diagnostic = [attempt.stdout, attempt.stderr].concat();
+    assert!(
+        String::from_utf8_lossy(&diagnostic)
+            .contains("Configuration 8.5 property cannot be retained")
+    );
+    let xml = temp.0.join("xml-27");
+    catalog_project(&temp.0.join("project-27"), "8.3.27");
+    success(run_profiles(
+        &temp.0.join("project-27"),
+        &xml,
+        "edt",
+        "xml",
+        ("edt-2025.2-xml-2.20", "xml-2.20"),
+        &[],
+    ));
+    let config = fs::read_to_string(xml.join("Configuration.xml")).unwrap();
+    assert!(!config.contains("ClientApplicationWindowsOpenVariant"));
+    assert!(!config.contains("Version85InterfaceMigrationMode"));
+}

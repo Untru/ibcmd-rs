@@ -192,15 +192,69 @@ pub(crate) fn validate_project_intent(
     Ok(())
 }
 
-pub(crate) fn project_designer_script_default(config: &mut Configuration) {
-    use morph1c_core::spec::metadata::configuration::F_SCRIPT_VARIANT;
+fn uses_8327_window_projection(
+    root: &morph1c_core::ir::MetadataObject,
+    version: FormatVersion,
+) -> bool {
+    use morph1c_core::spec::metadata::configuration::{F_COMPATIBILITY_MODE, is_extension_root};
+    version == FormatVersion::new(2, 21)
+        && !is_extension_root(&root.properties)
+        && root.properties.iter().any(|(id, value)| {
+            *id == F_COMPATIBILITY_MODE
+                && matches!(value, PropertyValue::Enum(mode) if mode.as_str() == "8.3.27")
+        })
+}
+
+// An XML project can specify tabs even when the target CF layout cannot
+// represent them. Keep that choice explicit when the sparse EDT writer
+// omits both defaults, so a return without provenance cannot change it.
+pub(crate) fn write_edt_project(
+    config: &Configuration,
+    dest: &Path,
+    version: FormatVersion,
+) -> Result<(), EdtError> {
+    use borrowed_languages::{insert_before, serialize, value};
+    morph1c_core::version::with_roundtrip_target(version, || {
+        morph1c_pipeline::write_config(Format::Edt, config, dest)
+    })
+    .map_err(EdtError::source)?;
+    if !config.objects.iter().any(|obj| {
+        obj.kind.as_str() == "Configuration" && uses_8327_window_projection(obj, version)
+    }) {
+        return Ok(());
+    }
+    let path = dest.join(borrowed_languages::CONFIGURATION);
+    let bytes = std::fs::read(&path).map_err(EdtError::source)?;
+    let mdo = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
+    if window_options_absent(mdo.root()) {
+        let root = insert_before(
+            mdo.root(),
+            "compatibilityMode",
+            value("clientApplicationWindowsOpenVariant", "OpenDataInTabs")?,
+        )?;
+        std::fs::write(path, serialize(&mdo.with_root(root))?).map_err(EdtError::source)?;
+    }
+    Ok(())
+}
+
+fn window_options_absent(root: &ibcmd_xml::XmlElement) -> bool {
+    !root.children().iter().any(|node| matches!(node, ibcmd_xml::XmlNode::Element(child)
+        if matches!(child.name().local(), "clientApplicationWindowsOpenVariant" | "version85InterfaceMigrationMode")))
+}
+
+pub(crate) fn project_designer_defaults(
+    config: &mut Configuration,
+    version: FormatVersion,
+    edt_root: &Path,
+) -> Result<(), EdtError> {
+    use morph1c_core::spec::metadata::configuration::{F_SCRIPT_VARIANT, F_WINDOWS_OPEN_VARIANT};
     // EDT omits the English default. Designer requires an explicit enum.
     let Some(root) = config
         .objects
         .iter_mut()
         .find(|object| object.kind.as_str() == "Configuration")
     else {
-        return;
+        return Ok(());
     };
     match root
         .properties
@@ -215,6 +269,22 @@ pub(crate) fn project_designer_script_default(config: &mut Configuration) {
             .push((F_SCRIPT_VARIANT, PropertyValue::Enum(Token::new("English")))),
         _ => (),
     }
+
+    // For 8.3.27 compatibility, XML 2.21 projects the 67/68 root's
+    // OpenDataInDialogs + DontUse pair. The sparse IR also drops explicit
+    // OpenDataInTabs, so consult the original EDT descriptor before defaulting.
+    if uses_8327_window_projection(root, version) {
+        let bytes = std::fs::read(edt_root.join(borrowed_languages::CONFIGURATION))
+            .map_err(EdtError::source)?;
+        let mdo = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
+        if window_options_absent(mdo.root()) {
+            root.properties.push((
+                F_WINDOWS_OPEN_VARIANT,
+                PropertyValue::Enum(Token::new("OpenDataInDialogs")),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn project_designer_root_event_order(config: &mut Configuration) {
@@ -953,13 +1023,9 @@ pub(crate) fn xml_to_edt(
     let accounting =
         inventory_accounting_with_profile(source, &rebuilt, Format::Designer, v, &forms)?;
     drop(rebuilt);
-    let converted = render_with_interfaces(
-        Format::Edt,
-        &config,
-        &stage.path().join("generated"),
-        v,
-        &iface_files,
-    )?;
+    let generated = stage.path().join("generated");
+    write_edt_project(&config, &generated, v)?;
+    let converted = bounded::read_tree(&generated, large_limits())?;
     let mut entries = Vec::new();
     for e in converted.entries() {
         entries.push(
@@ -1151,7 +1217,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             original
         }
         None => {
-            project_designer_script_default(&mut config);
+            project_designer_defaults(&mut config, v, &edt_root)?;
             project_designer_root_event_order(&mut config);
             let destination = stage.path().join("xml");
             let rendered =
