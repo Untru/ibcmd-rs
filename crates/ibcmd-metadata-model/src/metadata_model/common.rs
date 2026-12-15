@@ -24,7 +24,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::brace::{Brace, parse_row};
 use super::xml::{Element, MetadataXml};
 use super::{DescriptorContext, ObjectXml, native_text, not_yet, parse_bool};
-use ibcmd_form_native::{format_native_color, format_native_control_border, format_native_font};
+use ibcmd_form_native::{
+    format_native_color, format_native_control_border, format_native_font, format_native_shortcut,
+};
 use ibcmd_restructure::brace_list;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
@@ -1229,7 +1231,7 @@ impl CommonCommand {
         let shortcut = match text(p, "Shortcut").trim() {
             "" => brace_list![Brace::num(0), Brace::num(0), Brace::num(0)],
             spelled => literal(
-                &ibcmd_1c_vocab::format_common_command_shortcut_value(spelled)
+                &format_native_shortcut(spelled)
                     .ok_or_else(|| anyhow!("unsupported shortcut {spelled:?}"))?,
             )?,
         };

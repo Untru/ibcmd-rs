@@ -2493,7 +2493,7 @@ fn format_native_child_item(
         let footer_text_color = native_scalar_color(item, "FooterTextColor", source)?;
         let footer_font = native_named_font(item, "FooterFont", source)?;
         let shortcut = match item.scalars.get("Shortcut") {
-            Some(text) => native::format_native_shortcut(text).ok_or_else(|| {
+            Some(text) => native::format_item_shortcut(&item.tag, text).ok_or_else(|| {
                 anyhow!(
                     "<{}> names the shortcut {text}, which is not measured",
                     item.tag
@@ -2992,7 +2992,7 @@ fn format_native_table_record(
         native_named_font(item, "TitleFont", source)?,
     ];
     let table_shortcut = match item.scalars.get("Shortcut") {
-        Some(text) => native::format_native_shortcut(text)
+        Some(text) => native::format_item_shortcut(&item.tag, text)
             .ok_or_else(|| anyhow!("a table names the shortcut {text}, which is not measured"))?,
         None => "{0,0,0}".to_string(),
     };
@@ -4622,7 +4622,7 @@ fn native_button_parameter(
 /// A `<Shortcut>` of an item, `{0,0,0}` when it names none.
 fn native_item_shortcut(item: &FormXmlChildItem) -> Result<String> {
     match item.scalars.get("Shortcut") {
-        Some(text) => ibcmd_form_native::format_native_shortcut(text).ok_or_else(|| {
+        Some(text) => ibcmd_form_native::format_item_shortcut(&item.tag, text).ok_or_else(|| {
             anyhow!(
                 "<{}> names the shortcut {text}, which is not measured",
                 item.tag
@@ -7536,9 +7536,11 @@ fn format_native_form_body_with_bindings(
             None => "{0,{0,{\"B\",1},0}}".to_string(),
         };
         let command_shortcut = match command.shortcut.as_deref() {
-            Some(text) => ibcmd_form_native::format_native_shortcut(text).ok_or_else(|| {
-                anyhow!("a command names the shortcut {text}, which is not measured")
-            })?,
+            Some(text) => {
+                ibcmd_form_native::format_item_shortcut("Command", text).ok_or_else(|| {
+                    anyhow!("a command names the shortcut {text}, which is not measured")
+                })?
+            }
             None => "{0,0,0}".to_string(),
         };
         let command_associated = match command.associated_table_element_id.as_deref() {

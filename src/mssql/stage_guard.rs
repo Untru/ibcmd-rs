@@ -983,24 +983,10 @@ fn normalize_native_import_tree_xml<'a>(
 // so a malformed source cannot compare equal through a permissive parser.
 fn host_form_shortcut(owner: &str, value: &str) -> Option<String> {
     use ibcmd_1c_vocab::{ShortcutModifierStyle, parse_common_command_shortcut_value_with_style};
-    use ibcmd_form_native::format_native_shortcut;
-    if !matches!(
-        owner,
-        "Command"
-            | "Table"
-            | "LabelDecoration"
-            | "PictureDecoration"
-            | "Page"
-            | "UsualGroup"
-            | "InputField"
-            | "LabelField"
-            | "CheckBoxField"
-            | "PictureField"
-            | "RadioButtonField"
-    ) {
+    if !ibcmd_form_native::supports_portable_shortcut(owner) {
         return None;
     }
-    let raw = format_native_shortcut(value)?;
+    let raw = ibcmd_form_native::format_item_shortcut(owner, value)?;
     let host = ShortcutModifierStyle::host();
     let foreign = match host {
         ShortcutModifierStyle::Windows => ShortcutModifierStyle::Macos,
