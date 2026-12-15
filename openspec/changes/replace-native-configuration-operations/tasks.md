@@ -429,5 +429,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   publication and rejection controls on both profiles and check fixture
   imports and exports against the existing references.
 
+- [x] 7-processor-sections (#1138). Verify empty and populated DataProcessor
+  sections, member ownership, generated type pairs and refusal before
+  publication on identity loss. Check the service rows and absence of extra
+  tables, then import, apply and export both fill cases on File, PostgreSQL
+  and SQL Server with 8.3.27 and 8.5.1. See [evidence](evidence/processor-sections-1138.md).
+
 - [ ] 7-service-owners (#1103). Verify the closed service descriptors,
   their rejection cases and the initial XML and CF cycles on each backend.

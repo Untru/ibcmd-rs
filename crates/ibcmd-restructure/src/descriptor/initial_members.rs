@@ -485,6 +485,7 @@ impl AttributeWrapper {
         ensure!(count(adoption)? == 0, "unadmitted attribute adoption state");
         let record = record.as_list().context("attribute has no record")?;
         let (version, length, modern_tail) = match self {
+            Self::Bare => (0, 2, false),
             Self::Plain(v) => (v, 5, false),
             Self::PlainModern(v) => (v, 7, true),
             Self::Hierarchical(v) | Self::Addressing(v) => (v, 6, false),

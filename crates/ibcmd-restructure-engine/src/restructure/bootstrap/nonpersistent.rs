@@ -1,9 +1,11 @@
 //! Initial Report/DataProcessor owners have generated types but no relations.
 //! Only complete descriptors with verified owned forms can enter this phase.
 use crate::restructure::caches::{
-    facts::ObjectFacts,
+    facts::{ObjectFacts, tabular_class},
     help_props::{self, HelpProps},
+    members::Members,
     order::iteration_order,
+    plan::section_entry,
     root::{Collection, class_of_kind, kind_of_class},
     synonyms::Synonyms,
     type_index::{Entry, Section, TypeSlot},
@@ -25,6 +27,7 @@ pub(super) fn admitted(kind: &str) -> bool {
 
 pub(super) struct Owner {
     pub facts: ObjectFacts,
+    pub members: Option<Members>,
     slots: Vec<TypeSlot>,
 }
 
@@ -35,9 +38,22 @@ pub(super) fn decode(
     forms: &super::owned_forms::InitialOwnedForms,
 ) -> Result<Owner> {
     let facts = ObjectFacts::parse(kind, tree)?;
+    let members = (kind == DATA_PROCESSOR_KIND)
+        .then(|| Members::parse(kind, tree))
+        .transpose()?;
+    if let Some(members) = &members {
+        ensure!(
+            facts
+                .sections
+                .iter()
+                .map(|s| &s.uuid)
+                .eq(members.sections.iter().map(|s| &s.uuid)),
+            "processor tabular section ownership differs"
+        );
+    }
     ensure!(
         facts.uuid == names.uuid
-            && names.children.is_empty()
+            && (members.is_some() || names.children.is_empty())
             && names.type_definition.is_none()
             && forms.matches_collection(&facts.uuid, tree)?,
         "unrepresented nested report or data processor descriptor"
@@ -61,20 +77,14 @@ pub(super) fn decode(
         }
     }
     ensure!(
-        facts.generated.len() == 2 && names.types.len() == 2,
+        facts.generated.len() == 2 && names.types.len() == 2 + 2 * facts.sections.len(),
         "unexpected generated owner inventory"
     );
     let mut slots = Vec::new();
     let mut ids = BTreeSet::new();
-    for (index, category) in ["Object", "Manager"].into_iter().enumerate() {
-        let generated = facts.generated_type(category)?;
-        ensure!(
-            names.types.iter().any(
-                |pair| pair.type_id == generated.type_id && pair.value_id == generated.value_id
-            ),
-            "generated type pair differs from descriptor inventory"
-        );
-        for id in [&generated.type_id, &generated.value_id] {
+    let mut pairs = BTreeSet::new();
+    for pair in &names.types {
+        for id in [&pair.type_id, &pair.value_id] {
             let uuid = super::wire_uuid(id)?;
             let builtin = builtin_type_qname(&uuid.to_string()).is_some();
             ensure!(
@@ -84,13 +94,33 @@ pub(super) fn decode(
                 "aliased or reserved generated owner identity"
             );
         }
+        pairs.insert((&pair.type_id, &pair.value_id));
+    }
+    for (index, category) in ["Object", "Manager"].into_iter().enumerate() {
+        let generated = facts.generated_type(category)?;
+        ensure!(
+            pairs.remove(&(&generated.type_id, &generated.value_id)),
+            "generated type pair differs from descriptor inventory"
+        );
         slots.push(TypeSlot {
             type_id: generated.type_id.clone(),
             value_id: generated.value_id.clone(),
             index: u32::try_from(index)?,
         });
     }
-    Ok(Owner { facts, slots })
+    for section in &facts.sections {
+        for (ty, value) in &section.types {
+            ensure!(
+                pairs.remove(&(ty, value)),
+                "processor section type pair differs from descriptor inventory"
+            );
+        }
+    }
+    Ok(Owner {
+        facts,
+        slots,
+        members,
+    })
 }
 
 pub(super) fn append_type_index(
@@ -127,6 +157,30 @@ pub(super) fn append_type_index(
             class: class.to_owned(),
             entries,
         });
+        let nested: Vec<_> = owners
+            .iter()
+            .filter(|o| o.facts.kind == kind)
+            .flat_map(|o| &o.facts.sections)
+            .collect();
+        if !nested.is_empty() {
+            let by_id: BTreeMap<_, _> = nested.iter().map(|s| (s.uuid.as_str(), *s)).collect();
+            let order = iteration_order(nested.iter().map(|s| s.uuid.as_str()))?;
+            let entries = order
+                .into_iter()
+                .map(|id| {
+                    by_id
+                        .get(id)
+                        .map(|s| section_entry(s))
+                        .context("missing processor tabular section")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            sections.push(Section {
+                class: tabular_class(kind)
+                    .context("missing processor section class")?
+                    .to_owned(),
+                entries,
+            });
+        }
     }
     Ok(())
 }

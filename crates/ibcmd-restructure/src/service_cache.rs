@@ -21,7 +21,9 @@ pub use ibcmd_schema::metadata_kind::{
     FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, REPORT_KIND, ROLE_KIND, SCHEDULED_JOB_KIND,
     StaticRegistryKind, WS_REFERENCE_KIND,
 };
-pub use ibcmd_schema::metadata_storage_facts::SETTINGS_STORAGE_KIND;
+pub use ibcmd_schema::metadata_storage_facts::{
+    ATTRIBUTE_TAG, SETTINGS_STORAGE_KIND, TABULAR_SECTION_TAG,
+};
 pub use ibcmd_schema::subsystem_service_cache;
 pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 

@@ -47,6 +47,18 @@ pub fn tabular_class(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(TABULAR_SECTIONS),
         "Document" => Some(DOCUMENT_TABULAR_SECTIONS),
+        ibcmd_restructure::service_cache::DATA_PROCESSOR_KIND => {
+            ibcmd_restructure::descriptor::layout(kind)?
+                .collections
+                .iter()
+                .find_map(|(class, collection)| {
+                    matches!(
+                        collection,
+                        ibcmd_restructure::descriptor::Coll::TabularSections { .. }
+                    )
+                    .then_some(*class)
+                })
+        }
         _ => None,
     }
 }
