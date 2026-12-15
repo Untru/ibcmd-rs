@@ -712,8 +712,21 @@ fn legacy_coverage_records_versions_nonfirst_and_5section_exist() {
 
 #[test]
 fn file_854_native_first_publication_and_legacy_refusal() {
+    check_file_854_publication(false);
+}
+
+#[test]
+fn file_854_configured_without_platform_flag() {
+    check_file_854_publication(true);
+}
+
+fn check_file_854_publication(configured: bool) {
     use ibcmd_filedb::{Cell, FileDb};
-    let scratch = common::temp_dir("file-854");
+    let scratch = common::temp_dir(if configured {
+        "file-854-env"
+    } else {
+        "file-854"
+    });
     fs::create_dir_all(&*scratch).unwrap();
     let fixture = file_ib_fixtures_root()
         .parent()
@@ -721,12 +734,16 @@ fn file_854_native_first_publication_and_legacy_refusal() {
         .join("native-evidence/platform-854");
     let db_dir = scratch.join("ib");
     let db = format!("--db-path={}", db_dir.display());
+    let select = |cmd: &mut Command| {
+        if configured {
+            cmd.env("IBCMD_RS_PLATFORM", "8.5.4.2072");
+        } else {
+            cmd.arg("--platform=8.5.4.2072");
+        }
+        cmd.arg("--no-prompt").output().unwrap()
+    };
     let run = |cmd: &mut Command| {
-        let o = cmd
-            .arg("--platform=8.5.4.2072")
-            .arg("--no-prompt")
-            .output()
-            .unwrap();
+        let o = select(cmd);
         assert!(
             o.status.success(),
             "{cmd:?} failed {}",
@@ -743,18 +760,11 @@ fn file_854_native_first_publication_and_legacy_refusal() {
     .unwrap();
     let file = db_dir.join("1Cv8.1CD");
     let before = fs::read(&file).unwrap();
-    let refused = ibcmd_rs()
-        .args([
-            "infobase",
-            "config",
-            "load",
-            &db,
-            "--platform=8.5.4",
-            "--no-prompt",
-        ])
-        .arg(&legacy)
-        .output()
-        .unwrap();
+    let refused = select(
+        ibcmd_rs()
+            .args(["infobase", "config", "load", &db])
+            .arg(&legacy),
+    );
     assert!(!refused.status.success());
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("Несоответствие режима совместимости"),
@@ -800,8 +810,24 @@ fn file_854_native_first_publication_and_legacy_refusal() {
         .args(["infobase", "config", "save", "--db", &db])
         .arg(&active));
     let tree = scratch.join("xml");
-    run(ibcmd_rs().args(["cf", "export"]).arg(active).arg(&tree));
+    // Offline cf export has its own XML selector and no database binding.
+    let cf = ibcmd_rs()
+        .args(["cf", "export", "--platform=8.5.4"])
+        .arg(active)
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(cf.status.success(), "{cf:?}");
     let expected = common::files(&fixture.join("xml"));
+    let from_database = scratch.join("from-database");
+    run(ibcmd_rs()
+        .args(["infobase", "config", "export", &db])
+        .arg(&from_database));
+    let exported = common::files(&from_database);
+    assert_eq!(exported.len(), expected.len());
+    for (name, bytes) in &expected {
+        assert!(&exported[name] == bytes, "{name}");
+    }
     let actual = common::files(&tree);
     assert_eq!(expected.len(), 14);
     assert_eq!(actual.len(), expected.len());

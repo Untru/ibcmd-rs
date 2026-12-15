@@ -48,6 +48,7 @@ mod external_package;
 mod file_apply;
 mod file_export;
 mod first_profile;
+pub(crate) use first_profile::configured_file_platform;
 mod generation_id;
 pub mod help;
 mod import_out;

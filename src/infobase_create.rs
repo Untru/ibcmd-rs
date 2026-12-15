@@ -238,6 +238,21 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         ),
         _ => None,
     };
+    let mut configured;
+    let args = if let Some(path) = args.db_path.as_deref()
+        && args.platform.is_none()
+        && args.source_version.is_none()
+        && let Some(platform) = crate::dropin::configured_file_platform(
+            path,
+            args.settings.as_deref(),
+            args.native_config.as_deref(),
+        )? {
+        configured = args.clone();
+        configured.platform = Some(platform);
+        &configured
+    } else {
+        args
+    };
     let locale = LocaleKind::parse(args.locale.as_deref())?;
     let platform_8_5 = wants_platform_8_5(args)
         || (args.platform.is_none()

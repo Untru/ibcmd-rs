@@ -1342,6 +1342,17 @@ fn resolve_file_infobase(
         postgres_snapshot: None,
         trust_server_certificate: false,
     };
+    if matches!(request.need, PlatformNeed::Publish)
+        && !config.xml_version_given
+        && let Some(platform) = crate::dropin::configured_file_platform(
+            db_path,
+            request.settings,
+            request.native_config,
+        )?
+    {
+        config.legacy_adapter = adapter_for(platform.xml_version())?;
+        config.xml_version_given = true;
+    }
     settle_platform(&mut config, request, defaults)?;
     Ok(config)
 }

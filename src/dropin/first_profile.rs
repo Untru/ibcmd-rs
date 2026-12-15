@@ -228,6 +228,21 @@ fn structural_build_for(
     }
 }
 
+/// Use the same path aliases and precedence for plain create, CF load and apply.
+pub(crate) fn configured_file_platform(
+    path: &std::path::Path,
+    settings_path: Option<&std::path::Path>,
+    native_config: Option<&std::path::Path>,
+) -> Result<Option<PlatformSpec>> {
+    let settings = settings_path.map(read_settings).transpose()?;
+    let legacy = settings_platform_build(&settings)?
+        .map(|build| crate::platform::parse(&build.to_string()))
+        .transpose()?;
+    let data = ibcmd_filedb::data_file(&absolute_path(path)?);
+    let directory = data.parent().unwrap_or(&data).display().to_string();
+    named_file_platform(None, legacy, &directory, || Settings::load(native_config))
+}
+
 /// Bind explicitly configured targets before create writes an infobase. When
 /// nothing names the target, keep create's own actual result authoritative.
 pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
@@ -235,15 +250,11 @@ pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
         if common.platform.is_some() {
             common.platform
         } else {
-            let settings = common.settings.as_deref().map(read_settings).transpose()?;
-            let legacy = settings_platform_build(&settings)?
-                .map(|build| crate::platform::parse(&build.to_string()))
-                .transpose()?;
-            let data = ibcmd_filedb::data_file(&absolute_path(path)?);
-            let directory = data.parent().unwrap_or(&data).display().to_string();
-            named_file_platform(None, legacy, &directory, || {
-                Settings::load(common.native_config.as_deref())
-            })?
+            configured_file_platform(
+                path,
+                common.settings.as_deref(),
+                common.native_config.as_deref(),
+            )?
         }
     } else {
         let config = postgres_apply::resolve(common)?;
