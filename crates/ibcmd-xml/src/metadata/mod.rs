@@ -68,7 +68,7 @@ pub use language::register_language_codec;
 pub use order::{MetadataOrderError, order_metadata_features, order_produced_type_values};
 pub use package::{
     ExternalSourceBinding, PackageContainedIdentity, PackageIntent, PackageRootIdentity,
-    inspect_package_identity, inspect_package_intent,
+    inspect_package_identity, inspect_package_intent, matches_configuration_reader_edition,
 };
 pub use register_objects::{
     register_accounting_register_codec, register_accumulation_register_codec,

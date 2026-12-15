@@ -406,3 +406,62 @@ fn what_the_stage_cannot_place_is_refused_before_anything_is_written() {
         );
     }
 }
+
+/// XML 2.21 prints the reader edition for extension compatibility even
+/// when the ordinary configuration keeps 8.3.27 in both source fields.
+#[test]
+fn ordinary_8327_compatibility_is_verified_on_85() {
+    let scratch = Scratch::new("reader-edition");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "tests/fixtures/1c-fixtures/coverage/8.5.1.1529/corpus-release-sheet-colors/input/base",
+    );
+    let script = scratch.join("stage.sql");
+    let package = scratch.join("config.cf");
+    let mut stage = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    stage
+        .args([
+            "mssql-stage-source-objects",
+            "--database",
+            "ibcmd_lab_1137_offline",
+            "--platform",
+            "8.5.1.1529",
+            "--base-free",
+            "--verify",
+            "--script-only",
+            "--replace-config-save",
+            "--allow-non-lab",
+            "--script-output",
+        ])
+        .arg(&script)
+        .arg("--source-root")
+        .arg(&source);
+    let mut import = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    import
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--platform=8.5.1.1529",
+            "--out",
+        ])
+        .arg(&package)
+        .arg(&source);
+    for (mut cmd, target) in [
+        (stage, scratch.join("stage_bulk_apply.sql")),
+        (import, package),
+    ] {
+        let out = cmd
+            .env("PATH", "")
+            .env_remove("IBCMD_RS_BASE_ROWS_DIR")
+            .env_remove("IBCMD_RS_STAGE_VERIFY")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        assert!(fs::metadata(target).unwrap().len() > 0);
+    }
+}

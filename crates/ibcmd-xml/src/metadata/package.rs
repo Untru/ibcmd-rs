@@ -303,10 +303,121 @@ pub fn inspect_package_intent(
     }
 }
 
+/// For an ordinary 8.3.27 configuration the XML 2.21 reader reports its
+/// edition for extensions, even when both authored modes are 8.3.27.
+/// See corpus-release-sheet-colors on 8.5.1.1529. This is directional and
+/// is only a proof for a fresh compilation, not general XML equality.
+pub fn matches_configuration_reader_edition(source: &[u8], exported: &[u8]) -> bool {
+    use crate::{AttributeKind, XmlElement, XmlReader};
+
+    fn single<'a>(parent: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+        let mut children = parent.children().iter().filter_map(|node| match node {
+            XmlNode::Element(child) if child.name().local() == name => Some(child),
+            _ => None,
+        });
+        let child = children.next()?;
+        children.next().is_none().then_some(child)
+    }
+
+    fn replace(parent: &XmlElement, new: XmlElement) -> XmlElement {
+        parent.with_children(
+            parent
+                .children()
+                .iter()
+                .map(|node| match node {
+                    XmlNode::Element(element) if element.name() == new.name() => {
+                        XmlNode::Element(new.clone())
+                    }
+                    _ => node.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    fn projected(source: &[u8]) -> Option<XmlDocument> {
+        let doc = XmlReader::from_slice(source).ok()?;
+        let root = doc.root();
+        if !root.attributes().iter().any(|a| {
+            matches!(a.kind(), AttributeKind::Ordinary(name) if name.raw() == "version")
+                && a.value() == "2.21"
+        }) || inspect_package_intent(&doc).ok()? != Some(PackageIntent::Configuration)
+        {
+            return None;
+        }
+        let config = single(root, "Configuration")?;
+        let properties = single(config, "Properties")?;
+        let mode = single(properties, "CompatibilityMode")?;
+        let ext = single(properties, "ConfigurationExtensionCompatibilityMode")?;
+        let namespaces = resolve_namespaces(root).ok()?;
+        for element in [mode, ext] {
+            if uri_of(element, &namespaces) != Some(MD_NAMESPACE)
+                || !element.attributes().is_empty()
+                || !matches!(element.children(), [XmlNode::Text(t)] if t.value() == "Version8_3_27")
+            {
+                return None;
+            }
+        }
+        let updated = ext.with_children(vec![XmlNode::text("Version8_5_1")]);
+        let updated = replace(properties, updated);
+        let updated = replace(config, updated);
+        Some(doc.with_root(replace(root, updated)))
+    }
+
+    projected(source).is_some_and(|expected| {
+        XmlReader::from_slice(exported)
+            .is_ok_and(|actual| crate::source_comparison::documents_equal(&expected, &actual))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::XmlReader;
+
+    #[test]
+    fn reader_edition_accepts_only_an_ordinary_one_way_projection() {
+        let source = format!(
+            r#"<MetaDataObject xmlns="{MD_NAMESPACE}" version="2.21"><Configuration><Properties><ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode><CompatibilityMode>Version8_3_27</CompatibilityMode><Comment>Test</Comment></Properties></Configuration></MetaDataObject>"#
+        );
+        let exported = source.replacen("Version8_3_27", "Version8_5_1", 1);
+        let matches =
+            |a: &str, b: &str| matches_configuration_reader_edition(a.as_bytes(), b.as_bytes());
+        assert!(matches(&source, &exported));
+        assert!(!matches(&exported, &source));
+        assert!(!matches(&source, &exported.replace("Test", "Test ")));
+        assert!(!matches(
+            &source,
+            &exported.replace("Version8_3_27", "Version8_5_1")
+        ));
+        for (from, to) in [
+            ("2.21", "2.20"),
+            (
+                "<Properties>",
+                "<Properties><ConfigurationExtensionPurpose>Patch</ConfigurationExtensionPurpose>",
+            ),
+            (
+                "<CompatibilityMode>",
+                "<CompatibilityMode>Version8_3_27</CompatibilityMode><CompatibilityMode>",
+            ),
+            (
+                "<CompatibilityMode>",
+                "<CompatibilityMode xmlns=\"urn:other\">",
+            ),
+            (
+                "<CompatibilityMode>Version8_3_27",
+                "<CompatibilityMode>Version8_5_1",
+            ),
+            (
+                "<ConfigurationExtensionCompatibilityMode>",
+                "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode><ConfigurationExtensionCompatibilityMode>",
+            ),
+        ] {
+            assert!(
+                !matches(&source.replace(from, to), &exported.replace(from, to)),
+                "{to}"
+            );
+        }
+    }
 
     fn inspect(xml: &str) -> Result<Option<PackageIntent>, MetadataDecodeError> {
         inspect_package_intent(&XmlReader::from_slice(xml.as_bytes()).unwrap())

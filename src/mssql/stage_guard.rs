@@ -422,7 +422,6 @@ fn compare_state(
         original.require_original_unchanged()?;
         comparer.bind_original(original)?;
     }
-    let comparer = Arc::new(comparer);
     let version = match request.source_version {
         Some(version) => version,
         None => {
@@ -443,6 +442,10 @@ fn compare_state(
                 .unwrap_or(InfobaseConfigSourceVersion::V2_20)
         }
     };
+    // Delta comparisons against an existing target must still see a mode change.
+    comparer.allow_reader_edition = request.kind == StageKind::BaseFree
+        && matches!(version, InfobaseConfigSourceVersion::V2_21);
+    let comparer = Arc::new(comparer);
     let export = export_staged_state(
         base,
         staged,
@@ -530,6 +533,7 @@ struct Outcome {
 /// The sink of the verification export: each file the export would write is
 /// compared with the tree's file of the same relative path.
 struct TreeComparer {
+    allow_reader_edition: bool,
     output_root: PathBuf,
     tree_root: PathBuf,
     scope: Vec<String>,
@@ -578,6 +582,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            allow_reader_edition: false,
             original: None,
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
@@ -633,6 +638,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            allow_reader_edition: false,
             original: None,
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
@@ -775,6 +781,16 @@ impl FileSink for TreeComparer {
         if is_generation_file(&relative) || !in_scope(&self.scope, &relative) {
             return Ok(());
         }
+        let compare = |source: &[u8]| {
+            let leaves = compare_content(&relative, bytes, source)?;
+            if self.allow_reader_edition
+                && relative == "Configuration.xml"
+                && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
+            {
+                return None;
+            }
+            Some(Difference::Changed { leaves })
+        };
         let difference = match self.tree()?.get(&relative) {
             None => Some(Difference::OnlyInState),
             Some(TreeFile {
@@ -784,13 +800,8 @@ impl FileSink for TreeComparer {
             Some(TreeFile {
                 held_bytes: Some(original),
                 ..
-            }) => compare_content(&relative, bytes, original)
-                .map(|leaves| Difference::Changed { leaves }),
-            Some(_) => {
-                let tree_bytes = self.read_tree_file(&relative)?;
-                compare_content(&relative, bytes, &tree_bytes)
-                    .map(|leaves| Difference::Changed { leaves })
-            }
+            }) => compare(original),
+            Some(_) => compare(&self.read_tree_file(&relative)?),
         };
         let mut outcome = self
             .outcome
