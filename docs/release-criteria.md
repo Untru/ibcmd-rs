@@ -101,8 +101,12 @@ any later occurrences. Handle each failure in a report separately.
   record what is missing and request a minimal sanitized example. A passing
   unrelated control or an old reporter version alone cannot confirm a fix.
 
-Recheck the issue and its project status after closure. If the same failure
-recurs on a current supported version, reopen the issue with the new evidence.
+Recheck the issue and its project status after closure. At each release review,
+also inspect [closed auto-reports by latest update](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+is%3Aclosed+label%3Aauto-report+sort%3Aupdated-desc)
+for comments added since the previous review. A new occurrence or a manual
+reproduction posted after closure triggers a check of the version and profile.
+If the same failure recurs on a current supported version, reopen the issue
+with the new evidence.
 
 ## Release gate
 
