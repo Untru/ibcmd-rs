@@ -677,6 +677,115 @@ fn subsystem_picture_zero_survives_cf_export() {
 }
 
 #[test]
+fn gantt_v17_scale_and_interval_survive_native_template_roundtrip() {
+    // #1106. Reuse the published nested chart (73), with the 27-member
+    // Gantt wrapper that current Designer reads but no longer writes.
+    let payload = include_str!(
+        "fixtures/native-evidence/8.3.27.2214/moxel-gantt-multiple-levels/object-payload.txt"
+    );
+    let fields = ibcmd_moxel::split_1c_braced_fields(payload.trim(), 0).unwrap();
+    assert!(fields[1].starts_with("{0,{11},{73,"));
+    let coverage = coverage_paths::root().join("coverage");
+    let base = coverage.join("8.3.27.2214/corpus-managed-forms/native");
+    let sheets = coverage.join("8.5.1.1529/corpus-modern-spreadsheet/native");
+    let relative = "CommonTemplates/CovModernSheetChartLine/Ext/Template.xml";
+    let config = fs::read_to_string(base.join("Configuration.xml"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("<CommonForm>"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            "</ChildObjects>",
+            "<CommonTemplate>CovModernSheetChartLine</CommonTemplate></ChildObjects>",
+        );
+    let descriptor = "CommonTemplates/CovModernSheetChartLine.xml";
+    let template = fs::read_to_string(sheets.join(relative))
+        .unwrap()
+        .replace(
+            r#" xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette""#,
+            "",
+        )
+        .replace("<drawingType>Chart<", "<drawingType>GanttChart<");
+    let start = template.find("<object ").unwrap();
+    let end = template.find("</object>").unwrap() + "</object>".len();
+
+    // Complete Template.xml hashes from independent 8.3.27.2342 exports
+    // after loading the four v17 records. Both switches vary independently.
+    for (scale, auto, digest) in [
+        (
+            "3",
+            "0",
+            "727374b63fc1f94b354f5f959f86f614bda3cbbefe5b3e6de0a8347538765fd3",
+        ),
+        (
+            "3",
+            "1",
+            "02c0e485d58bb4a63b812e387bfef1fb8ae774486eb9e95134b249f6e465984c",
+        ),
+        (
+            "2",
+            "0",
+            "6955c6ba13ee8374e8210c244e3ddd91a85d954edb6af87182a01f99a8b0748e",
+        ),
+        (
+            "2",
+            "1",
+            "5c282193dc1ab04ddb3165a4eedb2531cf6df430c6498eec9c04e83b6584c4a3",
+        ),
+    ] {
+        let mut record = fields[..27].to_vec();
+        record[0] = "17";
+        record[8..12].copy_from_slice(&[scale, "50", "1", auto]);
+        let object = ibcmd_moxel::parse_and_render_moxel_gantt_chart_for_test(&format!(
+            "{{{}}}",
+            record.join(",")
+        ))
+        .unwrap();
+        let mut xml = template.clone();
+        xml.replace_range(start..end, object.trim());
+        assert_eq!(sha256_hex(xml.as_bytes()), digest, "v17 {scale}/{auto}");
+        let temp = TempDirectory::new();
+        let tree = temp.0.join("tree");
+        fs::create_dir_all(tree.join(relative).parent().unwrap()).unwrap();
+        fs::create_dir_all(tree.join("Languages")).unwrap();
+        fs::write(tree.join("Configuration.xml"), &config).unwrap();
+        let lang = "Languages/Русский.xml";
+        fs::copy(base.join(lang), tree.join(lang)).unwrap();
+        fs::write(
+            tree.join(descriptor),
+            fs::read_to_string(sheets.join(descriptor))
+                .unwrap()
+                .replace("version=\"2.21\"", "version=\"2.20\""),
+        )
+        .unwrap();
+        fs::write(tree.join(relative), &xml).unwrap();
+        let cf = temp.0.join("round.cf");
+        let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "cf",
+                "bootstrap",
+                "--base-free",
+                "--platform",
+                "8.3.27.2342",
+            ])
+            .arg(&tree)
+            .arg(&cf)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{scale}/{auto}: {run:?}");
+        let export = cf_export(&cf, &temp.0.join("readback"), "2.20").unwrap();
+        assert!(export.refusal.is_none(), "{:?}", export.refusal);
+        assert_eq!(
+            sha256_hex(&export.files[relative]),
+            digest,
+            "readback {scale}/{auto}"
+        );
+    }
+}
+
+#[test]
 fn period_field_public_xml_bootstrap_preserves_complete_form() {
     let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
     for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
