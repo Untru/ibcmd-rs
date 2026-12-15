@@ -72,10 +72,37 @@ GitHub milestone of that release (`gh issue list --repo Untru/ibcmd-rs
   with a comment naming the evidence (commit, measurement, test);
 - an issue that is not done is either finished first or moved to a later
   milestone with the reason in a comment;
-- every status is up to date, and older issues that this release resolves are
-  closed the same way.
+- every status is up to date. Close older resolved issues the same way.
+  For `auto-report`, track the fix in the milestone and keep the original
+  report outside it pending the [publication check](#closing-auto-reports).
 
 A release is not tagged while its milestone holds an open or stale issue.
+
+## Closing auto-reports
+
+Use `Refs #N` for the original report in the fix PR. A separate implementation
+issue can close at merge. If the report is already in the release milestone,
+follow the milestone rule above and explain any move in a comment.
+
+After publishing a release, including a prerelease, the release maintainer
+reviews [open auto-reports](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+is%3Aopen+label%3Aauto-report)
+against the published tag. Check the reported version, command, profile and
+any later occurrences. Handle each failure in a report separately.
+
+- **Completed.** A fixture reproduces the reported failure before the fix
+  and passes with the code shipped in the release. Check the expected output
+  as well as the exit status. A full private project is optional. Before
+  closing, comment with the fixture or test, before and after results, links
+  to the fix and release, and any parts of the original input left untested.
+- **Not planned.** For a confirmed unsupported input, document the actual
+  format or version and the support boundary before closing. The selected
+  platform alone does not identify the input format.
+- **Keep open.** If a reported failure still occurs or lacks a reproducer,
+  record what is missing and request a minimal sanitized example. A passing
+  unrelated control or an old reporter version alone cannot confirm a fix.
+
+Recheck the issue and its project status after closure. If the same failure
+recurs on a current supported version, reopen the issue with the new evidence.
 
 ## Release gate
 
