@@ -270,6 +270,19 @@ catalogs and documents. Incremental edits retain their existing refusal.
 The historical measurements include additional families and layouts
 outside this change. They are not a new replay of this implementation.
 
+### Data processor tabular sections (#1138)
+
+Use the descriptor's declared collections to bind each section to its
+DataProcessor and each attribute to its declaring owner. Cross-check those
+identities and both generated type pairs against the metadata index.
+Skipping the nested-member check alone would leave the registry and
+TypeIndex incomplete. Reuse the member traversal and section type ordering
+measured in #821, including a section with no attributes in the regression
+tests. Apply the same direct and reverse defined-type references as for
+ordinary owner members, including the service-only path with no physical
+tables. Preserve the existing restrictions on other nested assets and
+incremental changes. A processor section needs no physical relation.
+
 ### Initial service descriptors (#1103)
 
 The [measured registry cohort](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/initial-registry-only-families.md)

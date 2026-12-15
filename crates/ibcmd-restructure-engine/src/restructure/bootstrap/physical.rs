@@ -292,6 +292,8 @@ pub(super) fn build(
             allocate_constants_name(&mut running)?;
             names = running.names_after;
         }
+        let type_dependencies =
+            Dependencies::build(&[], &[], &generated_owners, &[], &[], plain_owners)?;
         if other_allocations || !plain_owners.is_empty() {
             for owner in &generated_owners {
                 owner.validate_direct_domain(&RefTables::default())?;
@@ -334,11 +336,7 @@ pub(super) fn build(
             let [global] =
                 <[_; 1]>::try_from(HelpProps::parse(&service[rows::HELP_PROPS])?.entries)
                     .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
-            ensure!(
-                global.key == NIL_UUID,
-                "missing initial global property owner"
-            );
-            help.push(global);
+            type_dependencies.append(&mut help, global)?;
             service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
         }
         if !plain_owners.is_empty()
@@ -422,6 +420,7 @@ pub(super) fn build(
         &generated_owners,
         information_registers,
         accumulation_registers,
+        plain_owners,
     )?;
     let register_allocations = information_registers
         .iter()

@@ -707,7 +707,10 @@ fn plan_with(
                     &mut context,
                 )?;
             }
-            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
+            if matches!(
+                kind.as_str(),
+                CATALOG_KIND | DOCUMENT_KIND | protocol::DATA_PROCESSOR_KIND
+            ) {
                 let members = Members::parse(kind, &tree)?;
                 // Independent schema-backed names and cache-model readers
                 // must describe exactly the same inline ownership graph.
@@ -728,9 +731,15 @@ fn plan_with(
                         ));
                     }
                 }
-                let (_, commands) = ibcmd_restructure::descriptor::layout(kind)
-                    .context("missing reference descriptor layout")?
-                    .owner_commands(&tree)?;
+                let commands = if kind == protocol::DATA_PROCESSOR_KIND {
+                    // initial_members_and_forms already rejects processor commands.
+                    &[][..]
+                } else {
+                    ibcmd_restructure::descriptor::layout(kind)
+                        .context("missing reference descriptor layout")?
+                        .owner_commands(&tree)?
+                        .1
+                };
                 if !commands.is_empty() {
                     has_commands = true;
                     let prefix = format!("{}.{}.", names.full_name, protocol::COMMAND_KIND);
@@ -1033,12 +1042,24 @@ fn plan_with(
                     }
                     if let Some(owner) = verified.plain_owner {
                         ensure!(owner.facts.uuid == object, "plain owner identity differs");
-                        records.push(crate::restructure::caches::registry::initial_object_header(
-                            &mut classes,
-                            kind,
-                            &owner.facts,
-                            &uuid,
-                        )?);
+                        if let Some(members) = &owner.members {
+                            records.extend(initial_object_records(
+                                &mut classes,
+                                kind,
+                                &owner.facts,
+                                members,
+                                &uuid,
+                            )?);
+                        } else {
+                            records.push(
+                                crate::restructure::caches::registry::initial_object_header(
+                                    &mut classes,
+                                    kind,
+                                    &owner.facts,
+                                    &uuid,
+                                )?,
+                            );
+                        }
                         records.extend(owned_forms.records(&object, &mut classes)?);
                         plain_owners.push(owner);
                         continue;

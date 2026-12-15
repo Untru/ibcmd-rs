@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::mssql_config_apply::si::{self, Insertion, NewRecord, SiMain};
 use crate::restructure::caches::facts::{ObjectFacts, tabular_class};
 use crate::restructure::caches::members::{
-    Member, Members, SECTION_ATTRIBUTES, SectionMember, attribute_class,
+    Member, Members, SectionMember, attribute_class, section_layout,
 };
 use crate::restructure::caches::root::class_of_kind;
 
@@ -67,6 +67,7 @@ fn section_records(
     section: &SectionMember,
     owner: &str,
     section_class: &str,
+    attribute_class: &str,
 ) -> Result<Vec<NewRecord>> {
     let mut out = vec![NewRecord {
         uuid: section.uuid.clone(),
@@ -81,7 +82,7 @@ fn section_records(
             resolve,
             attribute,
             &section.uuid,
-            SECTION_ATTRIBUTES,
+            attribute_class,
         )?);
     }
     Ok(out)
@@ -208,8 +209,15 @@ fn object_records_with(
         )?);
     }
     let sections = tabular_class(kind).context("the kind has no tabular sections")?;
+    let (_, section_attributes) = section_layout(kind)?;
     for section in &members.sections {
-        out.extend(section_records(resolve, section, &facts.uuid, sections)?);
+        out.extend(section_records(
+            resolve,
+            section,
+            &facts.uuid,
+            sections,
+            section_attributes,
+        )?);
     }
     Ok(out)
 }
@@ -259,12 +267,18 @@ pub fn add_section(
         previous.map(|section| section.uuid.as_str()),
         next.map(|section| section.uuid.as_str()),
     )?;
-    let records = section_records(&mut |class| kind_of(&main, class), section, owner, class)?;
+    let records = section_records(
+        &mut |class| kind_of(&main, class),
+        section,
+        owner,
+        class,
+        section_layout(kind)?.1,
+    )?;
     si::insert_records(text, &main, &[Insertion { at, records }])
 }
 
 /// The registry text with new attributes of an existing object (`class` is the class of its
-/// attribute collection: [`attribute_class`] or [`SECTION_ATTRIBUTES`]). `attributes` are all of
+/// attribute collection: [`attribute_class`] or [`section_layout`]). `attributes` are all of
 /// the owner's attributes in metadata order and `added` the uuids of the new ones.
 pub fn add_attributes(
     text: &[u8],

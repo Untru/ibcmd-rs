@@ -29,8 +29,9 @@ use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     schema::service_relations,
     service_cache::{
-        COMMON_FORM_KIND, CONSTANT_KIND, DOCUMENT_KIND, FORM_KIND, FUNCTIONAL_OPTION_KIND,
-        LANGUAGE_KIND, REPORT_KIND, StaticRegistryKind,
+        ATTRIBUTE_TAG, COMMON_FORM_KIND, CONSTANT_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND,
+        FORM_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, REPORT_KIND, StaticRegistryKind,
+        TABULAR_SECTION_TAG,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
         subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
@@ -476,7 +477,8 @@ pub(super) fn verify(
                 None
             } else if kind == CONSTANT_KIND || super::nonpersistent::admitted(kind) {
                 ensure!(
-                    identities.children.is_empty() && identities.type_definition.is_none(),
+                    (kind == DATA_PROCESSOR_KIND || identities.children.is_empty())
+                        && identities.type_definition.is_none(),
                     "{kind} has unrepresented child or type definition"
                 );
                 None
@@ -515,7 +517,12 @@ pub(super) fn verify(
                 ensure!(
                     element.child("ChildObjects").is_none_or(|node| {
                         node.children.iter().all(|child| {
-                            super::nonpersistent::admitted(kind) && child.name == FORM_KIND
+                            (super::nonpersistent::admitted(kind) && child.name == FORM_KIND)
+                                || (kind == DATA_PROCESSOR_KIND
+                                    && matches!(
+                                        child.name.as_str(),
+                                        ATTRIBUTE_TAG | TABULAR_SECTION_TAG
+                                    ))
                         })
                     }),
                     "registry-only descriptor has unrepresented child objects"

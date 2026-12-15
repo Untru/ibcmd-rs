@@ -26,6 +26,16 @@ pub fn attribute_class(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_ATTRIBUTES),
         "Document" => Some(DOCUMENT_ATTRIBUTES),
+        ibcmd_restructure::service_cache::DATA_PROCESSOR_KIND => layout(kind)?
+            .collections
+            .iter()
+            .find_map(|(class, collection)| {
+                matches!(
+                    collection,
+                    Coll::Children(ibcmd_restructure::service_cache::ATTRIBUTE_TAG, _)
+                )
+                .then_some(*class)
+            }),
         _ => None,
     }
 }
@@ -75,6 +85,28 @@ pub struct Members {
     pub others: Vec<(String, usize)>,
 }
 
+pub(super) fn section_layout(
+    kind: &str,
+) -> Result<(
+    ibcmd_restructure::descriptor::Versioned<ibcmd_restructure::descriptor::TsWrapper>,
+    &'static str,
+)> {
+    let sections_class = tabular_class(kind).context("unknown section owner")?;
+    layout(kind)
+        .context("unknown member owner kind")?
+        .collections
+        .iter()
+        .find_map(|(class, collection)| match collection {
+            Coll::TabularSections {
+                wrapper,
+                attribute_class,
+                ..
+            } if *class == sections_class => Some((*wrapper, *attribute_class)),
+            _ => None,
+        })
+        .context("owner has no tabular section envelope schema")
+}
+
 impl Members {
     /// Reads the collections of a `kind` object's descriptor row.
     pub fn parse(kind: &str, row: &Brace) -> Result<Self> {
@@ -82,20 +114,7 @@ impl Members {
             attribute_class(kind).with_context(|| format!("no attribute class for {kind}"))?;
         let sections_class =
             tabular_class(kind).with_context(|| format!("no sections for {kind}"))?;
-        let section_wrapper = layout(kind)
-            .context("unknown member owner kind")?
-            .collections
-            .iter()
-            .find_map(|(class, collection)| {
-                if *class != sections_class {
-                    return None;
-                }
-                match collection {
-                    Coll::TabularSections { wrapper, .. } => Some(*wrapper),
-                    _ => None,
-                }
-            })
-            .context("owner has no tabular section envelope schema")?;
+        let (section_wrapper, section_attributes) = section_layout(kind)?;
         let items = row.as_list().context("a descriptor row is not a list")?;
         let count: usize = items
             .get(2)
@@ -131,7 +150,8 @@ impl Members {
                         .and_then(Brace::as_list)
                         .context("tabular section has no envelope")?;
                     let length = section_wrapper.line_number_length(wrapped)?;
-                    out.sections.push(section(item, length)?);
+                    out.sections
+                        .push(section(item, length, section_attributes)?);
                 }
             } else if !members.is_empty() {
                 out.others.push((class, members.len()));
@@ -240,7 +260,11 @@ fn member(item: &Brace) -> Result<Member> {
 }
 
 /// A tabular section item: its own md header and every attribute below it.
-fn section(item: &Brace, line_number_length: LineNumberLength) -> Result<SectionMember> {
+fn section(
+    item: &Brace,
+    line_number_length: LineNumberLength,
+    attribute_class: &str,
+) -> Result<SectionMember> {
     let (mut bodies, mut headers) = (Vec::new(), Vec::new());
     find(item, &mut bodies, &mut headers);
     let (uuid, name, synonyms) = header(
@@ -251,7 +275,7 @@ fn section(item: &Brace, line_number_length: LineNumberLength) -> Result<Section
     let mut attributes = Vec::new();
     // the attributes are the items of the section's own attribute collection; a body is one of them
     let mut collections = Vec::new();
-    collect_collections(item, &mut collections);
+    collect_collections(item, attribute_class, &mut collections);
     for list in collections {
         for attribute in list.get(2..).unwrap_or(&[]) {
             let mut attribute =
@@ -276,14 +300,14 @@ fn section(item: &Brace, line_number_length: LineNumberLength) -> Result<Section
     })
 }
 
-/// The `{888744e1-...,<count>,<item>...}` collections below a section item.
-fn collect_collections<'a>(node: &'a Brace, out: &mut Vec<&'a [Brace]>) {
+/// Match only the attribute collection declared by this section’s owner.
+fn collect_collections<'a>(node: &'a Brace, attribute_class: &str, out: &mut Vec<&'a [Brace]>) {
     let Some(items) = node.as_list() else { return };
-    if items.first().and_then(Brace::as_atom) == Some(SECTION_ATTRIBUTES) {
+    if items.first().and_then(Brace::as_atom) == Some(attribute_class) {
         out.push(items);
         return;
     }
     for child in items {
-        collect_collections(child, out);
+        collect_collections(child, attribute_class, out);
     }
 }

@@ -62,3 +62,10 @@ data composition schemas. The existing writer already stages these bodies.
 Promote validated graphical schemas and retain declared common templates
 that have no body. These inputs already survive staging and export on both
 supported dialects. They currently stop the entire first publication.
+
+### Data processor tabular sections (#1138)
+
+An ordinary DataProcessor with a tabular section can pass import and CF
+export but fail its first application. Include the section, its declared
+attributes and generated types in the shared first-publication plan for
+8.3.27 and 8.5.1.

@@ -283,6 +283,7 @@ struct SourceAdditions {
     subscription: Option<(&'static str, &'static str)>,
     owned_forms: Option<bool>,
     plain_owners: bool,
+    processor_section: Option<nonpersistent::ProcessorSection>,
     managed_owner: Option<nonpersistent::ManagedOwner>,
     legacy_catalog: bool,
     explained_tables: bool,
@@ -680,8 +681,14 @@ fn source_with_additions(
         owner.append(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
-    if additions.plain_owners {
-        nonpersistent::extend_source(profile, &source, &mut configuration, &mut files);
+    if additions.plain_owners || additions.processor_section.is_some() {
+        nonpersistent::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            additions.processor_section,
+        );
         files[0].1 = Arc::new(configuration.clone());
     }
     if additions.subsystems {

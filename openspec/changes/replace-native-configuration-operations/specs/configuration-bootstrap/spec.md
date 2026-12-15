@@ -609,9 +609,34 @@ reference properties without allocating application tables.
 - **AND** the incremental writer still rejects unknown existing keys
 
 #### Scenario: An owner needs an unverified side effect
-- **GIVEN** an owned collection, unresolved form, storage or schema reference, or an aliased generated identity
+- **GIVEN** an unsupported owned collection, unresolved form, storage or schema reference, or an aliased generated identity
 - **WHEN** the initial descriptors are verified
 - **THEN** the plan fails before publication
+
+### Requirement: Publish declared DataProcessor tabular sections
+
+First application of an ordinary configuration on 8.3.27 or 8.5.1 SHALL preserve
+the declared DataProcessor members in the shared File, PostgreSQL and SQL
+Server plan without allocating application tables for them.
+
+#### Scenario: Section with or without attributes
+
+- **GIVEN** a DataProcessor with a declared tabular section and distinct generated type pairs for the section and its row
+- **WHEN** the initial configuration is applied
+- **THEN** the registry SHALL bind the section to its processor and each declared attribute to its immediate owner
+- **AND** TypeIndex SHALL retain the processor's Object and Manager pairs and the section's TabularSection and TabularSectionRow pairs in order, even when the section has no attributes
+
+#### Scenario: A processor member refers to a defined type
+
+- **GIVEN** a processor attribute and a section column using one defined type
+- **WHEN** the configuration is first applied with or without physical owners
+- **THEN** the service properties SHALL record each direct and reverse dependency, including both uses on the processor and the column's use on the section
+
+#### Scenario: Incomplete or conflicting section identities
+
+- **GIVEN** a missing or aliased generated identity, or a section whose declared ownership differs from the metadata index
+- **WHEN** the first-publication plan verifies the processor
+- **THEN** it SHALL refuse before writing configuration, schema or service rows and leave the staged input unchanged
 
 ### Requirement: Retain measured historical form bodies in initial publication
 

@@ -1,4 +1,4 @@
-//! Initial ordinary physical member declared-type use and reverse-use cache.
+//! Initial ordinary member declared-type use and reverse-use cache.
 //! The persisted dependencies name the alias, not its resolved field domain.
 
 use anyhow::{Context, Result, ensure};
@@ -72,6 +72,7 @@ impl Dependencies {
         generated: &[Generated],
         registers: &[InformationRegister],
         accumulations: &[AccumulationRegister],
+        plain_owners: &[super::nonpersistent::Owner],
     ) -> Result<Self> {
         let mut uses = Vec::<(String, Vec<String>)>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
@@ -127,20 +128,30 @@ impl Dependencies {
                 direct_refs(constant.type_pattern(), &declared)?,
             )?;
         }
-        for item in created {
-            for attribute in &item.members.attributes {
-                add_use(
-                    &[&attribute.uuid, &item.uuid],
-                    direct_refs(&attribute.pattern, &declared)?,
-                )?;
-            }
-            for section in &item.members.sections {
-                for attribute in &section.attributes {
+        let mut add_members =
+            |owner: &str, members: &crate::restructure::caches::members::Members| -> Result<()> {
+                for attribute in &members.attributes {
                     add_use(
-                        &[&attribute.uuid, &section.uuid, &item.uuid],
+                        &[&attribute.uuid, owner],
                         direct_refs(&attribute.pattern, &declared)?,
                     )?;
                 }
+                for section in &members.sections {
+                    for attribute in &section.attributes {
+                        add_use(
+                            &[&attribute.uuid, &section.uuid, owner],
+                            direct_refs(&attribute.pattern, &declared)?,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+        for item in created {
+            add_members(&item.uuid, &item.members)?;
+        }
+        for owner in plain_owners {
+            if let Some(members) = &owner.members {
+                add_members(&owner.facts.uuid, members)?;
             }
         }
         // Registers differ from C/D enclosing usage: visit each member,

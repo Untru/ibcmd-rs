@@ -4,11 +4,52 @@ use ibcmd_restructure_engine::restructure::caches::{
     help_props::HelpProps, names_tables::NamesTables, type_index::TypeIndex,
 };
 
+// Keep the processor member identities from the #821 composition fixture.
+const OWN_TEXT: u128 = 0x94_1000;
+const ROWS: u128 = 0x94_1100;
+
+#[derive(Clone, Copy)]
+pub(super) enum ProcessorSection {
+    Empty,
+    WithAttributes,
+    DefinedAttributes,
+}
+
+impl ProcessorSection {
+    fn children(self, owner: &str) -> String {
+        let section = owner_members::section_xml("Documents", owner, ROWS, 5, false)
+            .replace("DocumentTabularSection", "DataProcessorTabularSection")
+            .replace("<LineNumberLength>5</LineNumberLength>", "");
+        match self {
+            Self::Empty => {
+                let (header, _) = section.split_once("<ChildObjects>").unwrap();
+                format!("{header}<ChildObjects/></TabularSection>")
+            }
+            Self::WithAttributes => {
+                let id = Uuid::from_u128(OWN_TEXT).to_string();
+                owner_members::attribute_xml(&id, "OwnText", false) + &section
+            }
+            Self::DefinedAttributes => {
+                let members = Self::WithAttributes.children(owner);
+                let start = members.find("<Type>").unwrap();
+                let end = members.find("</Type>").unwrap() + "</Type>".len();
+                let pattern = &members[start..end];
+                assert_eq!(members.matches(pattern).count(), 2);
+                members.replace(
+                    pattern,
+                    "<Type><v8:TypeSet>cfg:DefinedType.CovResourceType</v8:TypeSet></Type>",
+                )
+            }
+        }
+    }
+}
+
 pub(super) fn extend_source(
     profile: BootstrapProfile,
     source: &std::path::Path,
     configuration: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    processor_section: Option<ProcessorSection>,
 ) {
     let platform = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
@@ -19,12 +60,17 @@ pub(super) fn extend_source(
     ));
     for (kind, folder) in [("Report", "Reports"), ("DataProcessor", "DataProcessors")] {
         let name = "CovTemplate";
-        let xml = std::fs::read_to_string(public.join(folder).join(format!("{name}.xml"))).unwrap()
+        let mut xml = std::fs::read_to_string(public.join(folder).join(format!("{name}.xml"))).unwrap()
             .replace("<Synonym/>", "<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>first\nsecond</v8:content></v8:item></Synonym>")
             .replace("<IncludeHelpInContents>false", "<IncludeHelpInContents>true")
             .replace("<UseStandardCommands>true", "<UseStandardCommands>false")
             .replace("<ExtendedPresentation/>", "<ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Presentation</v8:content></v8:item></ExtendedPresentation>")
             .replace("<Explanation/>", "<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Explanation</v8:content></v8:item></Explanation>");
+        if kind == "DataProcessor"
+            && let Some(section) = processor_section
+        {
+            xml = owner_members::append_children(&xml, &section.children(name));
+        }
         *configuration = String::from_utf8(configuration.clone())
             .unwrap()
             .replace(
@@ -52,6 +98,221 @@ fn input(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
         },
     )
     .0
+}
+
+fn processor_input(profile: BootstrapProfile, section: ProcessorSection) -> BootstrapInput {
+    source_with_additions(
+        profile,
+        false,
+        None,
+        false,
+        None,
+        SourceAdditions {
+            processor_section: Some(section),
+            // Both EDT fill controls retain 8.3.27 compatibility on 8.5.1.
+            compatibility_override: matches!(section, ProcessorSection::Empty)
+                .then_some("Version8_3_27"),
+            ..Default::default()
+        },
+    )
+    .0
+}
+
+#[test]
+fn data_processor_sections_preserve_owners_and_types() {
+    use ibcmd_restructure::descriptor::{Coll, layout};
+    use ibcmd_restructure_engine::restructure::caches::type_index::TypeSlot;
+
+    let (section_class, column_class) = layout("DataProcessor")
+        .unwrap()
+        .collections
+        .iter()
+        .find_map(|&(class, collection)| match collection {
+            Coll::TabularSections {
+                attribute_class, ..
+            } => Some((class, attribute_class)),
+            _ => None,
+        })
+        .unwrap();
+    let id = |n| Uuid::from_u128(n).to_string();
+    let section = id(ROWS);
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let plain = plan(&input(profile, false), &options).unwrap();
+        for mode in [ProcessorSection::Empty, ProcessorSection::WithAttributes] {
+            let source = processor_input(profile, mode);
+            let owner = descriptor_names(&source, "DataProcessor").remove(0);
+            let result = plan(&source, &options).unwrap();
+            assert_eq!(result.created_tables, plain.created_tables);
+            let cache = |key: &str| {
+                inflate(&result.params.iter().find(|r| r.name == key).unwrap().bytes).unwrap()
+            };
+            let registry = ibcmd_restructure_engine::si::parse(&cache(rows::REGISTRY)).unwrap();
+            let record = |uuid: &str| registry.records.iter().find(|r| r.uuid == uuid).unwrap();
+            assert_eq!(record(&section).parent, owner);
+            assert_eq!(registry.classes[record(&section).kind], section_class);
+            let columns = registry.records.iter().filter(|r| r.parent == section);
+            match mode {
+                ProcessorSection::Empty => assert_eq!(columns.count(), 0),
+                ProcessorSection::WithAttributes | ProcessorSection::DefinedAttributes => {
+                    assert_eq!(record(&id(OWN_TEXT)).parent, owner);
+                    let columns = columns.collect::<Vec<_>>();
+                    assert_eq!(columns.len(), 1);
+                    assert_eq!(columns[0].uuid, id(ROWS + 5));
+                    assert_eq!(registry.classes[columns[0].kind], column_class);
+                }
+            }
+            let index = TypeIndex::parse(&cache(rows::TYPE_INDEX)).unwrap();
+            let group = index
+                .sections
+                .iter()
+                .find(|s| s.class == section_class)
+                .unwrap();
+            assert_eq!(group.entries.len(), 1);
+            assert_eq!(group.entries[0].object, section);
+            assert_eq!(
+                group.entries[0].types,
+                [0, 1].map(|index| TypeSlot {
+                    type_id: id(ROWS + 1 + u128::from(index) * 2),
+                    value_id: id(ROWS + 2 + u128::from(index) * 2),
+                    index,
+                })
+            );
+            let names = NamesTables::parse(&cache(rows::NAMES_TABLES)).unwrap();
+            assert!(
+                names
+                    .entries
+                    .iter()
+                    .all(|e| e.object != owner && e.object != section)
+            );
+        }
+    }
+}
+
+#[test]
+fn data_processor_section_tracks_defined_type_dependencies() {
+    use ibcmd_metadata_model::metadata_model::export::object_names;
+    use ibcmd_restructure::{
+        brace::{Brace, NIL_UUID, parse_row_strict},
+        service_cache::{TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY, TYPE_PATTERN_CLASS},
+    };
+    use ibcmd_restructure_engine::restructure::caches::{
+        facts::METADATA_REF, order::iteration_order,
+    };
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        // The processor also needs the dependency cache when there are no physical owners.
+        for mixed in [false, true] {
+            let source = source_with_additions(
+                profile,
+                false,
+                mixed.then_some(1),
+                mixed,
+                None,
+                SourceAdditions {
+                    processor_section: Some(ProcessorSection::DefinedAttributes),
+                    defined: Some(defined_type_source::Case::Standalone),
+                    ..Default::default()
+                },
+            )
+            .0;
+            let owner = descriptor_names(&source, "DataProcessor").remove(0);
+            let alias = descriptor_names(&source, "DefinedType")
+                .iter()
+                .map(|id| {
+                    let row = parse_row_strict(&inflate(&source.staged_rows[id]).unwrap()).unwrap();
+                    object_names("DefinedType", &row).unwrap()
+                })
+                .find(|names| names.full_name == "DefinedType.CovResourceType")
+                .unwrap()
+                .types
+                .remove(0)
+                .type_id;
+            let result = plan(&source, &options).unwrap();
+            let row = result
+                .params
+                .iter()
+                .find(|r| r.name == rows::HELP_PROPS)
+                .unwrap();
+            let help = HelpProps::parse(&inflate(&row.bytes).unwrap()).unwrap();
+            let check = |key: &str, property: &str, ids: &[&str]| {
+                let entry = help
+                    .entries
+                    .iter()
+                    .find(|e| e.key == key)
+                    .unwrap_or_else(|| {
+                        panic!("missing dependency key {key} for property {property}")
+                    });
+                let mut list = vec![Brace::num(0), Brace::atom(ids.len())];
+                list.extend(ids.iter().map(|id| {
+                    Brace::List(vec![
+                        Brace::str("#"),
+                        Brace::atom(METADATA_REF),
+                        Brace::List(vec![Brace::num(1), Brace::atom(*id)]),
+                    ])
+                }));
+                let expected = Brace::List(vec![
+                    Brace::str("#"),
+                    Brace::atom(TYPE_PATTERN_CLASS),
+                    Brace::List(list),
+                ]);
+                let actual = entry.props.iter().find(|(p, _)| p == property);
+                assert_eq!(
+                    actual.map(|(_, v)| v),
+                    Some(&expected),
+                    "{key} / {property}"
+                );
+            };
+            let attribute = Uuid::from_u128(OWN_TEXT).to_string();
+            let section = Uuid::from_u128(ROWS).to_string();
+            let column = Uuid::from_u128(ROWS + 5).to_string();
+            for id in [&attribute, &section, &column] {
+                check(id, TYPE_DEPENDENCIES_PROPERTY, &[&alias]);
+            }
+            check(&owner, TYPE_DEPENDENCIES_PROPERTY, &[&alias, &alias]);
+            check(
+                &alias,
+                TYPE_DEPENDANTS_PROPERTY,
+                &[&attribute, &owner, &column, &section, &owner],
+            );
+            let order =
+                iteration_order([&attribute, &owner, &column, &section].map(String::as_str))
+                    .unwrap();
+            check(NIL_UUID, TYPE_DEPENDANTS_PROPERTY, &[&alias]);
+            check(NIL_UUID, TYPE_DEPENDENCIES_PROPERTY, &order);
+        }
+    }
+}
+
+#[test]
+fn data_processor_section_rejects_missing_or_aliased_row_type() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let source = processor_input(profile, ProcessorSection::Empty);
+        let owner = descriptor_names(&source, "DataProcessor").remove(0);
+        let raw = String::from_utf8(inflate(&source.staged_rows[&owner]).unwrap()).unwrap();
+        let row_type = Uuid::from_u128(ROWS + 3).to_string();
+        assert_eq!(raw.matches(&row_type).count(), 1);
+        for invalid in [Uuid::nil(), Uuid::from_u128(ROWS + 1)] {
+            let mut broken = source.clone();
+            let changed = raw.replace(&row_type, &invalid.to_string());
+            broken
+                .staged_rows
+                .insert(owner.clone(), deflate(changed.as_bytes()).unwrap());
+            regenerate_versions(&mut broken);
+            plan(&broken, &options).expect_err("accepted missing or aliased section row type");
+        }
+    }
 }
 
 #[test]
