@@ -724,6 +724,15 @@ pub(super) fn append_option(
 
 #[test]
 fn functional_option_binds_only_the_registered_boolean_resource() {
+    check_option_targets(None);
+}
+
+#[test]
+fn shared_processor_attributes_do_not_hide_unrelated_option_targets() {
+    check_option_targets(Some("СвойПериод"));
+}
+
+fn check_option_targets(processor_pair: Option<&'static str>) {
     use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
     const OPTION: &str = "45eb52be-d3c4-56fe-a34d-afff4a0ac89d";
     const RESOURCE: &str = "353c48bd-9df5-55d0-87d6-676e6a77ba81";
@@ -743,6 +752,7 @@ fn functional_option_binds_only_the_registered_boolean_resource() {
                 None,
                 SourceAdditions {
                     register_option,
+                    processor_pair,
                     register_command: true,
                     information_registers: Some(Case::Types),
                     ..Default::default()
@@ -773,6 +783,18 @@ fn functional_option_binds_only_the_registered_boolean_resource() {
         );
         let option = String::from_utf8(inflate(&source.staged_rows[OPTION]).unwrap()).unwrap();
         assert_eq!(option.matches(RESOURCE).count(), 1);
+        if processor_pair.is_some() {
+            let mut ambiguous = source.clone();
+            let shared = Uuid::from_u128(nonpersistent::OWN_TEXT).to_string();
+            let changed = option.replace(&catalog, &shared);
+            assert_ne!(changed, option);
+            ambiguous
+                .staged_rows
+                .insert(OPTION.into(), deflate(changed.as_bytes()).unwrap());
+            regenerate_versions(&mut ambiguous);
+            plan(&ambiguous, &opts)
+                .expect_err("functional option cannot select an ambiguous attribute");
+        }
         for id in [DIMENSION, BINARY_RESOURCE, COMMAND, NIL_UUID] {
             let mut changed = source.clone();
             changed.staged_rows.insert(

@@ -352,6 +352,20 @@ pub fn set_synonyms(
         .iter()
         .filter_map(|(uuid, pairs)| main.index_of(uuid).map(|index| (index, synonyms(pairs))))
         .collect();
+    // A synonym change carries no parent. Refuse to choose between records
+    // of a processor attribute copied with its original UUID.
+    let targets: std::collections::BTreeMap<_, _> = indexed
+        .iter()
+        .map(|(index, _)| (&main.records[*index].uuid, *index))
+        .collect();
+    for (position, record) in main.records.iter().enumerate() {
+        ensure!(
+            targets
+                .get(&record.uuid)
+                .is_none_or(|&index| position == index),
+            "ambiguous registry synonym target"
+        );
+    }
     si::set_synonyms(text, &main, &indexed)
 }
 

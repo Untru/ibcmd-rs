@@ -32,6 +32,15 @@ pub(super) fn extend_roles(
 
 #[test]
 fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
+    check_role_targets(None);
+}
+
+#[test]
+fn shared_processor_attributes_do_not_hide_unrelated_role_targets() {
+    check_role_targets(Some("СвойПериод"));
+}
+
+fn check_role_targets(processor_pair: Option<&'static str>) {
     const ROLE: &str = "795a1a36-2756-58bb-92e0-03dd4fa34e13";
     const READ: &str = "1c87578f-9e09-4ec0-a991-5629c87b1588";
     const VIEW: &str = "aa6448f2-be0f-42ea-ba26-1af7f52b5b65";
@@ -45,6 +54,7 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
                 None,
                 SourceAdditions {
                     roles,
+                    processor_pair,
                     ..Default::default()
                 },
             )
@@ -87,6 +97,19 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
         let original = control_caches.remove(rows::REGISTRY).unwrap();
         assert_ne!(registered, original);
         assert_eq!(populated_caches, control_caches);
+        // Use the correct attribute flag so a bad flag cannot mask an
+        // accidental first-wins lookup of the shared child UUID.
+        let shared = Uuid::from_u128(nonpersistent::OWN_TEXT);
+        let rights = plain.replace(&format!("{catalog},0,0}}"), &format!("{shared},0,1}}"));
+        let mut ambiguous = input.clone();
+        ambiguous
+            .staged_rows
+            .insert(row.clone(), deflate(rights.as_bytes()).unwrap());
+        let failure = plan(&ambiguous, &opts).expect_err("ambiguous role target");
+        assert!(
+            format!("{failure:#}").contains("Role target is not a declared metadata identity"),
+            "{failure:#}"
+        );
         for bad in [
             plain.replace(&catalog, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
             plain.replace(READ, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),

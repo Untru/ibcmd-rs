@@ -1,6 +1,6 @@
 //! Bind Role references to declared descriptors and actual inline children.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::{Inventory, Layout, Target};
@@ -17,6 +17,16 @@ pub(super) fn inventory(
     files: &[(PathBuf, Arc<Vec<u8>>)],
 ) -> Result<Inventory> {
     let mut inventory = Inventory::default();
+    // The closed index permits repeated IDs only for direct attributes of
+    // different processors. Neither occurrence is a UUID-only rights target.
+    let mut seen = HashSet::new();
+    let shared = compiler
+        .index
+        .children
+        .values()
+        .map(String::as_str)
+        .filter(|id| !seen.insert(*id))
+        .collect::<HashSet<_>>();
     for (_, xml) in files {
         let document = MetadataXml::parse(xml)?;
         let object = document.object()?;
@@ -26,7 +36,7 @@ pub(super) fn inventory(
             .objects_by_uuid
             .get(uuid)
             .context("Role target descriptor absent from closed source index")?;
-        collect(&mut inventory, compiler, object, name, None)?;
+        collect(&mut inventory, compiler, object, name, None, &shared)?;
     }
     Ok(inventory)
 }
@@ -37,6 +47,7 @@ fn collect(
     element: &Element,
     full_name: &str,
     parent: Option<&str>,
+    shared: &HashSet<&str>,
 ) -> Result<()> {
     let uuid = element.attr("uuid").context("Role target UUID")?;
     let properties = element.child("Properties");
@@ -52,6 +63,9 @@ fn collect(
                 .is_some_and(|id| id == uuid),
             "Role inline target differs from closed declared metadata child"
         );
+        if shared.contains(uuid) {
+            return Ok(());
+        }
     }
     inventory.insert(
         uuid,
@@ -80,7 +94,7 @@ fn collect(
                 .map(|name| name.text.as_str())
                 .unwrap_or_default();
             let full = format!("{full_name}.{}.{name}", child.name);
-            collect(inventory, compiler, child, &full, Some(uuid))?;
+            collect(inventory, compiler, child, &full, Some(uuid), shared)?;
         }
     }
     Ok(())

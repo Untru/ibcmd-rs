@@ -5,7 +5,7 @@ use ibcmd_restructure_engine::restructure::caches::{
 };
 
 // Keep the processor member identities from the #821 composition fixture.
-const OWN_TEXT: u128 = 0x94_1000;
+pub(super) const OWN_TEXT: u128 = 0x94_1000;
 const ROWS: u128 = 0x94_1100;
 
 #[derive(Clone, Copy)]
@@ -83,6 +83,226 @@ pub(super) fn extend_source(
             Arc::new(xml.into_bytes()),
         ));
     }
+}
+
+pub(super) fn processor_pair(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    second_name: &str,
+    defined: bool,
+) {
+    let public = business_task::public(profile);
+    for (owner, name) in [
+        ("CovTemplate", "Период"),
+        ("CovExplanation_Cov", second_name),
+    ] {
+        let path = format!("DataProcessors/{owner}.xml");
+        let xml = std::fs::read_to_string(public.join(&path)).unwrap();
+        let mut attribute =
+            owner_members::attribute_xml(&Uuid::from_u128(OWN_TEXT).to_string(), name, false);
+        if owner == "CovTemplate" {
+            if defined {
+                let start = attribute.find("<Type>").unwrap();
+                let end = attribute.find("</Type>").unwrap() + "</Type>".len();
+                attribute.replace_range(
+                    start..end,
+                    "<Type><v8:TypeSet>cfg:DefinedType.CovResourceType</v8:TypeSet></Type>",
+                );
+            }
+            attribute.push_str(&owner_members::attribute_xml(
+                &Uuid::from_u128(OWN_TEXT + 1).to_string(),
+                "Flag",
+                false,
+            ));
+        }
+        let xml = owner_members::append_children(&xml, &attribute);
+        files.push((source.join(path), Arc::new(xml.into_bytes())));
+        *configuration = String::from_utf8(configuration.clone())
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                &format!("<DataProcessor>{owner}</DataProcessor></ChildObjects>"),
+            )
+            .into_bytes();
+    }
+}
+
+#[test]
+fn closed_index_keeps_both_processor_paths_and_rejects_unscoped_aliases() {
+    use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
+    let root = std::path::Path::new("in-memory");
+    let mut files = Vec::new();
+    processor_pair(
+        BootstrapProfile::Platform85,
+        root,
+        &mut b"<ChildObjects></ChildObjects>".to_vec(),
+        &mut files,
+        "СвойПериод",
+        false,
+    );
+    let index = ConfigIndex::build_from_files_strict(root, &files).unwrap();
+    let shared = Uuid::from_u128(OWN_TEXT).to_string();
+    for path in [
+        "DataProcessor.CovTemplate.Attribute.Период",
+        "DataProcessor.CovExplanation_Cov.Attribute.СвойПериод",
+    ] {
+        assert_eq!(index.uuid_of(path), Some(shared.as_str()));
+    }
+    let first = std::str::from_utf8(&files[0].1).unwrap().to_owned();
+    let section = ProcessorSection::WithAttributes.children("CovTemplate");
+    let section = &section[section.find("<TabularSection ").unwrap()..];
+    for invalid in [
+        first.replace(&Uuid::from_u128(OWN_TEXT + 1).to_string(), &shared),
+        owner_members::append_children(
+            &first,
+            &section.replace(&Uuid::from_u128(ROWS + 5).to_string(), &shared),
+        ),
+    ] {
+        files[0].1 = Arc::new(invalid.into_bytes());
+        let err = ConfigIndex::build_from_files_strict(root, &files).unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous closed child identity"),
+            "{err:#}"
+        );
+    }
+}
+
+#[test]
+fn processor_attribute_identity_includes_its_owner() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for second_name in ["Период", "СвойПериод"] {
+            let (source, _) = source_with_additions(
+                profile,
+                false,
+                None,
+                false,
+                None,
+                SourceAdditions {
+                    processor_pair: Some(second_name),
+                    ..Default::default()
+                },
+            );
+            let result = plan(
+                &source,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let row = result
+                .params
+                .iter()
+                .find(|r| r.name == rows::REGISTRY)
+                .unwrap();
+            let bytes = inflate(&row.bytes).unwrap();
+            let registry = ibcmd_restructure_engine::si::parse(&bytes).unwrap();
+            let id = Uuid::from_u128(OWN_TEXT).to_string();
+            let attributes = registry
+                .records
+                .iter()
+                .filter(|r| r.uuid == id)
+                .collect::<Vec<_>>();
+            assert_eq!(attributes.len(), 2);
+            for (owner, name) in [
+                ("CovTemplate", "Период"),
+                ("CovExplanation_Cov", second_name),
+            ] {
+                let parent = registry.records.iter().find(|r| r.name == owner).unwrap();
+                assert!(
+                    attributes
+                        .iter()
+                        .any(|r| r.parent == parent.uuid && r.name == name)
+                );
+            }
+            let change = |id| {
+                ibcmd_restructure_engine::restructure::caches::registry::set_synonyms(
+                    &bytes,
+                    &[(id, vec![("ru".into(), "Новый".into())])],
+                )
+            };
+            assert_eq!(
+                change(Uuid::from_u128(OWN_TEXT + 1).to_string()).unwrap().1,
+                1
+            );
+            assert!(
+                change(id)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ambiguous registry synonym target")
+            );
+        }
+    }
+}
+
+#[test]
+fn processor_attribute_cannot_alias_its_sibling_or_a_global_identity() {
+    let profile = BootstrapProfile::Platform85;
+    let (source, _) = source_with_additions(
+        profile,
+        false,
+        Some(1),
+        true,
+        Some(MemberSource {
+            line_length: 5,
+            full_types: false,
+        }),
+        SourceAdditions {
+            processor_pair: Some("СвойПериод"),
+            ..Default::default()
+        },
+    );
+    plan(&source, &options()).unwrap();
+    let control = Uuid::from_u128(OWN_TEXT + 1).to_string();
+    let (owner, raw) = descriptor_names(&source, "DataProcessor")
+        .into_iter()
+        .map(|id| {
+            let text = String::from_utf8(inflate(&source.staged_rows[&id]).unwrap()).unwrap();
+            (id, text)
+        })
+        .find(|(_, text)| text.contains(&control))
+        .unwrap();
+    // Direct sibling, physical catalog/document fields, section, section column and owner.
+    for alias in [OWN_TEXT, 1001, 2001, 10000, 10005]
+        .map(|n| Uuid::from_u128(n).to_string())
+        .into_iter()
+        .chain([owner.clone()])
+    {
+        let mut broken = source.clone();
+        broken.staged_rows.insert(
+            owner.clone(),
+            deflate(raw.replace(&control, &alias).as_bytes()).unwrap(),
+        );
+        regenerate_versions(&mut broken);
+        let failure = plan(&broken, &options()).unwrap_err();
+        assert!(
+            format!("{failure:#}").contains("duplicate initial metadata identity"),
+            "{alias}: {failure:#}"
+        );
+    }
+}
+
+#[test]
+fn shared_processor_attribute_cannot_own_a_uuid_only_type_dependency() {
+    let (source, _) = source_with_additions(
+        BootstrapProfile::Platform85,
+        false,
+        None,
+        false,
+        None,
+        SourceAdditions {
+            processor_pair: Some("СвойПериод"),
+            defined: Some(defined_type_source::Case::Standalone),
+            ..Default::default()
+        },
+    );
+    let failure = plan(&source, &options()).unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("ambiguous processor attribute type dependency"),
+        "{failure:#}"
+    );
 }
 
 fn input(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
