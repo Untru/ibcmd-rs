@@ -45,10 +45,14 @@ class ReportOutcomes(unittest.TestCase):
                          "rejected-control")
 
     def test_missing_table_and_missing_column_are_distinct(self):
-        cause = "a choice parameter link names Items.Rows.CurrentData.Owner, which the writer cannot place"
+        header = "1 rows of the tree cannot be compiled without a base:\n"
+        form = "CommonForms/CovProbe.xml kind body id: the native form writer refuses it: "
+        cause = header + form + "a choice parameter link names Items.Rows.CurrentData.Owner, which the writer cannot place"
         self.assertEqual(self.classify("1110-link", cause, command=probes.BOOT), "rejected-control")
-        cause = "<Save> names Object.Period, which the writer cannot place"
+        cause = header + form + "<Save> names Object.Period, which the writer cannot place"
         self.assertEqual(self.classify("1117-save", cause, command=probes.BOOT), "rejected-incomplete")
+        combined = cause.replace(header, header.replace("1 rows", "2 rows") + "Catalogs/Test.xml: no <Indexing>\n")
+        self.assertEqual(self.classify("1117-save", combined, command=probes.BOOT), "unexpected")
         self.assertEqual(self.classify("1117-save", cause.replace("Period", "Other"), command=probes.BOOT),
                          "unexpected")
 
