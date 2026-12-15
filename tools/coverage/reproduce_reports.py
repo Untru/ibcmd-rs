@@ -1,6 +1,7 @@
 """Exercise #1123 probes on an explicit ibcmd-rs executable, without a database."""
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -29,35 +30,81 @@ ERROR = {
     "1109-80317": "unsupported storage format 80317",
     "1110-alias": "a choice parameter link names Items.Probe.CurrentData.EditorOwner",
     "1110-group": "a choice parameter link names Items.Probe.CurrentData.EditorOwner",
-    "1110-link": "a choice parameter link names Items.Rows.CurrentData.Owner",
-    "1110-input": "<InputField> binds to Rows.RowsNumber",
     "1111-formatter": "com.e1c.g5.v8.dt.formatter.bsl.prefs: unknown EDT project control file",
     "1112-search": "[defaultSearchForm",
     "1112-characteristics": "[characteristics/typeField",
     "1112-choice": "[choiceParameters",
     "1116-load": "InformationRegister ProbeSparseHistory has no generated type Record",
-    "1117-input": "<InputField> binds to Rows.RowsParent",
-    "1117-check": "<CheckBoxField> binds to Object.Rows.RowsPosted",
     "1117-record-active": "<CheckBoxField> binds to Rows.Active",
-    "1117-active": "<CheckBoxField> binds to RecordSet.RecordSetActive",
-    "1117-picture": "<PictureField> binds to Object.Rows.RowsImage",
     "1117-sheet": "embedded spreadsheet has an unknown element namespace",
-    "1117-save": "<Save> names Object.Period",
     "1117-event": "<HTMLDocumentField> names an event the writer cannot place",
     "1118-fill": "[fillValue",
-    "1118-predefined": "[predefined/items/content",
     "1118-value-field": "missing required leaf <valueField>",
     "1119-duplicate": "ambiguous main-configuration reference UUID",
     "1120-predefined": "invalid adopted Catalog control predefined",
     "1120-owned": "controls without a binding on an owned child",
     "1121-implicit": "EDT adopted CommonModule has no base UUID",
-    "1121-no-base": "EDT adopted CommonModule has no base UUID",
     "1122-from-edt": "a main-configuration reference context is only for extensions",
     "1122-no-purpose": "a main-configuration reference context is only for extensions",
 }
 for number, field, variant in [("1113", "commandInterface", "interfaces"), ("1114", "logo", "images")]:
     for case in ("Extended", variant):
         ERROR[f"{number}-{case}"] = f"unsupported ConfigurationExtension state for {field}"
+
+
+# Invalid controls and deliberately shortened fragments must fail for the
+# right reason. Refusing a fragment says nothing about the complete project.
+INCOMPLETE_FORMS = {
+    "1110-input": "<InputField> binds to Rows.RowsNumber",
+    "1117-input": "<InputField> binds to Rows.RowsParent",
+    "1117-check": "<CheckBoxField> binds to Object.Rows.RowsPosted",
+    "1117-active": "<CheckBoxField> binds to RecordSet.RecordSetActive",
+    "1117-picture": "<PictureField> binds to Object.Rows.RowsImage",
+    "1117-save": "<Save> names Object.Period",
+}
+REFUSALS = {
+    **INCOMPLETE_FORMS,
+    "1110-link": "a choice parameter link names Items.Rows.CurrentData.Owner",
+    "1118-predefined": "<items> predefined node missing <type>",
+    "1121-no-base": "EDT adopted CommonModule has no base UUID",
+    "1121-uuid-only": "EDT CommonModule binding is unchecked",
+}
+
+
+def refusal_status(label, code, output, log):
+    if code != 2 or os.path.lexists(output):
+        return "unexpected"
+    try:
+        report = json.loads(log)
+    except json.JSONDecodeError:
+        return "unexpected"
+    errors = report.get("errors") if isinstance(report, dict) else None
+    if not isinstance(errors, list) or len(errors) != 1 or not isinstance(errors[0], dict):
+        return "unexpected"
+    error = errors[0]
+    message = error.get("message", "")
+    if not isinstance(message, str) or report.get("output_published"):
+        return "unexpected"
+    reason = REFUSALS[label]
+    if label in INCOMPLETE_FORMS or label == "1110-link":
+        # A single compiler diagnostic can contain multiple failing rows.
+        lines = message.splitlines()
+        if (error.get("code") != "base_free_compile_failed"
+                or len(lines) != 2
+                or lines[0] != "1 rows of the tree cannot be compiled without a base:"
+                or not lines[1].endswith(": " + reason + ", which the writer cannot place")):
+            return "unexpected"
+    elif error.get("code") != "conversion.edt-encode-preflight-failed":
+        return "unexpected"
+    elif label == "1118-predefined":
+        # One preflight error lists all blocked kinds alongside supported ones.
+        blocked = [line for line in message.splitlines() if "[BLOCKED:" in line]
+        if (len(blocked) != 1 or not blocked[0].lstrip().startswith("ChartOfCharacteristicTypes ")
+                or "[BLOCKED: read error: CovTemplate: predefined: " + reason not in blocked[0]):
+            return "unexpected"
+    elif not message.endswith(reason):
+        return "unexpected"
+    return "rejected-incomplete" if label in INCOMPLETE_FORMS else "rejected-control"
 
 
 ADOPTION_GUARDS = {}
@@ -82,7 +129,10 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
     before = shutil.disk_usage(tempfile.gettempdir()).free
     if before < 256 * 1024**2:
         raise RuntimeError("need 256 MiB free for the small probe")
-    with tempfile.TemporaryDirectory(prefix="report-trial-") as tmp:
+    keep = os.environ.get("IBCMD_TEST_KEEP_FIXTURES") == "1"
+    trial = (nullcontext(tempfile.mkdtemp(prefix="report-trial-")) if keep
+             else tempfile.TemporaryDirectory(prefix="report-trial-"))
+    with trial as tmp:
         root = Path(tmp).resolve()
         if isinstance(source, bytes):
             (root / ("input.cf" if "input.cf" in command.split() else "input.cfe")).write_bytes(source)
@@ -110,7 +160,9 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
                 status = "unexpected"
             elif bindings(outcome[trials.FORM]) != bindings(expected_form):
                 status = "binding-loss"
-        if result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
+        if label in REFUSALS:
+            status = refusal_status(label, result.returncode, output, log)
+        elif result.returncode == 2 and not outcome and ERROR.get(label, "\0") in log:
             status = "reproduced"
         guards = {
             "1118-unknown-type": "unknown EDT type-id",
@@ -140,24 +192,56 @@ def run(binary, label, command, source, *, base=None, previous=None, expected_fo
                 status = "unchanged"
                 outcome = previous
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-    if root.exists():
+    if not keep and root.exists():
         raise RuntimeError(f"scratch not removed: {root}")
     row = dict(case=label, status=status, exit=result.returncode, command=command,
-               removed=str(root), bytes=size, free_before=before, free_after=shutil.disk_usage(root.parent).free)
+               bytes=size, free_before=before, free_after=shutil.disk_usage(root.parent).free)
+    row["kept" if keep else "removed"] = str(root)
     if status == "unexpected":
         row["detail"] = log[-700:]
     print(json.dumps(row, ensure_ascii=False), flush=True)
     return status, outcome if status in ("ok", "unchanged") else None
 
 
-def check_bindings(check, build, platform):
-    for label, source in trials.reference_cases(build):
-        key = "reference-" + label
+def check_bindings(check, cases, platform):
+    for key, source in cases:
         body = check(key, f"cf bootstrap --base-free --platform {platform} src out.cf", source)
         if not body:
             continue
         check(key + "-export", f"cf export --platform {platform} input.cf out", body,
               expected_form=source[trials.FORM])
+
+
+def check_form_owners(check, build, platform):
+    cases = list(trials.form_owner_cases(build))
+    expected = {f"1147-{mode}-{owner}" for mode in ("distinct", "shared", "shared-renamed")
+                for owner in ("CovTemplate", "CovExplanation_Cov")}
+    if len(cases) != len(expected) or {label for label, _ in cases} != expected:
+        raise RuntimeError("incomplete form owner controls")
+    cases.extend(trials.form_column_owner_cases(build))
+    cases.extend(trials.form_composite_owner_cases(build))
+    cases.extend(trials.form_linked_owner_cases(build))
+    cases.extend(trials.form_uppercase_owner_cases(build))
+    for owner in ("CovTemplate", "CovExplanation_Cov"):
+        expected.update(f"1147-linked-{mode}-{owner}" for mode in ("both", "first", "second"))
+        expected.update(f"1147-uppercase-{mode}-{owner}" for mode in ("distinct", "shared-renamed"))
+    expected.update({"1147-column-distinct", "1147-column-shared",
+                     "1147-composite-with-save", "1147-composite-no-save"})
+    if len(cases) != len(expected) or {label for label, _ in cases} != expected:
+        raise RuntimeError("incomplete column or composite owner controls")
+    check_bindings(check, cases, platform)
+    ambiguous = list(trials.form_ambiguous_owner_cases(build))
+    if [key for key, _ in ambiguous] != ["1147-ambiguous-with-save", "1147-ambiguous-no-save"]:
+        raise RuntimeError("incomplete ambiguous owner controls")
+    for key, source in ambiguous:
+        body = check(key, f"cf bootstrap --base-free --platform {platform} src out.cf", source)
+        if body:
+            # The wire carries the common UUID, without a discriminator for the
+            # two processor types. Neither member name is safe to substitute.
+            physical = source[trials.FORM].replace("Объект.СвойПериод".encode(),
+                                                   b"1/0:e7000000-0022-4000-8000-000000000100")
+            check(key + "-export", f"cf export --platform {platform} input.cf out", body,
+                  expected_form=physical)
 
 
 def bindings(xml):
@@ -170,7 +254,9 @@ def bindings(xml):
 
 
 def check_forms(check, build, platform):
-    check_bindings(check, build, platform)
+    references = (("reference-" + label, tree) for label, tree in trials.reference_cases(build))
+    check_bindings(check, references, platform)
+    check_form_owners(check, build, platform)
     boot = f"cf bootstrap --base-free --platform {platform} src out.cf"
     export = f"cf export --platform {platform} input.cf out"
     for label, source in trials.form_cases(build):
@@ -260,6 +346,7 @@ def main():
     modes.add_argument("--register-edit", action="store_true", help="edit a form during and after register adoption")
     modes.add_argument("--movements", action="store_true", help="check recorder document movements on both profiles")
     modes.add_argument("--adoption", action="store_true", help="only replay owner bindings on both profiles")
+    modes.add_argument("--form-owners", action="store_true", help="check form field ownership on both profiles")
     modes.add_argument("--forms-85", action="store_true", help="only replay forms on 8.5.1.1150")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -281,12 +368,15 @@ def main():
         check_movements(check)
     elif args.adoption:
         check_adoption(check)
+    elif args.form_owners:
+        check_form_owners(check, "8.3.27.2214", "8.3.27")
+        check_form_owners(check, "8.5.1.1150", "8.5.1")
     elif args.forms_85:
         check_forms(check, "8.5.1.1150", "8.5.1")
     else:
         check_reports(check)
     print(json.dumps({"summary": counts}))
-    return int(any(key not in ("ok", "rejected-control", "unchanged") for key in counts))
+    return int(any(key not in ("ok", "rejected-control", "rejected-incomplete", "unchanged") for key in counts))
 
 
 def check_register_edit(check):
@@ -359,10 +449,50 @@ def check_movements(check):
                       blob, expected_form=tree[trials.FORM])
 
 
+def verify_implicit_module(tree):
+    module = ET.fromstring(tree["CommonModules/ProbeModule.xml"])
+    states = [(x.findtext("{*}Property"), x.findtext("{*}State"))
+              for x in module.findall(".//{*}PropertyState")]
+    if (module.findtext(".//{*}ObjectBelonging") != "Adopted"
+            or module.find(".//{*}ExtendedConfigurationObject") is not None
+            or module.findtext(".//{*}ReturnValuesReuse") != "DuringSession"
+            or states != [("Synonym", "Extended"), ("Module", "Extended")]):
+        raise RuntimeError("implicit module adoption changed")
+
+
+def check_module_adoption(check, runtime, command):
+    cases = dict(trials.extension_cases())
+    descriptor = "src/CommonModules/ProbeModule/ProbeModule.mdo"
+    explicit = cases["control-Module-adopted"]
+    uuid_only = trials.replace(explicit, descriptor,
+                               b"<extendedConfigurationObject>Checked</extendedConfigurationObject>", b"")
+    for label, source in (("control-Module-adopted", explicit), ("1121-no-base", cases["1121-no-base"]),
+                          ("1121-uuid-only", uuid_only), ("1121-implicit", cases["1121-implicit"])):
+        source = trials.replace(source, "DT-INF/PROJECT.PMF", b"8.3.27", runtime.encode())
+        xml = check(label, command, source)
+        if not xml:
+            continue
+        if label == "control-Module-adopted":
+            module = ET.fromstring(xml["CommonModules/ProbeModule.xml"])
+            binding = ET.fromstring(explicit[descriptor]).attrib["extendedConfigurationObject"]
+            if (module.findtext(".//{*}ObjectBelonging") != "Adopted"
+                    or module.findtext(".//{*}ExtendedConfigurationObject") != binding):
+                raise RuntimeError("explicit module binding changed")
+        elif label == "1121-implicit":
+            verify_implicit_module(xml)
+            blob = check(label + "-cfe", f"cf bootstrap --base-free --platform {runtime} src out.cfe", xml)
+            if blob:
+                back = check(label + "-export",
+                             f"cf export --fail-on-opaque --platform {runtime} input.cfe out", blob)
+                if back and back != xml:
+                    raise RuntimeError(f"{runtime}: implicit module CFE round trip changed")
+
+
 def check_adoption(check):
     """Vary the owner binding without changing nested bindings or inventing a base."""
     inputs = dict(trials.implicit_adoption_cases())
     for runtime, command in (("8.3.27", EDT), ("8.5.1", EDT85)):
+        check_module_adoption(check, runtime, command)
         for kind in ("Catalog", "Document", "Report"):
             label = "1121-" + kind.lower()
             path = f"{kind}s/Probe{kind}.xml"
@@ -408,7 +538,34 @@ def check_external_source(source, back):
             raise RuntimeError(f"{kind} descriptors changed after bootstrap and export")
 
 
+def check_chart_types(check):
+    project = trials.mixed_chart_case()
+    types = [("Product", "CatalogRef.Product"), ("Property", "ChartOfCharacteristicTypesRef.Property"),
+             ("Account", "ChartOfAccountsRef.Account")]
+    for runtime, command in (("8.3.27", EDT), ("8.5.1", EDT85)):
+        source = trials.replace(project, "DT-INF/PROJECT.PMF", b"8.3.27", runtime.encode())
+        tree = check("1118-mixed-" + runtime, command, source)
+        if not tree:
+            continue
+        path = "ChartsOfCharacteristicTypes/CovTemplate"
+        chart = ET.fromstring(tree[path + ".xml"])
+        owner = [x.text for x in chart.findall(".//{*}Properties/{*}Type/{*}Type")]
+        root = ET.fromstring(tree[path + "/Ext/Predefined.xml"])
+        for name in ("Root", "Group"):
+            folder, = root.findall("{*}Item")
+            if (folder.findtext("{*}Name") != name or folder.findtext("{*}IsFolder") != "true"
+                    or folder.findtext("{*}Type") != ""):
+                raise RuntimeError(f"{runtime}: predefined folder {name} changed")
+            root = folder.find("{*}ChildItems")
+        refs = [(leaf.findtext("{*}Name"), leaf.findtext("{*}IsFolder"),
+                 [x.text for x in leaf.findall("{*}Type/{*}Type")]) for leaf in root.findall("{*}Item")]
+        expected = [(name, "false", ["d8p1:" + ref]) for name, ref in types]
+        if owner != ["cfg:" + ref for _, ref in types] or refs != expected:
+            raise RuntimeError(f"{runtime}: mixed characteristic types changed")
+
+
 def check_reports(check):
+    check_chart_types(check)
     plain = {label: check(label, EDT, source) for label, source in trials.plain_cases()}
     if plain["1111-formatter"] and plain["1111-formatter"] != plain["control-Catalog"]:
         raise RuntimeError("workspace preferences changed generated metadata")
@@ -439,12 +596,7 @@ def check_reports(check):
             raise RuntimeError("typed nested predefined item changed")
     edt = {label: check(label, EDT, source) for label, source in trials.extension_cases()}
     if edt["1121-implicit"]:
-        module = ET.fromstring(edt["1121-implicit"]["CommonModules/ProbeModule.xml"])
-        if (module.findtext(".//{*}ObjectBelonging") != "Adopted"
-                or module.find(".//{*}ExtendedConfigurationObject") is not None
-                or module.findtext(".//{*}ReturnValuesReuse") != "DuringSession"
-                or {x.text for x in module.findall(".//{*}PropertyState/{*}Property")} != {"Module", "Synonym"}):
-            raise RuntimeError("implicit module adoption changed")
+        verify_implicit_module(edt["1121-implicit"])
 
     for label, names in {
         "1113-Extended": ["CommandInterface"],
@@ -493,6 +645,9 @@ def check_reports(check):
 
     exports = {}
     for label, blob in trials.containers():
+        if label in ("1108-80314", "1108-80317", "1109-80317"):
+            print(json.dumps({"skipped": label, "reason": "storage code below 80327"}))
+            continue
         tree = check(label, EXPORT, blob)
         if tree:
             tree.pop("ConfigDumpInfo.xml", None)
