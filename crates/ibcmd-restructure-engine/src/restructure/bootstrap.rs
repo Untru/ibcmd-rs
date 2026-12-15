@@ -514,6 +514,12 @@ fn plan_with(
     );
     let file_854 = options.profile == BootstrapProfile::Platform854
         && matches!(backend, Some(RowVersionBackend::File));
+    if options.profile == BootstrapProfile::Platform854 {
+        ensure!(
+            file_854 && schema.generation().is_some(),
+            "8.5.4 requires a verified initial file schema with generation"
+        );
+    }
     if schema.generation().is_some() {
         const CORE_SCHEMA: &[u8] =
             include_bytes!("../../../../docs/apply/evidence/native-create-8.5.4/DBSchema.txt");

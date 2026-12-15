@@ -285,8 +285,19 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             db_user: args.db_user.as_deref(),
             db_pwd: args.db_pwd.as_deref(),
             db_pwd_env: &args.db_pwd_env,
-            need: PlatformNeed::Given,
+            need: PlatformNeed::Publish,
         })?;
+        let import_root = prepared_edt
+            .as_ref()
+            .map(|stage| stage.stage_root())
+            .or(args.import_dir.as_deref());
+        if import_root
+            .and_then(crate::metadata_model::export::tree_version)
+            .as_deref()
+            == Some(InfobaseConfigSourceVersion::V2_22.as_str())
+        {
+            bail!("8.5.4 publication requires a file database (--db-path)");
+        }
         if is_postgres(&config.dbms) {
             create_postgres_infobase(&config, args, locale, &initial)?
         } else {

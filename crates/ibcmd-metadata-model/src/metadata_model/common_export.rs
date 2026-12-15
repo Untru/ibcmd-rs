@@ -162,7 +162,13 @@ fn common_picture(payload: &Brace) -> Result<Element> {
 /// `{4,<header>,type}`
 fn common_template(payload: &Brace) -> Result<Element> {
     let fields = match list(payload)? {
-        fields if fields.len() == 4 && fields[0] == Brace::num(5) && fields[3] == Brace::num(1) => {
+        fields @ [tag, _, _, suffix]
+            if *tag == Brace::num(ibcmd_schema::metadata_record_upgrades::file_854::TEMPLATE.2)
+                && *suffix
+                    == Brace::num(
+                        ibcmd_schema::metadata_record_upgrades::file_854::WRAPPER_SUFFIX,
+                    ) =>
+        {
             fields
         }
         _ => record(payload, "4", "CommonTemplate")?,

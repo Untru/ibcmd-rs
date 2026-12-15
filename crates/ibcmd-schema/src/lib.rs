@@ -19530,7 +19530,11 @@ pub mod metadata_storage_facts {
 pub mod metadata_child_storage_facts {
     /// DBSchema table record. The last field of the fixed core is the
     /// property count, followed by one key/value pair per property.
+    pub const TABLE_SEPARATOR: usize = 5;
     pub const TABLE_INDEX_LIST: usize = 6;
+    pub const INDEX_CORE_LENGTH: usize = 9;
+    pub const EXTENDED_INDEX_LENGTH: usize = INDEX_CORE_LENGTH + 1;
+    pub const EXTENDED_TABLE_LENGTH: usize = TABLE_CORE_LENGTH + 1;
     pub const TABLE_PROPERTY_COUNT: usize = 13;
     pub const TABLE_CORE_LENGTH: usize = TABLE_PROPERTY_COUNT + 1;
 

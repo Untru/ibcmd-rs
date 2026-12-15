@@ -238,12 +238,16 @@ fn form_record(node: &Brace, context: &ExportContext) -> Result<(Header, Element
     let fields = list(node)?;
     let version = atom(item(fields, 0)?)?;
     use ibcmd_schema::metadata_record_upgrades::FormDescriptorRecordLayout as Layout;
-    let version =
-        if version == Layout::REVISION_854 && fields.len() == 7 && fields[6] == Brace::num(1) {
-            Layout::EXTENDED_REVISION
-        } else {
-            version
-        };
+    let version = if version == Layout::REVISION_854
+        && fields.len() == ibcmd_schema::metadata_record_upgrades::file_854::FORM.0 + 1
+        && fields.last()
+            == Some(&Brace::num(
+                ibcmd_schema::metadata_record_upgrades::file_854::WRAPPER_SUFFIX,
+            )) {
+        Layout::EXTENDED_REVISION
+    } else {
+        version
+    };
     if version != "13" && version != "14" {
         bail!("not a form record: {}", short(node));
     }

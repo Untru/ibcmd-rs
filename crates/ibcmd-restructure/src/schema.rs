@@ -27,6 +27,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::brace::{Brace, parse_row, parse_row_strict, serialize_row};
 use crate::brace_list;
+use ibcmd_schema::metadata_child_storage_facts as storage;
 
 // ---------------------------------------------------------------------------
 // The whole text.
@@ -92,13 +93,20 @@ impl DbSchema {
             for table in tables {
                 let t = table.as_list().context("missing table")?;
                 ensure!(
-                    t.len() == 15 && t[14] == brace_list![Brace::num(0)],
+                    t.len() == storage::EXTENDED_TABLE_LENGTH
+                        && t[storage::TABLE_CORE_LENGTH] == brace_list![Brace::num(0)],
                     "unsupported extended table"
                 );
-                for index in t[6].as_list().context("missing indexes")?.iter().skip(1) {
+                for index in t[storage::TABLE_INDEX_LIST]
+                    .as_list()
+                    .context("missing indexes")?
+                    .iter()
+                    .skip(1)
+                {
                     let i = index.as_list().context("missing index")?;
                     ensure!(
-                        i.len() == 10 && i[9].as_str() == Some(""),
+                        i.len() == storage::EXTENDED_INDEX_LENGTH
+                            && i[storage::INDEX_CORE_LENGTH].as_str() == Some(""),
                         "unsupported extended index"
                     );
                 }
@@ -154,18 +162,22 @@ impl DbSchema {
             for entry in self.tables.iter_mut().skip(original) {
                 let fields = entry.as_list_mut().context("missing initial table")?;
                 ensure!(
-                    fields.len() == 14 && fields[5] == brace_list![Brace::num(0)],
+                    fields.len() == storage::TABLE_CORE_LENGTH
+                        && fields[storage::TABLE_SEPARATOR] == brace_list![Brace::num(0)],
                     "unmeasured extended table shape"
                 );
                 fields.push(brace_list![Brace::num(0)]);
-                for index in fields[6]
+                for index in fields[storage::TABLE_INDEX_LIST]
                     .as_list_mut()
                     .context("missing indexes")?
                     .iter_mut()
                     .skip(1)
                 {
                     let slots = index.as_list_mut().context("missing index")?;
-                    ensure!(slots.len() == 9, "unmeasured extended index shape");
+                    ensure!(
+                        slots.len() == storage::INDEX_CORE_LENGTH,
+                        "unmeasured extended index shape"
+                    );
                     slots.push(Brace::str(""));
                 }
             }
@@ -475,7 +487,10 @@ impl IndexEntry {
 
     fn parse(node: &Brace) -> Result<Self> {
         let items = node.as_list().context("an index is not a list")?;
-        if items.len() != 9 && !(items.len() == 10 && items[9].as_str() == Some("")) {
+        if items.len() != storage::INDEX_CORE_LENGTH
+            && !(items.len() == storage::EXTENDED_INDEX_LENGTH
+                && items[storage::INDEX_CORE_LENGTH].as_str() == Some(""))
+        {
             bail!("an index has {} elements, expected 9", items.len());
         }
         let name = items[0].as_str().context("an index has no name")?;
@@ -705,9 +720,9 @@ impl<'a> TableView<'a> {
             let declaration = index.as_list().context("index declaration is not a list")?;
             let declaration = match declaration {
                 [fields @ .., extra]
-                    if fields.len() == 9
+                    if fields.len() == storage::INDEX_CORE_LENGTH
                         && extra.as_str() == Some("")
-                        && self.items.len() == 15 =>
+                        && self.items.len() == storage::EXTENDED_TABLE_LENGTH =>
                 {
                     fields
                 }

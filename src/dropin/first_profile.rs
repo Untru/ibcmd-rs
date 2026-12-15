@@ -180,9 +180,14 @@ pub(super) fn existing_platform(
     common: &Common,
     config: &ConnectionConfig,
 ) -> Result<Option<PlatformSpec>> {
-    existing_platform_with(common, config, || {
+    let target = existing_platform_with(common, config, || {
         Settings::load(common.native_config.as_deref())
-    })
+    })?;
+    ensure!(
+        config.file_infobase.is_some() || !target.is_some_and(|p| p.release() == [8, 5, 4]),
+        "8.5.4 first publication requires a file database"
+    );
+    Ok(target)
 }
 
 pub(super) fn for_existing(
@@ -190,10 +195,6 @@ pub(super) fn for_existing(
     config: &ConnectionConfig,
 ) -> Result<Option<BootstrapProfile>> {
     let target = existing_platform(common, config)?;
-    ensure!(
-        config.file_infobase.is_some() || !target.is_some_and(|p| p.release() == [8, 5, 4]),
-        "8.5.4 first publication requires a file database"
-    );
     target.map(as_profile).transpose()
 }
 
@@ -347,6 +348,20 @@ mod tests {
             as_profile(selected.unwrap()).unwrap(),
             BootstrapProfile::Platform85
         );
+    }
+
+    #[test]
+    fn postgres_cannot_use_the_file_only_854_profile() {
+        let common = Common {
+            dbms: Some("PostgreSQL".into()),
+            db_server: Some("127.0.0.1:1".into()),
+            db_name: Some("synthetic".into()),
+            platform: Some(crate::platform::parse("8.5.4.2072").unwrap()),
+            ..Default::default()
+        };
+        let config = postgres_apply::resolve(&common).unwrap();
+        let error = for_existing_file(&common, &config).unwrap_err();
+        assert!(error.to_string().contains("requires a file database"));
     }
 
     #[test]

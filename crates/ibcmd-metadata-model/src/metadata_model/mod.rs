@@ -858,28 +858,32 @@ mod layout_8_5_4 {
     //! Descriptor revisions measured on native 8.5.4.2072.
     //! Only rewrite typed metadata records, never arbitrary numeric tuples.
     use super::Brace;
+    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
 
     fn header(fields: &[Brace]) -> bool {
         matches!(fields, [tag, Brace::List(id), Brace::Str(_), Brace::List(_), Brace::Str(_), ..]
-        if fields.len() == 9 && *tag == Brace::num(3)
-            && id.len() == 3 && id[0] == Brace::num(1) && id[1] == Brace::num(0)
-            && id[2].as_atom().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()))
+        if fields.len() == layout::HEADER_MEMBERS && *tag == Brace::num(layout::HEADER_REVISION)
+            && matches!(id.as_slice(), [one, zero, uuid] if *one == Brace::num(1) && *zero == Brace::num(0)
+            && uuid.as_atom().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())))
     }
 
     pub(super) fn upgrade_descriptor(node: &mut Brace) {
         let Brace::List(fields) = node else { return };
+        let count = fields.len();
         if header(fields) {
-            fields[0] = Brace::num(4);
-            fields.extend([Brace::num(0), Brace::num(3)]);
+            fields[0] = Brace::num(layout::NEW_HEADER_REVISION);
+            fields.extend(layout::HEADER_SUFFIX.map(Brace::num));
             return;
         }
-        if fields.get(1).and_then(Brace::as_list).is_some_and(header) {
-            if fields.len() == 6 && fields[0] == Brace::num(14) {
-                fields[0] = Brace::num(15);
-                fields.push(Brace::num(1));
-            } else if fields.len() == 3 && fields[0] == Brace::num(4) {
-                fields[0] = Brace::num(5);
-                fields.push(Brace::num(1));
+        if let [revision, Brace::List(record), ..] = fields.as_mut_slice()
+            && header(record)
+        {
+            for (members, old, new) in [layout::FORM, layout::TEMPLATE] {
+                if count == members && *revision == Brace::num(old) {
+                    *revision = Brace::num(new);
+                    fields.push(Brace::num(layout::WRAPPER_SUFFIX));
+                    break;
+                }
             }
         }
         for child in fields {

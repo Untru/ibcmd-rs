@@ -413,3 +413,14 @@ mod tests {
         assert_eq!(ConfigurationScriptVariant::from_record_code("2"), None);
     }
 }
+
+/// Native descriptor revisions measured on the 8.5.4.2072 file writer.
+pub mod file_854 {
+    pub const HEADER_MEMBERS: usize = 9;
+    pub const HEADER_REVISION: i64 = 3;
+    pub const NEW_HEADER_REVISION: i64 = 4;
+    pub const HEADER_SUFFIX: [i64; 2] = [0, 3];
+    pub const FORM: (usize, i64, i64) = (6, 14, 15);
+    pub const TEMPLATE: (usize, i64, i64) = (3, 4, 5);
+    pub const WRAPPER_SUFFIX: i64 = 1;
+}

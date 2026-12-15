@@ -907,7 +907,8 @@ fn properties_tuple(
         }
     }
     if context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22 {
-        fields[0] = Brace::num(79);
+        fields[0] =
+            Brace::atom(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::V79_TAG);
         fields.extend(v79_tail());
     }
     Ok(Brace::List(fields))

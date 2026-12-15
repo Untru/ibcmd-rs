@@ -55,11 +55,14 @@ pub(crate) struct Header {
 /// Revision 4 retains the nine legacy members and appends two flags.
 /// Only the default pair measured in the 8.5.4 corpus can be projected.
 pub(crate) fn header_layout(items: &[Brace]) -> bool {
-    match (items.first().and_then(Brace::as_atom), items.len()) {
-        (Some("3"), 9) => true,
-        (Some("4"), 11) => items[9] == Brace::num(0) && items[10] == Brace::num(3),
-        _ => false,
-    }
+    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+    let Some(tag) = items.first() else {
+        return false;
+    };
+    (*tag == Brace::num(layout::HEADER_REVISION) && items.len() == layout::HEADER_MEMBERS)
+        || (*tag == Brace::num(layout::NEW_HEADER_REVISION)
+            && items.get(layout::HEADER_MEMBERS..)
+                == Some(layout::HEADER_SUFFIX.map(Brace::num).as_slice()))
 }
 
 pub(crate) fn header(node: &Brace) -> Result<Header> {

@@ -853,3 +853,112 @@ fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
         }
     }
 }
+
+#[test]
+fn file_854_refuses_server_publication_before_connecting() {
+    let scratch = common::temp_dir("file-854-server");
+    fs::create_dir_all(&*scratch).unwrap();
+    let settings = scratch.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"ibcmd-rs":{"platform-version":"8.5.4.2072"}}"#,
+    )
+    .unwrap();
+    let fixture = file_ib_fixtures_root()
+        .parent()
+        .unwrap()
+        .join("native-evidence/platform-854");
+    fs::write(scratch.join("ibcmd-rs.toml"), r#"platform = "8.5.4.2072""#).unwrap();
+    for dbms in ["PostgreSQL", "MSSQLServer"] {
+        let refused = |command: &mut Command| {
+            let output = command
+                .arg(format!("--dbms={dbms}"))
+                .args([
+                    "--db-server=127.0.0.1:1",
+                    "--db-name=test934",
+                    "--no-prompt",
+                ])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{command:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("8.5.4 publication requires a file database"),
+                "{command:?} {output:?}"
+            );
+        };
+        refused(
+            ibcmd_rs()
+                .current_dir(&*scratch)
+                .args(["infobase", "create"]),
+        );
+        for selector in [
+            "--platform=8.5.4".to_owned(),
+            "--source-version=2.22".to_owned(),
+            format!("--settings={}", settings.display()),
+            format!("--import={}", fixture.join("xml").display()),
+        ] {
+            refused(ibcmd_rs().args(["infobase", "create", &selector]));
+        }
+        refused(
+            ibcmd_rs()
+                .args(["infobase", "config", "load", "--platform=8.5.4.2072"])
+                .arg(fixture.join("modern.cf")),
+        );
+    }
+}
+
+#[test]
+fn file_854_rejects_a_previous_initial_schema_without_generation() {
+    let scratch = common::temp_dir("file-854-old-schema");
+    let db = format!("--db-path={}", scratch.join("ib").display());
+    let fixture = file_ib_fixtures_root()
+        .parent()
+        .unwrap()
+        .join("native-evidence/platform-854/modern.cf");
+    let create = ibcmd_rs()
+        .args([
+            "infobase",
+            "create",
+            &db,
+            "--locale=ru_RU",
+            "--platform=8.5.1.1529",
+            "--no-prompt",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{create:?}");
+    let load = ibcmd_rs()
+        .args([
+            "infobase",
+            "config",
+            "load",
+            &db,
+            "--platform=8.5.4",
+            "--no-prompt",
+        ])
+        .arg(fixture)
+        .output()
+        .unwrap();
+    assert!(load.status.success(), "{load:?}");
+    let path = scratch.join("ib/1Cv8.1CD");
+    let before = fs::read(&path).unwrap();
+    let apply = ibcmd_rs()
+        .args([
+            "infobase",
+            "config",
+            "apply",
+            &db,
+            "--platform=8.5.4",
+            "--no-prompt",
+        ])
+        .output()
+        .unwrap();
+    assert!(!apply.status.success());
+    assert!(
+        String::from_utf8_lossy(&apply.stderr)
+            .contains("verified initial file schema with generation"),
+        "{apply:?}"
+    );
+    assert!(fs::read(path).unwrap() == before);
+}
