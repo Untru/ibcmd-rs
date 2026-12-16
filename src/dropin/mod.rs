@@ -1036,6 +1036,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
             }),
         );
     }
+    if request.common.db_path.is_none()
+        && let Err(error) =
+            crate::mssql::check_sql_selection_dialects(&request.base_dir, &selection)
+    {
+        return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref());
+    }
     let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
         Ok(value) => IMPORT_FILES.succeed(report.as_deref(), &value),

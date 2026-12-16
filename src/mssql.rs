@@ -4086,6 +4086,27 @@ fn stage_source_objects_prepared(
     stage_source_objects_patch(args, None, sql_override, original, snapshot, None)
 }
 
+/// A sparse tree has no Configuration.xml. Check every selected owner
+/// before the first SQL probe, including owners inferred from module paths.
+pub(crate) fn check_sql_selection_dialects(
+    root: &Path,
+    selection: &files_stage::FilesSelection,
+) -> Result<()> {
+    let root = fs::canonicalize(root)?;
+    for owner in selection.owners() {
+        let path = fs::canonicalize(root.join(owner))?;
+        if !path.starts_with(&root) {
+            bail!("selected metadata owner outside source root: {owner}");
+        }
+        if source_xml_version(&path)?.as_deref()
+            == Some(InfobaseConfigSourceVersion::V2_22.as_str())
+        {
+            bail!("8.5.4 publication requires a file database (--db-path)");
+        }
+    }
+    Ok(())
+}
+
 /// `--file` (`infobase config import files`, #363): the objects the listed
 /// files belong to, prepared as `--path-prefix` prepares them, and of their
 /// rows the ones the files compile to (`files_stage`).
@@ -4108,6 +4129,9 @@ fn stage_source_files(
         Some(partial) => files_stage::select_native(&args.source_root, &args.files, partial)?,
         None => files_stage::select(&args.source_root, &args.files)?,
     };
+    if !args.script_only {
+        check_sql_selection_dialects(&args.source_root, &selection)?;
+    }
     if args.native_files.is_some() {
         refuse_existing_stage(args, sql_override.as_ref())?;
     }

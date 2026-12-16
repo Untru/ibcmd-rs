@@ -1607,7 +1607,7 @@ fn resolve_legacy_adapter(
     Ok(legacy_adapter)
 }
 
-fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> {
+pub(crate) fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> {
     let value = settings_string_at(settings, &["ibcmd-rs", "source-version"])
         .or_else(|| settings_string_at(settings, &["ibcmd-rs", "xml-version"]))
         .or_else(|| settings_string_at(settings, &["ibcmd-rs", "xcf-version"]))

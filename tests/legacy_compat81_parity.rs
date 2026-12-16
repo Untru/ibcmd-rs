@@ -982,6 +982,95 @@ fn file_854_live_source_stage_refuses_xml_selector() {
 }
 
 #[test]
+fn file_854_auto_create_keeps_explicit_json_xml_settings() {
+    let scratch = common::temp_dir("854-json-dialect");
+    fs::create_dir_all(&*scratch).unwrap();
+    let settings = scratch.join("settings.json");
+    let input = file_854_fixture().join("xml");
+    for dialect in ["2.20", "2.99", "2.22"] {
+        fs::write(
+            &settings,
+            format!(r#"{{"ibcmd-rs":{{"xml-version":"{dialect}"}}}}"#),
+        )
+        .unwrap();
+        let db = scratch.join(dialect);
+        let output = ibcmd_rs()
+            .env_remove("IBCMD_RS_PLATFORM")
+            .args(["infobase", "create", "--no-prompt"])
+            .arg(format!("--import={}", input.display()))
+            .arg(format!("--db-path={}", db.display()))
+            .arg(format!("--settings={}", settings.display()))
+            .output()
+            .unwrap();
+        let compatible = dialect == "2.22";
+        assert_eq!(output.status.success(), compatible, "{output:?}");
+        assert_eq!(db.join("1Cv8.1CD").exists(), compatible, "{output:?}");
+        if !compatible {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("--settings selects XML {dialect}")),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn file_854_sparse_module_refuses_sql_before_connecting() {
+    let scratch = common::temp_dir("854-sparse-sql");
+    let root = scratch.join("sources");
+    let module = "CommonModules/CovLegacyModule/Ext/Module.bsl";
+    let input = file_854_fixture().join("xml");
+    for relative in ["CommonModules/CovLegacyModule.xml", module] {
+        let dest = root.join(relative);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(input.join(relative), dest).unwrap();
+    }
+    let refused = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains("8.5.4 publication requires a file database"),
+            "{cmd:?} {output:?}"
+        );
+    };
+    for dbms in ["MSSQLServer", "PostgreSQL"] {
+        refused(
+            ibcmd_rs()
+                .args([
+                    "infobase",
+                    "config",
+                    "import",
+                    "files",
+                    "--partial",
+                    "--db-server=127.0.0.1:1",
+                    "--db-name=ibcmd_lab_1168",
+                    "--no-prompt",
+                ])
+                .arg(format!("--dbms={dbms}"))
+                .arg(format!("--base-dir={}", root.display()))
+                .arg(module),
+        );
+    }
+    refused(
+        ibcmd_rs()
+            .args([
+                "mssql-stage-source-objects",
+                "--server=127.0.0.1,1",
+                "--database=ibcmd_lab_1168",
+                "--allow-non-lab",
+                "--replace-config-save",
+                "--source-root",
+            ])
+            .arg(&root)
+            .arg(format!("--file={module}"))
+            .arg("--sqlcmd")
+            .arg(scratch.join("missing-sql-client")),
+    );
+}
+
+#[test]
 fn file_854_create_selects_the_seed_from_xml_before_import() {
     let scratch = common::temp_dir("file-854-auto");
     let db = scratch.join("ib");

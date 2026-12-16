@@ -251,15 +251,26 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         )?;
         // The 8.5.4 empty schema must already be present before import.
         // Keep the existing 2.20/2.21 creation defaults and named targets.
-        if configured.platform.is_none()
-            && let Some(root) = prepared_edt
-                .as_ref()
-                .map(|stage| stage.stage_root())
-                .or(args.import_dir.as_deref())
+        if let Some(root) = prepared_edt
+            .as_ref()
+            .map(|stage| stage.stage_root())
+            .or(args.import_dir.as_deref())
             && let Some(source) = crate::settings::source_tree_platform(root)?
             && source.value.xml_version() == InfobaseConfigSourceVersion::V2_22
         {
-            configured.platform = Some(source.value);
+            // A tree-derived platform becomes an explicit import argument.
+            // Check higher-priority JSON settings before promoting it.
+            if let Some(path) = args.settings.as_deref()
+                && let Some(xml) = crate::infobase::settings_xml_dialect(&Some(
+                    crate::infobase::read_settings(path)?,
+                ))?
+            {
+                ensure!(
+                    &xml == source.value.xml_version().version_axes().xml_dialect(),
+                    "Configuration.xml declares XML 2.22, but --settings selects XML {xml}"
+                );
+            }
+            configured.platform.get_or_insert(source.value);
         }
         &configured
     } else {
