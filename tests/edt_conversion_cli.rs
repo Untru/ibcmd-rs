@@ -1,3 +1,6 @@
+#[path = "../crates/ibcmd-edt/tests/support/adopted_chart.rs"]
+mod adopted_chart;
+
 use ibcmd_edt::{ReaderLimits, read_project, read_xml_source};
 use serde_json::Value;
 use std::{
@@ -645,6 +648,61 @@ fn catalog_project(project: &Path, runtime: &str) {
         format!("Manifest-Version: 1.0\r\nRuntime-Version: {runtime}\r\n"),
     )
     .unwrap();
+}
+
+#[test]
+fn adopted_chart_manager_with_lf_survives_extension_bootstrap() {
+    let temp = Temp::new("chart-manager");
+    let project = temp.0.join("project");
+    let xml = temp.0.join("xml");
+    let cfe = temp.0.join("chart.cfe");
+    let back = temp.0.join("back");
+    let chart = "ChartsOfCharacteristicTypes/InheritedChart";
+    let input = adopted_chart::adopted_chart_input(
+        "<managerModule>Extended</managerModule>",
+        Some("// Probe\n"),
+    );
+    ibcmd_xml::source_tree::publish_new_with_limits(
+        input.tree(),
+        &project,
+        ReaderLimits::default(),
+    )
+    .unwrap();
+    success(run_profiles(
+        &project,
+        &xml,
+        "edt",
+        "xml",
+        ("edt-2025.2-xml-2.20", "xml-2.20"),
+        &[],
+    ));
+    for (verb, input, output) in [("bootstrap", &xml, &cfe), ("export", &cfe, &back)] {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", verb])
+                .arg(input)
+                .arg(output)
+                .args(["--platform", "8.3.27.2214"])
+                .env("PATH", "")
+                .output()
+                .unwrap(),
+        );
+    }
+    let module = format!("{chart}/Ext/ManagerModule.bsl");
+    assert_eq!(
+        fs::read(xml.join(&module)).unwrap(),
+        b"\xef\xbb\xbf// Probe\n"
+    );
+    assert_eq!(
+        fs::read(back.join(&module)).unwrap(),
+        b"\xef\xbb\xbf// Probe\r\n"
+    );
+    let returned = fs::read_to_string(back.join(format!("{chart}.xml"))).unwrap();
+    assert!(returned.contains("uuid=\"ee000000-0000-4000-8000-000000000101\""));
+    assert!(returned.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+    assert!(returned.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000101</ExtendedConfigurationObject>"));
+    assert!(returned.contains("<xr:Property>ManagerModule</xr:Property>"));
+    assert!(returned.contains("<xr:State>Extended</xr:State>"));
 }
 
 #[test]

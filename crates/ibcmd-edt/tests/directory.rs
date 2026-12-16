@@ -1,3 +1,6 @@
+#[path = "support/adopted_chart.rs"]
+mod adopted_chart;
+use adopted_chart::adopted_chart_input;
 use ibcmd_edt::{
     ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_project_intent,
     edt_to_xml, read_directory_source, read_xml_source, xml_to_edt,
@@ -867,6 +870,138 @@ fn edt_extension_adoption_retains_base_form_and_checked_types() {
     );
 }
 
+fn chart_options() -> ConversionOptions {
+    ConversionOptions {
+        edt_version: "2025.2.3".into(),
+        xml_dialect: "2.20".into(),
+        runtime_version: Some("8.3.27".into()),
+    }
+}
+
+#[test]
+fn edt_extension_adoption_retains_chart_manager_module() {
+    use ibcmd_core::{artifact::ProfileId, diagnostic::ObjectPath};
+    use ibcmd_xml::{MetadataRegistry, XmlReader, decode_source_metadata_envelope};
+
+    const CONTROL: &str = "<managerModule>Extended</managerModule>";
+    const MODULE: &str = "ChartsOfCharacteristicTypes/InheritedChart/Ext/ManagerModule.bsl";
+    let options = chart_options();
+    let profile = ProfileId::parse("xml-2.20").unwrap();
+    for (control, body) in [
+        (CONTROL, Some("// Probe\n")),
+        ("", None),
+        ("", Some("")),
+        (CONTROL, None),
+    ] {
+        let input = adopted_chart_input(control, body);
+        let memory = edt_to_xml(&input, &options).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        let output = temp.path().join("xml");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&options)
+            .unwrap();
+        disk.publish_new(&output).unwrap();
+        let tree = read_xml_source(&output, ReaderLimits::default()).unwrap();
+        assert_adoption_fixture(&tree, &memory.tree);
+
+        let bytes =
+            std::fs::read(output.join("ChartsOfCharacteristicTypes/InheritedChart.xml")).unwrap();
+        let document = XmlReader::from_slice(&bytes).unwrap();
+        let chart = decode_source_metadata_envelope(&document, profile.clone(), ObjectPath::root())
+            .unwrap();
+        assert_eq!(
+            chart.root().identity().uuid().to_string(),
+            "ee000000-0000-4000-8000-000000000101"
+        );
+        // Read back the sparse XML envelope independently of whole-project XML to EDT support.
+        let returned = MetadataRegistry::default()
+            .encode(&chart, &profile)
+            .unwrap();
+        assert_eq!(returned, bytes);
+        let xml = std::str::from_utf8(&returned).unwrap();
+        assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(xml.contains("<Name>InheritedChart</Name>"));
+        assert!(xml.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000101</ExtendedConfigurationObject>"));
+        let extended = usize::from(!control.is_empty() || body.is_some());
+        assert_eq!(xml.matches("<xr:PropertyState>").count(), extended);
+        assert_eq!(
+            xml.matches("<xr:Property>ManagerModule</xr:Property>")
+                .count(),
+            extended
+        );
+        assert_eq!(
+            xml.matches("<xr:State>Extended</xr:State>").count(),
+            extended
+        );
+
+        let module = tree.entries().iter().find(|e| e.path().as_str() == MODULE);
+        let owner = disk
+            .canonical
+            .objects()
+            .iter()
+            .find(|o| o.identity().uuid() == chart.root().identity().uuid())
+            .unwrap();
+        assert_eq!(owner.assets().len(), usize::from(body.is_some()));
+        if let Some(text) = body {
+            let module = module.unwrap();
+            assert_eq!(module.bytes(), format!("\u{feff}{text}").as_bytes());
+            assert_eq!(owner.assets()[0].sha256(), module.digest());
+        } else {
+            assert!(module.is_none());
+        }
+        for error in [
+            xml_to_edt(&tree, &options).err().unwrap(),
+            read_directory_source(&output)
+                .unwrap()
+                .xml_to_edt(&options)
+                .err()
+                .unwrap(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("XML to EDT extension conversion is unsupported"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edt_extension_adoption_rejects_invalid_chart_manager_module() {
+    let options = chart_options();
+    for control in [
+        "<managerModule>Extended</managerModule><managerModule>Extended</managerModule>",
+        "<managerModule>Checked</managerModule>",
+        "<managerModule>Unknown</managerModule>",
+    ] {
+        let input = adopted_chart_input(control, Some("// Probe\n"));
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        let output = temp.path().join("xml");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&options)
+            .and_then(|result| result.publish_new(&output));
+        for error in [
+            edt_to_xml(&input, &options).err().unwrap(),
+            disk.unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid adopted descriptor state for managerModule"),
+                "{error}"
+            );
+        }
+        assert!(!output.exists());
+    }
+}
+
 #[test]
 fn edt_extension_adoption_retains_descriptor_assets() {
     let fixture = extension_adoption_fixture();
@@ -1148,23 +1283,26 @@ fn edt_extension_adoption_retains_descriptor_assets() {
             .contains("unsupported nonempty adopted subsystem command interface")
     );
 
-    let without_rights = SourceTree::new(
-        input
+    for (missing, property) in [
+        ("src/Roles/InheritedRole/Rights.rights", "Rights"),
+        ("src/Enums/ProbeEnum/ManagerModule.bsl", "ManagerModule"),
+    ] {
+        let entries = input
             .tree()
             .entries()
             .iter()
-            .filter(|entry| entry.path().as_str() != "src/Roles/InheritedRole/Rights.rights")
+            .filter(|entry| entry.path().as_str() != missing)
             .cloned()
-            .collect(),
-    )
-    .unwrap();
-    let invalid = Project::from_tree(without_rights).unwrap();
-    let error = edt_to_xml(&invalid, &options()).err().unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("adopted Rights state and sidecar disagree")
-    );
+            .collect();
+        let invalid = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        let error = edt_to_xml(&invalid, &options()).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("adopted {property} state and sidecar disagree")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
