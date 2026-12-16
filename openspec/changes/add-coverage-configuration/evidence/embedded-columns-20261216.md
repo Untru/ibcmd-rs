@@ -34,3 +34,39 @@ by native export, also gave the second hash for the second case.
 Appending an unknown mxl child to columns in either case returned 2,
 retained the original diagnostic and created no CF. The private form
 from #1186 was unavailable. The exact children there remain unknown.
+
+## Complete tree measurements
+
+A repeat on 98ad8c876 (debug binary SHA-256
+476fe6260b8b0fb8420f73d7a796eda79a87c9fd4ccd50cf0ea16233b554e0a0)
+compared all paths and bytes. Four of five files matched the native
+export in each returned tree. Only ConfigDumpInfo.xml differed. Its
+bytes are included below, so fresh exports can have different hashes.
+
+| Column default | Tree | Files | SHA-256 |
+| --- | --- | ---: | --- |
+| Absent | Native | 5 | 26ea095e305a0a808177fc96cd146078c9c2ea195ebb58af9fc4c86911c27eca |
+| Absent | First return | 5 | 1a8a6e68cf34c6599163c043da6b593728b8c269d7098704bb2607941841364e |
+| Absent | Second return | 5 | 4635b287efba57b4b0db72cf498ab3fa66292643815c40b3d2f8a3d43132735d |
+| Present | Native | 5 | db4d9fc174c1494890196e245967820ea3116d7fe7b48a6fc0176066b79f2a01 |
+| Present | First return | 5 | 0ba127a5470e8b4f202200f15d2892881b44f9090a83afd808b3c36dc52d3ce7 |
+| Present | Second return | 5 | 73133af0a3e7b54d111146809e7519d828103c309337dab8611085a45f10ac83 |
+
+Save the following as tree.py and run
+`python tree.py XML RETURNED RETURNED2` for each case on Windows.
+
+```python
+import sys
+from pathlib import Path
+from hashlib import sha256
+def tree(root):
+    paths=sorted(p for p in root.rglob('*') if p.is_file())
+    h=sha256()
+    for p in paths:
+        h.update(p.relative_to(root).as_posix().encode('utf-8')+b'\0')
+        h.update(sha256(p.read_bytes()).digest())
+    print(root.name,len(paths),h.hexdigest())
+
+for arg in sys.argv[1:]:
+    tree(Path(arg))
+```
