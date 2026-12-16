@@ -972,6 +972,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graphical_schema_decoration_shape_matches_native_codes() {
+        // Designer 8.3.27.2342, XML 2.20: only the decoration shape varied.
+        let root = std::env::temp_dir().join(format!("ibcmd-flowchart-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let template = root.join("CommonTemplates/T.xml");
+        let body = template_body_path(&template);
+        fs::create_dir_all(body.parent().unwrap()).unwrap();
+        let seed = include_str!(
+            "../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
+        );
+        for (shape, stored) in [
+            ("None", 0),
+            ("File", 1),
+            ("Folder", 2),
+            ("VerticalBrackets", 9),
+            ("Ellipse", 13),
+        ] {
+            fs::write(&body, seed.replace("Block", shape)).unwrap();
+            let context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
+            let row = graphical_schema_row(&template, &context).unwrap().unwrap();
+            assert_eq!(
+                row.at(&[4, 2, 0, 9]).unwrap(),
+                &Brace::num(stored),
+                "{shape}"
+            );
+            assert_eq!(decoration_shape_name(&stored.to_string()), Some(shape));
+        }
+        assert_eq!(decoration_shape_name("999"), None);
+        fs::write(&body, seed.replace("Block", "UnknownShape")).unwrap();
+        let context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
+        assert!(
+            graphical_schema_row(&template, &context)
+                .unwrap_err()
+                .to_string()
+                .contains("no flowchart code for Shape")
+        );
+    }
+
+    #[test]
     fn graphical_schema_stores_multiline_title_and_layout_specific_colour() {
         let root = std::env::temp_dir().join(format!("ibcmd-flowchart-{}", uuid::Uuid::new_v4()));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
