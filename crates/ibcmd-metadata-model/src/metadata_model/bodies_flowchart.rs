@@ -194,10 +194,13 @@ const TEXT_LOCATIONS: &[(&str, i64)] = &[("FirstSegment", 0), ("Middle", 1)];
 const ARROWS: &[(&str, i64)] = &[("None", 0), ("Filled", 1), ("Blank", 2)];
 const SHAPES: &[(&str, i64)] = &[
     ("None", 0),
+    ("File", 1),
+    ("Folder", 2),
     ("VerticalBrackets", 9),
     ("Document", 10),
     ("Block", 11),
     ("HorizontalBrackets", 12),
+    ("Ellipse", 13),
 ];
 
 /// XML spelling of the shape field in a stored graphical-scheme decoration.
