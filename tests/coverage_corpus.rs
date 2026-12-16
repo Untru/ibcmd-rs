@@ -2322,6 +2322,79 @@ fn empty_85_table_command_bar_matches_native_xml_2_21() {
 }
 
 #[test]
+fn portable_form_shortcuts_match_native_masks_and_host_export() {
+    // One command, one key. The complete raw bodies are from native
+    // 8.5.1.1529 on Windows, independently of the compiler under test.
+    let base = coverage_paths::root().join("coverage/8.5.1.1150/corpus-managed-forms/native");
+    let relative = "CommonForms/CovFormCommandSpace/Ext/Form.xml";
+    let original = fs::read_to_string(base.join(relative)).unwrap();
+    let config = fs::read_to_string(base.join("Configuration.xml")).unwrap();
+    let isolated = config
+        .lines()
+        .filter(|line| !line.contains("<CommonForm>") || line.contains(">CovFormCommandSpace<"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (windows, mac, digest) in [
+        (
+            "Ctrl+S",
+            "Cmd+S",
+            "524bd3453e331504b508c50a2d21e5b507468dc91214e53e29cf06e4bcc043cf",
+        ),
+        (
+            "Alt+S",
+            "Option+S",
+            "1ae6342c4997578ce8bdc361491e49dc7ece9ec4fcc8e802e0f80ffb7483e27c",
+        ),
+    ] {
+        let form = |key: &str| original.replace(">Space</Shortcut>", &format!(">{key}</Shortcut>"));
+        let host = if cfg!(target_os = "macos") {
+            mac
+        } else {
+            windows
+        };
+        for key in [windows, mac] {
+            let temp = TempDirectory::new();
+            let input = temp.0.join("input");
+            fs::create_dir_all(input.join("CommonForms/CovFormCommandSpace/Ext")).unwrap();
+            fs::create_dir_all(input.join("Languages")).unwrap();
+            for path in [
+                "Languages/Русский.xml",
+                "CommonForms/CovFormCommandSpace.xml",
+            ] {
+                fs::copy(base.join(path), input.join(path)).unwrap();
+            }
+            fs::write(input.join("Configuration.xml"), &isolated).unwrap();
+            fs::write(input.join(relative), form(key)).unwrap();
+            let cf = temp.0.join("compiled.cf");
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", "bootstrap", "--base-free", "--platform", "8.5.1.1529"])
+                .arg(&input)
+                .arg(&cf)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{key}: {result:?}");
+            let raw = temp.0.join("raw");
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", "extract"])
+                .arg(&cf)
+                .arg("d0d71251-4f65-5d55-a1d6-7ccca5b7024b.0")
+                .arg(&raw)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{key}: {result:?}");
+            assert_eq!(
+                sha256_hex(&fs::read(raw.join("unpacked.bin")).unwrap()),
+                digest,
+                "{key}"
+            );
+            let exported = cf_export(&cf, &temp.0.join("export"), "2.21").unwrap();
+            assert!(exported.refusal.is_none(), "{:?}", exported.refusal);
+            assert!(exported.files[relative] == form(host).as_bytes(), "{key}");
+        }
+    }
+}
+
+#[test]
 fn form_space_shortcut_matches_both_native_profiles() {
     let temp = TempDirectory::new();
     for (platform, source_version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
@@ -3214,6 +3287,88 @@ fn deep_binding_paths_survive_all_public_storage_profiles() {
         }
     }
     assert_eq!(compared, 49, "all native-proven deep binding form profiles");
+}
+
+#[test]
+fn empty_english_sheets_match_native_xml_and_all_moxel_fields() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_form_body::layout_8_5_1::{Node, parse_node};
+
+    fn sheet(node: &Node) -> Option<&Node> {
+        let Node::List(fields) = node else {
+            return None;
+        };
+        if fields.len() == 68
+            && fields[0].as_leaf() == Some("8")
+            && fields[1].as_leaf() == Some("1")
+            && fields[2].as_leaf() == Some("12")
+        {
+            return Some(node);
+        }
+        fields.iter().find_map(sheet)
+    }
+
+    for (platform, version) in [("8.3.27.2342", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-empty-embedded-sheets");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("compiled.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+            .arg(set.join("native"))
+            .arg(&cf)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{platform}: {result:?}");
+        let exported = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        assert!(exported.refusal.is_none(), "{:?}", exported.refusal);
+        let decode = |bytes: Vec<u8>| {
+            ibcmd_cf::archive::decode_packed_archive(
+                std::io::Cursor::new(bytes),
+                ResourceLimits::default(),
+                StorageProfileId::parse("storage:sheet-test").unwrap(),
+            )
+            .unwrap()
+        };
+        let native = decode(decode_base64(
+            &fs::read(set.join("configuration.cf.b64")).unwrap(),
+        ));
+        let compiled = decode(fs::read(&cf).unwrap());
+        let forms = set.join("native/CommonForms");
+        for suffix in ["Empty", "Merged", "Named"] {
+            let name = format!("CovEnglishSheet{suffix}");
+            let path = format!("CommonForms/{name}/Ext/Form.xml");
+            let xml = fs::read(set.join("native").join(&path)).unwrap();
+            assert!(exported.files[&path] == xml, "{platform}/{name}: XML");
+            let desc = fs::read_to_string(forms.join(format!("{name}.xml"))).unwrap();
+            let id = desc
+                .split("uuid=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let key = format!("{id}.0");
+            let physical = |payload: &[u8]| {
+                let raw = ibcmd_module_blob::inflate_raw(payload).unwrap();
+                let node = parse_node(std::str::from_utf8(&raw).unwrap()).unwrap();
+                sheet(&node)
+                    .unwrap_or_else(|| panic!("{platform}/{name}: missing MOXCEL"))
+                    .clone()
+            };
+            let [expected, actual] = [&native, &compiled].map(|archive| {
+                let entry = archive
+                    .entries()
+                    .iter()
+                    .find(|e| e.name() == key)
+                    .unwrap_or_else(|| panic!("{platform}/{name}: missing {key}"));
+                physical(entry.payload())
+            });
+            assert_eq!(expected, actual, "{platform}/{name}");
+        }
+    }
 }
 
 #[test]
