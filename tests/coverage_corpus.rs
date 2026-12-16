@@ -786,6 +786,149 @@ fn gantt_v17_scale_and_interval_survive_native_template_roundtrip() {
 }
 
 #[test]
+fn accounting_record_set_filter_survives_two_base_free_cycles() {
+    const BUILD: &str = "8.3.27.2342";
+    const FORM: &str = "Documents/CovAccountingRecorder/Forms/RecordForm/Ext/Form.xml";
+    let temp = TempDirectory::new();
+    let tree = temp.0.join("tree");
+    let native = coverage_paths::root()
+        .join("coverage")
+        .join(BUILD)
+        .join("accountingregisters/native");
+    for (name, bytes) in read_tree(&native) {
+        if name.starts_with("AccountingRegisters/") && name != "AccountingRegisters/CovTemplate.xml"
+        {
+            continue;
+        }
+        let mut xml = String::from_utf8(bytes)
+            .unwrap()
+            .split_inclusive('\n')
+            .filter(|line| {
+                !(line.contains("<AccountingRegister>") || line.contains(">AccountingRegister."))
+                    || line.contains("CovTemplate<")
+            })
+            .collect::<String>();
+        if name == "Documents/CovAccountingRecorder.xml" {
+            xml = xml.replace(
+                "<ChildObjects/>",
+                "<ChildObjects><Form>RecordForm</Form></ChildObjects>",
+            );
+        }
+        let dest = tree.join(name);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest, xml).unwrap();
+    }
+    let template = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-export-commands/owned/recursive/Catalogs/CorpusList/Forms");
+    let form = tree.join(FORM);
+    fs::create_dir_all(form.parent().unwrap()).unwrap();
+    fs::write(
+        tree.join("Documents/CovAccountingRecorder/Forms/RecordForm.xml"),
+        fs::read_to_string(template.join("ListForm.xml"))
+            .unwrap()
+            .replace("ListForm", "RecordForm")
+            .replace("2.21", "2.20"),
+    )
+    .unwrap();
+    let header = fs::read_to_string(template.join("ListForm/Ext/Form.xml"))
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .replace("2.21", "2.20")
+        .replace("/>", ">");
+    let source = format!(
+        r#"{header}
+<AutoCommandBar name="FormCommandBar" id="-1"/>
+<ChildItems><InputField name="НаборЗаписейОтбор" id="1">
+<DataPath>НаборЗаписей.Filter</DataPath>
+<ContextMenu name="НаборЗаписейОтборContextMenu" id="2"/>
+<ExtendedTooltip name="НаборЗаписейОтборExtendedTooltip" id="3"/>
+</InputField></ChildItems>
+<Attributes>
+<Attribute name="Object" id="1"><Type><v8:Type>cfg:DocumentObject.CovAccountingRecorder</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute>
+<Attribute name="НаборЗаписей" id="2"><Type><v8:Type>cfg:AccountingRegisterRecordSet.CovTemplate</v8:Type></Type></Attribute>
+<Attribute name="НаборЗаписей2" id="3"><Type><v8:Type>cfg:AccountingRegisterRecordSet.CovTemplate</v8:Type></Type></Attribute>
+</Attributes></Form>"#
+    );
+    fs::write(&form, &source).unwrap();
+    let bootstrap = |input: &Path, cf: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", BUILD])
+            .arg(input)
+            .arg(cf)
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let mut input = tree.clone();
+    for cycle in 1..=2 {
+        let cf = temp.0.join(format!("{cycle}.cf"));
+        let result = bootstrap(&input, &cf);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        // A self-consistent writer and reader could agree on the wrong
+        // member. Check the stored owner id and standard marker separately.
+        let body = temp.0.join(format!("body{cycle}"));
+        let extract = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "extract"])
+            .arg(&cf)
+            .arg("c099c30b-8a08-45b0-be7d-9594366e78a5.0")
+            .arg(&body)
+            .output()
+            .unwrap();
+        assert!(extract.status.success(), "{extract:?}");
+        let record = fs::read_to_string(body.join("unpacked.bin")).unwrap();
+        assert!(
+            record
+                .lines()
+                .collect::<String>()
+                .contains("{2,{2},{-60001}}"),
+            "cycle {cycle}: {record}"
+        );
+        input = temp.0.join(format!("out{cycle}"));
+        let export = cf_export(&cf, &input, "2.20").unwrap();
+        let xml = std::str::from_utf8(&export.files[FORM]).unwrap();
+        let compact = xml.lines().map(str::trim).collect::<String>();
+        for expected in [
+            r#"<InputField name="НаборЗаписейОтбор" id="1"><DataPath>НаборЗаписей.Filter</DataPath>"#,
+            r#"<Attribute name="НаборЗаписей" id="2"><Type><v8:Type>cfg:AccountingRegisterRecordSet.CovTemplate</v8:Type>"#,
+        ] {
+            assert!(compact.contains(expected), "cycle {cycle}: {xml}");
+        }
+    }
+    for (case, xml, reason) in [
+        (
+            "missing",
+            source.replace(".Filter<", ".НаборЗаписейОтбор<"),
+            "cannot resolve member НаборЗаписейОтбор on record set НаборЗаписей",
+        ),
+        (
+            "name",
+            source.replace("НаборЗаписей2", "НаборЗаписей"),
+            "ambiguous",
+        ),
+        (
+            "id",
+            source.replace("id=\"3\"><Type>", "id=\"2\"><Type>"),
+            "ambiguous",
+        ),
+    ] {
+        fs::write(&form, xml).unwrap();
+        let cf = temp.0.join(format!("{case}.cf"));
+        let result = bootstrap(&tree, &cf);
+        let report = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && !cf.exists() && report.contains(reason),
+            "{case}: {report}"
+        );
+    }
+}
+
+#[test]
 fn period_field_public_xml_bootstrap_preserves_complete_form() {
     let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
     for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {

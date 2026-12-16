@@ -26093,7 +26093,16 @@ fn resolve_form_register_record_set_member_data_path(
             if correspondence_only {
                 return None;
             }
-            let name = form_register_record_set_standard_attribute_name(family, marker.trim())?;
+            // The filter belongs to the record set itself, not to a row.
+            // Use the same typed marker as the form's standard properties
+            // before the fallback can substitute the editor's name.
+            let name = form_register_record_set_standard_attribute_name(family, marker.trim())
+                .or_else(|| {
+                    form_object_standard_property_name(
+                        attribute.exact_single_type_reference.as_deref()?,
+                        marker.trim().parse().ok()?,
+                    )
+                })?;
             // A member the register does not declare is written physically
             // (`1/-2` for `Period` of a non-periodical register: ЛИМС КОРП
             // `InformationRegisters/лимсАттестацииПрограммыПоДолжностям/Forms/

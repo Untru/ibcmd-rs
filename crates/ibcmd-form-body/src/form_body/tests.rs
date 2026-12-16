@@ -19857,6 +19857,17 @@ fn shared_member_requires_a_unique_owner_in_a_composite_root() {
 }
 
 #[test]
+fn accounting_record_set_filter_uses_the_owner_and_marker_not_the_editor() {
+    let rows =
+        data_path_typed_form_attribute("2", "Rows", "cfg:AccountingRegisterRecordSet.Ledger");
+    let other =
+        data_path_typed_form_attribute("3", "Rows2", "cfg:AccountingRegisterRecordSet.Other");
+    let field = data_path_input_field("21", "Rows2Filter", "{2,{2},{-60001}}");
+    let xml = data_path_child_items_xml(&[&field], &[other, rows], &BTreeMap::new());
+    assert!(xml.contains("<DataPath>Rows.Filter</DataPath>"), "{xml}");
+}
+
+#[test]
 fn information_record_set_active_uses_the_register_marker() {
     let rows =
         data_path_typed_form_attribute("1", "Rows", "cfg:InformationRegisterRecordSet.Rates");

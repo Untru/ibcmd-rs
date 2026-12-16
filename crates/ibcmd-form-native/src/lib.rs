@@ -5554,7 +5554,7 @@ const DATA_PATH_STANDARD_ATTRIBUTES: &[(&str, &str, &str)] = &[
     ("AccountingRegister", "AccountCr", "-7"),
     ("AccountingRegister", "Account", "-10"),
     ("AccountingRegister", "PeriodAdjustment", "-30"),
-    ("AccountingRegister", "Filter", "-60001"),
+    ("AccountingRegister", ACCOUNTING_RECORD_SET_FILTER, "-60001"),
     ("AccumulationRegister", "Period", "-2"),
     ("AccumulationRegister", "Active", "-5"),
     ("AccumulationRegister", "LineNumber", "-4"),
@@ -5878,6 +5878,16 @@ fn data_path_standard_scope(class: &str, section: Option<&str>) -> String {
             None => "<TabularSection>".to_string(),
         },
     }
+}
+
+/// The direct filter is a standard member even if an explicit field
+/// of the same name would win the ordinary metadata lookup.
+pub const ACCOUNTING_RECORD_SET_FILTER: &str = "Filter";
+
+/// Expected binding of a direct standard attribute, without metadata shadowing.
+pub fn standard_attribute_binding(scope: &str, name: &str, attribute_id: &str) -> Option<String> {
+    let marker = data_path_standard_attribute(scope, name)?;
+    Some(format!("{{2,{{{attribute_id}}},{{{marker}}}}}"))
 }
 
 /// The number a standard attribute stores, or `None` when the measured table
