@@ -376,12 +376,18 @@ fn capture(
         let mut members = Vec::new();
         members.try_reserve_exact(inventory.len())?;
         for (name, physical_id, root) in inventory {
-            let active = Archive::from_active(read_archive(cas_digest(root)?, None, |hashes| {
-                hashes
-                    .iter()
-                    .map(|&hash| Ok((hash, mssql_parts(&mut session, hash, counts["ConfigCAS"])?)))
-                    .collect()
-            })?)?;
+            let active = Archive::from_active(read_archive(
+                cas_digest(root)?,
+                input.version(),
+                |hashes| {
+                    hashes
+                        .iter()
+                        .map(|&hash| {
+                            Ok((hash, mssql_parts(&mut session, hash, counts["ConfigCAS"])?))
+                        })
+                        .collect()
+                },
+            )?)?;
             ensure!(
                 input.version() == Some(active.version),
                 "captured MSSQL extension profile differs from source"

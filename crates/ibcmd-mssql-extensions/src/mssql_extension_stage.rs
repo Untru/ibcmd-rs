@@ -15,25 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use ibcmd_core::storage::{
-    MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES, supports_extension_format_8327_2214,
-};
+use ibcmd_core::storage::{MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec};
 
-/// Storage formats the export reads besides the evidenced ones: 80501, the
-/// 8.5.1 extensions of the БСП 8.5 clone (three extensions), and 80327, the
-/// extensions the 8.3.27.2214 platform creates itself (the platform-made
-/// fixtures of upstream PR 387). Both are now evidenced staging formats;
-/// the exact platform capability and format pairing are checked separately.
-const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
-/// Older standalone CFE inputs, including observed 216 and 217 manifests
-/// with 80317 (#1108, #1109). This list only governs reading containers.
-const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_317, 80_318, 80_319];
-/// Older stored SQL manifests observed during extension dependency scans.
-const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
 const CONFIGINFO_IDENTITY_MARKER: &str = "2";
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
@@ -81,7 +68,7 @@ pub struct ExtensionRegistrySnapshot {
 /// The non-mapping identity fields retained in `configinfo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigInfoIdentity {
-    /// Storage format retained from the active extension's `configinfo`.
+    /// Packed compatibility mode from the extension, independent of the server build.
     pub storage_format: u32,
     pub configuration_id: Uuid,
     /// Decoded bytes of the opaque third field in the `{2,...}` record.
@@ -234,18 +221,15 @@ pub fn generate_configinfo_manifest(
     identity: &ConfigInfoIdentity,
     rows: &[ExtensionStageRow],
 ) -> Result<Vec<u8>, ExtensionStageError> {
-    validate_storage_format(identity.storage_format)?;
     generate_container_configinfo_manifest(identity, rows)
 }
 
-/// Generates a standalone CFE manifest. This does not authorize staging an
-/// 8.5 image into SQL; the SQL entry point retains its narrower format gate.
+/// Generates a standalone CFE manifest with the original compatibility and features.
 #[doc(hidden)]
 pub fn generate_container_configinfo_manifest(
     identity: &ConfigInfoIdentity,
     rows: &[ExtensionStageRow],
 ) -> Result<Vec<u8>, ExtensionStageError> {
-    validate_readable_storage_format(identity.storage_format)?;
     validate_descriptor(&identity.descriptor)?;
     validate_content_rows(rows)?;
     if rows.iter().any(|row| row.logical_name == "configinfo") {
@@ -294,11 +278,9 @@ pub fn generate_source_configinfo_manifest(
     source_content_name: impl Fn(&str) -> bool,
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<Vec<u8>, ExtensionStageError> {
-    if !READABLE_CONFIGINFO_STORAGE_FORMATS_85.contains(&identity.storage_format)
-        || identity.configuration_id.is_nil()
-    {
+    if identity.configuration_id.is_nil() {
         return Err(ExtensionStageError::InvalidConfigInfo(
-            "unclassified Source extension profile or identity".into(),
+            "missing Source extension identity".into(),
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -413,8 +395,7 @@ pub fn validate_configinfo_manifest(
     validate_manifest(bytes, ManifestUse::Stage, &mut || Ok(()))
 }
 
-/// Complete read-only Source manifest admission. The bounded stage and
-/// compatibility entry points retain their existing limits and format gates.
+/// Source manifests use the same header without the bounded stage quotas.
 pub fn validate_source_configinfo_manifest(
     bytes: &[u8],
     check: &mut dyn FnMut() -> Result<(), String>,
@@ -422,15 +403,9 @@ pub fn validate_source_configinfo_manifest(
     validate_manifest(bytes, ManifestUse::Source, check)
 }
 
-/// Read a persisted CAS graph without admitting its format for staging, activation or CFE generation.
-pub fn validate_read_only_sql_configinfo_manifest(
-    bytes: &[u8],
-) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest(bytes, ManifestUse::ReadOnlySql, &mut || Ok(()))
-}
+/// SQL dependency scans validate the same persisted manifest as staging.
+pub use validate_configinfo_manifest as validate_read_only_sql_configinfo_manifest;
 
-/// Validates a standalone CFE's manifest, including evidenced older container
-/// formats. SQL staging and activation retain their existing format gate.
 /// Only a standalone container may omit the empty descriptor field entirely.
 #[doc(hidden)]
 pub fn validate_container_configinfo_manifest(
@@ -442,7 +417,6 @@ pub fn validate_container_configinfo_manifest(
 enum ManifestUse {
     Stage,
     Source,
-    ReadOnlySql,
     Container,
 }
 
@@ -473,7 +447,7 @@ fn validate_manifest(
     let header = split_braced_fields(records[0], check)?;
     if header.len() != 2 || header[0].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
-            "header must be `{0,{216,0,{80321,0}}}`".to_owned(),
+            "configinfo header must contain marker 0 and a header body".to_owned(),
         ));
     }
     let header_body = split_braced_fields(header[1], check)?;
@@ -531,13 +505,6 @@ fn validate_manifest(
     let storage_format = format[0].trim().parse::<u32>().map_err(|_| {
         ExtensionStageError::InvalidConfigInfo("storage format is not an integer".to_owned())
     })?;
-    match usage {
-        ManifestUse::ReadOnlySql
-            if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) => {}
-        ManifestUse::Container
-            if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) => {}
-        _ => validate_readable_storage_format(storage_format)?,
-    }
 
     let identity = split_braced_fields(records[1], check)?;
     let (configuration, descriptor_text) = match identity.as_slice() {
@@ -934,26 +901,6 @@ fn validate_content_rows(rows: &[ExtensionStageRow]) -> Result<(), ExtensionStag
         }
     }
     Ok(())
-}
-
-/// Formats measured on native SQL twins. Exact-build admission is separate.
-fn validate_storage_format(storage_format: u32) -> Result<(), ExtensionStageError> {
-    if supports_extension_format_8327_2214(storage_format) || storage_format == 80_501 {
-        Ok(())
-    } else {
-        Err(ExtensionStageError::InvalidConfigInfo(format!(
-            "unsupported storage format {storage_format}"
-        )))
-    }
-}
-
-/// The formats a stored manifest may be read in: 8.3.27's and 8.5.1's.
-fn validate_readable_storage_format(storage_format: u32) -> Result<(), ExtensionStageError> {
-    if READABLE_CONFIGINFO_STORAGE_FORMATS_85.contains(&storage_format) {
-        Ok(())
-    } else {
-        validate_storage_format(storage_format)
-    }
 }
 
 fn validate_descriptor(descriptor: &[u8]) -> Result<(), ExtensionStageError> {
@@ -1631,7 +1578,7 @@ mod tests {
     fn existing_source_manifest_keeps_complete_identity_without_compatibility_quota() {
         let content_name =
             |key: &str| !["configinfo", "root", "version", "versions"].contains(&key);
-        for format in READABLE_CONFIGINFO_STORAGE_FORMATS_85 {
+        for format in [80_318, 80_327, 80_501] {
             let mut identity = identity();
             identity.storage_format = format;
             identity.descriptor = vec![17; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
@@ -1692,14 +1639,13 @@ mod tests {
     }
 
     #[test]
-    fn configinfo_rejects_wrong_profile_and_digest_width() {
+    fn configinfo_rejects_invalid_compatibility_and_digest_width() {
         let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
         let text = String::from_utf8(plain).unwrap();
-        let wrong_profile = text.replace("80321", "99999");
-        assert!(matches!(
-            validate_configinfo_manifest(wrong_profile.as_bytes()),
-            Err(ExtensionStageError::InvalidConfigInfo(reason)) if reason.contains("unsupported storage format")
-        ));
+        for malformed in ["", "8.3.22", "-1", "4294967296"] {
+            let invalid = text.replace("80321", malformed);
+            assert!(validate_configinfo_manifest(invalid.as_bytes()).is_err());
+        }
         let short_digest = text.replace("5ba93c9db0cff93f52b521d7420e43f6eda2784f", "x");
         // The manifest stores base64, so mutate one digest to a valid but short value.
         let first_digest = encode_base64(&Sha1::digest([1]));
@@ -1749,65 +1695,23 @@ mod tests {
     }
 
     #[test]
-    fn accepts_all_and_only_evidenced_8327_storage_formats() {
-        for format in [80_310, 80_314, 80_321, 80_322, 80_324, 80_327] {
-            let mut identity = identity();
-            identity.storage_format = format;
-            let plain = generate_configinfo_manifest(&identity, &content_rows()).unwrap();
-            assert_eq!(
-                validate_configinfo_manifest(&plain).unwrap().storage_format,
-                format
-            );
-        }
-        let mut identity = identity();
-        identity.storage_format = 80_999;
-        assert!(generate_configinfo_manifest(&identity, &content_rows()).is_err());
-    }
-
-    #[test]
-    fn reads_legacy_container_formats_without_authorizing_sql_staging() {
-        let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
-        let text = String::from_utf8(plain).unwrap();
-        for format in READABLE_LEGACY_CONTAINER_STORAGE_FORMATS {
-            let legacy = text.replace("80321", &format.to_string());
-            let parsed = validate_container_configinfo_manifest(legacy.as_bytes()).unwrap();
-            assert_eq!(parsed.storage_format, format);
-            assert_eq!(
-                parsed.identity.configuration_id,
-                identity().configuration_id
-            );
-            assert_eq!(parsed.entries.len(), 2);
-            assert!(validate_configinfo_manifest(legacy.as_bytes()).is_err());
-            let mut legacy_identity = identity();
-            legacy_identity.storage_format = format;
-            assert!(generate_configinfo_manifest(&legacy_identity, &content_rows()).is_err());
-            assert!(
-                generate_container_configinfo_manifest(&legacy_identity, &content_rows()).is_err()
-            );
-        }
-        // Future formats require evidence even when reading a standalone file.
-        let future = text.replace("80321", "80328");
-        assert!(validate_container_configinfo_manifest(future.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn reads_observed_legacy_sql_manifests_without_authorizing_writes() {
-        let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
-        let text = String::from_utf8(plain).unwrap();
-        for format in [80_313, 80_317, 80_320] {
-            let legacy = text.replace("80321", &format.to_string());
-            let parsed = validate_read_only_sql_configinfo_manifest(legacy.as_bytes()).unwrap();
-            assert_eq!(parsed.storage_format, format);
-            assert_eq!(
-                parsed.identity.configuration_id,
-                identity().configuration_id
-            );
-            assert_eq!(parsed.entries.len(), 2);
-            assert!(validate_configinfo_manifest(legacy.as_bytes()).is_err());
-            assert!(generate_configinfo_manifest(&parsed.identity, &content_rows()).is_err());
-            assert!(
-                generate_container_configinfo_manifest(&parsed.identity, &content_rows()).is_err()
-            );
+    fn compatibility_is_data_across_manifest_routes() {
+        let rows = content_rows();
+        for mode in (80_310..=80_328).chain([80_501]) {
+            let mut id = identity();
+            id.storage_format = mode;
+            let bytes = generate_configinfo_manifest(&id, &rows).unwrap();
+            for manifest in [
+                validate_configinfo_manifest(&bytes),
+                validate_container_configinfo_manifest(&bytes),
+                validate_read_only_sql_configinfo_manifest(&bytes),
+                validate_source_configinfo_manifest(&bytes, &mut || Ok(())),
+            ] {
+                assert_eq!(manifest.unwrap().identity, id);
+            }
+            let source =
+                generate_source_configinfo_manifest(&id, &rows, |_| true, &mut || Ok(())).unwrap();
+            assert_eq!(validate_configinfo_manifest(&source).unwrap().identity, id);
         }
     }
 

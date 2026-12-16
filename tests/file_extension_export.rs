@@ -317,7 +317,7 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
 
     // The ordinary database binding applies to bundles as to named exports,
     // but must not trigger a separate compatibility read of the (empty) main
-    // configuration. A mismatched configured profile fails before publishing.
+    // configuration. The selected platform determines the exported XML dialect.
     let configured_bundle = |destination: &Path, explicit: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
         command
@@ -337,9 +337,15 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
         "[[database]]\nname = \"*db\"\nplatform = \"8.3.27.2214\"\n",
     )
     .unwrap();
-    let wrong_bundle = lab.0.join("wrong-configured-bundle");
-    assert!(!configured_bundle(&wrong_bundle, None).status.success());
-    assert!(!wrong_bundle.exists());
+    let expected_27 = hashes(&fixture_root.join("test_extension/expected"));
+    let bundle_27 = lab.0.join("configured-bundle-27");
+    let run = configured_bundle(&bundle_27, None);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(hashes(&bundle_27.join("Современное")), expected_27);
     let explicit_bundle = lab.0.join("explicit-over-configured-bundle");
     let run = configured_bundle(&explicit_bundle, Some("8.5.1.1529"));
     assert!(
@@ -362,9 +368,13 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
     );
     assert_eq!(hashes(&selected_bundle.join("Современное")), expected);
 
-    let wrong = lab.0.join("wrong");
-    assert!(!named(&wrong, Some("8.3.27.2214")).status.success());
-    assert!(!wrong.exists());
+    // The 8.3.27 named reader still requires single-part rows. This
+    // fixture splits each payload in two, independently of its mode.
+    let multipart = lab.0.join("multipart-named-27");
+    let run = named(&multipart, Some("8.3.27.2214"));
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("multipart"));
+    assert!(!multipart.exists());
     assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
     assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
 }
@@ -388,7 +398,7 @@ fn property_fixture(platform: &str, format: u32) -> Scratch {
     fs::create_dir(&root.0).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/file-infobase")
-        .join(if format == 80327 {
+        .join(if platform == "8.3.27.2214" {
             "empty-xml-8.3.27"
         } else {
             "tiny-source"
@@ -528,7 +538,12 @@ fn property_witnesses() -> [Vec<u8>; 7] {
 fn own_extension_property_update_exact_epochs_and_rows_on_both_file_profiles() {
     use ibcmd_filedb::{Cell, FileDb, Mutation, Row};
     use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
-    for (platform, format) in [("8.3.27.2214", 80327), ("8.5.1.1529", 80501)] {
+    for (platform, format) in [
+        ("8.3.27.2214", 80322),
+        ("8.3.27.2214", 80327),
+        ("8.5.1.1529", 80322),
+        ("8.5.1.1529", 80501),
+    ] {
         let lab = property_fixture(platform, format);
         let file = lab.0.join("1Cv8.1CD");
         let backup = ibcmd_filedb::backup_file(&lab.0);
@@ -644,15 +659,7 @@ fn own_extension_property_update_exact_epochs_and_rows_on_both_file_profiles() {
             ("E", vec!["--scope=data-separation"], platform),
             ("E", vec!["--active=yes", "--active=no"], platform),
             ("E", vec!["--security-profile-name=bad\nprofile"], platform),
-            (
-                "E",
-                vec!["--active=no"],
-                if format == 80327 {
-                    "8.5.1.1529"
-                } else {
-                    "8.3.27.2214"
-                },
-            ),
+            ("E", vec!["--active=no"], "8.3.26"),
         ] {
             assert!(
                 !query(name, &args, profile).status.success(),
@@ -792,7 +799,7 @@ fn own_extension_update_changes_the_tracked_native_file_registry_and_nothing_els
 }
 
 #[test]
-fn own_named_save_retains_active_cfe_graph_without_platform() {
+fn own_named_save_retains_active_cfe_graph_across_platform_selections() {
     use ibcmd_cf::archive::decode_packed_archive;
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
     use ibcmd_dump::mssql_dump::cas::{CasHash, CasManifest};
@@ -811,11 +818,12 @@ fn own_named_save_retains_active_cfe_graph_without_platform() {
         })
         .collect::<BTreeMap<_, _>>();
     drop(db);
-    let save = |name: &str, path: &Path, active: bool| {
+    let save = |name: &str, path: &Path, active: bool, platform: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
         command
             .env("PATH", "")
-            .args(["infobase", "config", "save", "--platform=8.3.27.2214"]);
+            .args(["infobase", "config", "save"])
+            .arg(format!("--platform={platform}"));
         command
             .arg(format!("--db-path={}", lab.0.display()))
             .arg(format!("--extension={name}"));
@@ -841,9 +849,14 @@ fn own_named_save_retains_active_cfe_graph_without_platform() {
                 cas[&item.content_hash.to_hex()].clone(),
             );
         }
-        for active in [false, true] {
-            let path = lab.0.join(format!("{}-{active}.cfe", row.name));
-            let result = save(&row.name, &path, active);
+        for (active, platform) in [
+            (false, "8.3.27.2214"),
+            (true, "8.3.27.2214"),
+            (false, "8.5.1.1529"),
+            (true, "8.5.1.1529"),
+        ] {
+            let path = lab.0.join(format!("{}-{active}-{platform}.cfe", row.name));
+            let result = save(&row.name, &path, active, platform);
             assert!(
                 result.status.success(),
                 "{}",
@@ -865,20 +878,24 @@ fn own_named_save_retains_active_cfe_graph_without_platform() {
             assert_eq!(actual, expected);
             assert_eq!(fs::read(lab.0.join("1Cv8.1CD")).unwrap(), before);
             let published = fs::read(&path).unwrap();
-            assert!(!save(&row.name, &path, active).status.success());
+            assert!(!save(&row.name, &path, active, platform).status.success());
             assert_eq!(fs::read(&path).unwrap(), published);
         }
     }
     let absent = lab.0.join("absent.cfe");
-    assert!(!save("Отсутствует", &absent, true).status.success());
+    assert!(
+        !save("Отсутствует", &absent, true, "8.3.27.2214")
+            .status
+            .success()
+    );
     assert!(!absent.exists());
     assert_eq!(fs::read(lab.0.join("1Cv8.1CD")).unwrap(), before);
 }
 
 #[test]
-fn named_cfe_save_never_substitutes_prepared_or_wrong_profile_image() {
+fn named_cfe_save_refuses_prepared_images_and_unsupported_platforms() {
     for (state, profile) in [
-        ("applied", "8.5.1.1529"),
+        ("applied", "8.3.26"),
         ("staged", "8.3.27.2214"),
         ("mixed", "8.3.27.2214"),
     ] {
@@ -900,7 +917,7 @@ fn named_cfe_save_never_substitutes_prepared_or_wrong_profile_image() {
             assert!(!refused.status.success(), "{state}/{stored}");
             let error = String::from_utf8_lossy(&refused.stderr);
             if state == "applied" {
-                assert!(error.contains("requested source dialect"), "{error}");
+                assert!(error.contains("8.3.26"), "{error}");
             } else {
                 assert!(
                     error.contains("prepared") || error.contains("unfinished"),

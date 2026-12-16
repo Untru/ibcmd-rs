@@ -1316,14 +1316,9 @@ pub fn export_active_extension_rows_to_source(
         .context("active CAS archive has no manifest")?;
     let manifest = CasManifest::decode_source(&packed_manifest)?;
     let identity = manifest.identity();
-    let observed = match identity.storage_format {
-        80_327 => InfobaseConfigSourceVersion::V2_20,
-        80_501 => InfobaseConfigSourceVersion::V2_21,
-        _ => bail!("unclassified active CAS archive profile"),
-    };
     anyhow::ensure!(
-        observed == source_version && !identity.configuration_id.is_nil(),
-        "active CAS archive identity or profile differs"
+        !identity.configuration_id.is_nil(),
+        "active CAS archive has no configuration identity"
     );
     let root = identity.configuration_id.hyphenated().to_string();
     let mut decoder =

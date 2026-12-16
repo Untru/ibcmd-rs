@@ -12,7 +12,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::{CapabilityId, CapabilityState, EffectiveProfile};
-use ibcmd_core::storage::{EXTENSION_FORMATS_8327_1989, supports_extension_format_8327_2214};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -216,38 +215,11 @@ impl MssqlNativePlatformProfile {
         }
     }
 
-    /// XML dialect does not authorize a different CAS storage format.
-    #[doc(hidden)]
-    pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
-        let admitted = match self {
-            Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
-            Self::Platform8_5_1_1529 => false,
-            Self::Platform8_3_27_2342 => format == 80_327,
-            Self::Platform8_3_27_1989 => EXTENSION_FORMATS_8327_1989.contains(&format),
-            Self::Platform8_3_27_2214 => supports_extension_format_8327_2214(format),
-        };
-        if admitted {
-            Ok(())
-        } else {
-            bail!(
-                "extension storage format {format} is not evidenced for {}",
-                self.id()
-            )
-        }
-    }
-
     /// Native publication on 1529 evidences the active CAS image, not our writer.
     pub fn require_extension_preview_supported(self) -> Result<()> {
         match self {
             Self::Platform8_5_1_1529 => self.require_capability("mssql.extension.preview"),
             _ => self.require_extension_write_supported(),
-        }
-    }
-
-    pub fn require_extension_preview_storage_format(self, format: u32) -> Result<()> {
-        match (self, format) {
-            (Self::Platform8_5_1_1529, 80_324 | 80_501) => Ok(()),
-            _ => self.require_extension_storage_format(format),
         }
     }
 
@@ -745,62 +717,14 @@ mod managed_auth_tests {
     use super::*;
 
     #[test]
-    fn exact_2342_admits_only_the_measured_extension_storage() -> Result<()> {
+    fn exact_2342_allows_extension_writes_but_not_main_writes() -> Result<()> {
         let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
         let declaration = profile.effective_profile()?;
         require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
         assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
         assert!(profile.require_main_write_supported().is_err());
         profile.require_extension_write_supported()?;
-        profile.require_extension_storage_format(80_327)?;
-        assert!(profile.require_extension_storage_format(80_324).is_err());
-        assert!(profile.require_extension_storage_format(80_501).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn compatibility_80322_is_supported_for_existing_2214_extensions() {
-        let profile = MssqlNativePlatformProfile::Platform8_3_27_2214;
-        profile
-            .require_extension_preview_storage_format(80_322)
-            .unwrap();
-        profile.require_extension_storage_format(80_322).unwrap();
-        for other in [
-            MssqlNativePlatformProfile::Platform8_3_27_1989,
-            MssqlNativePlatformProfile::Platform8_3_27_2342,
-            MssqlNativePlatformProfile::Platform8_5_1_1150,
-            MssqlNativePlatformProfile::Platform8_5_1_1529,
-        ] {
-            assert!(
-                other
-                    .require_extension_preview_storage_format(80_322)
-                    .is_err()
-            );
-            assert!(other.require_extension_storage_format(80_322).is_err());
-        }
-    }
-
-    #[test]
-    fn review_579_extension_formats_are_bound_to_the_exact_profile() {
-        let v85 = MssqlNativePlatformProfile::Platform8_5_1_1150;
-        let v27 = MssqlNativePlatformProfile::Platform8_3_27_2214;
-        for format in [80_310, 80_314, 80_321, 80_324] {
-            assert!(
-                v85.require_extension_storage_format(format).is_err(),
-                "{format}"
-            );
-            assert!(
-                v27.require_extension_storage_format(format).is_ok(),
-                "{format}"
-            );
-        }
-        assert!(v85.require_extension_storage_format(80_327).is_ok());
-        assert!(v85.require_extension_storage_format(80_501).is_ok());
-        assert!(v27.require_extension_storage_format(80_327).is_ok());
-        assert!(v27.require_extension_storage_format(80_501).is_err());
-        for profile in [v85, v27] {
-            assert!(profile.require_extension_storage_format(80_328).is_err());
-        }
     }
 
     #[test]
@@ -2266,19 +2190,6 @@ esac
         assert!(initial.require_main_write_supported().is_err());
         assert!(initial.require_extension_write_supported().is_err());
         initial.require_extension_preview_supported().unwrap();
-        initial
-            .require_extension_preview_storage_format(80_324)
-            .unwrap();
-        assert!(initial.require_extension_storage_format(80_324).is_err());
-        initial
-            .require_extension_preview_storage_format(80_501)
-            .unwrap();
-        assert!(
-            initial
-                .require_extension_preview_storage_format(80_327)
-                .is_err()
-        );
-        assert!(initial.require_extension_storage_format(80_501).is_err());
         for unknown in ["platform-8.5.1.1151", "platform-8.5"] {
             assert!(<MssqlNativePlatformProfile as ValueEnum>::from_str(unknown, false).is_err());
         }

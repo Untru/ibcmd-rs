@@ -1,5 +1,6 @@
 # Tasks
 
-- [x] 1. Reproduce a rejected 80322 manifest and 8.3.27.2214 profile.
-- [x] 2. Align admission and exercise manifest preservation and negative cases.
-- [x] 3. Check the proposed change using a read-only SQL preview.
+- [x] 1. Reproduce the original refusal for 80322 on 8.3.27.2214.
+- [x] 2. Cover other modes and remove compatibility lists from the extension workflow.
+- [x] 3. Verify malformed input, operation capabilities and platform checks.
+- [x] 4. Run the updated CLI against an existing extension in read-only preview.

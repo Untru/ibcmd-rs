@@ -3,7 +3,9 @@ use crate::{
     dropin::{
         extension_bundle::{ExtensionBundleReport, write_bundle},
         extension_output::{atomic_output_verified, certify_report, verify_tree},
-        extension_save::{ActiveArchive, capture_file_bundle, capture_file_export},
+        extension_save::{
+            ActiveArchive, capture_file_bundle, capture_file_export, extension_xml_version,
+        },
     },
     legacy_version::InfobaseConfigSourceVersion,
     mssql_dump::{
@@ -74,11 +76,7 @@ pub(crate) fn export(
         output,
         || {
             let mut db = open_source(db_path)?;
-            let version = infer_dialect(&mut db, name)?;
-            ensure!(
-                requested.is_none_or(|requested| requested == version),
-                "requested source dialect differs from File extension CAS storage profile"
-            );
+            let version = infer_dialect(&mut db, name, requested)?;
             let capture = match version {
                 InfobaseConfigSourceVersion::V2_20 => {
                     let (image, base) = capture_named_27(&mut db, name, version)?;
@@ -141,7 +139,11 @@ pub(crate) fn export_all(
 
 /// Read only the selected effective manifest under the descriptor used by
 /// the following capture. A legacy prepared image may have no active digest.
-fn infer_dialect(db: &mut FileDb, name: &str) -> Result<InfobaseConfigSourceVersion> {
+fn infer_dialect(
+    db: &mut FileDb,
+    name: &str,
+    requested: Option<InfobaseConfigSourceVersion>,
+) -> Result<InfobaseConfigSourceVersion> {
     let registry = db.extension_registry_inventory_source()?;
     let folded = name.trim_end_matches(' ').to_lowercase();
     let mut candidates = registry
@@ -231,15 +233,7 @@ fn infer_dialect(db: &mut FileDb, name: &str) -> Result<InfobaseConfigSourceVers
         hash.verify_source_bytes(&packed)?;
     }
     let manifest = CasManifest::decode_source(&packed)?;
-    let version = match manifest.identity().storage_format {
-        _ if legacy_file_manifest(&manifest)
-            && (!staged || manifest.identity().storage_format == 80327) =>
-        {
-            InfobaseConfigSourceVersion::V2_20
-        }
-        80501 => InfobaseConfigSourceVersion::V2_21,
-        _ => bail!("unclassified File extension CAS storage profile"),
-    };
+    let version = extension_xml_version(requested, manifest.identity().storage_format)?;
     if version == InfobaseConfigSourceVersion::V2_21 && selected.name != name {
         return Err(MissingExtension(name.into()).into());
     }
@@ -364,29 +358,10 @@ fn capture_named_27(
     Ok((image, base))
 }
 
-// Native 8.3.27 stores the extension's compatibility mode in configinfo.
-// The 8.3.14 variant was measured with a feature-free header (revision 216).
-fn legacy_file_manifest(manifest: &CasManifest) -> bool {
-    let identity = manifest.identity();
-    identity.storage_format == 80327
-        || (identity.storage_format == 80314 && identity.features.is_empty())
-}
-
 fn resolve_file_cas_image(
     root: CasHash,
     rows: Vec<CasStorageRow>,
 ) -> Result<ibcmd_core::storage::StorageImage> {
-    let root_row = rows
-        .iter()
-        .find(|row| row.hash == root)
-        .context("missing file CAS root")?;
-    let manifest = CasManifest::decode(&root_row.packed)?;
-    if !legacy_file_manifest(&manifest) {
-        bail!(
-            "file extension storage format {} is not a measured 8.3.27 file profile",
-            manifest.identity().storage_format
-        );
-    }
     let origin = ibcmd_core::storage::StorageOrigin::new(
         ibcmd_core::artifact::StorageProfileId::parse("storage:file-configcas")?,
         ibcmd_core::storage::StorageProvenance::new(&format!("file:configcas-root:{root}"))?,
@@ -443,14 +418,9 @@ mod tests {
     }
 
     #[test]
-    fn file_cas_refuses_unmeasured_storage_formats() {
-        assert!(image(80327).is_ok());
-        assert!(image(80314).is_ok());
-        for format in [80324, 80501] {
-            assert!(
-                image(format).is_err(),
-                "unmeasured file storage format {format} was accepted"
-            );
+    fn file_cas_resolution_is_independent_of_compatibility() {
+        for mode in [80314, 80318, 80322, 80324, 80327, 80501] {
+            image(mode).unwrap();
         }
     }
 

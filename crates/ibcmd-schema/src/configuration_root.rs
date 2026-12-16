@@ -150,6 +150,7 @@ impl ExtensionRootVersionLayout {
     pub const PAYLOAD_PROPERTIES: usize = 1;
     pub const PAYLOAD_MEMBERS: usize = 2;
     pub const PROPERTIES_TAG: usize = 0;
+    pub const V85_TAG: &'static str = "76";
     pub const HEADER: usize = 1;
     pub const HEADER_SYNONYM: usize = 3;
     pub const HEADER_COMMENT: usize = 4;
@@ -170,7 +171,7 @@ impl ExtensionRootVersionLayout {
     ) -> bool {
         matches!(
             (payload_fields, members, properties_fields, tag),
-            (28, "25", 61, "68") | (29, "26", 77, "76")
+            (28, "25", 61, "68") | (29, "26", 77, Self::V85_TAG)
         )
     }
 }

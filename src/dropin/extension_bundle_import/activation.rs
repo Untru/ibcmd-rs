@@ -198,6 +198,7 @@ pub(super) fn identity_version(archive: &Archive) -> Result<String> {
             .get(&key)
             .context("missing selected extension descriptor")?,
         &key,
+        archive.version == Version::V2_21,
     )
 }
 
@@ -332,10 +333,9 @@ pub(super) fn prepare_member(
     temporary: Option<&Path>,
 ) -> Result<Option<Selected>> {
     let prefix = extension_namespace_prefix(member.physical_id);
-    let staged = Archive::admit(rows)?;
+    let staged = Archive::admit_requested(rows, Some(version))?;
     ensure!(
-        staged.version == version
-            && staged.manifest.identity() == member.active.manifest.identity()
+        staged.manifest.identity() == member.active.manifest.identity()
             && staged.rows.keys().eq(member.active.rows.keys()),
         "prepared extension identity or complete logical census changed"
     );

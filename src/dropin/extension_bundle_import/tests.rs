@@ -43,13 +43,14 @@ pub(super) fn synthetic_plan(version: Version) -> StagePlan {
             &mut || Ok(()),
         )
         .unwrap();
-        let archive = Archive::admit(
+        let archive = Archive::admit_requested(
             rows.into_iter()
                 .map(|row| (row.logical_name, row.binary_data))
                 .chain(std::iter::once((
                     "configinfo".to_owned(),
                     crate::module_blob::deflate_raw(&manifest).unwrap(),
                 ))),
+            Some(version),
         )
         .unwrap();
         let prefix = extension_namespace_prefix([n as u8; 16]);
@@ -253,7 +254,7 @@ fn file_named_cycle(version: Version, original: &[u8]) {
     super::super::extension_save::write_test_cfe(copy_rows(&active.rows).unwrap(), &original_cfe)
         .unwrap();
     let mut source = SourceCfe::open(&original_cfe).unwrap();
-    let archive = source.decode().unwrap();
+    let archive = source.decode_requested(None).unwrap();
     let (no_op, backup) = super::file::stage(
         &db,
         &mut Input::Named {
@@ -275,7 +276,7 @@ fn file_named_cycle(version: Version, original: &[u8]) {
     super::super::extension_save::write_test_cfe(copy_rows(&candidate.rows).unwrap(), &changed_cfe)
         .unwrap();
     let mut source = SourceCfe::open(&changed_cfe).unwrap();
-    let archive = source.decode().unwrap();
+    let archive = source.decode_requested(None).unwrap();
     let retain = unchanged(&db);
     let (plan, backup) = super::file::stage(
         &db,

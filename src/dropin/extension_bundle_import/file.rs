@@ -166,7 +166,7 @@ pub(super) fn apply_existing(
     let mut members = Vec::new();
     members.try_reserve_exact(inventory.len())?;
     for (name, physical_id, root) in inventory {
-        let active = graph(&mut db, &headers, cas_digest(root)?)?;
+        let active = graph(&mut db, &headers, cas_digest(root)?, Some(version))?;
         members.push(Member {
             name,
             physical_id,
@@ -314,8 +314,13 @@ pub(super) fn apply_existing(
     ))
 }
 
-fn graph(db: &mut WriteSession, headers: &[ConfigRow], root: CasHash) -> Result<Archive> {
-    Archive::from_active(read_archive(root, None, |hashes| {
+fn graph(
+    db: &mut WriteSession,
+    headers: &[ConfigRow],
+    root: CasHash,
+    version: Option<Version>,
+) -> Result<Archive> {
+    Archive::from_active(read_archive(root, version, |hashes| {
         let names = hashes
             .iter()
             .map(|hash| hash.to_hex())
@@ -405,7 +410,7 @@ pub(super) fn stage(
         let mut members = Vec::new();
         members.try_reserve_exact(inventory.len())?;
         for (name, physical_id, root) in inventory {
-            let active = graph(&mut db, &headers, cas_digest(root)?)?;
+            let active = graph(&mut db, &headers, cas_digest(root)?, input.version())?;
             ensure!(
                 input.version() == Some(active.version),
                 "captured active extension profile differs from source"

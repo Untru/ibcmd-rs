@@ -1,10 +1,10 @@
-# Preserve compatibility when updating an installed SQL extension
+# Separate extension compatibility from platform support
 
 ## Why
-A supported 8.3.27.2214 server stores existing extensions with compatibility 8.3.22.
-The CAS reader rejects their 80322 manifest before it can compare the proposed edit.
+An 8.3.27 server can store extensions with different compatibility modes. A
+list of mode numbers rejected valid configinfo records on supported builds.
 
 ## What changes
-Use one compatibility rule for the 8.3.27 SQL extension codec and the applicable
-build profiles. Preserve the installed identity, including feature UUIDs.
-Keep the platform floor, schema transition checks and other builds' restrictions.
+Use platform and operation support to select the execution path. Carry the
+extension's compatibility value through reads and writes without a mode list.
+Validate the actual record layout, feature flags, identity and payloads.

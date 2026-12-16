@@ -147,6 +147,20 @@ fn assemble(hash: CasHash, mut physical: Vec<CasPart>) -> Result<Vec<u8>> {
     Ok(packed)
 }
 
+/// A selected platform determines the XML dialect. With no selector, keep
+/// the historical default for 8.3 and 8.5 archives without filtering modes.
+pub(crate) fn extension_xml_version(
+    requested: Option<Version>,
+    compatibility: u32,
+) -> Result<Version> {
+    match requested {
+        Some(Version::V2_22) => bail!("no measured CFE storage for XML 2.22"),
+        Some(version) => Ok(version),
+        None if compatibility >= 80_500 => Ok(Version::V2_21),
+        None => Ok(Version::V2_20),
+    }
+}
+
 pub(super) fn read_archive(
     root: CasHash,
     requested: Option<Version>,
@@ -164,15 +178,7 @@ pub(super) fn read_archive(
         !manifest.identity().configuration_id.is_nil(),
         "active CAS manifest has no configuration identity"
     );
-    let version = match manifest.identity().storage_format {
-        80327 => Version::V2_20,
-        80501 => Version::V2_21,
-        _ => bail!("unclassified active extension CAS storage profile"),
-    };
-    ensure!(
-        requested.is_none_or(|v| v == version),
-        "requested source dialect differs from the active extension CAS storage profile"
-    );
+    let version = extension_xml_version(requested, manifest.identity().storage_format)?;
     let hashes = manifest.referenced_hashes();
     ensure!(
         !hashes.contains(&root),

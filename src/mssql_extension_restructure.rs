@@ -2381,11 +2381,11 @@ fn with_structural_sql_capability<T>(
     next()
 }
 
-/// The configinfo format measured for structural writes on this exact build.
-pub(crate) fn measured_storage_format(profile: MssqlNativePlatformProfile) -> Result<u32> {
+/// Schema writers use the verified server build, independently of extension compatibility.
+fn require_restructure_profile(profile: MssqlNativePlatformProfile) -> Result<()> {
     match profile {
-        MssqlNativePlatformProfile::Platform8_3_27_2214 => Ok(80_327),
-        MssqlNativePlatformProfile::Platform8_5_1_1150 => Ok(80_501),
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+        | MssqlNativePlatformProfile::Platform8_5_1_1150 => Ok(()),
         _ => bail!(
             "extension restructuring is not measured for {}",
             profile.id()
@@ -2403,7 +2403,7 @@ pub(crate) fn prepare(
     active: &StorageImage,
     stage: &ExtensionStagePlan,
 ) -> Result<Option<ExtensionRestructurePlan>> {
-    measured_storage_format(profile)?;
+    require_restructure_profile(profile)?;
     let version = crate::platform::for_native_profile(profile)?.xml_version();
     let proposed = crate::mssql_extension_tree_load::stage_image(active, stage)?;
     let scratch = Scratch::new()?;

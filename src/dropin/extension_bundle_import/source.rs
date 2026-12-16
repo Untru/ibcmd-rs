@@ -230,10 +230,6 @@ impl SourceArchive {
         Ok(())
     }
 
-    pub(super) fn decode(&mut self) -> Result<Archive> {
-        self.decode_requested(None)
-    }
-
     pub(in crate::dropin) fn decode_requested(
         &mut self,
         requested: Option<Version>,

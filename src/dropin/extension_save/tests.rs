@@ -87,7 +87,11 @@ fn archive_fixture(format: u32) -> ActiveArchive {
 
 #[test]
 fn exact_shared_digest_alias_and_source_format_round_trip() {
-    for (format, version) in [(80327, Version::V2_20), (80501, Version::V2_21)] {
+    for (format, version) in [
+        (80322, Version::V2_20),
+        (80327, Version::V2_20),
+        (80501, Version::V2_21),
+    ] {
         let archive = archive_fixture(format);
         assert_eq!(archive.version, version);
         let scratch = crate::test_scratch::TestScratch::new("active-cfe-graph");
@@ -148,17 +152,10 @@ fn graph_refuses_incomplete_aliased_and_corrupt_physical_parts() {
                 Ok(out)
             })
         };
-        assert!(
-            read(
-                Some(if format == 80327 {
-                    Version::V2_21
-                } else {
-                    Version::V2_20
-                }),
-                0
-            )
-            .is_err()
-        );
+        for requested in [Version::V2_20, Version::V2_21] {
+            assert_eq!(read(Some(requested), 0).unwrap().version, requested);
+        }
+        assert!(read(Some(Version::V2_22), 0).is_err());
         for fault in 1..=6 {
             assert!(read(None, fault).is_err(), "fault {fault}");
         }

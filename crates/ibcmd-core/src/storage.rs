@@ -19,14 +19,6 @@ use crate::source_policy::SourceOperationPolicy;
 
 mod owned;
 
-/// ConfigInfo formats shared by the 8.3.27.1989 and .2214 extension writers.
-pub const EXTENSION_FORMATS_8327_1989: [u32; 5] = [80_310, 80_314, 80_321, 80_324, 80_327];
-
-/// The .2214 writer can also retain an installed 8.3.22 manifest.
-pub fn supports_extension_format_8327_2214(format: u32) -> bool {
-    format == 80_322 || EXTENSION_FORMATS_8327_1989.contains(&format)
-}
-
 /// Maximum UTF-8 size of a logical storage-entry name.
 pub const MAX_STORAGE_NAME_BYTES: usize = 1_024;
 /// Maximum UTF-8 size of a logical storage-entry key.

@@ -229,14 +229,6 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             root,
         )
         .with_context(|| format!("failed to fetch active extension {:?}", extension.name))?;
-        let format = manifest.identity().storage_format;
-        if args.dry_run {
-            args.platform_profile
-                .require_extension_preview_storage_format(format)?;
-        } else {
-            args.platform_profile
-                .require_extension_storage_format(format)?;
-        }
         // A bounded selection of module bodies (`--path-prefix`, which
         // `mssql-apply-source-change --extension` always passes) is overlaid
         // on the active rows without comparing anything. Anything else -- or
@@ -325,11 +317,6 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
         })?;
         if schema.is_some() {
             require_restructure_scope(extension.scope)?;
-            require_restructure_formats(
-                args.platform_profile,
-                manifest.identity().storage_format,
-                manifest.identity().storage_format,
-            )?;
         }
         prepared.push(PreparedLoad {
             extension: extension.clone(),
@@ -625,9 +612,6 @@ pub(crate) fn activate_staged_extension_verified(
             MssqlStorageTable::ConfigCas,
             root,
         )?;
-        args.platform_profile
-            .require_extension_storage_format(active_manifest.identity().storage_format)
-            .context("active extension storage does not match the verified profile")?;
         let source_version =
             crate::platform::for_native_profile(args.platform_profile)?.xml_version();
         let schema = extension_transition_fallback(
@@ -651,8 +635,7 @@ pub(crate) fn activate_staged_extension_verified(
         )
         .context("extension schema transition is not publishable; nothing was published")?;
         if schema.is_some() {
-            require_restructure_formats(
-                args.platform_profile,
+            require_preserved_compatibility(
                 active_manifest.identity().storage_format,
                 plan.storage_format(),
             )?;
@@ -723,18 +706,10 @@ pub(crate) fn activate_staged_extension_verified(
     })
 }
 
-/// Legacy body overlays retain their existing format support. New metadata
-/// records need an independently measured writer/storage-format pairing.
-fn require_restructure_formats(
-    profile: crate::mssql_platform_profile::MssqlNativePlatformProfile,
-    active: u32,
-    proposed: u32,
-) -> Result<()> {
-    let expected = crate::mssql_extension_restructure::measured_storage_format(profile)?;
-    if active != expected || proposed != expected {
+fn require_preserved_compatibility(active: u32, proposed: u32) -> Result<()> {
+    if active != proposed {
         bail!(
-            "extension restructuring on {} requires the measured configinfo format {expected}; active={active}, staged={proposed}; no format upgrade was performed and nothing was changed",
-            profile.id()
+            "extension restructuring cannot change compatibility from {active} to {proposed}; nothing was changed"
         );
     }
     Ok(())
@@ -1713,28 +1688,12 @@ mod tests {
     }
 
     #[test]
-    fn structural_formats_are_exact_without_narrowing_legacy_body_overlays() {
-        use crate::mssql_platform_profile::MssqlNativePlatformProfile::{
-            Platform8_3_27_2214 as P27, Platform8_5_1_1150 as P85,
-        };
-        assert!(
-            require_restructure_formats(
-                crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_1989,
-                80_327,
-                80_327,
-            )
-            .is_err()
-        );
-        require_restructure_formats(P27, 80_327, 80_327).unwrap();
-        require_restructure_formats(P85, 80_501, 80_501).unwrap();
-        for legacy in [80_310, 80_314, 80_321, 80_322, 80_324] {
-            assert!(require_restructure_formats(P27, legacy, legacy).is_err());
-            P27.require_extension_storage_format(legacy).unwrap();
+    fn restructuring_preserves_the_installed_mode_independently_of_the_build() {
+        for mode in [80_313, 80_318, 80_322, 80_326, 80_327, 80_501] {
+            require_preserved_compatibility(mode, mode).unwrap();
         }
-        assert!(require_restructure_formats(P85, 80_327, 80_327).is_err());
-        P85.require_extension_storage_format(80_327).unwrap();
-        assert!(require_restructure_formats(P85, 80_501, 80_327).is_err());
-        assert!(require_restructure_formats(P27, 80_327, 80_501).is_err());
+        assert!(require_preserved_compatibility(80_322, 80_327).is_err());
+        assert!(require_preserved_compatibility(80_501, 80_327).is_err());
     }
 
     #[test]

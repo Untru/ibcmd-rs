@@ -1,15 +1,20 @@
 ## ADDED Requirements
 
-### Requirement: Preserve supported extension compatibility
-The system SHALL preserve the compatibility and feature list of a supported
-installed SQL extension during a nonstructural update on 8.3.27.2214.
+### Requirement: Separate compatibility from platform support
+The system SHALL admit supported extension operations on platforms starting
+at 8.3.27 without checking compatibility against a list of modes.
 
-#### Scenario: Existing extension using compatibility 8.3.22
-- **GIVEN** a valid 217 manifest with storage format 80322 and a feature UUID
-- **WHEN** a module edit is prepared
-- **THEN** its regenerated manifest retains 80322 and the same feature list
+#### Scenario: Preserve the installed mode
+- **GIVEN** a valid extension manifest on a supported platform
+- **WHEN** an update is prepared
+- **THEN** its compatibility value and feature list are preserved even for a mode not listed in a platform profile
 
-#### Scenario: Unknown format or invalid feature list
-- **GIVEN** a future compatibility or a header with inconsistent feature counts
-- **WHEN** the extension is validated
-- **THEN** validation fails before any SQL change
+#### Scenario: Invalid input
+- **GIVEN** a nonnumeric compatibility, bad feature count or malformed digest
+- **WHEN** the manifest is validated
+- **THEN** validation fails before publication
+
+#### Scenario: Unsupported platform operation
+- **GIVEN** a platform below the minimum or a profile without write support
+- **WHEN** publication is requested
+- **THEN** the operation is refused for every compatibility value

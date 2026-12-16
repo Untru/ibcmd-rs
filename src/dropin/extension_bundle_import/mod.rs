@@ -12,7 +12,7 @@ mod tests;
 use super::{
     extension_bundle::validate_name,
     extension_output::{certify_report, with_private_payload},
-    extension_save::{ActiveArchive, cas_digest},
+    extension_save::{ActiveArchive, cas_digest, extension_xml_version},
     parse::{Common, ImportAllExtensionsRequest, LoadRequest},
 };
 use crate::{
@@ -65,14 +65,6 @@ pub(super) struct Archive {
 }
 
 impl Archive {
-    fn admit(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self> {
-        Self::admit_requested(entries, None)
-    }
-
-    /// A standalone diagnostic may use a specified XML dialect with an
-    /// older readable container compatibility. This is graph validation,
-    /// not extension staging; active persistence still uses the exact
-    /// manifest-to-dialect mapping in `admit`.
     pub(super) fn admit_requested(
         entries: impl IntoIterator<Item = (String, Vec<u8>)>,
         requested: Option<Version>,
@@ -94,22 +86,7 @@ impl Archive {
         }
         let root = rows.get("configinfo").context("missing CFE configinfo")?;
         let manifest = CasManifest::decode_source(root)?;
-        let version = match requested {
-            Some(version @ Version::V2_20) => {
-                ensure!(
-                    manifest.identity().storage_format != Layout::SOURCE_851529_FORMAT,
-                    "CFE compatibility exceeds the requested XML profile"
-                );
-                version
-            }
-            Some(version @ Version::V2_21) => version,
-            Some(Version::V2_22) => anyhow::bail!("no measured CFE storage for XML 2.22"),
-            None => match manifest.identity().storage_format {
-                Layout::SOURCE_8327_FORMAT => Version::V2_20,
-                Layout::SOURCE_851529_FORMAT => Version::V2_21,
-                _ => anyhow::bail!("unclassified CFE storage profile"),
-            },
-        };
+        let version = extension_xml_version(requested, manifest.identity().storage_format)?;
         ensure!(
             !manifest.identity().configuration_id.is_nil(),
             "nil CFE configuration identity"
@@ -151,12 +128,7 @@ impl Archive {
     }
 
     fn from_active(active: ActiveArchive) -> Result<Self> {
-        let archive = Self::admit(active.rows)?;
-        ensure!(
-            archive.version == active.version,
-            "active archive profile differs"
-        );
-        Ok(archive)
+        Self::admit_requested(active.rows, Some(active.version))
     }
 
     fn render(
@@ -338,11 +310,12 @@ fn overlay(
         &mut || crate::cancel::check().map_err(|error| error.to_string()),
     )?;
     let packed = crate::module_blob::deflate_raw(&manifest)?;
-    let candidate = Archive::admit(
+    let candidate = Archive::admit_requested(
         content
             .into_iter()
             .map(|row| (row.logical_name, row.binary_data))
             .chain(std::iter::once(("configinfo".to_owned(), packed))),
+        Some(active.version),
     )?;
     Ok(Some(candidate))
 }
@@ -480,7 +453,10 @@ impl Input {
                     if expected.is_some() {
                         // Stage the admitted exact candidate graph, whose full
                         // contents were bound to the independently allowed edits.
-                        Ok(Some(Archive::admit(copy_rows(&archive.rows)?)?))
+                        Ok(Some(Archive::admit_requested(
+                            copy_rows(&archive.rows)?,
+                            Some(version),
+                        )?))
                     } else {
                         Ok(None)
                     }
@@ -518,12 +494,11 @@ pub(crate) struct Report {
     backup: Option<PathBuf>,
 }
 
-fn run(common: &Common, mut input: Input) -> Result<Report> {
+fn run(common: &Common, config: ConnectionConfig, mut input: Input) -> Result<Report> {
     ensure!(
         std::env::var_os("IBCMD_RS_ROW_OVERRIDE_DIR").is_none(),
         "extension staging cannot use research row overrides"
     );
-    let config = resolve(common)?;
     let requested = config
         .xml_version_given
         .then(|| config.legacy_source_version())
@@ -589,7 +564,7 @@ fn run(common: &Common, mut input: Input) -> Result<Report> {
 pub(crate) fn import(request: &ImportAllExtensionsRequest) -> Result<Report> {
     let _engine = ibcmd_cancel::engine();
     let input = Input::Bundle(SourceBundle::open(&request.path)?);
-    run(&request.common, input)
+    run(&request.common, resolve(&request.common)?, input)
 }
 
 pub(super) fn run_all(mut request: ImportAllExtensionsRequest) -> i32 {
@@ -617,9 +592,15 @@ pub(crate) fn load(request: &LoadRequest) -> Result<Report> {
         .context("missing extension name")?;
     validate_name(&name)?;
     let mut source = SourceCfe::open(Path::new(&request.path))?;
-    let archive = source.decode()?;
+    let config = resolve(&request.common)?;
+    let requested = config
+        .xml_version_given
+        .then(|| config.legacy_source_version())
+        .transpose()?;
+    let archive = source.decode_requested(requested)?;
     run(
         &request.common,
+        config,
         Input::Named {
             name,
             source,

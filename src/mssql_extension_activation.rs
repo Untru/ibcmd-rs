@@ -301,20 +301,8 @@ pub(crate) fn prepare_extension_activation_for_profile(
             "8.5.1.1150 extension publication is measured only in exclusive mode".into(),
         ));
     }
-    let configinfo = stage
-        .rows()
-        .iter()
-        .find(|r| r.logical_name == "configinfo")
-        .ok_or_else(|| {
-            ExtensionActivationError::InvalidStage("configinfo row is missing".into())
-        })?;
-    let manifest = validate_configinfo_manifest(&inflate_raw_bounded(
-        &configinfo.binary_data,
-        MAX_PACKED_BYTES,
-    )?)
-    .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
     profile
-        .require_extension_storage_format(manifest.storage_format)
+        .require_extension_write_supported()
         .map_err(|e| ExtensionActivationError::UnsupportedPlatform(e.to_string()))?;
     prepare_extension_activation_impl(
         mode,
@@ -445,7 +433,7 @@ fn prepare_extension_activation_impl(
         let packed = by_name.get(&key).ok_or_else(|| {
             ExtensionActivationError::InvalidStage("staged extension root is missing".into())
         })?;
-        let version = crate::mssql_extension_tree_load::stored_root_version(packed, &key)
+        let version = crate::mssql_extension_tree_load::stored_root_version(packed, &key, v85)
             .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
         registry_after =
             crate::mssql_extensions::replace_extension_registry_version(&registry_after, &version)
@@ -1039,6 +1027,63 @@ mod platform85_tests {
         )
     }
 
+    fn native_fixture_27() -> (ExtensionRegistrySnapshot, ExtensionStagePlan, Vec<u8>) {
+        native_fixture_parts(
+            include_str!(
+                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-snapshot.json"
+            ),
+            include_str!(
+                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-before.hex"
+            ),
+            include_str!(
+                "../tests/fixtures/native-evidence/extension-apply-83272214/native-stage.json"
+            ),
+            include_str!(
+                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-applied.hex"
+            ),
+        )
+    }
+
+    #[test]
+    fn activation_uses_platform_capability_instead_of_compatibility() {
+        use crate::mssql_extension_stage::prepare_extension_stage;
+        use MssqlNativePlatformProfile::*;
+
+        let (snapshot, stage, _) = native_fixture_27();
+        let mut rows = stage.rows().to_vec();
+        let configinfo = rows.remove(
+            rows.iter()
+                .position(|r| r.logical_name == "configinfo")
+                .unwrap(),
+        );
+        let plain = inflate_raw_bounded(&configinfo.binary_data, MAX_PACKED_BYTES).unwrap();
+        let mut identity = validate_configinfo_manifest(&plain).unwrap().identity;
+        for mode in [80_313, 80_322, 80_326] {
+            identity.storage_format = mode;
+            let stage =
+                prepare_extension_stage(snapshot.extension_id, &identity, rows.clone()).unwrap();
+            let activate = |profile| {
+                prepare_extension_activation_for_profile(
+                    profile,
+                    ExtensionActivationMode::Exclusive,
+                    snapshot.clone(),
+                    &stage,
+                    ExtensionServiceMarkerSnapshot { present: true },
+                    true,
+                )
+            };
+            for profile in [Platform8_3_27_2214, Platform8_3_27_2342, Platform8_5_1_1150] {
+                assert_eq!(activate(profile).unwrap().storage_format(), mode);
+            }
+            for profile in [Platform8_3_27_1989, Platform8_5_1_1529] {
+                assert!(matches!(
+                    activate(profile),
+                    Err(ExtensionActivationError::UnsupportedPlatform(_))
+                ));
+            }
+        }
+    }
+
     fn native_fixture_parts(
         metadata: &str,
         before: &str,
@@ -1086,20 +1131,7 @@ mod platform85_tests {
 
     #[test]
     fn review_579_recovery_restores_prior_version_and_envelope_on_both_builds() {
-        let native27 = native_fixture_parts(
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-snapshot.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-before.hex"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/native-stage.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-applied.hex"
-            ),
-        );
+        let native27 = native_fixture_27();
         for (profile, (snapshot, stage, _)) in [
             (
                 MssqlNativePlatformProfile::Platform8_5_1_1150,
@@ -1158,20 +1190,7 @@ mod platform85_tests {
 
     #[test]
     fn native_83272214_storage_and_version_transition_are_exact() {
-        let (snapshot, stage, expected) = native_fixture_parts(
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-snapshot.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-before.hex"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/native-stage.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-applied.hex"
-            ),
-        );
+        let (snapshot, stage, expected) = native_fixture_27();
         let plan = prepare_extension_activation_for_profile(
             MssqlNativePlatformProfile::Platform8_3_27_2214,
             ExtensionActivationMode::Exclusive,

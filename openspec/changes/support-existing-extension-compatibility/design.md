@@ -1,8 +1,10 @@
 # Design
 
-The platform build and the compatibility value in configinfo have separate roles.
-The native SQL profile identifies the registry and publication procedure. The
-manifest carries compatibility and selects header 216 or 217 via its features.
-Reuse the existing codec and its root, descriptor, row and digest checks.
-Do not rewrite a compatibility value to the current server version. Accepting
-arbitrary integers would also authorize unknown future layouts.
+The server build determines the platform protocol and available operations.
+The minimum platform stays at 8.3.27. The number inside configinfo describes
+the extension. It must round-trip even when absent from the platform profiles.
+A numeric mode cannot establish support for a new header or platform build.
+
+The 216/217 codecs already preserve the number independently of the feature
+list. Reuse them and keep the check against silent compatibility changes
+during restructuring. Use explicit XML profiles when available.

@@ -1568,9 +1568,13 @@ pub(crate) fn patch_verified_root_scalar(
     crate::module_blob::deflate_raw(text.as_bytes())
 }
 
-pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
-    let (text, span) = root_version_range(packed, key)?;
-    crate::mssql_dump::parse_1c_quoted_string(&text[span])
+pub(crate) fn stored_root_version(packed: &[u8], key: &str, v85: bool) -> Result<String> {
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
+    let (text, properties) = root_properties_ranges(packed, key)?;
+    if !v85 && &text[properties[L::PROPERTIES_TAG].clone()] == L::V85_TAG {
+        bail!("8.5 extension root layout cannot be published on 8.3.27");
+    }
+    crate::mssql_dump::parse_1c_quoted_string(&text[properties[L::VERSION].clone()])
         .context("extension Version is not a quoted string")
 }
 
