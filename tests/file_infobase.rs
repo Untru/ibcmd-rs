@@ -4783,12 +4783,17 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
         }
         let staged_export = dir.join("staged-export");
         ok(&export(&staged_export));
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&db);
+        let prior_backup = fs::read(&backup).unwrap();
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
         let params = stored.config_rows("PARAMS").unwrap();
         let schema = stored.rows("DBSCHEMA").unwrap();
         let schema_storage = stored.rows("SCHEMASTORAGE").unwrap();
-        let mut staged = stored.config_rows("CONFIGSAVE").unwrap();
-        let mut expected_active = stored.config_rows("CONFIG").unwrap();
+        let pending = stored.config_rows("CONFIGSAVE").unwrap();
+        let active = stored.config_rows("CONFIG").unwrap();
+        let mut staged = pending.clone();
+        let mut expected_active = active.clone();
         let renamed = staged
             .iter()
             .map(|row| row.file_name.to_lowercase())
@@ -4807,11 +4812,22 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
             .filter(|r| !r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
             .collect::<Vec<_>>();
         assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        // The CLI runs in a different process, so a POSIX reader also blocks it.
+        let blocked = apply();
         drop(stored);
-
-        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        assert!(
+            !blocked.status.success(),
+            "{platform}: applied with an active reader"
+        );
+        let diagnostic = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            diagnostic.contains("открыта платформой или другим процессом"),
+            "{platform}: {diagnostic}"
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), prior_backup);
         ok(&apply());
-        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), before);
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
         assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
         let mut actual_active = stored.config_rows("CONFIG").unwrap();
@@ -4859,7 +4875,18 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
             ok(&apply());
         }
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
-        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+
+        // Reopen a separate recovery copy. The pre-apply backup must include
+        // both the previous publication and the pending module change.
+        let restored = dir.join("restored");
+        fs::create_dir(&restored).unwrap();
+        fs::copy(&backup, restored.join("1Cv8.1CD")).unwrap();
+        let mut recovered = ibcmd_filedb::FileDb::open(&restored).unwrap();
+        assert_eq!(recovered.config_rows("CONFIG").unwrap(), active);
+        assert_eq!(recovered.config_rows("CONFIGSAVE").unwrap(), pending);
+        assert_eq!(recovered.rows("APPLYCONTROL").unwrap(), control);
+        assert_eq!(recovered.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
     }
 }
 
