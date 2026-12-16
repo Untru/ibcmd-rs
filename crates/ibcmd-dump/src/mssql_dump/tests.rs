@@ -8468,14 +8468,6 @@ fn writes_template_metadata_xml_to_owner_or_common_template_layout() {
     );
 }
 
-/// End-to-end regression for the `extra` Template.txt defect (`output-
-/// path-collisions-and-module-text-fallback-20260825.md` section 4, real
-/// ERP UH bytes): an owned Template whose body is the brace-tuple
-/// `GraphicalSchema` grammar (not pre-serialized XML) must land at
-/// `Templates/<name>/Ext/Template.xml` with real decoded content -- the
-/// platform's own path and format -- not at `Templates/<name>/Ext/
-/// Template.txt` as raw undecoded text, which is a path the platform never
-/// produces and was every one of that corpus's 64 `extra` files.
 #[test]
 fn decorative_line_group_number_survives_graphical_template_round_trip() {
     use ibcmd_metadata_model::metadata_model::{
@@ -8540,6 +8532,14 @@ fn decorative_line_group_number_survives_graphical_template_round_trip() {
     }
 }
 
+/// End-to-end regression for the `extra` Template.txt defect (`output-
+/// path-collisions-and-module-text-fallback-20260825.md` section 4, real
+/// ERP UH bytes): an owned Template whose body is the brace-tuple
+/// `GraphicalSchema` grammar (not pre-serialized XML) must land at
+/// `Templates/<name>/Ext/Template.xml` with real decoded content -- the
+/// platform's own path and format -- not at `Templates/<name>/Ext/
+/// Template.txt` as raw undecoded text, which is a path the platform never
+/// produces and was every one of that corpus's 64 `extra` files.
 #[test]
 fn writes_graphical_scheme_template_body_to_ext_template_xml() {
     let root = std::env::temp_dir().join(format!(
