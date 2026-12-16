@@ -852,7 +852,7 @@ fn bootstrap(
     let counts = inspect_bootstrap_source_tree(&tree)
         .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
             })?;
@@ -1042,7 +1042,7 @@ fn bootstrap_base_free(
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;

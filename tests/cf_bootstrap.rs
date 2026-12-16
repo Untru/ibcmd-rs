@@ -473,3 +473,44 @@ fn bootstrap_ignores_only_root_index_directory_on_both_routes() {
         );
     }
 }
+
+#[test]
+fn convert_keeps_its_complete_xml_inventory() {
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    copy_tree(&fixture_root(), &source);
+    fs::create_dir(source.join(".ibcmd")).unwrap();
+    fs::write(source.join(".ibcmd/state.xml"), "<state/>").unwrap();
+    let cf = temp.path().join("converted.cf");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("convert")
+        .arg(source)
+        .arg(&cf)
+        .args([
+            "--source-format",
+            "xml",
+            "--target-format",
+            "cf",
+            "--source-profile",
+            "xml-2.20",
+            "--target-profile",
+            "platform-8.3.27.1989",
+        ])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(report["output_published"], false);
+    assert_eq!(
+        report["errors"][0]["code"],
+        "conversion.cf-base-free-compile-failed"
+    );
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("state.xml")
+    );
+    assert!(!cf.exists());
+}
