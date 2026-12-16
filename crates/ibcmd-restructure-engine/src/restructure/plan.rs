@@ -1206,7 +1206,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     {
         Ok(()) => None,
         Err(refusal) => {
-            let [item] = prepared.as_slice() else {
+            let ([], [item]) = (created.as_slice(), prepared.as_slice()) else {
                 return Err(refusal.into());
             };
             Some(
@@ -3051,6 +3051,73 @@ mod adopted_section_tests {
     use crate::restructure::tests_sections::tree;
     use ibcmd_restructure::descriptor::AdoptedObject;
 
+    fn local(old: &ObjectFacts, borrowed: &str) -> ExtensionInputs {
+        ExtensionInputs {
+            registered: 1,
+            isolated_extension: true,
+            adoptions_read: true,
+            adoptions: vec![Adoption {
+                extension: "Local".into(),
+                image: AdoptionImage::Active,
+                local_version: Some([1; 8]),
+                object: AdoptedObject {
+                    row: borrowed.to_owned(),
+                    uuid: borrowed.to_owned(),
+                    name: old.name().into(),
+                    extends: Some(old.uuid().into()),
+                },
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn creating_another_catalog_does_not_bypass_the_adoption_guard() {
+        use crate::restructure::catalog::{ATTRIBUTES, record_positions};
+        use crate::restructure::tests_plan::{CATALOG, VERSION, inputs, options};
+        use crate::restructure::tests_sections::{
+            SECTIONS, attributes_of, collection, fresh, recount, rename, stage,
+        };
+
+        let mut stored = tree();
+        let record = stored.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        let tag = record[0].as_atom().unwrap().parse().unwrap();
+        let (positions, _) = record_positions("Catalog", tag).unwrap();
+        record[positions["Hierarchical"]] = Brace::num(0);
+        let mut section = fresh(&collection(&mut stored, SECTIONS)[2], 1, true);
+        let fields = attributes_of(&mut section);
+        fields.truncate(3);
+        recount(fields);
+        for class in [ATTRIBUTES, SECTIONS] {
+            let entries = collection(&mut stored, class);
+            entries.truncate(2);
+            recount(entries);
+        }
+        let old = ObjectFacts::parse(&stored).unwrap();
+        let mut changed = stored.clone();
+        let sections = collection(&mut changed, SECTIONS);
+        sections.push(section);
+        recount(sections);
+        let mut mixed = inputs(&stage(&stored), &stage(&changed));
+        mixed.extensions = local(&old, VERSION);
+        let mut other = stored.clone();
+        rename(&mut other, old.name(), "AnotherCatalog");
+        let text = String::from_utf8(ibcmd_restructure::brace::serialize_row(&other)).unwrap();
+        let other_id = old.uuid().replace(&CATALOG[..8], "fa112233");
+        let other = parse_row(text.replace(CATALOG, &other_id).as_bytes()).unwrap();
+        mixed.staged.new_files.insert(other_id.clone());
+        mixed.staged.new_descriptors.insert(other_id, stage(&other));
+        assert_eq!(create::find_created(&mixed.staged).unwrap().len(), 1);
+        let error = plan(&mixed, &options()).err().expect("mixed plan");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::restructure::extensions::Refusal>(),
+                Some(crate::restructure::extensions::Refusal::Adopted { .. })
+            ),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn only_a_verified_first_section_can_cross_the_adoption_guard() {
         let ObjectFacts::Catalog(mut catalog) = ObjectFacts::parse(&tree()).unwrap() else {
@@ -3077,23 +3144,7 @@ mod adopted_section_tests {
             uuid: old.uuid(),
             table: "Reference20",
         };
-        let inputs = ExtensionInputs {
-            registered: 1,
-            isolated_extension: true,
-            adoptions_read: true,
-            adoptions: vec![Adoption {
-                extension: "Local".into(),
-                image: AdoptionImage::Active,
-                local_version: Some([1; 8]),
-                object: AdoptedObject {
-                    row: section.uuid.clone(),
-                    uuid: section.uuid.clone(),
-                    name: old.name().into(),
-                    extends: Some(old.uuid().into()),
-                },
-            }],
-            ..Default::default()
-        };
+        let inputs = local(&old, &section.uuid);
         let permits = |inputs: &ExtensionInputs, new: &ObjectFacts| {
             let refusal = check(inputs, std::slice::from_ref(&changed)).unwrap_err();
             isolated_catalog_section(inputs, &old, new, &refusal).is_some()
