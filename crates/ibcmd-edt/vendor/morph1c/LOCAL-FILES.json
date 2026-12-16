@@ -1976,7 +1976,7 @@
     },
     {
       "path": "crates/formats-xml/src/link_by_type.rs",
-      "sha256": "b917dedb6e202e3b35a78056eae82081b2b2a44221669dee1d7dc606dd309d22"
+      "sha256": "f8a91c147c0c8c29497a18bbb47516caab87592131c860d86d343452407cd6dc"
     },
     {
       "path": "crates/formats-xml/src/locus.rs",
