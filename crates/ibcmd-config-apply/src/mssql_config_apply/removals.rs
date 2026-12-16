@@ -156,6 +156,150 @@ fn retained_catalog_module(input: &RemovalInput<'_>, owner: &str, name: &str) ->
         && active == staged)
 }
 
+fn parent_marker_owner(name: &str) -> Option<&str> {
+    let RowName::Body { owner, suffix } = classify_name(name) else {
+        return None;
+    };
+    (crate::apply_check::roles::body_role("Configuration", suffix)?.name == "ParentConfigurations")
+        .then_some(owner)
+}
+
+fn parent_marker_matches(
+    name: &str,
+    group: &str,
+    plain: &[u8],
+    active: super::versions::VersionsRow,
+    staged: super::versions::VersionsRow,
+    catalog: Option<&str>,
+) -> bool {
+    if parent_marker_owner(name) != Some(group) || plain != b"\xef\xbb\xbf{6,0,0,0,1,0}" {
+        return false;
+    }
+    let inventory = |versions: super::versions::VersionsRow| {
+        let count = versions.entries.len();
+        let mut map = versions.entries.into_iter().collect::<BTreeMap<_, _>>();
+        // Native partial save can refresh the service versions even when
+        // root and version are byte-identical. Their presence remains mandatory.
+        (map.len() == count
+            && ["root", "version", "versions"]
+                .iter()
+                .all(|service| map.remove(*service).is_some()))
+        .then_some(map)
+    };
+    let (Some(mut before), Some(mut after)) = (inventory(active), inventory(staged)) else {
+        return false;
+    };
+    if let Some(id) = catalog
+        && (before.remove(id).is_none() || after.remove(id).is_none())
+    {
+        return false;
+    }
+    before.remove(name).is_some() && before == after
+}
+
+/// A full CF replacement can drop the no-supplier marker while retaining
+/// the same configuration. A catalog edit still goes through the normal gate.
+pub(super) fn isolated_parent_marker(
+    input: &RemovalInput<'_>,
+    replaced: &[RowMeta],
+) -> Result<Option<RowMeta>> {
+    use crate::metadata_model::root::export::{
+        configuration_module_group, root_configuration_uuid,
+    };
+    let [name] = input.names else { return Ok(None) };
+    if !input.overlay_rows.is_empty() || parent_marker_owner(name).is_none() {
+        return Ok(None);
+    }
+    let db = quote_ident(input.database)?;
+    let active = replaced
+        .iter()
+        .map(|row| (row.name.as_str(), row))
+        .collect::<BTreeMap<_, _>>();
+    if active.len() != replaced.len() || input.staged.len() != active.len() + 1 {
+        return Ok(None);
+    }
+    let mut catalog = None;
+    for row in input.staged {
+        if row.part != 0 || row.byte_len != row.data_size || row.name.eq_ignore_ascii_case(name) {
+            return Ok(None);
+        }
+        if row.name == "deleted" {
+            continue;
+        }
+        let Some(old) = active.get(row.name.as_str()) else {
+            return Ok(None);
+        };
+        if old.part != 0 || old.byte_len != old.data_size {
+            return Ok(None);
+        }
+        if row.name != "versions"
+            && old.sha256 != row.sha256
+            && (!matches!(classify_name(&row.name), RowName::Descriptor(_))
+                || catalog.replace(row.name.as_str()).is_some())
+        {
+            return Ok(None);
+        }
+    }
+    let read = |key: &str| -> Result<Vec<u8>> {
+        let row = active
+            .get(key)
+            .context("missing retained configuration record")?;
+        super::dynamic_overlay::read_bound_blob(input.client, &db, "Config", row)
+    };
+    let config = root_configuration_uuid(&parse_row(&inflate_row(&read("root")?)?)?)?;
+    let descriptor = parse_row(&inflate_row(&read(&config)?)?)?;
+    let group = configuration_module_group(&descriptor, &config)?;
+    if parent_marker_owner(name) != Some(group.as_str()) {
+        return Ok(None);
+    }
+    if let Some(id) = catalog
+        && crate::metadata_model::export::names::root_kinds(&descriptor).get(id) != Some(&"Catalog")
+    {
+        return Ok(None);
+    }
+    let rows = super::read_row_metas(
+        input.client,
+        &format!(
+            "SELECT {} FROM {db}.dbo.Config WHERE FileName = N'{}'",
+            super::ROW_COLUMNS,
+            super::model::quote_string(name)
+        ),
+    )?;
+    let [marker] = rows.as_slice() else {
+        return Ok(None);
+    };
+    if marker.name != *name || marker.part != 0 || marker.byte_len != marker.data_size {
+        return Ok(None);
+    };
+    let versions = input
+        .staged
+        .iter()
+        .find(|row| row.name == "versions")
+        .context("missing staged versions")?;
+    let after = super::dynamic_overlay::read_bound_blob(input.client, &db, "ConfigSave", versions)?;
+    let body = super::dynamic_overlay::read_bound_blob(input.client, &db, "Config", marker)?;
+    let next = parse_versions(&after)?;
+    if next.entries.len() != active.len()
+        || next
+            .entries
+            .iter()
+            .any(|(key, _)| !active.contains_key(key.as_str()))
+    {
+        return Ok(None);
+    }
+    if !parent_marker_matches(
+        name,
+        &group,
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&body)?,
+        parse_versions(&read("versions")?)?,
+        next,
+        catalog,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(marker.clone()))
+}
+
 fn common_module_class() -> &'static str {
     crate::metadata_model::export::names::root_class_kinds()
         .iter()
