@@ -679,6 +679,7 @@ fn with_extensions(adopted: &[(&str, &str)]) -> crate::restructure::plan::Inputs
             .map(|(extension, name)| Adoption {
                 extension: (*extension).to_owned(),
                 image: "active",
+                local_version: Some([1; 8]),
                 object: AdoptedObject {
                     row: "3014d9c1-cb00-49fb-81b3-e8ced354975f".to_owned(),
                     uuid: "3014d9c1-cb00-49fb-81b3-e8ced354975f".to_owned(),

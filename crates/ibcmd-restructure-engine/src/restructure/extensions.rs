@@ -35,9 +35,8 @@
 //!    when the extension schema is not idle (`SchemaStorage(1)`: a restructure of the extensions was
 //!    interrupted). The message names
 //!    the extensions, and the tables of their own that the extension keeps for the object, because those
-//!    are what a rebuild of the main table would leave out of step. Whether an adopted object without such
-//!    tables is harmless is what case a2 says (the platform left the extensions alone); it is not what S1-I
-//!    accepts: the criterion is that an adopted object is refused.
+//!    are what a rebuild of the main table would leave out of step. Only the planner can admit the
+//!    verified first-section case. The general guard still refuses adopted objects.
 //! 3. **Prove** ([`fingerprint`]): the restructure reads the state of the extensions before its first
 //!    statement and after its last, in its own transaction, and rolls back when a part differs.
 
@@ -59,6 +58,8 @@ pub struct Adoption {
     pub extension: String,
     /// `active` or `staged`.
     pub image: &'static str,
+    /// Registry rowversion for an enabled, infobase-scoped, non-distributed active image.
+    pub local_version: Option<[u8; 8]>,
     pub object: AdoptedObject,
 }
 
@@ -70,6 +71,8 @@ pub struct ExtensionInputs {
     /// The objects they adopt were read (`read_adoptions`); a plan of an infobase with extensions
     /// refuses without it.
     pub adoptions_read: bool,
+    /// A positive check of the live registry and storage, absent in offline plans.
+    pub isolated_extension: bool,
     pub adoptions: Vec<Adoption>,
     /// The tables of the extension schema (`SchemaStorage(1)`) by their `DBSchema` name: `Reference18`
     /// stands for `_Reference18X1`.
@@ -262,6 +265,14 @@ pub fn read_state(
         registered: usize::try_from(table_rows(connection, "_ExtensionsInfo")?).unwrap_or(0),
         ..ExtensionInputs::default()
     };
+    if inputs.registered == 1 && !storage.iter().any(|row| row.schema_id == 1) {
+        inputs.isolated_extension = scalar(
+            connection,
+            "SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WHERE _MasterNode = N'0:00000000000000000000000000000000' \
+             AND NOT EXISTS (SELECT 1 FROM dbo.ConfigCASSave) \
+             AND NOT EXISTS (SELECT 1 FROM sys.tables WHERE name LIKE N'[_]Reference%X1')",
+        )? == 1;
+    }
     if let Some(row) = storage.iter().find(|row| row.schema_id == 1) {
         inputs.tables = schema_tables(&row.current_schema)?;
         if !row.is_idle() {
@@ -413,6 +424,7 @@ mod tests {
         Adoption {
             extension: extension.to_owned(),
             image: "active",
+            local_version: Some([1; 8]),
             object: AdoptedObject {
                 row: uuid.to_owned(),
                 uuid: uuid.to_owned(),
@@ -614,6 +626,7 @@ mod tests {
             .map(|entry| Adoption {
                 extension: text(entry, "extension"),
                 image: "active",
+                local_version: Some([1; 8]),
                 object: AdoptedObject {
                     row: text(&entry["object"], "row"),
                     uuid: text(&entry["object"], "uuid"),
@@ -634,6 +647,7 @@ mod tests {
                 .map(|table| table.as_str().unwrap().to_owned())
                 .collect(),
             schema_busy: None,
+            isolated_extension: false,
         };
         let catalog = |name, uuid, table| ChangedObject {
             kind: "Catalog",

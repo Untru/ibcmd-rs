@@ -32,6 +32,12 @@ pub fn read_adoptions(sql: &SqlExec, database: &str) -> Result<Vec<Adoption>> {
                 adoptions.push(Adoption {
                     extension: extension.name.clone(),
                     image: source.image,
+                    local_version: (extension.active
+                        && extension.scope
+                            == crate::mssql_extensions::MssqlExtensionScope::Infobase
+                        && !extension.used_in_distributed_infobase
+                        && source.image == "active")
+                        .then_some(extension.registry_version),
                     object,
                 });
             }
