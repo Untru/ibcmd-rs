@@ -241,30 +241,69 @@ pub(crate) fn read_write_snapshot(
     })
 }
 
+// The numbers in the two field names are database-local identifiers.
+const SEPARATOR_DIGITS: u32 = 7;
+
+fn numbered_field(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|id| {
+        !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_ok()
+    })
+}
+
+fn separator_size(fields: &[crate::Field]) -> Option<usize> {
+    match fields {
+        [] => Some(0),
+        [flag, value]
+            if numbered_field(&flag.name, "_DATASEPARATIONUSE")
+                && flag.kind == FieldKind::Bool
+                && flag.length == 0
+                && !flag.nullable
+                && numbered_field(&value.name, "_FLD")
+                && value.kind == FieldKind::Numeric
+                && value.length == SEPARATOR_DIGITS
+                && value.nullable
+                && fields
+                    .iter()
+                    .all(|field| !field.case_insensitive && field.precision == 0) =>
+        {
+            Some(flag.size() + value.size())
+        }
+        _ => None,
+    }
+}
+
 struct Layout {
+    payload_end: usize,
     fields: BTreeMap<&'static str, Range<usize>>,
     record_bytes: usize,
 }
 impl Layout {
     fn measured(table: &Table) -> Result<Self> {
-        if table.fields.len() != PROFILE.len()
-            || !table
-                .fields
-                .iter()
-                .zip(PROFILE)
-                .all(|(f, (name, kind, length, ci))| {
-                    f.name == name
-                        && f.kind == kind
-                        && f.length == length
-                        && f.precision == 0
-                        && !f.nullable
-                        && f.case_insensitive == ci
-                })
-        {
-            return Err(Error::Unsupported(format!(
+        let invalid = || {
+            Error::Unsupported(format!(
                 "{}: unsupported extension registry layout",
                 table.name
-            )));
+            ))
+        };
+        let separator = table
+            .fields
+            .get(PROFILE.len()..)
+            .and_then(separator_size)
+            .ok_or_else(invalid)?;
+        if !table
+            .fields
+            .iter()
+            .zip(PROFILE)
+            .all(|(f, (name, kind, length, ci))| {
+                f.name == name
+                    && f.kind == kind
+                    && f.length == length
+                    && f.precision == 0
+                    && !f.nullable
+                    && f.case_insensitive == ci
+            })
+        {
+            return Err(invalid());
         }
         let mut fields = BTreeMap::new();
         let mut offset = 1; // physical record free flag
@@ -279,7 +318,8 @@ impl Layout {
         }
         Ok(Self {
             fields,
-            record_bytes: offset,
+            payload_end: offset,
+            record_bytes: offset + separator,
         })
     }
     fn field<'a>(&self, record: &'a [u8], name: &str) -> Result<&'a [u8]> {
@@ -299,19 +339,42 @@ pub(crate) fn read_registry(
     inventory: bool,
     bounded: bool,
 ) -> Result<Vec<ExtensionRegistryRow>> {
+    read_inventory(pager, tables, inventory, bounded, false)
+}
+
+pub(crate) fn read_source_registry(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    bounded: bool,
+) -> Result<Vec<ExtensionRegistryRow>> {
+    read_inventory(pager, tables, true, bounded, true)
+}
+
+fn read_inventory(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    inventory: bool,
+    bounded: bool,
+    source_only: bool,
+) -> Result<Vec<ExtensionRegistryRow>> {
     // A next-generation registry has different selection/lifetime semantics.
     // Its presence must not silently turn a pending operation into active XML.
     let next = tables
         .get("_EXTENSIONSINFONGS")
         .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFONGS registry".into()))?;
+    let table = tables
+        .get("_EXTENSIONSINFO")
+        .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFO registry".into()))?;
+    if next.fields != table.fields || (!source_only && table.fields.len() != PROFILE.len()) {
+        return Err(Error::Unsupported(
+            "unsupported extension registry layout".into(),
+        ));
+    }
     if !read_table(pager, next, inventory, bounded)?.is_empty() {
         return Err(Error::Unsupported(
             "prepared next-generation extension registry is not supported".into(),
         ));
     }
-    let table = tables
-        .get("_EXTENSIONSINFO")
-        .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFO registry".into()))?;
     read_table(pager, table, inventory, bounded)
 }
 
@@ -402,6 +465,16 @@ fn decode_records_checked(
             Some(1) => continue,
             Some(0) => {}
             _ => return Err(corrupt("invalid extension registry free flag")),
+        }
+        match &record[layout.payload_end..] {
+            [] => {}
+            [0, 1, number @ ..]
+                if crate::record::unpack_decimal(number, SEPARATOR_DIGITS as usize)? == 0 => {}
+            _ => {
+                return Err(Error::Unsupported(
+                    "unsupported extension registry data separation".into(),
+                ));
+            }
         }
         let name = decode_var_string(layout.field(record, "_EXTNAME")?, 255)?;
         if name.is_empty() {
@@ -499,6 +572,17 @@ mod tests {
         let _scratch = crate::test_scratch::TestScratch::adopt(&path);
         fs::write(&path, bytes).unwrap();
         let mut db = crate::FileDb::open(&path).unwrap();
+        let original = db.tables.clone();
+        let fields = demo_registry().fields;
+        db.tables.get_mut("_EXTENSIONSINFO").unwrap().fields = fields.clone();
+        assert!(
+            matches!(db.extension_registry_inventory_source(), Err(Error::Unsupported(message)) if message.contains("layout"))
+        );
+        db.tables.get_mut("_EXTENSIONSINFONGS").unwrap().fields = fields;
+        assert!(
+            matches!(read_registry(&mut db.pager, &db.tables, true, false), Err(Error::Unsupported(message)) if message.contains("layout"))
+        );
+        db.tables = original;
         let mut next = db.tables["_EXTENSIONSINFO"].clone();
         next.name = "_EXTENSIONSINFONGS".into();
         db.tables.insert(next.name.clone(), next);
@@ -528,6 +612,50 @@ mod tests {
             index_page: 3,
         }
     }
+    // Clean descriptor from the restored demo registry, without any database rows.
+    fn demo_registry() -> Table {
+        let mut registry = table();
+        registry.fields.extend([
+            Field {
+                name: "_DATASEPARATIONUSE2858".into(),
+                kind: FieldKind::Bool,
+                length: 0,
+                precision: 0,
+                nullable: false,
+                case_insensitive: false,
+            },
+            Field {
+                name: "_FLD2683".into(),
+                kind: FieldKind::Numeric,
+                length: 7,
+                precision: 0,
+                nullable: true,
+                case_insensitive: false,
+            },
+        ]);
+        registry
+    }
+
+    #[test]
+    fn only_the_measured_separator_pair_is_readable() {
+        let mut registry = demo_registry();
+        let layout = Layout::measured(&registry).unwrap();
+        assert_eq!(layout.payload_end, 578);
+        assert_eq!(layout.record_bytes, 584);
+        let last = registry.fields.last_mut().unwrap();
+        last.name = "_FLD101".into();
+        assert!(Layout::measured(&registry).is_ok());
+        for invalid in ["_FLD", "_FLD0", "_FLD01", "_FLDxyz", "_OTHER101"] {
+            registry.fields.last_mut().unwrap().name = invalid.into();
+            assert!(Layout::measured(&registry).is_err());
+        }
+        let mut registry = demo_registry();
+        registry.fields.last_mut().unwrap().nullable = false;
+        assert!(Layout::measured(&registry).is_err());
+        registry.fields.pop();
+        assert!(Layout::measured(&registry).is_err());
+    }
+
     #[test]
     fn version_precedes_named_fields_and_unknown_profiles_are_refused() {
         let mut table = table();
@@ -586,6 +714,19 @@ mod tests {
                 used_in_distributed_infobase: false,
             }]
         );
+        let extended = Layout::measured(&demo_registry()).unwrap();
+        let mut measured = vec![0; extended.record_bytes];
+        measured.extend_from_slice(&record);
+        measured.extend_from_slice(&[0, 1, 0x10, 0, 0, 0]);
+        assert_eq!(
+            decode_records(&extended, &measured, &blobs).unwrap(),
+            decode_records(&layout, &records, &blobs).unwrap()
+        );
+        for (slot, byte) in [(0, 1), (1, 0), (1, 2), (2, 0), (5, 1)] {
+            let mut bad = measured.clone();
+            bad[extended.record_bytes + extended.payload_end + slot] = byte;
+            assert!(decode_records(&extended, &bad, &blobs).is_err());
+        }
         let refusal = decode_records_checked(&layout, &records, &blobs, false, true, &|| {
             Err(Error::Refused("registry read cancelled".into()))
         });

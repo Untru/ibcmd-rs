@@ -1,0 +1,9 @@
+{
+  "equal": [
+    "CovEmptySheetTemplate",
+    "CovEnglishSheetEmpty",
+    "CovEnglishSheetMerged",
+    "CovEnglishSheetNamed",
+    "configuration"
+  ]
+}

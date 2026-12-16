@@ -324,6 +324,127 @@ pub fn project_form_bound_write_events(
     XmlWriter::to_vec(&expected.with_root(projected?), LexicalPolicy::Preserve).ok()
 }
 
+/// CF load, 8.5.1.1150: the native XML import/export of the nine #966 forms
+/// materializes defaults and orders adjacent input properties. Project only
+/// the source, then compare the entire form, including all command bindings.
+pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
+    let (Ok(source), Ok(back)) = (
+        XmlReader::from_slice(expected),
+        XmlReader::from_slice(actual),
+    ) else {
+        return false;
+    };
+    let root = source.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some(FORM_NS)
+        || attr(root, "version") != Some("2.21")
+        || attr(root, "xml:space").is_some()
+        || elements(root).any(|e| e.name().raw() == "BaseForm")
+    {
+        return false;
+    }
+    let mut projected = project_path(
+        root,
+        back.root(),
+        &["ChildItems", "LabelDecoration", "Title"],
+        &|title, native| {
+            if !title.attributes().is_empty()
+                || native.attributes().len() != 1
+                || attr(native, "formatted") != Some("false")
+            {
+                return None;
+            }
+            Some(native.with_children(title.children().to_vec()))
+        },
+    );
+    if declares(root, "v8", CORE_NS)
+        && declares(root, "xs", "http://www.w3.org/2001/XMLSchema")
+        && let Some(updated) = project_path(
+            projected.as_ref().unwrap_or(root),
+            back.root(),
+            &["Parameters", "Parameter", "Type"],
+            &|ty, _| {
+                if elements(ty).count() != 1 || super::scalar(ty, "v8:Type") != Some("xs:string") {
+                    return None;
+                }
+                let qualifiers = XmlReader::from_slice(
+                    concat!(
+                        "<v8:StringQualifiers>",
+                        "<v8:Length>0</v8:Length>",
+                        "<v8:AllowedLength>Variable</v8:AllowedLength>",
+                        "</v8:StringQualifiers>"
+                    )
+                    .as_bytes(),
+                )
+                .ok()?;
+                let mut children = ty.children().to_vec();
+                children.push(XmlNode::Element(qualifiers.root().clone()));
+                Some(ty.with_children(children))
+            },
+        )
+    {
+        projected = Some(updated);
+    }
+    if let Some(updated) = project_path(
+        projected.as_ref().unwrap_or(root),
+        back.root(),
+        &["ChildItems", "Table", "ChildItems", "InputField"],
+        &|input, _| {
+            let title = unique_element(input, "Title", |_| true)?;
+            let readonly = unique_element(input, "ReadOnly", |_| true)?;
+            if title.name().raw() != "Title" || super::scalar(input, "ReadOnly") != Some("true") {
+                return None;
+            }
+            let mut children = input.children().to_vec();
+            let index = |target| {
+                input
+                    .children()
+                    .iter()
+                    .position(|node| matches!(node, XmlNode::Element(e) if std::ptr::eq(e, target)))
+            };
+            let (a, b) = (index(title)?, index(readonly)?);
+            if a >= b
+                || !children[a + 1..b]
+                    .iter()
+                    .all(|n| matches!(n, XmlNode::Text(t) if t.value().trim().is_empty()))
+            {
+                return None;
+            }
+            children.swap(a, b);
+            Some(input.with_children(children))
+        },
+    ) {
+        projected = Some(updated);
+    }
+    // Reuse the writer's deterministic service IDs. Take only the empty
+    // table tooltip from that projection, never other generated controls.
+    if let Some(services) = super::project_implicit_form_control_services(expected)
+        && let Ok(completed) = XmlReader::from_slice(&services)
+        && let Some(updated) = project_path(
+            projected.as_ref().unwrap_or(root),
+            completed.root(),
+            &["ChildItems", "Table"],
+            &|table, generated| {
+                if elements(table).any(|e| e.name().local() == "ExtendedTooltip") {
+                    return None;
+                }
+                let tip = unique_element(generated, "ExtendedTooltip", |_| true)?;
+                let mut children = table.children().to_vec();
+                let bar = unique_element(table, "AutoCommandBar", |_| true)?;
+                let at = table
+                    .children()
+                    .iter()
+                    .position(|n| matches!(n, XmlNode::Element(e) if std::ptr::eq(e, bar)))?;
+                children.insert(at + 1, XmlNode::Element(tip.clone()));
+                Some(table.with_children(children))
+            },
+        )
+    {
+        projected = Some(updated);
+    }
+    projected.is_some_and(|updated| super::documents_equal(&source.with_root(updated), &back))
+}
+
 /// Project the exact native readback spelling for a known form field. Every
 /// other property and the rest of the document remain subject to comparison.
 pub fn project_form_structural_readback(expected: &[u8], actual: &[u8]) -> Option<Vec<u8>> {
