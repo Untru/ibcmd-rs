@@ -6390,7 +6390,7 @@ fn form_metadata_file_names(rows: &[ConfigRow]) -> BTreeSet<String> {
 }
 
 fn is_direct_code14_form_metadata_text(text: &str, uuid: &str) -> bool {
-    if !matches!(parse_metadata_object_code(text), Some(12 | 14)) {
+    if !matches!(parse_metadata_object_code(text), Some(12 | 14 | 15)) {
         return false;
     }
     let Some(fields) = metadata_object_fields(text) else {
@@ -11305,13 +11305,13 @@ fn is_template_metadata_text(text: &str, uuid: &str) -> bool {
                 && field_is_unsigned_integer(fields.get(1))
                 && !contains_wrapped_metadata_object_code(text, 9, uuid)
         }
-        Some(4) => is_common_template_metadata_fields(&fields, uuid),
+        Some(4 | 5) => is_common_template_metadata_fields(&fields, uuid),
         _ => false,
     }
 }
 
 fn is_common_template_metadata_fields(fields: &[&str], uuid: &str) -> bool {
-    fields.len() == 3
+    ibcmd_schema::metadata_child_storage_facts::common_template_record(fields)
         && metadata_header_field_index(fields, uuid) == Some(1)
         && field_is_unsigned_integer(fields.get(2))
 }
@@ -15207,7 +15207,7 @@ fn template_type_code_from_metadata_text(text: &str, uuid: &str) -> Option<u32> 
     // first made every nested child rescan its owner's full text even though
     // the answer was necessarily `None`.
     let object_code = parse_metadata_object_code(text)?;
-    if !matches!(object_code, 2 | 4) {
+    if !matches!(object_code, 2 | 4 | 5) {
         return None;
     }
     let fields = metadata_object_fields(text)?;
@@ -15215,7 +15215,7 @@ fn template_type_code_from_metadata_text(text: &str, uuid: &str) -> Option<u32> 
         2 if metadata_header_field_index(&fields, uuid) == Some(2) => {
             fields.get(1)?.trim().parse().ok()
         }
-        4 if is_common_template_metadata_fields(&fields, uuid) => {
+        4 | 5 if is_common_template_metadata_fields(&fields, uuid) => {
             fields.get(2)?.trim().parse().ok()
         }
         _ => None,

@@ -27,8 +27,7 @@ use super::{
     parse_exchange_plan_content_extension, parse_form_body_blob, parse_home_page_work_area_blob,
     parse_metadata_type_pattern, parse_non_zero_uuid, parse_role_rights_blob, parse_uuid_field,
     sanitize_source_path_segment, scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields,
-    standard_picture_name, try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy,
-    unpack_module_blob_text, xml_bool,
+    standard_picture_name, unpack_module_blob_text, xml_bool,
 };
 #[cfg(test)]
 use super::{MxlDiagnostic, MxlDiagnosticStage};
@@ -2293,7 +2292,7 @@ pub(crate) fn source_xml_file_bytes(
     let adapter = MssqlLegacyAdapter::from_legacy_selector(source_version);
     let mut normalized =
         normalize_legacy_source_asset_xml_version_bytes(xml.as_ref(), adapter.xml_dialect());
-    if source_version == InfobaseConfigSourceVersion::V2_21 {
+    if source_version != InfobaseConfigSourceVersion::V2_20 {
         normalized = declare_palette_namespace_beside_style(normalized);
     }
     self_close_empty_languages(normalized)
@@ -2339,6 +2338,17 @@ pub(super) fn normalize_legacy_source_asset_xml_version_bytes(
     bytes: &[u8],
     xml_dialect: &ibcmd_core::version::XmlDialect,
 ) -> Vec<u8> {
+    if xml_dialect.as_version().components() == [2, 22] {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return bytes.to_vec();
+        };
+        for source in [r#"version="2.20""#, r#"version="2.21""#] {
+            if text.contains(source) {
+                return text.replacen(source, r#"version="2.22""#, 1).into_bytes();
+            }
+        }
+        return bytes.to_vec();
+    }
     let from = match xml_dialect.to_string().as_str() {
         "2.20" => "version=\"2.21\"",
         "2.21" => "version=\"2.20\"",
@@ -3484,6 +3494,7 @@ fn write_source_asset_inner(
                 context.object_refs,
                 context.moxel_generated_types,
                 context.chart_series_names,
+                context.source_version == InfobaseConfigSourceVersion::V2_22,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3559,13 +3570,15 @@ fn extract_moxel_source_asset_xml(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    explicit_absolute_scale: bool,
     source_path: &Path,
 ) -> Result<String> {
-    try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
+    super::moxel_entry::extract_for_source_layout(
         bytes,
         object_refs,
         generated_types,
         chart_series_names,
+        explicit_absolute_scale,
     )
     .with_context(|| {
         format!(
@@ -3586,6 +3599,7 @@ mod mxl_source_asset_tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
+            false,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();

@@ -27,6 +27,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::brace::{Brace, parse_row, parse_row_strict, serialize_row};
 use crate::brace_list;
+use ibcmd_schema::metadata_child_storage_facts as storage;
 
 // ---------------------------------------------------------------------------
 // The whole text.
@@ -35,15 +36,22 @@ use crate::brace_list;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbSchema {
     tables: Vec<Brace>,
+    generation: Option<u64>,
 }
 
 impl DbSchema {
     pub fn empty() -> Self {
-        Self { tables: Vec::new() }
+        Self {
+            tables: Vec::new(),
+            generation: None,
+        }
     }
 
     pub fn from_tables(tables: Vec<Brace>) -> Self {
-        Self { tables }
+        Self {
+            tables,
+            generation: None,
+        }
     }
 
     /// Parses the text (BOM optional): `{0,{<count>,<table>...}}`.
@@ -61,8 +69,10 @@ impl DbSchema {
 
     fn from_parsed_row(root: &Brace) -> Result<Self> {
         let outer = root.as_list().context("DBSchema is not a list")?;
-        let [zero, body] = outer else {
-            bail!("DBSchema has {} elements, expected 2", outer.len());
+        let (zero, body, generation) = match outer {
+            [zero, body] => (zero, body, None),
+            [zero, body, serial] => (zero, body, Some(unsigned(serial, "schema generation")?)),
+            _ => bail!("DBSchema has {} elements, expected 2 or 3", outer.len()),
         };
         if zero.as_atom() != Some("0") {
             bail!("DBSchema does not start with 0");
@@ -78,8 +88,33 @@ impl DbSchema {
         if count != tables.len() {
             bail!("DBSchema counts {count} tables, holds {}", tables.len());
         }
+        if let Some(serial) = generation {
+            ensure!(serial > 0 || tables.is_empty(), "invalid schema generation");
+            for table in tables {
+                let t = table.as_list().context("missing table")?;
+                ensure!(
+                    t.len() == storage::EXTENDED_TABLE_LENGTH
+                        && t[storage::TABLE_CORE_LENGTH] == brace_list![Brace::num(0)],
+                    "unsupported extended table"
+                );
+                for index in t[storage::TABLE_INDEX_LIST]
+                    .as_list()
+                    .context("missing indexes")?
+                    .iter()
+                    .skip(1)
+                {
+                    let i = index.as_list().context("missing index")?;
+                    ensure!(
+                        i.len() == storage::EXTENDED_INDEX_LENGTH
+                            && i[storage::INDEX_CORE_LENGTH].as_str() == Some(""),
+                        "unsupported extended index"
+                    );
+                }
+            }
+        }
         Ok(Self {
             tables: tables.to_vec(),
+            generation,
         })
     }
 
@@ -106,7 +141,52 @@ impl DbSchema {
     pub fn to_text(&self) -> Vec<u8> {
         let mut body = vec![Brace::atom(self.tables.len())];
         body.extend(self.tables.iter().cloned());
-        serialize_row(&brace_list![Brace::num(0), Brace::List(body)])
+        match self.generation {
+            None => serialize_row(&brace_list![Brace::num(0), Brace::List(body)]),
+            Some(serial) => serialize_row(&brace_list![
+                Brace::num(0),
+                Brace::List(body),
+                Brace::atom(serial)
+            ]),
+        }
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    /// The two traversals of a new file schema visit the old and then
+    /// the published table inventory (54 + 54 or 54 + 57 on 8.5.4).
+    pub fn finish_initial_generation(&mut self, original: usize) -> Result<()> {
+        if let Some(serial) = &mut self.generation {
+            for entry in self.tables.iter_mut().skip(original) {
+                let fields = entry.as_list_mut().context("missing initial table")?;
+                ensure!(
+                    fields.len() == storage::TABLE_CORE_LENGTH
+                        && fields[storage::TABLE_SEPARATOR] == brace_list![Brace::num(0)],
+                    "unmeasured extended table shape"
+                );
+                fields.push(brace_list![Brace::num(0)]);
+                for index in fields[storage::TABLE_INDEX_LIST]
+                    .as_list_mut()
+                    .context("missing indexes")?
+                    .iter_mut()
+                    .skip(1)
+                {
+                    let slots = index.as_list_mut().context("missing index")?;
+                    ensure!(
+                        slots.len() == storage::INDEX_CORE_LENGTH,
+                        "unmeasured extended index shape"
+                    );
+                    slots.push(Brace::str(""));
+                }
+            }
+            *serial = serial
+                .checked_add(original as u64)
+                .and_then(|v| v.checked_add(self.tables.len() as u64))
+                .context("schema generation overflow")?;
+        }
+        Ok(())
     }
 
     pub fn tables(&self) -> &[Brace] {
@@ -407,7 +487,10 @@ impl IndexEntry {
 
     fn parse(node: &Brace) -> Result<Self> {
         let items = node.as_list().context("an index is not a list")?;
-        if items.len() != 9 {
+        if items.len() != storage::INDEX_CORE_LENGTH
+            && !(items.len() == storage::EXTENDED_INDEX_LENGTH
+                && items[storage::INDEX_CORE_LENGTH].as_str() == Some(""))
+        {
             bail!("an index has {} elements, expected 9", items.len());
         }
         let name = items[0].as_str().context("an index has no name")?;
@@ -449,7 +532,9 @@ mod calculation_chart;
 pub use calculation_chart::{calculation_chart_entries, calculation_register_entry};
 pub use ibcmd_schema::calculation_chart as calculation_layout;
 mod characteristic_chart;
-pub use characteristic_chart::{characteristic_chart_entry, characteristic_state_entry};
+pub use characteristic_chart::{
+    account_state_entry, characteristic_chart_entry, characteristic_state_entry,
+};
 pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
 mod document_journal;
 pub use document_journal::document_journal_entry;
@@ -587,6 +672,14 @@ impl<'a> TableView<'a> {
             ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
         };
         let tail = &self.items[metadata_child_storage_facts::TABLE_PROPERTY_COUNT..];
+        let tail = match tail {
+            [zero, extra]
+                if extra == &brace_list![Brace::num(0)] && zero.as_atom() == Some("0") =>
+            {
+                &tail[..1]
+            }
+            _ => tail,
+        };
         let names = match tail {
             [zero] if zero.as_atom() == Some("0") => Vec::new(),
             [one, key, value]
@@ -624,6 +717,17 @@ impl<'a> TableView<'a> {
         let mut ordinal = 0;
         let mut seen_names = std::collections::BTreeSet::new();
         for index in indexes {
+            let declaration = index.as_list().context("index declaration is not a list")?;
+            let declaration = match declaration {
+                [fields @ .., extra]
+                    if fields.len() == storage::INDEX_CORE_LENGTH
+                        && extra.as_str() == Some("")
+                        && self.items.len() == storage::EXTENDED_TABLE_LENGTH =>
+                {
+                    fields
+                }
+                other => other,
+            };
             let [
                 name,
                 unique,
@@ -634,7 +738,7 @@ impl<'a> TableView<'a> {
                 included,
                 generation,
                 deferred,
-            ] = index.as_list().context("index declaration is not a list")?
+            ] = declaration
             else {
                 bail!("unclassified index declaration")
             };

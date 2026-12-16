@@ -207,6 +207,7 @@ pub(super) fn decode(
 pub(super) fn bind_legacy(
     charts: &mut [AccountChart],
     compatibility: u32,
+    file_854_compat_8327: bool,
     identities: &mut BTreeSet<Uuid>,
     seed: Option<super::exchange_plan::Seed>,
     postgres: bool,
@@ -214,13 +215,14 @@ pub(super) fn bind_legacy(
     let legacy = ibcmd_metadata_model::metadata_model::root::export::version_text(compatibility)
         == l::LEGACY_COMPATIBILITY;
     let mut rowversion = None;
+    let mut seen = false;
     for chart in charts {
         chart.legacy = legacy;
         let Some(account) = &chart.predefined else {
             continue;
         };
         ensure!(
-            legacy && rowversion.is_none(),
+            (legacy || file_854_compat_8327) && !seen,
             "unsupported predefined account compatibility or graph"
         );
         let id = super::wire_uuid(&account.id)?;
@@ -228,6 +230,12 @@ pub(super) fn bind_legacy(
             identities.insert(id),
             "predefined account aliases another metadata identity"
         );
+        seen = true;
+        // At compatibility 8.3.27 the file database keeps predefined
+        // accounts in metadata only until the first application session.
+        if !legacy {
+            continue;
+        }
         rowversion = Some(match seed {
             Some(super::exchange_plan::Seed::File(_)) => InitialValue::FileRowVersion,
             Some(super::exchange_plan::Seed::SqlServer(_)) => InitialValue::SqlServerRowVersion,
@@ -249,6 +257,9 @@ impl AccountChart {
         table: &PhysicalTable,
         rowversion: Option<&InitialValue>,
     ) -> Result<Option<InitialTableRows>> {
+        if !self.legacy {
+            return Ok(None);
+        }
         let Some(item) = &self.predefined else {
             return Ok(None);
         };

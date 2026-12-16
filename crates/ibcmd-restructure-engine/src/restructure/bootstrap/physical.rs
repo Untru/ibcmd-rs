@@ -124,6 +124,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub legacy_catalog: bool,
+    pub spreadsheet_help: Vec<String>,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub account_charts: &'a [super::account_charts::AccountChart],
@@ -168,6 +169,7 @@ pub(super) fn build(
         functional_options,
         configuration_uuid,
         legacy_catalog,
+        spreadsheet_help,
         information_registers,
         accumulation_registers,
         account_charts,
@@ -723,6 +725,14 @@ pub(super) fn build(
     for owner in business_task {
         owner.allocate_members(&mut running, &common)?;
     }
+    for chart in account_charts {
+        if schema.generation().is_some() && chart.has_predefined() {
+            running.allocate(
+                &chart.facts.uuid,
+                ibcmd_restructure::schema::account_chart_layout::STATE_KIND,
+            )?;
+        }
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -745,7 +755,9 @@ pub(super) fn build(
     }
     // Account charts also reserve a number after Consts, without a DBNames entry.
     for chart in account_charts {
-        running.reserve();
+        if schema.generation().is_none() || !chart.has_predefined() {
+            running.reserve();
+        }
         chart.append_names(&running.names_after, &mut table_names)?;
     }
     for register in accounting_registers {
@@ -845,6 +857,13 @@ pub(super) fn build(
         &mut table_names,
         &mut external_help,
     )?;
+    if schema.generation().is_some() {
+        table_names.entries.sort_by_key(|entry| {
+            account_charts
+                .iter()
+                .any(|chart| chart.facts.uuid == entry.object)
+        });
+    }
     service.insert(rows::NAMES_TABLES, table_names.render());
     // Validate every definition even when it has no consumer. Reference-only
     // tables deliberately contain no alias graph, so an initial nested alias
@@ -918,6 +937,20 @@ pub(super) fn build(
         };
         if let Some(row) = chart.initial_row(table, legacy_account_rowversion.as_ref())? {
             initial_rows.push(row);
+        }
+        if schema.generation().is_some() && chart.has_predefined() {
+            let number = running
+                .names_after
+                .number_of(
+                    &chart.facts.uuid,
+                    ibcmd_restructure::schema::account_chart_layout::STATE_KIND,
+                )
+                .context("missing account state relation")?;
+            let entry = ibcmd_restructure::schema::account_state_entry(number)?;
+            tables.extend(ibcmd_restructure::schema::physical_tables(
+                &ibcmd_restructure::schema::TableView::new(&entry)?,
+            )?);
+            schema.append_initial(entry)?;
         }
     }
     for register in accounting_registers {
@@ -1492,6 +1525,24 @@ pub(super) fn build(
     // The form role phase follows the owner families, including command
     // groups, before type dependencies and the global key (07dbfe433).
     help.entries.extend(owned_form_help);
+    if schema.generation().is_some() {
+        sections.sort_by_key(|section| {
+            section.class == ibcmd_restructure::schema::account_chart_layout::CLASS
+        });
+        help.entries
+            .extend(spreadsheet_help.into_iter().map(|key| HelpEntry {
+                key,
+                props: vec![(
+                    "26".into(),
+                    Brace::List(vec![Brace::str("N"), Brace::num(0)]),
+                )],
+            }));
+        help.entries.sort_by_key(|entry| {
+            account_charts
+                .iter()
+                .any(|chart| chart.facts.uuid == entry.key)
+        });
+    }
     let index = ordered_type_index(sections)?;
     // Native inserts the declared-use dependency tail after the metadata walk.
     let [global] = <[_; 1]>::try_from(global_help)

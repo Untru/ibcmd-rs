@@ -20,6 +20,7 @@ pub enum NativeVersion {
     V2_19,
     V2_20,
     V2_21,
+    V2_22,
 }
 impl NativeVersion {
     pub const fn as_str(self) -> &'static str {
@@ -29,6 +30,7 @@ impl NativeVersion {
             Self::V2_19 => "2.19",
             Self::V2_20 => "2.20",
             Self::V2_21 => "2.21",
+            Self::V2_22 => "2.22",
         }
     }
 }
@@ -258,6 +260,7 @@ impl ConfigDumpInfo {
             Some("2.19") => NativeVersion::V2_19,
             Some("2.20") => NativeVersion::V2_20,
             Some("2.21") => NativeVersion::V2_21,
+            Some("2.22") => NativeVersion::V2_22,
             _ => return Err(invalid("unsupported ConfigDumpInfo native version")),
         };
         let mut xml = String::from("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n");

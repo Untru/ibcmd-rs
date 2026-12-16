@@ -3,7 +3,8 @@ use super::*;
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
     matches!(parse_metadata_object_code(text), Some(0 | 1 | 4 | 13))
         && (contains_wrapped_metadata_object_code(text, 13, uuid)
-            || contains_wrapped_metadata_object_code(text, 14, uuid))
+            || contains_wrapped_metadata_object_code(text, 14, uuid)
+            || contains_wrapped_metadata_object_code(text, 15, uuid))
 }
 
 pub(super) fn owned_form_uuid_values_matching(

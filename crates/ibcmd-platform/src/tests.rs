@@ -17,8 +17,10 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
             "8.3.27.2342",
             "8.5.1.1150",
             "8.5.1.1529",
+            "8.5.4.2072",
             "8.3.27",
-            "8.5.1"
+            "8.5.1",
+            "8.5.4"
         ]
     );
     for (name, xml, layout, exact, features) in [
@@ -61,6 +63,20 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
         (
             "8.5.1.1529",
             XmlFormat::V2_21,
+            FormLayout::V8_5_1,
+            true,
+            &[("palette-colors", PALETTE)][..],
+        ),
+        (
+            "8.5.4",
+            XmlFormat::V2_22,
+            FormLayout::V8_5_1,
+            false,
+            &[("palette-colors", PALETTE)][..],
+        ),
+        (
+            "8.5.4.2072",
+            XmlFormat::V2_22,
             FormLayout::V8_5_1,
             true,
             &[("palette-colors", PALETTE)][..],
@@ -118,6 +134,7 @@ fn a_dialect_maps_to_the_release_that_writes_it() {
     for (dialect, name, release, packed, layout) in [
         ("2.20", "8.3.27", [8, 3, 27], 80327, FormLayout::V8_3),
         ("2.21", "8.5.1", [8, 5, 1], 80501, FormLayout::V8_5_1),
+        ("2.22", "8.5.4", [8, 5, 4], 80504, FormLayout::V8_5_1),
         ("", "8.5.1", [8, 5, 1], 80501, FormLayout::V8_5_1),
     ] {
         let platform = of_xml_dialect(dialect);
@@ -192,7 +209,7 @@ fn only_the_1529_build_writes_the_importance_of_a_default_button() {
 #[test]
 fn unknown_and_unsupported_versions_are_refused_by_name() {
     let message = |text: &str| format!("{:#}", parse(text).unwrap_err());
-    let known = "releases 8.3.27, 8.5.1; builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529";
+    let known = "releases 8.3.27, 8.5.1, 8.5.4; builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529, 8.5.4.2072";
     for build in ["8.3.24.1819", "8.3.25.1633", "8.3.26.1656"] {
         assert_eq!(
             message(build),
@@ -206,8 +223,8 @@ fn unknown_and_unsupported_versions_are_refused_by_name() {
         format!("unknown platform build 8.3.27.9999: ibcmd-rs knows {known}")
     );
     assert_eq!(
-        message("8.5.4"),
-        format!("unknown platform release 8.5.4: ibcmd-rs knows {known}")
+        message("8.5.5"),
+        format!("unknown platform release 8.5.5: ibcmd-rs knows {known}")
     );
     assert_eq!(
         message("8.5"),

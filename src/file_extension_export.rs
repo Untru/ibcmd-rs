@@ -84,7 +84,7 @@ pub(crate) fn export(
                     let (image, base) = capture_named_27(&mut db, name, version)?;
                     Captured::Legacy(image, base)
                 }
-                InfobaseConfigSourceVersion::V2_21 => {
+                InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22 => {
                     let (archive, base) = capture_file_export(&mut db, name, Some(version))?;
                     Captured::Active(archive, base)
                 }

@@ -341,6 +341,7 @@ fn decode_business_object(
     family: &str,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
     validate_decode_profile(document, &source, &path)?;
+    let optional_catalog_defaults = family == CATALOG && source.as_str() == "xml-2.22";
     let generic = decode_metadata_envelope_with_child_references(
         document,
         source,
@@ -373,7 +374,16 @@ fn decode_business_object(
     } else {
         DOCUMENT_PROPERTIES
     };
-    let property_map = exact_property_map(properties, expected_properties, &uris)?;
+    let property_map = property_map_with_defaults(
+        properties,
+        expected_properties,
+        &uris,
+        if optional_catalog_defaults {
+            &["StandardAttributes"]
+        } else {
+            &[]
+        },
+    )?;
 
     let mut root_parts = copy_object_parts(generic.root());
     project_root_properties(&mut root_parts, family, &property_map, &uris)?;
@@ -457,6 +467,30 @@ pub(super) fn exact_object_sections<'a>(
         properties: properties.ok_or(MetadataDecodeError::Missing("Properties"))?,
         children: children.ok_or(MetadataDecodeError::Missing("ChildObjects"))?,
     })
+}
+
+// XML 2.22 can omit empty standard sections. Validate all present
+// elements with the same namespace and ordering as the full layout.
+pub(super) fn property_map_with_defaults<'a>(
+    properties: &'a XmlElement,
+    expected: &[&'static str],
+    uris: &ResolvedNamespaces,
+    defaults: &[&str],
+) -> Result<BTreeMap<&'static str, &'a XmlElement>, MetadataDecodeError> {
+    if defaults.is_empty() {
+        return exact_property_map(properties, expected, uris);
+    }
+    let names = expected
+        .iter()
+        .copied()
+        .filter(|name| {
+            !defaults.contains(name)
+                || properties.children().iter().any(
+                    |node| matches!(node, XmlNode::Element(child) if child.name().local() == *name),
+                )
+        })
+        .collect::<Vec<_>>();
+    exact_property_map(properties, &names, uris)
 }
 
 pub(super) fn exact_property_map<'a>(
@@ -605,12 +639,14 @@ fn project_root_properties(
     if family == CATALOG {
         // Platform trees emit the family-derived inventory at the platform
         // defaults; the block carries no object data, so nothing is projected.
-        validate_supported_standard_attributes(
-            properties["StandardAttributes"],
-            CATALOG,
-            CATALOG_STANDARD_ATTRIBUTES,
-            uris,
-        )?;
+        if let Some(attributes) = properties.get("StandardAttributes") {
+            validate_supported_standard_attributes(
+                attributes,
+                CATALOG,
+                CATALOG_STANDARD_ATTRIBUTES,
+                uris,
+            )?;
+        }
     } else {
         // No `Document` tree in the evidence corpus carries a populated
         // block, so its inventory and default profile stay unevidenced.
@@ -1271,7 +1307,7 @@ fn rewrite_catalog_palette_namespace(
     target_version: &str,
     path: &ObjectPath,
 ) -> Result<XmlElement, MetadataEncodeError> {
-    let target_has_palette = target_version == "2.21";
+    let target_has_palette = matches!(target_version, "2.21" | "2.22");
     let mut attributes =
         Vec::with_capacity(root.attributes().len() + usize::from(target_has_palette));
     let mut exact_binding = false;

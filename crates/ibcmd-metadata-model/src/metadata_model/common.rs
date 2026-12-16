@@ -310,6 +310,9 @@ fn child_objects<'a>(
 /// layout (the registry's `form_layout()`) and the tree is stored in it
 /// ([`tree_stores_layout_8_5_1`]).
 pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
+    if context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22 {
+        return true;
+    }
     context.platform().form_layout() >= ibcmd_platform::FormLayout::V8_5_1
         && context.source.bound_form_layout().map_or_else(
             || tree_stores_layout_8_5_1(&context.root),

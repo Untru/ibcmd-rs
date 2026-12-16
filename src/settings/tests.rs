@@ -610,6 +610,25 @@ fn the_platform_folder_of_the_executable_names_the_platform() {
 }
 
 #[test]
+fn xml_222_import_selects_the_file_854_profile() {
+    let scratch = Scratch::new("tree854");
+    scratch.write(
+        "Configuration.xml",
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22"><Configuration uuid="66193438-abc5-410b-a1f1-a204102d1a62"><Properties/></Configuration></MetaDataObject>"#,
+    );
+    let (platform, source) = resolved(
+        &Settings::default(),
+        None,
+        None,
+        PlatformHint::Import {
+            source_root: scratch.path(),
+        },
+    );
+    assert_eq!(platform, "8.5.4");
+    assert!(matches!(source, SettingSource::SourceTree { .. }));
+}
+
+#[test]
 fn a_tree_in_an_unsupported_xml_format_is_refused() {
     let scratch = Scratch::new("tree");
     for version in ["2.17", "2.18", "2.19", "2.99"] {

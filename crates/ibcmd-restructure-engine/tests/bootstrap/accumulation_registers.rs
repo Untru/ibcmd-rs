@@ -37,10 +37,7 @@ fn input(profile: BootstrapProfile, mode: Case) -> BootstrapInput {
     .0
 }
 fn public(profile: BootstrapProfile) -> PathBuf {
-    let version = match profile {
-        BootstrapProfile::Platform83 => "8.3.27.2214",
-        BootstrapProfile::Platform85 => "8.5.1.1529",
-    };
+    let version = crate::combined_fixture_build(profile);
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{version}/combined/native"
     ))

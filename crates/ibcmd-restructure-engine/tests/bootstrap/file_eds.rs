@@ -171,6 +171,9 @@ fn multiple_eds_file_owners_preserve_all_native_service_rows() -> anyhow::Result
         let section = match profile {
             BootstrapProfile::Platform83 => "114a3176-e483-4480-8856-321a560e3a21",
             BootstrapProfile::Platform85 => "e21fd8e3-f459-44c9-9fba-daf147554cc4",
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
         };
         let original = input.staged_rows[owner].clone();
         let text = String::from_utf8(inflate_complete_row(&original)?)?;

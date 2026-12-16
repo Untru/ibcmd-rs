@@ -848,7 +848,56 @@ fn compile_descriptor_with_layout(
     } else {
         compile_object(&object, context)?
     };
-    Ok(serialize_row(&tree))
+    Ok(serialize_row(&descriptor_for_dialect(
+        tree,
+        &context.version,
+    )))
+}
+
+mod layout_8_5_4 {
+    //! Descriptor revisions measured on native 8.5.4.2072.
+    //! Only rewrite typed metadata records, never arbitrary numeric tuples.
+    use super::Brace;
+    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+
+    fn header(fields: &[Brace]) -> bool {
+        matches!(fields, [tag, Brace::List(id), Brace::Str(_), Brace::List(_), Brace::Str(_), ..]
+        if fields.len() == layout::HEADER_MEMBERS && *tag == Brace::num(layout::HEADER_REVISION)
+            && matches!(id.as_slice(), [one, zero, uuid] if *one == Brace::num(1) && *zero == Brace::num(0)
+            && uuid.as_atom().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())))
+    }
+
+    pub(super) fn upgrade_descriptor(node: &mut Brace) {
+        let Brace::List(fields) = node else { return };
+        let count = fields.len();
+        if header(fields) {
+            fields[0] = Brace::num(layout::NEW_HEADER_REVISION);
+            fields.extend(layout::HEADER_SUFFIX.map(Brace::num));
+            return;
+        }
+        if let [revision, Brace::List(record), ..] = fields.as_mut_slice()
+            && header(record)
+        {
+            for (members, old, new) in [layout::FORM, layout::TEMPLATE] {
+                if count == members && *revision == Brace::num(old) {
+                    *revision = Brace::num(new);
+                    fields.push(Brace::num(layout::WRAPPER_SUFFIX));
+                    break;
+                }
+            }
+        }
+        for child in fields {
+            upgrade_descriptor(child);
+        }
+    }
+}
+
+/// Rebuild the descriptor in the target writer layout before comparing all fields.
+pub fn descriptor_for_dialect(mut tree: Brace, version: &str) -> Brace {
+    if version == ibcmd_platform::XmlFormat::V2_22.as_str() {
+        layout_8_5_4::upgrade_descriptor(&mut tree);
+    }
+    tree
 }
 
 /// Dispatches one object to its family.

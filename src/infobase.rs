@@ -127,6 +127,8 @@ impl std::error::Error for OutputDirectoryNotEmpty {}
 pub(crate) enum PlatformNeed<'a> {
     /// The research round trip: the XML version given, else 2.20.
     Given,
+    /// Create or stage a CF without inferring the platform from an existing database.
+    Publish,
     /// Explicit or configured export platform, otherwise infer from the
     /// same held extension snapshot (no independent database probe).
     HeldExtensionExport,
@@ -230,6 +232,19 @@ impl ConnectionConfig {
                 self.legacy_adapter.xml_dialect()
             )
         })
+    }
+
+    /// A JSON profile may select an older XML dialect for a newer database.
+    /// The storage restrictions still apply to that physical release.
+    pub(crate) fn targets_file_854(&self) -> Result<bool> {
+        Ok(
+            self.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22
+                || self
+                    .legacy_adapter
+                    .version_axes()
+                    .platform_build()
+                    .is_some_and(|build| build.as_version().components().starts_with(&[8, 5, 4])),
+        )
     }
 }
 
@@ -779,8 +794,8 @@ impl InfobaseConfigLoadArgs {
             settings: self.settings.as_deref(),
             native_config: self.native_config.as_deref(),
             format: None,
-            platform: None,
-            source_version: None,
+            platform: self.platform,
+            source_version: self.source_version,
             db_path: self.db_path.as_deref(),
             dbms: self.dbms.as_deref(),
             db_server: self.db_server.as_deref(),
@@ -789,7 +804,7 @@ impl InfobaseConfigLoadArgs {
             db_pwd: self.db_pwd.as_deref(),
             db_pwd_env: &self.db_pwd_env,
             // A .cf holds the stored rows: no XML format is read.
-            need: PlatformNeed::Given,
+            need: PlatformNeed::Publish,
         }
     }
 }
@@ -1267,6 +1282,27 @@ fn resolve_connection_with_guard(
     // probe reads the database through `dump_args`.
     config.postgres()?;
     settle_platform(&mut config, &request, &mut defaults)?;
+    if matches!(
+        request.need,
+        PlatformNeed::Publish | PlatformNeed::Import { .. }
+    ) {
+        let file_only = if config.xml_version_given {
+            config.targets_file_854()?
+        } else {
+            crate::settings::resolve_platform_with_source(
+                None,
+                defaults.get()?,
+                DatabaseTarget::new(Some(&config.db_server), &config.db_name),
+                PlatformHint::None,
+            )?
+            .value
+            .xml_version()
+                == InfobaseConfigSourceVersion::V2_22
+        };
+        if file_only {
+            bail!("8.5.4 publication requires a file database (--db-path)");
+        }
+    }
     Ok(config)
 }
 
@@ -1320,6 +1356,17 @@ fn resolve_file_infobase(
         postgres_snapshot: None,
         trust_server_certificate: false,
     };
+    if matches!(request.need, PlatformNeed::Publish)
+        && !config.xml_version_given
+        && let Some(platform) = crate::dropin::configured_file_platform(
+            db_path,
+            request.settings,
+            request.native_config,
+        )?
+    {
+        config.legacy_adapter = adapter_for(platform.xml_version())?;
+        config.xml_version_given = true;
+    }
     settle_platform(&mut config, request, defaults)?;
     Ok(config)
 }
@@ -1380,7 +1427,7 @@ fn settle_platform(
 ) -> Result<()> {
     config.postgres_snapshot = None;
     match request.need {
-        PlatformNeed::Given => Ok(()),
+        PlatformNeed::Given | PlatformNeed::Publish => Ok(()),
         PlatformNeed::HeldExtensionExport => {
             settle_held_extension_platform(config, request, defaults)
         }
@@ -1448,7 +1495,15 @@ fn settle_platform(
             crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                // Native 8.5.4 can import the older 2.20 file tree. Keep the
+                // selected writer dialect when compiling its descriptors.
+                let older_file_tree = config.file_infobase.is_some()
+                    && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
+                    && crate::metadata_model::export::tree_version(&source_root).as_deref()
+                        == Some(InfobaseConfigSourceVersion::V2_20.as_str());
+                if !older_file_tree {
+                    crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                }
                 crate::platform::note_export_platform(platform);
                 return Ok(());
             }
@@ -1552,7 +1607,7 @@ fn resolve_legacy_adapter(
     Ok(legacy_adapter)
 }
 
-fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> {
+pub(crate) fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> {
     let value = settings_string_at(settings, &["ibcmd-rs", "source-version"])
         .or_else(|| settings_string_at(settings, &["ibcmd-rs", "xml-version"]))
         .or_else(|| settings_string_at(settings, &["ibcmd-rs", "xcf-version"]))

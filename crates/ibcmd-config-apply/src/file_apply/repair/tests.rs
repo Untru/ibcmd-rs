@@ -302,6 +302,7 @@ fn empty_eds_stage(profile: BootstrapProfile, clock: Timestamp) -> Vec<ConfigRow
     let (coordinate, dialect) = match profile {
         BootstrapProfile::Platform83 => ("8.3.27.2342", "2.20"),
         BootstrapProfile::Platform85 => ("8.5.1.1150", "2.21"),
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
     };
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{coordinate}/externaldatasources/native"
