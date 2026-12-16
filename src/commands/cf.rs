@@ -760,12 +760,13 @@ fn bootstrap(
             format!("failed to load target profiles: {source:#}"),
         )
     })?;
+    let xml_222 = args.source_version == crate::legacy_version::InfobaseConfigSourceVersion::V2_22;
     let source_platform = args.platform.or_else(|| {
-        extension
+        (extension || xml_222)
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if (args.base_free || extension)
+    if (args.base_free || extension || xml_222)
         && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
@@ -857,10 +858,7 @@ fn bootstrap(
     let storage_entries = patch.len();
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
-    let revision = match args.revision {
-        CfRevision::Format15 => Revision::Format15,
-        CfRevision::Format16 => Revision::Format16,
-    };
+    let revision = bootstrap_revision(&args);
     let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
         .with_reserved(args.reserved);
     if let Some(page_size) = args.page_size {
@@ -1124,7 +1122,7 @@ fn bootstrap_external(
             "--target-profile",
         ),
         (args.profile_dir.is_some(), "--profile-dir"),
-        (args.revision != CfRevision::Format16, "--revision"),
+        (args.revision == Some(CfRevision::Format15), "--revision"),
         (args.storage_version != 5, "--storage-version"),
         (args.page_size.is_some(), "--page-size"),
         (args.reserved != 0, "--reserved"),
@@ -1355,11 +1353,20 @@ fn bootstrap_source_validation_failure(
     )
 }
 
+// Native 8.5.4.2072 rejects the paged format16 writer's output on load.
+// Keep an explicit container choice independent of the XML selector.
+fn bootstrap_revision(args: &CfBootstrapArgs) -> Revision {
+    use crate::legacy_version::InfobaseConfigSourceVersion;
+    match args.revision {
+        Some(CfRevision::Format15) => Revision::Format15,
+        Some(CfRevision::Format16) => Revision::Format16,
+        None if args.source_version == InfobaseConfigSourceVersion::V2_22 => Revision::Format15,
+        None => Revision::Format16,
+    }
+}
+
 fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> CfCommandError {
-    let revision = match args.revision {
-        CfRevision::Format15 => Revision::Format15,
-        CfRevision::Format16 => Revision::Format16,
-    };
+    let revision = bootstrap_revision(args);
     CfCommandError {
         report: Box::new(CfCommandReport::Bootstrap(CfBootstrapReport {
             schema_version: REPORT_SCHEMA_VERSION,
@@ -2938,7 +2945,7 @@ mod tests {
             source_cfe: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
-            revision: CfRevision::Format16,
+            revision: None,
             storage_version: 5,
             page_size: None,
             reserved: 0,
