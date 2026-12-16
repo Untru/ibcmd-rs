@@ -82,15 +82,15 @@ Exclude ConfigDumpInfo.xml, which carries generation identities.
 
 Built with `cargo build --locked --profile iter`. The 2f6d587e9 binary
 (ac785867217e991b25c4552bc560e75cbd9e7355d5bd23a01bc915a593be76e1)
-refused B and D because the body owner remained. The patched binary
-(0b1321482489b0c7176c9c43706928d2a89d655b0d77f4add298350f77b59d2e)
+refused B and D because the body owner remained. The f041993b4 binary
+(5df103e8b58bc979ed0deb9f797928fc8c7c780e358c1be63cc62adb76bab247)
 reported one deleted row, zero removed objects and zero blockers in both
 plans. The structural check counted zero changed objects for B and one for D.
 Partial save refreshed the root and version service identities while the
 physical rows retained the same SHA-256.
 
 On a separate disposable copy prepared with B, replace the raw-deflated
-UTF-8 BOM deletion list, preserving DataSize, with each of the following
+UTF-8 BOM deletion list, updating DataSize to the packed length, with each of the following
 controls. Each dry-run exited 1 with needs_native_apply.
 
 - Catalog UUID followed by .4 instead of the module group UUID
