@@ -22,6 +22,20 @@ pub fn base_free_entries(
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let stage = super::empty_stage::prepare_empty_stage(root, Some(source_version.as_str()))?;
+    collect_entries(stage)
+}
+
+fn bootstrap_entries(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    collect_entries(super::empty_stage::prepare_cf_bootstrap(
+        root,
+        source_version.as_str(),
+    )?)
+}
+
+fn collect_entries(stage: super::empty_stage::EmptyStage) -> Result<BTreeMap<String, Vec<u8>>> {
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {
         let shown = failures
@@ -67,7 +81,7 @@ pub fn base_free_patch(
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<(StoragePatch, usize)> {
     #[cfg(not(feature = "platform-oracle"))]
-    let entries = base_free_entries(root, source_version)?;
+    let entries = bootstrap_entries(root, source_version)?;
     #[cfg(feature = "platform-oracle")]
     let entries = research_entries(root, source_version)?;
     let total: usize = entries.values().map(Vec::len).sum();
@@ -103,7 +117,7 @@ fn research_entries(
     {
         BTreeMap::new()
     } else {
-        base_free_entries(root, source_version)?
+        bootstrap_entries(root, source_version)?
     };
     // Diagnostics: IBCMD_RS_BASE_FREE_ENTRIES_FROM=<file.cf> takes every
     // entry from that file instead, except those whose name contains one of

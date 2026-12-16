@@ -837,16 +837,18 @@ fn bootstrap(
     if args.base_free {
         return bootstrap_base_free(args, storage_profile);
     }
-    let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
-        bootstrap_failure(
-            &args,
-            "source_tree_invalid",
-            format!(
-                "failed to read source tree `{}`: {source}",
-                args.source_dir.display()
-            ),
-        )
-    })?;
+    let tree = ibcmd_xml::source_tree::SourceTreeReader::default()
+        .read_cf_bootstrap(&args.source_dir)
+        .map_err(|source| {
+            bootstrap_failure(
+                &args,
+                "source_tree_invalid",
+                format!(
+                    "failed to read source tree `{}`: {source}",
+                    args.source_dir.display()
+                ),
+            )
+        })?;
     let counts = inspect_bootstrap_source_tree(&tree)
         .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
     let (patch, retained) =

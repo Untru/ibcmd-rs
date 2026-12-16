@@ -923,6 +923,65 @@ mod tests {
         ));
     }
     #[test]
+    fn cf_bootstrap_excludes_index_before_charging_limits() {
+        let t = Temp::new();
+        t.file("a", b"123");
+        t.file(".ibcmd/index.tsv", b"4567");
+        let reader = SourceTreeReader::new(ReaderLimits {
+            files: 1,
+            directories: 1,
+            depth: 1,
+            asset_bytes: 3,
+            total_bytes: 3,
+        })
+        .unwrap();
+        assert_eq!(reader.read_cf_bootstrap(&t.0).unwrap().entries().len(), 1);
+        assert!(reader.read(&t.0).is_err());
+        assert_eq!(read_source_tree(&t.0).unwrap().entries().len(), 2);
+        t.file("b", b"4");
+        let reader = SourceTreeReader::new(ReaderLimits {
+            total_bytes: 3,
+            ..ReaderLimits::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            reader.read_cf_bootstrap(&t.0),
+            Err(SourceTreeError::TotalTooLarge)
+        ));
+    }
+
+    #[test]
+    fn cf_bootstrap_preserves_other_names_and_nested_resources() {
+        let t = Temp::new();
+        for path in ["Ext/.ibcmd/index.tsv", ".ibcmd-other/index.tsv", ".ibcmd"] {
+            t.file(path, b"1234");
+        }
+        let tree = SourceTreeReader::default().read_cf_bootstrap(&t.0).unwrap();
+        assert_eq!(tree.entries().len(), 3);
+        let reader = SourceTreeReader::new(ReaderLimits {
+            asset_bytes: 3,
+            ..ReaderLimits::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            reader.read_cf_bootstrap(&t.0),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cf_bootstrap_rejects_redirected_index() {
+        let t = Temp::new();
+        let other = Temp::new();
+        std::os::unix::fs::symlink(&other.0, t.0.join(".ibcmd")).unwrap();
+        assert!(matches!(
+            SourceTreeReader::default().read_cf_bootstrap(&t.0),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+    }
+
+    #[test]
     fn reader_file_dir_depth_limits() {
         let t = Temp::new();
         t.file("a", b"");
