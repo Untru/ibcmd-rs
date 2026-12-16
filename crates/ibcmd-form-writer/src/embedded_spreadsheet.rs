@@ -406,7 +406,7 @@ fn encode(settings: &Node) -> Result<String> {
     let column_set = settings
         .one("columns")?
         .ok_or_else(|| anyhow!("spreadsheet has no columns"))?;
-    column_set.only(&["size", "formatIndex", "columnsItem"])?;
+    column_set.only(&["size", "formatIndex", stored::COLUMN_ITEM])?;
     let columns = column_set.number("size")?;
     let height = settings.number("height")?;
     ensure!(
@@ -454,7 +454,7 @@ fn encode(settings: &Node) -> Result<String> {
     for item in column_set
         .children
         .iter()
-        .filter(|node| node.name == "columnsItem")
+        .filter(|node| node.name == stored::COLUMN_ITEM)
     {
         item.only(&["index", "column"])?;
         let index = item.number("index")?;

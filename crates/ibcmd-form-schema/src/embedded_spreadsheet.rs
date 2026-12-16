@@ -9,6 +9,7 @@ pub const TYPE: &str = "type";
 pub const DOCUMENT_TYPE: &str = "SpreadsheetDocument";
 pub const VALUE_TYPE_UUID: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
 pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+pub const COLUMN_ITEM: &str = "columnsItem";
 pub const ROW_ITEM: &str = "rowsItem";
 pub const ROW: &str = "row";
 pub const LANGUAGE_SETTINGS: &str = "languageSettings";
