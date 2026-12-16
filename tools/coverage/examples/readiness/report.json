@@ -1,0 +1,9 @@
+{
+  "regressions": [],
+  "resolved": [],
+  "known": [],
+  "summary": [
+    "xml-cf-xml: sets 1, refused 0; variants compared 2, equal 2, listed gaps 0",
+    "xml-file-infobase-xml: sets 1, refused 0; variants compared 2, equal 2, listed gaps 0"
+  ]
+}
