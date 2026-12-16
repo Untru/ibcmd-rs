@@ -58,7 +58,7 @@ fn saved_fields_round_trip_with_shared_attribute_uuids() {
     let stdout = String::from_utf8(result.stdout).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(stdout.lines().last().unwrap()).unwrap(),
-        serde_json::json!({"summary": {"ok": 88}})
+        serde_json::json!({"summary": {"ok": 104}})
     );
 }
 
