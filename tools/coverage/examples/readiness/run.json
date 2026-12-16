@@ -1,0 +1,16 @@
+{
+  "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "fixtures": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "results": [
+    {
+      "id": "round-trip",
+      "report": "report.json",
+      "sha256": "067b3bb11e0e1cbbc43b49fd14641ed3bd6309b5d0487b4ab44d6897c68c6689"
+    },
+    {
+      "id": "install",
+      "outcome": "exact",
+      "evidence": "database.md"
+    }
+  ]
+}

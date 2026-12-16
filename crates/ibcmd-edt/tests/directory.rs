@@ -1,3 +1,6 @@
+#[path = "support/adopted_chart.rs"]
+mod adopted_chart;
+use adopted_chart::adopted_chart_input;
 use ibcmd_edt::{
     ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_project_intent,
     edt_to_xml, read_directory_source, read_xml_source, xml_to_edt,
@@ -867,6 +870,138 @@ fn edt_extension_adoption_retains_base_form_and_checked_types() {
     );
 }
 
+fn chart_options() -> ConversionOptions {
+    ConversionOptions {
+        edt_version: "2025.2.3".into(),
+        xml_dialect: "2.20".into(),
+        runtime_version: Some("8.3.27".into()),
+    }
+}
+
+#[test]
+fn edt_extension_adoption_retains_chart_manager_module() {
+    use ibcmd_core::{artifact::ProfileId, diagnostic::ObjectPath};
+    use ibcmd_xml::{MetadataRegistry, XmlReader, decode_source_metadata_envelope};
+
+    const CONTROL: &str = "<managerModule>Extended</managerModule>";
+    const MODULE: &str = "ChartsOfCharacteristicTypes/InheritedChart/Ext/ManagerModule.bsl";
+    let options = chart_options();
+    let profile = ProfileId::parse("xml-2.20").unwrap();
+    for (control, body) in [
+        (CONTROL, Some("// Probe\n")),
+        ("", None),
+        ("", Some("")),
+        (CONTROL, None),
+    ] {
+        let input = adopted_chart_input(control, body);
+        let memory = edt_to_xml(&input, &options).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        let output = temp.path().join("xml");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&options)
+            .unwrap();
+        disk.publish_new(&output).unwrap();
+        let tree = read_xml_source(&output, ReaderLimits::default()).unwrap();
+        assert_adoption_fixture(&tree, &memory.tree);
+
+        let bytes =
+            std::fs::read(output.join("ChartsOfCharacteristicTypes/InheritedChart.xml")).unwrap();
+        let document = XmlReader::from_slice(&bytes).unwrap();
+        let chart = decode_source_metadata_envelope(&document, profile.clone(), ObjectPath::root())
+            .unwrap();
+        assert_eq!(
+            chart.root().identity().uuid().to_string(),
+            "ee000000-0000-4000-8000-000000000101"
+        );
+        // Read back the sparse XML envelope independently of whole-project XML to EDT support.
+        let returned = MetadataRegistry::default()
+            .encode(&chart, &profile)
+            .unwrap();
+        assert_eq!(returned, bytes);
+        let xml = std::str::from_utf8(&returned).unwrap();
+        assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(xml.contains("<Name>InheritedChart</Name>"));
+        assert!(xml.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000101</ExtendedConfigurationObject>"));
+        let extended = usize::from(!control.is_empty() || body.is_some());
+        assert_eq!(xml.matches("<xr:PropertyState>").count(), extended);
+        assert_eq!(
+            xml.matches("<xr:Property>ManagerModule</xr:Property>")
+                .count(),
+            extended
+        );
+        assert_eq!(
+            xml.matches("<xr:State>Extended</xr:State>").count(),
+            extended
+        );
+
+        let module = tree.entries().iter().find(|e| e.path().as_str() == MODULE);
+        let owner = disk
+            .canonical
+            .objects()
+            .iter()
+            .find(|o| o.identity().uuid() == chart.root().identity().uuid())
+            .unwrap();
+        assert_eq!(owner.assets().len(), usize::from(body.is_some()));
+        if let Some(text) = body {
+            let module = module.unwrap();
+            assert_eq!(module.bytes(), format!("\u{feff}{text}").as_bytes());
+            assert_eq!(owner.assets()[0].sha256(), module.digest());
+        } else {
+            assert!(module.is_none());
+        }
+        for error in [
+            xml_to_edt(&tree, &options).err().unwrap(),
+            read_directory_source(&output)
+                .unwrap()
+                .xml_to_edt(&options)
+                .err()
+                .unwrap(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("XML to EDT extension conversion is unsupported"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edt_extension_adoption_rejects_invalid_chart_manager_module() {
+    let options = chart_options();
+    for control in [
+        "<managerModule>Extended</managerModule><managerModule>Extended</managerModule>",
+        "<managerModule>Checked</managerModule>",
+        "<managerModule>Unknown</managerModule>",
+    ] {
+        let input = adopted_chart_input(control, Some("// Probe\n"));
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        let output = temp.path().join("xml");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&options)
+            .and_then(|result| result.publish_new(&output));
+        for error in [
+            edt_to_xml(&input, &options).err().unwrap(),
+            disk.unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid adopted descriptor state for managerModule"),
+                "{error}"
+            );
+        }
+        assert!(!output.exists());
+    }
+}
+
 #[test]
 fn edt_extension_adoption_retains_descriptor_assets() {
     let fixture = extension_adoption_fixture();
@@ -1148,23 +1283,26 @@ fn edt_extension_adoption_retains_descriptor_assets() {
             .contains("unsupported nonempty adopted subsystem command interface")
     );
 
-    let without_rights = SourceTree::new(
-        input
+    for (missing, property) in [
+        ("src/Roles/InheritedRole/Rights.rights", "Rights"),
+        ("src/Enums/ProbeEnum/ManagerModule.bsl", "ManagerModule"),
+    ] {
+        let entries = input
             .tree()
             .entries()
             .iter()
-            .filter(|entry| entry.path().as_str() != "src/Roles/InheritedRole/Rights.rights")
+            .filter(|entry| entry.path().as_str() != missing)
             .cloned()
-            .collect(),
-    )
-    .unwrap();
-    let invalid = Project::from_tree(without_rights).unwrap();
-    let error = edt_to_xml(&invalid, &options()).err().unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("adopted Rights state and sidecar disagree")
-    );
+            .collect();
+        let invalid = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        let error = edt_to_xml(&invalid, &options()).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("adopted {property} state and sidecar disagree")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1771,4 +1909,186 @@ fn qualified_or_namespace_rebound_eclipse_controls_are_not_consumed_by_local_nam
         let memory = read_xml_source(&path, ReaderLimits::default()).unwrap();
         assert!(edt_to_xml(&Project::from_tree(memory).unwrap(), &options()).is_err());
     }
+}
+
+#[test]
+fn edt_extension_adoption_handles_checked_cct_report_templates_and_chart_of_accounts() {
+    let root = include_str!("fixtures/extension-adoption/edt/src/Configuration/Configuration.mdo");
+    let (header, _) = root.split_once("<styleItems>").unwrap();
+    let configuration = header.replace("8.5.1", "8.3.27")
+        + concat!(
+            "<chartsOfCharacteristicTypes>ChartOfCharacteristicTypes.CheckedChart</chartsOfCharacteristicTypes>",
+            "<chartsOfAccounts>ChartOfAccounts.InheritedAccounts</chartsOfAccounts>",
+            "<reports>Report.TemplateReport</reports>",
+            "</mdclass:Configuration>",
+        );
+    let checked_chart = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/ChartsOfCharacteristicTypes/CheckedChart/CheckedChart.mdo"
+    );
+    let template_report = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/Reports/TemplateReport/TemplateReport.mdo"
+    );
+    let template_txt = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/Reports/TemplateReport/Templates/ExtendedTextTpl/Template.txt"
+    );
+    let inherited_accounts = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/ChartsOfAccounts/InheritedAccounts/InheritedAccounts.mdo"
+    );
+
+    let files = [
+        (
+            ".project",
+            include_str!("fixtures/extension-adoption/edt/.project"),
+        ),
+        (
+            "DT-INF/PROJECT.PMF",
+            "Manifest-Version: 1.0\r\nRuntime-Version: 8.3.27\r\nBase-Project: ExtensionBase\r\n",
+        ),
+        (
+            "src/Configuration/Configuration.mdo",
+            configuration.as_str(),
+        ),
+        (
+            "src/ChartsOfCharacteristicTypes/CheckedChart/CheckedChart.mdo",
+            checked_chart,
+        ),
+        (
+            "src/Reports/TemplateReport/TemplateReport.mdo",
+            template_report,
+        ),
+        (
+            "src/Reports/TemplateReport/Templates/ExtendedTextTpl/Template.txt",
+            template_txt,
+        ),
+        (
+            "src/ChartsOfAccounts/InheritedAccounts/InheritedAccounts.mdo",
+            inherited_accounts,
+        ),
+    ];
+    let entries = files
+        .into_iter()
+        .map(|(path, text)| {
+            SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec())
+                .unwrap()
+        })
+        .collect();
+    let project = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let converted = edt_to_xml(&project, &chart_options()).unwrap();
+    let xml = |path: &str| {
+        std::str::from_utf8(
+            converted
+                .tree
+                .entries()
+                .iter()
+                .find(|entry| entry.path().as_str() == path)
+                .unwrap_or_else(|| panic!("missing output {path}"))
+                .bytes(),
+        )
+        .unwrap()
+        .to_owned()
+    };
+
+    // c10b (#1215): Adopted ChartOfCharacteristicTypes with checked code/description/predefined.
+    let cct = xml("ChartsOfCharacteristicTypes/CheckedChart.xml");
+    assert!(
+        cct.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{cct}"
+    );
+    assert!(
+        cct.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000201</ExtendedConfigurationObject>"),
+        "{cct}"
+    );
+    assert!(cct.contains("<CodeLength>9</CodeLength>"), "{cct}");
+    assert!(
+        cct.contains("<CodeAllowedLength>Variable</CodeAllowedLength>"),
+        "{cct}"
+    );
+    assert!(
+        cct.contains("<DescriptionLength>25</DescriptionLength>"),
+        "{cct}"
+    );
+    let cct_predef = xml("ChartsOfCharacteristicTypes/CheckedChart/Ext/Predefined.xml");
+    assert!(
+        cct_predef.contains("<ExtensionState>AdoptedCheck</ExtensionState>"),
+        "{cct_predef}"
+    );
+
+    // c10c (#1217): Adopted Report with extended and bare adopted Templates.
+    let rep = xml("Reports/TemplateReport.xml");
+    assert!(
+        rep.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{rep}"
+    );
+    assert!(
+        rep.contains("<Template>ExtendedTextTpl</Template>"),
+        "{rep}"
+    );
+    assert!(rep.contains("<Template>BareAdoptedTpl</Template>"), "{rep}");
+    let ext_tpl = xml("Reports/TemplateReport/Templates/ExtendedTextTpl.xml");
+    assert!(
+        ext_tpl.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        ext_tpl.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000203</ExtendedConfigurationObject>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        ext_tpl.contains("<xr:Property>Template</xr:Property>")
+            && ext_tpl.contains("<xr:State>Extended</xr:State>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        ext_tpl.contains("<TemplateType>TextDocument</TemplateType>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        xml("Reports/TemplateReport/Templates/ExtendedTextTpl/Ext/Template.txt")
+            .contains("Sample extended text template body")
+    );
+    let bare_tpl = xml("Reports/TemplateReport/Templates/BareAdoptedTpl.xml");
+    assert!(
+        bare_tpl.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{bare_tpl}"
+    );
+    assert!(!bare_tpl.contains("<xr:PropertyState>"), "{bare_tpl}");
+
+    // c13 (#1216): Adopted ChartOfAccounts.
+    let coa = xml("ChartsOfAccounts/InheritedAccounts.xml");
+    assert!(
+        coa.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{coa}"
+    );
+    assert!(
+        coa.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000205</ExtendedConfigurationObject>"),
+        "{coa}"
+    );
+    assert!(
+        coa.contains("ChartOfAccountsExtDimensionTypesRow.InheritedAccounts"),
+        "{coa}"
+    );
+
+    // Negative check: Extended template without sidecar must fail closed.
+    let missing_sidecar = Project::from_tree(
+        SourceTree::new(
+            project
+                .tree()
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry.path().as_str()
+                        != "src/Reports/TemplateReport/Templates/ExtendedTextTpl/Template.txt"
+                })
+                .cloned()
+                .collect(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        edt_to_xml(&missing_sidecar, &chart_options())
+            .unwrap_err()
+            .to_string()
+            .contains("without a body sidecar")
+    );
 }

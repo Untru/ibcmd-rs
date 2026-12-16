@@ -12,6 +12,7 @@ use crate::{
     },
     borrowed_nested_forms::Forms,
     borrowed_predefined::Predefined,
+    borrowed_templates::Templates,
 };
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_format_schema::ProfileId;
@@ -103,16 +104,28 @@ const EXCHANGE: &[Rule] = &[
     LIST_FORM,
 ];
 const PROCESSOR: &[Rule] = &[OBJECT_MODULE, MANAGER_MODULE];
+const REPORT: &[Rule] = &[OBJECT_MODULE, MANAGER_MODULE];
+const CHART_OF_ACCOUNTS: &[Rule] = &[
+    checked("codeLength", "CodeLength"),
+    checked("descriptionLength", "DescriptionLength"),
+    OBJECT_MODULE,
+    MANAGER_MODULE,
+    OBJECT_FORM,
+    LIST_FORM,
+    CHOICE_FORM,
+];
 
 pub(crate) fn family(directory: &str) -> Option<&'static str> {
     Some(match directory {
         "AccumulationRegisters" => "AccumulationRegister",
         "InformationRegisters" => "InformationRegister",
         "Catalogs" => "Catalog",
+        "ChartsOfAccounts" => "ChartOfAccounts",
         "Documents" => "Document",
         "DataProcessors" => "DataProcessor",
         "DocumentJournals" => "DocumentJournal",
         "ExchangePlans" => "ExchangePlan",
+        "Reports" => "Report",
         _ => return None,
     })
 }
@@ -122,9 +135,11 @@ fn rules(kind: &str) -> &'static [Rule] {
         "AccumulationRegister" => ACCUMULATION,
         "InformationRegister" => INFORMATION,
         "Catalog" => CATALOG,
+        "ChartOfAccounts" => CHART_OF_ACCOUNTS,
         "Document" => DOCUMENT,
         "ExchangePlan" => EXCHANGE,
         "DataProcessor" => PROCESSOR,
+        "Report" => REPORT,
         _ => &[],
     }
 }
@@ -168,6 +183,7 @@ pub(crate) struct Compound {
     flags: BTreeSet<&'static str>,
     children: Children,
     predefined: Predefined,
+    templates: Templates,
     pub(crate) forms: Forms,
 }
 
@@ -312,6 +328,8 @@ impl Compound {
         let version = crate::ir_pipeline::format_version_from_profile(profile);
         let (staged, forms) =
             Forms::prepare(root, &format!("{directory}/{name}"), source, paths, version)?;
+        let (staged, templates) =
+            Templates::prepare(&staged, &format!("{directory}/{name}"), paths)?;
         let (staged, children) = Children::prepare(&staged, kind)?;
         let (staged, predefined) = Predefined::prepare(&staged, flags.contains("Predefined"))?;
         if checked_predefined {
@@ -362,6 +380,7 @@ impl Compound {
             flags,
             children,
             predefined,
+            templates,
             forms,
         }))
     }
@@ -434,6 +453,7 @@ impl Compound {
             crate::borrowed_list_paths::write(base_source, &owner, self.kind, &self.name, base)?;
         }
         self.predefined.write_designer(&owner)?;
+        self.templates.write_designer(&owner)?;
         let version = crate::ir_pipeline::format_version_from_profile(profile);
         let base_forms =
             base_source.map(|base| base.join(directory).join(&self.name).join("Forms"));

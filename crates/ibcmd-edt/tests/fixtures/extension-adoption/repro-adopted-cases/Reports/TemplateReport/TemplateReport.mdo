@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Report xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000202"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000202">
+  <producedTypes>
+    <objectType typeId="dd000201-0000-4000-8000-000000000202" valueTypeId="dd000211-0000-4000-8000-000000000202"/>
+    <managerType typeId="dd000202-0000-4000-8000-000000000202" valueTypeId="dd000212-0000-4000-8000-000000000202"/>
+  </producedTypes>
+  <name>TemplateReport</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ReportExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+  </extension>
+  <templates uuid="ee000000-0000-4000-8000-000000000203" extendedConfigurationObject="bb000000-0000-4000-8000-000000000203">
+    <name>ExtendedTextTpl</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicTemplateExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <template>Extended</template>
+    </extension>
+  </templates>
+  <templates uuid="ee000000-0000-4000-8000-000000000204" extendedConfigurationObject="bb000000-0000-4000-8000-000000000204">
+    <name>BareAdoptedTpl</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicTemplateExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    </extension>
+  </templates>
+</mdclass:Report>
