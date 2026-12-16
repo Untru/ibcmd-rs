@@ -12,10 +12,14 @@ use ibcmd_xml::{XmlElement, XmlNode, XmlReader};
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Default)]
-pub(super) struct Predefined(BTreeMap<ObjectUuid, &'static str>);
+pub(crate) struct Predefined(BTreeMap<ObjectUuid, &'static str>);
 
 impl Predefined {
-    pub(super) fn prepare(
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn prepare(
         owner: &XmlElement,
         extended: bool,
     ) -> Result<(XmlElement, Self), EdtError> {
@@ -70,7 +74,7 @@ impl Predefined {
         Ok(remove_child(&staged, "extension"))
     }
 
-    pub(super) fn require_checked_items(&self) -> Result<(), EdtError> {
+    pub(crate) fn require_checked_items(&self) -> Result<(), EdtError> {
         if self.0.is_empty() || self.0.values().any(|state| *state != "AdoptedCheck") {
             return Err(EdtError::new(
                 "checked predefined data requires adopted items",
@@ -79,7 +83,7 @@ impl Predefined {
         Ok(())
     }
 
-    pub(super) fn write_designer(&self, owner: &Path) -> Result<(), EdtError> {
+    pub(crate) fn write_designer(&self, owner: &Path) -> Result<(), EdtError> {
         if self.0.is_empty() {
             return Ok(());
         }
