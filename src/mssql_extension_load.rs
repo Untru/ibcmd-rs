@@ -1727,7 +1727,7 @@ mod tests {
         );
         require_restructure_formats(P27, 80_327, 80_327).unwrap();
         require_restructure_formats(P85, 80_501, 80_501).unwrap();
-        for legacy in [80_310, 80_314, 80_321, 80_324] {
+        for legacy in [80_310, 80_314, 80_321, 80_322, 80_324] {
             assert!(require_restructure_formats(P27, legacy, legacy).is_err());
             P27.require_extension_storage_format(legacy).unwrap();
         }

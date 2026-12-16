@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::{CapabilityId, CapabilityState, EffectiveProfile};
+use ibcmd_core::storage::{EXTENSION_FORMATS_8327_1989, supports_extension_format_8327_2214};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -222,9 +223,8 @@ impl MssqlNativePlatformProfile {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
             Self::Platform8_5_1_1529 => false,
             Self::Platform8_3_27_2342 => format == 80_327,
-            Self::Platform8_3_27_1989 | Self::Platform8_3_27_2214 => {
-                [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format)
-            }
+            Self::Platform8_3_27_1989 => EXTENSION_FORMATS_8327_1989.contains(&format),
+            Self::Platform8_3_27_2214 => supports_extension_format_8327_2214(format),
         };
         if admitted {
             Ok(())
@@ -756,6 +756,28 @@ mod managed_auth_tests {
         assert!(profile.require_extension_storage_format(80_324).is_err());
         assert!(profile.require_extension_storage_format(80_501).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn compatibility_80322_is_supported_for_existing_2214_extensions() {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2214;
+        profile
+            .require_extension_preview_storage_format(80_322)
+            .unwrap();
+        profile.require_extension_storage_format(80_322).unwrap();
+        for other in [
+            MssqlNativePlatformProfile::Platform8_3_27_1989,
+            MssqlNativePlatformProfile::Platform8_3_27_2342,
+            MssqlNativePlatformProfile::Platform8_5_1_1150,
+            MssqlNativePlatformProfile::Platform8_5_1_1529,
+        ] {
+            assert!(
+                other
+                    .require_extension_preview_storage_format(80_322)
+                    .is_err()
+            );
+            assert!(other.require_extension_storage_format(80_322).is_err());
+        }
     }
 
     #[test]

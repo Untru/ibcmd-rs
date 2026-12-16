@@ -15,14 +15,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use ibcmd_core::storage::{MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES};
+use ibcmd_core::storage::{
+    MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES, supports_extension_format_8327_2214,
+};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec};
 
-const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 5] =
-    [80_310, 80_314, 80_321, 80_324, 80_327];
 /// Storage formats the export reads besides the evidenced ones: 80501, the
 /// 8.5.1 extensions of the БСП 8.5 clone (three extensions), and 80327, the
 /// extensions the 8.3.27.2214 platform creates itself (the platform-made
@@ -31,7 +31,7 @@ const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 5] =
 const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
 /// Older standalone CFE inputs, including observed 216 and 217 manifests
 /// with 80317 (#1108, #1109). This list only governs reading containers.
-const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 4] = [80_317, 80_318, 80_319, 80_322];
+const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_317, 80_318, 80_319];
 /// Older stored SQL manifests observed during extension dependency scans.
 const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
@@ -938,9 +938,7 @@ fn validate_content_rows(rows: &[ExtensionStageRow]) -> Result<(), ExtensionStag
 
 /// Formats measured on native SQL twins. Exact-build admission is separate.
 fn validate_storage_format(storage_format: u32) -> Result<(), ExtensionStageError> {
-    if EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327.contains(&storage_format)
-        || storage_format == 80_501
-    {
+    if supports_extension_format_8327_2214(storage_format) || storage_format == 80_501 {
         Ok(())
     } else {
         Err(ExtensionStageError::InvalidConfigInfo(format!(
@@ -1511,6 +1509,33 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_80322_preserves_the_installed_feature_when_staging() {
+        let mut installed = identity();
+        installed.storage_format = 80_322;
+        installed.features = vec![Uuid::parse_str("544c1f2f-77ae-4cc4-ab6b-ce73c2b11176").unwrap()];
+        let base =
+            String::from_utf8(generate_configinfo_manifest(&identity(), &content_rows()).unwrap())
+                .unwrap();
+        let native = base.replace(
+            "{216,0,\r\n{80321,0}",
+            "{217,0,\r\n{80322,1,\r\n{544c1f2f-77ae-4cc4-ab6b-ce73c2b11176}\r\n}",
+        );
+        let active = validate_configinfo_manifest(native.as_bytes()).unwrap();
+        assert_eq!(active.identity, installed);
+        let mut rows = content_rows();
+        rows[0].binary_data.push(4);
+        let plan = prepare_extension_stage(EXTENSION_ID, &active.identity, rows).unwrap();
+        let packed = &plan.rows().last().unwrap().binary_data;
+        let bytes = inflate_raw_bounded(packed, MAX_CONFIGINFO_BYTES).unwrap();
+        let staged = validate_configinfo_manifest(&bytes).unwrap();
+        assert_eq!(staged.identity, installed);
+        assert_ne!(active.entries, staged.entries);
+        assert!(
+            validate_configinfo_manifest(native.replace("80322,1", "80322,2").as_bytes()).is_err()
+        );
+    }
+
+    #[test]
     fn feature_header_217_is_read_and_written_back_byte_identically() {
         // The shape of a CFE saved by a platform with feature flags on:
         // `{217,0,{<format>,<n>,{<uuid>}...}}`, measured in an 8.3.21 CFE.
@@ -1725,7 +1750,7 @@ mod tests {
 
     #[test]
     fn accepts_all_and_only_evidenced_8327_storage_formats() {
-        for format in EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327 {
+        for format in [80_310, 80_314, 80_321, 80_322, 80_324, 80_327] {
             let mut identity = identity();
             identity.storage_format = format;
             let plain = generate_configinfo_manifest(&identity, &content_rows()).unwrap();
