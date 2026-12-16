@@ -101,3 +101,46 @@ fn compatibility_cli_emits_the_embedded_source_of_truth() {
     let embedded: Value = serde_json::from_str(BUNDLED_COMPATIBILITY_MATRIX_JSON).unwrap();
     assert_eq!(cli, embedded);
 }
+
+#[test]
+fn compatibility_cli_allows_reading_only_the_first_line() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("compatibility")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::with_capacity(1, child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(line.trim_end(), "{");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "status: {}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn compatibility_cli_handles_an_already_closed_pipe() {
+    // The entire report can fit in the OS buffer before a preview reader closes it.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("compatibility")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "status: {}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
