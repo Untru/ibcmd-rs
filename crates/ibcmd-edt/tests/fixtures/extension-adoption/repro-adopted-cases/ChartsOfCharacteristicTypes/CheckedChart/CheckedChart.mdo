@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:ChartOfCharacteristicTypes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000201"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000201">
+  <producedTypes>
+    <objectType typeId="dd000201-0000-4000-8000-000000000201" valueTypeId="dd000211-0000-4000-8000-000000000201"/>
+    <refType typeId="dd000202-0000-4000-8000-000000000201" valueTypeId="dd000212-0000-4000-8000-000000000201"/>
+    <selectionType typeId="dd000203-0000-4000-8000-000000000201" valueTypeId="dd000213-0000-4000-8000-000000000201"/>
+    <listType typeId="dd000204-0000-4000-8000-000000000201" valueTypeId="dd000214-0000-4000-8000-000000000201"/>
+    <managerType typeId="dd000205-0000-4000-8000-000000000201" valueTypeId="dd000215-0000-4000-8000-000000000201"/>
+    <containerType typeId="dd000206-0000-4000-8000-000000000201" valueTypeId="dd000216-0000-4000-8000-000000000201"/>
+  </producedTypes>
+  <name>CheckedChart</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ChartOfCharacteristicTypesExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension/>
+    <codeLength>Checked</codeLength>
+    <codeAllowedLength>Checked</codeAllowedLength>
+    <descriptionLength>Checked</descriptionLength>
+    <predefined>Checked</predefined>
+  </extension>
+  <type/>
+  <codeLength>9</codeLength>
+  <codeAllowedLength>Variable</codeAllowedLength>
+  <descriptionLength>25</descriptionLength>
+  <predefined>
+    <items id="ee000000-0000-4000-8000-000000000299">
+      <extension xsi:type="mdclassExtension:PredefinedItemExtension">
+        <state>AdoptedCheck</state>
+      </extension>
+      <name>CheckedFolder</name>
+      <description>Checked Folder</description>
+      <isFolder>true</isFolder>
+      <code>000000001</code>
+      <type/>
+    </items>
+  </predefined>
+</mdclass:ChartOfCharacteristicTypes>
