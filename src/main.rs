@@ -726,7 +726,15 @@ fn run(
             if let Some(output) = args.output {
                 ibcmd_rs::compatibility::write_compatibility_report(&report, &output)?;
             } else {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                use std::io::{self, Write};
+
+                let json = serde_json::to_string_pretty(&report)?;
+                // A preview reader may close the pipe after the first line.
+                if let Err(error) = writeln!(io::stdout().lock(), "{json}")
+                    && error.kind() != io::ErrorKind::BrokenPipe
+                {
+                    return Err(error.into());
+                }
             }
         }
         #[cfg(feature = "platform-oracle")]
