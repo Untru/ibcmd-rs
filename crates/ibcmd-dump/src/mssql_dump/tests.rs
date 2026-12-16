@@ -8477,6 +8477,70 @@ fn writes_template_metadata_xml_to_owner_or_common_template_layout() {
 /// Template.txt` as raw undecoded text, which is a path the platform never
 /// produces and was every one of that corpus's 64 `extra` files.
 #[test]
+fn decorative_line_group_number_survives_graphical_template_round_trip() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, bodies_flowchart::graphical_schema_row, brace::Brace,
+    };
+    let root = std::env::temp_dir().join(format!("ibcmd-group-{}", uuid::Uuid::new_v4()));
+    let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    let template = root.join("CommonTemplates/T.xml");
+    let body = root.join("CommonTemplates/T/Ext/Template.xml");
+    fs::create_dir_all(body.parent().unwrap()).unwrap();
+    // Designer 8.3.27.2342, XML 2.20: only GroupNumber differs between variants.
+    let scheme = r#"{1,{3,3,{-10}},0,20,20,3,6,6,{"N",10},7,{"N",10},8,{"N",10},9,{"N",10},13,{"N",0},16,{"N",0}}"#;
+    let line = "{4,0,{0},1,1,0,e45c0cd8-a878-4bcb-8e1a-af934481e1cc,0}";
+    let row = |group: &str, reserved: u8| {
+        let style = format!(
+            "{{7,{{3,4,{{0}}}},{{3,3,{{-22}}}},{{3,3,{{-3}}}},{{7,3,0,1,100}},{{1,0}},1,1,1,0,0,0,{group},{reserved}}}"
+        );
+        let geometry = format!("{{{style},6,3,30,30,60,30,60,60,{line},0,0,0,0,0,1}}");
+        let head = r#"{4,1,{1,0},"Line",0}"#;
+        let item = format!("{{{head},3,-1,0,-1,1,{{{geometry}}}}}");
+        format!("{{5,{{{scheme}}},1,1,{item},1}}")
+    };
+    let read = |group: &str, reserved| {
+        parse_business_process_flowchart_text(&row(group, reserved), &BTreeMap::new())
+    };
+    let write = |xml: &str| {
+        fs::write(&body, xml).unwrap();
+        let context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
+        graphical_schema_row(&template, &context)
+    };
+    for group in [0, 1, 7, 65536, -1, i32::MIN, i32::MAX] {
+        let chart = read(&group.to_string(), 0).unwrap_or_else(|| panic!("GroupNumber={group}"));
+        let xml = format_business_process_flowchart_xml(&chart);
+        assert!(xml.contains("<DecorativeLine>true</DecorativeLine>"));
+        assert!(xml.contains(&format!("<GroupNumber>{group}</GroupNumber>")));
+        let built = write(&xml).unwrap().unwrap();
+        assert_eq!(
+            built.at(&[4, 6, 0, 0, 12]).unwrap(),
+            &Brace::num(i64::from(group))
+        );
+    }
+    assert!(read("1", 1).is_none());
+    let xml = format_business_process_flowchart_xml(&read("0", 0).unwrap());
+    let missing = xml.replace("<GroupNumber>0</GroupNumber>", "");
+    assert_eq!(
+        write(&missing)
+            .unwrap()
+            .unwrap()
+            .at(&[4, 6, 0, 0, 12])
+            .unwrap(),
+        &Brace::num(0)
+    );
+    for bad in ["", "abc", "1.5", "2147483648", "-2147483649"] {
+        assert!(read(bad, 0).is_none());
+        let invalid = xml.replace("<GroupNumber>0", &format!("<GroupNumber>{bad}"));
+        assert!(
+            write(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("GroupNumber")
+        );
+    }
+}
+
+#[test]
 fn writes_graphical_scheme_template_body_to_ext_template_xml() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",
