@@ -767,6 +767,10 @@ fn extract_form_body_xml_from_body_detailed_single(
     // manual query of that list does not select, and the platform writes
     // `~Items.Список.CurrentData.Ссылка`.
     let auto_command_bar_command_facts = FormOwnerScopedBindingIndexes {
+        reused_references: child_item_indexes
+            .owner_scoped_bindings
+            .reused_references
+            .clone(),
         metadata_command_facts: context
             .metadata_command_facts
             .map(Arc::clone)
