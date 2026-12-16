@@ -3108,7 +3108,7 @@ mod adopted_section_tests {
         mixed.staged.new_files.insert(other_id.clone());
         mixed.staged.new_descriptors.insert(other_id, stage(&other));
         assert_eq!(create::find_created(&mixed.staged).unwrap().len(), 1);
-        let error = plan(&mixed, &options()).err().expect("mixed plan");
+        let error = plan(&mixed, &options()).expect_err("mixed plan");
         assert!(
             matches!(
                 error.downcast_ref::<crate::restructure::extensions::Refusal>(),
