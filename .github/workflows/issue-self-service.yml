@@ -1,6 +1,8 @@
 name: Issue self-service
 
 on:
+  issues:
+    types: [opened]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -40,13 +42,14 @@ jobs:
   command:
     name: Issue command
     if: >-
-      github.event_name == 'issue_comment' &&
       github.repository == 'Untru/ibcmd-rs' &&
       !github.event.issue.pull_request &&
-      github.event.comment.user.type == 'User' &&
-      (startsWith(github.event.comment.body, '/claim') ||
-       startsWith(github.event.comment.body, '/unclaim') ||
-       startsWith(github.event.comment.body, '/review'))
+      (github.event_name == 'issues' ||
+       (github.event_name == 'issue_comment' &&
+        github.event.comment.user.type == 'User' &&
+        (startsWith(github.event.comment.body, '/claim') ||
+         startsWith(github.event.comment.body, '/unclaim') ||
+         startsWith(github.event.comment.body, '/review'))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -58,7 +61,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     steps:
-      # issue_comment uses the trusted default-branch commit, never a PR head.
+      # Both issue events use the trusted default-branch commit, never a PR head.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}

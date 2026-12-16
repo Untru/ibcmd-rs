@@ -8,3 +8,4 @@
 - [ ] 6. Provision Project credential, merge through protected CI and verify live /claim → /review → /unclaim on an isolated issue. Keep #536 open until this evidence exists.
 
 - [x] 7. Permit free Backlog and Ready claims, reconcile partial Backlog ownership and distinguish review refusals; cover the changes with failing-first regressions and update the contributor contract.
+- [x] 8. Initialize new issues, allow claims of free issues regardless of status, verify both event orders offline and update contributor instructions (#1145).
