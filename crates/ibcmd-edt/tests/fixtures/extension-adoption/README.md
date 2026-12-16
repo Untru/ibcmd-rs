@@ -45,6 +45,12 @@
 
 Для автоматической проверки обоих путей прогона EDT → XML выполните `cargo test --locked -p ibcmd-edt --test directory edt_extension_adoption`.
 
+### Модуль менеджера заимствованного ПВХ
+
+Тесты `chart_manager_module` используют `InheritedChart.mdo` и корень расширения с профилем EDT 2025.2 → XML 2.20. В EDT 2025.2.3+30 по `MdClass.xcore` и `MdClassExtension.xcore` план наследует от `BasicDbObject` внешнюю ссылку на модуль и от `BasicDbObjectExtension` отдельное состояние свойства. Для 8.3.27 `MdPropertyTypeProviderDelegate_v8_3_27` разрешает для `BASIC_DB_OBJECT__MANAGER_MODULE` только `EXTENSIBLE`.
+
+При синхронизации `BslPropertyStateResourceSynchronizationListener.resourceSynchronized` переводит состояние из `None` в `Extended` по наличию BSL у заимствованного владельца, включая пустой файл. Явное состояние хранится независимо от файла. Его записывает `MdObjectExtensionDataWriter.write` и восстанавливает `AdoptedPropertyStatePostXmlReader.read` через `MdAdoptedPropertyAccess.setPropertyState`. Тесты различают отсутствие файла и пустое тело, проверяют повторное чтение полученного XML и отказ при недопустимых состояниях. Обратное преобразование всего расширения XML → EDT остаётся неподдержанным.
+
 Эталон получен полным циклом на профиле 8.5.1.1150. Для повтора создайте пустой каталог `scratch` и запустите команды из каталога этой фикстуры.
 
 ```text
