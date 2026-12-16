@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use ibcmd_restructure::service_cache::configuration_rows as service;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -160,8 +161,9 @@ fn parent_marker_owner(name: &str) -> Option<&str> {
     let RowName::Body { owner, suffix } = classify_name(name) else {
         return None;
     };
-    (crate::apply_check::roles::body_role("Configuration", suffix)?.name == "ParentConfigurations")
-        .then_some(owner)
+    (crate::apply_check::roles::body_role("Configuration", suffix)?
+        == crate::apply_check::roles::file_role("Ext/ParentConfigurations.bin")?)
+    .then_some(owner)
 }
 
 fn parent_marker_matches(
@@ -172,7 +174,9 @@ fn parent_marker_matches(
     staged: super::versions::VersionsRow,
     catalog: Option<&str>,
 ) -> bool {
-    if parent_marker_owner(name) != Some(group) || plain != b"\xef\xbb\xbf{6,0,0,0,1,0}" {
+    // The complete no-supplier record measured on 8.3.27.2342, including its BOM.
+    const NO_SUPPLIER: &[u8] = b"\xef\xbb\xbf{6,0,0,0,1,0}";
+    if parent_marker_owner(name) != Some(group) || plain != NO_SUPPLIER {
         return false;
     }
     let inventory = |versions: super::versions::VersionsRow| {
@@ -181,7 +185,7 @@ fn parent_marker_matches(
         // Native partial save can refresh the service versions even when
         // root and version are byte-identical. Their presence remains mandatory.
         (map.len() == count
-            && ["root", "version", "versions"]
+            && [service::ROOT, service::VERSION, service::VERSIONS]
                 .iter()
                 .all(|service| map.remove(*service).is_some()))
         .then_some(map)
@@ -223,7 +227,7 @@ pub(super) fn isolated_parent_marker(
         if row.part != 0 || row.byte_len != row.data_size || row.name.eq_ignore_ascii_case(name) {
             return Ok(None);
         }
-        if row.name == "deleted" {
+        if row.name == service::DELETED {
             continue;
         }
         let Some(old) = active.get(row.name.as_str()) else {
@@ -232,7 +236,7 @@ pub(super) fn isolated_parent_marker(
         if old.part != 0 || old.byte_len != old.data_size {
             return Ok(None);
         }
-        if row.name != "versions"
+        if row.name != service::VERSIONS
             && old.sha256 != row.sha256
             && (!matches!(classify_name(&row.name), RowName::Descriptor(_))
                 || catalog.replace(row.name.as_str()).is_some())
@@ -246,7 +250,7 @@ pub(super) fn isolated_parent_marker(
             .context("missing retained configuration record")?;
         super::dynamic_overlay::read_bound_blob(input.client, &db, "Config", row)
     };
-    let config = root_configuration_uuid(&parse_row(&inflate_row(&read("root")?)?)?)?;
+    let config = root_configuration_uuid(&parse_row(&inflate_row(&read(service::ROOT)?)?)?)?;
     let descriptor = parse_row(&inflate_row(&read(&config)?)?)?;
     let group = configuration_module_group(&descriptor, &config)?;
     if parent_marker_owner(name) != Some(group.as_str()) {
@@ -274,7 +278,7 @@ pub(super) fn isolated_parent_marker(
     let versions = input
         .staged
         .iter()
-        .find(|row| row.name == "versions")
+        .find(|row| row.name == service::VERSIONS)
         .context("missing staged versions")?;
     let after = super::dynamic_overlay::read_bound_blob(input.client, &db, "ConfigSave", versions)?;
     let body = super::dynamic_overlay::read_bound_blob(input.client, &db, "Config", marker)?;
@@ -291,7 +295,7 @@ pub(super) fn isolated_parent_marker(
         name,
         &group,
         &ibcmd_restructure::configuration_service::inflate_complete_row(&body)?,
-        parse_versions(&read("versions")?)?,
+        parse_versions(&read(service::VERSIONS)?)?,
         next,
         catalog,
     ) {
