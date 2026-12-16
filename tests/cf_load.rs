@@ -593,6 +593,29 @@ fn module_edit_keeps_supplier_stream_and_rejects_corruption() {
     let mut text = fs::read(tree.join(MODULE)).unwrap();
     text.extend_from_slice(b"\r\n\r\n");
     fs::write(tree.join(MODULE), &text).unwrap();
+    let index = tree.join(".ibcmd/index.tsv");
+    let original = fs::read_to_string(&index).unwrap();
+    let module_key = original
+        .lines()
+        .find(|line| line.ends_with(MODULE))
+        .unwrap()
+        .split('\t')
+        .nth(1)
+        .unwrap();
+    let absent = "11111111-2222-4333-8444-777777777777.0";
+    fs::write(&index, original.replace(module_key, absent)).unwrap();
+    let refused = fresh_output("load-missing-target", "cf");
+    let run = load(&tree, &refused, &base);
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success()
+            && !refused.exists()
+            && error.contains(absent)
+            && error.contains("absent from the base"),
+        "{error}"
+    );
+    fs::write(index, original).unwrap();
+
     let edited = fresh_output("load-parent-result", "cf");
     let run = load(&tree, &edited, &base);
     assert!(

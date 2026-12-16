@@ -1051,8 +1051,12 @@ fn load_plan(
             &mut codec,
             limits,
         )
-        .map_err(|error| anyhow::anyhow!("failed to overlay base `{}`: {error}", base.display()))?
-        {
+        .map_err(|error| {
+            let preflight = error
+                .downcast_ref::<ibcmd_cf::overlay::OverlayError>()
+                .and_then(ibcmd_cf::overlay::OverlayError::preflight);
+            publication_error(output, &error, preflight)
+        })? {
             return Ok(());
         }
         std::io::Seek::rewind(&mut file).context("rewind base")?;
@@ -1101,21 +1105,27 @@ fn publish(
     output: &Path,
     limits: ResourceLimits,
 ) -> Result<()> {
-    publish_overlay_new(archive, patch, codec, output, limits).map_err(|error| {
-        let blockers = error
-            .preflight()
-            .map(|preflight| {
-                preflight
-                    .blockers()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default();
-        anyhow::anyhow!("failed to write `{}`: {error} {blockers}", output.display())
-    })?;
+    publish_overlay_new(archive, patch, codec, output, limits)
+        .map_err(|error| publication_error(output, &error, error.preflight()))?;
     Ok(())
+}
+
+fn publication_error(
+    output: &Path,
+    error: &dyn std::fmt::Display,
+    preflight: Option<&ibcmd_cf::overlay::OverlayPreflightError>,
+) -> anyhow::Error {
+    let blockers = preflight
+        .map(|report| {
+            report
+                .blockers()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!("failed to write `{}`: {error} {blockers}", output.display())
 }
 
 /// A sibling of `output` no run has used.
