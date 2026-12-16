@@ -44,7 +44,7 @@ use crate::restructure::caches::xdto_types::{RefNames, attribute_property};
 use crate::restructure::catalog::{AttributeFacts, type_entries};
 use crate::restructure::create;
 use crate::restructure::entry::{RefTables, pattern_types};
-use crate::restructure::extensions::{ChangedObject, ExtensionInputs};
+use crate::restructure::extensions::{AdoptionImage, ChangedObject, ExtensionInputs};
 use crate::restructure::names::{DbNames, deflate, inflate, next_number, version_row};
 use crate::restructure::object::{ObjectFacts, ObjectKind};
 use crate::restructure::registry::{self, ObjectAdditions};
@@ -1072,7 +1072,7 @@ fn isolated_catalog_section(
         && inputs.registered == 1
         && inputs.tables.is_empty()
         && extension_tables.is_empty()
-        && adoption.image == "active"
+        && adoption.image == AdoptionImage::Active
         && adoption.object.name == old.name
         && adoption
             .object
@@ -1089,7 +1089,7 @@ fn isolated_catalog_section(
         && section.line_number_length == 5
         && field.indexing == Some(0)
         && type_entries(&field.pattern_node).is_ok_and(
-            |types| matches!(types.as_slice(), [ty] if ty.tag == "S" && ty.a == (0x8000_0000 | 10)),
+            |types| matches!(types.as_slice(), [ty] if matches!(crate::restructure::schema::sql_type(ty), Ok(SqlType::NVarChar(10)))),
         ))
     .then_some(version)
 }
@@ -3083,7 +3083,7 @@ mod adopted_section_tests {
             adoptions_read: true,
             adoptions: vec![Adoption {
                 extension: "Local".into(),
-                image: "active",
+                image: AdoptionImage::Active,
                 local_version: Some([1; 8]),
                 object: AdoptedObject {
                     row: section.uuid.clone(),
@@ -3107,7 +3107,7 @@ mod adopted_section_tests {
         reject(|i| i.isolated_extension = false);
         reject(|i| i.adoptions_read = false);
         reject(|i| i.adoptions[0].local_version = None);
-        reject(|i| i.adoptions[0].image = "staged");
+        reject(|i| i.adoptions[0].image = AdoptionImage::Staged);
         reject(|i| i.adoptions[0].object.extends = None);
         reject(|i| i.adoptions[0].object.extends = Some(i.adoptions[0].object.uuid.clone()));
         reject(|i| i.adoptions.push(i.adoptions[0].clone()));

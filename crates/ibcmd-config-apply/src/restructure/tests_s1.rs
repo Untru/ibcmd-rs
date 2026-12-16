@@ -668,7 +668,7 @@ fn an_index_switch_is_let_through_and_the_untraced_ones_are_not() {
 
 /// The extensions of the infobase (S1-I): the objects they adopt come with the plan's input.
 fn with_extensions(adopted: &[(&str, &str)]) -> crate::restructure::plan::Inputs {
-    use crate::restructure::extensions::{Adoption, ExtensionInputs};
+    use crate::restructure::extensions::{Adoption, AdoptionImage, ExtensionInputs};
     use ibcmd_restructure::descriptor::AdoptedObject;
     let mut staged = inputs(OLD_ROW, NEW_ROW);
     staged.extensions = ExtensionInputs {
@@ -678,7 +678,7 @@ fn with_extensions(adopted: &[(&str, &str)]) -> crate::restructure::plan::Inputs
             .iter()
             .map(|(extension, name)| Adoption {
                 extension: (*extension).to_owned(),
-                image: "active",
+                image: AdoptionImage::Active,
                 local_version: Some([1; 8]),
                 object: AdoptedObject {
                     row: "3014d9c1-cb00-49fb-81b3-e8ced354975f".to_owned(),

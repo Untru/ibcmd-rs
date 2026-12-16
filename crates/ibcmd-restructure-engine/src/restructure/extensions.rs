@@ -51,13 +51,30 @@ use crate::restructure::schema::{DbSchema, TableView};
 use crate::restructure::storage::SchemaStorageRow;
 use ibcmd_restructure::descriptor::AdoptedObject;
 
+/// Which CAS image supplied the borrowed object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdoptionImage {
+    Active,
+    Staged,
+}
+
+impl fmt::Display for AdoptionImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Active => "active",
+            Self::Staged => "staged",
+        })
+    }
+}
+
 /// One object an extension adopts, and the image it was read from.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Adoption {
     /// The extension's name.
     pub extension: String,
     /// `active` or `staged`.
-    pub image: &'static str,
+    pub image: AdoptionImage,
     /// Registry rowversion for an enabled, infobase-scoped, non-distributed active image.
     pub local_version: Option<[u8; 8]>,
     pub object: AdoptedObject,
@@ -423,7 +440,7 @@ mod tests {
     fn adoption(extension: &str, name: &str, uuid: &str, extends: Option<&str>) -> Adoption {
         Adoption {
             extension: extension.to_owned(),
-            image: "active",
+            image: AdoptionImage::Active,
             local_version: Some([1; 8]),
             object: AdoptedObject {
                 row: uuid.to_owned(),
@@ -625,7 +642,7 @@ mod tests {
             .iter()
             .map(|entry| Adoption {
                 extension: text(entry, "extension"),
-                image: "active",
+                image: AdoptionImage::Active,
                 local_version: Some([1; 8]),
                 object: AdoptedObject {
                     row: text(&entry["object"], "row"),
