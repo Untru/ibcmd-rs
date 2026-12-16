@@ -2,7 +2,7 @@
 
 The public synthetic chart is CovTemplate in
 `tests/fixtures/1c-fixtures/tools/coverage/trial_inputs/reports/ChartOfCharacteristicTypes`
-at corpus commit 9eaf4a6ad1fc305f10e448415b59f9a3ef654deb.
+at corpus commit b04c9592debd493eed1f526f3adf9d2628756d65 (original run at 9eaf4a6ad1fc305f10e448415b59f9a3ef654deb).
 The setup function in `crates/ibcmd-edt/tests/cct_folders.rs` adds a root folder,
 a nested folder and one String(10) leaf. No customer data was used.
 
@@ -22,8 +22,8 @@ the chart's description to ValidationUtil.isTypeDescriptionSubsetOtherTypeDescri
 which accesses both type lists. A missing leaf description therefore cannot
 be supplied from its owner. An explicit empty description is a separate input.
 
-The main-configuration adapter supplies the codec's empty description only for
-an explicitly marked folder with no type. The original source stays unchanged.
+The upstream codec change in #1244 accepts an omitted description on an
+explicitly marked folder. No additional input normalization is used here. The original source stays unchanged.
 The return spelling is canonical `<type/>`. The original absence is not a
 byte-preserving round trip. Extension adoption and the vendor tree are unchanged.
 
@@ -33,7 +33,8 @@ Windows x64, runtime declaration 8.3.27, EDT 2025.2 profile and XML 2.20.
 Release v0.0.6-alpha at 7352a72dd6856d2a495bb050e113532b58c9886a,
 Windows executable SHA-256
 11c55dd0e86ba0c0179b52d4f520f24d2f100086432eebc3559ae971713d4a99.
-Base d6e96a548d105c3d3cb88ea60a3083e9bcc784f4.
+Original base d6e96a548d105c3d3cb88ea60a3083e9bcc784f4. Updated measurements
+use c811e9af83b9d13771d78ee6ef9bd135c3fdb7e2 including #1244.
 
 | Nested input | Release and base | Updated |
 | --- | --- | --- |
@@ -51,7 +52,8 @@ type elements and the owning chart's type description.
 Run the regression on both memory and directory APIs with
 `cargo test --locked -p ibcmd-edt --test cct_folders`. It compares disk output
 with the memory result and checks owner UUID, nesting, item IDs, codes and
-the actual type and qualifier after returning to EDT.
+the actual type and qualifier after returning to EDT. Re-reading this project
+must reproduce the complete XML tree.
 
 For each binary and a fresh copy PROJECT of the fixture, insert the setup
 function's predefined block immediately before the chart closing tag.

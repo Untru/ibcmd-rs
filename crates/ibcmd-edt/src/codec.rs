@@ -1152,20 +1152,6 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         BorrowedDescriptors::default()
     };
     descriptors.write_codec_input(&edt_root)?;
-    let charts = if base.is_none() {
-        crate::cct_folders::prepare(
-            project
-                .entries()
-                .iter()
-                .filter_map(|e| e.path().as_str().strip_prefix("src/")),
-            &edt_root,
-        )?
-    } else {
-        Default::default()
-    };
-    for (path, bytes) in &charts {
-        std::fs::write(edt_root.join(path), bytes).map_err(EdtError::source)?;
-    }
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
     validate_project_root(base, nature, &config)?;
     let iface_files = interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX)?;
@@ -1191,7 +1177,6 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                 } else if let Some(bytes) = common_modules
                     .codec_input(p)
                     .or_else(|| descriptors.codec_input(p))
-                    .or_else(|| charts.get(p).map(Vec::as_slice))
                 {
                     SourceEntry::from_bytes(path, bytes.to_vec()).map_err(EdtError::source)
                 } else {

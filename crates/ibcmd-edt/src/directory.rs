@@ -581,16 +581,7 @@ fn edt_to_xml(
     } else {
         BorrowedDescriptors::default()
     };
-    let charts = if base.is_none() {
-        crate::cct_folders::prepare(
-            typed_source.entries.iter().map(|e| e.path.as_str()),
-            &typed_source.root,
-        )?
-    } else {
-        Default::default()
-    };
     let typed_source = if borrowed.codec_input.is_some()
-        || !charts.is_empty()
         || !common_modules.is_empty()
         || !descriptors.is_empty()
     {
@@ -606,9 +597,6 @@ fn edt_to_xml(
         }
         common_modules.write_codec_input(&destination)?;
         descriptors.write_codec_input(&destination)?;
-        for (path, bytes) in charts {
-            fs::write(destination.join(path), bytes).map_err(EdtError::source)?;
-        }
         Inventory::scan_with_hint(&destination, &typed_source)?
     } else {
         typed_source

@@ -100,6 +100,9 @@ fn nested_folder_without_type_matches_explicit_empty_on_both_paths() {
             text.contains(&format!("<predefined>{expected}</predefined>")),
             "{text}"
         );
+        let reread = ibcmd_edt::Project::from_tree(returned.tree).unwrap();
+        let repeated = edt_to_xml(&reread, &options()).unwrap();
+        assert_eq!(repeated.tree, xml);
         assert_eq!(fs::read_to_string(path.join(CHART)).unwrap(), original);
         if let Some(first) = &baseline {
             assert_eq!(first, &text);
@@ -112,13 +115,9 @@ fn nested_folder_without_type_matches_explicit_empty_on_both_paths() {
 fn missing_leaf_and_unrelated_unsupported_field_still_fail() {
     for (folder, leaf, message) in [
         ("", "", "predefined node missing <type>"),
-        ("<unknown/>", VALUE, "unknown"),
-        (
-            "<isFolder>true</isFolder>",
-            VALUE,
-            "duplicate predefined isFolder",
-        ),
-        ("<type/><type/>", VALUE, "duplicate"),
+        ("<unknown/>", VALUE, "unexpected <unknown>"),
+        ("<isFolder>true</isFolder>", VALUE, "unexpected <isFolder>"),
+        ("<type/><type/>", VALUE, "unexpected <type>"),
     ] {
         let input = setup(folder, leaf);
         let project = read_project(input.path(), ReaderLimits::default()).unwrap();
