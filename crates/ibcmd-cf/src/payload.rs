@@ -6,6 +6,7 @@
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::io::BufRead;
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use ibcmd_core::limits::{
@@ -159,6 +160,27 @@ impl PayloadDecoder {
         self.decode_with_check(encoding, input, &mut || Ok(()))
     }
 
+    /// Check a page-backed payload without retaining the compressed or
+    /// expanded bytes. Share the same budget with the editable entries.
+    pub(crate) fn verify_raw_reader(
+        &mut self,
+        input: impl BufRead,
+        encoded: u64,
+    ) -> Result<(), PayloadDecodeError> {
+        self.budget.clone().record_payload(encoded, 0, false)?;
+        let decoded = decode_raw_deflate(
+            input,
+            encoded,
+            self.budget.decoded_bytes(),
+            self.budget.limits(),
+            self.budget.policy(),
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        )?;
+        self.budget.record_payload(encoded, decoded, true)?;
+        Ok(())
+    }
+
     fn decode_to(
         &mut self,
         encoding: PayloadEncoding,
@@ -202,6 +224,7 @@ impl PayloadDecoder {
                 accept(&[])?;
                 decode_raw_deflate(
                     input,
+                    encoded,
                     self.budget.decoded_bytes(),
                     self.budget.limits(),
                     policy,
@@ -311,16 +334,15 @@ pub fn encode_payload_with_policy(
 /// claim a limit the operator never configured, which is actively misleading in
 /// a report; both numbers below are now the ones the reader can act on.
 fn decode_raw_deflate(
-    input: &[u8],
+    mut input: impl BufRead,
+    encoded: u64,
     already_decoded: u64,
     limits: ResourceLimits,
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     accept: &mut impl FnMut(&[u8]) -> Result<(), PayloadDecodeError>,
 ) -> Result<u64, PayloadDecodeError> {
-    let encoded = u64::try_from(input.len()).unwrap_or(u64::MAX);
     let mut inflater = Decompress::new(false);
-    let mut input_offset = 0usize;
     let mut buffer = [0_u8; CODEC_BUFFER_BYTES];
 
     loop {
@@ -334,15 +356,19 @@ fn decode_raw_deflate(
             // it reaches StreamEnd. `None` preserves streaming semantics; the
             // explicit StreamEnd and full-input checks below remain the strict
             // completion gate.
-            .decompress(&input[input_offset..], &mut buffer, FlushDecompress::None)
+            .decompress(
+                input
+                    .fill_buf()
+                    .map_err(|error| PayloadDecodeError::InvalidDeflate(error.to_string()))?,
+                &mut buffer,
+                FlushDecompress::None,
+            )
             .map_err(|error| PayloadDecodeError::InvalidDeflate(error.to_string()))?;
         let consumed = usize::try_from(inflater.total_in() - before_in)
             .map_err(|_| PayloadDecodeError::CounterOverflow)?;
         let produced = usize::try_from(inflater.total_out() - before_out)
             .map_err(|_| PayloadDecodeError::CounterOverflow)?;
-        input_offset = input_offset
-            .checked_add(consumed)
-            .ok_or(PayloadDecodeError::CounterOverflow)?;
+        input.consume(consumed);
 
         let decoded_total = inflater.total_out();
         let aggregate_decoded = already_decoded
@@ -364,9 +390,13 @@ fn decode_raw_deflate(
 
         match status {
             Status::StreamEnd => {
-                if input_offset != input.len() {
+                if inflater.total_in() != encoded {
+                    let trailing = encoded
+                        .checked_sub(inflater.total_in())
+                        .ok_or(PayloadDecodeError::CounterOverflow)?;
                     return Err(PayloadDecodeError::TrailingBytes {
-                        trailing: input.len() - input_offset,
+                        trailing: usize::try_from(trailing)
+                            .map_err(|_| PayloadDecodeError::CounterOverflow)?,
                     });
                 }
                 return Ok(decoded_total);
@@ -750,6 +780,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded.bytes(), input);
+    }
+
+    #[test]
+    fn streamed_payloads_share_the_decoded_budget_and_require_exact_end() {
+        let limits = ResourceLimits::new(4, 8, 1024, 10, 200).unwrap();
+        let data = encode_payload(PayloadEncoding::RawDeflate, b"123456", limits).unwrap();
+        let mut decoder = PayloadDecoder::new(limits);
+        let verify = |decoder: &mut PayloadDecoder, bytes: &[u8]| {
+            decoder.verify_raw_reader(
+                std::io::BufReader::with_capacity(2, bytes),
+                bytes.len() as u64,
+            )
+        };
+        let mut trailing = data.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(matches!(
+            verify(&mut decoder, &trailing),
+            Err(PayloadDecodeError::TrailingBytes { trailing: 4 })
+        ));
+        assert!(verify(&mut decoder, &data[..data.len() - 1]).is_err());
+        assert_eq!(decoder.budget().decoded_bytes(), 0);
+        verify(&mut decoder, &data).unwrap();
+        assert_eq!(decoder.budget().decoded_bytes(), 6);
+        assert!(matches!(
+            decoder.decode(PayloadEncoding::RawDeflate, &data),
+            Err(PayloadDecodeError::Limit(
+                ResourceLimitError::DecodedBytesExceeded {
+                    maximum: 10,
+                    actual: 12
+                }
+            ))
+        ));
+        assert_eq!(decoder.budget().decoded_bytes(), 6);
     }
 
     #[test]

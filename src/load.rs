@@ -1039,11 +1039,28 @@ fn load_plan(
     )
     .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?;
 
-    let limits = ResourceLimits::for_input_bytes(fs::metadata(base).context("base")?.len());
+    let mut file = fs::File::open(base).context("base")?;
+    let limits = ResourceLimits::for_input_bytes(file.metadata().context("base")?.len());
+    let profile = StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid");
+    if codec.forms.is_empty() {
+        if ibcmd_cf::writer::try_publish_streamed_overlay(
+            &file,
+            output,
+            profile.clone(),
+            &patch,
+            &mut codec,
+            limits,
+        )
+        .map_err(|error| anyhow::anyhow!("failed to overlay base `{}`: {error}", base.display()))?
+        {
+            return Ok(());
+        }
+        std::io::Seek::rewind(&mut file).context("rewind base")?;
+    }
     let archive = decode_archive_uniform(
-        fs::File::open(base).context("base")?,
+        file,
         limits,
-        StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
+        profile,
         StorageProvenance::new("cf load base").expect("static provenance is valid"),
         PayloadEncoding::RawDeflate,
     )

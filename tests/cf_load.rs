@@ -547,6 +547,143 @@ fn export_with_index(base: &Path, tree: &Path) {
 }
 
 #[test]
+fn module_edit_keeps_supplier_stream_and_rejects_corruption() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use sha2::{Digest, Sha256};
+    const MODULE: &str = "CommonModules/CovTemplate/Ext/Module.bsl";
+    const PARENT: &str = "Ext/ParentConfigurations/Supplier.cf";
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage/8.3.27.2342/commonmodules");
+    let source = common::temp_dir("load-parent-source");
+    for (name, bytes) in common::files(&corpus.join("native")) {
+        let path = source.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    fs::create_dir_all(source.join(MODULE).parent().unwrap()).unwrap();
+    fs::write(
+        source.join(MODULE),
+        "\u{feff}Procedure Hello() Export\r\nEndProcedure\r\n",
+    )
+    .unwrap();
+    fs::create_dir_all(source.join(PARENT).parent().unwrap()).unwrap();
+    let supplier = ibcmd_1c_text::decode_base64_mime(
+        &fs::read_to_string(corpus.join("configuration.cf.b64")).unwrap(),
+    )
+    .unwrap();
+    fs::write(source.join(PARENT), &supplier).unwrap();
+    let id = "11111111-2222-4333-8444-555555555555";
+    fs::write(
+        source.join("Ext/ParentConfigurations.bin"),
+        format!(
+            r#"{{6,0,1,{id},0,11111111-2222-4333-8444-666666666666,"1.0","Vendor","Supplier"}}"#
+        ),
+    )
+    .unwrap();
+    let base = fresh_output("load-parent-base", "cf");
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "bootstrap", "--base-free", "--platform", "8.3.27"])
+        .arg(&*source)
+        .arg(&*base)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let tree = common::temp_dir("load-parent-index");
+    export_with_index(&base, &tree);
+    let mut text = fs::read(tree.join(MODULE)).unwrap();
+    text.extend_from_slice(b"\r\n\r\n");
+    fs::write(tree.join(MODULE), &text).unwrap();
+    let edited = fresh_output("load-parent-result", "cf");
+    let run = load(&tree, &edited, &base);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["base_export"], "index");
+    assert_eq!(report["applied"], serde_json::json!([MODULE]));
+    let hashes = |path: &Path| {
+        let file = fs::File::open(path).unwrap();
+        let archive = ibcmd_cf::archive::decode_packed_archive(
+            file,
+            ResourceLimits::default(),
+            StorageProfileId::parse("storage:cf-load-test").unwrap(),
+        )
+        .unwrap();
+        archive
+            .entries()
+            .iter()
+            .map(|e| (e.name().to_owned(), Sha256::digest(e.payload())))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = hashes(&base);
+    let after = hashes(&edited);
+    assert!(before.keys().eq(after.keys()));
+    let parent = before.keys().find(|k| k.ends_with(id)).unwrap();
+    assert_eq!(before[parent], after[parent]);
+    let changed = before
+        .keys()
+        .filter(|k| before[*k] != after[*k])
+        .collect::<Vec<_>>();
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert!(changed.iter().any(|key| key.as_str() == "versions"));
+    let back = common::temp_dir("load-parent-back");
+    assert!(common::export(&edited, &back).status.success());
+    assert_eq!(fs::read(back.join(MODULE)).unwrap(), text);
+    assert!(fs::read(back.join(PARENT)).unwrap() == supplier);
+    let visible = |dir: &Path| {
+        let mut files = common::files(dir);
+        files.remove(".ibcmd/index.tsv");
+        files.remove("ConfigDumpInfo.xml");
+        files
+    };
+    assert!(visible(&tree) == visible(&back));
+
+    // An unchanged chain is still subject to DEFLATE verification. Bind
+    // the test index to the damaged base so a full export cannot mask it.
+    let mut damaged = fs::read(&*base).unwrap();
+    let reader =
+        ibcmd_v8::reader::StreamingReader::open_default(std::io::Cursor::new(&damaged)).unwrap();
+    let offset = reader
+        .index()
+        .entry(parent)
+        .unwrap()
+        .1
+        .data
+        .as_ref()
+        .unwrap()
+        .pages[0]
+        .payload_offset;
+    damaged[offset as usize] |= 0x06; // reserved DEFLATE block type
+    let bad = fresh_output("load-parent-corrupt", "cf");
+    fs::write(&*bad, &damaged).unwrap();
+    let bad_tree = common::temp_dir("load-parent-bad-tree");
+    export_with_index(&base, &bad_tree);
+    fs::write(bad_tree.join(MODULE), text).unwrap();
+    let index = bad_tree.join(".ibcmd/index.tsv");
+    let original = fs::read_to_string(&index).unwrap();
+    fs::write(
+        index,
+        original.replace(
+            &format!("{:x}", Sha256::digest(fs::read(&*base).unwrap())),
+            &format!("{:x}", Sha256::digest(&damaged)),
+        ),
+    )
+    .unwrap();
+    let refused = fresh_output("load-parent-refused", "cf");
+    let run = load(&bad_tree, &refused, &bad);
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success()
+            && !refused.exists()
+            && error.contains(&format!("invalid CF entry {parent}"))
+            && error.contains("DEFLATE"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_indexed_tree_loads_without_exporting_the_base_again() {
     // `cf export --index` records the base and every file's digest; a load
     // onto that same base diffs against the index instead of exporting the
