@@ -527,6 +527,9 @@ pub struct ResolvedIndexes {
     pub type_index: BTreeMap<String, String>,
     pub object_refs: BTreeMap<String, String>,
     pub role_field_refs: BTreeMap<String, String>,
+    /// Reused base attribute UUID -> qualified catalog -> field. These IDs
+    /// cannot participate in the unqualified object or field indexes.
+    pub scoped_role_fields: BTreeMap<String, BTreeMap<String, String>>,
     /// Managed-form XML bodies in the explicitly supplied main source, by
     /// their form descriptor UUID. This index never adds an extension entry.
     pub form_sources: BTreeMap<String, PathBuf>,
@@ -1584,6 +1587,27 @@ fn export_extension_records_to_source(
     // own thread pool, so a worker asking for it first would wait on itself.
     if let Some(context) = active() {
         let _ = context.extended_compatibility_mode();
+        // The normal decoder can preserve opaque rows. A known ambiguous
+        // reference must fail before even preparing an overwrite destination.
+        if let Some(base) = context.base_indexes()
+            && !base.scoped_role_fields.is_empty()
+        {
+            use ibcmd_compiler_families::compiler::families::assets::{
+                SourceAssetRegistry, SourceAssetRole,
+            };
+            let route = SourceAssetRegistry
+                .route("Role", SourceAssetRole::Rights)
+                .ok_or_else(|| anyhow!("missing role rights route"))?;
+            for (name, bytes) in &original_payloads {
+                if name.ends_with(route.suffix())
+                    && let Some(uuid) = super::role_rights::ambiguous_adopted_field(bytes, base)
+                {
+                    anyhow::bail!(
+                        "ambiguous main-configuration reference UUID {uuid} in role rights without an owner"
+                    );
+                }
+            }
+        }
     }
     let logical_records = records.len() + refused.len();
     let exported = export_direct_storage_rows_to_source(

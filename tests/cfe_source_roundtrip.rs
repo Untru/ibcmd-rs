@@ -326,6 +326,7 @@ fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
         "reverse",
         "unused",
         "bare",
+        "stale",
         "same-owner",
     ] {
         let mut owners = [("Alpha", "Begin", 0), ("Beta", "End", 1)];
@@ -335,7 +336,11 @@ fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
         let mut declarations = String::new();
         let mut objects = String::new();
         for (owner, field, i) in owners {
-            let suffix = if mode == "unique" { i } else { 0 };
+            let suffix = if matches!(mode, "unique" | "stale") {
+                i
+            } else {
+                0
+            };
             declarations.push_str(&format!("<Catalog>{owner}</Catalog>"));
             let attr = format!(
                 r#"<Attribute uuid="a0000000-0000-4000-8000-00000000002{suffix}"><Properties><Name>{field}</Name></Properties></Attribute>"#
@@ -350,7 +355,7 @@ fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
             ))).unwrap();
             match mode {
                 "unused" => (),
-                "bare" => objects.push_str(&format!("<object><name>Catalog.{owner}.Attribute.{field}</name><right><name>View</name><value>true</value></right></object>")),
+                "bare" | "stale" => objects.push_str(&format!("<object><name>Catalog.{owner}.Attribute.{field}</name><right><name>View</name><value>true</value></right></object>")),
                 _ => objects.push_str(&format!("<object><name>Catalog.{owner}</name><right><name>Read</name><value>true</value><restrictionByCondition><field>{field}</field><condition>WHERE TRUE</condition></restrictionByCondition></right></object>")),
             }
         }
@@ -392,7 +397,12 @@ fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
             continue;
         }
         assert!(result.status.success(), "{mode}: {}", diagnostic);
-        report(command(&[
+        if mode == "stale" {
+            let path = main.join("Catalogs/Beta.xml");
+            let body = fs::read_to_string(&path).unwrap();
+            fs::write(path, body.replace("000000000021", "000000000020")).unwrap();
+        }
+        let exported = command(&[
             "cf".as_ref(),
             "export".as_ref(),
             "--platform".as_ref(),
@@ -401,7 +411,18 @@ fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
             main.as_os_str(),
             built.as_os_str(),
             out.as_os_str(),
-        ]));
+        ]);
+        if mode == "stale" {
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&exported.stdout),
+                String::from_utf8_lossy(&exported.stderr)
+            );
+            assert!(!exported.status.success() && !out.exists(), "{message}");
+            assert!(message.contains("ambiguous main-configuration reference UUID a0000000-0000-4000-8000-000000000020"), "{message}");
+            continue;
+        }
+        report(exported);
         let xml = fs::read_to_string(out.join(rights)).unwrap();
         if mode == "unused" {
             assert!(!xml.contains("<field>"));

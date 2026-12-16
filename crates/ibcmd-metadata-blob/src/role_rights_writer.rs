@@ -153,6 +153,12 @@ pub struct RightsTemplate {
     pub condition: String,
 }
 
+/// The restriction payload carries a field UUID inside an object entry.
+/// Its readback index must keep the same scope as the writer.
+pub fn restriction_field_key(object: &str, uuid: &str) -> String {
+    format!("{object}:{}", uuid.to_ascii_lowercase())
+}
+
 /// A written row: the plain text (with its BOM) and the names the exporter
 /// needs to read it back -- the metadata name of every object uuid it
 /// references and the name of every restriction field uuid.
@@ -576,7 +582,8 @@ fn restriction_field(
         .declared_field_uuid(object, field)
         .map_err(|detail| RoleRightsRefusal::new("unresolved restriction field", detail))?
     {
-        if let Some(existing) = field_refs.get(&uuid)
+        let key = restriction_field_key(object, &uuid);
+        if let Some(existing) = field_refs.get(&key)
             && existing != field
         {
             return Err(RoleRightsRefusal::new(
@@ -584,7 +591,7 @@ fn restriction_field(
                 format!("{existing} and {field}"),
             ));
         }
-        field_refs.insert(uuid.clone(), field.to_string());
+        field_refs.insert(key, field.to_string());
         let declared = ibcmd_schema::role_rights::DECLARED_FIELD_MARKER;
         return Ok(format!("{{\r\n{{0}},\r\n{{{declared},{uuid}}}\r\n}}"));
     }
@@ -1218,6 +1225,7 @@ pub struct SourceTreeRoleRightsSource {
     /// Files already in memory (`MetadataSourceContext::with_preloaded`).
     preloaded: crate::PreloadedSourceFiles,
     external_objects: Arc<HashMap<String, String>>,
+    scoped_fields: Arc<HashMap<String, String>>,
 }
 
 #[derive(Debug)]
@@ -1249,7 +1257,24 @@ impl SourceTreeRoleRightsSource {
             files: Arc::default(),
             preloaded,
             external_objects: Arc::default(),
+            scoped_fields: Arc::default(),
         }
+    }
+
+    pub(crate) fn set_scoped_fields(
+        &mut self,
+        fields: &BTreeMap<String, BTreeMap<String, String>>,
+    ) {
+        self.scoped_fields = Arc::new(
+            fields
+                .iter()
+                .flat_map(|(id, owners)| {
+                    owners.iter().map(move |(owner, field)| {
+                        (format!("{owner}.Attribute.{field}"), id.clone())
+                    })
+                })
+                .collect(),
+        );
     }
 
     pub(crate) fn set_external_objects(&mut self, objects: Arc<HashMap<String, String>>) {
@@ -1348,6 +1373,11 @@ impl SourceTreeRoleRightsSource {
     }
 
     fn external_uuid(&self, reference: &str) -> Result<&str, String> {
+        if let Some(id) = self.scoped_fields.get(reference) {
+            return Err(format!(
+                "ambiguous main-configuration reference UUID {id}: {reference} has no owner in the role object record"
+            ));
+        }
         self.external_objects
             .get(reference)
             .map(String::as_str)
@@ -1421,8 +1451,10 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
             ]
             .into_iter()
             .filter_map(|kind| {
+                let path = format!("{object}.{kind}.{field}");
                 self.external_objects
-                    .get(&format!("{object}.{kind}.{field}"))
+                    .get(&path)
+                    .or_else(|| self.scoped_fields.get(&path))
             });
             let first = matches.next();
             if matches.next().is_some() {
