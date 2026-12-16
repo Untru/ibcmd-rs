@@ -177,6 +177,11 @@ evidence (commit, measurement, test); finish or move (with the reason) any
 that is not. No tag while the milestone holds an open or stale issue. Details:
 "Milestone check before tagging" in `docs/release-criteria.md`.
 
+For `auto-report`, use `Refs #N` until the fix ships. After publication, check
+open reports against the release, comment with the reproducer and results,
+then close verified cases. A complete private project is optional when a
+fixture reproduces the failure. Follow [Closing auto-reports](docs/release-criteria.md#closing-auto-reports).
+
 ## Commits and PRs
 
 - Subject `type(scope): summary` (`feat(filedb): …`, `fix(xml): …`), with
