@@ -6424,7 +6424,7 @@ mod tests {
         assert_eq!(args.source_version, InfobaseConfigSourceVersion::V2_21);
         assert_eq!(args.target_profile, "platform-next");
         assert_eq!(args.profile_dir, Some(PathBuf::from("profiles-local")));
-        assert_eq!(args.revision, CfRevision::Format15);
+        assert_eq!(args.revision, Some(CfRevision::Format15));
         assert_eq!(args.storage_version, 7);
         assert_eq!(args.page_size, Some(1024));
         assert_eq!(args.reserved, 3);
