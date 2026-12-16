@@ -4654,12 +4654,12 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
                 path.to_owned().into_os_string(),
             ])
         };
-        let apply = || {
+        let apply = |target: &Path| {
             run_without_platform(&[
                 "infobase".into(),
                 "config".into(),
                 "apply".into(),
-                dbarg.clone(),
+                db_path(target),
                 platformarg.clone(),
                 "--dynamic=disable".into(),
             ])
@@ -4687,7 +4687,7 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
             session.replace("CONFIGSAVE", &stage).unwrap();
             assert_refused_apply_preserves_file(&rejected, &platformarg);
         }
-        ok(&apply());
+        ok(&apply(&db));
 
         // Ordinary unrelated user data and an index must be preserved exactly.
         let definition = TableDefinition {
@@ -4813,7 +4813,7 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
             .collect::<Vec<_>>();
         assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
         // The CLI runs in a different process, so a POSIX reader also blocks it.
-        let blocked = apply();
+        let blocked = apply(&db);
         drop(stored);
         assert!(
             !blocked.status.success(),
@@ -4826,7 +4826,7 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
         );
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
         assert_eq!(fs::read(&backup).unwrap(), prior_backup);
-        ok(&apply());
+        ok(&apply(&db));
         assert_eq!(fs::read(&backup).unwrap(), before);
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
         assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
@@ -4872,7 +4872,7 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
                 "--dynamic=disable".into(),
             ]));
         } else {
-            ok(&apply());
+            ok(&apply(&db));
         }
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
         assert_eq!(fs::read(&backup).unwrap(), before);
@@ -4887,6 +4887,17 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
         assert_eq!(recovered.config_rows("CONFIGSAVE").unwrap(), pending);
         assert_eq!(recovered.rows("APPLYCONTROL").unwrap(), control);
         assert_eq!(recovered.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        drop(recovered);
+        ok(&apply(&restored));
+        let mut recovered = ibcmd_filedb::FileDb::open(&restored).unwrap();
+        let mut replayed = recovered.config_rows("CONFIG").unwrap();
+        sort(&mut replayed);
+        assert_eq!(replayed, actual_active);
+        assert!(recovered.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert_eq!(recovered.rows("APPLYCONTROL").unwrap(), control);
+        assert_eq!(recovered.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
+        assert_eq!(fs::read(&backup).unwrap(), before);
     }
 }
 

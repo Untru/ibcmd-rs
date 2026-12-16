@@ -398,6 +398,7 @@ fn verify_catalog_addition(reference: Option<&str>) {
         }
         db.verify_table_indexes(&table).unwrap();
         assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let published_config = db.config_rows("CONFIG").unwrap();
         let reference_table = reference.map(|target| {
             let params = db.config_rows("PARAMS").unwrap();
             let cache = |name| {
@@ -444,6 +445,25 @@ fn verify_catalog_addition(reference: Option<&str>) {
                 .unwrap()
                 .nothing_to_apply
         );
+        assert_eq!(fs::read(&image).unwrap(), published);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+
+        // Replay the structural change from its real preimage in a second database.
+        let restored = scratch.0.join("restored");
+        fs::create_dir(&restored).unwrap();
+        fs::copy(&backup, restored.join("1Cv8.1CD")).unwrap();
+        let mut recovered = FileDb::open(&restored).unwrap();
+        assert_eq!(recovered.rows(&table).unwrap(), old);
+        assert!(!recovered.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(recovered);
+        let replay = apply_exact(&restored, profile).unwrap();
+        assert_eq!(replay.restructured_tables, 1);
+        let mut recovered = FileDb::open(&restored).unwrap();
+        assert_eq!(recovered.config_rows("CONFIG").unwrap(), published_config);
+        assert!(recovered.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert_eq!(recovered.table(&table).unwrap().fields, def.fields);
+        assert_eq!(recovered.rows(&table).unwrap(), actual);
+        recovered.verify_table_indexes(&table).unwrap();
         assert_eq!(fs::read(&image).unwrap(), published);
         assert_eq!(fs::read(&backup).unwrap(), before);
     }
