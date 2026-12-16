@@ -128,6 +128,7 @@ pub(crate) fn retained_template_omission(
     let (version, compat) = match profile {
         BootstrapProfile::Platform83 => ("2.20", Compat(8, 3, 27)),
         BootstrapProfile::Platform85 => ("2.21", Compat(8, 5, 1)),
+        BootstrapProfile::Platform854 => ("2.22", Compat(8, 5, 4)),
     };
     let template = decode_object(
         TEMPLATE_KIND,

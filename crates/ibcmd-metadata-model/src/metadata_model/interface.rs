@@ -87,8 +87,16 @@ pub(crate) fn validate_source(bytes: &[u8], version: &str) -> Result<()> {
         AttributeKind::Ordinary(name) if name.local() == "version")
         })
         .collect();
+    use ibcmd_platform::XmlFormat;
+    let dialects = versions
+        .first()
+        .and_then(|v| XmlFormat::from_dialect(v.value()))
+        .zip(XmlFormat::from_dialect(version));
+    let supported = dialects.is_some_and(|(source, target)| {
+        source == target || (source == XmlFormat::V2_20 && target == XmlFormat::V2_22)
+    });
     ensure!(
-        matches!(version, "2.20" | "2.21") && versions.len() == 1 && versions[0].value() == version,
+        supported && versions.len() == 1,
         "Interface unsupported XML dialect"
     );
     visit(root, &Scope::new(), false)
@@ -241,7 +249,10 @@ impl Interface {
             };
             Self::validate_identity(&head)?;
             ensure!(
-                head.to_brace() == body[Layout::HEADER],
+                head.to_brace().as_list().is_some_and(|expected| {
+                    let actual = body[Layout::HEADER].as_list().unwrap_or_default();
+                    actual.get(1..expected.len()) == Some(&expected[1..])
+                }),
                 "Interface unsupported header members"
             );
             Ok(Self { head, switchable })

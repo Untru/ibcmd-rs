@@ -261,6 +261,7 @@ pub(super) fn xml_dialect(profile: BootstrapProfile) -> &'static str {
     match profile {
         BootstrapProfile::Platform83 => "2.20",
         BootstrapProfile::Platform85 => "2.21",
+        BootstrapProfile::Platform854 => "2.22",
     }
 }
 

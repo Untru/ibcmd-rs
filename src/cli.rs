@@ -968,6 +968,7 @@ pub struct InfobaseConfigSaveArgs {
 /// `infobase config load <file.cf>` (#353): the drop-in's arguments.
 #[derive(Debug, Clone)]
 pub struct InfobaseConfigLoadArgs {
+    pub platform: Option<crate::platform::PlatformSpec>,
     pub settings: Option<PathBuf>,
     pub native_config: Option<PathBuf>,
     /// `--db-path`: a file infobase in place of a DBMS connection.

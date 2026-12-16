@@ -305,7 +305,9 @@ fn external_root(
     };
     let seeds = match source_version {
         InfobaseConfigSourceVersion::V2_20 => [&PROCESSOR, &REPORT],
-        InfobaseConfigSourceVersion::V2_21 => [&PROCESSOR_85, &REPORT_85],
+        InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22 => {
+            [&PROCESSOR_85, &REPORT_85]
+        }
     };
     let mut roots = Vec::new();
     for path in candidates {

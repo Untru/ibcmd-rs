@@ -19,6 +19,9 @@ pub enum InfobaseConfigSourceVersion {
     /// Legacy XML dialect 2.21.
     #[value(name = "2.21", alias = "21", alias = "8.5", alias = "8.5.1")]
     V2_21,
+    /// XML 2.22, read and written by 8.5.4.
+    #[value(name = "2.22", alias = "22", alias = "8.5.4")]
+    V2_22,
 }
 
 impl InfobaseConfigSourceVersion {
@@ -27,6 +30,7 @@ impl InfobaseConfigSourceVersion {
         match self {
             Self::V2_20 => "2.20",
             Self::V2_21 => "2.21",
+            Self::V2_22 => "2.22",
         }
     }
 
@@ -108,6 +112,7 @@ impl LegacyVersionAxes {
         match self.xml_dialect.as_version().components() {
             [2, 20] => Some(InfobaseConfigSourceVersion::V2_20),
             [2, 21] => Some(InfobaseConfigSourceVersion::V2_21),
+            [2, 22] => Some(InfobaseConfigSourceVersion::V2_22),
             _ => None,
         }
     }

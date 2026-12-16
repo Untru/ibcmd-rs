@@ -34,7 +34,8 @@ pub(super) fn preflight(common: &Common) -> Result<()> {
     }
     if let Some(platform) = common.platform {
         ensure!(
-            matches!(platform.release(), [8, 3, 27] | [8, 5, 1]),
+            matches!(platform.release(), [8, 3, 27] | [8, 5, 1])
+                || (common.db_path.is_some() && platform.release() == [8, 5, 4]),
             "create --apply profile is not represented for {platform}"
         );
     }
@@ -96,6 +97,7 @@ fn request_for_created(
     // .1CD leaf. The create report's db_name is its containing directory.
     common.report = None;
     let (platform, version) = match created.ibparams_profile {
+        "8.5.4" if common.db_path.is_some() => ("8.5.4", InfobaseConfigSourceVersion::V2_22),
         "8.5" => ("8.5.1", InfobaseConfigSourceVersion::V2_21),
         "8.3.27" => ("8.3.27", InfobaseConfigSourceVersion::V2_20),
         other => bail!("created storage profile {other} has no own apply executor"),

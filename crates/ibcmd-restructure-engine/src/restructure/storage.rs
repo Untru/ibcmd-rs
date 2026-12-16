@@ -45,9 +45,11 @@ impl SchemaStorageRow {
     /// Idle and with nothing left over from an earlier restructure: the only state a
     /// restructure may start from.
     pub fn is_idle(&self) -> bool {
-        self.status == STATUS_IDLE
-            && self.new_gen_created == EMPTY_GENERATION
-            && self.new_gen_dropped == EMPTY_GENERATION
+        let empty = match DbSchema::parse_strict(&self.current_schema) {
+            Ok(schema) if schema.generation().is_some() => &b"\xef\xbb\xbf{0,\r\n{0},0}"[..],
+            _ => EMPTY_GENERATION,
+        };
+        self.status == STATUS_IDLE && self.new_gen_created == empty && self.new_gen_dropped == empty
     }
 }
 

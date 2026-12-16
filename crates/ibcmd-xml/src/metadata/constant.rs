@@ -191,6 +191,7 @@ fn profile_version(profile: &ProfileId) -> Option<&'static str> {
     match profile.as_str() {
         PROFILE_220 => Some("2.20"),
         PROFILE_221 => Some("2.21"),
+        "xml-2.22" => Some("2.22"),
         _ => None,
     }
 }

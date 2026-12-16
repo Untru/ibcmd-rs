@@ -18,6 +18,7 @@ pub(super) fn extend_source(
     let version = match profile {
         BootstrapProfile::Platform83 => "2.20",
         BootstrapProfile::Platform85 => "2.21",
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
     };
     for (uuid, name) in [
         (DEFAULT, "WscSeedDefault"),

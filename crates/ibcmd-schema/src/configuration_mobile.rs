@@ -50,7 +50,7 @@ pub const FUNCTIONALITIES: [(u32, &str); 38] = [
 pub fn source_functionalities(version: Option<&str>) -> Option<&'static [(u32, &'static str)]> {
     match version {
         Some("2.17") => Some(&FUNCTIONALITIES[..FUNCTIONALITIES.len() - 1]),
-        None | Some("2.20" | "2.21") => Some(&FUNCTIONALITIES),
+        None | Some("2.20" | "2.21" | "2.22") => Some(&FUNCTIONALITIES),
         _ => None,
     }
 }

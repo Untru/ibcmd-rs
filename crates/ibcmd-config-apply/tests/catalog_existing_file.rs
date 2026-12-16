@@ -74,6 +74,7 @@ fn stage_catalog(
             "2.20",
             "1c-fixtures/coverage/8.3.27.2342/catalogs/native/Catalogs/CovTemplate.xml",
         ),
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
         BootstrapProfile::Platform85 => (
             "empty-xml-8.5.1",
             "2.21",
@@ -215,6 +216,7 @@ fn stage_catalog(
 fn exact_build(profile: BootstrapProfile) -> ExistingStructuralBuild {
     match profile {
         BootstrapProfile::Platform83 => ExistingStructuralBuild::Platform83_2214,
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
         BootstrapProfile::Platform85 => ExistingStructuralBuild::Platform85_1529,
     }
 }
@@ -343,6 +345,9 @@ fn verify_catalog_addition(reference: Option<&str>) {
             .collect::<std::collections::BTreeSet<_>>();
         let expected = match profile {
             BootstrapProfile::Platform83 => before_names.max + 1,
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
             BootstrapProfile::Platform85 => (owner.number..=before_names.max)
                 .find(|n| !occupied.contains(n))
                 .unwrap_or(before_names.max + 1),
@@ -528,6 +533,7 @@ fn staged_sheet_cf(path: &Path, profile: BootstrapProfile) -> (Vec<ConfigRow>, S
     };
     let build = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
         BootstrapProfile::Platform85 => "8.5.1.1150",
     };
     let xml = fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -884,6 +890,9 @@ fn existing_catalog_refuses_removal_and_wrong_physical_preimage() {
             BootstrapProfile::Platform83 => {
                 "existing File route requires one additive Catalog attribute"
             }
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
             BootstrapProfile::Platform85 => {
                 "1529 reusable-name allocation requires an observed existing plain Catalog own variable-string attribute addition"
             }
@@ -1078,6 +1087,9 @@ fn ambiguous_catalog_build_refuses_additive_transition() {
         let prior = fs::read(&backup).unwrap();
         let mismatched = match profile {
             BootstrapProfile::Platform83 => ExistingStructuralBuild::Platform85_1529,
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
             BootstrapProfile::Platform85 => ExistingStructuralBuild::Platform83_2214,
         };
         for (build, reason) in [

@@ -48,6 +48,7 @@ mod external_package;
 mod file_apply;
 mod file_export;
 mod first_profile;
+pub(crate) use first_profile::configured_file_platform;
 mod generation_id;
 pub mod help;
 mod import_out;
@@ -1057,6 +1058,7 @@ const LOAD: Operation = Operation {
 pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
     let common = &request.common;
     InfobaseConfigLoadArgs {
+        platform: common.platform,
         settings: common.settings.clone(),
         native_config: common.native_config.clone(),
         db_path: common.db_path.clone(),

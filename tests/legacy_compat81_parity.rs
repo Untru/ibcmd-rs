@@ -6,7 +6,7 @@
 //! and `Subsystem` first-apply).
 //!
 //! Every fixture exercised here is 100% synthetic (`CovLegacy*`) and natively
-//! proven on installed 1C:Enterprise 8.3.27.2214 and 8.5.1.1529. As each gap
+//! proven on 1C:Enterprise 8.3.27.2214, 8.5.1.1529 or 8.5.4.2072. As each gap
 //! is fixed toward 100% parity with native `ibcmd` / 1C:EDT, replace the
 //! corresponding known-gap assertion with a byte-for-byte parity assertion.
 
@@ -708,4 +708,313 @@ fn legacy_coverage_records_versions_nonfirst_and_5section_exist() {
         cfg5.trim_start_matches('\u{feff}').starts_with("{2,1,"),
         "legacy-configuration-5section.txt must start with Configuration header"
     );
+}
+
+fn file_854_fixture() -> PathBuf {
+    fixtures_root().join("coverage-records/platform-854")
+}
+
+fn file_854_cf(scratch: &Path) -> PathBuf {
+    let path = scratch.join("modern.cf");
+    let encoded = fs::read(file_854_fixture().join("modern.cf.b64")).unwrap();
+    fs::write(&path, decode_base64(&encoded)).unwrap();
+    path
+}
+
+#[test]
+fn file_854_native_first_publication_and_legacy_refusal() {
+    check_file_854_publication(false);
+}
+
+#[test]
+fn file_854_configured_without_platform_flag() {
+    check_file_854_publication(true);
+}
+
+fn check_file_854_publication(configured: bool) {
+    use ibcmd_filedb::{Cell, FileDb};
+    let scratch = common::temp_dir(if configured {
+        "file-854-env"
+    } else {
+        "file-854"
+    });
+    fs::create_dir_all(&*scratch).unwrap();
+    let fixture = file_854_fixture();
+    let db_dir = scratch.join("ib");
+    let db = format!("--db-path={}", db_dir.display());
+    let select = |cmd: &mut Command| {
+        if configured {
+            cmd.env("IBCMD_RS_PLATFORM", "8.5.4.2072");
+        } else {
+            cmd.arg("--platform=8.5.4.2072");
+        }
+        cmd.arg("--no-prompt").output().unwrap()
+    };
+    let run = |cmd: &mut Command| {
+        let o = select(cmd);
+        assert!(
+            o.status.success(),
+            "{cmd:?} failed {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    run(ibcmd_rs().args(["infobase", "create", &db, "--locale=ru_RU"]));
+    let legacy = scratch.join("old.cf");
+    let seed = fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration");
+    fs::write(
+        &legacy,
+        decode_base64(&fs::read(seed.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let file = db_dir.join("1Cv8.1CD");
+    let before = fs::read(&file).unwrap();
+    let refused = select(
+        ibcmd_rs()
+            .args(["infobase", "config", "load", &db])
+            .arg(&legacy),
+    );
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Несоответствие режима совместимости"),
+        "{refused:?}"
+    );
+    assert!(before == fs::read(file).unwrap());
+    run(ibcmd_rs()
+        .args(["infobase", "config", "load", &db])
+        .arg(file_854_cf(&scratch)));
+    run(ibcmd_rs().args(["infobase", "config", "apply", &db, "--force"]));
+    let mut database = FileDb::open(&db_dir).unwrap();
+    assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
+    assert!(database.config_rows("CONFIGSAVE").unwrap().is_empty());
+    let schema = Cell::Binary(fs::read(fixture.join("DBSchema.txt")).unwrap());
+    assert!(database.rows("DBSCHEMA").unwrap() == vec![vec![schema.clone()]]);
+    assert!(database.rows("SCHEMASTORAGE").unwrap()[0][2] == schema);
+    for name in ["_Acc59", "_AccSInf61", "_Reference60"] {
+        assert!(database.rows(name).unwrap().is_empty(), "{name}");
+    }
+    let mut count = 0;
+    for row in database.config_rows("PARAMS").unwrap() {
+        let path = if row.file_name == "DBNames" {
+            fixture.join("DBNames.txt")
+        } else if row.file_name.ends_with(".si") {
+            fixture.join(&row.file_name)
+        } else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(row.binary.as_slice())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(fs::read(&path).unwrap() == bytes, "{}", path.display());
+        count += 1;
+    }
+    assert_eq!(count, 17);
+    for marker in &database.rows("SCHEMASTORAGE").unwrap()[0][3..] {
+        assert_eq!(marker, &Cell::Binary(b"\xef\xbb\xbf{0,\r\n{0},0}".to_vec()));
+    }
+    drop(database);
+    let active = scratch.join("active.cf");
+    run(ibcmd_rs()
+        .args(["infobase", "config", "save", "--db", &db])
+        .arg(&active));
+    let tree = scratch.join("xml");
+    // Offline cf export has its own XML selector and no database binding.
+    let cf = ibcmd_rs()
+        .args(["cf", "export", "--platform=8.5.4"])
+        .arg(active)
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(cf.status.success(), "{cf:?}");
+    let expected = common::files(&fixture.join("xml"));
+    let from_database = scratch.join("from-database");
+    run(ibcmd_rs()
+        .args(["infobase", "config", "export", &db])
+        .arg(&from_database));
+    let exported = common::files(&from_database);
+    assert_eq!(exported.len(), expected.len());
+    for (name, bytes) in &expected {
+        assert!(&exported[name] == bytes, "{name}");
+    }
+    let actual = common::files(&tree);
+    assert_eq!(expected.len(), 14);
+    assert_eq!(actual.len(), expected.len());
+    for (name, bytes) in expected {
+        assert!(actual[&name] == bytes, "{name}");
+    }
+}
+
+#[test]
+fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
+    let source =
+        fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration/native");
+    let scratch = common::temp_dir("file-854-xml");
+    let input = scratch.join("input");
+    copy_dir_all(&source, &input);
+    for legacy in [true, false] {
+        let path = scratch.join(if legacy { "legacy" } else { "upgraded" });
+        if !legacy {
+            let root = input.join("Configuration.xml");
+            let xml = fs::read_to_string(&root).unwrap();
+            fs::write(&root, xml.replace(">Version8_1<", ">Version8_3_27<")).unwrap();
+        }
+        let output = ibcmd_rs()
+            .args([
+                "infobase",
+                "create",
+                "--locale=ru_RU",
+                "--platform=8.5.4",
+                "--no-prompt",
+                "--apply",
+                "--force",
+            ])
+            .arg(format!("--db-path={}", path.display()))
+            .arg(format!("--import={}", input.display()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), !legacy, "{output:?}");
+        let mut database = ibcmd_filedb::FileDb::open(&path).unwrap();
+        if legacy {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Несоответствие режима совместимости")
+            );
+            assert!(database.config_rows("CONFIG").unwrap().is_empty());
+            assert!(!database.config_rows("CONFIGSAVE").unwrap().is_empty());
+        } else {
+            assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
+            assert!(database.config_rows("CONFIGSAVE").unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn file_854_create_selects_the_seed_from_xml_before_import() {
+    let scratch = common::temp_dir("file-854-auto");
+    let db = scratch.join("ib");
+    let fixture = file_854_fixture();
+    let created = ibcmd_rs()
+        .env_remove("IBCMD_RS_PLATFORM")
+        .args(["infobase", "create", "--no-prompt", "--apply", "--force"])
+        .arg(format!("--db-path={}", db.display()))
+        .arg(format!("--import={}", fixture.join("xml").display()))
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let mut database = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let schema = ibcmd_filedb::Cell::Binary(fs::read(fixture.join("DBSchema.txt")).unwrap());
+    assert!(database.rows("DBSCHEMA").unwrap() == vec![vec![schema]]);
+    assert!(database.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
+}
+
+#[test]
+fn file_854_refuses_server_publication_before_connecting() {
+    let scratch = common::temp_dir("file-854-server");
+    fs::create_dir_all(&*scratch).unwrap();
+    let settings = scratch.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"ibcmd-rs":{"platform-version":"8.5.4.2072"}}"#,
+    )
+    .unwrap();
+    let fixture = file_854_fixture();
+    let modern_cf = file_854_cf(&scratch);
+    fs::write(scratch.join("ibcmd-rs.toml"), r#"platform = "8.5.4.2072""#).unwrap();
+    for dbms in ["PostgreSQL", "MSSQLServer"] {
+        let refused = |command: &mut Command| {
+            let output = command
+                .arg(format!("--dbms={dbms}"))
+                .args([
+                    "--db-server=127.0.0.1:1",
+                    "--db-name=test934",
+                    "--no-prompt",
+                ])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{command:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("8.5.4 publication requires a file database"),
+                "{command:?} {output:?}"
+            );
+        };
+        refused(
+            ibcmd_rs()
+                .current_dir(&*scratch)
+                .args(["infobase", "create"]),
+        );
+        for selector in [
+            "--platform=8.5.4".to_owned(),
+            "--source-version=2.22".to_owned(),
+            format!("--settings={}", settings.display()),
+            format!("--import={}", fixture.join("xml").display()),
+        ] {
+            refused(ibcmd_rs().args(["infobase", "create", &selector]));
+        }
+        refused(
+            ibcmd_rs()
+                .args(["infobase", "config", "load", "--platform=8.5.4.2072"])
+                .arg(&modern_cf),
+        );
+        refused(
+            ibcmd_rs()
+                .env_remove("IBCMD_RS_PLATFORM")
+                .args(["infobase", "config", "import"])
+                .arg(fixture.join("xml")),
+        );
+    }
+}
+
+#[test]
+fn file_854_rejects_a_previous_initial_schema_without_generation() {
+    let scratch = common::temp_dir("file-854-old-schema");
+    let db = format!("--db-path={}", scratch.join("ib").display());
+    fs::create_dir_all(&*scratch).unwrap();
+    let fixture = file_854_cf(&scratch);
+    let create = ibcmd_rs()
+        .args([
+            "infobase",
+            "create",
+            &db,
+            "--locale=ru_RU",
+            "--platform=8.5.1.1529",
+            "--no-prompt",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{create:?}");
+    let load = ibcmd_rs()
+        .args([
+            "infobase",
+            "config",
+            "load",
+            &db,
+            "--platform=8.5.4",
+            "--no-prompt",
+        ])
+        .arg(fixture)
+        .output()
+        .unwrap();
+    assert!(load.status.success(), "{load:?}");
+    let path = scratch.join("ib/1Cv8.1CD");
+    let before = fs::read(&path).unwrap();
+    let apply = ibcmd_rs()
+        .args([
+            "infobase",
+            "config",
+            "apply",
+            &db,
+            "--platform=8.5.4",
+            "--no-prompt",
+        ])
+        .output()
+        .unwrap();
+    assert!(!apply.status.success());
+    assert!(
+        String::from_utf8_lossy(&apply.stderr)
+            .contains("verified initial file schema with generation"),
+        "{apply:?}"
+    );
+    assert!(fs::read(path).unwrap() == before);
 }

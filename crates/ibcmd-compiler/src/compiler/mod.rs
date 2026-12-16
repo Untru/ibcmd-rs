@@ -415,7 +415,7 @@ fn compile_source_with_payload_limit(
 #[doc(hidden)]
 pub fn unsupported_axes_reason(axes: &CompileAxes) -> Option<String> {
     let dialect = axes.xml_dialect().as_version().components();
-    if dialect != [2, 20] && dialect != [2, 21] {
+    if !matches!(dialect, [2, 20..=22]) {
         return Some(format!(
             "legacy source compiler does not support XML dialect {}",
             axes.xml_dialect()

@@ -202,13 +202,22 @@ fn deflate_raw(input: &[u8]) -> Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
+fn wants_file_854(args: &InfobaseCreateArgs) -> bool {
+    args.db_path.is_some()
+        && args
+            .platform
+            .map(|p| p.xml_version())
+            .or(args.source_version)
+            == Some(InfobaseConfigSourceVersion::V2_22)
+}
+
 fn wants_platform_8_5(args: &InfobaseCreateArgs) -> bool {
     if let Some(platform) = args.platform {
-        return platform.xml_version() == InfobaseConfigSourceVersion::V2_21;
+        return platform.xml_version() != InfobaseConfigSourceVersion::V2_20;
     }
     matches!(
         args.source_version,
-        Some(InfobaseConfigSourceVersion::V2_21)
+        Some(InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22)
     )
 }
 
@@ -229,15 +238,63 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         ),
         _ => None,
     };
+    let mut configured;
+    let args = if let Some(path) = args.db_path.as_deref()
+        && args.platform.is_none()
+        && args.source_version.is_none()
+    {
+        configured = args.clone();
+        configured.platform = crate::dropin::configured_file_platform(
+            path,
+            args.settings.as_deref(),
+            args.native_config.as_deref(),
+        )?;
+        // The 8.5.4 empty schema must already be present before import.
+        // Keep the existing 2.20/2.21 creation defaults and named targets.
+        if configured.platform.is_none()
+            && let Some(root) = prepared_edt
+                .as_ref()
+                .map(|stage| stage.stage_root())
+                .or(args.import_dir.as_deref())
+            && let Some(source) = crate::settings::source_tree_platform(root)?
+            && source.value.xml_version() == InfobaseConfigSourceVersion::V2_22
+        {
+            configured.platform = Some(source.value);
+        }
+        &configured
+    } else {
+        args
+    };
     let locale = LocaleKind::parse(args.locale.as_deref())?;
     let platform_8_5 = wants_platform_8_5(args)
         || (args.platform.is_none()
             && args.source_version.is_none()
             && matches!(
                 prepared_edt.as_ref().map(|stage| stage.source_version),
-                Some(InfobaseConfigSourceVersion::V2_21)
+                Some(InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22)
             ));
-    let initial = InitialRows::generate(locale, platform_8_5)?;
+    let mut initial = InitialRows::generate(locale, platform_8_5)?;
+    if wants_file_854(args) {
+        initial.ibparams_profile = "8.5.4";
+        for (name, value) in &mut initial.params {
+            match *name {
+                "DBNames" => {
+                    *value = deflate_raw(include_bytes!(
+                        "../docs/apply/evidence/native-create-8.5.4/DBNames.txt"
+                    ))?
+                }
+                "ibparams.inf" => {
+                    let random = u64::from_le_bytes(
+                        uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap(),
+                    );
+                    *value = format!("\u{feff}{{20,0,0,1,\"\",1200,86400,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,-1,0,4,5,30,\"\",\r\n\
+                    {{0,\"\",3,8,3,30,\"\",\"\",\"\",{random},465,1,\"\",\"\",\"\",\"\",160,0,0,0,432000,1,0,0,\"\",1,1,600,0,2,\"/AccessToken\",\"\"}},0,0,0,0,0,432000,0,0,2,0,0,0,\r\n\
+                    {{3,6,3,60,\"\",\"\",\"\",0,465,1,\"\",\"\",\"\",\"\",600,0,2,\"\",\"\"}},0,1}}").into_bytes();
+                }
+                _ => {}
+            }
+        }
+    }
 
     let mut report = if let Some(db_path) = args.db_path.as_deref() {
         create_file_infobase(db_path, args, locale, &initial)?
@@ -255,8 +312,19 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             db_user: args.db_user.as_deref(),
             db_pwd: args.db_pwd.as_deref(),
             db_pwd_env: &args.db_pwd_env,
-            need: PlatformNeed::Given,
+            need: PlatformNeed::Publish,
         })?;
+        let import_root = prepared_edt
+            .as_ref()
+            .map(|stage| stage.stage_root())
+            .or(args.import_dir.as_deref());
+        if import_root
+            .and_then(crate::metadata_model::export::tree_version)
+            .as_deref()
+            == Some(InfobaseConfigSourceVersion::V2_22.as_str())
+        {
+            bail!("8.5.4 publication requires a file database (--db-path)");
+        }
         if is_postgres(&config.dbms) {
             create_postgres_infobase(&config, args, locale, &initial)?
         } else {
@@ -311,6 +379,7 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         report.import = Some(import_report);
     } else if let Some(load_cf) = args.load_cf.as_ref() {
         let load_args = InfobaseConfigLoadArgs {
+            platform: args.platform,
             settings: args.settings.clone(),
             native_config: args.native_config.clone(),
             db_path: args.db_path.clone(),
@@ -370,9 +439,15 @@ fn create_file_infobase(
         )
     })?;
 
-    let seed_gz = match locale {
-        LocaleKind::RuRu => FILE_EMPTY_RU_GZ,
-        LocaleKind::EnUs => FILE_EMPTY_EN_GZ,
+    let seed_gz: &[u8] = match (locale, wants_file_854(args)) {
+        (LocaleKind::RuRu, true) => {
+            include_bytes!("resources/file-infobase/ru-854-empty.1CD.gz")
+        }
+        (LocaleKind::EnUs, true) => {
+            include_bytes!("resources/file-infobase/en-854-empty.1CD.gz")
+        }
+        (LocaleKind::RuRu, false) => FILE_EMPTY_RU_GZ,
+        (LocaleKind::EnUs, false) => FILE_EMPTY_EN_GZ,
     };
     let mut decoder = GzDecoder::new(seed_gz);
     let mut raw = Vec::new();
@@ -943,6 +1018,29 @@ mod tests {
             );
             for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
                 db.verify_index(table).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn file_854_templates_start_without_users_or_configuration() {
+        let dir = crate::test_scratch::TestScratch::new("file_854_templates");
+        for locale in ["ru_RU", "en_US"] {
+            let path = dir.join(locale);
+            let mut args = file_args(&path, locale);
+            args.source_version = Some(InfobaseConfigSourceVersion::V2_22);
+            let report = create_infobase(&args).unwrap();
+            assert_eq!(report.ibparams_profile, "8.5.4");
+            let mut db = ibcmd_filedb::FileDb::open(&path).unwrap();
+            assert_eq!(db.locale(), locale);
+            for table in [
+                "CONFIG",
+                "CONFIGSAVE",
+                "V8USERS",
+                "_EXTENSIONSINFO",
+                "_EXTENSIONSINFONGS",
+            ] {
+                assert!(db.rows(table).unwrap().is_empty(), "{locale} {table}");
             }
         }
     }

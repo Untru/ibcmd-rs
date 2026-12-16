@@ -37,6 +37,7 @@ fn as_profile(platform: PlatformSpec) -> Result<BootstrapProfile> {
     match platform.release() {
         [8, 3, 27] => Ok(BootstrapProfile::Platform83),
         [8, 5, 1] => Ok(BootstrapProfile::Platform85),
+        [8, 5, 4] => Ok(BootstrapProfile::Platform854),
         _ => bail!("first-publication profile is not represented for {platform}"),
     }
 }
@@ -179,18 +180,22 @@ pub(super) fn existing_platform(
     common: &Common,
     config: &ConnectionConfig,
 ) -> Result<Option<PlatformSpec>> {
-    existing_platform_with(common, config, || {
+    let target = existing_platform_with(common, config, || {
         Settings::load(common.native_config.as_deref())
-    })
+    })?;
+    ensure!(
+        config.file_infobase.is_some() || !target.is_some_and(|p| p.release() == [8, 5, 4]),
+        "8.5.4 first publication requires a file database"
+    );
+    Ok(target)
 }
 
 pub(super) fn for_existing(
     common: &Common,
     config: &ConnectionConfig,
 ) -> Result<Option<BootstrapProfile>> {
-    existing_platform(common, config)?
-        .map(as_profile)
-        .transpose()
+    let target = existing_platform(common, config)?;
+    target.map(as_profile).transpose()
 }
 
 /// Resolve the declared target once; retain exact structural build separately
@@ -223,6 +228,21 @@ fn structural_build_for(
     }
 }
 
+/// Use the same path aliases and precedence for plain create, CF load and apply.
+pub(crate) fn configured_file_platform(
+    path: &std::path::Path,
+    settings_path: Option<&std::path::Path>,
+    native_config: Option<&std::path::Path>,
+) -> Result<Option<PlatformSpec>> {
+    let settings = settings_path.map(read_settings).transpose()?;
+    let legacy = settings_platform_build(&settings)?
+        .map(|build| crate::platform::parse(&build.to_string()))
+        .transpose()?;
+    let data = ibcmd_filedb::data_file(&absolute_path(path)?);
+    let directory = data.parent().unwrap_or(&data).display().to_string();
+    named_file_platform(None, legacy, &directory, || Settings::load(native_config))
+}
+
 /// Bind explicitly configured targets before create writes an infobase. When
 /// nothing names the target, keep create's own actual result authoritative.
 pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
@@ -230,15 +250,11 @@ pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
         if common.platform.is_some() {
             common.platform
         } else {
-            let settings = common.settings.as_deref().map(read_settings).transpose()?;
-            let legacy = settings_platform_build(&settings)?
-                .map(|build| crate::platform::parse(&build.to_string()))
-                .transpose()?;
-            let data = ibcmd_filedb::data_file(&absolute_path(path)?);
-            let directory = data.parent().unwrap_or(&data).display().to_string();
-            named_file_platform(None, legacy, &directory, || {
-                Settings::load(common.native_config.as_deref())
-            })?
+            configured_file_platform(
+                path,
+                common.settings.as_deref(),
+                common.native_config.as_deref(),
+            )?
         }
     } else {
         let config = postgres_apply::resolve(common)?;
@@ -343,6 +359,20 @@ mod tests {
             as_profile(selected.unwrap()).unwrap(),
             BootstrapProfile::Platform85
         );
+    }
+
+    #[test]
+    fn postgres_cannot_use_the_file_only_854_profile() {
+        let common = Common {
+            dbms: Some("PostgreSQL".into()),
+            db_server: Some("127.0.0.1:1".into()),
+            db_name: Some("synthetic".into()),
+            platform: Some(crate::platform::parse("8.5.4.2072").unwrap()),
+            ..Default::default()
+        };
+        let config = postgres_apply::resolve(&common).unwrap();
+        let error = for_existing_file(&common, &config).unwrap_err();
+        assert!(error.to_string().contains("requires a file database"));
     }
 
     #[test]

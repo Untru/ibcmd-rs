@@ -322,6 +322,7 @@ pub(super) fn physical_command(profile: BootstrapProfile, id: &str) -> String {
     let build = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
         BootstrapProfile::Platform85 => "8.5.1.1150",
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
     };
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{build}/corpus-catalog-pictures/native/Catalogs/CovCatalogPictureTemplate.xml"

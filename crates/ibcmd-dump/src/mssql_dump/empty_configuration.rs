@@ -37,6 +37,12 @@ const V2_21: Templates = Templates {
     config_dump_info: include_str!("empty_configuration/ConfigDumpInfo_8_5_1.xml"),
 };
 
+const V2_22: Templates = Templates {
+    configuration: include_str!("empty_configuration/Configuration_8_5_4.xml"),
+    language: include_str!("empty_configuration/Language_8_5_4.xml"),
+    config_dump_info: include_str!("empty_configuration/ConfigDumpInfo_8_5_4.xml"),
+};
+
 /// The default configuration's words in one interface language.
 pub(super) struct Language {
     configuration_name: &'static str,
@@ -69,6 +75,7 @@ pub(super) fn write(
     let templates = match source_version {
         InfobaseConfigSourceVersion::V2_20 => &V2_20,
         InfobaseConfigSourceVersion::V2_21 => &V2_21,
+        InfobaseConfigSourceVersion::V2_22 => &V2_22,
     };
     let mut configuration = templates
         .configuration
