@@ -695,25 +695,30 @@ fn root_command_interface_mismatch(root: &Path, reason: &str) -> Option<String> 
     )) {
         return None;
     }
+    disk::ordinary(root, true).ok()?;
+    disk::ordinary(path.parent()?, true).ok()?;
+    disk::ordinary(&path, false).ok()?;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
         .take((DECLARATION.len() + ROOT.len()) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    let (offset, (expected, actual)) = DECLARATION
+    let (offset, expected) = DECLARATION
         .bytes()
         .chain(ROOT.bytes())
-        .zip(bytes)
         .enumerate()
-        .find(|(_, (a, b))| a != b)?;
+        .find(|(i, expected)| bytes.get(*i) != Some(expected))?;
+    let actual = bytes
+        .get(offset)
+        .map_or_else(|| "EOF".to_owned(), |byte| format!("0x{byte:02X}"));
     let location = if offset < DECLARATION.len() {
         "XML declaration or CRLF"
     } else {
         "root element or namespace"
     };
     Some(format!(
-        "Configuration/CommandInterface.cmi: {location} mismatch at byte offset {offset} (input 0x{actual:02X}, EDT writer 0x{expected:02X})"
+        "Configuration/CommandInterface.cmi: {location} mismatch at byte offset {offset} (input {actual}, EDT writer 0x{expected:02X})"
     ))
 }
 

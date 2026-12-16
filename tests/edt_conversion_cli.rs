@@ -931,6 +931,10 @@ fn edt_root_command_interface_reports_byte_shape_without_publishing() {
         (cmi.replace("dt/cmi", "dt/other"), "byte offset 95"),
         (reordered, "does not round-trip byte-exactly"),
         (
+            cmi.replace("<visible/>", "<visible />"),
+            "does not round-trip byte-exactly",
+        ),
+        (
             cmi.replace("commandsOrder", "unknownRegion"),
             "unmodelled region",
         ),
