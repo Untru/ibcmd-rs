@@ -905,13 +905,31 @@ fn edt_root_command_interface_reports_byte_shape_without_publishing() {
         ));
         assert_eq!(fs::read(back.join(path)).unwrap(), body.as_bytes());
     }
+    let visibility = cmi.find("  <commandsVisibility>").unwrap();
+    let order = cmi.find("  <commandsOrder>").unwrap();
+    let end = cmi.find("</cmi:CommandInterface>").unwrap();
+    let reordered = [
+        &cmi[..visibility],
+        &cmi[order..end],
+        &cmi[visibility..order],
+        &cmi[end..],
+    ]
+    .concat();
     for (body, detail) in [
-        (cmi.replace("\r\n", "\n"), "byte offset 38"),
-        (format!("\u{feff}{cmi}"), "byte offset 0"),
+        (
+            cmi.replace("\r\n", "\n"),
+            "byte offset 38 (input 0x0A, EDT writer 0x0D)",
+        ),
+        (
+            format!("\u{feff}{cmi}"),
+            "byte offset 0 (input 0xEF, EDT writer 0x3C)",
+        ),
         (
             cmi.replace("cmi:", "ci:").replace("xmlns:cmi", "xmlns:ci"),
-            "byte offset 42",
+            "byte offset 42 (input 0x69, EDT writer 0x6D)",
         ),
+        (cmi.replace("dt/cmi", "dt/other"), "byte offset 95"),
+        (reordered, "does not round-trip byte-exactly"),
         (
             cmi.replace("commandsOrder", "unknownRegion"),
             "unmodelled region",
@@ -928,6 +946,11 @@ fn edt_root_command_interface_reports_byte_shape_without_publishing() {
         assert_eq!(result.status.code(), Some(2), "{message}");
         assert!(
             message.contains("CommandInterface.cmi") && message.contains(detail),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("byte offset"),
+            detail.starts_with("byte offset"),
             "{message}"
         );
         assert!(!target.exists());

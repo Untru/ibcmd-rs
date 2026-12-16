@@ -660,6 +660,12 @@ pub(crate) fn eclipse_project(bytes: &[u8], complete: bool) -> Result<EclipsePro
 fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> EdtError {
     use morph1c_pipeline::{ConvertError, KindSupport};
 
+    if let ConvertError::Read { kind, reason, .. } = &mut error
+        && kind == "Configuration"
+        && let Some(detail) = root_command_interface_mismatch(root, reason)
+    {
+        *reason = format!("{detail}. {reason}");
+    }
     if let ConvertError::Unsupported(report) = &mut error
         && report.format == Format::Edt
     {
@@ -673,6 +679,42 @@ fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> E
         }
     }
     EdtError::source(error)
+}
+
+// Both empty and populated EDT interfaces share this fixed prefix in
+// morph1c's cmi_read::serialize_edt. Only explain a proven mismatch here.
+// The body depends on the IR and cannot be inferred from the source alone.
+fn root_command_interface_mismatch(root: &Path, reason: &str) -> Option<String> {
+    use std::io::Read;
+    const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
+    const ROOT: &str = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi""#;
+    let path = root.join("Configuration").join("CommandInterface.cmi");
+    if !reason.starts_with(&format!(
+        "config interface sidecar {}: does not round-trip byte-exactly through the IR",
+        path.display()
+    )) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((DECLARATION.len() + ROOT.len()) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let (offset, (expected, actual)) = DECLARATION
+        .bytes()
+        .chain(ROOT.bytes())
+        .zip(bytes)
+        .enumerate()
+        .find(|(_, (a, b))| a != b)?;
+    let location = if offset < DECLARATION.len() {
+        "XML declaration or CRLF"
+    } else {
+        "root element or namespace"
+    };
+    Some(format!(
+        "Configuration/CommandInterface.cmi: {location} mismatch at byte offset {offset} (input 0x{actual:02X}, EDT writer 0x{expected:02X})"
+    ))
 }
 
 fn predefined_failure(root: &Path, message: &str) -> Option<String> {
