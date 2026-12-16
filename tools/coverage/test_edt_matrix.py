@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,10 +8,96 @@ from argparse import Namespace
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
+import edt_matrix as matrix
 from edt_matrix import MD, FORM, model, observe, regressions
+from edt_applicability import analyse, classify, extension_roles, measured_examples
 from check_extension_transitions import schema
 from measure_edt import (compare, execute, mutations, missing_combinations, eligible, asset_controls, measure,
                          resource_controls, prerequisite)
+
+
+class Applicability(unittest.TestCase):
+    def test_measured_register_precedes_unconfirmed_form_probes(self):
+        register = "InformationRegister.Dimension.indexing"
+        form = "Form.Button.shape"
+        missing = {register + "=Index", register + "=IndexWithAdditionalOrder",
+                   form, form + "=Oval", form + "=Auto"}
+        result = classify({register}, missing, {register + "=Index": "keys.md"})
+        self.assertEqual(result["observed"]["properties"], [register])
+        self.assertEqual(result["needs_example"]["values"], [register + "=Index"])
+        self.assertEqual(result["unknown"]["properties"], [form])
+        self.assertIn(form + "=Oval", result["unknown"]["values"])
+        self.assertEqual([r["action"] for r in result["candidates"]], ["add_example", "verify", "verify"])
+        self.assertEqual(result["candidates"][0]["source"], "keys.md")
+        self.assertFalse(measured_examples("8.5.1.1150/extension", {}, "2.21"))
+        self.assertFalse(measured_examples("8.3.27.2214/configuration", {}, "2.20"))
+
+    def test_child_ownership_is_independent_and_values_can_overlap(self):
+        field = "InformationRegister.Dimension.indexing"
+        index = {("InformationRegister", "Dimension", "Indexing"): (field, {"Index"})}
+        root = ET.fromstring(f"""<MetaDataObject xmlns="{MD}" version="2.20">
+            <InformationRegister uuid="r">
+              <Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties>
+              <ChildObjects>
+                <Dimension uuid="a"><Properties><Indexing>Index</Indexing></Properties></Dimension>
+                <Dimension uuid="b"><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+                  <Indexing>Index</Indexing></Properties></Dimension>
+              </ChildObjects>
+            </InformationRegister></MetaDataObject>""")
+        observed = {field, field + "=Index"}
+        roles, _ = extension_roles([root], index, "2.20", observed, observed)
+        for role in ("own", "adopted"):
+            self.assertEqual(roles[role]["properties"], [field])
+            self.assertEqual(roles[role]["values"], [field + "=Index"])
+        with self.assertRaisesRegex(ValueError, "differs from the report"):
+            extension_roles([root], index, "2.20", {field}, observed)
+
+    def test_root_rule_excludes_only_own_configuration(self):
+        field = "Configuration.Configuration.name"
+        index = {("Configuration", "Configuration", "Name"): (field, set())}
+        xml = f"""<MetaDataObject xmlns="{MD}" version="2.20">
+           <Configuration uuid="cfg"><Properties>{{}}<Name>A</Name></Properties></Configuration>
+           </MetaDataObject>"""
+        adopted = ET.fromstring(xml.format("<ObjectBelonging>Adopted</ObjectBelonging>"))
+        roles, exclusions = extension_roles([adopted], index, "2.20", {field}, {field})
+        self.assertEqual(roles["adopted"]["properties"], [field])
+        self.assertEqual(exclusions["own"]["properties"], [field])
+        self.assertTrue(exclusions["own"]["source"])
+        with self.assertRaisesRegex(ValueError, "own extension root"):
+            extension_roles([ET.fromstring(xml.format(""))], index, "2.20", {field}, {field})
+
+    def test_read_report_preserves_counts_and_rejects_equal_count_regression(self):
+        build, edition = "8.5.1.1150", "2.21"
+        key = "Form.Table.visible"
+        row = dict(record="property", format=edition, key=key, owner="Form",
+                   element="Table", designer="Visible", values={"true": 1})
+        digest = hashlib.sha256()
+        matrix.profile([row], build, edition, digest)
+        config, extension = build + "/configuration", build + "/extension"
+        data = dict(edition=edition, properties=[1, 1], with_edt_source=[0, 0],
+                    enum_values=[0, 0], boolean_candidates=[1, 2], unresolved_domains=[],
+                    missing=[key + "=false"])
+        report = dict(model=digest.hexdigest(), xml_only={config: data.copy(), extension: data.copy()})
+        baseline = dict(model=report["model"], cases={k: [key, key + "=true"] for k in report["xml_only"]})
+        with TemporaryDirectory() as temp, patch.object(matrix, "CORPUS", Path(temp)), \
+                patch.object(matrix, "BUILDS", {build: edition}), patch.object(matrix, "REGISTRY") as registry, \
+                patch.object(matrix, "SNAPSHOT") as snapshot:
+            registry.read_text.return_value = json.dumps(row)
+            snapshot.read_text.return_value = json.dumps(baseline)
+            folder = Path(temp) / build / "extensions/test/native"
+            folder.mkdir(parents=True)
+            (folder / "Form.xml").write_text(
+                f'<Form xmlns="{FORM}" version="{edition}"><Table><Visible>true</Visible></Table></Form>',
+                encoding="utf-8")
+            result = analyse(report)["groups"][extension]
+            self.assertEqual(result["boolean_candidates"], data["boolean_candidates"])
+            self.assertEqual(result["direct_metadata"]["unattributed"]["properties"], [key])
+            report["xml_only"][config]["missing"] = [key + "=true"]
+            with self.assertRaisesRegex(ValueError, "lost 1 witnesses"):
+                analyse(report)
+            report["xml_only"][config]["missing"] = ["unknown.property"]
+            with self.assertRaisesRegex(ValueError, "unknown inventory key"):
+                analyse(report)
 
 
 class Inventory(unittest.TestCase):
