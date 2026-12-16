@@ -403,11 +403,11 @@ fn encode(settings: &Node) -> Result<String> {
         infos.len(),
         infos.join(",")
     );
-    let columns = settings
+    let column_set = settings
         .one("columns")?
         .ok_or_else(|| anyhow!("spreadsheet has no columns"))?;
-    columns.only(&["size"])?;
-    let columns = columns.number("size")?;
+    column_set.only(&["size", "formatIndex", "columnsItem"])?;
+    let columns = column_set.number("size")?;
     let height = settings.number("height")?;
     ensure!(
         height == settings.number("vgRows")?,
@@ -437,6 +437,40 @@ fn encode(settings: &Node) -> Result<String> {
         .filter(|child| child.name == stored::FORMAT)
         .map(|node| format(node, fonts.len(), lines.len()))
         .collect::<Result<Vec<_>>>()?;
+    let format_ref = |node: &Node| -> Result<u32> {
+        let index = node.number("formatIndex")?;
+        ensure!(
+            (1..=formats.len()).contains(&(index as usize)),
+            "column format is outside table"
+        );
+        Ok(index)
+    };
+    let column_default = column_set
+        .one("formatIndex")?
+        .map(|_| format_ref(column_set))
+        .transpose()?
+        .unwrap_or(0);
+    let mut overrides = Vec::new();
+    for item in column_set
+        .children
+        .iter()
+        .filter(|node| node.name == "columnsItem")
+    {
+        item.only(&["index", "column"])?;
+        let index = item.number("index")?;
+        ensure!(
+            index < columns
+                && overrides
+                    .last()
+                    .is_none_or(|&(previous, _)| index > previous),
+            "column index is duplicate, unordered or outside columns"
+        );
+        let column = item
+            .one("column")?
+            .ok_or_else(|| anyhow!("columnsItem has no column"))?;
+        column.only(&["formatIndex"])?;
+        overrides.push((index, format_ref(column)?));
+    }
     let default_index = settings.number("defaultFormatIndex")? as usize;
     let default_format = formats
         .get(
@@ -587,7 +621,7 @@ fn encode(settings: &Node) -> Result<String> {
         formats: &formats,
         fonts: &fonts,
     }
-    .encode_with_lines(&lines))
+    .encode_with_columns(&lines, column_default, &overrides))
 }
 
 fn cell_line(node: &Node) -> Result<String> {
@@ -719,6 +753,42 @@ mod tests {
              <mxl:format><mxl:font>0</mxl:font><mxl:fillType>Text</mxl:fillType></mxl:format>\
              </Settings></Attribute></Attributes></Form>"
         )
+    }
+
+    #[test]
+    fn sparse_columns_keep_order_widths_and_optional_default() {
+        let first = "<mxl:columnsItem><mxl:index>0</mxl:index><mxl:column><mxl:formatIndex>1</mxl:formatIndex></mxl:column></mxl:columnsItem>";
+        let last = first.replace(">0<", ">3<").replace(">1<", ">2<");
+        let input = form()
+            .replace("<mxl:size>2</mxl:size>", &format!("<mxl:size>4</mxl:size>{first}{last}"))
+            .replace("<mxl:f>1", "<mxl:f>3")
+            .replace("<mxl:defaultFormatIndex>1", "<mxl:defaultFormatIndex>3")
+            .replace("<mxl:format>", "<mxl:format><mxl:width>72</mxl:width></mxl:format><mxl:format><mxl:width>120</mxl:width></mxl:format><mxl:format>");
+        for default in [0, 1] {
+            let xml = if default == 0 {
+                input.clone()
+            } else {
+                input.replace(
+                    "<mxl:size>",
+                    "<mxl:formatIndex>1</mxl:formatIndex><mxl:size>",
+                )
+            };
+            let record = with_text_cells(&xml, "Sheet").unwrap().unwrap();
+            assert!(record.contains(&format!(
+                "{{4,{default},00000000-0000-0000-0000-000000000000,2,0,1,3,2}}"
+            )));
+        }
+        for bad in [
+            input.replace(&last, first),
+            input.replace(&format!("{first}{last}"), &format!("{last}{first}")),
+            input.replace("<mxl:index>3", "<mxl:index>4"),
+            input.replace("<mxl:formatIndex>2", "<mxl:formatIndex>4"),
+            input.replace("<mxl:formatIndex>2", "<mxl:formatIndex>0"),
+            input.replace("<mxl:column>", "<mxl:column><mxl:unknown/>"),
+            input.replace("</mxl:columns>", "<mxl:unknown/></mxl:columns>"),
+        ] {
+            assert!(with_text_cells(&bad, "Sheet").is_err());
+        }
     }
 
     #[test]

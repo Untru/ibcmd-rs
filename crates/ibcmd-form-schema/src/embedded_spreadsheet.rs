@@ -156,6 +156,22 @@ impl Document<'_> {
     }
 
     pub fn encode_with_lines(&self, lines: &[String]) -> String {
+        self.encode_with_columns(lines, 0, &[])
+    }
+
+    /// The unnamed column set stores a default followed by sparse index/format pairs.
+    pub fn encode_with_columns(
+        &self,
+        lines: &[String],
+        default: u32,
+        columns: &[(u32, u32)],
+    ) -> String {
+        use std::fmt::Write;
+        let mut column_set = format!("{{{},{default},{NIL_UUID},{}", self.columns, columns.len());
+        for (index, format) in columns {
+            write!(column_set, ",{index},{format}").unwrap();
+        }
+        column_set.push('}');
         let palette = if lines.is_empty() {
             "{0}".to_owned()
         } else {
@@ -174,7 +190,7 @@ impl Document<'_> {
         format!(
             "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{},{},{palette},0,\
              {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{},2,{}{},\
-             {{{},0,00000000-0000-0000-0000-000000000000,0}},{},0,0,0,0,0,0,0,0,{},{{0}},{{0}},{{0}},\"\",\
+             {column_set},{},0,0,0,0,0,0,0,0,{},{{0}},{{0}},{{0}},\"\",\
              {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
              11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000}},0,0,0,0,0,0,0,1,0,1,\
              {}{formats},{}{fonts},0,0,0,2,{{3,3,{{-1}}}},{{3,3,{{-3}}}},0,0,0,\"\",0,\
@@ -184,7 +200,6 @@ impl Document<'_> {
             u8::from(self.template),
             self.rows.len(),
             self.rows.join(""),
-            self.columns,
             self.height,
             self.merges,
             self.formats.len(),
