@@ -147,6 +147,22 @@ pub(crate) struct CompiledEdit {
     pub removed: BTreeSet<String>,
 }
 
+pub(crate) fn compile_edit_with_base_references(
+    edited: &Path,
+    base_rows: HashMap<String, Vec<u8>>,
+    whole_diff: &TreeDiff,
+    keys: &BTreeMap<String, String>,
+    base: Option<super::ExtensionCompileContext<'_>>,
+) -> std::result::Result<CompiledEdit, LoadError> {
+    compile_edit(
+        edited,
+        base_rows,
+        whole_diff,
+        keys,
+        base.map(super::CompileContext::Extension),
+    )
+}
+
 /// Compiles the objects `diff` touches in `edited` (a tree in configuration
 /// layout) against `base_rows` (the base's entries), `keys` mapping the base
 /// export's files to their entries.
@@ -155,16 +171,7 @@ pub(crate) fn compile_edit(
     base_rows: HashMap<String, Vec<u8>>,
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
-) -> std::result::Result<CompiledEdit, LoadError> {
-    compile_edit_with_base_references(edited, base_rows, whole_diff, keys, None)
-}
-
-pub(crate) fn compile_edit_with_base_references(
-    edited: &Path,
-    base_rows: HashMap<String, Vec<u8>>,
-    whole_diff: &TreeDiff,
-    keys: &BTreeMap<String, String>,
-    base: Option<super::ExtensionCompileContext<'_>>,
+    base: Option<super::CompileContext<'_>>,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --

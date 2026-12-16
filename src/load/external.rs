@@ -69,7 +69,7 @@ pub(super) fn load_external(
         Some(&adapted.foreign),
     )
     .context("failed to export the base in the configuration layout")?;
-    let keys = keys_by_output(&exported);
+    let mut keys = keys_by_output(&exported);
     write_foreign_stubs(&scratch.0, &adapted.foreign, source_version)?;
     write_configuration_stub(&scratch.0, source_version)?;
 
@@ -102,6 +102,15 @@ pub(super) fn load_external(
     ] {
         for path in paths {
             let target = map(path).expect("mapped above");
+            // A help page shares its storage row with Help.xml. The export
+            // report names only that descriptor, even for a page-only edit.
+            if let Some((dir, page)) = target.rsplit_once('/')
+                && dir.ends_with("/Ext/Help")
+                && page.ends_with(".html")
+                && let Some(key) = keys.get(&format!("{dir}.xml")).cloned()
+            {
+                keys.entry(target.clone()).or_insert(key);
+            }
             let bytes =
                 fs::read(edited.join(path)).with_context(|| format!("failed to read {path}"))?;
             let bytes = if *path == root {
@@ -128,7 +137,14 @@ pub(super) fn load_external(
     }
 
     let base_rows = adapted.entries.iter().cloned().collect::<HashMap<_, _>>();
-    let edit = compiled::compile_edit(&scratch.0, base_rows, &internal, &keys)?;
+    let owner = format!("{}.{}", main.kind.internal_kind(), main.name);
+    let edit = compiled::compile_edit(
+        &scratch.0,
+        base_rows,
+        &internal,
+        &keys,
+        Some(super::CompileContext::External(&owner)),
+    )?;
     // The object's row goes back into the main row, under the main entry.
     let original_main = entries_text(&archive, &main.main_uuid)?;
     let mut rows = BTreeMap::new();
@@ -254,7 +270,9 @@ fn internal_bytes(path: &str, bytes: Vec<u8>, main: &header::ExternalMain) -> Ve
     };
     if path.ends_with(".xml") {
         rename::to_internal_references(&text, main.kind, &main.name).into_bytes()
-    } else if path.ends_with(".html") {
+    } else if path.ends_with(".html") && !path.contains("/Ext/Help/") {
+        // The help writer needs the original link to distinguish a literal
+        // target from a reference to the external object.
         rename::to_internal_html_references(&text, main.kind, &main.name).into_bytes()
     } else {
         bytes

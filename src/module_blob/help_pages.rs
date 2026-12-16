@@ -80,6 +80,10 @@ pub(crate) fn html_page_storage_bytes_with_attachments(
     source: Option<&MetadataSourceContext>,
     has_attachment: impl Fn(&str) -> bool,
 ) -> Result<Vec<u8>> {
+    let external_owner = match owner {
+        HtmlPageOwner::Help => source.and_then(MetadataSourceContext::external_help_owner),
+        HtmlPageOwner::Template => None,
+    };
     let source = source.map(|source| source as &dyn MetadataSource);
     let Ok(text) = std::str::from_utf8(page) else {
         return Ok(page.to_vec());
@@ -99,7 +103,15 @@ pub(crate) fn html_page_storage_bytes_with_attachments(
         let value_end = value_start + value_length;
         stored.push_str(&text[offset..value_start]);
         let value = &text[value_start..value_end];
-        match storage_attribute_value(&text, value_start, value, owner, source, &mut names)? {
+        match storage_attribute_value(
+            &text,
+            value_start,
+            value,
+            owner,
+            source,
+            external_owner,
+            &mut names,
+        )? {
             Some(rewritten) => stored.push_str(&rewritten),
             None => stored.push_str(value),
         }
@@ -144,6 +156,7 @@ fn storage_attribute_value(
     value: &str,
     owner: HtmlPageOwner,
     source: Option<&dyn MetadataSource>,
+    external_owner: Option<&str>,
     names: &mut BTreeMap<String, String>,
 ) -> Result<Option<String>> {
     if let Some(rest) = value.strip_prefix("_files/") {
@@ -192,14 +205,31 @@ fn storage_attribute_value(
         }
         _ => return Ok(None),
     };
-    if !is_stored_link_anchor(text, value_start) || !is_help_link_reference(reference) {
+    // The staged object exists under its internal name only to compile the
+    // EPF/ERF. Its literal internal links must not bind to that synthetic
+    // object. An explicitly external link, however, names it by UUID.
+    let lookup = if let Some(owner) = external_owner {
+        let belongs = |name: &str| {
+            name == owner || name.strip_prefix(owner).is_some_and(|s| s.starts_with('.'))
+        };
+        if belongs(reference) {
+            return Ok(None);
+        }
+        reference
+            .strip_prefix("External")
+            .filter(|name| belongs(name))
+            .unwrap_or(reference)
+    } else {
+        reference
+    };
+    if !is_stored_link_anchor(text, value_start) || !is_help_link_reference(lookup) {
         return Ok(None);
     }
     // A link to an object the configuration does not have is stored as the
     // readable name itself: all 89 ERP УХ helps that link one (`Subsystem.
     // ЦеныИСкидки/Help`, a form of a business process the tree lacks) hold it
     // verbatim, exactly like the `_/Help` that is no reference at all.
-    match help_reference(source, reference, "help link")? {
+    match help_reference(source, lookup, "help link")? {
         HelpReference::Resolved(uuid) => {
             names.insert(uuid.clone(), reference.to_string());
             Ok(Some(format!("../id{uuid}/{document}{fragment}")))
