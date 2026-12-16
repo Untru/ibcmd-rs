@@ -1,10 +1,23 @@
 ## ADDED Requirements
 
+### Requirement: New issue initialization
+The bot SHALL serialize issue opening with commands in the same confirmed single writer queue, add a missing Project 9 card for an open unlocked issue and initialize only an empty Status. It SHALL verify the result without editing assignees or Agent.
+
+#### Scenario: Opening before a claim
+- **GIVEN** a new issue with no card or a blank Status
+- **WHEN** the opened event runs
+- **THEN** a free issue gets Ready and an assigned issue gets In progress.
+
+#### Scenario: Immediate claim
+- **GIVEN** an open issue without a card
+- **WHEN** a valid claim runs before the opened event
+- **THEN** the claim adds and verifies the card and the delayed event preserves the assignment and In progress.
+
 ### Requirement: Public self-service ownership
-The bot SHALL accept a new `/claim` only for an open unlocked unassigned Backlog or Ready issue in the configured project, assigning only the verified command author, setting In progress and recording its own Agent line while preserving other owners' text under the confirmed single writer protocol. A sole existing owner MAY use a new command to reconcile their own partial claim; In review SHALL NOT be demoted by `/claim`.
+The bot SHALL accept a new `/claim` only for an open unlocked unassigned repository issue at any status, including unset, adding a missing card to the configured project, assigning only the verified command author, setting In progress and recording its own Agent line while preserving other owners' text under the confirmed single writer protocol. A sole existing owner MAY use a new command to reconcile their own partial claim; an assigned In review card SHALL NOT be demoted by `/claim`.
 
 #### Scenario: External contributor takes a task
-- **GIVEN** a human commenter without collaborator access and a free Backlog or Ready issue
+- **GIVEN** a human commenter without collaborator access and a free issue at any status
 - **WHEN** the commenter submits `/claim`
 - **THEN** assignment and both project fields are read back before a successful receipt is published.
 
@@ -14,9 +27,9 @@ The bot SHALL accept a new `/claim` only for an open unlocked unassigned Backlog
 - **THEN** In progress and the bot Agent line are verified without a manual Ready transition.
 
 #### Scenario: Task is not available
-- **GIVEN** another assignee, an unavailable issue state or an unknown/missing project profile
+- **GIVEN** another assignee, a closed or locked issue, an archived card or an unknown/missing project profile
 - **WHEN** `/claim` is submitted
-- **THEN** it is refused without an Assignees/Status/Agent mutation; an In review refusal names review only for that actual state, while other unavailable statuses explain the Backlog/Ready requirement.
+- **THEN** it is refused without an Assignees/Status/Agent mutation.
 
 ### Requirement: Owner-only release and review
 The bot SHALL permit only the verified sole owner to release a task or request review of their own open non-Draft PR in the same repository targeting master and explicitly referencing the issue. It SHALL NOT close issues, merge PRs or grant access.

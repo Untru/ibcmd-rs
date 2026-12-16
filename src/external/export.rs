@@ -111,6 +111,7 @@ pub fn foreign_references(
         types,
         external_report_owner: (main.kind == super::ExternalKind::Report)
             .then(|| main.object_id.clone()),
+        external_help_owner: None,
     }
 }
 
@@ -194,6 +195,9 @@ pub fn export_if_external(
         }
     }
 
+    // The load adapter also uses foreign_references, but its base tree
+    // stays in the internal configuration layout.
+    foreign.external_help_owner = Some(format!("{}.{}", main.kind.internal_kind(), main.name));
     let mut report = mssql_dump::export_packed_entries_to_source(
         archive.source_profile().as_str(),
         adapted,
@@ -278,28 +282,20 @@ fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
     unreachable!()
 }
 
-/// Renames object references in every XML/HTML file under `dir`. A file that
-/// is not UTF-8 (a legacy help page the pipeline writes through unchanged) is
-/// left as it is.
+/// Renames XML references. Help links are resolved by the dump pipeline;
+/// rewriting the rendered HTML here would also change literal URLs.
 fn rename_tree(dir: &Path, main: &ExternalMain) -> Result<()> {
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry?;
         let path = entry.path();
-        let renamable = path
-            .extension()
-            .is_some_and(|ext| ext == "xml" || ext == "html");
-        if !(entry.file_type().is_file() && renamable) {
+        if !(entry.file_type().is_file() && path.extension().is_some_and(|ext| ext == "xml")) {
             continue;
         }
         let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let renamed = if path.extension().is_some_and(|ext| ext == "html") {
-            rename::to_external_html_references(text, main.kind, &main.name)
-        } else {
-            rename::to_external_references(text, main.kind, &main.name)
-        };
+        let renamed = rename::to_external_references(text, main.kind, &main.name);
         if renamed != text {
             fs::write(path, renamed)
                 .with_context(|| format!("failed to write {}", path.display()))?;
@@ -461,6 +457,7 @@ mod tests {
     #[test]
     fn help_links_to_the_object_itself_resolve() {
         let foreign = foreign_references(&copyinfo::CopyInfo::default(), &sample_main());
+        assert!(foreign.external_help_owner.is_none());
         assert_eq!(
             foreign.objects["73380bb1-bee3-4b73-a3df-1dbea99011d2"],
             "DataProcessor.Ввод"

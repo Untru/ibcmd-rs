@@ -61,6 +61,11 @@ pub(crate) struct ExtensionCompileContext<'a> {
     pub(crate) restored: crate::extension::adopted_type_witness::DescriptorOverrides,
 }
 
+pub(crate) enum CompileContext<'a> {
+    Extension(ExtensionCompileContext<'a>),
+    External(&'a str),
+}
+
 impl<'a> ExtensionCompileContext<'a> {
     pub(crate) fn new(main: &'a crate::mssql_dump::extension::ResolvedIndexes) -> Self {
         Self {
@@ -466,6 +471,8 @@ fn edited_source_matches_export(path: &str, edited: &[u8], exported: &[u8]) -> b
         || path.ends_with(".bsl") && crate::mssql_dump::native_module_file_bytes(edited) == exported
         || path.ends_with(".xml")
             && ibcmd_xml::equal_ignoring_structural_line_endings(edited, exported)
+        || path.ends_with("/Ext/Form.xml")
+            && ibcmd_xml::source_defaults::managed_form_load_equal(edited, exported)
 }
 
 /// The loaded file exported back: the files of every object the load
@@ -1344,6 +1351,55 @@ pub fn keys_by_output(report: &StorageImageSourceExportReport) -> BTreeMap<Strin
 #[cfg(test)]
 mod tests {
     #[test]
+    fn form_readback_accepts_only_measured_221_defaults() {
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.21">
+            <AutoCommandBar name="Bar" id="-1"><ChildItems><Button name="Dismiss" id="9"><CommandName>Form.StandardCommand.Close</CommandName></Button></ChildItems></AutoCommandBar>
+            <ChildItems>
+                <LabelDecoration name="Note" id="1"><Title>text</Title></LabelDecoration>
+                <Table name="Rows" id="2"><ContextMenu name="Menu" id="3"/><AutoCommandBar name="Commands" id="4"/>
+                    <ChildItems><InputField name="Cell" id="5"><Title>value</Title><ReadOnly>true</ReadOnly></InputField></ChildItems>
+                </Table>
+            </ChildItems>
+            <Parameters><Parameter name="Text"><Type><v8:Type>xs:string</v8:Type></Type></Parameter></Parameters>
+        </Form>"#;
+        let native = form
+            .replace("<Title>text", r#"<Title formatted="false">text"#)
+            .replace("</Type>", "<v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>")
+            .replace("<Title>value</Title><ReadOnly>true</ReadOnly>", "<ReadOnly>true</ReadOnly><Title>value</Title>")
+            .replace(r#"id="4"/>"#, r#"id="4"/><ExtendedTooltip name="RowsExtendedTooltip" id="10"/>"#);
+        let same = |a: &str, b: &str| {
+            super::edited_source_matches_export(
+                "CommonForms/Example/Ext/Form.xml",
+                a.as_bytes(),
+                b.as_bytes(),
+            )
+        };
+        assert!(same(form, &native));
+        assert!(!same(&native, form));
+        for changed in [
+            native.replace("formatted=\"false\"", "formatted=\"true\""),
+            native.replace(">0<", ">42<"),
+            native.replace("Variable", "Fixed"),
+            native.replace(">true<", ">false<"),
+            native.replace("StandardCommand.Close", "StandardCommand.Cancel"),
+            native.replace("<CommandName>Form.StandardCommand.Close</CommandName>", ""),
+            native.replace("RowsExtendedTooltip", "Wrong"),
+            native.replace("id=\"10\"", "id=\"11\""),
+        ] {
+            assert!(!same(form, &changed), "{changed}");
+        }
+        assert!(!same(
+            &form.replace("2.21", "2.20"),
+            &native.replace("2.21", "2.20")
+        ));
+        assert!(!super::edited_source_matches_export(
+            "Other.xml",
+            form.as_bytes(),
+            native.as_bytes()
+        ));
+    }
+
+    #[test]
     fn filesystem_module_verification_projects_only_expected_source_bytes() {
         let raw = b"Procedure Smoke() Export\nEndProcedure\n";
         let native = b"\xef\xbb\xbfProcedure Smoke() Export\r\nEndProcedure\r\n";
@@ -1442,6 +1498,7 @@ mod tests {
             [(key.to_owned(), base.clone())].into_iter().collect(),
             &diff(&[path], &[], &[]),
             &keys(&[(path, key)]),
+            None,
         )
         .unwrap();
         assert_module_context_preserved(

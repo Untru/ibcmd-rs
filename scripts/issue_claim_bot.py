@@ -57,7 +57,7 @@ class Snapshot:
     open: bool
     locked: bool
     assignees: tuple
-    status: str
+    status: str | None
     agent: str
 
 
@@ -135,9 +135,9 @@ class GitHub:
         __typename ...on ProjectV2Field{id name dataType}
         ...on ProjectV2SingleSelectField{id name options{id name}}
       }}}}
-      repository(owner:"Untru",name:"ibcmd-rs"){issue(number:$issue){number url state locked
+      repository(owner:"Untru",name:"ibcmd-rs"){issue(number:$issue){id number url state locked
         assignees(first:20){pageInfo{hasNextPage} nodes{login}}
-        projectItems(first:100){pageInfo{hasNextPage} nodes{id isArchived project{id}
+        projectItems(first:100,includeArchived:true){pageInfo{hasNextPage} nodes{id isArchived project{id}
           status:fieldValueByName(name:"Status"){__typename ...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
           agent:fieldValueByName(name:"Agent"){__typename ...on ProjectV2ItemFieldTextValue{text}}
         }}
@@ -208,7 +208,7 @@ class GitHub:
         data = self.gql(query, {})
         self.profile((data.get("user") or {}).get("projectV2"))
 
-    def snapshot(self, number):
+    def snapshot(self, number, *, add_for=None):
         data = self.gql(self.PROJECT_QUERY, {"issue": number})
         project = (data.get("user") or {}).get("projectV2")
         status, agent, options = self.profile(project)
@@ -221,20 +221,32 @@ class GitHub:
         if items["pageInfo"]["hasNextPage"] or issue["assignees"]["pageInfo"]["hasNextPage"]:
             raise Refusal("Неполный список проекта или исполнителей; изменений нет.")
         matches = [x for x in items["nodes"] if x["project"]["id"] == project["id"]]
+        if (not matches and add_for in ("opened", "claim") and issue["state"] == "OPEN" and not issue["locked"]
+                and (add_for == "opened" or not issue["assignees"]["nodes"]) and issue.get("id")):
+            # Auto-add may have won the race. Use the verified card, never a guessed ID.
+            query = """mutation($project:ID!, $issue:ID!){
+              addProjectV2ItemById(input:{projectId:$project,contentId:$issue}){item{id}}}"""
+            result = self.gql(query, {"project": project["id"], "issue": issue["id"]})
+            added = (result.get("addProjectV2ItemById") or {}).get("item")
+            actual = self.snapshot(number)
+            if not added or added.get("id") != actual.item or actual.project != project["id"]:
+                raise ApiFailure("Добавленная карточка не подтверждена.")
+            return actual
         if len(matches) != 1 or matches[0]["isArchived"]:
-            raise Refusal("Задача должна быть добавлена в Project №9 со статусом Backlog или Ready.")
+            raise Refusal("Не удалось подтвердить активную карточку в Project №9.")
         item = matches[0]
         sv, av = item["status"], item["agent"]
-        if (not sv or sv.get("__typename") != "ProjectV2ItemFieldSingleSelectValue"
-                or sv.get("optionId") != options.get(sv.get("name"))
-                or (av is not None and av.get("__typename") != "ProjectV2ItemFieldTextValue")):
-            raise Refusal("Значения полей Project не подтверждены.")
+        if sv is not None and (sv.get("__typename") != "ProjectV2ItemFieldSingleSelectValue"
+                or sv.get("name") not in options or sv.get("optionId") != options[sv["name"]]):
+            raise Refusal("Значение Status не подтверждено.")
+        if av is not None and av.get("__typename") != "ProjectV2ItemFieldTextValue":
+            raise Refusal("Значение Agent не подтверждено.")
         text = "" if av is None else av["text"]
         if not isinstance(text, str):
             raise Refusal("Неизвестное значение Agent.")
         return Snapshot(number, project["id"], item["id"], status["id"], agent["id"],
             tuple(sorted(options.items())), issue["state"] == "OPEN", bool(issue["locked"]),
-            tuple(sorted(x["login"].casefold() for x in issue["assignees"]["nodes"])), sv["name"], text)
+            tuple(sorted(x["login"].casefold() for x in issue["assignees"]["nodes"])), sv["name"] if sv else None, text)
 
     def comment(self, number):
         return self.http("GET", f"/repos/{REPOSITORY}/issues/comments/{number}")
@@ -318,9 +330,33 @@ def authorize(event, api):
     return Request(number, comment_id, actor, user["id"], body, actual["created_at"])
 
 
+def require_single_writer(api):
+    if getattr(api, "single_writer_confirmed", False) is not True:
+        raise ApiFailure("Владелец ещё не подтвердил режим единственного редактора: ISSUE_BOT_SINGLE_WRITER_CONFIRMED должен быть true. См. docs/issue-self-service.md.")
+
+
+def initialize_issue(event, api):
+    issue = event.get("issue", {})
+    if (event.get("repository", {}).get("full_name") != REPOSITORY or "pull_request" in issue
+            or "comment" in event or not issue):
+        return "ignored"
+    require_single_writer(api)
+    number = positive(issue.get("number"))
+    state = api.snapshot(number, add_for="opened")
+    if not state.open or state.locked or state.status is not None:
+        return "ignored"
+    status = "In progress" if state.assignees else "Ready"
+    if api.snapshot(number) != state:
+        raise Refusal("Карточка изменилась до установки начального статуса.")
+    api.field(state, state.status_field, {"singleSelectOptionId": dict(state.options)[status]})
+    if api.snapshot(number) != dataclasses.replace(state, status=status):
+        raise ApiFailure("Начальный статус карточки не подтверждён.")
+    return status
+
+
 def perform(api, req):
     action, pr = command(req.body)
-    state = api.snapshot(req.issue)
+    state = api.snapshot(req.issue, add_for=action)
     if not state.open or state.locked:
         raise Refusal("Закрытая или заблокированная issue не принимает команды.")
     record = owned_record(state.agent)
@@ -332,10 +368,8 @@ def perform(api, req):
     if action == "claim":
         if state.assignees not in ((), (actor,)):
             raise Refusal("Задача уже назначена другому участнику.")
-        if state.status == "In review":
-            raise Refusal("Задача находится в In review. Команда /claim не возвращает задачу с ревью в работу.")
-        if (not state.assignees and state.status not in ("Backlog", "Ready")) or (state.assignees and state.status not in ("Backlog", "Ready", "In progress")):
-            raise Refusal("Команда /claim доступна для свободной задачи в Backlog или Ready; текущий статус не допускает назначение.")
+        if state.assignees and state.status not in (None, "Backlog", "Ready", "In progress"):
+            raise Refusal(f"Команда /claim не возвращает назначенную задачу из {state.status} в работу.")
         owner, status = req.actor, "In progress"
     elif action == "unclaim":
         if (not state.assignees and state.status == "Ready"
@@ -398,6 +432,8 @@ def perform(api, req):
 
 
 def run(event, api):
+    if event.get("action") == "opened":
+        return initialize_issue(event, api)
     req = authorize(event, api)
     if req is None:
         return "ignored"
@@ -409,8 +445,7 @@ def run(event, api):
         return "duplicate"
     receipt_id = api.receipt(req, "pending", f"@{req.actor}, проверяю команду. Начинайте работу только после итогового подтверждения; при незавершённом запуске отправьте новую команду.")
     try:
-        if getattr(api, "single_writer_confirmed", False) is not True:
-            raise ApiFailure("Владелец ещё не подтвердил режим единственного редактора: ISSUE_BOT_SINGLE_WRITER_CONFIRMED должен быть true. См. docs/issue-self-service.md.")
+        require_single_writer(api)
         if any(value["request"] > req.comment for _, value in receipts):
             raise Refusal("Более новая команда уже зарегистрирована; старая команда не применяется.")
         result = perform(api, req)

@@ -126,10 +126,11 @@ pub fn form_standard_command_group_name(uuid: &str) -> Option<&'static str> {
 }
 
 /// Maps a `Form.StandardCommand.<Name>` full command string to its UUID for
-/// the base-free writer (`Create`, `Help`, `Cancel`).
+/// the base-free writer and existing-layout fallback.
 pub fn form_base_free_standard_command_uuid(command_name: &str) -> Option<&'static str> {
     let suffix = command_name.strip_prefix("Form.StandardCommand.")?;
     match suffix {
+        "Close" => form_standard_command_uuid("", suffix),
         "Create" | "Help" | "Cancel" => form_standard_command_uuid("xs:string", suffix)
             .or_else(|| form_standard_excluded_command_uuid(suffix)),
         _ => None,

@@ -21,6 +21,10 @@ def event(body="/claim", number=10, actor="outsider", comment=100):
         "user": {"login": actor, "id": 42, "type": "User"}}}
 
 
+def opened():
+    return {"action": "opened", "repository": {"full_name": bot.REPOSITORY}, "issue": {"number": 10}}
+
+
 def initial(**changes):
     return dataclasses.replace(bot.Snapshot(10, "p", "i", "s", "a", tuple(sorted({"Ready":"r", "In progress":"w", "In review":"v", "Done":"d", "Backlog":"b"}.items())),
         True, False, (), "Ready", "Other agent: preserved\r\nSecond owner: untouched"), **changes)
@@ -52,10 +56,15 @@ class Fake:
         c["issue_url"] = f"https://api.github.com/repos/{bot.REPOSITORY}/issues/{self.e['issue']['number']}"
         return c
 
-    def snapshot(self, n):
+    def snapshot(self, n, *, add_for=None):
         self.reads += 1
         if self.on_snapshot:
             self.on_snapshot(self)
+        if self.state.item is None:
+            if add_for != "opened" and (add_for != "claim" or self.state.assignees):
+                raise bot.Refusal("missing card")
+            self.writes.append(("card", n))
+            self.state = dataclasses.replace(self.state, item="i")
         return self.state
 
     def receipts(self, req):
@@ -131,28 +140,96 @@ class Commands(unittest.TestCase):
         self.assertEqual(f.state, initial(assignees=("outsider",), status="In progress",
             agent=bot.with_record(initial().agent, req, "outsider", "In progress", None)))
 
-    def test_claim_refusal_text_distinguishes_review_from_other_states(self):
-        for status in ("In review", "Done", "In progress"):
-            for owners in ((), ("outsider",)):
-                if status == "In progress" and owners:
-                    continue
-                with self.subTest(status=status, owners=owners):
-                    state = initial(status=status, assignees=owners)
-                    f = Fake(state=state)
-                    self.assertEqual(bot.run(f.e, f), "refused")
-                    self.assertEqual((f.state, f.writes), (state, []))
-                    text = f.messages[-1][1]
-                    if status == "In review":
-                        self.assertIn("In review", text)
-                    else:
-                        self.assertIn("Backlog", text)
-                        self.assertIn("Ready", text)
-                        self.assertNotIn("review", text)
+    def test_claim_free_issue_at_any_status_but_never_take_over(self):
+        for status in [None, *dict(initial().options)]:
+            with self.subTest(status=status):
+                f = Fake(state=initial(status=status))
+                self.assertEqual(bot.run(f.e, f), "success")
+                self.assertEqual((f.state.status, f.state.assignees), ("In progress", ("outsider",)))
+                f = Fake(state=initial(status=status, assignees=("other",)))
+                self.assertEqual(bot.run(f.e, f), "refused")
+                self.assertEqual(f.writes, [])
+
+    def test_existing_owner_cannot_reset_review_or_done(self):
+        for status in ("In review", "Done"):
+            f = Fake(state=initial(status=status, assignees=("outsider",)))
+            self.assertEqual(bot.run(f.e, f), "refused")
+            self.assertIn(status, f.messages[-1][1])
+            self.assertEqual(f.writes, [])
+
+    def test_open_initializes_blank_status_only_once(self):
+        for owners, expected in [((), "Ready"), (("owner",), "In progress")]:
+            f = Fake(state=initial(status=None, assignees=owners))
+            bot.run(opened(), f)
+            bot.run(opened(), f)
+            self.assertEqual(f.state, initial(status=expected, assignees=owners))
+            self.assertEqual((len(f.writes), f.messages), (1, []))
+
+    def test_open_and_claim_in_either_order_without_card(self):
+        for claim_first in (True, False):
+            with self.subTest(claim_first=claim_first):
+                f = Fake(state=initial(item=None, status=None, agent=""))
+                if not claim_first:
+                    bot.run(opened(), f)
+                    self.assertEqual(f.state.status, "Ready")
+                self.assertEqual(bot.run(f.e, f), "success")
+                before = f.writes[:]
+                bot.run(opened(), f)
+                self.assertEqual(f.writes, before)
+                self.assertEqual(f.writes.count(("card", 10)), 1)
+                self.assertEqual((f.state.status, f.state.assignees), ("In progress", ("outsider",)))
+                self.assertEqual(bot.owned_record(f.state.agent)["owner"], "outsider")
+
+    def test_open_skips_unrelated_events_and_preserves_current_state(self):
+        for e in [dict(opened(), repository={"full_name":"other/repo"}),
+                  dict(opened(), issue={"number":10, "pull_request":{}})]:
+            f = Fake(state=initial(status=None))
+            self.assertEqual(bot.run(e, f), "ignored")
+            self.assertEqual(f.reads, 0)
+        for state in [initial(open=False, status=None), initial(locked=True, status=None),
+                      initial(status="Backlog"), initial(status="In review"), initial(status="Done")]:
+            f = Fake(state=state)
+            bot.run(opened(), f)
+            self.assertEqual(f.writes, [])
+
+    def test_open_checks_single_writer_and_drift(self):
+        f = Fake(state=initial(status=None))
+        f.single_writer_confirmed = False
+        with self.assertRaises(bot.ApiFailure):
+            bot.run(opened(), f)
+        self.assertEqual(f.writes, [])
+        f.single_writer_confirmed = True
+        def drift(api):
+            if api.reads == 2:
+                api.state = initial(status="In progress", assignees=("other",))
+        f.on_snapshot = drift
+        with self.assertRaises(bot.Refusal):
+            bot.run(opened(), f)
+        self.assertEqual(f.writes, [])
+
+    def test_open_requires_verified_status_write(self):
+        f = Fake(state=initial(status=None))
+        f.field = lambda *args: None
+        with self.assertRaises(bot.ApiFailure):
+            bot.run(opened(), f)
+        self.assertEqual(f.state, initial(status=None))
+
+    def test_unset_status_owner_can_finish_partial_claim(self):
+        f = Fake(state=initial(status=None, assignees=("outsider",)))
+        self.assertEqual(bot.run(f.e, f), "success")
+        self.assertEqual(f.state.status, "In progress")
+        self.assertEqual([kind for kind, _ in f.writes], ["s", "a"])
+
+    def test_missing_card_does_not_authorize_other_commands_or_a_takeover(self):
+        for body, owners in [("/claim", ("other",)), ("/unclaim", ()), ("/review #123", ())]:
+            f = Fake(event(body), initial(item=None, status=None, agent="", assignees=owners))
+            self.assertEqual(bot.run(f.e, f), "refused")
+            self.assertEqual(f.writes, [])
 
     def test_refusals_do_not_change_tracking(self):
         for state, body in [(initial(assignees=("someone",)), "/claim"),
             (initial(status="Backlog", assignees=("someone",)),"/claim"), (initial(status="Backlog", assignees=("a","b")),"/claim"), (initial(assignees=("a","b")), "/unclaim"),
-            (initial(status="In progress"),"/claim"), (initial(status="Done"),"/claim"), (initial(open=False),"/claim"),
+            (initial(open=False),"/claim"),
             (initial(locked=True),"/claim"), (initial(),"/review #123"), (initial(status="In progress"),"/unclaim"),
             (initial(assignees=("outsider",), status="In review"),"/claim"), (initial(),"/claim\n$(whoami)"),
             (initial(agent="Claim bot: broken"),"/claim"), (initial(agent="Other: " + "x"*1000),"/claim")]:
@@ -351,7 +428,7 @@ def profile():
 
 
 def snapshot_response():
-    return {"data":{"user":{"projectV2":profile()},"repository":{"issue":{"number":10,"url":f"https://github.com/{bot.REPOSITORY}/issues/10","state":"OPEN","locked":False,
+    return {"data":{"user":{"projectV2":profile()},"repository":{"issue":{"id":"node10","number":10,"url":f"https://github.com/{bot.REPOSITORY}/issues/10","state":"OPEN","locked":False,
         "assignees":{"pageInfo":{"hasNextPage":False},"nodes":[]},"projectItems":{"pageInfo":{"hasNextPage":False},"nodes":[
         {"id":"i","isArchived":False,"project":{"id":"p"},"status":{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"Ready","optionId":"r"},"agent":{"__typename":"ProjectV2ItemFieldTextValue","text":initial().agent}}]}}}}}
 
@@ -360,6 +437,37 @@ class HttpContract(unittest.TestCase):
     def test_real_snapshot_parser(self):
         api=bot.GitHub("repo-test","project-test",Opener(snapshot_response()))
         self.assertEqual(api.snapshot(10),initial())
+
+    def test_card_added_by_verified_issue_id_and_blank_status_read_back(self):
+        missing = snapshot_response()
+        missing["data"]["repository"]["issue"]["projectItems"]["nodes"].clear()
+        blank = snapshot_response()
+        blank["data"]["repository"]["issue"]["projectItems"]["nodes"][0]["status"] = None
+        for action in ("claim", "opened"):
+            added = {"data": {"addProjectV2ItemById": {"item": {"id": "i"}}}}
+            opener = Opener(missing, added, blank)
+            api = bot.GitHub("repo", "project", opener)
+            self.assertEqual(api.snapshot(10, add_for=action), initial(status=None))
+            request = opener.requests[1][0]
+            self.assertEqual(request.headers["Authorization"], "Bearer project")
+            mutation = json.loads(request.data)
+            self.assertIn("addProjectV2ItemById", mutation["query"])
+            self.assertEqual(mutation["variables"], {"project": "p", "issue": "node10"})
+            added["data"]["addProjectV2ItemById"]["item"]["id"] = "other"
+            with self.assertRaises(bot.ApiFailure):
+                bot.GitHub("a", "b", Opener(missing, added, blank)).snapshot(10, add_for=action)
+
+    def test_no_card_creation_for_ineligible_claims(self):
+        for key, value in [("locked", True), ("state", "CLOSED"), ("id", None),
+                           ("assignees", {"pageInfo":{"hasNextPage":False}, "nodes":[{"login":"other"}]})]:
+            response = snapshot_response()
+            issue = response["data"]["repository"]["issue"]
+            issue["projectItems"]["nodes"].clear()
+            issue[key] = value
+            opener = Opener(response)
+            with self.assertRaises(bot.Refusal):
+                bot.GitHub("a", "b", opener).snapshot(10, add_for="claim")
+            self.assertEqual(len(opener.requests), 1)
 
     def test_missing_secret_before_assignment(self):
         api=bot.GitHub("repo-test","",Opener())

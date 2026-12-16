@@ -237,14 +237,14 @@ impl FileDb {
     }
 
     /// Read-only registry inventory includes measured distributed flags,
-    /// without broadening the existing source/export reader's admission.
+    /// with bounded reads and validation of inactive separation fields.
     pub fn extension_registry_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
-        extensions::read_registry(&mut self.pager, &self.tables, true, true)
+        extensions::read_source_registry(&mut self.pager, &self.tables, true)
     }
 
     /// Same measured inventory grammar, with complete Source accounting.
     pub fn extension_registry_inventory_source(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
-        extensions::read_registry(&mut self.pager, &self.tables, true, false)
+        extensions::read_source_registry(&mut self.pager, &self.tables, false)
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {

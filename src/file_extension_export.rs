@@ -232,7 +232,11 @@ fn infer_dialect(db: &mut FileDb, name: &str) -> Result<InfobaseConfigSourceVers
     }
     let manifest = CasManifest::decode_source(&packed)?;
     let version = match manifest.identity().storage_format {
-        80327 => InfobaseConfigSourceVersion::V2_20,
+        _ if legacy_file_manifest(&manifest)
+            && (!staged || manifest.identity().storage_format == 80327) =>
+        {
+            InfobaseConfigSourceVersion::V2_20
+        }
         80501 => InfobaseConfigSourceVersion::V2_21,
         _ => bail!("unclassified File extension CAS storage profile"),
     };
@@ -242,12 +246,20 @@ fn infer_dialect(db: &mut FileDb, name: &str) -> Result<InfobaseConfigSourceVers
     Ok(version)
 }
 
+fn active_content_key(row: &ConfigRow, markers: &mut BTreeSet<String>) -> Result<Option<CasHash>> {
+    validate_part(row)?;
+    if row.binary.is_empty() && markers.remove(&row.file_name) {
+        return Ok(None);
+    }
+    Ok(Some(CasHash::parse_hex(&row.file_name)?))
+}
+
 fn capture_named_27(
     db: &mut FileDb,
     name: &str,
     version: InfobaseConfigSourceVersion,
 ) -> Result<(ibcmd_core::storage::StorageImage, BaseIndexProvider)> {
-    let registry = db.extension_registry()?;
+    let registry = db.extension_registry_inventory()?;
     // Native 8.3.27 accepts Cyrillic case changes and trailing ASCII spaces;
     // it does not require the caller to reproduce the stored spelling.
     let requested = name.trim_end_matches(' ').to_lowercase();
@@ -269,16 +281,33 @@ fn capture_named_27(
     if !read_rows(db, "CONFIGSAVE")?.is_empty() {
         bail!("prepared main configuration is not supported for file extension export");
     }
+    ensure!(
+        !selected.used_in_distributed_infobase,
+        "distributed file extensions are not supported"
+    );
     let info = crate::mssql_extensions::decode_file_extension_zipped_info(&selected.zipped_info)
         .with_context(|| format!("invalid file registry envelope for extension {name:?}"))?;
     let prefix = format!(
         "{}__",
         crate::mssql_extension_stage::extension_namespace_prefix(selected.physical_id)
     );
+    // A neighbouring installed extension can have a structural marker in
+    // the same table. It is not a content hash. Only consume each exact,
+    // registered, empty marker once.
+    let mut markers: BTreeSet<_> = ids
+        .into_iter()
+        .map(|id| {
+            format!(
+                "dbStruFinal{}",
+                crate::mssql_extension_stage::extension_namespace_prefix(id)
+            )
+        })
+        .collect();
     let mut active = BTreeMap::<CasHash, CasStorageRow>::new();
     for row in read_rows(db, "CONFIGCAS")? {
-        validate_part(&row)?;
-        let hash = CasHash::parse_hex(&row.file_name)?;
+        let Some(hash) = active_content_key(&row, &mut markers)? else {
+            continue;
+        };
         if active
             .insert(hash, CasStorageRow::new(hash, row.binary))
             .is_some()
@@ -335,6 +364,14 @@ fn capture_named_27(
     Ok((image, base))
 }
 
+// Native 8.3.27 stores the extension's compatibility mode in configinfo.
+// The 8.3.14 variant was measured with a feature-free header (revision 216).
+fn legacy_file_manifest(manifest: &CasManifest) -> bool {
+    let identity = manifest.identity();
+    identity.storage_format == 80327
+        || (identity.storage_format == 80314 && identity.features.is_empty())
+}
+
 fn resolve_file_cas_image(
     root: CasHash,
     rows: Vec<CasStorageRow>,
@@ -344,9 +381,9 @@ fn resolve_file_cas_image(
         .find(|row| row.hash == root)
         .context("missing file CAS root")?;
     let manifest = CasManifest::decode(&root_row.packed)?;
-    if manifest.identity().storage_format != 80327 {
+    if !legacy_file_manifest(&manifest) {
         bail!(
-            "file extension storage format {} is not the measured 80327 profile",
+            "file extension storage format {} is not a measured 8.3.27 file profile",
             manifest.identity().storage_format
         );
     }
@@ -381,8 +418,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_single_empty_registered_structure_marker_is_not_a_hash() {
+        let marker = "dbStruFinal00000000-0000-0000-0000-000000000001".to_owned();
+        let mut row = ConfigRow {
+            file_name: marker.clone(),
+            part_no: 0,
+            attributes: 0,
+            data_size: 0,
+            binary: vec![],
+            creation: ibcmd_filedb::Timestamp([0; 7]),
+            modified: ibcmd_filedb::Timestamp([0; 7]),
+        };
+        let mut markers = BTreeSet::from([marker]);
+        row.part_no = 1;
+        assert!(active_content_key(&row, &mut markers).is_err());
+        row.part_no = 0;
+        row.binary.push(1);
+        row.data_size = 1;
+        assert!(active_content_key(&row, &mut markers).is_err());
+        row.binary.clear();
+        row.data_size = 0;
+        assert!(active_content_key(&row, &mut markers).unwrap().is_none());
+        assert!(active_content_key(&row, &mut markers).is_err());
+    }
+
+    #[test]
     fn file_cas_refuses_unmeasured_storage_formats() {
         assert!(image(80327).is_ok());
+        assert!(image(80314).is_ok());
         for format in [80324, 80501] {
             assert!(
                 image(format).is_err(),

@@ -130,6 +130,43 @@ pub fn format_native_shortcut(text: &str) -> Option<String> {
     ibcmd_format_schema::form::format_shortcut_value(text)
 }
 
+/// Only slots with a corresponding native form reader may accept host aliases.
+pub fn supports_portable_shortcut(owner: &str) -> bool {
+    matches!(
+        owner,
+        "Command"
+            | "Table"
+            | "LabelDecoration"
+            | "PictureDecoration"
+            | "Page"
+            | "UsualGroup"
+            | "InputField"
+            | "LabelField"
+            | "CheckBoxField"
+            | "PictureField"
+            | "RadioButtonField"
+    )
+}
+
+/// Preserve the original Windows codec outside the measured form slots.
+pub fn format_item_shortcut(owner: &str, text: &str) -> Option<String> {
+    use ibcmd_1c_vocab::{ShortcutModifierStyle, parse_common_command_shortcut_value_with_style};
+
+    if !supports_portable_shortcut(owner)
+        || (!text.starts_with("Cmd+") && !text.starts_with("Option+"))
+    {
+        return format_native_shortcut(text);
+    }
+    // Require a canonical macOS spelling. Mixed and repeated modifiers
+    // must not collapse to the same tuple through the bitmask parser.
+    let windows = text
+        .replacen("Cmd+", "Ctrl+", 1)
+        .replacen("Option+", "Alt+", 1);
+    let raw = format_native_shortcut(&windows)?;
+    let mac = parse_common_command_shortcut_value_with_style(&raw, ShortcutModifierStyle::Macos)?;
+    (mac == text).then_some(raw)
+}
+
 /// One `<Event>` of an item, as the source names it.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeEvent<'a> {
@@ -6534,6 +6571,41 @@ fn resolve_metadata_data_path_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_form_shortcuts_preserve_physical_key_and_mask() {
+        for (win, mac, raw) in [
+            ("Ctrl+S", "Cmd+S", "{0,83,8}"),
+            ("Alt+S", "Option+S", "{0,83,16}"),
+            (
+                "Ctrl+Alt+Shift+Num +",
+                "Cmd+Option+Shift+Num +",
+                "{0,107,28}",
+            ),
+        ] {
+            for xml in [win, mac] {
+                assert_eq!(format_item_shortcut("Command", xml).as_deref(), Some(raw));
+            }
+        }
+        for bad in [
+            "Cmd+Alt+S",
+            "Ctrl+Option+S",
+            "Cmd+Cmd+S",
+            "Option+F13",
+            "Cmd+Num 01",
+        ] {
+            assert_eq!(format_item_shortcut("Command", bad), None);
+        }
+        for owner in ["Button", "ContextMenu", "CalendarField"] {
+            for foreign in ["Cmd+S", "Option+S"] {
+                assert_eq!(format_item_shortcut(owner, foreign), None);
+            }
+            assert_eq!(
+                format_item_shortcut(owner, "Ctrl+S").as_deref(),
+                Some("{0,83,8}")
+            );
+        }
+    }
 
     #[test]
     fn space_shortcuts_keep_the_measured_key_and_modifiers() {

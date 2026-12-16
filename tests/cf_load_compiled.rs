@@ -746,6 +746,35 @@ fn a_root_property_edit_of_an_external_data_processor_loads() {
 }
 
 #[test]
+fn a_help_caption_edit_of_an_external_data_processor_loads() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage-records/epf-help-links");
+    let temp = common::Scratch::new("compiled-epf-help");
+    let base = temp.join("input.epf");
+    let tree = temp.join("edited");
+    fs::write(
+        &base,
+        crate::coverage_corpus::decode_base64(&fs::read(root.join("input.epf.b64")).unwrap()),
+    )
+    .unwrap();
+    let run = common::export(&base, &tree);
+    assert!(run.status.success(), "{run:?}");
+    common::assert_tree_eq(&root.join("expected"), &tree);
+
+    let page = "ТестСправка/Ext/Help/ru.html";
+    edit(&tree.join(page), "своя страница", "обновлённая страница");
+    let report = assert_loads_back(&tree, &base, "compiled-epf-help", "epf");
+    assert_eq!(report["applied"], serde_json::json!([page]));
+
+    edit(
+        &tree.join(page),
+        "DataProcessor.ТестСправка/Help",
+        "ExternalDataProcessor.ТестСправка/Help",
+    );
+    assert_loads_back(&tree, &base, "compiled-epf-external-link", "epf");
+}
+
+#[test]
 fn a_form_xml_edit_of_an_external_data_processor_loads() {
     let (base, tree) = exported("test_processor", "input.epf", "compiled-epf-form");
     edit(

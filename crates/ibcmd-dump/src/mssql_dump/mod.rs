@@ -2702,6 +2702,9 @@ pub struct ForeignReferences {
     pub types: Vec<(String, String, String)>,
     /// Internal row identity of the adapted external report, if present.
     pub external_report_owner: Option<String>,
+    /// Internal qualified name of a standalone EPF/ERF. Only links resolved
+    /// from stored UUIDs use its external spelling in an exported help page.
+    pub external_help_owner: Option<String>,
 }
 
 /// Same as [`export_packed_cf_archive_to_source`] for `(name, packed payload)`
@@ -3605,6 +3608,10 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    let mut help_refs = help_refs;
+    if let Some(owner) = foreign.and_then(|refs| refs.external_help_owner.as_deref()) {
+        externalize_help_references(&mut help_refs, owner);
+    }
     let mut metadata_field_declarations = metadata_field_declarations;
     if let Some(extension) = extension::active() {
         extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
@@ -11082,6 +11089,7 @@ fn respell_any_ib_ref_by_compatibility(
             &ForeignReferences {
                 objects: BTreeMap::new(),
                 external_report_owner: None,
+                external_help_owner: None,
                 types: vec![(
                     ANY_IB_REF_TYPE_ID.to_owned(),
                     "cfg:AnyRef".to_owned(),
