@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+	<Report uuid="40000000-0000-4000-8000-000000000002">
+		<InternalInfo>
+			<xr:GeneratedType name="ReportObject.SampleReport" category="Object">
+				<xr:TypeId>40000001-0000-4000-8000-000000000002</xr:TypeId>
+				<xr:ValueId>40000002-0000-4000-8000-000000000002</xr:ValueId>
+			</xr:GeneratedType>
+		</InternalInfo>
+		<Properties>
+			<Name>SampleReport</Name>
+			<Synonym/>
+			<Comment/>
+			<UseStandardCommands>true</UseStandardCommands>
+			<DefaultForm>Report.SampleReport.Form.MainForm</DefaultForm>
+			<MainDataCompositionSchema/>
+			<DefaultSettingsForm>Report.SampleReport.Form.SettingsForm</DefaultSettingsForm>
+			<DefaultVariantForm>Report.SampleReport.Form.VariantForm</DefaultVariantForm>
+		</Properties>
+		<ChildObjects/>
+	</Report>
+</MetaDataObject>
