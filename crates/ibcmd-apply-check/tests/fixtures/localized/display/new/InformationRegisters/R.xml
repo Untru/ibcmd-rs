@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+    <InformationRegister uuid="00000000-0000-4000-8000-000000000002">
+        <Properties>
+            <Name>R</Name>
+            <RecordPresentation><item><lang>fr</lang><content>Montant</content></item><item><lang>en</lang><content>Amount</content></item></RecordPresentation>
+            <ExtendedRecordPresentation><item><lang>fr</lang><content>Montant</content></item><item><lang>en</lang><content>Amount</content></item></ExtendedRecordPresentation>
+        </Properties>
+        <ChildObjects></ChildObjects>
+    </InformationRegister>
+</MetaDataObject>
