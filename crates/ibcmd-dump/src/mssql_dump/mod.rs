@@ -7258,6 +7258,7 @@ struct FlowchartItemStyle {
     horizontal_align: &'static str,
     vertical_align: &'static str,
     picture_location: &'static str,
+    group_number: i32,
     z_order: String,
     hyperlink: bool,
     transparent: bool,
@@ -7943,11 +7944,7 @@ fn parse_flowchart_item_style(
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FlowchartItemStyle> {
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != 14
-        || fields.first()?.trim() != "7"
-        || fields.get(12)?.trim() != "0"
-        || fields.get(13)?.trim() != "0"
-    {
+    if fields.len() != 14 || fields.first()?.trim() != "7" || fields.get(13)?.trim() != "0" {
         return None;
     }
     Some(FlowchartItemStyle {
@@ -7972,6 +7969,7 @@ fn parse_flowchart_item_style(
             "5" => "Center",
             _ => return None,
         },
+        group_number: fields.get(12)?.trim().parse().ok()?,
         z_order: parse_flowchart_number(fields.get(9)?)?,
         hyperlink: parse_1c_bool_field(Some(fields.get(10)?))?,
         transparent: parse_1c_bool_field(Some(fields.get(11)?))?,
@@ -8842,7 +8840,10 @@ fn push_flowchart_item_xml(xml: &mut String, item: &FlowchartItem) {
         "\t\t\t\t<LineColor>{}</LineColor>\r\n",
         escape_xml_element_text(&style.line_color)
     ));
-    xml.push_str("\t\t\t\t<GroupNumber>0</GroupNumber>\r\n");
+    xml.push_str(&format!(
+        "\t\t\t\t<GroupNumber>{}</GroupNumber>\r\n",
+        style.group_number
+    ));
     xml.push_str(&format!(
         "\t\t\t\t<ZOrder>{}</ZOrder>\r\n",
         escape_xml_element_text(&style.z_order)

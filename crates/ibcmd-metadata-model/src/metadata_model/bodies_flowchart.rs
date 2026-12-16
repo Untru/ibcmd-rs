@@ -359,8 +359,16 @@ impl<'a> Flowchart<'a> {
     }
 
     /// `{7,<back>,<line>,<text>,<font>,<tooltip>,<h align>,<v align>,
-    /// <picture location>,<z order>,<hyperlink>,<transparent>,0,0}`.
+    /// <picture location>,<z order>,<hyperlink>,<transparent>,<group number>,0}`.
     fn style(&self, properties: &Element) -> Result<Brace> {
+        let group = if properties.child("GroupNumber").is_some() {
+            text(properties, "GroupNumber")
+                .trim()
+                .parse::<i32>()
+                .context("GroupNumber must be a signed 32-bit integer")?
+        } else {
+            0
+        };
         Ok(brace_list![
             Brace::num(7),
             self.color(text(properties, "BackColor"))?,
@@ -386,7 +394,7 @@ impl<'a> Flowchart<'a> {
             Brace::num(number(text(properties, "ZOrder"), "ZOrder")?),
             Brace::flag(flag(properties, "Hyperlink")),
             Brace::flag(flag(properties, "Transparent")),
-            Brace::num(0),
+            Brace::num(i64::from(group)),
             Brace::num(0),
         ])
     }
