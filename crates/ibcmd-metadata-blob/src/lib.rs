@@ -388,6 +388,7 @@ pub struct MetadataSourceContext {
     /// The uuid each readable name of a help page resolves to, or why it does
     /// not: pages of one tree link the same objects over and over.
     help_references: Arc<Mutex<BTreeMap<String, Result<HelpReference, String>>>>,
+    external_help_owner: Option<Arc<str>>,
     /// `Configuration.xml`'s own uuid, read once (`None` when it cannot be).
     configuration_uuid: Arc<std::sync::OnceLock<Option<String>>>,
     script_variant: Arc<
@@ -438,6 +439,7 @@ impl MetadataSourceContext {
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
+            external_help_owner: None,
             configuration_uuid: Arc::new(std::sync::OnceLock::new()),
             script_variant: Arc::default(),
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
@@ -445,6 +447,15 @@ impl MetadataSourceContext {
             original_source: None,
             descriptor_context_cache: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// The internal name of the EPF/ERF staged as a configuration object.
+    pub fn set_external_help_owner(&mut self, owner: &str) {
+        self.external_help_owner = Some(Arc::from(owner));
+    }
+
+    pub fn external_help_owner(&self) -> Option<&str> {
+        self.external_help_owner.as_deref()
     }
 
     pub fn source_root(&self) -> &Path {

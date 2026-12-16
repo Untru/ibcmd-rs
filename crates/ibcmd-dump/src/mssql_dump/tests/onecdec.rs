@@ -21,6 +21,7 @@ fn foreign_object_references_stay_ids_and_a_type_set_may_respell() {
     let foreign = ForeignReferences {
         objects: BTreeMap::new(),
         external_report_owner: None,
+        external_help_owner: None,
         types: vec![
             (
                 "AAAAAAAA-0000-0000-0000-000000000001".into(),
@@ -202,6 +203,28 @@ fn an_orphan_form_descriptor_owns_no_integration_service_body() {
     let owners = build_body_owner_source_index_from_texts(&rows, &BTreeMap::new());
     assert!(!owners.contains_key(form_uuid));
     assert_eq!(owners[service_uuid].kind, "IntegrationService");
+}
+
+#[test]
+fn external_help_qualifies_only_resolved_links_to_the_owner_and_children() {
+    let owner = "aaaaaaaa-0000-4000-8000-000000000010";
+    let form = "aaaaaaaa-0000-4000-8000-000000000011";
+    let other = "aaaaaaaa-0000-4000-8000-000000000012";
+    let mut refs = BTreeMap::from([
+        (owner.to_owned(), "Report.X".to_owned()),
+        (form.to_owned(), "Report.X.Form.Main".to_owned()),
+        (other.to_owned(), "Report.X2".to_owned()),
+    ]);
+    externalize_help_references(&mut refs, "Report.X");
+    let help = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+    let html = format!(
+        "<a href=\"Report.X/Help\">literal</a><a href=\"../id{owner}/{help}\">self</a>\
+         <a href=\"../id{form}/{help}#x\">form</a><a href=\"../id{other}/{help}\">other</a>"
+    );
+    assert_eq!(
+        rewrite_help_links(html.as_bytes(), &refs),
+        br#"<a href="Report.X/Help">literal</a><a href="ExternalReport.X/Help">self</a><a href="ExternalReport.X.Form.Main/Help#x">form</a><a href="Report.X2/Help">other</a>"#
+    );
 }
 
 #[test]
@@ -517,6 +540,7 @@ fn eds_guard_stored_reference_is_not_marked_foreign() {
         &ForeignReferences {
             objects: BTreeMap::new(),
             external_report_owner: None,
+            external_help_owner: None,
             types: vec![(
                 id.to_owned(),
                 "cfg:CatalogRef.Foreign".to_owned(),

@@ -33,6 +33,22 @@ fn external_report_matches_native_dump() {
 }
 
 #[test]
+fn help_page_links_match_the_pinned_native_dump() {
+    use crate::coverage_corpus::decode_base64;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage-records/epf-help-links");
+    let temp = common::Scratch::new("epf-help-input");
+    let input = temp.join("input.epf");
+    std::fs::write(
+        &input,
+        decode_base64(&std::fs::read(root.join("input.epf.b64")).unwrap()),
+    )
+    .unwrap();
+    assert_exports_to(&input, &root.join("expected"), "epf-help-links");
+}
+
+#[test]
 fn external_report_v5_matches_the_pinned_native_dump() {
     use crate::coverage_corpus::{TempDirectory, cf_export, decode_base64, read_tree};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
