@@ -690,8 +690,39 @@ pub struct CfLoadArgs {
     pub source_version: InfobaseConfigSourceVersion,
 }
 
+#[derive(Debug, Args, Default, PartialEq, Eq)]
+pub struct BootstrapSourceLimits {
+    /// Ordinary configuration XML only. Total input bytes (default 1 GiB, maximum 32 GiB).
+    #[arg(long, value_name = "BYTES")]
+    pub source_total_bytes: Option<usize>,
+    /// Maximum bytes per source file (default 32 MiB, maximum 256 MiB).
+    #[arg(long, value_name = "BYTES")]
+    pub source_file_bytes: Option<usize>,
+    /// Maximum source files (default 65536, maximum 524288).
+    #[arg(long, value_name = "COUNT")]
+    pub source_files: Option<usize>,
+    /// Maximum source subdirectories (default 65536, maximum 524288).
+    #[arg(long, value_name = "COUNT")]
+    pub source_directories: Option<usize>,
+}
+
+impl BootstrapSourceLimits {
+    pub fn reader_limits(&self) -> ibcmd_xml::source_tree::ReaderLimits {
+        let defaults = ibcmd_xml::source_tree::ReaderLimits::default();
+        ibcmd_xml::source_tree::ReaderLimits {
+            files: self.source_files.unwrap_or(defaults.files),
+            directories: self.source_directories.unwrap_or(defaults.directories),
+            asset_bytes: self.source_file_bytes.unwrap_or(defaults.asset_bytes),
+            total_bytes: self.source_total_bytes.unwrap_or(defaults.total_bytes),
+            ..defaults
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct CfBootstrapArgs {
+    #[command(flatten)]
+    pub source_limits: BootstrapSourceLimits,
     /// Complete hierarchical XML source directory.
     pub source_dir: PathBuf,
     /// New .cf, .cfe, .epf or .erf destination. Existing files are never overwritten.

@@ -83,6 +83,73 @@ fn relative_files(root: &Path) -> Vec<String> {
 }
 
 #[test]
+fn configuration_source_budgets_are_checked_before_publication() {
+    let dir = TempDirectory::new();
+    let output = dir.path().join("budget.cf");
+    let source = fixture_root();
+    let files = relative_files(&source);
+    let len = |path: &str| fs::metadata(source.join(path)).unwrap().len();
+    let total: u64 = files.iter().map(|path| len(path)).sum();
+    let largest = files.iter().max_by_key(|path| len(path)).unwrap();
+    let size = len(largest);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap"])
+            .arg(&source)
+            .arg(&output)
+            .args(["--platform", "8.3.27"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (flag, actual) in [
+        ("--source-total-bytes", total),
+        ("--source-file-bytes", size),
+    ] {
+        let limit = (actual - 1).to_string();
+        let result = run(&[flag, &limit]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{error}");
+        assert!(!output.exists());
+        assert!(
+            error.contains("source_tree_invalid")
+                && error.contains(&limit)
+                && error.contains(&actual.to_string())
+                && files.iter().any(|path| error.contains(path)),
+            "{error}"
+        );
+    }
+    for args in [
+        &["--source-files", "1"][..],
+        &["--source-directories", "1"],
+        &["--source-total-bytes", "0"],
+        &["--source-file-bytes", "268435457"],
+        &["--source-files", "524289"],
+        &["--base-free", "--source-files", "10"],
+    ] {
+        let result = run(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(!output.exists());
+    }
+    let result = run(&[
+        "--source-total-bytes",
+        &total.to_string(),
+        "--source-file-bytes",
+        &size.to_string(),
+        "--source-files",
+        &files.len().to_string(),
+        "--source-directories",
+        "10",
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(output.is_file());
+}
+
+#[test]
 fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files() {
     let manifest = fixture_manifest();
     let fixture = &manifest["fixtures"][0];
