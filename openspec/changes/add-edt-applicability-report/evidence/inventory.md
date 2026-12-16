@@ -6,7 +6,7 @@ provided artifact 16976975108, `edt-missing.json` SHA-256
 The rescan of 1c-fixtures `9eaf4a6ad1fc305f10e448415b59f9a3ef654deb`
 matched the entire parsed JSON, including counts, missing keys and model digest.
 The applicability report written to stdout has SHA-256
-`1bf09e801a40d65298b40c24be25110dccf98758e77fe464a8f4e14a8dab48c8`
+`e006eb30f09ab8e26d24a5dc59c0eb2766e6cedbfc2151f7ed9f76d5bd8c830f`
 with LF newlines. Reproduce from the pinned fixture checkout:
 
 ```sh
@@ -15,7 +15,7 @@ python -B tools/coverage/edt_matrix.py --report target/edt-missing.json
 python -B tools/coverage/edt_applicability.py target/edt-missing.json
 ```
 
-16 tests passed on Python 3.13. Each pair below counts properties / scalar
+17 tests passed on Python 3.13. Each pair below counts properties / scalar
 values separately. The last column counts investigation targets drawn from
 the unknown set.
 
@@ -29,6 +29,16 @@ the unknown set.
 For #577 the 8.3.27.2214 extension cases include the adopted accumulation
 register type `Turnovers` from `external/adopted/props_all` and the information
 register dimension `Index` from the independent measurement in #1067.
+The 43 measured candidates include 39 with direct `adopted` evidence.
+The remaining four have no direct ownership proof (three nested XML
+fields and the index measurement). Selected rows from `candidates`:
+
+| Key | Role | Evidence |
+| --- | --- | --- |
+| `AccumulationRegister.AccumulationRegister.registerType=Turnovers` | adopted | `adopted/props_all/AccumulationRegisters/РегистрНакопления.xml` |
+| `Document.TabularSection.name` | adopted | `adopted/document_children/Documents/Документ.xml` |
+| `InformationRegister.Dimension.indexing=Index` | unknown | `add-extension-dimension-index/evidence/keys.md` |
+
 For both builds, check the admissibility of `Form.Button.shape=Oval` in
 context before making a positive platform fixture. Its converter test alone
 cannot settle that question. This comparison exercises no SQL operation.

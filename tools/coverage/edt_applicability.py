@@ -76,6 +76,16 @@ def extension_roles(roots, index, edition, expected, inventory):
     return direct, {"own": {**split(excluded), "source": "src/extension/root.rs: properties (Adopted)"}}
 
 
+def record_measured_xml(sources, root, index, edition, source):
+    roles = {"own": set(), "adopted": set()}
+    direct_witnesses(root, index, edition, roles)
+    for key in observe(root, index, edition):
+        entry = sources.setdefault(key, {"source": source, "roles": {}})
+        for role, keys in roles.items():
+            if key in keys:
+                entry["roles"].setdefault(role, source)
+
+
 def measured_examples(group, index, edition):
     """Independent XML, outside the native folders counted by edt_matrix."""
     if group != "8.3.27.2214/extension":
@@ -88,10 +98,10 @@ def measured_examples(group, index, edition):
                  "extension_roots/values", "extension_roots/spellings"):
         folder = matrix.ROOT / "tests/fixtures/external" / case
         for path in sorted(folder.rglob("*.xml"), key=Path.as_posix):
-            for key in observe(ET.parse(path).getroot(), index, edition):
-                sources.setdefault(key, path.relative_to(matrix.ROOT).as_posix())
-    sources["InformationRegister.Dimension.indexing=Index"] = (
-        "openspec/changes/add-extension-dimension-index/evidence/keys.md")
+            record_measured_xml(sources, ET.parse(path).getroot(), index, edition,
+                                path.relative_to(matrix.ROOT).as_posix())
+    sources.setdefault("InformationRegister.Dimension.indexing=Index", {
+        "source": "openspec/changes/add-extension-dimension-index/evidence/keys.md", "roles": {}})
     return sources
 
 
@@ -104,7 +114,7 @@ def classify(seen, missing, sources):
             probes[key] = "dimension_pairwise_model_trials"
     # Retain the key ordering within each evidence tier, without counting
     # combinations or treating the other literals of a property as tested.
-    candidates = [{"key": key, "action": "add_example", "source": sources[key]}
+    candidates = [{"key": key, "action": "add_example", **sources[key]}
                   for key in sorted(needed)]
     candidates.extend({"key": key, "action": "verify",
                        "source": "tests/coverage_round_trip.rs: " + probes[key]}

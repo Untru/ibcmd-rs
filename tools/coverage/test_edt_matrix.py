@@ -10,19 +10,34 @@ from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 import edt_matrix as matrix
 from edt_matrix import MD, FORM, model, observe, regressions
-from edt_applicability import analyse, classify, extension_roles, measured_examples
+from edt_applicability import analyse, classify, extension_roles, measured_examples, record_measured_xml
 from check_extension_transitions import schema
 from measure_edt import (compare, execute, mutations, missing_combinations, eligible, asset_controls, measure,
                          resource_controls, prerequisite)
 
 
 class Applicability(unittest.TestCase):
+    def test_candidates_retain_measured_register_and_child_ownership(self):
+        register = "AccumulationRegister.AccumulationRegister.registerType"
+        child = "Document.TabularSection.name"
+        index = {
+            ("AccumulationRegister", "AccumulationRegister", "RegisterType"): (register, {"Turnovers"}),
+            ("Document", "TabularSection", "Name"): (child, set()),
+        }
+        sources = measured_examples("8.3.27.2214/extension", index, "2.20")
+        unmarked = "InformationRegister.Dimension.indexing=Index"
+        missing = {register, register + "=Turnovers", child, unmarked}
+        rows = {r["key"]: r for r in classify(set(), missing, sources)["candidates"]}
+        for key in (register, register + "=Turnovers", child):
+            self.assertEqual(rows[key]["roles"], {"adopted": rows[key]["source"]})
+        self.assertEqual(rows[unmarked]["roles"], {})
+
     def test_measured_register_precedes_unconfirmed_form_probes(self):
         register = "InformationRegister.Dimension.indexing"
         form = "Form.Button.shape"
         missing = {register + "=Index", register + "=IndexWithAdditionalOrder",
                    form, form + "=Oval", form + "=Auto"}
-        result = classify({register}, missing, {register + "=Index": "keys.md"})
+        result = classify({register}, missing, {register + "=Index": {"source": "keys.md", "roles": {}}})
         self.assertEqual(result["observed"]["properties"], [register])
         self.assertEqual(result["needs_example"]["values"], [register + "=Index"])
         self.assertEqual(result["unknown"]["properties"], [form])
@@ -49,6 +64,10 @@ class Applicability(unittest.TestCase):
         for role in ("own", "adopted"):
             self.assertEqual(roles[role]["properties"], [field])
             self.assertEqual(roles[role]["values"], [field + "=Index"])
+        sources = {}
+        record_measured_xml(sources, root, index, "2.20", "register.xml")
+        for row in classify(set(), observed, sources)["candidates"]:
+            self.assertEqual(row["roles"], {"own": "register.xml", "adopted": "register.xml"})
         with self.assertRaisesRegex(ValueError, "differs from the report"):
             extension_roles([root], index, "2.20", {field}, observed)
 

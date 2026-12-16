@@ -10,8 +10,9 @@ inapplicable with a reason, and unknown applicability.
 
 - **GIVEN** an extension witness in a separate measured fixture on 8.3.27.2214
 - **WHEN** that key is missing from the extension corpus
-- **THEN** its candidate carries the evidence source and cannot establish
-  applicability on 8.5.1.1150 or in an ordinary configuration.
+- **THEN** its candidate carries the evidence source and all directly witnessed
+  ownership roles of the declaring object, each with a source. This cannot
+  establish applicability on 8.5.1.1150 or in an ordinary configuration.
 
 #### Scenario: Ownership and uncertainty
 
