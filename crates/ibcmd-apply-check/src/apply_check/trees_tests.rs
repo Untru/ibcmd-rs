@@ -356,3 +356,72 @@ fn the_content_of_an_exchange_plan_is_compared_as_a_set() {
         assert_eq!(verdict.reasons[0].property, "Content");
     }
 }
+
+#[test]
+fn localized_presentations_do_not_restructure_storage() {
+    let trees = Trees::new("localized");
+    let first = "<item><lang>en</lang><content>Amount</content></item>";
+    let second = "<item><lang>fr</lang><content>Montant</content></item>";
+    for (side, text) in [
+        ("old", format!("{first}{second}")),
+        ("new", format!("{second}{first}")),
+    ] {
+        trees.put(
+            side,
+            "Constants/P.xml",
+            &object(
+                "Constant",
+                A1,
+                "P",
+                &format!("<ToolTip>{text}</ToolTip>"),
+                "",
+            ),
+        );
+        trees.put(
+            side,
+            "InformationRegisters/R.xml",
+            &object(
+                "InformationRegister",
+                A2,
+                "R",
+                &format!(
+                    "<RecordPresentation>{text}</RecordPresentation>\
+                          <ExtendedRecordPresentation>{text}</ExtendedRecordPresentation>"
+                ),
+                "",
+            ),
+        );
+    }
+    let verdict = trees.check();
+    assert!(!verdict.needs_restructuring, "{:?}", verdict.reasons);
+    assert_eq!(verdict.notes.len(), 12);
+}
+
+#[test]
+fn localized_formats_leave_type_changes_visible() {
+    let trees = Trees::new("formats");
+    for (side, more, ty) in [
+        ("old", "", "xs:string"),
+        (
+            "new",
+            "<item><lang>de</lang><content>NZ=0</content></item>",
+            "xs:decimal",
+        ),
+    ] {
+        let formats = format!("<Format>{more}</Format><EditFormat>{more}</EditFormat>");
+        let props = format!(
+            "<StandardAttributes><StandardAttribute name=\"Date\">{formats}</StandardAttribute></StandardAttributes>"
+        );
+        let attr = attribute(
+            A1,
+            "Amount",
+            &format!("{formats}<Type><Type>{ty}</Type></Type>"),
+        );
+        trees.put(side, "Catalogs/C.xml", &catalog(&props, &attr));
+    }
+    let verdict = trees.check();
+    assert!(verdict.needs_restructuring);
+    assert_eq!(verdict.reasons.len(), 1, "{:?}", verdict.reasons);
+    assert!(verdict.reasons[0].property.ends_with("/Type/Type"));
+    assert_eq!(verdict.notes.len(), 4);
+}
