@@ -673,9 +673,15 @@ impl<'a> TableView<'a> {
                             let field = field
                                 .as_str()
                                 .context("deferred index field name missing")?;
+                            // A tabular section includes its owner's ID implicitly.
+                            let owner_id = !required
+                                && field == "ID"
+                                && self.is_subtable()
+                                && !self.owner_name().is_empty();
                             ensure!(
                                 seen.insert(field)
-                                    && available.iter().any(|slot| slot.name == field),
+                                    && (owner_id
+                                        || available.iter().any(|slot| slot.name == field)),
                                 "deferred index field absent or duplicated: {field}"
                             );
                         }
@@ -2226,6 +2232,27 @@ fn signed(node: &Brace, what: &str) -> Result<i64> {
 #[cfg(test)]
 mod apply_schema_tests {
     use super::*;
+
+    #[test]
+    fn deferred_subtable_index_can_include_the_implicit_owner_id() {
+        let native = r#"{0,{1,{"Document7","N",7,"",{1,{"ID",0,{1,{"R",0,0,"Document7",2}},"",0}},{1,{"VT9","I",0,"Document7",{1,{"Fld8",0,{1,{"N",5,0,"",0}},"",0}},{0},{2,{"ByFieldFld8",0,{2,"Fld8","ID"},0,0,0,{0},0,0},{"Additional1",0,{1,"Fld8"},0,0,0,{1,"ID"},1,1}},1,"S",{0},{0},"",0,1,"NewGen.AdditionalIndexes","Additional1"}},{0},1,"R",{0},{0},"",0,0}}}"#;
+        let schema = DbSchema::for_apply(native.as_bytes(), None).unwrap();
+        let owner = TableView::new(&schema.tables()[0]).unwrap();
+        let sub = owner.subtables().unwrap().remove(0);
+        assert_eq!(sub.additional_index_names().unwrap(), ["Additional1"]);
+        let indexes = declared_indexes_lossless(&sub, Some(&owner)).unwrap();
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].columns, ["_Fld8", "_Document7_IDRRef"]);
+        for invalid in [
+            native.replace(r#"{1,"ID"}"#, r#"{1,"Missing"}"#),
+            native.replace(r#"{1,"ID"}"#, r#"{2,"ID","ID"}"#),
+            native.replace(r#"{1,"ID"}"#, r#"{1,"Fld8"}"#),
+            native.replace(r#""I",0,"Document7""#, r#""I",0,"""#),
+            native.replace(r#""I",0,"Document7""#, r#""N",0,"Document7""#),
+        ] {
+            assert!(DbSchema::for_apply(invalid.as_bytes(), None).is_err());
+        }
+    }
 
     #[test]
     fn converts_restored_main_and_nested_index_entries_to_the_apply_format() {
