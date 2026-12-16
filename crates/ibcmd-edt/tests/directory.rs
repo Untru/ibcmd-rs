@@ -1276,6 +1276,24 @@ fn edt_extension_adoption_retains_populated_default_roles() {
 }
 
 #[test]
+fn explicit_unset_language_binding_matches_the_designer_oracle() {
+    let fixture = extension_adoption_fixture();
+    let source = read_xml_source(fixture.join("edt"), ReaderLimits::default()).unwrap();
+    let path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(fixture.join("edt").join(path)).unwrap();
+    let (before, english) = config.split_once("<name>English</name>").unwrap();
+    let english = english.replacen(
+        "<languageCode>Checked</languageCode>",
+        "<extendedConfigurationObject>None</extendedConfigurationObject><languageCode>Checked</languageCode>",
+        1,
+    );
+    let config = format!("{before}<name>English</name>{english}");
+    let project = replace_fixture_source(&source, path, config.as_bytes());
+    let expected = read_xml_source(fixture.join("designer"), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&edt_to_xml(&project, &options()).unwrap().tree, &expected);
+}
+
+#[test]
 fn edt_extension_adoption_matches_designer_fixture_in_both_routes() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");

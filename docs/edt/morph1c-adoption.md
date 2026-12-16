@@ -340,12 +340,23 @@ typed source parity gaps:
 
 For a project whose `PROJECT.PMF` binds a base project, the adapter reads the
 measured EDT `LanguageExtension` form of an adopted language. It validates
-the namespace, the two `Checked` flags, the language identity and the UUID
-of the borrowed base language. The pinned codec reads the ordinary language
+the namespace, the language identity and the `Checked` languageCode control.
+A base UUID requires `extendedConfigurationObject=Checked`. Without that UUID
+the binding control may be absent or explicitly `None`. The pinned codec reads the ordinary language
 fields on a private staging copy. The adapter restores `ObjectBelonging` and
 `ExtendedConfigurationObject` into the generated Designer language descriptor.
 Unknown adoption controls fail before publication. The pinned snapshot is
 unchanged.
+
+The EDT 2026.2.2+21 model (metadata.extension 5.0.2.v202610211527)
+provides an independent check for #1192. Create a LanguageExtension via
+`MdClassExtensionFactory.eINSTANCE.createLanguageExtension()` and inspect
+`MdClassExtensionPackage.Literals.MD_OBJECT_EXTENSION__EXTENDED_CONFIGURATION_OBJECT`.
+The feature is not unsettable and defaults to `None`. Both a fresh instance
+and one assigned `MdPropertyState.get("None")` return `None` with
+`eIsSet(feature) == false`. Assigning `Checked` returns true for eIsSet.
+This equivalence applies only to an absent binding. Designer XML has no
+separate spelling for explicit default controls.
 
 A synthetic extension from EDT 2026.1.2.2 with runtime `8.5.1` converted to
 seven Designer XML sources. Native 8.5.1.1529 imported, saved, re-exported
