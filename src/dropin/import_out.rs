@@ -676,6 +676,8 @@ mod tests {
 
     #[test]
     fn report_collision_before_commit_refuses_and_late_failure_keeps_cf() {
+        // The ordinary readback must not observe another test's active extension.
+        let _export = crate::test_scratch::extension_export_lock();
         let scratch = TestScratch::new("ordinary-import-out-report");
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/file-infobase/empty-xml-8.3.27");
