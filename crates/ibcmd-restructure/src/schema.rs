@@ -489,6 +489,7 @@ pub use information_register::{InformationRegisterRelations, information_registe
 pub struct TableView<'a> {
     items: &'a [Brace],
     shared_with_sections: bool,
+    has_owner: bool,
 }
 
 impl<'a> TableView<'a> {
@@ -507,10 +508,25 @@ impl<'a> TableView<'a> {
     }
 
     pub fn new(node: &'a Brace) -> Result<Self> {
+        Self::with_parent(node, None)
+    }
+
+    fn with_parent(node: &'a Brace, parent: Option<Self>) -> Result<Self> {
         let mut view = Self {
             items: Self::checked_core(node)?,
             shared_with_sections: false,
+            has_owner: false,
         };
+        if let Some(parent) = parent {
+            view.has_owner = view.is_subtable()
+                && parent.kind() == "N"
+                && !parent.name().is_empty()
+                && view.owner_name() == parent.name();
+            if parent.shared_with_sections {
+                // The owner validates the complete group below.
+                return Ok(view);
+            }
+        }
         let (names, declared) = view.index_manifest()?;
         if declared != names.len() {
             // 8.3.27 mirrors a section's property on the owner and its siblings.
@@ -527,7 +543,7 @@ impl<'a> TableView<'a> {
             for child in view.subtables()? {
                 let (mirrored, local) = child.index_manifest()?;
                 ensure!(
-                    child.is_subtable() && child.owner_name() == view.name() && mirrored == names,
+                    child.has_owner && mirrored == names,
                     "inconsistent new-generation property on a tabular section"
                 );
                 count += local;
@@ -595,18 +611,9 @@ impl<'a> TableView<'a> {
         if unsigned(count, "a sub-table count")? != tables.len() as u64 {
             bail!("table {} counts its sub-tables wrong", self.name());
         }
-        if !self.shared_with_sections {
-            return tables.iter().map(TableView::new).collect();
-        }
-        // The complete group was checked together in new().
         tables
             .iter()
-            .map(|node| {
-                Ok(Self {
-                    items: Self::checked_core(node)?,
-                    shared_with_sections: false,
-                })
-            })
+            .map(|node| Self::with_parent(node, Some(*self)))
             .collect()
     }
 
@@ -727,10 +734,7 @@ impl<'a> TableView<'a> {
                                 .as_str()
                                 .context("deferred index field name missing")?;
                             // A tabular section includes its owner's ID implicitly.
-                            let owner_id = !required
-                                && field == "ID"
-                                && self.is_subtable()
-                                && !self.owner_name().is_empty();
+                            let owner_id = !required && field == "ID" && self.has_owner;
                             ensure!(
                                 seen.insert(field)
                                     && (owner_id
@@ -2292,7 +2296,11 @@ mod apply_schema_tests {
         let indexes = declared_indexes_lossless(&sub, Some(&owner)).unwrap();
         assert_eq!(indexes.len(), 1);
         assert_eq!(indexes[0].columns, ["_Fld8", "_Document7_IDRRef"]);
+        let child = schema.tables()[0].as_list().unwrap()[5].as_list().unwrap()[1].clone();
+        let orphan = DbSchema::from_tables(vec![child]);
+        assert!(DbSchema::for_apply(&orphan.to_text(), None).is_err());
         for invalid in [
+            native.replace(r#""I",0,"Document7""#, r#""I",0,"Document8""#),
             native.replace(r#"{1,"ID"}"#, r#"{1,"Missing"}"#),
             native.replace(r#"{1,"ID"}"#, r#"{2,"ID","ID"}"#),
             native.replace(r#"{1,"ID"}"#, r#"{1,"Fld8"}"#),
