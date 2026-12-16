@@ -1514,6 +1514,17 @@ pub(super) fn build_standalone_content_references_for_uuids(
     }
 }
 
+/// Qualify the links before rendering. Once written, a resolved UUID and a
+/// literal link in the author's HTML can have exactly the same target text.
+pub(super) fn externalize_help_references(refs: &mut BTreeMap<String, String>, owner: &str) {
+    let child_prefix = format!("{owner}.");
+    for reference in refs.values_mut() {
+        if reference == owner || reference.starts_with(&child_prefix) {
+            *reference = format!("External{reference}");
+        }
+    }
+}
+
 pub(super) fn build_help_reference_index(
     object_refs: &BTreeMap<String, String>,
     form_refs: &BTreeMap<String, FormSourceReference>,
