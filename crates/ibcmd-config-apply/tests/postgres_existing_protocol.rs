@@ -573,6 +573,8 @@ enum Scenario {
     BadCopy,
     RetainedDrift,
     CommitRolledBack,
+    DisconnectBeforeCommit,
+    DisconnectAfterCommit,
 }
 
 impl Scenario {
@@ -698,11 +700,17 @@ fn serve(
                 )
             } else if sql == "COMMIT" {
                 assert_eq!(state, b'T');
+                if scenario == Scenario::DisconnectBeforeCommit {
+                    return log;
+                }
                 state = b'I';
                 if scenario == Scenario::CommitRolledBack {
                     "ROLLBACK".to_owned()
                 } else {
                     *durable = working.clone();
+                    if scenario == Scenario::DisconnectAfterCommit {
+                        return log;
+                    }
                     "COMMIT".to_owned()
                 }
             } else if sql == "ROLLBACK" {
@@ -1251,6 +1259,113 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
     }
 }
 
+fn assert_module_publication(before: &ConfigurationSnapshot, published: &ConfigurationSnapshot) {
+    assert!(published.staged.is_empty());
+    assert_eq!(published.params, before.params);
+    assert_eq!(published.published_schema, before.published_schema);
+    assert_eq!(published.schema_storage, before.schema_storage);
+    let mut expected = keyed(&before.active);
+    expected.extend(keyed(&before.staged));
+    assert_eq!(keyed(&published.active), expected);
+    let old_mobile = before
+        .files
+        .iter()
+        .find(|row| row.name == MOBILE_VERSIONS)
+        .unwrap();
+    let next_mobile = published
+        .files
+        .iter()
+        .find(|row| row.name == MOBILE_VERSIONS)
+        .unwrap();
+    assert_ne!(next_mobile.bytes, old_mobile.bytes);
+    assert_eq!(
+        before
+            .files
+            .iter()
+            .filter(|row| row.name != MOBILE_VERSIONS)
+            .collect::<Vec<_>>(),
+        published
+            .files
+            .iter()
+            .filter(|row| row.name != MOBILE_VERSIONS)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn existing_module_lost_commit_receipt_preserves_evidence_and_retry_uses_durable_state() {
+    let _engine = ibcmd_cancel::engine();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let before = fixture(profile);
+        let mut durable = before.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = PgTarget::new(
+            &listener.local_addr().unwrap().to_string(),
+            "synthetic",
+            None,
+            None,
+        )
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut session = |scenario| {
+                let log = serve(listener.accept().unwrap().0, &mut durable, scenario);
+                (durable.clone(), log)
+            };
+            [
+                session(Scenario::DisconnectBeforeCommit),
+                session(Scenario::DisconnectAfterCommit),
+                session(Scenario::Success),
+            ]
+        });
+        let scratch = test_scratch::TestScratch::adopt(
+            std::env::temp_dir().join(format!("ibcmd-pg-retry-{}", Uuid::new_v4().simple())),
+        );
+        let options = Options {
+            bootstrap: Some(BootstrapOptions {
+                profile,
+                ..Default::default()
+            }),
+            recovery_root: scratch.join("preimages"),
+            rehearse: false,
+        };
+        let client = PgClient::new(target);
+        // Both outcomes look identical to the client. Preserve each attempt's
+        // preimages before retrying through a fresh connection.
+        let mut evidence = BTreeMap::new();
+        for _ in 0..2 {
+            let error = apply(&client, &options).unwrap_err();
+            let dir = std::fs::read_dir(&options.recovery_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| !evidence.contains_key(path))
+                .unwrap();
+            assert!(format!("{error:#}").contains(&dir.display().to_string()));
+            let files = ["manifest.json", "rows.pack", "postimage.json"]
+                .map(|name| (name, std::fs::read(dir.join(name)).unwrap()));
+            evidence.insert(dir, files);
+        }
+        assert!(apply(&client, &options).unwrap().nothing_to_apply);
+        let [(aborted, first), (published, second), (repeated, last)] = worker.join().unwrap();
+        for log in [first, second] {
+            assert_eq!(log.last().unwrap(), "COMMIT");
+            assert!(log.iter().any(|query| query.starts_with("COPY")));
+        }
+        assert_eq!(aborted, before);
+        assert_module_publication(&before, &published);
+        assert_eq!(published, repeated);
+        assert!(
+            last.iter()
+                .all(|q| !q.starts_with("DELETE") && !q.starts_with("COPY"))
+        );
+        for (dir, files) in evidence {
+            for (name, bytes) in files {
+                assert!(!bytes.is_empty());
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+            }
+        }
+    }
+}
+
 #[test]
 fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
     let _engine = ibcmd_cancel::engine();
@@ -1386,36 +1501,7 @@ fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
                     .as_str()
                     .is_some_and(|value| value.len() == 64)
             );
-            assert!(published.staged.is_empty());
-            assert_eq!(published.params, before.params);
-            assert_eq!(published.published_schema, before.published_schema);
-            assert_eq!(published.schema_storage, before.schema_storage);
-            let mut expected = keyed(&before.active);
-            expected.extend(keyed(&before.staged));
-            assert_eq!(keyed(&published.active), expected);
-            let old_mobile = before
-                .files
-                .iter()
-                .find(|row| row.name == MOBILE_VERSIONS)
-                .unwrap();
-            let next_mobile = published
-                .files
-                .iter()
-                .find(|row| row.name == MOBILE_VERSIONS)
-                .unwrap();
-            assert_ne!(next_mobile.bytes, old_mobile.bytes);
-            assert_eq!(
-                before
-                    .files
-                    .iter()
-                    .filter(|row| row.name != MOBILE_VERSIONS)
-                    .collect::<Vec<_>>(),
-                published
-                    .files
-                    .iter()
-                    .filter(|row| row.name != MOBILE_VERSIONS)
-                    .collect::<Vec<_>>()
-            );
+            assert_module_publication(&before, &published);
             assert_eq!(published, repeated);
             assert!(repeat_result.unwrap().unwrap().nothing_to_apply);
             assert_eq!(log.last().unwrap(), "COMMIT");
