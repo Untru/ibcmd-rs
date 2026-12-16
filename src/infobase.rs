@@ -233,6 +233,19 @@ impl ConnectionConfig {
             )
         })
     }
+
+    /// A JSON profile may select an older XML dialect for a newer database.
+    /// The storage restrictions still apply to that physical release.
+    pub(crate) fn targets_file_854(&self) -> Result<bool> {
+        Ok(
+            self.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22
+                || self
+                    .legacy_adapter
+                    .version_axes()
+                    .platform_build()
+                    .is_some_and(|build| build.as_version().components().starts_with(&[8, 5, 4])),
+        )
+    }
 }
 
 impl InfobaseConfigExportArgs {
@@ -782,7 +795,7 @@ impl InfobaseConfigLoadArgs {
             native_config: self.native_config.as_deref(),
             format: None,
             platform: self.platform,
-            source_version: None,
+            source_version: self.source_version,
             db_path: self.db_path.as_deref(),
             dbms: self.dbms.as_deref(),
             db_server: self.db_server.as_deref(),
@@ -1273,8 +1286,8 @@ fn resolve_connection_with_guard(
         request.need,
         PlatformNeed::Publish | PlatformNeed::Import { .. }
     ) {
-        let dialect = if config.xml_version_given {
-            config.legacy_source_version()?
+        let file_only = if config.xml_version_given {
+            config.targets_file_854()?
         } else {
             crate::settings::resolve_platform_with_source(
                 None,
@@ -1284,8 +1297,9 @@ fn resolve_connection_with_guard(
             )?
             .value
             .xml_version()
+                == InfobaseConfigSourceVersion::V2_22
         };
-        if dialect == InfobaseConfigSourceVersion::V2_22 {
+        if file_only {
             bail!("8.5.4 publication requires a file database (--db-path)");
         }
     }

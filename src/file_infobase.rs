@@ -272,7 +272,7 @@ fn load_cf_with_check(
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
     let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
     let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
-    if config.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22 {
+    if config.targets_file_854()? {
         use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
         let version = stage
             .rows

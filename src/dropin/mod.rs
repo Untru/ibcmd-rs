@@ -1059,6 +1059,7 @@ pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
     let common = &request.common;
     InfobaseConfigLoadArgs {
         platform: common.platform,
+        source_version: common.source_version,
         settings: common.settings.clone(),
         native_config: common.native_config.clone(),
         db_path: common.db_path.clone(),

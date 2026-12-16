@@ -889,6 +889,99 @@ fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
 }
 
 #[test]
+fn file_854_create_load_honors_xml_selector() {
+    check_854_legacy_cf_refusal(true, false);
+}
+
+#[test]
+fn file_854_config_load_honors_xml_selector() {
+    check_854_legacy_cf_refusal(false, false);
+}
+
+#[test]
+fn file_854_mixed_settings_preserve_the_physical_load_profile() {
+    check_854_legacy_cf_refusal(false, true);
+}
+
+fn check_854_legacy_cf_refusal(create: bool, mixed: bool) {
+    let scratch = common::temp_dir(if create {
+        "854-create-load"
+    } else {
+        "854-load"
+    });
+    fs::create_dir_all(&*scratch).unwrap();
+    let old = scratch.join("old.cf");
+    let seed = fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration");
+    fs::write(
+        &old,
+        decode_base64(&fs::read(seed.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let path = scratch.join("db");
+    let db = format!("--db-path={}", path.display());
+    let mut cmd = ibcmd_rs();
+    if create {
+        cmd.args(["infobase", "create"])
+            .arg(format!("--load={}", old.display()));
+    } else {
+        let created = ibcmd_rs()
+            .args(["infobase", "create", &db, "--platform=8.5.4", "--no-prompt"])
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+        cmd.args(["infobase", "config", "load"]).arg(old);
+    }
+    if mixed {
+        let settings = scratch.join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"ibcmd-rs":{"platform-version":"8.5.4.2072","xml-version":"2.20"}}"#,
+        )
+        .unwrap();
+        cmd.arg(format!("--settings={}", settings.display()));
+    } else {
+        cmd.arg("--source-version=2.22");
+    }
+    let result = cmd.args([&db, "--no-prompt"]).output().unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("Несоответствие режима совместимости"),
+        "{result:?}"
+    );
+    if path.join("1Cv8.1CD").exists() {
+        let mut file = ibcmd_filedb::FileDb::open(&path).unwrap();
+        assert!(file.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert!(file.config_rows("CONFIG").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn file_854_live_source_stage_refuses_xml_selector() {
+    let fixture = file_854_fixture();
+    let output = ibcmd_rs()
+        .args([
+            "mssql-stage-source-objects",
+            "--server=127.0.0.1,1",
+            "--database=ibcmd_lab_1168",
+            "--allow-non-lab",
+            "--base-free",
+            "--replace-config-save",
+            "--source-root",
+        ])
+        .arg(fixture.join("xml"))
+        .arg("--sqlcmd")
+        .arg(fixture.join("missing-sql-client"))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("8.5.4 publication requires a file database"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn file_854_create_selects_the_seed_from_xml_before_import() {
     let scratch = common::temp_dir("file-854-auto");
     let db = scratch.join("ib");
@@ -920,6 +1013,12 @@ fn file_854_refuses_server_publication_before_connecting() {
     .unwrap();
     let fixture = file_854_fixture();
     let modern_cf = file_854_cf(&scratch);
+    let mixed = scratch.join("mixed-settings.json");
+    fs::write(
+        &mixed,
+        r#"{"ibcmd-rs":{"platform-version":"8.5.4.2072","xml-version":"2.20"}}"#,
+    )
+    .unwrap();
     fs::write(scratch.join("ibcmd-rs.toml"), r#"platform = "8.5.4.2072""#).unwrap();
     for dbms in ["PostgreSQL", "MSSQLServer"] {
         let refused = |command: &mut Command| {
@@ -951,6 +1050,18 @@ fn file_854_refuses_server_publication_before_connecting() {
             format!("--import={}", fixture.join("xml").display()),
         ] {
             refused(ibcmd_rs().args(["infobase", "create", &selector]));
+        }
+        for selector in [
+            "--source-version=2.22".to_owned(),
+            format!("--settings={}", settings.display()),
+            format!("--settings={}", mixed.display()),
+        ] {
+            refused(ibcmd_rs().args(["infobase", "config", "apply", &selector]));
+            refused(
+                ibcmd_rs()
+                    .args(["infobase", "config", "load", &selector])
+                    .arg(&modern_cf),
+            );
         }
         refused(
             ibcmd_rs()

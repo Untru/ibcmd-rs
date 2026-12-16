@@ -4068,6 +4068,15 @@ fn stage_source_objects_prepared(
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
     exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
+    if !args.script_only
+        && args
+            .platform
+            .map(|p| p.xml_version())
+            .or(args.source_version)
+            == Some(InfobaseConfigSourceVersion::V2_22)
+    {
+        bail!("8.5.4 publication requires a file database (--db-path)");
+    }
     if !args.files.is_empty() {
         return stage_source_files(args, sql_override, original, snapshot, exact_stage_guard);
     }

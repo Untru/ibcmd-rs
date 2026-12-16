@@ -969,6 +969,7 @@ pub struct InfobaseConfigSaveArgs {
 #[derive(Debug, Clone)]
 pub struct InfobaseConfigLoadArgs {
     pub platform: Option<crate::platform::PlatformSpec>,
+    pub source_version: Option<InfobaseConfigSourceVersion>,
     pub settings: Option<PathBuf>,
     pub native_config: Option<PathBuf>,
     /// `--db-path`: a file infobase in place of a DBMS connection.

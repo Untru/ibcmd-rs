@@ -380,6 +380,7 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
     } else if let Some(load_cf) = args.load_cf.as_ref() {
         let load_args = InfobaseConfigLoadArgs {
             platform: args.platform,
+            source_version: args.source_version,
             settings: args.settings.clone(),
             native_config: args.native_config.clone(),
             db_path: args.db_path.clone(),
