@@ -1,3 +1,6 @@
+#[path = "support/adopted_chart.rs"]
+mod adopted_chart;
+use adopted_chart::adopted_chart_input;
 use ibcmd_edt::{
     ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_project_intent,
     edt_to_xml, read_directory_source, read_xml_source, xml_to_edt,
@@ -865,44 +868,6 @@ fn edt_extension_adoption_retains_base_form_and_checked_types() {
             .contains("unsupported DefinedType member state"),
         "{error}"
     );
-}
-
-fn adopted_chart_input(control: &str, module: Option<&str>) -> Project {
-    // Keep the extension root and inline languages, replacing its object list with one chart.
-    let root = include_str!("fixtures/extension-adoption/edt/src/Configuration/Configuration.mdo");
-    let (header, _) = root.split_once("<styleItems>").unwrap();
-    let configuration = header.replace("8.5.1", "8.3.27")
-        + concat!(
-            "<chartsOfCharacteristicTypes>ChartOfCharacteristicTypes.InheritedChart</chartsOfCharacteristicTypes>",
-            "</mdclass:Configuration>",
-        );
-    let chart = include_str!("fixtures/extension-adoption/adopted-descriptor-assets/ChartsOfCharacteristicTypes/InheritedChart/InheritedChart.mdo")
-        .replace("<typeExtension/>", &format!("{control}<typeExtension/>"));
-    let mut files = vec![
-        (
-            ".project",
-            include_str!("fixtures/extension-adoption/edt/.project"),
-        ),
-        (
-            "DT-INF/PROJECT.PMF",
-            "Manifest-Version: 1.0\r\nRuntime-Version: 8.3.27\r\nBase-Project: ExtensionBase\r\n",
-        ),
-        ("src/Configuration/Configuration.mdo", &configuration),
-        (
-            "src/ChartsOfCharacteristicTypes/InheritedChart/InheritedChart.mdo",
-            &chart,
-        ),
-    ];
-    if let Some(module) = module {
-        files.push((
-            "src/ChartsOfCharacteristicTypes/InheritedChart/ManagerModule.bsl",
-            module,
-        ));
-    }
-    let entries = files.into_iter().map(|(path, text)| {
-        SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec()).unwrap()
-    });
-    Project::from_tree(SourceTree::new(entries.collect()).unwrap()).unwrap()
 }
 
 fn chart_options() -> ConversionOptions {
