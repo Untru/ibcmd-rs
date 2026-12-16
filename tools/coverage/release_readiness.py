@@ -111,8 +111,14 @@ def measurement(root, check, result):
         url = urlsplit(link)
         if not (url.scheme == "https" and url.hostname and url.username is None):
             path = local_file(root, link)
-            if path.suffix.lower() == ".json":
-                document = json.loads(path.read_bytes())
+            # IBCMD_ROUND_TRIP_REPORT accepts an arbitrary filename.
+            raw = path.read_bytes()
+            try:
+                document = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                if path.suffix.lower() == ".json":
+                    raise
+            else:
                 if isinstance(document, dict) and all(key in document for _, key in SECTIONS):
                     raise ValueError("offline totals cannot prove a database operation")
         refusal = check.get("expect") == "refusal"

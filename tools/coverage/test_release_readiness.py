@@ -102,6 +102,17 @@ class Readiness(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "offline"):
             self.render(0, self.run)
 
+    def test_offline_report_with_arbitrary_filename_is_not_database_evidence(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            report = root / "round-trip.log"
+            report.write_bytes((EXAMPLE / "report.json").read_bytes())
+            self.run["results"][0]["report"] = report.name
+            self.db["evidence"] = report.name
+            with self.assertRaisesRegex(ValueError, "offline totals"):
+                readiness.render(self.plan, [self.run], root, io.StringIO())
+        self.assertFalse(root.exists())
+
     def test_unknown_or_missing_evidence(self):
         self.db["evidence"] = "missing.md"
         with self.assertRaisesRegex(ValueError, "existing evidence"):
