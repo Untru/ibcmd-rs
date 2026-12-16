@@ -902,6 +902,15 @@ fn accounting_record_set_filter_survives_two_base_free_cycles() {
     }
     for (case, xml, reason) in [
         (
+            "mixed",
+            source.replacen(
+                "CovTemplate</v8:Type>",
+                "CovTemplate</v8:Type><v8:TypeSet>cfg:DocumentRef</v8:TypeSet>",
+                1,
+            ),
+            "ambiguous record-set owner",
+        ),
+        (
             "missing",
             source.replace(".Filter<", ".НаборЗаписейОтбор<"),
             "cannot resolve member НаборЗаписейОтбор on record set НаборЗаписей",

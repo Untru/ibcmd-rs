@@ -305,10 +305,7 @@ pub struct FormXmlAttribute {
     edit: Option<FormXmlRights>,
     id: String,
     name: String,
-    /// Every entry of `<Type>`, in XML order: `<v8:Type>` and `<v8:TypeSet>`
-    /// alike. A type set is a type -- 3 224 attributes of ERP УХ declare one
-    /// and each stores the referenced object's `<xr:TypeId>`, which is what
-    /// `resolve_metadata_type_id` already returns for a `cfg:` name.
+    /// Individual types in XML order. Type sets are stored separately.
     types: Vec<String>,
     /// `<v8:TypeSet>` entries, kept apart from `<v8:Type>` because a
     /// multi-entry pattern is **not** in document order: the type sets
@@ -1419,6 +1416,7 @@ impl NativeDataPaths<'_> {
                 // a duplicate name is overwritten there and a duplicate id
                 // would make the exported binding impossible to invert.
                 if owner.types.len() != 1
+                    || !owner.type_sets.is_empty()
                     || self
                         .attributes
                         .iter()
