@@ -983,20 +983,30 @@ fn file_854_live_source_stage_refuses_xml_selector() {
 
 #[test]
 fn file_854_auto_create_keeps_explicit_json_xml_settings() {
+    check_file_854_json_dialect(false);
+    check_file_854_json_dialect(true);
+}
+
+fn check_file_854_json_dialect(apply: bool) {
     let scratch = common::temp_dir("854-json-dialect");
     fs::create_dir_all(&*scratch).unwrap();
     let settings = scratch.join("settings.json");
     let input = file_854_fixture().join("xml");
     for dialect in ["2.20", "2.99", "2.22"] {
-        fs::write(
-            &settings,
-            format!(r#"{{"ibcmd-rs":{{"xml-version":"{dialect}"}}}}"#),
-        )
-        .unwrap();
+        let mut json = serde_json::json!({"ibcmd-rs": {"xml-version": dialect}});
+        if apply {
+            json["ibcmd-rs"]["platform-version"] = serde_json::json!("8.5.4.2072");
+        }
+        fs::write(&settings, json.to_string()).unwrap();
         let db = scratch.join(dialect);
-        let output = ibcmd_rs()
+        let mut command = ibcmd_rs();
+        command
             .env_remove("IBCMD_RS_PLATFORM")
-            .args(["infobase", "create", "--no-prompt"])
+            .args(["infobase", "create", "--no-prompt"]);
+        if apply {
+            command.args(["--apply", "--force"]);
+        }
+        let output = command
             .arg(format!("--import={}", input.display()))
             .arg(format!("--db-path={}", db.display()))
             .arg(format!("--settings={}", settings.display()))

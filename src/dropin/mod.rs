@@ -693,6 +693,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     {
         return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
     }
+    let cli_platform = request.common.platform;
     if request.apply {
         if let Err(error) = create_apply::bind_sql_target(&mut request.common) {
             return CREATE.fail_with(&format!("{error:#}"), report.as_deref());
@@ -703,7 +704,16 @@ fn run_create(mut request: CreateRequest) -> i32 {
             Err(error) => return CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
         }
     }
-    let args = create_args(&request);
+    let mut args = create_args(&request);
+    // Keep the bound build for apply. File import resolves configured targets
+    // itself, so a JSON build must not masquerade as a CLI override of its XML.
+    if request.apply
+        && args.db_path.is_some()
+        && args.import_dir.is_some()
+        && args.source_version.is_none()
+    {
+        args.platform = cli_platform;
+    }
     match crate::infobase_create::create_infobase(&args) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
