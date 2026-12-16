@@ -224,7 +224,7 @@
     },
     {
       "path": "crates/core/src/spec/forms/controls/form_field/specs.rs",
-      "sha256": "7feea5028f148e2ebe5710e94d6e7695f2b3d6e73d88ac25555ccd4fbd0442d9"
+      "sha256": "f4f9383671cdac71a8e2cd7b697c3bf6190c1925eba87d2b8c14e4409604dd77"
     },
     {
       "path": "crates/core/src/spec/forms/controls/form_group.rs",
@@ -924,7 +924,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/business_process_attribute.rs",
-      "sha256": "02a7921a56212f9a542f584039747300867861aad5ae42f3ad1a6212c17a40f4"
+      "sha256": "b18fb5d40fcd25f8c0665e4e2b96a2bd9fadde38c940f90d82a18f94269ff73a"
     },
     {
       "path": "crates/core/src/spec/metadata/business_process_command.rs",
@@ -1868,7 +1868,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/tables/field/document_picture.rs",
-      "sha256": "20700f1ec092d30293e7d295c7fe0a00d7ffe9030045ed1f60998ecc528df35a"
+      "sha256": "3e73f4e93705cf26d946f6f3209a0b6b9deaa7073722ccb97ee470929a9b0b73"
     },
     {
       "path": "crates/formats-xml/src/form/tables/field/input.rs",
@@ -2008,7 +2008,7 @@
     },
     {
       "path": "crates/formats-xml/src/predefined_cct.rs",
-      "sha256": "9776a641467f414caa18cc1427103e461dba936fa524ee3e390cea4eccf6d297"
+      "sha256": "25d6b91992d52a23ed0be8c8c325d80153f94fb24ac39265647885882403e532"
     },
     {
       "path": "crates/formats-xml/src/predefined_coa.rs",
@@ -2208,7 +2208,7 @@
     },
     {
       "path": "crates/formats/designer/src/metadata/business_process.rs",
-      "sha256": "85a5159bf07e11dd26c8c563061967658f594f1abb7618050b14cbe0e066ee7a"
+      "sha256": "b6ed626203944688db5a9f062fa1d21f02be27283a87ae3f8208027e22961442"
     },
     {
       "path": "crates/formats/designer/src/metadata/calculation_register.rs",
@@ -2424,7 +2424,7 @@
     },
     {
       "path": "crates/formats/edt/src/metadata/business_process.rs",
-      "sha256": "03472dca06a9e9599ed786f35e942e688b1772637b1e078049b8934e7d986d51"
+      "sha256": "49008b565c8ab728e44888ed0c5b0c2bffe728048b46ed681623fdc2cd87705f"
     },
     {
       "path": "crates/formats/edt/src/metadata/calculation_register.rs",
