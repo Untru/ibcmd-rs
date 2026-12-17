@@ -9,6 +9,7 @@ use crate::{
         attribute, child, insert_before, leaf_text, namespace, remove_child, replace_child,
         require_unqualified_element, required_text, serialize, value,
     },
+    borrowed_predefined::Predefined,
     borrowed_type, bounded,
 };
 use ibcmd_core::identity::ObjectUuid;
@@ -33,7 +34,7 @@ struct Shape {
     checked: Option<(&'static str, &'static str)>,
 }
 
-const SHAPES: [Shape; 15] = [
+const SHAPES: [Shape; 14] = [
     Shape {
         kind: "ChartOfCharacteristicTypes",
         directory: "ChartsOfCharacteristicTypes",
@@ -90,11 +91,6 @@ const SHAPES: [Shape; 15] = [
         checked: Some(("location", "Location")),
     },
     Shape {
-        kind: "Report",
-        directory: "Reports",
-        checked: None,
-    },
-    Shape {
         kind: "Role",
         directory: "Roles",
         checked: None,
@@ -130,16 +126,12 @@ const MANAGER_MODULE: ExtensionBlock = ExtensionBlock {
     input: "ManagerModule.bsl",
     output: "ManagerModule.bsl",
 };
-const REPORT_BLOCKS: &[ExtensionBlock] = &[
-    ExtensionBlock {
-        edt: "objectModule",
-        designer: "ObjectModule",
-        input: "ObjectModule.bsl",
-        output: "ObjectModule.bsl",
-    },
-    MANAGER_MODULE,
+const MANAGER_BLOCKS: &[ExtensionBlock] = &[MANAGER_MODULE];
+const CHART_CHECKED: &[(&str, &str)] = &[
+    ("codeLength", "CodeLength"),
+    ("codeAllowedLength", "CodeAllowedLength"),
+    ("descriptionLength", "DescriptionLength"),
 ];
-const ENUM_BLOCKS: &[ExtensionBlock] = &[MANAGER_MODULE];
 const CONSTANT_BLOCKS: &[ExtensionBlock] = &[
     ExtensionBlock {
         edt: "valueManagerModule",
@@ -159,10 +151,9 @@ const COMMON_COMMAND_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
 fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
     match kind {
         "Role" => ROLE_BLOCKS,
-        "Enum" => ENUM_BLOCKS,
+        "ChartOfCharacteristicTypes" | "Enum" => MANAGER_BLOCKS,
         "CommonCommand" => COMMON_COMMAND_BLOCKS,
         "Constant" => CONSTANT_BLOCKS,
-        "Report" => REPORT_BLOCKS,
         _ => &[],
     }
 }
@@ -187,6 +178,7 @@ struct Descriptor {
     input: Vec<u8>,
     controls: Controls,
     enum_values: Option<EnumValues>,
+    predefined: Predefined,
 }
 
 #[derive(Default)]
@@ -195,7 +187,11 @@ struct Controls {
     extended_synonym: bool,
     extended_default_form: bool,
     extended_command_interface: bool,
-    extended_blocks: BTreeSet<&'static str>,
+    checked_predefined: bool,
+    extended_predefined: bool,
+    checked_properties: BTreeSet<&'static str>,
+    // Keys are Extended properties. The value records whether EDT supplied the sidecar.
+    extended_blocks: BTreeMap<&'static str, bool>,
 }
 
 fn has_type_extension(kind: &str) -> bool {
@@ -285,7 +281,7 @@ impl BorrowedDescriptors {
                 None
             };
             let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-            if let Some(descriptor) =
+            if let Some(mut descriptor) =
                 Descriptor::read(shape, folder, subsystem_parent.as_deref(), &bytes)
                     .map_err(|error| EdtError::new(format!("{path}: {error}")))?
             {
@@ -340,13 +336,21 @@ impl BorrowedDescriptors {
                 }
                 for block in known_blocks(shape.kind) {
                     let sidecar = format!("{directory}/{folder}/{}", block.input);
-                    if paths.contains(sidecar.as_str())
-                        != descriptor.controls.extended_blocks.contains(block.designer)
+                    let present = paths.contains(sidecar.as_str());
+                    let blocks = &mut descriptor.controls.extended_blocks;
+                    // EDT synchronizes a chart's manager module as Extended even if empty,
+                    // and stores an explicit state independently of the optional module.
+                    if (shape.kind, block.designer)
+                        != ("ChartOfCharacteristicTypes", "ManagerModule")
+                        && present != blocks.contains_key(block.designer)
                     {
                         return Err(EdtError::new(format!(
                             "{path}: adopted {} state and sidecar disagree ({sidecar})",
                             block.designer
                         )));
+                    }
+                    if present {
+                        blocks.insert(block.designer, true);
                     }
                 }
                 result.descriptors.insert(path.to_owned(), descriptor);
@@ -479,13 +483,18 @@ impl BorrowedDescriptors {
                 let path = root.join(owner).join(format!("{}.xml", entry.name));
                 let bytes = fs::read(&path).map_err(EdtError::source)?;
                 fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
+                entry
+                    .predefined
+                    .write_designer(&root.join(owner).join(&entry.name))?;
                 for block in known_blocks(entry.shape.kind) {
                     let file = root
                         .join(entry.shape.directory)
                         .join(&entry.name)
                         .join("Ext")
                         .join(block.output);
-                    if file.is_file() != entry.controls.extended_blocks.contains(block.designer) {
+                    let supplied =
+                        entry.controls.extended_blocks.get(block.designer) == Some(&true);
+                    if file.is_file() != supplied {
                         return Err(EdtError::new(format!(
                             "generated adopted {} sidecar disagrees with the declared state",
                             block.designer
@@ -731,7 +740,7 @@ impl Descriptor {
             .map_err(EdtError::source)
         };
         let own = uuid(attribute(root, "uuid"))?;
-        let base = if matches!(shape.kind, "Subsystem" | "Report") && base.is_none() {
+        let base = if shape.kind == "Subsystem" && base.is_none() {
             None
         } else {
             Some(uuid(base)?)
@@ -814,6 +823,14 @@ impl Descriptor {
             .transpose()?;
         let codec_root = prepared_enum.as_ref().map_or(root, |(root, _)| root);
         let mut sparse = remove_child(&remove_child(codec_root, "extension"), "objectBelonging");
+        let (staged, predefined) = Predefined::prepare(
+            &sparse,
+            states.checked_predefined || states.extended_predefined,
+        )?;
+        if states.checked_predefined && !predefined.is_empty() {
+            predefined.require_checked_items()?;
+        }
+        sparse = staged;
         if checked_type.is_some() {
             sparse = remove_child(&sparse, "type");
         }
@@ -842,11 +859,7 @@ impl Descriptor {
                     || matches!(
                         (shape.kind, name),
                         (
-                            "ChartOfCharacteristicTypes"
-                                | "Constant"
-                                | "DefinedType"
-                                | "Report"
-                                | "Enum",
+                            "ChartOfCharacteristicTypes" | "Constant" | "DefinedType" | "Enum",
                             "producedTypes"
                         ) | ("CommonForm" | "Constant" | "Enum", "useStandardCommands")
                             | ("CommonAttribute", "autoUse" | "dataSeparation")
@@ -856,6 +869,12 @@ impl Descriptor {
                                 "includeInCommandInterface" | "parentSubsystem" | "subsystems"
                             )
                     )
+                    || (shape.kind == "ChartOfCharacteristicTypes"
+                        && ((name == "predefined"
+                            && (states.checked_predefined || states.extended_predefined))
+                            || CHART_CHECKED.iter().any(|(edt, designer)| {
+                                *edt == name && states.checked_properties.contains(designer)
+                            })))
                     || extended_synonym && name == "synonym"
                     || extended_default_form && name == "defaultForm"
                     || Some(name) == retained;
@@ -864,6 +883,19 @@ impl Descriptor {
                         "unsupported adopted descriptor property {}",
                         field.name().raw()
                     )));
+                }
+                if shape.kind == "ChartOfCharacteristicTypes" {
+                    if name == "codeAllowedLength"
+                        && !matches!(leaf_text(field)?.as_str(), "Fixed" | "Variable")
+                    {
+                        return Err(EdtError::new("unsupported adopted codeAllowedLength value"));
+                    }
+                    if matches!(name, "codeLength" | "descriptionLength")
+                        && (leaf_text(field)?.is_empty()
+                            || !leaf_text(field)?.chars().all(|ch| ch.is_ascii_digit()))
+                    {
+                        return Err(EdtError::new(format!("invalid adopted {name} value")));
+                    }
                 }
             }
         }
@@ -979,6 +1011,7 @@ impl Descriptor {
             input,
             controls: states,
             enum_values: prepared_enum.map(|(_, values)| values),
+            predefined,
         }))
     }
 
@@ -1053,7 +1086,11 @@ impl Descriptor {
                 .iter()
                 .find(|block| block.edt == name)
             {
-                if leaf_text(field)? != "Extended" || !states.extended_blocks.insert(block.designer)
+                if leaf_text(field)? != "Extended"
+                    || states
+                        .extended_blocks
+                        .insert(block.designer, false)
+                        .is_some()
                 {
                     return Err(EdtError::new(format!(
                         "invalid adopted descriptor state for {name}"
@@ -1102,6 +1139,34 @@ impl Descriptor {
                 states.extended_content = true;
                 continue;
             }
+            if shape.kind == "ChartOfCharacteristicTypes" {
+                if let Some((_, designer)) = CHART_CHECKED.iter().find(|(edt, _)| *edt == name) {
+                    if leaf_text(field)? != "Checked" || !states.checked_properties.insert(designer)
+                    {
+                        return Err(EdtError::new(format!(
+                            "invalid adopted descriptor state for {name}"
+                        )));
+                    }
+                    continue;
+                }
+                if name == "predefined" {
+                    if states.checked_predefined || states.extended_predefined {
+                        return Err(EdtError::new(
+                            "invalid adopted descriptor state for predefined",
+                        ));
+                    }
+                    match leaf_text(field)?.as_str() {
+                        "Checked" => states.checked_predefined = true,
+                        "Extended" => states.extended_predefined = true,
+                        _ => {
+                            return Err(EdtError::new(
+                                "invalid adopted descriptor state for predefined",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
             let checked = if name == "extendedConfigurationObject" {
                 &mut binding_checked
             } else if shape.checked.is_some_and(|(edt, _)| name == edt) {
@@ -1123,7 +1188,7 @@ impl Descriptor {
                 && (!states.extended_command_interface || (!has_base && !states.extended_content))
             || property_checked != (shape.checked.is_some() && !states.extended_content)
             || shape.kind == "CommonForm" && !extended_form
-            || shape.kind == "Role" && !states.extended_blocks.contains("Rights")
+            || shape.kind == "Role" && !states.extended_blocks.contains_key("Rights")
             || shape.kind == "EventSubscription" && !source_notify
             || shape.kind == "CommonCommand" && !parameter_control
         {
@@ -1165,6 +1230,7 @@ impl Descriptor {
                 let name = field.name().raw();
                 let preserve = matches!(name, "Name" | "Comment")
                     || Some(name) == retained
+                    || self.controls.checked_properties.contains(name)
                     || self.controls.extended_synonym && name == "Synonym"
                     || self.controls.extended_default_form && name == "DefaultForm"
                     || self.shape.kind == "CommonCommand" && name == "CommandParameterType";
@@ -1194,11 +1260,14 @@ impl Descriptor {
         }
         let mut states: Vec<_> = known_blocks(self.shape.kind)
             .iter()
-            .filter(|block| self.controls.extended_blocks.contains(block.designer))
+            .filter(|block| self.controls.extended_blocks.contains_key(block.designer))
             .map(|block| (block.designer, "Extended"))
             .collect();
         if self.controls.extended_default_form {
             states.insert(0, ("DefaultForm", "Extended"));
+        }
+        if self.controls.extended_predefined {
+            states.push(("Predefined", "Extended"));
         }
         if self.shape.kind == "Subsystem" {
             states.push(("CommandInterface", "Extended"));
