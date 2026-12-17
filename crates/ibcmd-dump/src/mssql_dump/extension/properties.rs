@@ -3,7 +3,9 @@
 
 #[doc(hidden)]
 pub use ibcmd_format_schema::extension_properties::guid_for;
-pub(crate) use ibcmd_format_schema::extension_properties::{Meaning, is_type_property, meaning};
+pub(crate) use ibcmd_format_schema::extension_properties::{
+    Meaning, allows_uncontrolled, is_type_property, meaning,
+};
 
 #[cfg(test)]
 mod tests {

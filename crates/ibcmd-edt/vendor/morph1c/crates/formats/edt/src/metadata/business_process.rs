@@ -227,6 +227,7 @@ static ATTRIBUTE_ORDER: &[FieldId] = &[
     irc::F_CREATE_ON_INPUT,
     irc::F_CHOICE_HISTORY_ON_INPUT,
     irc::F_FILL_CHECKING,
+    irc::F_CHOICE_PARAMETERS,
     irc::F_FILL_FROM_FILLING_VALUE,
     irc::F_FILL_VALUE,
     irc::F_INDEXING,
@@ -268,6 +269,14 @@ static TS_ATTRIBUTE_ORDER: &[FieldId] = &[
 pub struct EdtAttribute;
 impl LocusMap for EdtAttribute {
     fn lookup(&self, field: FieldId) -> Option<FieldProjection> {
+        if field == irc::F_CHOICE_PARAMETERS {
+            return Some(fp(
+                &["choiceParameters"],
+                Codec::ChoiceParameters(
+                    formats_xml::choice_parameters::ChoiceParametersDialect::Edt,
+                ),
+            ));
+        }
         base_lookup(field)
     }
     fn field_emit_order(&self) -> Option<&'static [FieldId]> {

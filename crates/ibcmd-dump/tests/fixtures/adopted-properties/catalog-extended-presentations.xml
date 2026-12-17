@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+	<Catalog uuid="40000000-0000-4000-8000-000000000003">
+		<InternalInfo>
+			<xr:GeneratedType name="CatalogObject.SampleCatalog" category="Object">
+				<xr:TypeId>40000001-0000-4000-8000-000000000003</xr:TypeId>
+				<xr:ValueId>40000002-0000-4000-8000-000000000003</xr:ValueId>
+			</xr:GeneratedType>
+		</InternalInfo>
+		<Properties>
+			<Name>SampleCatalog</Name>
+			<Synonym/>
+			<Comment/>
+			<ObjectPresentation/>
+			<ExtendedObjectPresentation>
+				<v8:item>
+					<v8:lang>en</v8:lang>
+					<v8:content>Item</v8:content>
+				</v8:item>
+			</ExtendedObjectPresentation>
+			<ListPresentation/>
+			<ExtendedListPresentation>
+				<v8:item>
+					<v8:lang>en</v8:lang>
+					<v8:content>Items</v8:content>
+				</v8:item>
+			</ExtendedListPresentation>
+		</Properties>
+		<ChildObjects/>
+	</Catalog>
+</MetaDataObject>
