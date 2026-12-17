@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:InformationRegister xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000331">
+  <producedTypes>
+    <selectionType typeId="dd000341-0000-4000-8000-000000000331" valueTypeId="dd000342-0000-4000-8000-000000000331"/>
+    <listType typeId="dd000343-0000-4000-8000-000000000331" valueTypeId="dd000344-0000-4000-8000-000000000331"/>
+    <managerType typeId="dd000345-0000-4000-8000-000000000331" valueTypeId="dd000346-0000-4000-8000-000000000331"/>
+    <recordSetType typeId="dd000347-0000-4000-8000-000000000331" valueTypeId="dd000348-0000-4000-8000-000000000331"/>
+    <recordKeyType typeId="dd000349-0000-4000-8000-000000000331" valueTypeId="dd000350-0000-4000-8000-000000000331"/>
+    <recordType typeId="dd000351-0000-4000-8000-000000000331" valueTypeId="dd000352-0000-4000-8000-000000000331"/>
+    <recordManagerType typeId="dd000353-0000-4000-8000-000000000331" valueTypeId="dd000354-0000-4000-8000-000000000331"/>
+  </producedTypes>
+  <name>ImplicitRegister</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:InformationRegisterExtension"/>
+  <useStandardCommands>true</useStandardCommands>
+  <dimensions uuid="ee000000-0000-4000-8000-000000000332">
+    <name>ImplicitDim</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <typeExtension/>
+    </extension>
+    <type/>
+  </dimensions>
+</mdclass:InformationRegister>

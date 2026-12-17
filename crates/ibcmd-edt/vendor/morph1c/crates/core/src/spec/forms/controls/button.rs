@@ -86,6 +86,8 @@ pub const F_PICTURE: FieldId = FieldId(25);
 pub const F_TEXT_COLOR: FieldId = FieldId(26);
 /// `borderColor` — цвет рамки (Color-кодек).
 pub const F_BORDER_COLOR: FieldId = FieldId(27);
+/// `toolTip` — локализованная подсказка кнопки (Localized, симметрично; дефолт пусто).
+pub const F_TOOL_TIP: FieldId = FieldId(40);
 /// `toolTipRepresentation` (Enum, симметрично).
 pub const F_TOOL_TIP_REPRESENTATION: FieldId = FieldId(28);
 /// `shapeRepresentation` — представление фигуры (Enum, симметрично).
@@ -245,6 +247,13 @@ fn build_property_fields() -> Vec<FieldSpec> {
         sym(F_BACK_COLOR, "backColor", ValueKind::Ref),
         sym(F_BORDER_COLOR, "borderColor", ValueKind::Ref),
         sym(F_PICTURE, "picture", ValueKind::Ref),
+        FieldSpec::with_default(
+            F_TOOL_TIP,
+            "toolTip",
+            ValueKind::Localized,
+            PropertyValue::Localized(Vec::new()),
+        )
+        .normalized(Normalize::LocalizedSortByLang),
         sym(
             F_TOOL_TIP_REPRESENTATION,
             "toolTipRepresentation",
