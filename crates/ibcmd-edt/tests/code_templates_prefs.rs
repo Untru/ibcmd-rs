@@ -57,12 +57,25 @@ fn code_templates_are_accounted_without_changing_xml() {
         clean.clone(),
         with_control(&clean, PATH, PREFS),
         with_control(&clean, PATH, &PREFS.replace('\n', "\r\n")),
-        // One storage per key; Eclipse escapes non-Latin-1 key characters.
+        // One storage per key. The store escapes everything outside
+        // printable ASCII, and a space, `:`, `#`, `!` and `=` of a key.
         with_control(
             &clean,
             PATH,
-            "base={\"templates\"\\:[]}\nbase.\\u041A\\u043E\\u0434={\"templates\"\\:[{\"name\"\\:\"a\\=b\"}]}\neclipse.preferences.version=1\n",
+            concat!(
+                r#"base={"templates"\:[]}"#,
+                "\n",
+                r#"base.\u041A\u043E\u0434={"templates"\:[{"name"\:"a\=b"}]}"#,
+                "\n",
+                r#"\uD83D\uDE00\ a\:b\#c\!d\=e\\f={"templates"\:[{"name"\:"\uD83D\uDE00"}]}"#,
+                "\n",
+                // Gson's HTML-safe form of `=` inside a JSON string.
+                r#"html={"templates"\:[{"name"\:"a\\u003db"}]}"#,
+                "\n",
+                "eclipse.preferences.version=1\n",
+            ),
         ),
+        // Admitted without a witnessed EDT file: no storage was saved.
         with_control(&clean, PATH, "eclipse.preferences.version=1\n"),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -94,17 +107,28 @@ fn code_templates_are_accounted_without_changing_xml() {
 fn invalid_code_templates_refuse_before_publication() {
     let clean = project();
     for contents in [
-        format!("{PREFS}project={{\"templates\"\\:[]}}\n"),
-        format!("{PREFS}other={{\"templates\"\\:[],\"extra\"\\:1}}\n"),
-        format!("{PREFS}other={{\"templates\"\\:{{}}}}\n"),
-        format!("{PREFS}other={{\"templates\"\\:[1]}}\n"),
+        format!("{PREFS}{}\n", r#"project={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#"other={"templates"\:[],"extra"\:1}"#),
+        format!("{PREFS}{}\n", r#"other={"templates"\:{}}"#),
+        format!("{PREFS}{}\n", r#"other={"templates"\:[1]}"#),
         format!("{PREFS}other={{}}\n"),
         format!("{PREFS}other=[]\n"),
         format!("{PREFS}other=not-json\n"),
-        format!("{PREFS}other={{\"templates\"\\:[]}}\\\n"),
-        format!("{PREFS}other={{\"templates\"\\:[]}}\\u00\n"),
+        format!("{PREFS}{}\n", r#"other={"templates"\:[]}\"#),
+        format!("{PREFS}{}\n", r#"other={"templates"\:[]}\u00"#),
+        format!("{PREFS}{}\n", r#"other={"templates"\:[]}\u00zz"#),
+        format!("{PREFS}{}\n", r#"other\uD800={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#"a b={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#"a:b={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#"#x={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#"!x={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#" x={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", r#"project ={"templates"\:[]}"#),
+        format!("{PREFS}{}\n", "Код={\"templates\"\\:[]}"),
+        format!("{PREFS}{}\n", "other={\"templates\"\\:[\r]}"),
+        format!("{PREFS}{}\n", "other={\"templates\"\\:[]}\\\u{416}"),
         format!("{PREFS}not-a-property\n"),
-        format!("{PREFS}={{\"templates\"\\:[]}}\n"),
+        format!("{PREFS}{}\n", r#"={"templates"\:[]}"#),
         PREFS.replace("version=1", "version=2"),
         "project={\"templates\"\\:[]}\n".to_owned(),
         String::new(),
@@ -121,7 +145,11 @@ fn invalid_code_templates_refuse_before_publication() {
             .and_then(|conversion| conversion.publish_new(&xml))
             .unwrap_err();
         for error in [memory, disk] {
-            assert!(error.to_string().contains(PATH), "{contents:?}: {error}");
+            let message = error.to_string();
+            assert!(
+                message.contains(PATH) && message.contains("unsupported code template preferences"),
+                "{contents:?}: {message}"
+            );
         }
         assert!(!xml.exists());
     }

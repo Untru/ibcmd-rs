@@ -461,8 +461,9 @@ fn validate_runtime_property_launch(bytes: &[u8]) -> Result<(), EdtError> {
 
 // EDT 2025.2 TemplateStorageManager keeps one user code-template storage per
 // key of this node: the storage identifier maps to the Gson form of
-// TemplateStorage, an object with the single `templates` list. Content assist
-// reads them; they carry no Designer metadata.
+// TemplateStorage, an object whose single `templates` set is never null.
+// Content assist reads them; they carry no Designer metadata, so the members
+// of a template stay opaque here.
 fn validate_code_templates(bytes: &[u8]) -> Result<(), EdtError> {
     let invalid = || {
         EdtError::new(format!(
@@ -502,10 +503,11 @@ fn validate_code_templates(bytes: &[u8]) -> Result<(), EdtError> {
     Ok(())
 }
 
-// One `key=value` line as java.util.Properties stores it: the first unescaped
-// `=` separates the pair, a backslash escapes the next character and `\uXXXX`
-// is a UTF-16 unit. Continuation lines and other separators are not written by
-// the Eclipse preference store and are refused.
+// One `key=value` line as java.util.Properties stores it: printable ASCII
+// only, the first unescaped `=` separates the pair, a backslash escapes the
+// next character and `\uXXXX` is a UTF-16 unit. The store escapes a space,
+// `:`, `#` and `!` of a key, so an unescaped one would end or comment the key
+// for Properties.load; such lines and continuation lines are refused.
 fn split_property(line: &str) -> Option<(String, String)> {
     let mut key = None;
     let mut units = Vec::new();
@@ -513,10 +515,12 @@ fn split_property(line: &str) -> Option<(String, String)> {
     let mut buffer = [0; 2];
     while let Some(c) = chars.next() {
         match c {
+            c if !(' '..='~').contains(&c) => return None,
             '=' if key.is_none() => {
                 key = Some(String::from_utf16(&units).ok()?);
                 units.clear();
             }
+            ' ' | ':' | '#' | '!' if key.is_none() => return None,
             '\\' => match chars.next()? {
                 'u' => {
                     let digits: String = chars.by_ref().take(4).collect();
@@ -529,7 +533,10 @@ fn split_property(line: &str) -> Option<(String, String)> {
                 'n' => units.push(u16::from(b'\n')),
                 'r' => units.push(u16::from(b'\r')),
                 'f' => units.push(0x0C),
-                escaped => units.extend_from_slice(escaped.encode_utf16(&mut buffer)),
+                escaped if (' '..='~').contains(&escaped) => {
+                    units.extend_from_slice(escaped.encode_utf16(&mut buffer));
+                }
+                _ => return None,
             },
             c => units.extend_from_slice(c.encode_utf16(&mut buffer)),
         }
