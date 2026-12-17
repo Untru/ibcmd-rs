@@ -963,7 +963,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             reader.read_cf_bootstrap(&t.0),
-            Err(SourceTreeError::TotalTooLarge)
+            Err(SourceTreeError::ReadTotalTooLarge {
+                actual: 4,
+                limit: 3,
+                ..
+            })
         ));
     }
 
