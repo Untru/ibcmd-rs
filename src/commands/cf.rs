@@ -696,6 +696,18 @@ fn bootstrap(
         crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
             bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
         })?;
+    if args.source_limits != Default::default()
+        && (args.base_free
+            || edt.is_some()
+            || package.intent != crate::compiler::artifact::PackageIntent::Configuration)
+    {
+        return Err(bootstrap_failure(
+            &args,
+            "source_tree_invalid",
+            "source limits require ordinary configuration XML bootstrap without --base-free"
+                .to_owned(),
+        ));
+    }
     if package.intent != crate::compiler::artifact::PackageIntent::Extension {
         for (provided, option) in [
             (args.base_source.is_some(), "--base-source"),
@@ -838,20 +850,36 @@ fn bootstrap(
     if args.base_free {
         return bootstrap_base_free(args, storage_profile);
     }
-    let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
-        bootstrap_failure(
-            &args,
-            "source_tree_invalid",
-            format!(
-                "failed to read source tree `{}`: {source}",
-                args.source_dir.display()
-            ),
-        )
-    })?;
+    let limits = args.source_limits.reader_limits();
+    let tree = ibcmd_xml::source_tree::SourceTreeReader::new(limits)
+        .and_then(|reader| reader.read_cf_bootstrap(&args.source_dir))
+        .map_err(|source| {
+            use ibcmd_xml::source_tree::SourceTreeError;
+            let detail = match &source {
+                SourceTreeError::AssetTooLarge { .. } => {
+                    format!("{source} (limit {} bytes)", limits.asset_bytes)
+                }
+                SourceTreeError::TooManyFiles => format!("{source} (limit {})", limits.files),
+                SourceTreeError::TooManyDirectories => {
+                    format!("{source} (limit {})", limits.directories)
+                }
+                SourceTreeError::InvalidLimits => format!("{source}: {limits:?}"),
+                _ => source.to_string(),
+            };
+            bootstrap_failure(
+                &args,
+                "source_tree_invalid",
+                format!(
+                    "failed to read source tree `{}`: {detail}",
+                    args.source_dir.display()
+                ),
+            )
+        })?;
     let counts = inspect_bootstrap_source_tree(&tree)
         .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
+    drop(tree);
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
             })?;
@@ -1038,7 +1066,7 @@ fn bootstrap_base_free(
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;
@@ -2936,6 +2964,7 @@ mod tests {
         let source = temp.source_tree();
         let output = temp.0.join("configuration.cf");
         let args = || CfBootstrapArgs {
+            source_limits: Default::default(),
             source_dir: source.clone(),
             output: output.clone(),
             platform: None,

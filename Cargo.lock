@@ -713,6 +713,7 @@ dependencies = [
  "ibcmd-core",
  "ibcmd-v8",
  "serde",
+ "sha2",
 ]
 
 [[package]]

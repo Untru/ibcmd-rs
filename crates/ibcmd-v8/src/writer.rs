@@ -94,21 +94,60 @@ pub fn write_format15<W: Write>(
     target: &mut W,
     document: &Format15Document,
 ) -> Result<WriteReport, WriterError> {
-    validate_document(document)?;
     let plan = plan_format15(document)?;
+    write_format15_parts(
+        target,
+        document.page_size,
+        document.storage_version,
+        document.reserved,
+        plan,
+        document.elements.iter().map(|e| {
+            (
+                e.header.as_slice(),
+                e.data.as_deref().map(Format16Payload::from_bytes),
+            )
+        }),
+    )
+}
 
+/// Write a narrow container from the same length-delimited payload readers
+/// as the wide writer. The narrow address and logical size limits still apply.
+pub fn write_format15_streamed<W: Write>(
+    target: &mut W,
+    document: Format16Document<'_>,
+) -> Result<WriteReport, WriterError> {
+    let plan = plan_format15_parts(
+        document.page_size,
+        0,
+        document.elements.iter().map(|e| {
+            (
+                e.header.as_slice(),
+                e.data.as_ref().map(Format16Payload::len),
+            )
+        }),
+    )?;
+    write_format15_parts(
+        target,
+        document.page_size,
+        document.storage_version,
+        document.reserved,
+        plan,
+        document.elements.into_iter().map(|e| (e.header, e.data)),
+    )
+}
+
+fn write_format15_parts<'a, W: Write, H: AsRef<[u8]>>(
+    target: &mut W,
+    page_size: u32,
+    storage_version: u32,
+    reserved: u32,
+    plan: Format15Plan,
+    elements: impl Iterator<Item = (H, Option<Format16Payload<'a>>)>,
+) -> Result<WriteReport, WriterError> {
     write_all(target, &format15::SENTINEL.to_le_bytes(), "file marker")?;
-    write_all(target, &document.page_size.to_le_bytes(), "file page size")?;
-    write_all(
-        target,
-        &document.storage_version.to_le_bytes(),
-        "storage version",
-    )?;
-    write_all(
-        target,
-        &document.reserved.to_le_bytes(),
-        "file reserved word",
-    )?;
+    write_all(target, &page_size.to_le_bytes(), "file page size")?;
+    write_all(target, &storage_version.to_le_bytes(), "storage version")?;
+    write_all(target, &reserved.to_le_bytes(), "file reserved word")?;
 
     let mut toc = Vec::new();
     reserve_format15(&mut toc, plan.toc.data_size as usize, "reserve TOC")?;
@@ -123,18 +162,18 @@ pub fn write_format15<W: Write>(
         );
         write_u32(&mut toc, format15::SENTINEL);
     }
-    write_chain(target, &plan.toc, &toc)?;
+    write_chain(target, &plan.toc, toc.as_slice())?;
 
-    for (element, element_plan) in document.elements.iter().zip(&plan.elements) {
-        write_chain(target, &element_plan.header, &element.header)?;
-        if let (Some(chain), Some(data)) = (&element_plan.data, &element.data) {
-            write_chain(target, chain, data)?;
+    for ((header, data), element_plan) in elements.zip(&plan.elements) {
+        write_chain(target, &element_plan.header, header.as_ref())?;
+        if let (Some(chain), Some(data)) = (&element_plan.data, data) {
+            write_chain(target, chain, data.reader)?;
         }
     }
 
     Ok(WriteReport {
         bytes_written: plan.bytes_written,
-        entries_written: document.elements.len(),
+        entries_written: plan.elements.len(),
         pages_written: plan.pages_written,
     })
 }
@@ -303,21 +342,6 @@ struct Format15Plan {
     pages_written: usize,
 }
 
-fn validate_document(document: &Format15Document) -> Result<(), WriterError> {
-    if document.page_size == 0 {
-        return Err(WriterError::ZeroPageSize);
-    }
-    if document.page_size >= format15::SENTINEL {
-        return Err(WriterError::PageSizeUsesSentinel {
-            page_size: document.page_size,
-        });
-    }
-    for (index, element) in document.elements.iter().enumerate() {
-        validate_element_header(&element.header, index)?;
-    }
-    Ok(())
-}
-
 fn validate_element_header(header: &[u8], index: usize) -> Result<(), WriterError> {
     if header.len() < format15::ELEMENT_HEADER_PREFIX_SIZE {
         return Err(WriterError::InvalidElementHeader {
@@ -347,44 +371,63 @@ fn validate_element_header(header: &[u8], index: usize) -> Result<(), WriterErro
 }
 
 fn plan_format15(document: &Format15Document) -> Result<Format15Plan, WriterError> {
-    validate_document(document)?;
-    let toc_size = document
-        .elements
-        .len()
+    plan_format15_parts(
+        document.page_size,
+        document.tail_padding,
+        document.elements.iter().map(|e| {
+            (
+                e.header.as_slice(),
+                e.data.as_ref().map(|data| data.len() as u64),
+            )
+        }),
+    )
+}
+
+fn plan_format15_parts<'a>(
+    page_size: u32,
+    tail_padding: u32,
+    entries: impl ExactSizeIterator<Item = (&'a [u8], Option<u64>)>,
+) -> Result<Format15Plan, WriterError> {
+    if page_size == 0 {
+        return Err(WriterError::ZeroPageSize);
+    }
+    if page_size >= format15::SENTINEL {
+        return Err(WriterError::PageSizeUsesSentinel { page_size });
+    }
+    let count = entries.len();
+    let toc_size = count
         .checked_mul(format15::ELEMENT_ADDRESS_SIZE)
-        .ok_or(WriterError::ElementCountOverflow {
-            count: document.elements.len(),
-        })?;
+        .ok_or(WriterError::ElementCountOverflow { count })?;
     let mut cursor = format15::FILE_HEADER_SIZE as u64;
     let toc = plan_chain(
         &mut cursor,
         toc_size,
-        document.page_size,
+        page_size,
         ChainPolicy::Compact,
         "TOC",
     )?;
     let mut elements = Vec::new();
-    reserve_format15(
-        &mut elements,
-        document.elements.len(),
-        "reserve element plans",
-    )?;
-    for element in &document.elements {
+    reserve_format15(&mut elements, count, "reserve element plans")?;
+    for (index, (header, length)) in entries.enumerate() {
+        validate_element_header(header, index)?;
         let header = plan_chain(
             &mut cursor,
-            element.header.len(),
-            document.page_size,
+            header.len(),
+            page_size,
             ChainPolicy::Compact,
             "element header",
         )?;
-        let data = element
-            .data
-            .as_ref()
-            .map(|data| {
+        let data = length
+            .map(|length| {
+                let size =
+                    usize::try_from(length).map_err(|_| WriterError::LogicalSizeOverflow {
+                        kind: "element data",
+                        size: usize::MAX,
+                    })?;
                 plan_chain(
                     &mut cursor,
-                    data.len(),
-                    document.page_size,
+                    size,
+                    page_size,
                     ChainPolicy::Padded,
                     "element data",
                 )
@@ -406,7 +449,7 @@ fn plan_format15(document: &Format15Document) -> Result<Format15Plan, WriterErro
         bytes_written: cursor,
         pages_written,
     };
-    apply_format15_tail_padding(&mut plan, document.tail_padding)?;
+    apply_format15_tail_padding(&mut plan, tail_padding)?;
     Ok(plan)
 }
 
@@ -517,12 +560,8 @@ fn plan_chain(
 fn write_chain<W: Write>(
     target: &mut W,
     chain: &PlannedChain,
-    data: &[u8],
+    mut data: impl Read,
 ) -> Result<(), WriterError> {
-    if data.len() != chain.data_size as usize {
-        return Err(WriterError::InternalPlanMismatch);
-    }
-    let mut offset = 0_usize;
     for (index, page) in chain.pages.iter().enumerate() {
         let first_size = if index == 0 { chain.data_size } else { 0 };
         let header = format!(
@@ -534,14 +573,23 @@ fn write_chain<W: Write>(
             return Err(WriterError::InternalPlanMismatch);
         }
         write_all(target, header.as_bytes(), "block header")?;
-        let end = offset
-            .checked_add(page.data_length)
-            .ok_or(WriterError::InternalPlanMismatch)?;
-        write_all(target, &data[offset..end], "block payload")?;
+        let count = page.data_length as u64;
+        let copied = std::io::copy(&mut data.by_ref().take(count), target).map_err(|error| {
+            WriterError::Io {
+                operation: "block payload",
+                kind: error.kind(),
+            }
+        })?;
+        if copied != count {
+            return Err(WriterError::InternalPlanMismatch);
+        }
         write_zeros(target, page.page_size as usize - page.data_length)?;
-        offset = end;
     }
-    if offset != data.len() {
+    if data.read(&mut [0]).map_err(|error| WriterError::Io {
+        operation: "payload boundary",
+        kind: error.kind(),
+    })? != 0
+    {
         return Err(WriterError::InternalPlanMismatch);
     }
     Ok(())
@@ -1136,6 +1184,37 @@ mod tests {
         write_format15_to_vec, write_format16_primary,
     };
     use crate::{format15, format16};
+
+    #[test]
+    fn format15_stream_requires_exact_payload_length() {
+        let stream = |size| {
+            let payload = Format16Payload::from_reader(513, std::io::repeat(7).take(size));
+            let doc = Format16Document::new(
+                5,
+                vec![
+                    Format16Element::named("missing", None),
+                    Format16Element::named("present", Some(payload)),
+                ],
+            );
+            let mut out = Vec::new();
+            super::write_format15_streamed(&mut out, doc)?;
+            Ok::<_, WriterError>(out)
+        };
+        let owned = Format15Document::new(
+            5,
+            vec![
+                Format15Element::named("missing", None),
+                Format15Element::named("present", Some(vec![7; 513])),
+            ],
+        );
+        assert_eq!(stream(513).unwrap(), write_format15_to_vec(&owned).unwrap());
+        for size in [512, 514] {
+            assert!(matches!(
+                stream(size),
+                Err(WriterError::InternalPlanMismatch)
+            ));
+        }
+    }
 
     #[test]
     fn boundary_sizes_roundtrip_through_deterministic_page_chains() {
