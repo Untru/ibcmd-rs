@@ -128,3 +128,19 @@ First means an empty tree model cache. OS and SQL caches were left intact.
 These timings exclude UI rendering. The ERP editor workflow, visible change
 decoration, interactive import, Apply and comparison of the returned object
 against an independent native export remain unverified. No ERP edit was made.
+
+## Independent MCP export comparison
+
+Repeated the permitted import on another fresh copy of the same tiny fixture.
+The staged database SHA-256 for this run was
+`4a96c32c988fcfea0f1a98afcb387c08607f1f8f57fc86596a4905b2b3a58579`.
+After restarting Codex, call export for the common module, require exactly
+two entries in objects[0].files and encode each content string as UTF-8.
+Compare with the bytes at the corresponding source path, keeping the BOM
+and line endings. Both matched. The database hash stayed unchanged across
+tree, read and export.
+
+| Exported file | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Descriptor XML | 1683 | `97c2b8ab9aed83af5b6c17be71c00c2d42fdeb0bb9b032262acdc13b5a875a4e` |
+| Module.bsl | 186 | `50cb6c4681e2b952ade17ad8abdaac3d55d008969facacc467afbf7580151d1f` |
