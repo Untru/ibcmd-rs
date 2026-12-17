@@ -112,6 +112,31 @@ pub fn parse_role_rights_blob(
     parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |_| false)
 }
 
+pub(super) fn ambiguous_adopted_field(
+    bytes: &[u8],
+    base: &super::extension::ResolvedIndexes,
+) -> Option<String> {
+    let plain =
+        ibcmd_compiler::compiler::bodies::rights::decode_compatible_role_rights(bytes, true)
+            .ok()?
+            .plaintext()
+            .ok()?;
+    let text = std::str::from_utf8(&plain).ok()?;
+    let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
+    let objects = split_1c_braced_fields(fields.get(1)?, 0)?;
+    for item in objects.iter().skip(1) {
+        let entry = split_1c_braced_fields(item, 0)?;
+        let reference = split_1c_braced_fields(entry.first()?, 0)?;
+        if reference.last()?.trim() == ADOPTED_OBJECT_MARKER {
+            let uuid = reference.get(1)?.trim().to_ascii_lowercase();
+            if base.scoped_role_fields.contains_key(&uuid) {
+                return Some(uuid);
+            }
+        }
+    }
+    None
+}
+
 fn parse_role_rights_blob_with_owners(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
@@ -866,21 +891,37 @@ pub(super) fn parse_role_restriction_field(
     field_refs: &BTreeMap<String, String>,
     object_name: &str,
 ) -> Option<String> {
-    if let Some((_, name)) = field_refs
-        .iter()
-        .find(|(uuid, _)| value.contains(uuid.as_str()))
-    {
-        return Some(name.clone());
-    }
-    if let Some(extension) = super::extension::active()
-        && let Some(base) = extension.base_indexes()
-        && let Some(fields) = split_1c_braced_fields(value, 0)
+    if let Some(fields) = split_1c_braced_fields(value, 0)
         && let Some(reference) = fields
             .get(1)
             .and_then(|field| split_1c_braced_fields(field, 0))
         && let [kind, uuid] = reference.as_slice()
         && kind.trim() == DECLARED_FIELD_MARKER
-        && let Some(name) = base.role_field_refs.get(uuid.trim())
+    {
+        let id = uuid.trim().to_ascii_lowercase();
+        let key = ibcmd_metadata_blob::role_rights_writer::restriction_field_key(object_name, &id);
+        if let Some(name) = field_refs.get(&key) {
+            return Some(name.clone());
+        }
+        if let Some(extension) = super::extension::active()
+            && let Some(base) = extension.base_indexes()
+        {
+            if let Some(owners) = base.scoped_role_fields.get(&id) {
+                return owners
+                    .get(object_name)
+                    .or_else(|| field_refs.get(&id))
+                    .cloned();
+            }
+            if !field_refs.contains_key(&id)
+                && let Some(name) = base.role_field_refs.get(&id)
+            {
+                return Some(name.clone());
+            }
+        }
+    }
+    if let Some((_, name)) = field_refs
+        .iter()
+        .find(|(uuid, _)| value.contains(uuid.as_str()))
     {
         return Some(name.clone());
     }

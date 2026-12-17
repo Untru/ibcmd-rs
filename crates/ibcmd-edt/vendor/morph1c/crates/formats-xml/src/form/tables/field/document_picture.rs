@@ -176,6 +176,14 @@ pub(crate) static TEXT_FIELD_EXT: &[FieldProj] = &[
         Policy::Symmetric,
     ),
     fp(
+        ff::F_EXT_BORDER_COLOR,
+        "borderColor",
+        "BorderColor",
+        Region::Ext,
+        Codec::Color,
+        Policy::Symmetric,
+    ),
+    fp(
         ff::F_EXT_OUTPUT,
         "output",
         "Output",
