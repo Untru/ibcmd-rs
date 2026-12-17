@@ -579,7 +579,10 @@ fn edt_to_xml(
             version,
         )?
     } else {
-        BorrowedDescriptors::default()
+        BorrowedDescriptors::read_ide_suppressions(
+            typed_source.entries.iter().map(|entry| entry.path.as_str()),
+            &typed_source.root,
+        )?
     };
     let typed_source = if borrowed.codec_input.is_some()
         || !common_modules.is_empty()

@@ -1271,6 +1271,7 @@ pub(crate) fn read_edt_extended_tooltip(el: &Element) -> Result<DecoratorRef, Fo
             "id",
             "displayImportance",
             "title",
+            "toolTip",
             "formatted",
             "type",
             "width",

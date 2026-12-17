@@ -484,6 +484,7 @@ pub(crate) fn push_designer_tooltip_body(
         }
         _ => {}
     }
+    emit_field_designer(el, tt_field(ld::F_TOOL_TIP), &body.properties)?;
     // groupVerticalAlign/groupHorizontalAlign — Enum, ПОСЛЕ Title, порядок групп ОБРАТНЫЙ EDT
     // (witness ВнешниеКомпоненты Title→GroupVerticalAlign).
     emit_field_designer(el, tt_field(ld::F_GROUP_VERTICAL_ALIGN), &body.properties)?;

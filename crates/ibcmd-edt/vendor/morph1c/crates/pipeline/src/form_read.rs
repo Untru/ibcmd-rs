@@ -1504,17 +1504,10 @@ pub(crate) fn declared_form_is_ordinary(
     }
 }
 fn read_ordinary_body(path: &Path) -> Result<Vec<u8>, ConvertError> {
-    let bytes = read_regular_source(path).map_err(|error| ConvertError::Io {
+    read_regular_source(path).map_err(|error| ConvertError::Io {
         path: path.display().to_string(),
         reason: error.to_string(),
-    })?;
-    if bytes.is_empty() {
-        return Err(ConvertError::Io {
-            path: path.display().to_string(),
-            reason: "ordinary body is empty".into(),
-        });
-    }
-    Ok(bytes)
+    })
 }
 
 /// Form MODULE (`Module.bsl`) path beside the descriptor ANCHOR, per format layout (see module

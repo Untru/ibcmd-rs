@@ -445,6 +445,7 @@ pub(crate) fn declared_xml(path: &str) -> bool {
                 | "pnrs"
                 | "dcsat"
                 | "schedule"
+                | "suppress"
                 | "wsdl"
                 | "xsd"
         )

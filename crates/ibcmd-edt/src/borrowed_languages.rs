@@ -488,9 +488,13 @@ fn validate_flags(
         .transpose()?;
     // EDT's MdObjectExtension defaults the binding control to None. An
     // explicit default and an omitted control both leave eIsSet false.
+    // Third-party EDT extensions may also omit the base UUID attribute while
+    // retaining `<extendedConfigurationObject>Checked</extendedConfigurationObject>`
+    // (#1185); native builds emit an adopted Language without
+    // `<ExtendedConfigurationObject>`, identical to `(false, None | Some("None"))`.
     let valid_binding = matches!(
         (has_base_uuid, binding.as_deref()),
-        (true, Some("Checked")) | (false, None | Some("None"))
+        (true, Some("Checked")) | (false, None | Some("None" | "Checked"))
     );
     if !valid_type
         || !valid_binding
@@ -755,9 +759,39 @@ mod tests {
     }
 
     #[test]
-    fn language_with_missing_uuid_still_rejects_a_checked_binding() {
-        let inconsistent = edt().replace(&format!(r#" extendedConfigurationObject="{BASE}""#), "");
-        assert!(BorrowedLanguages::read(inconsistent.as_bytes()).is_err());
+    fn language_with_missing_uuid_accepts_checked_binding_without_base_uuid() {
+        let unbound_checked =
+            edt().replace(&format!(r#" extendedConfigurationObject="{BASE}""#), "");
+        let unbound_omitted = unbound_checked.replace(
+            "<extendedConfigurationObject>Checked</extendedConfigurationObject>",
+            "",
+        );
+        let result = BorrowedLanguages::read(unbound_checked.as_bytes()).unwrap();
+        assert_eq!(
+            result.codec_input,
+            BorrowedLanguages::read(unbound_omitted.as_bytes())
+                .unwrap()
+                .codec_input
+        );
+        assert_eq!(result.bindings["Russian"].base, None);
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("Languages")).unwrap();
+        fs::write(
+            temp.path().join("Configuration.xml"),
+            b"<MetaDataObject><Configuration><Properties><ObjectBelonging>Adopted</ObjectBelonging><Vendor/></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        let language = temp.path().join("Languages/Russian.xml");
+        fs::write(
+            &language,
+            format!(r#"<MetaDataObject><Language uuid="{OWN}"><Properties><Name>Russian</Name><LanguageCode>ru</LanguageCode></Properties></Language></MetaDataObject>"#),
+        )
+        .unwrap();
+        result.write_designer(temp.path()).unwrap();
+        let output = fs::read_to_string(language).unwrap();
+        assert!(output.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(!output.contains("ExtendedConfigurationObject"));
     }
 
     #[test]

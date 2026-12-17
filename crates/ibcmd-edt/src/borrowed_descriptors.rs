@@ -232,13 +232,9 @@ impl BorrowedDescriptors {
             let Some((directory, entry)) = path.split_once('/') else {
                 continue;
             };
-            if directory == "Documents"
-                && let Some((name, file)) = entry.split_once('/')
-                && file.strip_suffix(".suppress") == Some(name)
-                && paths.contains(format!("{directory}/{name}/{name}.mdo").as_str())
-            {
+            if let Some(expected_fqn) = suppression_expected_fqn(path, &paths) {
                 let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-                validate_ide_document_suppression(name, &bytes)
+                validate_ide_check_suppression(&expected_fqn, &bytes)
                     .map_err(|error| EdtError::new(format!("{path}: {error}")))?;
                 result.ide_suppressions.insert(path.to_owned());
                 continue;
@@ -404,6 +400,25 @@ impl BorrowedDescriptors {
         for item in normalized_forms {
             if let Some((path, normalized)) = item? {
                 result.staged_inputs.insert(path, normalized);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Validate and account EDT `.suppress` check-suppression sidecars on owned
+    /// metadata objects in non-extension configurations (extensions use `read`).
+    pub(crate) fn read_ide_suppressions<'a>(
+        paths: impl Iterator<Item = &'a str>,
+        root: &Path,
+    ) -> Result<Self, EdtError> {
+        let mut result = Self::default();
+        let paths: BTreeSet<_> = paths.collect();
+        for &path in &paths {
+            if let Some(expected_fqn) = suppression_expected_fqn(path, &paths) {
+                let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+                validate_ide_check_suppression(&expected_fqn, &bytes)
+                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?;
+                result.ide_suppressions.insert(path.to_owned());
             }
         }
         Ok(result)
@@ -588,13 +603,99 @@ fn adopted_edt_role_replaces_only_the_hidden_attribute_default() {
     assert!(adopted_role_rights(&projected).unwrap().is_none());
 }
 
-fn validate_ide_document_suppression(name: &str, bytes: &[u8]) -> Result<(), EdtError> {
+fn suppression_object_kind(directory: &str) -> Option<&'static str> {
+    Some(match directory {
+        "AccountingRegisters" => "AccountingRegister",
+        "AccumulationRegisters" => "AccumulationRegister",
+        "Bots" => "Bot",
+        "BusinessProcesses" => "BusinessProcess",
+        "CalculationRegisters" => "CalculationRegister",
+        "Catalogs" => "Catalog",
+        "ChartsOfAccounts" => "ChartOfAccounts",
+        "ChartsOfCalculationTypes" => "ChartOfCalculationTypes",
+        "ChartsOfCharacteristicTypes" => "ChartOfCharacteristicTypes",
+        "CommandGroups" => "CommandGroup",
+        "CommonAttributes" => "CommonAttribute",
+        "CommonCommands" => "CommonCommand",
+        "CommonForms" => "CommonForm",
+        "CommonModules" => "CommonModule",
+        "CommonPictures" => "CommonPicture",
+        "CommonTemplates" => "CommonTemplate",
+        "Constants" => "Constant",
+        "DataProcessors" => "DataProcessor",
+        "DefinedTypes" => "DefinedType",
+        "DocumentJournals" => "DocumentJournal",
+        "DocumentNumerators" => "DocumentNumerator",
+        "Documents" => "Document",
+        "Enums" => "Enum",
+        "EventSubscriptions" => "EventSubscription",
+        "ExchangePlans" => "ExchangePlan",
+        "ExternalDataSources" => "ExternalDataSource",
+        "FilterCriteria" => "FilterCriterion",
+        "FunctionalOptions" => "FunctionalOption",
+        "FunctionalOptionsParameters" => "FunctionalOptionsParameter",
+        "HTTPServices" => "HTTPService",
+        "InformationRegisters" => "InformationRegister",
+        "IntegrationServices" => "IntegrationService",
+        "Languages" => "Language",
+        "Reports" => "Report",
+        "Roles" => "Role",
+        "ScheduledJobs" => "ScheduledJob",
+        "Sequences" => "Sequence",
+        "SessionParameters" => "SessionParameter",
+        "SettingsStorages" => "SettingsStorage",
+        "StyleItems" => "StyleItem",
+        "Styles" => "Style",
+        "Subsystems" => "Subsystem",
+        "Tasks" => "Task",
+        "WSReferences" => "WSReference",
+        "WebServices" => "WebService",
+        "WebSocketClients" => "WebSocketClient",
+        "XDTOPackages" => "XDTOPackage",
+        _ => return None,
+    })
+}
+
+fn suppression_expected_fqn(path: &str, paths: &BTreeSet<&str>) -> Option<String> {
+    let stem_path = path.strip_suffix(".suppress")?;
+    let sibling_mdo = format!("{stem_path}.mdo");
+    if !paths.contains(sibling_mdo.as_str()) {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() == 3 {
+        let (directory, name, file) = (parts[0], parts[1], parts[2]);
+        if file.strip_suffix(".suppress") == Some(name)
+            && bounded::component(name).is_ok()
+            && let Some(kind) = suppression_object_kind(directory)
+        {
+            return Some(format!("{kind}.{name}"));
+        }
+        return None;
+    }
+    if parts.first() == Some(&"Subsystems") && parts.len() >= 5 && parts.len() % 2 == 1 {
+        let file = *parts.last()?;
+        let mut names = Vec::with_capacity(parts.len() / 2);
+        for pair in parts[..parts.len() - 1].chunks_exact(2) {
+            if pair[0] != "Subsystems" || bounded::component(pair[1]).is_err() {
+                return None;
+            }
+            names.push(pair[1]);
+        }
+        if file.strip_suffix(".suppress") == names.last().copied() {
+            return Some(format!("Subsystem.{}", names.join(".Subsystem.")));
+        }
+    }
+    None
+}
+
+fn validate_ide_check_suppression(expected_fqn: &str, bytes: &[u8]) -> Result<(), EdtError> {
     let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
     let root = document.root();
     if root.name().local() != "SuppressGenericObject"
         || namespace(&[root], root.name().prefix())
             != Some("http://g5.1c.ru/v8/dt/check/suppress/model")
-        || attribute(root, "fqn") != Some(format!("Document.{name}").as_str())
+        || attribute(root, "fqn") != Some(expected_fqn)
         || root.attributes().len() != 2
         || document
             .before_root()
@@ -602,22 +703,31 @@ fn validate_ide_document_suppression(name: &str, bytes: &[u8]) -> Result<(), Edt
             .chain(document.after_root())
             .any(|node| !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()))
     {
-        return Err(EdtError::new("invalid EDT document check suppression"));
+        return Err(EdtError::new("invalid EDT check suppression"));
     }
-    let entry = child(root, "suppressions")?
-        .ok_or_else(|| EdtError::new("EDT check suppression is missing its entry"))?;
-    require_unqualified_element(&[root], entry)?;
-    if entry.attributes().len() != 2
-        || attribute(entry, "key") != Some("com.e1c.v8codestyle.md:extension-md-object-prefix")
-        || attribute(entry, "value") != Some("true")
-        || !entry.children().is_empty()
-        || root.children().iter().any(|node| match node {
-            XmlNode::Text(text) => !text.value().trim().is_empty(),
-            XmlNode::Element(child) => child.name() != entry.name(),
-            _ => true,
-        })
-    {
-        return Err(EdtError::new("unsupported EDT document check suppression"));
+    let mut keys = BTreeSet::new();
+    for node in root.children() {
+        let entry = match node {
+            XmlNode::Text(text) if text.value().trim().is_empty() => continue,
+            XmlNode::Element(child) if child.name().raw() == "suppressions" => child,
+            _ => return Err(EdtError::new("unsupported EDT check suppression")),
+        };
+        require_unqualified_element(&[root], entry)?;
+        let Some(key) = attribute(entry, "key") else {
+            return Err(EdtError::new("unsupported EDT check suppression"));
+        };
+        if entry.attributes().len() != 2
+            || key.is_empty()
+            || !key.bytes().all(|b| b > 0x20 && b < 0x7F)
+            || !matches!(attribute(entry, "value"), Some("true" | "false"))
+            || !entry.children().is_empty()
+            || !keys.insert(key)
+        {
+            return Err(EdtError::new("unsupported EDT check suppression"));
+        }
+    }
+    if keys.is_empty() {
+        return Err(EdtError::new("EDT check suppression is missing its entry"));
     }
     Ok(())
 }

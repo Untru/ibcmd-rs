@@ -133,6 +133,8 @@ pub(crate) fn write_config_interfaces(
         )?;
     }
     if let Some(hp) = &obj.home_page_work_area {
+        validate_hpwa(hp)
+            .map_err(|reason| read_err(obj, &ext_dir.join(file_name(format, HPWA_FILES)), reason))?;
         let bytes = match format {
             Format::Designer => serialize_hpwa_designer(hp, target),
             Format::Edt => serialize_hpwa_edt(hp),
@@ -316,6 +318,33 @@ const HPWA_DESIGNER_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n
 const HPWA_EDT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<hpwa:HomePageWorkArea \
                              xmlns:hpwa=\"http://g5.1c.ru/v8/dt/hpwa\">\r\n";
 
+/// Default EDT HomePageWorkArea template (enum literal 0, omitted by EMF/EDT).
+const HPWA_ONE_COLUMN: &str = "OneColumn";
+const HPWA_TWO_EQUAL: &str = "TwoColumnsEqualWidth";
+const HPWA_TWO_VARIABLE: &str = "TwoColumnsVariableWidth";
+
+fn is_known_hpwa_template(template: &str) -> bool {
+    matches!(
+        template,
+        HPWA_ONE_COLUMN | HPWA_TWO_EQUAL | HPWA_TWO_VARIABLE
+    )
+}
+
+fn validate_hpwa(hp: &HomePageWorkArea) -> Result<(), String> {
+    if !is_known_hpwa_template(&hp.template) {
+        return Err(format!(
+            "unsupported HomePageWorkArea template {:?} — §1.0",
+            hp.template
+        ));
+    }
+    if hp.template == HPWA_ONE_COLUMN && !hp.right.is_empty() {
+        return Err(
+            "OneColumn HomePageWorkArea cannot carry right-column items — §1.0".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Прочитать сайдкар рабочей области (если существует): строгий парс + §1.0-самопроверка.
 fn read_hpwa(
     format: Format,
@@ -379,43 +408,61 @@ fn parse_hpwa_designer(bytes: &[u8]) -> Result<(HomePageWorkArea, FormatVersion)
     let version = crate::sidecar_version::parse_witnessed(&version, "home page work area")?;
     cur.expect(">\r\n\t<WorkingAreaTemplate>")?;
     let template = name_text(cur.until("</WorkingAreaTemplate>\r\n")?)?;
-    let mut hp = HomePageWorkArea {
-        template,
-        left: Vec::new(),
-        right: Vec::new(),
-    };
-    for region in ["LeftColumn", "RightColumn"] {
-        cur.expect(&format!("\t<{region}>\r\n"))?;
-        let mut items = Vec::new();
-        while cur.try_expect("\t\t<Item>\r\n\t\t\t<Form>") {
-            let form = name_text(cur.until("</Form>\r\n\t\t\t<Height>")?)?;
-            let height = parse_u64(&cur.until("</Height>\r\n")?)?;
-            cur.expect("\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>")?;
-            let common_visible = parse_bool(&cur.until("</xr:Common>\r\n")?)?;
-            let mut role_values = Vec::new();
-            while cur.try_expect("\t\t\t\t<xr:Value name=\"") {
-                let role = name_text(cur.until("\">")?)?;
-                let visible = parse_bool(&cur.until("</xr:Value>\r\n")?)?;
-                role_values.push(RoleVisibility { role, visible });
-            }
-            cur.expect("\t\t\t</Visibility>\r\n\t\t</Item>\r\n")?;
-            items.push(HomePageItem {
-                form,
-                height,
-                common_visible,
-                role_values,
-            });
-        }
-        cur.expect(&format!("\t</{region}>\r\n"))?;
-        if region == "LeftColumn" {
-            hp.left = items;
-        } else {
-            hp.right = items;
-        }
+    if !is_known_hpwa_template(&template) {
+        return Err(format!(
+            "unsupported Designer WorkingAreaTemplate {template:?} — §1.0"
+        ));
     }
+    let (left, right) = if template == HPWA_ONE_COLUMN {
+        (parse_hpwa_designer_column(&mut cur, "Column")?, Vec::new())
+    } else {
+        (
+            parse_hpwa_designer_column(&mut cur, "LeftColumn")?,
+            parse_hpwa_designer_column(&mut cur, "RightColumn")?,
+        )
+    };
     cur.expect("</HomePageWorkArea>")?;
     cur.expect_eof()?;
-    Ok((hp, version))
+    Ok((
+        HomePageWorkArea {
+            template,
+            left,
+            right,
+        },
+        version,
+    ))
+}
+
+fn parse_hpwa_designer_column(
+    cur: &mut Cursor<'_>,
+    region: &str,
+) -> Result<Vec<HomePageItem>, String> {
+    if cur.try_expect(&format!("\t<{region}/>\r\n")) {
+        return Ok(Vec::new());
+    }
+    cur.expect(&format!("\t<{region}>\r\n"))?;
+    let mut items = Vec::new();
+    while cur.try_expect("\t\t<Item>\r\n\t\t\t<Form>") {
+        let form = name_text(cur.until("</Form>\r\n\t\t\t<Height>")?)?;
+        let height = parse_u64(&cur.until("</Height>\r\n")?)?;
+        cur.expect("\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>")?;
+        let common_visible = parse_bool(&cur.until("</xr:Common>\r\n")?)?;
+        let mut role_values = Vec::new();
+        while cur.try_expect("\t\t\t\t<xr:Value name=\"") {
+            let role = name_text(cur.until("\">")?)?;
+            let visible = parse_bool(&cur.until("</xr:Value>\r\n")?)?;
+            role_values.push(RoleVisibility { role, visible });
+        }
+        cur.expect("\t\t\t</Visibility>\r\n\t\t</Item>\r\n")?;
+        items.push(HomePageItem {
+            form,
+            height,
+            common_visible,
+            role_values,
+        });
+    }
+    cur.expect(&format!("\t</{region}>\r\n"))?;
+    Ok(items)
 }
 
 /// Designer-байты из канона под ЗАДАННОЙ версией (обратная [`parse_hpwa_designer`]).
@@ -426,31 +473,42 @@ fn serialize_hpwa_designer(hp: &HomePageWorkArea, version: FormatVersion) -> Vec
     out.push_str("\">\r\n\t<WorkingAreaTemplate>");
     out.push_str(&hp.template);
     out.push_str("</WorkingAreaTemplate>\r\n");
-    for (region, items) in [("LeftColumn", &hp.left), ("RightColumn", &hp.right)] {
-        out.push_str(&format!("\t<{region}>\r\n"));
-        for it in items {
-            out.push_str("\t\t<Item>\r\n\t\t\t<Form>");
-            out.push_str(&it.form);
-            out.push_str("</Form>\r\n\t\t\t<Height>");
-            out.push_str(&it.height.to_string());
-            out.push_str("</Height>\r\n\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>");
-            out.push_str(bool_text(it.common_visible));
-            out.push_str("</xr:Common>\r\n");
-            for rv in &it.role_values {
-                out.push_str("\t\t\t\t<xr:Value name=\"");
-                out.push_str(&rv.role);
-                out.push_str("\">");
-                out.push_str(bool_text(rv.visible));
-                out.push_str("</xr:Value>\r\n");
-            }
-            out.push_str("\t\t\t</Visibility>\r\n\t\t</Item>\r\n");
-        }
-        out.push_str(&format!("\t</{region}>\r\n"));
+    if hp.template == HPWA_ONE_COLUMN {
+        push_hpwa_designer_column(&mut out, "Column", &hp.left);
+    } else {
+        push_hpwa_designer_column(&mut out, "LeftColumn", &hp.left);
+        push_hpwa_designer_column(&mut out, "RightColumn", &hp.right);
     }
     out.push_str("</HomePageWorkArea>");
     let mut bytes = BOM.to_vec();
     bytes.extend_from_slice(out.as_bytes());
     bytes
+}
+
+fn push_hpwa_designer_column(out: &mut String, region: &str, items: &[HomePageItem]) {
+    if items.is_empty() {
+        out.push_str(&format!("\t<{region}/>\r\n"));
+        return;
+    }
+    out.push_str(&format!("\t<{region}>\r\n"));
+    for it in items {
+        out.push_str("\t\t<Item>\r\n\t\t\t<Form>");
+        out.push_str(&it.form);
+        out.push_str("</Form>\r\n\t\t\t<Height>");
+        out.push_str(&it.height.to_string());
+        out.push_str("</Height>\r\n\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>");
+        out.push_str(bool_text(it.common_visible));
+        out.push_str("</xr:Common>\r\n");
+        for rv in &it.role_values {
+            out.push_str("\t\t\t\t<xr:Value name=\"");
+            out.push_str(&rv.role);
+            out.push_str("\">");
+            out.push_str(bool_text(rv.visible));
+            out.push_str("</xr:Value>\r\n");
+        }
+        out.push_str("\t\t\t</Visibility>\r\n\t\t</Item>\r\n");
+    }
+    out.push_str(&format!("\t</{region}>\r\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +517,7 @@ fn serialize_hpwa_designer(hp: &HomePageWorkArea, version: FormatVersion) -> Vec
 
 /// Разобрать EDT-байты → канон. `<visibility/>` == Common false без ролей; `<common>true`
 /// эмитится только при TRUE; роли — `<for>` по образцу `.cmi` (общая под-схема Visibility).
+/// Опущенный `<workingAreaTemplate>` означает дефолтный шаблон `OneColumn` с одной колонкой.
 fn parse_hpwa_edt(bytes: &[u8]) -> Result<HomePageWorkArea, String> {
     if bytes.starts_with(BOM) {
         return Err("EDT sidecar carries a BOM (witnessed: it does NOT) — §1.0".into());
@@ -466,93 +525,122 @@ fn parse_hpwa_edt(bytes: &[u8]) -> Result<HomePageWorkArea, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut cur = Cursor::new(text);
     cur.expect(HPWA_EDT_HEAD)?;
-    cur.expect("  <workingAreaTemplate>")?;
-    let template = name_text(cur.until("</workingAreaTemplate>\r\n")?)?;
-    let mut hp = HomePageWorkArea {
-        template,
-        left: Vec::new(),
-        right: Vec::new(),
+    let template = if cur.try_expect("  <workingAreaTemplate>") {
+        let template = name_text(cur.until("</workingAreaTemplate>\r\n")?)?;
+        if !matches!(template.as_str(), HPWA_TWO_EQUAL | HPWA_TWO_VARIABLE) {
+            return Err(format!(
+                "unsupported explicit EDT workingAreaTemplate {template:?} — §1.0"
+            ));
+        }
+        template
+    } else {
+        HPWA_ONE_COLUMN.to_string()
     };
-    for side in 0..2 {
-        cur.expect("  <columns>\r\n")?;
-        let mut items = Vec::new();
-        while cur.try_expect("    <items>\r\n      <form>") {
-            let form = name_text(cur.until("</form>\r\n      <height>")?)?;
-            let height = parse_u64(&cur.until("</height>\r\n")?)?;
-            let (common_visible, role_values) = if cur.try_expect("      <visibility/>\r\n") {
-                (false, Vec::new())
-            } else {
-                cur.expect("      <visibility>\r\n")?;
-                let common = cur.try_expect("        <common>true</common>\r\n");
-                let mut roles = Vec::new();
-                while cur.try_expect("        <for>\r\n") {
-                    let visible = cur.try_expect("          <value>true</value>\r\n");
-                    cur.expect("          <role>")?;
-                    let role = name_text(cur.until("</role>\r\n        </for>\r\n")?)?;
-                    roles.push(RoleVisibility { role, visible });
-                }
-                cur.expect("      </visibility>\r\n")?;
-                (common, roles)
-            };
-            cur.expect("    </items>\r\n")?;
-            items.push(HomePageItem {
-                form,
-                height,
-                common_visible,
-                role_values,
-            });
-        }
-        cur.expect("  </columns>\r\n")?;
-        if side == 0 {
-            hp.left = items;
-        } else {
-            hp.right = items;
-        }
-    }
+    let (left, right) = if template == HPWA_ONE_COLUMN {
+        (parse_hpwa_edt_column(&mut cur)?, Vec::new())
+    } else {
+        (
+            parse_hpwa_edt_column(&mut cur)?,
+            parse_hpwa_edt_column(&mut cur)?,
+        )
+    };
     cur.expect("</hpwa:HomePageWorkArea>\r\n")?;
     cur.expect_eof()?;
-    Ok(hp)
+    Ok(HomePageWorkArea {
+        template,
+        left,
+        right,
+    })
+}
+
+fn parse_hpwa_edt_column(cur: &mut Cursor<'_>) -> Result<Vec<HomePageItem>, String> {
+    if cur.try_expect("  <columns/>\r\n") {
+        return Ok(Vec::new());
+    }
+    cur.expect("  <columns>\r\n")?;
+    let mut items = Vec::new();
+    while cur.try_expect("    <items>\r\n      <form>") {
+        let form = name_text(cur.until("</form>\r\n      <height>")?)?;
+        let height = parse_u64(&cur.until("</height>\r\n")?)?;
+        let (common_visible, role_values) = if cur.try_expect("      <visibility/>\r\n") {
+            (false, Vec::new())
+        } else {
+            cur.expect("      <visibility>\r\n")?;
+            let common = cur.try_expect("        <common>true</common>\r\n");
+            let mut roles = Vec::new();
+            while cur.try_expect("        <for>\r\n") {
+                let visible = cur.try_expect("          <value>true</value>\r\n");
+                cur.expect("          <role>")?;
+                let role = name_text(cur.until("</role>\r\n        </for>\r\n")?)?;
+                roles.push(RoleVisibility { role, visible });
+            }
+            cur.expect("      </visibility>\r\n")?;
+            (common, roles)
+        };
+        cur.expect("    </items>\r\n")?;
+        items.push(HomePageItem {
+            form,
+            height,
+            common_visible,
+            role_values,
+        });
+    }
+    cur.expect("  </columns>\r\n")?;
+    Ok(items)
 }
 
 /// EDT-байты из канона (обратная [`parse_hpwa_edt`]).
 fn serialize_hpwa_edt(hp: &HomePageWorkArea) -> Vec<u8> {
     let mut out = String::new();
     out.push_str(HPWA_EDT_HEAD);
-    out.push_str("  <workingAreaTemplate>");
-    out.push_str(&hp.template);
-    out.push_str("</workingAreaTemplate>\r\n");
-    for items in [&hp.left, &hp.right] {
-        out.push_str("  <columns>\r\n");
-        for it in items {
-            out.push_str("    <items>\r\n      <form>");
-            out.push_str(&it.form);
-            out.push_str("</form>\r\n      <height>");
-            out.push_str(&it.height.to_string());
-            out.push_str("</height>\r\n");
-            if !it.common_visible && it.role_values.is_empty() {
-                out.push_str("      <visibility/>\r\n");
-            } else {
-                out.push_str("      <visibility>\r\n");
-                if it.common_visible {
-                    out.push_str("        <common>true</common>\r\n");
-                }
-                for rv in &it.role_values {
-                    out.push_str("        <for>\r\n");
-                    if rv.visible {
-                        out.push_str("          <value>true</value>\r\n");
-                    }
-                    out.push_str("          <role>");
-                    out.push_str(&rv.role);
-                    out.push_str("</role>\r\n        </for>\r\n");
-                }
-                out.push_str("      </visibility>\r\n");
-            }
-            out.push_str("    </items>\r\n");
-        }
-        out.push_str("  </columns>\r\n");
+    if hp.template != HPWA_ONE_COLUMN {
+        out.push_str("  <workingAreaTemplate>");
+        out.push_str(&hp.template);
+        out.push_str("</workingAreaTemplate>\r\n");
+    }
+    if hp.template == HPWA_ONE_COLUMN {
+        push_hpwa_edt_column(&mut out, &hp.left);
+    } else {
+        push_hpwa_edt_column(&mut out, &hp.left);
+        push_hpwa_edt_column(&mut out, &hp.right);
     }
     out.push_str("</hpwa:HomePageWorkArea>\r\n");
     out.into_bytes()
+}
+
+fn push_hpwa_edt_column(out: &mut String, items: &[HomePageItem]) {
+    if items.is_empty() {
+        out.push_str("  <columns/>\r\n");
+        return;
+    }
+    out.push_str("  <columns>\r\n");
+    for it in items {
+        out.push_str("    <items>\r\n      <form>");
+        out.push_str(&it.form);
+        out.push_str("</form>\r\n      <height>");
+        out.push_str(&it.height.to_string());
+        out.push_str("</height>\r\n");
+        if !it.common_visible && it.role_values.is_empty() {
+            out.push_str("      <visibility/>\r\n");
+        } else {
+            out.push_str("      <visibility>\r\n");
+            if it.common_visible {
+                out.push_str("        <common>true</common>\r\n");
+            }
+            for rv in &it.role_values {
+                out.push_str("        <for>\r\n");
+                if rv.visible {
+                    out.push_str("          <value>true</value>\r\n");
+                }
+                out.push_str("          <role>");
+                out.push_str(&rv.role);
+                out.push_str("</role>\r\n        </for>\r\n");
+            }
+            out.push_str("      </visibility>\r\n");
+        }
+        out.push_str("    </items>\r\n");
+    }
+    out.push_str("  </columns>\r\n");
 }
 
 // ---------------------------------------------------------------------------
