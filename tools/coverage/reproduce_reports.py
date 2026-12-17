@@ -236,17 +236,19 @@ def check_form_owners(check, build, platform):
                 for owner in ("CovTemplate", "CovExplanation_Cov")}
     if len(cases) != len(expected) or {label for label, _ in cases} != expected:
         raise RuntimeError("incomplete form owner controls")
+    cases.extend(trials.form_command_bar_owner_cases(build))
     cases.extend(trials.form_column_owner_cases(build))
     cases.extend(trials.form_composite_owner_cases(build))
     cases.extend(trials.form_linked_owner_cases(build))
     cases.extend(trials.form_uppercase_owner_cases(build))
     for owner in ("CovTemplate", "CovExplanation_Cov"):
+        expected.update(f"1172-{mode}-{owner}" for mode in ("distinct", "shared-renamed"))
         expected.update(f"1147-linked-{mode}-{owner}" for mode in ("both", "first", "second"))
         expected.update(f"1147-uppercase-{mode}-{owner}" for mode in ("distinct", "shared-renamed"))
     expected.update({"1147-column-distinct", "1147-column-shared",
                      "1147-composite-with-save", "1147-composite-no-save"})
     if len(cases) != len(expected) or {label for label, _ in cases} != expected:
-        raise RuntimeError("incomplete column or composite owner controls")
+        raise RuntimeError("incomplete form binding controls")
     check_bindings(check, cases, platform)
     ambiguous = list(trials.form_ambiguous_owner_cases(build))
     if [key for key, _ in ambiguous] != ["1147-ambiguous-with-save", "1147-ambiguous-no-save"]:
