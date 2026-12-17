@@ -127,7 +127,8 @@ fn paths(xml: &[u8]) -> Option<Vec<PathText<'_>>> {
             Event::Start(node) => {
                 let name: &[u8] = match node.name().as_ref() {
                     b"UseAlways" => b"UseAlways",
-                    b"Field" => b"Field",
+                    // Attributed fields stay in the strict XML comparison.
+                    b"Field" if node.attributes().next().is_none() => b"Field",
                     b"DataPath" => b"DataPath",
                     _ => b"",
                 };
@@ -174,9 +175,7 @@ fn restored(source: &[u8], state: &[u8], fields: &BTreeMap<String, String>) -> O
         if let Some(group) = old.list {
             let (left, right) = lists.entry(group).or_default();
             left.push(old.text);
-            let resolved = list_path(new.text);
-            projected |= resolved.is_some();
-            right.push(resolved.unwrap_or(new.text));
+            right.push(new.text);
         } else if old.text != new.text {
             if list_path(new.text) != Some(old.text) {
                 let name = old.text.strip_prefix("Объект.")?;
@@ -191,13 +190,22 @@ fn restored(source: &[u8], state: &[u8], fields: &BTreeMap<String, String>) -> O
         at = new.range.end;
     }
     out.extend_from_slice(&state[at..]);
-    (projected
-        && lists.into_values().all(|(mut left, mut right)| {
-            left.sort_unstable();
-            right.sort_unstable();
-            left == right
-        }))
-    .then_some(out)
+    for (mut left, mut right) in lists.into_values() {
+        if left == right {
+            continue;
+        }
+        // Only a uniquely identified projected field may move in its own
+        // UseAlways. All other fields must retain their relative order.
+        let index = right.iter().position(|v| list_path(v).is_some())?;
+        let original = list_path(right.remove(index))?;
+        let old_index = left.iter().position(|v| *v == original)?;
+        left.remove(old_index);
+        if left.contains(&original) || left != right {
+            return None;
+        }
+        projected = true;
+    }
+    projected.then_some(out)
 }
 
 fn list_path(value: &str) -> Option<&str> {
@@ -272,6 +280,33 @@ mod tests {
         p.record_form(other, sha256_hex(source.as_bytes()));
         assert!(!p.allows(other, state.as_bytes(), source.as_bytes()));
     }
+    #[test]
+    fn projections_do_not_authorize_unrelated_reordering_or_moving_text_across_attributes() {
+        let data = "<DataPath>Объект.Field</DataPath>";
+        for (old, new) in [
+            (
+                "<Field>A</Field><Field>B</Field>",
+                "<Field>B</Field><Field>A</Field>",
+            ),
+            (
+                "<Field>A</Field><Field>B</Field><Field>Список.Field</Field>",
+                "<Field>~Список.Field</Field><Field>B</Field><Field>A</Field>",
+            ),
+            (
+                r#"<Field id="1">A</Field><Field id="2">Список.Field</Field>"#,
+                r#"<Field id="1">~Список.Field</Field><Field id="2">A</Field>"#,
+            ),
+        ] {
+            let source = format!("<Form>{data}<UseAlways>{old}</UseAlways></Form>");
+            let state =
+                format!("<Form><DataPath>1/0:{ID}</DataPath><UseAlways>{new}</UseAlways></Form>");
+            assert!(
+                !proof(&source).allows(FORM, state.as_bytes(), source.as_bytes()),
+                "{state}"
+            );
+        }
+    }
+
     #[test]
     fn projected_list_preserves_membership_and_disallows_unrelated_edits() {
         let source = "\u{feff}<Form><DataPath>Список.Ref</DataPath><UseAlways><Field>Список.Ref</Field><Field>Список.Field</Field></UseAlways></Form>";
