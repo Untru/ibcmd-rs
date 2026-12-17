@@ -4534,6 +4534,11 @@ pub(super) fn form_item_picture_property_at(
     fields: &[&str],
 ) -> Option<&'static str> {
     let tag = form_child_item_tag(wrapper, fields)?;
+    if let Some(property) =
+        form_item_schema_picture_property_at(text, marker_start, wrapper, tag, fields)
+    {
+        return Some(property);
+    }
     match (wrapper, tag) {
         ("12", "PictureDecoration") => {
             let options = fields
@@ -4595,6 +4600,80 @@ pub(super) fn form_item_picture_property_at(
         }
         _ => None,
     }
+}
+
+fn form_item_schema_picture_property_at(
+    text: &str,
+    marker_start: usize,
+    wrapper: &str,
+    tag: &str,
+    fields: &[&str],
+) -> Option<&'static str> {
+    if let Some(container) = fields
+        .get(FormFieldHeaderPictureSchema::COLUMN_GROUP_CONTAINER_SLOT)
+        .and_then(|field| split_1c_braced_fields(field.trim(), 0))
+        && let Some(header) = container.get(FormFieldHeaderPictureSchema::COLUMN_GROUP_PICTURE_SLOT)
+        && let Some(value) = split_1c_braced_fields(header.trim(), 0)
+        && FormFieldHeaderPictureSchema::from_column_group_layout(wrapper, tag, &container, &value)
+            .is_some()
+        && form_item_picture_value_matches_marker(text, marker_start, header)
+    {
+        return Some(FormFieldHeaderPictureSchema::HEADER_PROPERTY);
+    }
+    let input_offset = form_input_field_top_level_offset(fields);
+    if let Some(header) =
+        fields.get(FormFieldHeaderPictureSchema::FIELD_HEADER_BASE_SLOT + input_offset)
+    {
+        let value = split_1c_braced_fields(header.trim(), 0);
+        if let Some(value) = value {
+            let matched = FormFieldHeaderPictureSchema::from_raw_layout(
+                wrapper,
+                fields.len(),
+                tag,
+                input_offset,
+                &value,
+            )
+            .is_some();
+            if matched && form_item_picture_value_matches_marker(text, marker_start, header) {
+                return Some(FormFieldHeaderPictureSchema::HEADER_PROPERTY);
+            }
+        }
+    }
+    if let Some(footer) =
+        fields.get(FormFieldHeaderPictureSchema::FIELD_FOOTER_BASE_SLOT + input_offset)
+    {
+        let value = split_1c_braced_fields(footer.trim(), 0);
+        if let Some(value) = value {
+            let matched = FormFieldHeaderPictureSchema::from_footer_layout(
+                wrapper,
+                fields.len(),
+                tag,
+                input_offset,
+                &value,
+            )
+            .is_some();
+            if matched && form_item_picture_value_matches_marker(text, marker_start, footer) {
+                return Some(FormFieldHeaderPictureSchema::FOOTER_PROPERTY);
+            }
+        }
+    }
+    let options = fields
+        .get(FormFieldSchema::OPTIONS_BASE_SLOT + input_offset)
+        .and_then(|field| split_1c_braced_fields(field.trim(), 0))?;
+    let options = normalize_form_property_bag_revision(&options).unwrap_or(options);
+    let direct_discriminator = fields.get(5 + input_offset).map(|field| field.trim());
+    let schema = FormFieldSchema::from_raw_layout(
+        wrapper,
+        fields.len(),
+        tag,
+        input_offset,
+        direct_discriminator,
+        &options,
+    )?;
+    let choice_picture =
+        schema.input_field_option(&options, InputFieldSlot::ChoiceButtonPicture)?;
+    form_item_picture_value_matches_marker(text, marker_start, choice_picture)
+        .then_some(FormFieldHeaderPictureSchema::CHOICE_BUTTON_PROPERTY)
 }
 
 pub(super) fn form_item_picture_value_matches_marker(
@@ -27374,12 +27453,12 @@ pub fn form_settings_composer_member(
         // The `1000x` rows carry no next type: the seed names each member
         // alone, and a walk past one stays unmeasured and refuses.
         Settings => &[
-            ("0", "DataParameters", None),
+            ("0", "DataParameters", Some(Appearance)),
             ("1", "Filter", Some(Filter)),
             ("2", "Selection", Some(Selection)),
             ("3", "Order", Some(Order)),
             ("4", "ConditionalAppearance", Some(ConditionalAppearance)),
-            ("5", "OutputParameters", None),
+            ("5", "OutputParameters", Some(Appearance)),
             ("6", "UserFields", None),
             ("10000", "Use", None),
             ("10001", "ReportStructure", None),
@@ -27478,7 +27557,7 @@ pub fn form_settings_composer_member(
         // platform's own: the row is one settings item, and its members are
         // named apart from the collection's own like-named members.
         SettingsItem => &[
-            ("10007", "ItemDataParameters", None),
+            ("10007", "ItemDataParameters", Some(Appearance)),
             ("10008", "ItemFilter", Some(Filter)),
             ("10009", "ItemGroupFields", Some(GroupFields)),
             ("10010", "ItemSelection", Some(Selection)),
@@ -27488,7 +27567,7 @@ pub fn form_settings_composer_member(
                 "ItemConditionalAppearance",
                 Some(ConditionalAppearance),
             ),
-            ("10013", "ItemOutputParameters", None),
+            ("10013", "ItemOutputParameters", Some(Appearance)),
             ("10014", "ItemUserFields", None),
         ],
         // Evidence: UT 11.5.27.75, all 6 slots whose owner is a table bound to

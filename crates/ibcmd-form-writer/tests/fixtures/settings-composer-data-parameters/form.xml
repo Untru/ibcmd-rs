@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" version="2.20">
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="DataParametersTable" id="1">
+			<DataPath>Composer.Settings.DataParameters</DataPath>
+			<ContextMenu name="DataParametersTableContextMenu" id="2"/>
+			<AutoCommandBar name="DataParametersTableCommandBar" id="3"/>
+			<ExtendedTooltip name="DataParametersTableExtendedTooltip" id="4"/>
+			<SearchStringAddition name="DataParametersTableSearchString" id="5">
+				<AdditionSource>
+					<Item>DataParametersTable</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="DataParametersTableSearchStringContextMenu" id="6"/>
+				<ExtendedTooltip name="DataParametersTableSearchStringExtendedTooltip" id="7"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="DataParametersTableViewStatus" id="8">
+				<AdditionSource>
+					<Item>DataParametersTable</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="DataParametersTableViewStatusContextMenu" id="9"/>
+				<ExtendedTooltip name="DataParametersTableViewStatusExtendedTooltip" id="10"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="DataParametersTableSearchControl" id="11">
+				<AdditionSource>
+					<Item>DataParametersTable</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<ContextMenu name="DataParametersTableSearchControlContextMenu" id="12"/>
+				<ExtendedTooltip name="DataParametersTableSearchControlExtendedTooltip" id="13"/>
+			</SearchControlAddition>
+			<ChildItems>
+				<CheckBoxField name="DataParamUse" id="20">
+					<DataPath>Composer.Settings.DataParameters.Use</DataPath>
+					<CheckBoxType>Auto</CheckBoxType>
+					<ContextMenu name="DataParamUseContextMenu" id="21"/>
+					<ExtendedTooltip name="DataParamUseExtendedTooltip" id="22"/>
+				</CheckBoxField>
+				<InputField name="DataParamName" id="23">
+					<DataPath>Composer.Settings.DataParameters.Parameter</DataPath>
+					<ContextMenu name="DataParamNameContextMenu" id="24"/>
+					<ExtendedTooltip name="DataParamNameExtendedTooltip" id="25"/>
+				</InputField>
+				<InputField name="DataParamValue" id="26">
+					<DataPath>Composer.Settings.DataParameters.Value</DataPath>
+					<ContextMenu name="DataParamValueContextMenu" id="27"/>
+					<ExtendedTooltip name="DataParamValueExtendedTooltip" id="28"/>
+				</InputField>
+				<PictureField name="DataParamPicture" id="29">
+					<DataPath>Composer.Settings.DataParameters.ValuePicture</DataPath>
+					<ContextMenu name="DataParamPictureContextMenu" id="30"/>
+					<ExtendedTooltip name="DataParamPictureExtendedTooltip" id="31"/>
+				</PictureField>
+			</ChildItems>
+		</Table>
+		<CheckBoxField name="StandaloneDataParamUse" id="40">
+			<DataPath>Composer.Settings.DataParameters.Use</DataPath>
+			<CheckBoxType>Auto</CheckBoxType>
+			<ContextMenu name="StandaloneDataParamUseContextMenu" id="41"/>
+			<ExtendedTooltip name="StandaloneDataParamUseExtendedTooltip" id="42"/>
+		</CheckBoxField>
+		<Table name="OutputParametersTable" id="50">
+			<DataPath>Composer.Settings.OutputParameters</DataPath>
+			<ContextMenu name="OutputParametersTableContextMenu" id="51"/>
+			<AutoCommandBar name="OutputParametersTableCommandBar" id="52"/>
+			<ExtendedTooltip name="OutputParametersTableExtendedTooltip" id="53"/>
+			<SearchStringAddition name="OutputParametersTableSearchString" id="54">
+				<AdditionSource>
+					<Item>OutputParametersTable</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="OutputParametersTableSearchStringContextMenu" id="55"/>
+				<ExtendedTooltip name="OutputParametersTableSearchStringExtendedTooltip" id="56"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="OutputParametersTableViewStatus" id="57">
+				<AdditionSource>
+					<Item>OutputParametersTable</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="OutputParametersTableViewStatusContextMenu" id="58"/>
+				<ExtendedTooltip name="OutputParametersTableViewStatusExtendedTooltip" id="59"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="OutputParametersTableSearchControl" id="60">
+				<AdditionSource>
+					<Item>OutputParametersTable</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<ContextMenu name="OutputParametersTableSearchControlContextMenu" id="61"/>
+				<ExtendedTooltip name="OutputParametersTableSearchControlExtendedTooltip" id="62"/>
+			</SearchControlAddition>
+			<ChildItems>
+				<CheckBoxField name="OutputParamUse" id="70">
+					<DataPath>Composer.Settings.OutputParameters.Use</DataPath>
+					<CheckBoxType>Auto</CheckBoxType>
+					<ContextMenu name="OutputParamUseContextMenu" id="71"/>
+					<ExtendedTooltip name="OutputParamUseExtendedTooltip" id="72"/>
+				</CheckBoxField>
+				<InputField name="OutputParamName" id="73">
+					<DataPath>Composer.Settings.OutputParameters.Parameter</DataPath>
+					<ContextMenu name="OutputParamNameContextMenu" id="74"/>
+					<ExtendedTooltip name="OutputParamNameExtendedTooltip" id="75"/>
+				</InputField>
+				<InputField name="OutputParamValue" id="76">
+					<DataPath>Composer.Settings.OutputParameters.Value</DataPath>
+					<ContextMenu name="OutputParamValueContextMenu" id="77"/>
+					<ExtendedTooltip name="OutputParamValueExtendedTooltip" id="78"/>
+				</InputField>
+				<PictureField name="OutputParamPicture" id="79">
+					<DataPath>Composer.Settings.OutputParameters.ValuePicture</DataPath>
+					<ContextMenu name="OutputParamPictureContextMenu" id="80"/>
+					<ExtendedTooltip name="OutputParamPictureExtendedTooltip" id="81"/>
+				</PictureField>
+			</ChildItems>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="Composer" id="1">
+			<Type>
+				<v8:Type>dcsset:SettingsComposer</v8:Type>
+			</Type>
+		</Attribute>
+	</Attributes>
+</Form>

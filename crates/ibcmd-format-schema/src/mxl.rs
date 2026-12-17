@@ -6,6 +6,18 @@
 /// Spreadsheet page break lists in their serialized order.
 pub const VERTICAL_PAGE_BREAK: &str = "verticalPageBreak";
 pub const HORIZONTAL_PAGE_BREAK: &str = "horizontalPageBreak";
+/// Extension spreadsheet template base document and merge-mode tags.
+pub const BASE_SHEET_TAG: &str = "baseSheet";
+pub const EXTENSION_METHOD_TAG: &str = "extensionMethod";
+
+/// Stored MOXCEL trailer code for `<extensionMethod>` (`Merge` = `1`, `Replace` = `0`).
+pub fn mxl_extension_method_code(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        None | Some("Merge") => Some("1"),
+        Some("Replace") => Some("0"),
+        Some(_) => None,
+    }
+}
 
 pub const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
 pub const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";

@@ -37,12 +37,13 @@ use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
 
 use ibcmd_format_schema::mxl::{
-    ARRAY_VALUE_TYPE, CELL_LINE_KIND, CHART_DRAWING_TYPE, CHART_DRAWING_VALUE_PREFIX,
-    CURRENT_CONFIG_NS, DEFAULT_GROUP_COLOR_SPELLINGS, DRAWING_BORDER_FLAG_TAGS, DRAWING_LINE_KIND,
-    GANTT_CHART_DRAWING_TYPE, GANTT_CHART_DRAWING_VALUE_PREFIX, HORIZONTAL_PAGE_BREAK,
-    MxlFormatMember, MxlPrintSettingKind, PALETTE_COLORS_NS, REFERENCE_VALUE_TYPE,
-    STRUCTURE_VALUE_TYPE, SYSTEM_FONTS_NS, VERTICAL_PAGE_BREAK, WEB_COLORS_NS, WINDOWS_COLORS_NS,
-    mxl_drawing_picture_size_code, mxl_format_enum_code, mxl_format_member, mxl_pattern_code,
+    ARRAY_VALUE_TYPE, BASE_SHEET_TAG, CELL_LINE_KIND, CHART_DRAWING_TYPE,
+    CHART_DRAWING_VALUE_PREFIX, CURRENT_CONFIG_NS, DEFAULT_GROUP_COLOR_SPELLINGS,
+    DRAWING_BORDER_FLAG_TAGS, DRAWING_LINE_KIND, EXTENSION_METHOD_TAG, GANTT_CHART_DRAWING_TYPE,
+    GANTT_CHART_DRAWING_VALUE_PREFIX, HORIZONTAL_PAGE_BREAK, MxlFormatMember, MxlPrintSettingKind,
+    PALETTE_COLORS_NS, REFERENCE_VALUE_TYPE, STRUCTURE_VALUE_TYPE, SYSTEM_FONTS_NS,
+    VERTICAL_PAGE_BREAK, WEB_COLORS_NS, WINDOWS_COLORS_NS, mxl_drawing_picture_size_code,
+    mxl_extension_method_code, mxl_format_enum_code, mxl_format_member, mxl_pattern_code,
     mxl_print_enum_record, mxl_print_setting, mxl_report_style_color as report_style_color,
 };
 use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
@@ -71,7 +72,7 @@ pub fn write_native_moxel_body(xml: &[u8], source: Option<&dyn MetadataSource>) 
         );
     }
     let source_text = std::str::from_utf8(xml).context("SpreadsheetDocument XML is not UTF-8")?;
-    let document = Document::collect(&root, source_text)?;
+    let document = Document::collect(&root, source_text, true)?;
     let mut writer = BodyWriter::new(&document, source);
     let body = writer.write()?;
     Ok(layout(&body).replace('\n', "\r\n"))
@@ -676,10 +677,12 @@ struct Document<'a> {
     pictures: Vec<&'a Node>,
     drawings: Vec<&'a Node>,
     headers_footers: [Option<&'a Node>; 6],
+    base_sheet: Option<&'a Node>,
+    extension_method: Option<&'a str>,
 }
 
 impl<'a> Document<'a> {
-    fn collect(root: &'a Node, source_text: &'a str) -> Result<Self> {
+    fn collect(root: &'a Node, source_text: &'a str, allow_base_sheet: bool) -> Result<Self> {
         let mut document = Document {
             source_text,
             ..Document::default()
@@ -728,6 +731,23 @@ impl<'a> Document<'a> {
                 "format" => document.formats.push(child),
                 "picture" => document.pictures.push(child),
                 "drawing" => document.drawings.push(child),
+                BASE_SHEET_TAG => {
+                    if !allow_base_sheet {
+                        bail!("nested baseSheet inside baseSheet is not supported");
+                    }
+                    if document.base_sheet.replace(child).is_some() {
+                        bail!("the document spells baseSheet twice");
+                    }
+                }
+                EXTENSION_METHOD_TAG => {
+                    if document
+                        .extension_method
+                        .replace(child.text.as_str())
+                        .is_some()
+                    {
+                        bail!("the document spells extensionMethod twice");
+                    }
+                }
                 other => {
                     if let Some(slot) = HEADER_FOOTER_BLOCK.iter().position(|tag| *tag == other) {
                         document.headers_footers[slot] = Some(child);
@@ -739,6 +759,15 @@ impl<'a> Document<'a> {
         }
         Ok(document)
     }
+}
+
+fn extension_method_code(value: Option<&str>) -> Result<&'static str> {
+    mxl_extension_method_code(value).ok_or_else(|| {
+        anyhow!(
+            "extensionMethod {} has no stored code",
+            value.unwrap_or_default()
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -958,7 +987,19 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         self.override_table(&mut out);
         out.comma();
         self.content_table(&mut out, ContentTable::Masks);
-        out.raw(",0,0,1,0,0,0");
+        out.raw(",0,");
+        if let Some(base_sheet) = document.base_sheet {
+            let base_document = Document::collect(base_sheet, document.source_text, false)?;
+            let mut base_writer = BodyWriter::new(&base_document, self.source);
+            let base_body = base_writer.write()?;
+            out.raw("1,");
+            out.record(&base_body);
+            out.comma();
+        } else {
+            out.raw("0,");
+        }
+        out.raw(extension_method_code(document.extension_method)?);
+        out.raw(",0,0,0");
         out.close();
         Ok(out.text)
     }
