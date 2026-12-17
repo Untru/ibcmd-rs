@@ -93,13 +93,18 @@ pub(crate) fn parse_declared_form_body(plain: &str) -> Result<ParsedFormBodyBlob
 impl FormBodyRevision {
     /// Reads the revision the record itself declares. Fail-closed: an
     /// undeclared or unnamed revision is refused, never assumed.
-    fn parse(declared: Option<&str>) -> Result<Self> {
+    fn parse(declared: Option<&str>, root: Option<&str>) -> Result<Self> {
         match declared {
             Some("3") => Ok(Self::V3),
             Some("4") => Ok(Self::V4),
-            Some(other) => Err(anyhow!(
-                "Form body declares unsupported container revision {other}"
-            )),
+            Some(other) => match root {
+                Some(root) => Err(anyhow!(
+                    "Form body declares unsupported container revision {other} (root revision {root})"
+                )),
+                None => Err(anyhow!(
+                    "Form body declares unsupported container revision {other}"
+                )),
+            },
             None => Err(anyhow!("Form body declares no container revision")),
         }
     }
@@ -140,8 +145,10 @@ impl FormBodyContainer {
             .find('{')
             .ok_or_else(|| anyhow!("Form body has no braced payload"))?;
         let fields = scan_braced_fields(plain, body_start)?;
-        let revision =
-            FormBodyRevision::parse(fields.first().map(|range| plain[range.clone()].trim()))?;
+        let revision = FormBodyRevision::parse(
+            fields.first().map(|range| plain[range.clone()].trim()),
+            declared_root_revision(plain, fields.get(1)),
+        )?;
         let layout_range = fields
             .get(1)
             .ok_or_else(|| anyhow!("Form body has no layout field"))?
@@ -164,6 +171,16 @@ impl FormBodyContainer {
             trailing_fields: fields.len().saturating_sub(3),
         })
     }
+}
+
+fn declared_root_revision<'a>(plain: &'a str, layout: Option<&Range<usize>>) -> Option<&'a str> {
+    let layout = plain[layout?.clone()].trim();
+    if !layout.starts_with('{') {
+        return None;
+    }
+    let fields = scan_braced_fields(layout, 0).ok()?;
+    let marker = layout[fields.first()?.clone()].trim();
+    (!marker.is_empty() && marker.bytes().all(|b| b.is_ascii_digit())).then_some(marker)
 }
 
 fn validate_form_body_layout(layout: &str) -> Result<()> {
@@ -365,6 +382,30 @@ mod tests {
             error
                 .to_string()
                 .contains("unreadable managed-form ServerState")
+        );
+    }
+
+    #[test]
+    fn unsupported_container_revision_reports_both_container_and_root_revisions() {
+        let error = parse_form_body_plain(r#"{2,{35,0},"",{4,0}}"#).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("container revision 2") && message.contains("root revision 35"),
+            "unexpected diagnostic: {message}"
+        );
+
+        let error = FormBodyContainer::parse(r#"{5,{50,0},"",{4,0}}"#).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("container revision 5") && message.contains("root revision 50"),
+            "unexpected diagnostic: {message}"
+        );
+
+        let error = FormBodyContainer::parse(r#"{5,"not-a-root",""}"#).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported container revision 5")
         );
     }
 }

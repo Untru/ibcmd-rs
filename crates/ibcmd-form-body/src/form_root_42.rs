@@ -24,6 +24,8 @@
 
 pub(crate) mod retained;
 
+use ibcmd_form_schema::{FormRootPropertyBagSchema, HistoricalForm};
+
 /// One node of a brace record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
@@ -307,7 +309,7 @@ fn upgrade_root(items: Vec<Node>) -> Vec<Node> {
         .iter()
         .map(|value| parse_str_or_leaf(value))
         .collect::<Vec<_>>();
-    let new_rest = if matches!(old_root.as_str(), "37" | "38") && rest.len() >= 4 {
+    let new_rest = if HistoricalForm::uses_short_root_trailer(&old_root) && rest.len() >= 4 {
         let mut new_rest = rest[..4].to_vec();
         new_rest.extend_from_slice(&trailer[4..12]);
         new_rest.push(rest[2].clone());
@@ -525,12 +527,15 @@ fn learned_rule(
             && rule.tag == tag
             && rule.len == len
     };
-    [root, "42"].into_iter().find_map(|root| {
-        LEARNED
-            .iter()
-            .find(|rule| matches(rule, root, slot))
-            .or_else(|| LEARNED.iter().find(|rule| matches(rule, root, None)))
-    })
+    HistoricalForm::learned_rule_roots(root)
+        .iter()
+        .copied()
+        .find_map(|root| {
+            LEARNED
+                .iter()
+                .find(|rule| matches(rule, root, slot))
+                .or_else(|| LEARNED.iter().find(|rule| matches(rule, root, None)))
+        })
 }
 
 fn apply_learned(rule: &Learned, items: Vec<Node>) -> Vec<Node> {
@@ -635,6 +640,77 @@ fn expand_table_service_names(owner: &str, children: &mut [Node], table: bool) {
     }
 }
 
+fn synthesize_choice_parameter_links_pair(primary: &[Node]) -> Option<(Vec<Node>, Vec<Node>)> {
+    let tag = primary.first()?.as_leaf()?;
+    if !HistoricalForm::is_choice_parameter_links_primary_tag(tag) {
+        return None;
+    }
+    let count_token = primary.get(1)?.as_leaf()?;
+    let count = count_token.parse::<usize>().ok()?;
+    if count_token != count.to_string() {
+        return None;
+    }
+    let mut upgraded_primary = Vec::with_capacity(primary.len());
+    upgraded_primary.push(Node::leaf(
+        HistoricalForm::CHOICE_PARAMETER_LINKS_PRIMARY_TAG,
+    ));
+    upgraded_primary.push(Node::leaf(count_token));
+
+    let mut mirror = Vec::with_capacity(primary.len().saturating_add(count.saturating_mul(2)));
+    mirror.push(Node::leaf(
+        HistoricalForm::CHOICE_PARAMETER_LINKS_MIRROR_TAG,
+    ));
+    mirror.push(Node::leaf(count_token));
+
+    let mut cursor = 2usize;
+    for _ in 0..count {
+        let name = primary
+            .get(cursor)?
+            .as_leaf()
+            .and_then(|raw| crate::record_text::parse_1c_quoted_string(raw).ok())?;
+        if name.is_empty() {
+            return None;
+        }
+        let mode = primary.get(cursor + 1)?.as_leaf()?;
+        let segments = HistoricalForm::choice_parameter_link_path_segments(mode)?;
+        for offset in 0..segments {
+            let segment = primary.get(cursor + 2 + offset)?.as_list()?;
+            let valid_len = if segments == 1 {
+                segment.len() == 1
+            } else {
+                !segment.is_empty() && segment.len() <= 2
+            };
+            if !valid_len {
+                return None;
+            }
+        }
+        let value_change_index = cursor + 2 + segments;
+        let value_change = primary.get(value_change_index)?.as_leaf()?;
+        if !HistoricalForm::is_choice_parameter_link_value_change(value_change) {
+            return None;
+        }
+        let entry_end = value_change_index + 1;
+        upgraded_primary.extend_from_slice(&primary[cursor..entry_end]);
+        mirror.extend_from_slice(&primary[cursor..entry_end]);
+        mirror.push(Node::leaf("\"\""));
+        mirror.push(Node::leaf("\"\""));
+        cursor = entry_end;
+    }
+    (cursor == primary.len()).then_some((upgraded_primary, mirror))
+}
+
+fn upgrade_synthesized_choice_parameter_links(upgraded: &mut [Node]) {
+    let Some((upgraded_primary, mirror)) = upgraded
+        .get(HistoricalForm::INPUT_FIELD_OPTIONS_PRIMARY_LINKS_SLOT)
+        .and_then(Node::as_list)
+        .and_then(synthesize_choice_parameter_links_pair)
+    else {
+        return;
+    };
+    upgraded[HistoricalForm::INPUT_FIELD_OPTIONS_PRIMARY_LINKS_SLOT] = Node::List(upgraded_primary);
+    upgraded[HistoricalForm::INPUT_FIELD_OPTIONS_MIRROR_LINKS_SLOT] = Node::List(mirror);
+}
+
 fn parse_str_or_leaf(value: &str) -> Node {
     if value.starts_with('{') {
         parse_str(value)
@@ -674,12 +750,12 @@ fn upgrade(
         items[0] = Node::leaf("4");
         items.extend([Node::leaf("0"), Node::leaf("0")]);
         items
-    } else if depth == 1 && matches!(own.as_str(), "37" | "38" | "42" | "46" | "48") {
+    } else if depth == 1 && HistoricalForm::is_legacy_root_tag(&own) {
         upgrade_root(items)
-    } else if root == "37"
+    } else if HistoricalForm::uses_legacy_attribute_markers(root)
         && depth == 2
-        && parent == Some("4")
-        && own == "9"
+        && parent.is_some_and(HistoricalForm::is_attributes_container_tag)
+        && HistoricalForm::is_attribute_record_tag(&own)
         && items.len() >= 6
         && items[1].as_list().is_some_and(|id| id.len() == 1)
     {
@@ -734,7 +810,14 @@ fn upgrade(
     } else if let Some(rule) = learned_rule(root, parent, slot, &own, items.len()) {
         *lossless &= rule.overrides.is_empty();
         let mut upgraded = apply_learned(rule, items);
-        if root == "37" && own == "32" && rule.new_tag == "37" && upgraded[5].is("15") {
+        if HistoricalForm::is_upgraded_input_field_options(rule.new_tag, upgraded.len(), rule.tail)
+        {
+            upgrade_synthesized_choice_parameter_links(&mut upgraded);
+        }
+        if HistoricalForm::uses_html_field_32_upgrade(root)
+            && HistoricalForm::is_html_field_32_upgrade(&own, rule.new_tag)
+            && upgraded[5].is("15")
+        {
             upgrade_html_field_32(&mut upgraded);
         }
         upgraded
@@ -775,11 +858,43 @@ fn upgrade(
     let Node::List(items) = this else {
         unreachable!()
     };
+    let root_events_slot = if depth == 1
+        && kind
+            .as_deref()
+            .is_some_and(HistoricalForm::is_upgraded_root_tag)
+    {
+        items
+            .get(FormRootPropertyBagSchema::COUNT_SLOT)
+            .and_then(Node::as_leaf)
+            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|count| {
+                FormRootPropertyBagSchema::FIRST_ENTRY_SLOT.checked_add(count.checked_mul(2)?)
+            })
+    } else {
+        None
+    };
+    let attributes_extras_start = if depth == 1
+        && slot == Some(3)
+        && kind
+            .as_deref()
+            .is_some_and(HistoricalForm::is_attributes_container_tag)
+    {
+        items
+            .get(1)
+            .and_then(Node::as_leaf)
+            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|count| 2usize.checked_add(count))
+    } else {
+        None
+    };
     Node::List(
         items
             .into_iter()
             .enumerate()
             .map(|(index, child)| {
+                if attributes_extras_start.is_some_and(|start| index >= start) {
+                    return child;
+                }
                 let slot_is = |slots: &[(&str, usize)]| {
                     kind.as_deref()
                         .is_some_and(|kind| slots.contains(&(kind, index)))
@@ -801,10 +916,11 @@ fn upgrade(
                 {
                     return child;
                 }
+                let is_root_events = root_events_slot == Some(index);
                 let child = if is_event_list_shaped(&child, true)
                     && (!empty
-                        || (len == 3 && slot_is(EMPTY_EVENT_SLOTS))
-                        || (len == 1 && slot_is(SHORT_EMPTY_EVENT_SLOTS)))
+                        || (len == 3 && (is_root_events || slot_is(EMPTY_EVENT_SLOTS)))
+                        || (len == 1 && (is_root_events || slot_is(SHORT_EMPTY_EVENT_SLOTS))))
                 {
                     upgrade_events(child)
                 } else {
@@ -830,11 +946,8 @@ pub(super) fn upgrade_root_42_body(plain: &str) -> Option<String> {
     let (body, end) = parse(plain, start)?;
     let items = body.as_list()?;
     let root = items.get(1).and_then(tag)?.to_owned();
-    let container_ok = match tag(&body) {
-        Some("3") => matches!(root.as_str(), "38" | "42" | "46" | "48"),
-        Some("2") => root == "37",
-        _ => false,
-    };
+    let container_ok =
+        tag(&body).is_some_and(|container| HistoricalForm::export_upgraded_root(container, &root));
     if !container_ok {
         return None;
     }
@@ -987,5 +1100,124 @@ mod tests {
     #[test]
     fn a_body_of_another_root_is_left_alone() {
         assert_eq!(upgrade_root_42_body("{4,{50,0},\"\",0}"), None);
+        assert_eq!(upgrade_root_42_body("{2,{35,0},\"\",0}"), None);
+        assert_eq!(upgrade_root_42_body("{2,{39,0},\"\",0}"), None);
+    }
+
+    #[test]
+    fn synthesizes_matching_5006_and_5007_links_for_legacy_input_field_options() {
+        let primary = parse_str(
+            r#"{5004,2,"Filter.Owner",1,{1},0,"Filter.Item",2,{94,02023637-7868-4a5f-8576-835a76e0c9ba},{18,5bdad865-f2c5-434b-8041-ba4aad3b6687},1}"#,
+        );
+        let (upgraded_primary, mirror) =
+            synthesize_choice_parameter_links_pair(primary.as_list().unwrap()).unwrap();
+        assert_eq!(
+            Node::List(upgraded_primary).rendered(),
+            r#"{5006,2,"Filter.Owner",1,{1},0,"Filter.Item",2,{94,02023637-7868-4a5f-8576-835a76e0c9ba},{18,5bdad865-f2c5-434b-8041-ba4aad3b6687},1}"#
+        );
+        assert_eq!(
+            Node::List(mirror).rendered(),
+            r#"{5007,2,"Filter.Owner",1,{1},0,"","","Filter.Item",2,{94,02023637-7868-4a5f-8576-835a76e0c9ba},{18,5bdad865-f2c5-434b-8041-ba4aad3b6687},1,"",""}"#
+        );
+
+        // Malformed primary collections must fail closed instead of synthesizing a mirror.
+        for bad in [
+            r#"{5004,1,"",1,{1},0}"#,
+            r#"{5004,1,"Filter.Owner",9,{1},0}"#,
+            r#"{5004,1,"Filter.Owner",1,{1},2}"#,
+            r#"{5004,01,"Filter.Owner",1,{1},0}"#,
+            r#"{5004,1,"Filter.Owner",1,{1},0,extra}"#,
+        ] {
+            let parsed = parse_str(bad);
+            assert!(
+                synthesize_choice_parameter_links_pair(parsed.as_list().unwrap()).is_none(),
+                "accepted malformed primary: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn already_modern_input_field_options_do_not_rewrite_stored_5004_pair() {
+        let mut options = vec!["0".to_owned(); 66];
+        options[0] = "36".to_owned();
+        options[26] = "{5004,0}".to_owned();
+        options[64] = "{5007,0}".to_owned();
+        let plain = format!(
+            r#"{{3,{{46,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{{1,0}},0,0,1,1,1,0,0,0,{{0,1,0}},{{0}},0,1,77ffcc29-7f2d-4223-b22f-19666e7250ba,{{37,{{1,02023637-7868-4a5f-8576-835a76e0c9ba}},0,0,0,2,"Probe",{{{}}}}},"","",0,1,"",0,0,0,0,0,0,3,3,0,1,0}},"",{{4,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}"#,
+            options.join(",")
+        );
+        let upgraded = upgrade_root_42_body(&plain).unwrap();
+        assert!(upgraded.contains("{5004,0}"));
+        assert!(!upgraded.contains("{5006,0}"));
+    }
+
+    #[test]
+    fn container_2_roots_36_and_38_upgrade_structure_and_events() {
+        let root36 = concat!(
+            "{2,{36,0,1,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},0,0,1,1,1,0,1,1,24,{\"\",0},{0},{0},1,",
+            "{19,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,\"FormCommandBar\",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,0,1,0},0,1,0,0},",
+            "0,\"\",\"\",0,1,\"\",2,0},\"\",{4,0},{0,0},{0,0},{0,0},{0,0}}"
+        );
+        let upgraded36 = upgrade_root_42_body(root36).unwrap();
+        assert!(upgraded36.starts_with("{4,{50,"));
+        assert!(upgraded36.contains(",24,{\"\",0},{0,1,0},{0},1,{22,"));
+        assert!(
+            upgraded36
+                .contains(",\"\",\"\",0,1,\"\",2,0,0,0,0,0,3,3,0,0,2,100,1,1,0,0,0,{50,0},1}")
+        );
+        assert!(upgraded36.ends_with(",{0,0},{0,0},0,0}"));
+
+        let root38 = concat!(
+            "{2,{38,0,1,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},0,0,1,1,1,0,1,2,0,{\"\",0,0},24,{\"\",0},{0},{0},1,",
+            "{19,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,\"FormCommandBar\",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,0,1,0},0,1,0,0},",
+            "0,\"\",\"\",0,1,\"\",2,0},\"\",{4,0},{0,0},{0,0},{0,0},{0,0}}"
+        );
+        let upgraded38 = upgrade_root_42_body(root38).unwrap();
+        assert!(upgraded38.starts_with("{4,{50,"));
+        assert!(upgraded38.contains(",0,{\"\",0,0},24,{\"\",0},{0,1,0},{0},1,{22,"));
+        assert!(
+            upgraded38
+                .contains(",\"\",\"\",0,1,\"\",2,0,0,0,0,0,3,3,0,0,2,100,1,1,0,0,0,{50,0},1}")
+        );
+        assert!(upgraded38.ends_with(",{0,0},{0,0},0,0}"));
+    }
+
+    #[test]
+    fn root_46_preserves_conditional_appearance_binding_chains_without_swapping() {
+        for id in ["1", "2", "3", "4", "5"] {
+            let plain = format!(
+                concat!(
+                    "{{3,{{46,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{{1,0}},1,0,1,1,1,0,1,0,{{0,1,0}},{{0}},0,0,\"\",\"\",0,1,\"\",0,0,0,0,0,0,3,3,0,1,0}},\"\",",
+                    "{{4,1,{{9,{{{id}}},0,\"Object\",{{1,0}},{{\"Pattern\"}},{{0}},{{0}},{{0,0}},{{0,0}},1,0,0,0,{{0,0}},{{0,0}}}},0,1,\"Object.Вид\",\"Object.Type\",{{2,{{{id}}},{{-10}}}},{{1,{{{id}}}}},{{#base64:AA==}}}},",
+                    "{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}"
+                ),
+                id = id
+            );
+            let upgraded = upgrade_root_42_body(&plain).unwrap();
+            assert!(
+                upgraded.contains(&format!(
+                    r#""Object.Вид","Object.Type",{{2,{{{id}}},{{-10}}}},{{1,{{{id}}}}}"#
+                )),
+                "id={id} chain was mutated: {upgraded}"
+            );
+            let parsed = crate::blob::parse_declared_form_body(&upgraded).unwrap();
+            let layout =
+                crate::attributes_tail::scan_form_attributes_tail_layout(&parsed.trailing[0])
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(layout.binding_count, 1);
+        }
+
+        // A genuinely mismatched resolved/owner pair must not be accidentally repaired by 2->1 swap.
+        let mismatched = concat!(
+            "{3,{46,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},1,0,1,1,1,0,1,0,{0,1,0},{0},0,0,\"\",\"\",0,1,\"\",0,0,0,0,0,0,3,3,0,1,0},\"\",",
+            "{4,1,{9,{1},0,\"Object\",{1,0},{\"Pattern\"},{0},{0},{0,0},{0,0},1,0,0,0,{0,0},{0,0}},0,1,\"Object.Вид\",\"Object.Type\",{2,{2},{-10}},{1,{1}},{#base64:AA==}},",
+            "{0,0},{0,0},{0,0},{0,0},0,0}"
+        );
+        let upgraded = upgrade_root_42_body(mismatched).unwrap();
+        let parsed = crate::blob::parse_declared_form_body(&upgraded).unwrap();
+        assert!(
+            crate::attributes_tail::scan_form_attributes_tail_layout(&parsed.trailing[0]).is_err()
+        );
     }
 }
