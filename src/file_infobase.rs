@@ -223,7 +223,13 @@ pub(crate) fn plan_stage(
                     original: None,
                     removed: &[],
                     path_prefix: &[],
-                    source_version: Some(source_version),
+                    // Verify staged bytes against the input dialect, even when
+                    // the target writer upgraded the descriptor layout.
+                    source_version: if source_version == InfobaseConfigSourceVersion::V2_22 {
+                        None
+                    } else {
+                        Some(source_version)
+                    },
                 },
                 crate::mssql_dump::StateBase::Nothing,
                 &staged,
@@ -266,6 +272,20 @@ fn load_cf_with_check(
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
     let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
     let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
+    if config.targets_file_854()? {
+        use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
+        let version = stage
+            .rows
+            .iter()
+            .find(|row| row.file_name.eq_ignore_ascii_case("version"))
+            .context("missing version in CF stage")?;
+        let compatibility =
+            parse_version_plain(&inflate_complete_row(&version.binary)?)?.compatibility;
+        ensure!(
+            compatibility != crate::metadata_model::root::VERSION_8_1_PACKED,
+            "Несоответствие режима совместимости информационной базы. Для изменения режима совместимости используйте платформу 1С:Предприятие версии 8.2 или 8.3."
+        );
+    }
     source.require_current(&session)?;
     check()?;
     // The writer checks once before work and once after the verified

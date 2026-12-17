@@ -2,7 +2,9 @@ use super::{coverage_paths, decode_base64};
 use crate::coverage_compare::TempDirectory;
 use ibcmd_cf::{archive::decode_archive_uniform, payload::PayloadEncoding};
 use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits, storage::StorageProvenance};
+use ibcmd_rs::metadata_model::xml::parse_element_tree;
 use ibcmd_rs::mssql_extension_restructure::plan_from_source_trees_for_profile;
+use ibcmd_rs::mssql_platform_profile::MssqlNativePlatformProfile;
 use serde_json::Value;
 use std::{fs, process::Command};
 
@@ -50,6 +52,14 @@ fn generated_extension_transitions() {
             .unwrap()
         };
         let before = archive("before");
+        let profile = match platform {
+            "8.3.27.2214" => MssqlNativePlatformProfile::Platform8_3_27_2214,
+            "8.5.1.1150" => MssqlNativePlatformProfile::Platform8_5_1_1150,
+            _ => unreachable!(),
+        };
+        let extension_id = decode_base64(facts["extension_id"].as_str().unwrap().as_bytes())
+            .try_into()
+            .unwrap();
         let mut cases = vec!["report".to_owned(), "control".to_owned()];
         for prefix in ["indexed", "ordered"] {
             for suffix in ["1", "2", "3", "", "5", "6", "7"] {
@@ -57,22 +67,18 @@ fn generated_extension_transitions() {
             }
         }
         cases.push("indexed-report".to_owned());
+        let (mut indexed_plans, mut shape_refusals, mut profile_refusals) = (0, 0, 0);
         for case in cases.iter().map(String::as_str) {
             let after = archive(case);
+            let exported = work.join(format!("{case}-export"));
             let outcome = plan_from_source_trees_for_profile(
                 &work.join("before-export"),
-                &work.join(format!("{case}-export")),
+                &exported,
                 before.image(),
                 after.image(),
-                decode_base64(facts["extension_id"].as_str().unwrap().as_bytes())
-                    .try_into()
-                    .unwrap(),
+                extension_id,
                 &state,
-                match platform {
-                    "8.3.27.2214" => ibcmd_rs::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2214,
-                    "8.5.1.1150" => ibcmd_rs::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150,
-                    _ => unreachable!(),
-                },
+                profile,
             );
             match case {
                 "report" => assert!(outcome.unwrap().is_none()),
@@ -112,38 +118,90 @@ fn generated_extension_transitions() {
                     let table = added.iter().find(|e| e.kind == "InfoRg").unwrap();
                     let by_dims: Vec<_> = added.iter().filter(|e| e.kind == "ByDims").collect();
                     assert_eq!(by_dims.len(), 1);
-                    let number = names.number_of(&by_dims[0].uuid, "Fld").unwrap();
+                    // Derive the primary key from the source. A shared permutation in
+                    // both SQL indexes must not pass by agreeing with itself.
+                    let xml = parse_element_tree(
+                        &fs::read(exported.join("InformationRegisters/Cov_Delivery.xml")).unwrap(),
+                    )
+                    .unwrap();
+                    let register = xml.child("InformationRegister").unwrap();
+                    assert_eq!(register.attr("uuid"), Some(table.uuid.as_str()));
+                    let dimensions: Vec<_> = register
+                        .child("ChildObjects")
+                        .unwrap()
+                        .children
+                        .iter()
+                        .filter(|field| field.name == "Dimension")
+                        .map(|field| field.attr("uuid").unwrap())
+                        .collect();
+                    assert_eq!(dimensions.len(), 7);
+                    assert_eq!(by_dims[0].uuid, dimensions[position - 1]);
+                    let primary: Vec<_> = dimensions
+                        .iter()
+                        .map(|id| format!("Fld{}", names.number_of(id, "Fld").unwrap()))
+                        .collect();
                     let logical = format!("InfoRg{}", table.number);
                     let indexes = schema.named(&logical).unwrap().indexes().unwrap();
                     assert_eq!(indexes.len(), 2);
                     assert!(indexes[0].unique && indexes[0].clustered);
                     assert_eq!(indexes[0].name, "ByDims");
-                    assert_eq!(indexes[0].fields.len(), 7);
-                    assert_eq!(indexes[0].fields[position - 1], format!("Fld{number}"));
+                    assert_eq!(indexes[0].fields, primary);
                     assert!(indexes[1].unique && !indexes[1].clustered);
                     assert_eq!(indexes[1].name, format!("ByDims{}", by_dims[0].number));
-                    let mut expected = indexes[0].fields.clone();
-                    expected[..position].rotate_right(1);
-                    assert_eq!(indexes[1].fields, expected);
-                    let columns = expected
-                        .iter()
-                        .map(|f| format!("_{f}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let key = format!(" ON dbo._{logical}X1 ({columns})");
-                    assert!(plan.phase_sql().lines().any(|line| line.contains("CREATE UNIQUE INDEX") && line.contains(&key)), "missing secondary SQL key for {case}");
+                    let mut secondary = primary.clone();
+                    secondary[..position].rotate_right(1);
+                    assert_eq!(indexes[1].fields, secondary);
+                    for (kind, fields) in [("UNIQUE CLUSTERED", &primary), ("UNIQUE", &secondary)] {
+                        let columns = fields
+                            .iter()
+                            .map(|f| format!("_{f}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let key = format!(" ON dbo._{logical}X1 ({columns})");
+                        let ddl = format!("CREATE {kind} INDEX ");
+                        assert!(
+                            plan.phase_sql()
+                                .lines()
+                                .any(|line| line.contains(&ddl) && line.contains(&key)),
+                            "{platform}/{case}: missing {ddl}{key}"
+                        );
+                    }
+                    let repeat = plan_from_source_trees_for_profile(
+                        &exported,
+                        &exported,
+                        after.image(),
+                        after.image(),
+                        extension_id,
+                        &state,
+                        profile,
+                    )
+                    .unwrap();
+                    assert!(repeat.is_none(), "{platform}/{case}: unexpected repeat DDL");
+                    indexed_plans += 1;
                 }
                 _ => {
-                    let error = format!("{:#}", outcome.unwrap_err());
-                    assert!(
-                        error.contains(
-                            "InformationRegister.Cov_Delivery has unmeasured field indexing"
-                        ),
-                        "{platform}/{case}: {error}"
-                    );
-                    eprintln!("{platform}/{case} #1067: SQL publication remains unmeasured");
+                    let error = outcome.unwrap_err();
+                    let reason = if case == "indexed1" || case.starts_with("ordered") {
+                        shape_refusals += 1;
+                        "InformationRegister.Cov_Delivery has unmeasured field indexing"
+                    } else {
+                        profile_refusals += 1;
+                        "InformationRegister.Cov_Delivery has unmeasured field indexing for this platform or update"
+                    };
+                    assert_eq!(error.root_cause().to_string(), reason, "{platform}/{case}");
+                    eprintln!("{platform}/{case}: CFE OK, SQL plan refused: {reason}");
                 }
             }
         }
+        let expected = if platform == "8.3.27.2214" {
+            (7, 8, 0)
+        } else {
+            (0, 8, 7)
+        };
+        assert_eq!(
+            (indexed_plans, shape_refusals, profile_refusals),
+            expected,
+            "{platform}"
+        );
     }
 }

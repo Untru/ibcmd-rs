@@ -73,14 +73,23 @@ pub enum XmlFormat {
     V2_20,
     /// XML 2.21, read and written by 8.5.x.
     V2_21,
+    /// XML 2.22, read and written by 8.5.4.
+    V2_22,
 }
 
 impl XmlFormat {
+    pub fn from_dialect(dialect: &str) -> Option<Self> {
+        [Self::V2_20, Self::V2_21, Self::V2_22]
+            .into_iter()
+            .find(|f| f.as_str() == dialect)
+    }
+
     /// The format as profiles and dialect names spell it: `2.20`, `2.21`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::V2_20 => "2.20",
             Self::V2_21 => "2.21",
+            Self::V2_22 => "2.22",
         }
     }
 }
@@ -218,11 +227,10 @@ fn build_entry(
     let Some(xml) = constant(CONSTANT_XML_FORMAT) else {
         return Ok(None);
     };
-    let xml = match xml {
-        "2.20" => XmlFormat::V2_20,
-        "2.21" => XmlFormat::V2_21,
-        other => bail!(
-            "platform profile `{}` declares {CONSTANT_XML_FORMAT} `{other}`, which ibcmd-rs does not read or write",
+    let xml = match XmlFormat::from_dialect(xml) {
+        Some(format) => format,
+        None => bail!(
+            "platform profile `{}` declares {CONSTANT_XML_FORMAT} `{xml}`, which ibcmd-rs does not read or write",
             profile.id
         ),
     };
@@ -264,7 +272,7 @@ fn build_entry(
         ),
     };
     let readable_empty_dcs_picture = match constant(CONSTANT_DCS_EMPTY_PICTURE) {
-        None if xml == XmlFormat::V2_21 => bail!(
+        None if xml != XmlFormat::V2_20 => bail!(
             "platform profile `{}` must declare {CONSTANT_DCS_EMPTY_PICTURE} for XML 2.21",
             profile.id
         ),
@@ -504,6 +512,8 @@ pub fn for_xml_format(xml: XmlFormat) -> Result<Platform> {
 pub fn of_xml_dialect(dialect: &str) -> Platform {
     let xml = if dialect == XmlFormat::V2_20.as_str() {
         XmlFormat::V2_20
+    } else if dialect == XmlFormat::V2_22.as_str() {
+        XmlFormat::V2_22
     } else {
         XmlFormat::V2_21
     };

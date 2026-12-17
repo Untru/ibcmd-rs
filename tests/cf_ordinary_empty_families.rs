@@ -302,6 +302,7 @@ fn ordinary_empty_families_export_complete_owned_metadata_from_public_cf_both_pr
             let dialect = match profile {
                 InfobaseConfigSourceVersion::V2_20 => "2.20",
                 InfobaseConfigSourceVersion::V2_21 => "2.21",
+                InfobaseConfigSourceVersion::V2_22 => "2.22",
             };
             assert!(xml.contains(&format!("version=\"{dialect}\"")), "{xml}");
             match kind {
@@ -486,6 +487,7 @@ fn nonempty_chart_references_still_require_their_declared_family() {
                 let scratch = Scratch::new();
                 let foreign = ForeignReferences {
                     external_report_owner: None,
+                    external_help_owner: None,
                     objects: [(reference.clone(), format!("{family}.Referenced"))].into(),
                     types: Vec::new(),
                 };

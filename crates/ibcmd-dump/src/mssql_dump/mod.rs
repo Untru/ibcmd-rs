@@ -2702,6 +2702,9 @@ pub struct ForeignReferences {
     pub types: Vec<(String, String, String)>,
     /// Internal row identity of the adapted external report, if present.
     pub external_report_owner: Option<String>,
+    /// Internal qualified name of a standalone EPF/ERF. Only links resolved
+    /// from stored UUIDs use its external spelling in an exported help page.
+    pub external_help_owner: Option<String>,
 }
 
 /// Same as [`export_packed_cf_archive_to_source`] for `(name, packed payload)`
@@ -3605,6 +3608,10 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    let mut help_refs = help_refs;
+    if let Some(owner) = foreign.and_then(|refs| refs.external_help_owner.as_deref()) {
+        externalize_help_references(&mut help_refs, owner);
+    }
     let mut metadata_field_declarations = metadata_field_declarations;
     if let Some(extension) = extension::active() {
         extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
@@ -6383,7 +6390,7 @@ fn form_metadata_file_names(rows: &[ConfigRow]) -> BTreeSet<String> {
 }
 
 fn is_direct_code14_form_metadata_text(text: &str, uuid: &str) -> bool {
-    if !matches!(parse_metadata_object_code(text), Some(12 | 14)) {
+    if !matches!(parse_metadata_object_code(text), Some(12 | 14 | 15)) {
         return false;
     }
     let Some(fields) = metadata_object_fields(text) else {
@@ -7251,6 +7258,7 @@ struct FlowchartItemStyle {
     horizontal_align: &'static str,
     vertical_align: &'static str,
     picture_location: &'static str,
+    group_number: i32,
     z_order: String,
     hyperlink: bool,
     transparent: bool,
@@ -7935,11 +7943,11 @@ fn parse_flowchart_item_style(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FlowchartItemStyle> {
+    use ibcmd_schema::graphical_scheme as layout;
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != 14
-        || fields.first()?.trim() != "7"
-        || fields.get(12)?.trim() != "0"
-        || fields.get(13)?.trim() != "0"
+    if fields.len() != layout::STYLE_FIELDS
+        || fields.first()?.trim() != layout::STYLE_VERSION.to_string()
+        || fields.get(layout::STYLE_RESERVED)?.trim() != layout::STYLE_RESERVED_VALUE.to_string()
     {
         return None;
     }
@@ -7965,6 +7973,11 @@ fn parse_flowchart_item_style(
             "5" => "Center",
             _ => return None,
         },
+        group_number: fields
+            .get(layout::STYLE_GROUP_NUMBER)?
+            .trim()
+            .parse()
+            .ok()?,
         z_order: parse_flowchart_number(fields.get(9)?)?,
         hyperlink: parse_1c_bool_field(Some(fields.get(10)?))?,
         transparent: parse_1c_bool_field(Some(fields.get(11)?))?,
@@ -8835,7 +8848,7 @@ fn push_flowchart_item_xml(xml: &mut String, item: &FlowchartItem) {
         "\t\t\t\t<LineColor>{}</LineColor>\r\n",
         escape_xml_element_text(&style.line_color)
     ));
-    xml.push_str("\t\t\t\t<GroupNumber>0</GroupNumber>\r\n");
+    push_flowchart_text_element_xml(xml, "GroupNumber", &style.group_number.to_string());
     xml.push_str(&format!(
         "\t\t\t\t<ZOrder>{}</ZOrder>\r\n",
         escape_xml_element_text(&style.z_order)
@@ -11082,6 +11095,7 @@ fn respell_any_ib_ref_by_compatibility(
             &ForeignReferences {
                 objects: BTreeMap::new(),
                 external_report_owner: None,
+                external_help_owner: None,
                 types: vec![(
                     ANY_IB_REF_TYPE_ID.to_owned(),
                     "cfg:AnyRef".to_owned(),
@@ -11297,13 +11311,13 @@ fn is_template_metadata_text(text: &str, uuid: &str) -> bool {
                 && field_is_unsigned_integer(fields.get(1))
                 && !contains_wrapped_metadata_object_code(text, 9, uuid)
         }
-        Some(4) => is_common_template_metadata_fields(&fields, uuid),
+        Some(4 | 5) => is_common_template_metadata_fields(&fields, uuid),
         _ => false,
     }
 }
 
 fn is_common_template_metadata_fields(fields: &[&str], uuid: &str) -> bool {
-    fields.len() == 3
+    ibcmd_schema::metadata_child_storage_facts::common_template_record(fields)
         && metadata_header_field_index(fields, uuid) == Some(1)
         && field_is_unsigned_integer(fields.get(2))
 }
@@ -15199,7 +15213,7 @@ fn template_type_code_from_metadata_text(text: &str, uuid: &str) -> Option<u32> 
     // first made every nested child rescan its owner's full text even though
     // the answer was necessarily `None`.
     let object_code = parse_metadata_object_code(text)?;
-    if !matches!(object_code, 2 | 4) {
+    if !matches!(object_code, 2 | 4 | 5) {
         return None;
     }
     let fields = metadata_object_fields(text)?;
@@ -15207,7 +15221,7 @@ fn template_type_code_from_metadata_text(text: &str, uuid: &str) -> Option<u32> 
         2 if metadata_header_field_index(&fields, uuid) == Some(2) => {
             fields.get(1)?.trim().parse().ok()
         }
-        4 if is_common_template_metadata_fields(&fields, uuid) => {
+        4 | 5 if is_common_template_metadata_fields(&fields, uuid) => {
             fields.get(2)?.trim().parse().ok()
         }
         _ => None,

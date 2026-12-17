@@ -4068,6 +4068,15 @@ fn stage_source_objects_prepared(
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
     exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
+    if !args.script_only
+        && args
+            .platform
+            .map(|p| p.xml_version())
+            .or(args.source_version)
+            == Some(InfobaseConfigSourceVersion::V2_22)
+    {
+        bail!("8.5.4 publication requires a file database (--db-path)");
+    }
     if !args.files.is_empty() {
         return stage_source_files(args, sql_override, original, snapshot, exact_stage_guard);
     }
@@ -4075,6 +4084,27 @@ fn stage_source_objects_prepared(
         return empty_stage::stage_source_objects_base_free(args, sql_override, snapshot);
     }
     stage_source_objects_patch(args, None, sql_override, original, snapshot, None)
+}
+
+/// A sparse tree has no Configuration.xml. Check every selected owner
+/// before the first SQL probe, including owners inferred from module paths.
+pub(crate) fn check_sql_selection_dialects(
+    root: &Path,
+    selection: &files_stage::FilesSelection,
+) -> Result<()> {
+    let root = fs::canonicalize(root)?;
+    for owner in selection.owners() {
+        let path = fs::canonicalize(root.join(owner))?;
+        if !path.starts_with(&root) {
+            bail!("selected metadata owner outside source root: {owner}");
+        }
+        if source_xml_version(&path)?.as_deref()
+            == Some(InfobaseConfigSourceVersion::V2_22.as_str())
+        {
+            bail!("8.5.4 publication requires a file database (--db-path)");
+        }
+    }
+    Ok(())
 }
 
 /// `--file` (`infobase config import files`, #363): the objects the listed
@@ -4099,6 +4129,9 @@ fn stage_source_files(
         Some(partial) => files_stage::select_native(&args.source_root, &args.files, partial)?,
         None => files_stage::select(&args.source_root, &args.files)?,
     };
+    if !args.script_only {
+        check_sql_selection_dialects(&args.source_root, &selection)?;
+    }
     if args.native_files.is_some() {
         refuse_existing_stage(args, sql_override.as_ref())?;
     }
@@ -12169,7 +12202,7 @@ mod tests {
         fs::write(
             &xml_path,
             br#"<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.23">
   <Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
     <Properties><Name>Order</Name></Properties>
   </Document>
@@ -12182,7 +12215,7 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.to_string().contains("unsupported metadata XML"));
-        assert!(error.to_string().contains("XML dialect 2.22"));
+        assert!(error.to_string().contains("XML dialect 2.23"));
     }
 
     const MANAGED_FORM_DESCRIPTOR: &[u8] = b"<MetaDataObject><CommonForm><Properties><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>";
@@ -12212,7 +12245,7 @@ mod tests {
             "Item",
         );
         let axes =
-            super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.22").unwrap());
+            super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.23").unwrap());
 
         let error = super::prepare_form_body_row(
             &test_sql(),
@@ -12226,7 +12259,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("unsupported Form body"));
-        assert!(error.to_string().contains("XML dialect 2.22"));
+        assert!(error.to_string().contains("XML dialect 2.23"));
     }
 
     #[test]

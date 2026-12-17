@@ -26,6 +26,9 @@ impl Case {
         let platform = match profile {
             BootstrapProfile::Platform83 => "8.3.27.2342",
             BootstrapProfile::Platform85 => "8.5.1.1150",
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
         };
         let tree = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/1c-fixtures/coverage")

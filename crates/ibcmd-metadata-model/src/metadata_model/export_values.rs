@@ -52,9 +52,22 @@ pub(crate) struct Header {
     pub comment: String,
 }
 
+/// Revision 4 retains the nine legacy members and appends two flags.
+/// Only the default pair measured in the 8.5.4 corpus can be projected.
+pub(crate) fn header_layout(items: &[Brace]) -> bool {
+    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+    let Some(tag) = items.first() else {
+        return false;
+    };
+    (*tag == Brace::num(layout::HEADER_REVISION) && items.len() == layout::HEADER_MEMBERS)
+        || (*tag == Brace::num(layout::NEW_HEADER_REVISION)
+            && items.get(layout::HEADER_MEMBERS..)
+                == Some(layout::HEADER_SUFFIX.map(Brace::num).as_slice()))
+}
+
 pub(crate) fn header(node: &Brace) -> Result<Header> {
     let items = list(node)?;
-    if atom(item(items, 0)?)? != "3" || items.len() != 9 {
+    if !header_layout(items) {
         bail!("not an md header: {}", short(node));
     }
     let identity = list(item(items, 1)?)?;

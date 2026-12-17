@@ -2,6 +2,14 @@ use super::*;
 
 /// One initialization flag per non-separated chart with predefined data.
 pub fn characteristic_state_entry(number: u64) -> Result<Brace> {
+    state_entry(number, characteristic_chart_layout::STATE_KIND)
+}
+
+pub fn account_state_entry(number: u64) -> Result<Brace> {
+    state_entry(number, account_chart_layout::STATE_KIND)
+}
+
+fn state_entry(number: u64, kind: &str) -> Result<Brace> {
     anyhow::ensure!(
         number > 0 && number <= i64::MAX as u64,
         "invalid chart state table number"
@@ -12,10 +20,7 @@ pub fn characteristic_state_entry(number: u64) -> Result<Brace> {
         vec![TypeEntry::new("L", 0, 0, "", 0)],
     );
     Ok(brace_list![
-        Brace::str(format!(
-            "{}{number}",
-            characteristic_chart_layout::STATE_KIND
-        )),
+        Brace::str(format!("{}{number}", kind)),
         Brace::str("N"),
         Brace::atom(number),
         Brace::str(""),

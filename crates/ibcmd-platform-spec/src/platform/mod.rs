@@ -138,6 +138,7 @@ fn xml_version(xml: XmlFormat) -> InfobaseConfigSourceVersion {
     match xml {
         XmlFormat::V2_20 => InfobaseConfigSourceVersion::V2_20,
         XmlFormat::V2_21 => InfobaseConfigSourceVersion::V2_21,
+        XmlFormat::V2_22 => InfobaseConfigSourceVersion::V2_22,
     }
 }
 
@@ -145,6 +146,7 @@ fn xml_format(xml: InfobaseConfigSourceVersion) -> XmlFormat {
     match xml {
         InfobaseConfigSourceVersion::V2_20 => XmlFormat::V2_20,
         InfobaseConfigSourceVersion::V2_21 => XmlFormat::V2_21,
+        InfobaseConfigSourceVersion::V2_22 => XmlFormat::V2_22,
     }
 }
 
@@ -380,7 +382,7 @@ pub fn for_native_profile(profile: MssqlNativePlatformProfile) -> Result<Platfor
 }
 
 /// The release that reads and writes an XML format: 2.20 -> 8.3.27, 2.21 ->
-/// 8.5.1. A format no known release writes, or one several releases write,
+/// 8.5.1, 2.22 -> 8.5.4. A format no known release writes, or one several releases write,
 /// is refused: only a platform named outright tells them apart.
 pub fn for_xml_version(xml: InfobaseConfigSourceVersion) -> Result<PlatformSpec> {
     spec(ibcmd_platform::for_xml_format(xml_format(xml))?)

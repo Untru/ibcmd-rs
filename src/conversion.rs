@@ -1519,6 +1519,7 @@ fn legacy_xml_selector(profile: &EffectiveProfile) -> Option<InfobaseConfigSourc
     match profile.xml_dialect.as_ref()?.value.to_string().as_str() {
         "2.20" => Some(InfobaseConfigSourceVersion::V2_20),
         "2.21" => Some(InfobaseConfigSourceVersion::V2_21),
+        "2.22" => Some(InfobaseConfigSourceVersion::V2_22),
         _ => None,
     }
 }

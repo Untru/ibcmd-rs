@@ -13,6 +13,10 @@ use crate::mssql_config_apply::BackupPolicy;
 use crate::sql::postgres::PgClient;
 
 pub(super) fn resolve(common: &Common) -> Result<ConnectionConfig> {
+    resolve_for(common, PlatformNeed::Given)
+}
+
+fn resolve_for(common: &Common, need: PlatformNeed<'_>) -> Result<ConnectionConfig> {
     resolve_connection(ConnectionRequest {
         settings: common.settings.as_deref(),
         native_config: common.native_config.as_deref(),
@@ -26,7 +30,7 @@ pub(super) fn resolve(common: &Common) -> Result<ConnectionConfig> {
         db_user: common.db_user.as_deref(),
         db_pwd: common.db_pwd.as_deref(),
         db_pwd_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
-        need: PlatformNeed::Given,
+        need,
     })
 }
 
@@ -137,7 +141,7 @@ fn execute_common(
     created_profile: Option<BootstrapProfile>,
     expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
 ) -> Result<Report> {
-    let config = resolve(common)?;
+    let config = resolve_for(common, PlatformNeed::Publish)?;
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow::anyhow!("PostgreSQL backend required"))?;

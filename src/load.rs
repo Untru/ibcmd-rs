@@ -61,6 +61,11 @@ pub(crate) struct ExtensionCompileContext<'a> {
     pub(crate) restored: crate::extension::adopted_type_witness::DescriptorOverrides,
 }
 
+pub(crate) enum CompileContext<'a> {
+    Extension(ExtensionCompileContext<'a>),
+    External(&'a str),
+}
+
 impl<'a> ExtensionCompileContext<'a> {
     pub(crate) fn new(main: &'a crate::mssql_dump::extension::ResolvedIndexes) -> Self {
         Self {
@@ -1493,6 +1498,7 @@ mod tests {
             [(key.to_owned(), base.clone())].into_iter().collect(),
             &diff(&[path], &[], &[]),
             &keys(&[(path, key)]),
+            None,
         )
         .unwrap();
         assert_module_context_preserved(

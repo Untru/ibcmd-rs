@@ -192,6 +192,17 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<'_>> {
                     uuids.len()
                 );
             }
+            if index == 0
+                && class_id == ibcmd_format_schema::configuration_root::V79_EMPTY_SLOT
+                && tuple.is_some_and(|t| {
+                    t.len() == ConfigurationRecordLayout::V79_MEMBERS
+                        && t.first().and_then(Brace::as_atom)
+                            == Some(ConfigurationRecordLayout::V79_TAG)
+                })
+                && uuids.is_empty()
+            {
+                continue;
+            }
             let known = section
                 .slots
                 .iter()
@@ -214,6 +225,12 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<'_>> {
         ("67", 60) => ConfigurationShape::V67,
         ("68", 61) => ConfigurationShape::V68,
         ("76", 77) => ConfigurationShape::V76,
+        // The shared layout is valid only for the measured four-member suffix.
+        (ConfigurationRecordLayout::V79_TAG, ConfigurationRecordLayout::V79_MEMBERS)
+            if tuple[ConfigurationRecordLayout::V79_TAIL_START..] == super::v79_tail() =>
+        {
+            ConfigurationShape::V76
+        }
         (tag, len) => {
             bail!("a {{{tag},...}} properties tuple of {len} fields has no known reading")
         }
@@ -859,17 +876,29 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // 8.3.27-compatible objects with 8.5. The older reader can reproduce
     // Taxi with dialog defaults and no captions. Never discard 8.5 text,
     // newer modes or a configuration that actually requires 8.5.
-    let projected = shape == ConfigurationShape::V76
+    let legacy_projection = shape == ConfigurationShape::V76
         && own_shape == ConfigurationShape::V68
-        && stored_compatibility(t)? == 80327
+        && atom(item(t, 0)?)? == ConfigurationRecordLayout::V79_TAG
+        && matches!(stored_compatibility(t)?, 80327 | VERSION_8_1_PACKED)
         && v76_defaults_of_8_3(t)?
-        && ConfigurationRecordLayout::is_8327_projection(
-            &context.version,
+        && ConfigurationRecordLayout::is_legacy_projection_854(
             atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
             atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
             &serialize(item(t, ConfigurationRecordLayout::V76_CAPTION)?),
             &serialize(item(t, ConfigurationRecordLayout::V76_SHORT_CAPTION)?),
         );
+    let projected = legacy_projection
+        || shape == ConfigurationShape::V76
+            && own_shape == ConfigurationShape::V68
+            && stored_compatibility(t)? == 80327
+            && v76_defaults_of_8_3(t)?
+            && ConfigurationRecordLayout::is_8327_projection(
+                &context.version,
+                atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
+                atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
+                &serialize(item(t, ConfigurationRecordLayout::V76_CAPTION)?),
+                &serialize(item(t, ConfigurationRecordLayout::V76_SHORT_CAPTION)?),
+            );
     if shape > own_shape && !projected {
         bail!(
             "{platform} does not read a configuration kept in compatibility {}",
@@ -932,6 +961,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     if compat_26 != compat_43
         && shape != ConfigurationShape::V68
         && !(projected && compat_43 == 80501)
+        && !(legacy_projection && compat_43 == 80504)
         && !(shape == ConfigurationShape::V76 && shape == own_shape && compat_43 > compat_26)
     {
         bail!("unexpected split compatibility {compat_26}/{compat_43} for {shape:?}");
@@ -939,10 +969,11 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // A V68 configuration staged by 8.5.1 for 8.3.27 retains the
     // writer's extension mode. The complete native 2.20 root projects
     // that mode to the reader's edition (corpus-group-behavior-combinations).
-    let retained_extension = promoted.is_none()
-        && (shape == ConfigurationShape::V68 || projected)
-        && (compat_26, compat_43) == (80327, 80501)
-        && compat_26 == platform.compatibility_packed();
+    let retained_extension = (legacy_projection && compat_43 == 80504)
+        || promoted.is_none()
+            && (shape == ConfigurationShape::V68 || projected)
+            && (compat_26, compat_43) == (80327, 80501)
+            && compat_26 == platform.compatibility_packed();
     if compat_26.max(compat_43) > platform.compatibility_packed() && !retained_extension {
         bail!(
             "compatibility {} is newer than the platform the tree is written for ({platform})",
@@ -1007,7 +1038,19 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let main_role = role_uuids.first().map_or(NIL_UUID, String::as_str);
     expect(t, 12, main_role)?;
 
-    let (content_refs, _) = read_design_time_references(27, "content")?;
+    let (mut content_refs, _) = read_design_time_references(27, "content")?;
+    // 8.5.4 keeps the legacy design-time links in storage, but
+    // publishes an empty Content in both ordinary and managed modes.
+    let elevated_legacy = shape == ConfigurationShape::V76
+        && platform.compatibility_packed() == 80504
+        && compat_26 == 80327
+        && ConfigurationRecordLayout::is_legacy_interface(
+            atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
+            atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
+        );
+    if elevated_legacy {
+        content_refs.clear();
+    }
 
     // Use purposes.
     let purposes = list(item(t, 33)?)?;
@@ -1206,7 +1249,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         // The 8.5.1 Version8_1 witness stores Version8_2 as 0/0. It
         // does not establish that pair for other compatibility modes.
         ConfigurationShape::V76
-            if compat_26 == VERSION_8_1_PACKED
+            if (compat_26 == VERSION_8_1_PACKED || elevated_legacy || legacy_projection)
                 && ConfigurationRecordLayout::is_legacy_interface(
                     atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
                     atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,

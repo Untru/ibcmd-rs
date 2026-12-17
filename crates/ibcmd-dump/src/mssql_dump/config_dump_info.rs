@@ -1215,6 +1215,7 @@ fn format_config_dump_info_xml(
     let version = match source_version {
         InfobaseConfigSourceVersion::V2_20 => NativeVersion::V2_20,
         InfobaseConfigSourceVersion::V2_21 => NativeVersion::V2_21,
+        InfobaseConfigSourceVersion::V2_22 => NativeVersion::V2_22,
     };
     Ok(ConfigDumpInfo::native(version, metadata).to_native_bytes()?)
 }

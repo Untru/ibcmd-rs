@@ -241,6 +241,7 @@ impl FormDescriptorRecordLayout {
     pub const INTERFACE_MODE_SLOT: usize = Self::LEGACY_MEMBERS;
     pub const LEGACY_REVISION: &str = "13";
     pub const EXTENDED_REVISION: &str = "14";
+    pub const REVISION_854: &str = "15";
     pub const DEFAULT_INTERFACE_MODE: &str = "0";
     pub const MANAGED_TYPE: &str = "1";
 }
@@ -254,6 +255,7 @@ pub enum ConfigurationPrefix {
 
 pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
+    pub const ELEVATED_CONFIGURATION_MODE: &str = "Version8_3_27";
     pub const LEGACY_CONFIGURATION_MODE: &str = "Version8_1";
     pub const LEGACY_INTERFACE_MODE: &str = "Version8_2";
 
@@ -270,6 +272,19 @@ impl ConfigurationRecordLayout {
         short_caption: &str,
     ) -> bool {
         (dialect, first, second, caption, short_caption) == ("2.20", "3", "3", "{0}", "{0}")
+    }
+
+    pub const V79_TAG: &str = "79";
+    pub const V79_MEMBERS: usize = 81;
+    pub const V79_TAIL_START: usize = 77;
+
+    pub fn is_legacy_projection_854(
+        first: &str,
+        second: &str,
+        caption: &str,
+        short_caption: &str,
+    ) -> bool {
+        Self::is_legacy_interface(first, second) && caption == "{0}" && short_caption == "{0}"
     }
 
     pub const INTERFACE_MODE: usize = 38;
@@ -397,4 +412,15 @@ mod tests {
         );
         assert_eq!(ConfigurationScriptVariant::from_record_code("2"), None);
     }
+}
+
+/// Native descriptor revisions measured on the 8.5.4.2072 file writer.
+pub mod file_854 {
+    pub const HEADER_MEMBERS: usize = 9;
+    pub const HEADER_REVISION: i64 = 3;
+    pub const NEW_HEADER_REVISION: i64 = 4;
+    pub const HEADER_SUFFIX: [i64; 2] = [0, 3];
+    pub const FORM: (usize, i64, i64) = (6, 14, 15);
+    pub const TEMPLATE: (usize, i64, i64) = (3, 4, 5);
+    pub const WRAPPER_SUFFIX: i64 = 1;
 }

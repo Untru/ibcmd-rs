@@ -217,3 +217,23 @@ Nested predefined folders with explicit empty types are a separate control.
 That sample already converted on the previous build. No predefined codec or
 Designer section layout was changed. See `tools/coverage/report-reproduction.md`
 and `crates/ibcmd-edt/tests/edt_sparse_preflight_fixes.rs` for reproduction.
+
+## Business process attribute choices, nested CCT predefined folders, and TextDocField borderColor (#1198, #1200, #1218)
+
+Approved scope for #1198, #1200, and #1218 on 2026-12-16, extending the pinned
+upstream snapshot. The patch updates the six files below under
+`crates/ibcmd-edt/vendor/morph1c/crates/`, with updated hashes recorded in
+`LOCAL-FILES.json`. The upstream revision and licence are unchanged.
+
+- `core/src/spec/metadata/business_process_attribute.rs` and
+  `formats/{edt,designer}/src/metadata/business_process.rs` wire the existing
+  typed `ChoiceParameters` codec for top-level `BusinessProcess.Attribute`,
+  mirroring the row-attribute mapping from #1112.
+- `formats-xml/src/predefined_cct.rs` accepts omitted `<type>` on folder nodes
+  (`<isFolder>true</isFolder>`) at both root `<items>` and nested `<content>`
+  levels while keeping `<type>` required on leaf items; Designer emission
+  continues to write `<Type/>`.
+- `core/src/spec/forms/controls/form_field/specs.rs` and
+  `formats-xml/src/form/tables/field/document_picture.rs` expose `borderColor`
+  (`BorderColor`) on `TextDocFieldExtInfo` using the shared `F_EXT_BORDER_COLOR`
+  slot already present in the Designer pooled and native order tables.

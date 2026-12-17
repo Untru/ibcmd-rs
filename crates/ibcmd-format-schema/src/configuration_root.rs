@@ -5,6 +5,11 @@
 //! Replaces 3-4x copy-pasted 48-entry class UUID tables across
 //! `ibcmd-metadata-model`, `ibcmd-restructure-engine`, and `ibcmd-dump`.
 
+/// Empty slot introduced in the 8.5.4 properties section (V79).
+pub const V79_EMPTY_SLOT: &str = "c2d63c52-1e2e-45af-bb2d-490d6cf869bf";
+pub const V79_OPTION_CLASS: &str = "6a4b6382-60b7-4dee-8a24-9c72c8bf7b98";
+pub const V79_OPTION_KEYS: [i64; 4] = [103, 102, 101, 100];
+
 pub const WEBSOCKET_CLIENT_CLASS_ID: &str = "a7641777-7813-45c6-96ef-9d51587a6ac6";
 pub const CATALOG_CLASS_ID: &str = "cf4abea6-37b2-11d4-940f-008048da11f9";
 pub const DOCUMENT_CLASS_ID: &str = "061d872a-5787-460e-95ac-ed74ea3a3e84";

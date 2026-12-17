@@ -27,6 +27,7 @@ fn plans(profile: BootstrapProfile) -> impl Iterator<Item = &'static str> {
     let palette: &[&str] = match profile {
         BootstrapProfile::Platform83 => &[],
         BootstrapProfile::Platform85 => &["CovCommandPlan", "CovNavigationPlan"],
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
     };
     PLANS.iter().chain(palette).copied()
 }
@@ -140,6 +141,9 @@ fn sql_server_exchange_accepts_the_combined_language_pair_for_each_writer() {
         let (missing, existing) = match profile {
             BootstrapProfile::Platform83 => ("en", "ru"),
             BootstrapProfile::Platform85 => ("ru", "en"),
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
         };
         let source = |code, compatibility_override| {
             source_with_additions(

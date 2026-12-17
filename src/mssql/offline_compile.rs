@@ -49,7 +49,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     base: std::collections::HashMap<String, Vec<u8>>,
     prefixes: &[String],
     fresh: &[String],
-    context: Option<crate::load::ExtensionCompileContext<'_>>,
+    context: Option<crate::load::CompileContext<'_>>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     let extension = base.contains_key("configinfo") && !base.contains_key("root");
@@ -102,9 +102,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
-    let (main, mut register_descriptors) = match context {
-        Some(ctx) => (Some(ctx.main), ctx.restored),
-        None => (None, Default::default()),
+    let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
+        Some(crate::load::CompileContext::External(owner)) => {
+            (None, Default::default(), Some(owner))
+        }
+        None => (None, Default::default(), None),
     };
     let mut register_ids = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
@@ -220,6 +223,9 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut source = MetadataSourceContext::new(source_root.to_path_buf());
     if let Some(main) = main {
         crate::extension::base_context::install_source(&mut source, main)?;
+    }
+    if let Some(owner) = external_owner {
+        source.set_external_help_owner(owner);
     }
     source.add_preloaded_inputs(&register_descriptors);
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
@@ -942,7 +948,9 @@ mod tests {
             ]
             .map(str::to_owned),
             &[],
-            Some(crate::load::ExtensionCompileContext::new(&main)),
+            Some(crate::load::CompileContext::Extension(
+                crate::load::ExtensionCompileContext::new(&main),
+            )),
         )?;
         assert!(compiled.rows.iter().any(|(key, _)| key == id));
         let body_key = format!("{id}.0");

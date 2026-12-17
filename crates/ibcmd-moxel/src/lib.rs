@@ -2078,8 +2078,31 @@ pub fn extract_moxel_body_xml_with_policy(
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
+    extract_moxel_body_xml_with_layout(
+        text,
+        object_refs,
+        generated_types,
+        builtin_type_reference,
+        standard_picture_name,
+        trace_sink,
+        policy,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_moxel_body_xml_with_layout(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    generated_types: &BTreeMap<String, String>,
+    builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
+    trace_sink: Option<&dyn MoxelLineTraceSink>,
+    policy: MoxelChartSeriesAutomaticName,
+    explicit_absolute_scale: bool,
+) -> Result<String, MxlDiagnostic> {
     let _scope = SplitCacheScope::new(text);
-    let decoded = decode_moxel_spreadsheet_ir(
+    let mut decoded = decode_moxel_spreadsheet_ir(
         text,
         object_refs,
         generated_types,
@@ -2087,6 +2110,13 @@ pub fn extract_moxel_body_xml_with_policy(
         standard_picture_name,
         trace_sink,
     )?;
+    if explicit_absolute_scale {
+        for font in &mut decoded.spreadsheet.fonts {
+            if font.kind == "Absolute" {
+                font.scale.get_or_insert(100);
+            }
+        }
+    }
     write_moxel_spreadsheet_xml_with_policy(&decoded, policy)
 }
 

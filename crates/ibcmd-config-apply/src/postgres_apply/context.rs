@@ -92,6 +92,7 @@ fn profile_name(profile: BootstrapProfile) -> &'static str {
     match profile {
         BootstrapProfile::Platform83 => "8.3.27",
         BootstrapProfile::Platform85 => "8.5.1",
+        BootstrapProfile::Platform854 => "8.5.4",
     }
 }
 

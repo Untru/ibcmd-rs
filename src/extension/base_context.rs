@@ -55,9 +55,25 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     // Copied objects may own identically named fields with the same UUID.
     // Keep their qualified declarations in the source, but never bind a
     // global UUID lookup to whichever owner happened to be visited last.
+    let mut scoped_role_fields = BTreeMap::<String, BTreeMap<String, String>>::new();
     let mut ambiguous_fields = BTreeMap::<String, String>::new();
     for (name, id) in &index.children {
         let key = id.to_ascii_lowercase();
+        if let Some(fields) = scoped_role_fields.get_mut(&key) {
+            add_catalog_field(fields, id, name)?;
+            continue;
+        }
+        if let Some(previous) = object_refs.get(&key)
+            && catalog_field(previous).is_some()
+            && catalog_field(name).is_some()
+        {
+            let fields = scoped_role_fields.entry(key.clone()).or_default();
+            add_catalog_field(fields, id, previous)?;
+            add_catalog_field(fields, id, name)?;
+            object_refs.remove(&key);
+            role_field_refs.remove(&key);
+            continue;
+        }
         if let Some(previous) = ambiguous_fields.get(&key) {
             if !same_field_in_different_owners(previous, name) {
                 bail!("ambiguous main-configuration reference UUID {id}: {previous}, {name}");
@@ -197,6 +213,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
         type_index,
         object_refs,
         role_field_refs,
+        scoped_role_fields,
         form_sources,
         common_form_types,
         main_source_root: Some(root),
@@ -232,6 +249,25 @@ pub(crate) fn require_separate_destination(root: &Path, destination: &Path) -> R
     };
     if resolved.starts_with(&root) || root.starts_with(&resolved) {
         bail!("--base-source and output must be separate paths");
+    }
+    Ok(())
+}
+
+fn catalog_field(path: &str) -> Option<(&str, &str)> {
+    let (owner, field) = path.split_once(".Attribute.")?;
+    let catalog = owner.strip_prefix("Catalog.")?;
+    (!catalog.is_empty() && !field.is_empty() && !catalog.contains('.') && !field.contains('.'))
+        .then_some((owner, field))
+}
+
+fn add_catalog_field(fields: &mut BTreeMap<String, String>, id: &str, name: &str) -> Result<()> {
+    let Some((owner, field)) = catalog_field(name) else {
+        bail!("ambiguous main-configuration reference UUID {id}: catalog attributes and {name}");
+    };
+    if let Some(previous) = fields.insert(owner.to_owned(), field.to_owned()) {
+        bail!(
+            "ambiguous main-configuration reference UUID {id}: {owner}.Attribute.{previous}, {name}"
+        );
     }
     Ok(())
 }
@@ -304,6 +340,7 @@ pub(crate) fn install_source(
     let mut lookup = ConfigIndex::default();
     install(&mut lookup, base)?;
     source.set_external_references(lookup.external_types, lookup.external_objects);
+    source.set_scoped_role_fields(&base.scoped_role_fields);
     source.set_external_form_sources(base.form_sources.clone());
     source.set_external_common_form_types(
         base.common_form_types
@@ -322,6 +359,9 @@ pub(crate) fn install_descriptor(
     base: &ResolvedIndexes,
 ) -> Result<()> {
     install(&mut context.index, base)?;
+    context
+        .source
+        .set_scoped_role_fields(&base.scoped_role_fields);
     context.source.set_external_references(
         context.index.external_types.clone(),
         context.index.external_objects.clone(),

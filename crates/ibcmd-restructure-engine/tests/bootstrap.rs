@@ -10,6 +10,14 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+fn combined_fixture_build(profile: BootstrapProfile) -> &'static str {
+    match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+        BootstrapProfile::Platform854 => unreachable!("no combined coverage fixture for 8.5.4"),
+    }
+}
+
 #[path = "bootstrap/account_charts.rs"]
 mod account_charts;
 #[path = "bootstrap/accounting_registers.rs"]
@@ -306,12 +314,16 @@ fn source_with_additions(
     let (source, version) = match profile {
         BootstrapProfile::Platform83 => (fixtures.join("empty-xml-8.3.27"), "2.20"),
         BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
     };
     let mut configuration = std::fs::read(source.join("Configuration.xml")).unwrap();
     if let Some(compatibility) = additions.compatibility_override {
         let original = match profile {
             BootstrapProfile::Platform83 => "Version8_3_27",
             BootstrapProfile::Platform85 => "Version8_5_1",
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
         };
         configuration = String::from_utf8(configuration)
             .unwrap()
@@ -397,6 +409,9 @@ fn source_with_additions(
         let native = match profile {
             BootstrapProfile::Platform83 => coverage.join("8.3.27.2342"),
             BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
         };
         for (kind, folder, name) in [
             ("Catalogs", "catalogs", "CovTemplate"),
@@ -744,6 +759,9 @@ fn source_with_additions(
         let (name, original) = match profile {
             BootstrapProfile::Platform83 => ("English", "en"),
             BootstrapProfile::Platform85 => ("Русский", "ru"),
+            BootstrapProfile::Platform854 => {
+                unreachable!("fixture pair covers only 8.3.27 and 8.5.1")
+            }
         };
         let path = PathBuf::from("Languages").join(format!("{name}.xml"));
         let xml = std::fs::read_to_string(business_task::public(profile).join(&path))
