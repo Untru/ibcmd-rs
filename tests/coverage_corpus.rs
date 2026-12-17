@@ -58,7 +58,7 @@ fn saved_fields_round_trip_with_shared_attribute_uuids() {
     let stdout = String::from_utf8(result.stdout).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(stdout.lines().last().unwrap()).unwrap(),
-        serde_json::json!({"summary": {"ok": 88}})
+        serde_json::json!({"summary": {"ok": 104}})
     );
 }
 
@@ -1792,6 +1792,74 @@ fn value_list_detail_unmeasured_cf_profiles_refuse_the_target_file() {
             );
             assert!(diagnostic.contains("spreadsheet"), "{label}: {diagnostic}");
         }
+    }
+}
+
+#[test]
+fn spreadsheet_cell_with_zero_format_preserves_the_native_format_pool() {
+    const BODY: &str = "CommonTemplates/CovTemplate/Ext/Template.xml";
+    let native = coverage_paths::root().join("coverage/8.3.27.2342/commontemplates/native");
+    // Designer 8.3.27.2342, XML 2.20: the same populated cell with no
+    // formats and with one explicit default. Hash the entire template,
+    // including the language, cell value and absence of synthetic slots.
+    for (default, formats, expected) in [
+        (
+            "",
+            "",
+            "ca85647a0db3530def93b8ae57b802398095bd6440e8876920112c73160a7f31",
+        ),
+        (
+            "<defaultFormatIndex>1</defaultFormatIndex>",
+            "<format><width>72</width></format>",
+            "50eed18a1244220d2c3dec75529a1d0a9c6a3b9ce438d3c618ad0295fb0b613c",
+        ),
+    ] {
+        let temp = TempDirectory::new();
+        let tree = temp.0.join("tree");
+        for (name, bytes) in read_tree(&native) {
+            if name.starts_with("CommonTemplates/") && name != "CommonTemplates/CovTemplate.xml" {
+                continue;
+            }
+            let dest = tree.join(&name);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            if name == "Configuration.xml" {
+                let xml = String::from_utf8(bytes)
+                    .unwrap()
+                    .split_inclusive('\n')
+                    .filter(|line| !line.contains("<CommonTemplate>CovTemplateType_"))
+                    .collect::<String>();
+                fs::write(dest, xml).unwrap();
+            } else {
+                fs::write(dest, bytes).unwrap();
+            }
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+<columns><size>3</size></columns>
+<rowsItem><index>0</index><row><c><c><f>0</f><tl>
+<v8:item><v8:lang>ru</v8:lang><v8:content>Original cell</v8:content></v8:item>
+</tl></c></c></row></rowsItem>
+{default}<vgRows>0</vgRows>{formats}
+</document>"#
+        );
+        fs::create_dir_all(tree.join(BODY).parent().unwrap()).unwrap();
+        fs::write(tree.join(BODY), xml).unwrap();
+        let cf = temp.0.join("sheet.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", "8.3.27"])
+            .arg(&tree)
+            .arg(&cf)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let export = cf_export(&cf, &temp.0.join("out"), "2.20").unwrap();
+        assert!(export.refusal.is_none(), "{:?}", export.refusal);
+        assert_eq!(
+            sha256_hex(&export.files[BODY]),
+            expected,
+            "formats: {formats}"
+        );
     }
 }
 

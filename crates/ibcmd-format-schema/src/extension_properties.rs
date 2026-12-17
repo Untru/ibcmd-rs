@@ -40,6 +40,16 @@ pub fn is_type_property(guid: &str) -> bool {
     guid.eq_ignore_ascii_case(TYPE_PROPERTY)
 }
 
+/// Whether a property or block may appear in an adopted header with state 0
+/// (`STATE_NOT_CONTROLLED`) without overriding the base object or contributing
+/// an `xr:PropertyState`.
+pub fn allows_uncontrolled(meaning: Meaning) -> bool {
+    matches!(
+        meaning,
+        Meaning::Property(_) | Meaning::PropertyWithState(_) | Meaning::Block("Template")
+    )
+}
+
 struct PropertyRule {
     elements: &'static [&'static str],
     guid: &'static str,
@@ -77,7 +87,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("RegisterType"),
         ),
         rule(
-            &["Catalog"],
+            &["Catalog", "ChartOfAccounts", "ChartOfCharacteristicTypes"],
             "37f2fa9d-b276-11d4-9435-004095e12fc7",
             Property("CodeLength"),
         ),
@@ -87,12 +97,12 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("CodeType"),
         ),
         rule(
-            &["Catalog"],
+            &["Catalog", "ChartOfCharacteristicTypes"],
             "37f2fa9f-b276-11d4-9435-004095e12fc7",
             Property("DescriptionLength"),
         ),
         rule(
-            &["Catalog", "ExchangePlan"],
+            &["Catalog", "ExchangePlan", "ChartOfCharacteristicTypes"],
             "bf9cc511-eb2a-48b6-a666-7afb78b83f36",
             Property("CodeAllowedLength"),
         ),
@@ -112,7 +122,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("HierarchyType"),
         ),
         rule(
-            &["Catalog"],
+            &["Catalog", "ChartOfCharacteristicTypes"],
             "f440939a-f130-413b-9c9a-2b18c4af69c6",
             Block("Predefined"),
         ),
@@ -138,6 +148,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
                 "Report",
                 "DataProcessor",
                 "ExchangePlan",
+                "BusinessProcess",
             ],
             "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
             Block("ObjectModule"),
@@ -154,6 +165,9 @@ const ELEMENT_RULES: &[PropertyRule] = {
                 "AccumulationRegister",
                 "ExchangePlan",
                 "ChartOfCharacteristicTypes",
+                "ChartOfAccounts",
+                "BusinessProcess",
+                "Task",
             ],
             "d1b64a2c-8078-4982-8190-8f81aefda192",
             Block("ManagerModule"),
@@ -193,6 +207,21 @@ const ELEMENT_RULES: &[PropertyRule] = {
             &["Constant"],
             CONSTANT_DEFAULT_FORM_PROPERTY,
             PropertyWithState("DefaultForm"),
+        ),
+        rule(
+            &["Report"],
+            CONSTANT_DEFAULT_FORM_PROPERTY,
+            Property("DefaultForm"),
+        ),
+        rule(
+            &["Report"],
+            "60b51f1c-0ba8-4004-bfe3-430bd20b68a8",
+            Property("DefaultSettingsForm"),
+        ),
+        rule(
+            &["Report"],
+            "1021f579-255c-47c6-a880-01bfd163449e",
+            Property("DefaultVariantForm"),
         ),
         rule(
             &["Constant"],
@@ -270,12 +299,12 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Multi("CommandParameterType"),
         ),
         rule(
-            &["CommonForm"],
+            &["CommonForm", "Report"],
             "c9ba86bf-a1e7-440f-9450-adb61f886f88",
             Property("ExtendedPresentation"),
         ),
         rule(
-            &["CommonForm", "Catalog"],
+            &["CommonForm", "Catalog", "Report"],
             "719346a1-02d5-4311-a141-4d22470a7ac3",
             Property("Explanation"),
         ),
@@ -286,8 +315,23 @@ const ELEMENT_RULES: &[PropertyRule] = {
         ),
         rule(
             &["Catalog"],
+            "3613fe2b-442b-4723-a0dd-4bad030dcfa5",
+            Property("ExtendedObjectPresentation"),
+        ),
+        rule(
+            &["Catalog"],
             "b894dce6-9f10-45d6-958f-45993525a044",
             Property("ListPresentation"),
+        ),
+        rule(
+            &["Catalog"],
+            "97f5ad64-29e4-410f-8ead-ec0dd5c5e58d",
+            Property("ExtendedListPresentation"),
+        ),
+        rule(
+            &["Dimension"],
+            "3ea6b350-4e3e-431e-a01b-42c34ee6d55c",
+            Property("Balance"),
         ),
         rule(
             &["Attribute"],
@@ -375,7 +419,11 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("ServerCall"),
         ),
         rule(
-            &["InformationRegister", "AccumulationRegister"],
+            &[
+                "InformationRegister",
+                "AccumulationRegister",
+                "AccountingRegister",
+            ],
             "9f36fd70-4bf4-47f6-b235-935f73aab43f",
             Block("RecordSetModule"),
         ),

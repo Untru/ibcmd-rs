@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+	<AccountingRegister uuid="40000000-0000-4000-8000-000000000004">
+		<InternalInfo>
+			<xr:GeneratedType name="AccountingRegisterRecord.SampleAccounting" category="Record">
+				<xr:TypeId>40000001-0000-4000-8000-000000000004</xr:TypeId>
+				<xr:ValueId>40000002-0000-4000-8000-000000000004</xr:ValueId>
+			</xr:GeneratedType>
+		</InternalInfo>
+		<Properties>
+			<Name>SampleAccounting</Name>
+			<Synonym/>
+			<Comment/>
+		</Properties>
+		<ChildObjects>
+			<Dimension uuid="40000000-0000-4000-8000-000000000041">
+				<Properties>
+					<Name>BalanceDimension</Name>
+					<Synonym/>
+					<Comment/>
+					<Type>
+						<v8:Type>xs:string</v8:Type>
+					</Type>
+					<Balance>true</Balance>
+				</Properties>
+			</Dimension>
+		</ChildObjects>
+	</AccountingRegister>
+</MetaDataObject>

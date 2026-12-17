@@ -19821,6 +19821,45 @@ fn saved_field_requires_one_matching_owner_for_a_reused_child_uuid() {
 }
 
 #[test]
+fn root_command_bar_resolves_reused_nested_member_by_declared_type() {
+    let link = "e7000000-0022-4000-8000-000000000101";
+    let member = "e7000000-0022-4000-8000-000000000102";
+    let first = "Catalog.First.Attribute.Begin";
+    let second = "Catalog.Second.Attribute.End";
+    let refs = BTreeMap::from([
+        (link.into(), "Catalog.Root.Attribute.Link".into()),
+        (member.into(), first.into()),
+    ]);
+    let owners = form_attribute_metadata_owners_by_id(&[data_path_typed_form_attribute(
+        "1",
+        "Main",
+        "cfg:CatalogRef.Root",
+    )]);
+    for (declared, expected) in [
+        ("cfg:CatalogRef.First", Some("Main.Link.Begin")),
+        ("cfg:CatalogRef.Second", Some("Main.Link.End")),
+        ("cfg:CatalogRef.Other", None),
+    ] {
+        let indexes = FormOwnerScopedBindingIndexes {
+            reused_references: Some(Arc::new(BTreeMap::from([(
+                member.into(),
+                BTreeSet::from([first.into(), second.into()]),
+            )]))),
+            metadata_field_types: Arc::new(BTreeMap::from([(link.into(), declared.into())])),
+            ..Default::default()
+        };
+        let path = resolve_form_bound_chain_member_path(
+            &format!("{{3,{{1}},{{0,{link}}},{{0,{member}}}}}"),
+            &owners,
+            &indexes.command_bar_bindings(),
+            &refs,
+            false,
+        );
+        assert_eq!(path.as_deref(), expected, "{declared}");
+    }
+}
+
+#[test]
 fn shared_member_requires_a_unique_owner_in_a_composite_root() {
     let id = "e7000000-0022-4000-8000-000000000100";
     let first = "Catalog.First.Attribute.Begin";

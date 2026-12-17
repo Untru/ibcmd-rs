@@ -749,9 +749,6 @@ fn extract_form_body_xml_from_body_detailed_single(
         .iter()
         .map(|attribute| (attribute.id.clone(), attribute.name.clone()))
         .collect::<BTreeMap<_, _>>();
-    // Only the declaration table travels with the command bar: every other
-    // index it reads stays exactly as empty as it was, so the bar's own
-    // data-path resolution is untouched.
     // The form's own main attribute travels with it for the same reason: the
     // bar's buttons name form standard commands exactly as any other button
     // does, and the fact belongs to the form, not to the item tree.
@@ -772,12 +769,10 @@ fn extract_form_body_xml_from_body_detailed_single(
             .map(Arc::clone)
             .unwrap_or_default(),
         form_main_attribute: main_attribute_extension.clone(),
-        unresolvable_table_columns: child_item_indexes
-            .owner_scoped_bindings
-            .unresolvable_table_columns
-            .clone(),
         extension_export: context.extension_export.is_some(),
-        ..Default::default()
+        ..child_item_indexes
+            .owner_scoped_bindings
+            .command_bar_bindings()
     };
     if let Some(inherited) = context.inherited_bindings.filter(|_| adoption.is_some()) {
         inherit_choice_parameter_current_data_paths(
@@ -12027,6 +12022,17 @@ pub(super) struct FormOwnerScopedBindingIndexes {
 }
 
 impl FormOwnerScopedBindingIndexes {
+    fn command_bar_bindings(&self) -> Self {
+        Self {
+            // In Object.Link.Member, the declared type of Link selects the
+            // owner when several metadata members share the final UUID.
+            metadata_field_types: Arc::clone(&self.metadata_field_types),
+            reused_references: self.reused_references.clone(),
+            unresolvable_table_columns: self.unresolvable_table_columns.clone(),
+            ..Default::default()
+        }
+    }
+
     fn table_row_filter(
         &self,
         fields: &[&str],
