@@ -156,7 +156,7 @@
     },
     {
       "path": "crates/core/src/ir/form/items.rs",
-      "sha256": "aa2af3f077188c3bbd6b27454d480ae1fbe6ebe48d1d5e772309dc127ae5d08b"
+      "sha256": "e142408b2ec9f8ee4f5bc4cb30ce5c6bf4d51e4e6c3dfc59bf3fbc65658e9d8e"
     },
     {
       "path": "crates/core/src/ir/form/mod.rs",
@@ -212,11 +212,11 @@
     },
     {
       "path": "crates/core/src/spec/forms/controls/button.rs",
-      "sha256": "dff606c762348e98067cffd83baa378368dc430a82883d5139e9973c48f4087b"
+      "sha256": "81ac1ed65b6dc6a29ab56720c3d27a8b980cd6126dc55ade7945de232d560f28"
     },
     {
       "path": "crates/core/src/spec/forms/controls/form_field/consts.rs",
-      "sha256": "9b5d303ec04942cda1a194329004ed4d51d84c15d40ce2f7cbe80386e652d153"
+      "sha256": "eb6486833a0f742ae6ba3333aaea4f8712274412e3de23f047f422d5626a88e0"
     },
     {
       "path": "crates/core/src/spec/forms/controls/form_field/mod.rs",
@@ -224,7 +224,7 @@
     },
     {
       "path": "crates/core/src/spec/forms/controls/form_field/specs.rs",
-      "sha256": "f4f9383671cdac71a8e2cd7b697c3bf6190c1925eba87d2b8c14e4409604dd77"
+      "sha256": "f8ea83068913a0c72e705f913e72fb564b055aaa1a67eebc6bd53585c32a9d34"
     },
     {
       "path": "crates/core/src/spec/forms/controls/form_group.rs",
@@ -1804,7 +1804,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/read/designer.rs",
-      "sha256": "c467f45cd91b7c1ad8ac49b76b5a85f9c42dacbfac5638973b05766758693d3e"
+      "sha256": "5e68957cdafd567fb7994f07a7db74c2beb150a2b5ea96979a6b5f193ffd403c"
     },
     {
       "path": "crates/formats-xml/src/form/read/designer_controls.rs",
@@ -1816,11 +1816,11 @@
     },
     {
       "path": "crates/formats-xml/src/form/read/edt.rs",
-      "sha256": "282a186bac498af7585d1c67d90d44fe80290605dc2414e5fa645489cd6a5a1e"
+      "sha256": "59e8c9187cd5e7d43d85ed6e0a19fc2c8f376c609e6991cab0a640d6d5188f13"
     },
     {
       "path": "crates/formats-xml/src/form/read/edt_controls.rs",
-      "sha256": "bd3f88e2ae88beb7ec874a42416ed588092cb7518bcba532c1ef2f8d8392f704"
+      "sha256": "54b918824922d310737842c2710f8e63ab67ff8c37237249fb814e8d36793776"
     },
     {
       "path": "crates/formats-xml/src/form/read/edt_dcs.rs",
@@ -1856,7 +1856,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/tables/button_decoration.rs",
-      "sha256": "7834ed2c0b3374d86efad02d877703624cfec5091eb6c64af72bd9c11007379a"
+      "sha256": "a4b15bf3861632b81be744e085ced34b84a0cdb2ea4342f44ebe6944c73034e1"
     },
     {
       "path": "crates/formats-xml/src/form/tables/catalog.rs",
@@ -1864,11 +1864,11 @@
     },
     {
       "path": "crates/formats-xml/src/form/tables/des_order.rs",
-      "sha256": "00f06e7688f265eff02777a8a15fb26e6a6ecb70fd78cc0704261d07bd29d477"
+      "sha256": "5978138b497fbf5b1196aff9be881cf9f299557d3c51af0ed2e1d8e25529035d"
     },
     {
       "path": "crates/formats-xml/src/form/tables/field/document_picture.rs",
-      "sha256": "3e73f4e93705cf26d946f6f3209a0b6b9deaa7073722ccb97ee470929a9b0b73"
+      "sha256": "34668699552a70b3c94674663c9b7b2f8c4c6a9cfbc70927744738794f0c24cc"
     },
     {
       "path": "crates/formats-xml/src/form/tables/field/input.rs",
@@ -1904,7 +1904,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/write/designer.rs",
-      "sha256": "71539c3e664619b94b8fbac102c35d7cbb1734835b8b6fe9d1da396b95c05c8c"
+      "sha256": "1f7f5b9b5c7654eef3bc5104e7a2fe32fa695e4f3dfb569420e46e70acee7867"
     },
     {
       "path": "crates/formats-xml/src/form/write/designer_controls.rs",
@@ -1916,11 +1916,11 @@
     },
     {
       "path": "crates/formats-xml/src/form/write/edt.rs",
-      "sha256": "a3e80128a8b7ec70c9c02c0091d80f7e965f17064d270cdb9b228e343351c899"
+      "sha256": "61d48cad8bf3019be34be607779cc873634985cfd723593f6531d725ff07033f"
     },
     {
       "path": "crates/formats-xml/src/form/write/edt_controls.rs",
-      "sha256": "36edc7bf0f4555d156a01dbabb714fc30808f2151755d123b17da089adf8798d"
+      "sha256": "4ccb31e0e9e0be5218912c31fe59ee1de8c7608d07d67f29b48eaeae48907940"
     },
     {
       "path": "crates/formats-xml/src/form/write/edt_data.rs",
@@ -2628,7 +2628,7 @@
     },
     {
       "path": "crates/pipeline/src/config_interface_read.rs",
-      "sha256": "5cf42e09b01aa4e0dca258afc498fa86908cb3eee9a42eec1d33c35142bc3a24"
+      "sha256": "c8504c46add90c64422539bf06069ec51995fb777f0d9dd29da9504f3c1a98d0"
     },
     {
       "path": "crates/pipeline/src/convert.rs",
@@ -2760,7 +2760,7 @@
     },
     {
       "path": "crates/pipeline/src/standalone_content_read.rs",
-      "sha256": "6a04565678140f80f8b438a483b82ba742e8b2fdafb9d1b6c1fcf26873539ede"
+      "sha256": "9f15eddb3e4fbd73a5b97a2401c57f523f81b9776525c92abf7ac69207d3c765"
     },
     {
       "path": "crates/pipeline/src/style_read.rs",

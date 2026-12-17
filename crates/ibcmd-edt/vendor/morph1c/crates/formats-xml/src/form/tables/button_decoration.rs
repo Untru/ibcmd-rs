@@ -292,6 +292,14 @@ pub(crate) static BUTTON_BODY: &[FieldProj] = &[
         Policy::Symmetric,
     ),
     fp(
+        bt::F_TOOL_TIP,
+        "toolTip",
+        "ToolTip",
+        Region::Body,
+        Codec::Localized,
+        Policy::Symmetric,
+    ),
+    fp(
         bt::F_TOOL_TIP_REPRESENTATION,
         "toolTipRepresentation",
         "ToolTipRepresentation",

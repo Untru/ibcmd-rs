@@ -125,6 +125,15 @@ impl SpreadsheetTemplate {
     pub const STYLE_TABLES: usize = 7;
     pub const FIXED_PRINT_FIELDS: [&'static str; 4] = ["0", "0", "\"\"", "0"];
     pub const TRAILER: [&'static str; 6] = ["0", "0", "1", "0", "0", "0"];
+    pub const TRAILER_PREFIX_SCALAR: &'static str = "0";
+    pub const TRAILER_SUFFIX: [&'static str; 3] = ["0", "0", "0"];
+    pub const ROOT_MARKER_TOKEN: &'static str = "8";
+    pub const BASE_SHEET_ABSENT: &'static str = "0";
+    pub const BASE_SHEET_PRESENT: &'static str = "1";
+
+    pub fn is_valid_extension_method_token(token: &str) -> bool {
+        matches!(token, "0" | "1")
+    }
 
     pub fn matches_native_code(code: i64) -> bool {
         super::external_named::TEMPLATE_TYPES

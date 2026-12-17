@@ -1,6 +1,7 @@
 //! Adopted descriptors whose controlled properties have direct XML projections.
 use crate::{
     EdtError,
+    borrowed_children::{Children, collection_kind},
     borrowed_compound::{self, Compound},
     borrowed_enum_values::EnumValues,
     borrowed_form,
@@ -120,6 +121,12 @@ const ROLE_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
     input: "Rights.rights",
     output: "Rights.xml",
 }];
+const OBJECT_MODULE: ExtensionBlock = ExtensionBlock {
+    edt: "objectModule",
+    designer: "ObjectModule",
+    input: "ObjectModule.bsl",
+    output: "ObjectModule.bsl",
+};
 const MANAGER_MODULE: ExtensionBlock = ExtensionBlock {
     edt: "managerModule",
     designer: "ManagerModule",
@@ -127,6 +134,7 @@ const MANAGER_MODULE: ExtensionBlock = ExtensionBlock {
     output: "ManagerModule.bsl",
 };
 const MANAGER_BLOCKS: &[ExtensionBlock] = &[MANAGER_MODULE];
+const CHART_BLOCKS: &[ExtensionBlock] = &[OBJECT_MODULE, MANAGER_MODULE];
 const CHART_CHECKED: &[(&str, &str)] = &[
     ("codeLength", "CodeLength"),
     ("codeAllowedLength", "CodeAllowedLength"),
@@ -151,7 +159,8 @@ const COMMON_COMMAND_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
 fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
     match kind {
         "Role" => ROLE_BLOCKS,
-        "ChartOfCharacteristicTypes" | "Enum" => MANAGER_BLOCKS,
+        "ChartOfCharacteristicTypes" => CHART_BLOCKS,
+        "Enum" => MANAGER_BLOCKS,
         "CommonCommand" => COMMON_COMMAND_BLOCKS,
         "Constant" => CONSTANT_BLOCKS,
         _ => &[],
@@ -179,6 +188,7 @@ struct Descriptor {
     controls: Controls,
     enum_values: Option<EnumValues>,
     predefined: Predefined,
+    children: Children,
 }
 
 #[derive(Default)]
@@ -740,11 +750,7 @@ impl Descriptor {
             .map_err(EdtError::source)
         };
         let own = uuid(attribute(root, "uuid"))?;
-        let base = if shape.kind == "Subsystem" && base.is_none() {
-            None
-        } else {
-            Some(uuid(base)?)
-        };
+        let base = base.map(|text| uuid(Some(text))).transpose()?;
         if Some(own) == base {
             return Err(EdtError::new("self-referential adopted descriptor UUID"));
         }
@@ -754,11 +760,14 @@ impl Descriptor {
         let extended_content = states.extended_content;
         let extended_synonym = states.extended_synonym;
         let extended_default_form = states.extended_default_form;
-        // In the witnessed adopted forms, constants and enumerations EDT can spell the true
-        // default explicitly, while Designer omits it. A local override
-        // needs a different property-state projection.
-        if matches!(shape.kind, "CommonForm" | "Constant" | "Enum")
-            && let Some(commands) = child(root, "useStandardCommands")?
+        // In the witnessed adopted forms, constants, enumerations, and charts
+        // of characteristic types, EDT can spell the true default explicitly,
+        // while Designer omits it. A local override needs a different
+        // property-state projection.
+        if matches!(
+            shape.kind,
+            "ChartOfCharacteristicTypes" | "CommonForm" | "Constant" | "Enum"
+        ) && let Some(commands) = child(root, "useStandardCommands")?
             && leaf_text(commands)? != "true"
         {
             return Err(EdtError::new(
@@ -830,6 +839,11 @@ impl Descriptor {
         if states.checked_predefined && !predefined.is_empty() {
             predefined.require_checked_items()?;
         }
+        let (staged, children) = if shape.kind == "ChartOfCharacteristicTypes" {
+            Children::prepare(&staged, shape.kind)?
+        } else {
+            (staged, Children::default())
+        };
         sparse = staged;
         if checked_type.is_some() {
             sparse = remove_child(&sparse, "type");
@@ -861,8 +875,10 @@ impl Descriptor {
                         (
                             "ChartOfCharacteristicTypes" | "Constant" | "DefinedType" | "Enum",
                             "producedTypes"
-                        ) | ("CommonForm" | "Constant" | "Enum", "useStandardCommands")
-                            | ("CommonAttribute", "autoUse" | "dataSeparation")
+                        ) | (
+                            "ChartOfCharacteristicTypes" | "CommonForm" | "Constant" | "Enum",
+                            "useStandardCommands"
+                        ) | ("CommonAttribute", "autoUse" | "dataSeparation")
                             | ("Enum", "enumValues")
                             | (
                                 "Subsystem",
@@ -870,8 +886,9 @@ impl Descriptor {
                             )
                     )
                     || (shape.kind == "ChartOfCharacteristicTypes"
-                        && ((name == "predefined"
-                            && (states.checked_predefined || states.extended_predefined))
+                        && (collection_kind(name).is_some()
+                            || (name == "predefined"
+                                && (states.checked_predefined || states.extended_predefined))
                             || CHART_CHECKED.iter().any(|(edt, designer)| {
                                 *edt == name && states.checked_properties.contains(designer)
                             })))
@@ -1012,6 +1029,7 @@ impl Descriptor {
             controls: states,
             enum_values: prepared_enum.map(|(_, values)| values),
             predefined,
+            children,
         }))
     }
 
@@ -1258,6 +1276,7 @@ impl Descriptor {
         if let Some(values) = &self.enum_values {
             object = values.restore(&object)?;
         }
+        object = self.children.restore(root, &object)?;
         let mut states: Vec<_> = known_blocks(self.shape.kind)
             .iter()
             .filter(|block| self.controls.extended_blocks.contains_key(block.designer))

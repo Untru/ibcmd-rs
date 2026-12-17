@@ -121,6 +121,7 @@ pub(crate) static DES_BUTTON_ORDER: &[DesSlot] = &[
     // ButtonImportance×29, TTR<ShapeRepresentation×12, TTR<RepresentationInContextMenu×1,
     // TTR<LocationInCommandBar×1; НИЧЕГО-кроме-Title<TTR не витнессировано — прежние позиции
     // после LICB/RICM вскрыты СертификатыКлючей.ФормаЭлемента и МЧД.ФормаСписка).
+    DesSlot::F(bt::F_TOOL_TIP),
     DesSlot::F(bt::F_TOOL_TIP_REPRESENTATION),
     DesSlot::F(bt::F_COMMAND_UNIQUENESS),
     DesSlot::F(bt::F_SHOW_AS_CARD),
@@ -764,6 +765,7 @@ pub(crate) static DES_SPREADSHEET_ORDER: &[DesSlot] = &[
     DesSlot::F(F_EXT_VIEW_SCALING_MODE),
     // Protection — после скроллбаров/AutoEditMode, ДО SelectionShowMode/ContextMenu (witness
     // СнимкиОтчетов: AutoEditMode→Protection→ContextMenu; VerticalScrollBar→HorizontalScrollBar→Protection).
+    DesSlot::F(ff::F_EXT_BLACK_AND_WHITE_VIEW),
     DesSlot::F(ff::F_EXT_PROTECTION),
     DesSlot::F(ff::F_EXT_SELECTION_SHOW_MODE),
     DesSlot::F(ff::F_EXT_DRAWING_SELECTION_SHOW_MODE),

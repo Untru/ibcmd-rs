@@ -445,6 +445,7 @@ fn build_spreadsheet_ext_fields() -> Vec<FieldSpec> {
         en(F_EXT_POINTER_TYPE, "pointerType"),
         en(F_EXT_VERTICAL_SCROLL_BAR, "verticalScrollBar"),
         en(F_EXT_HORIZONTAL_SCROLL_BAR, "horizontalScrollBar"),
+        bl(F_EXT_BLACK_AND_WHITE_VIEW, "blackAndWhiteView"),
         bl(F_EXT_PROTECTION, "protection"),
         en(F_EXT_SELECTION_SHOW_MODE, "selectionShowMode"),
         en(

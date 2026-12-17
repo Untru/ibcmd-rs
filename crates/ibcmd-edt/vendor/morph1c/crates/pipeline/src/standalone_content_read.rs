@@ -83,19 +83,41 @@ pub(crate) fn attach_standalone_content(
         object: obj.name.clone(),
         reason: format!("standalone content {}: {reason}", path.display()),
     };
+    let edt_pure_lf =
+        matches!(format, Format::Edt) && !bytes.contains(&b'\r') && bytes.contains(&b'\n');
     let (sc, src_version) = match format {
         Format::Designer => {
             let (sc, v) = parse_designer(&bytes).map_err(&read_err)?;
             (sc, Some(v))
         }
-        Format::Edt => (parse_edt(&bytes).map_err(&read_err)?, None),
+        Format::Edt => {
+            let sc = if edt_pure_lf {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| read_err(format!("not UTF-8: {e}")))?;
+                let normalized = text.replace('\n', "\r\n");
+                parse_edt(normalized.as_bytes()).map_err(&read_err)?
+            } else {
+                parse_edt(&bytes).map_err(&read_err)?
+            };
+            (sc, None)
+        }
         Format::Cf => unreachable!("cf returned above"),
     };
     // §1.0-самопроверка: канон обязан пере-сериализоваться в ИСХОДНЫЕ байты (Designer —
     // ВЕРСИЕЙ ИСТОЧНИКА: версия — свойство файла, §1.6).
     let back = match (format, src_version) {
         (Format::Designer, Some(v)) => serialize_designer(&sc, v),
-        _ => serialize_edt(&sc).map_err(&read_err)?,
+        _ => {
+            let back = serialize_edt(&sc).map_err(&read_err)?;
+            if edt_pure_lf {
+                String::from_utf8(back)
+                    .expect("standalone content EDT serialization is UTF-8")
+                    .replace("\r\n", "\n")
+                    .into_bytes()
+            } else {
+                back
+            }
+        }
     };
     if back != bytes {
         return Err(read_err(

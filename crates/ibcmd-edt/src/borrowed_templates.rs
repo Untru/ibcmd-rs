@@ -1,7 +1,7 @@
 //! Restore the descriptors of adopted child templates on compound owners.
 use crate::{
     EdtError,
-    borrowed_children::{adopted_properties, field, parse_binding},
+    borrowed_children::{adopted_properties, field, parse_optional_binding},
     borrowed_descriptors::attach_states,
     borrowed_languages::{
         attribute, child, leaf_text, remove_child, replace_child, require_unqualified_element,
@@ -25,7 +25,7 @@ pub(crate) struct Templates {
 struct AdoptedTemplate {
     name: String,
     own: ObjectUuid,
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     extended_template: bool,
 }
 
@@ -72,8 +72,9 @@ impl Templates {
             if name.trim().is_empty() || name.trim() != name {
                 return Err(EdtError::new("invalid adopted template name"));
             }
-            let (own, base, controls) = parse_binding(&[root], element, "BasicTemplateExtension")?;
-            if !identities.insert(own) || !bases.insert(base) {
+            let (own, base, controls) =
+                parse_optional_binding(&[root], element, "BasicTemplateExtension")?;
+            if !identities.insert(own) || base.is_some_and(|base| !bases.insert(base)) {
                 return Err(EdtError::new("duplicate adopted template identity"));
             }
             let mut extended_template = false;

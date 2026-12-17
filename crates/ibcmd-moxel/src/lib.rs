@@ -782,6 +782,27 @@ pub struct MoxelSpreadsheet {
     pub value_types: Vec<MoxelValueType>,
     pub control_types: Vec<String>,
     pub mask_refs: Vec<Vec<MoxelLocalizedValue>>,
+    /// Base spreadsheet document embedded by an extension template (`<baseSheet>`).
+    pub base_sheet: Option<Box<MoxelSpreadsheet>>,
+    /// Extension merge mode paired with `base_sheet` (`<extensionMethod>`).
+    pub extension_method: Option<MoxelExtensionMethod>,
+}
+
+/// Extension template merge method (`<extensionMethod>`), stored right behind
+/// the optional `<baseSheet>` body in the MOXCEL tail (`0` = Replace, `1` = Merge).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MoxelExtensionMethod {
+    Merge,
+    Replace,
+}
+
+impl MoxelExtensionMethod {
+    pub const fn as_xml_str(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge",
+            Self::Replace => "Replace",
+        }
+    }
 }
 
 /// A decoded language record.
@@ -2111,13 +2132,20 @@ pub fn extract_moxel_body_xml_with_layout(
         trace_sink,
     )?;
     if explicit_absolute_scale {
-        for font in &mut decoded.spreadsheet.fonts {
-            if font.kind == "Absolute" {
-                font.scale.get_or_insert(100);
-            }
-        }
+        apply_explicit_absolute_scale(&mut decoded.spreadsheet);
     }
     write_moxel_spreadsheet_xml_with_policy(&decoded, policy)
+}
+
+fn apply_explicit_absolute_scale(spreadsheet: &mut MoxelSpreadsheet) {
+    for font in &mut spreadsheet.fonts {
+        if font.kind == "Absolute" {
+            font.scale.get_or_insert(100);
+        }
+    }
+    if let Some(base_sheet) = spreadsheet.base_sheet.as_deref_mut() {
+        apply_explicit_absolute_scale(base_sheet);
+    }
 }
 
 /// Builds the bounded canonical hand-off without introducing any XML QName or
@@ -2228,6 +2256,40 @@ pub fn try_parse_moxel_spreadsheet_text(
     )
 }
 
+fn strip_moxel_base_sheet_tail<'a>(
+    fields: Vec<&'a str>,
+) -> (Vec<&'a str>, Option<(&'a str, MoxelExtensionMethod)>) {
+    let len = fields.len();
+    if len < 10 {
+        return (fields, None);
+    }
+    if fields[len - 1].trim() != "0"
+        || fields[len - 2].trim() != "0"
+        || fields[len - 3].trim() != "0"
+        || fields[len - 6].trim() != "1"
+    {
+        return (fields, None);
+    }
+    let extension_method = match fields[len - 4].trim() {
+        "0" => MoxelExtensionMethod::Replace,
+        "1" => MoxelExtensionMethod::Merge,
+        _ => return (fields, None),
+    };
+    let candidate = fields[len - 5].trim();
+    if !candidate.starts_with('{') {
+        return (fields, None);
+    }
+    let is_moxel_root = split_braced_bytes(candidate, 0)
+        .and_then(|inner| inner.first().map(|field| field.trim() == "8"))
+        .unwrap_or(false);
+    if !is_moxel_root {
+        return (fields, None);
+    }
+    let mut trimmed = fields;
+    trimmed.truncate(len - 6);
+    (trimmed, Some((candidate, extension_method)))
+}
+
 fn parse_moxel_spreadsheet_text_with_line_trace(
     text: &str,
     object_refs: &BTreeMap<String, String>,
@@ -2237,14 +2299,38 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     palette: Option<&mut Option<MxlPaletteProvenance>>,
 ) -> Result<Option<MoxelSpreadsheet>, MxlDiagnostic> {
+    parse_moxel_spreadsheet_text_with_depth(
+        text,
+        object_refs,
+        generated_types,
+        builtin_type_reference,
+        standard_picture_name,
+        trace_sink,
+        palette,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_moxel_spreadsheet_text_with_depth(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    generated_types: &BTreeMap<String, String>,
+    builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
+    trace_sink: Option<&dyn MoxelLineTraceSink>,
+    palette: Option<&mut Option<MxlPaletteProvenance>>,
+    depth: usize,
+) -> Result<Option<MoxelSpreadsheet>, MxlDiagnostic> {
     let body = text.trim_start_matches('\u{feff}');
-    let Some(fields) = split_braced_bytes(body, 0) else {
+    let Some(raw_fields) = split_braced_bytes(body, 0) else {
         return Ok(None);
     };
-    let _root_shapes = RootShapesScope::new(&fields);
-    if fields.first().map(|field| field.trim()) != Some("8") {
+    if raw_fields.first().map(|field| field.trim()) != Some("8") {
         return Ok(None);
     }
+    let (fields, base_sheet_tail) = strip_moxel_base_sheet_tail(raw_fields);
+    let _root_shapes = RootShapesScope::new(&fields);
     // A present but undecodable palette must not become a compact-style
     // fallback: palette index zero can name a web colour, not a tooltip.
     locate_moxel_style_ref_palette_span(&fields, object_refs).map_err(|()| {
@@ -2268,7 +2354,7 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
             format!("native MOXCEL drawing record cannot be decoded: {rejected}"),
         ));
     }
-    Ok(parse_moxel_spreadsheet_fields(
+    let Some(mut spreadsheet) = parse_moxel_spreadsheet_fields(
         body,
         fields,
         object_refs,
@@ -2279,7 +2365,36 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
         },
         trace_sink,
         palette,
-    ))
+    ) else {
+        return Ok(None);
+    };
+    if let Some((base_text, extension_method)) = base_sheet_tail {
+        if depth > 0 {
+            return Err(MxlDiagnostic::decoder(
+                "mxl.decoder.canonical-ir",
+                "nested MOXCEL baseSheet inside baseSheet is not supported",
+            ));
+        }
+        let base_sheet = parse_moxel_spreadsheet_text_with_depth(
+            base_text,
+            object_refs,
+            generated_types,
+            builtin_type_reference,
+            standard_picture_name,
+            None,
+            None,
+            depth + 1,
+        )?
+        .ok_or_else(|| {
+            MxlDiagnostic::decoder(
+                "mxl.decoder.canonical-ir",
+                "native MOXCEL baseSheet body could not be decoded into supported spreadsheet IR",
+            )
+        })?;
+        spreadsheet.base_sheet = Some(Box::new(base_sheet));
+        spreadsheet.extension_method = Some(extension_method);
+    }
+    Ok(Some(spreadsheet))
 }
 
 struct MoxelVocabularyLookups {
@@ -3031,6 +3146,8 @@ fn parse_moxel_spreadsheet_fields(
         value_types: parse_moxel_value_types(&fields, generated_types, builtin_type_reference),
         control_types: parse_moxel_control_types(&fields),
         mask_refs: parse_moxel_mask_refs(&fields),
+        base_sheet: None,
+        extension_method: None,
     };
     if sparse_source_format_refs
         && let Some(source_font_map) =
@@ -12224,6 +12341,27 @@ fn render_moxel_spreadsheet_xml(
     output_format_index_map: &BTreeMap<usize, usize>,
     policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
+    let mut xml = String::from(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<document xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+    );
+    let children = render_moxel_spreadsheet_children_xml(
+        spreadsheet,
+        output_format_indices,
+        output_format_index_map,
+        policy,
+    )?;
+    xml.push_str(&children);
+    xml.push_str("</document>");
+    Ok(moxel_bind_palette_at_document_root(xml))
+}
+
+fn render_moxel_spreadsheet_children_xml(
+    spreadsheet: &MoxelSpreadsheet,
+    output_format_indices: &[usize],
+    output_format_index_map: &BTreeMap<usize, usize>,
+    policy: MoxelChartSeriesAutomaticName,
+) -> Result<String, MxlDiagnostic> {
     for row in &spreadsheet.rows {
         validate_moxel_row_values(row)?;
     }
@@ -12288,10 +12426,7 @@ fn render_moxel_spreadsheet_xml(
             .position(|entry| *entry == body)
             .map(|at| at + 1)
     };
-    let mut xml = String::from(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
-<document xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
-    );
+    let mut xml = String::new();
     push_moxel_language_settings_xml(&mut xml, spreadsheet.language_settings.as_ref());
     for column_set in &spreadsheet.column_sets {
         push_moxel_columns_xml(
@@ -12516,8 +12651,24 @@ fn render_moxel_spreadsheet_xml(
     for picture in &spreadsheet.pictures {
         push_moxel_picture_xml(&mut xml, picture);
     }
-    xml.push_str("</document>");
-    Ok(moxel_bind_palette_at_document_root(xml))
+    if let Some(base_sheet) = &spreadsheet.base_sheet {
+        let base_indices = moxel_output_format_indices(base_sheet);
+        let base_map = moxel_output_format_index_map(&base_indices);
+        let base_children =
+            render_moxel_spreadsheet_children_xml(base_sheet, &base_indices, &base_map, policy)?;
+        xml.push_str("\t<baseSheet>\r\n");
+        for line in base_children.split_inclusive("\r\n") {
+            xml.push('\t');
+            xml.push_str(line);
+        }
+        xml.push_str("\t</baseSheet>\r\n");
+        let method = spreadsheet
+            .extension_method
+            .unwrap_or(MoxelExtensionMethod::Merge)
+            .as_xml_str();
+        _ = write!(xml, "\t<extensionMethod>{method}</extensionMethod>\r\n");
+    }
+    Ok(xml)
 }
 
 fn moxel_palette_namespace_declaration() -> String {
@@ -16843,6 +16994,8 @@ a8b97779-1a4b-4059-b09c-807f86d2a461,{0},0}";
             value_types: Vec::new(),
             control_types: Vec::new(),
             mask_refs: Vec::new(),
+            base_sheet: None,
+            extension_method: None,
             height: 0,
         };
         let mut xml = String::new();

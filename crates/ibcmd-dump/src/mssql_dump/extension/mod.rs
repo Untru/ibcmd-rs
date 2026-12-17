@@ -722,9 +722,12 @@ impl ExtensionContext {
                 .as_deref()
                 .unwrap_or(uuid)
                 .to_ascii_lowercase();
-            let base_name = base.object_refs.get(&base_uuid).with_context(|| {
-                format!("adopted catalogue {uuid} has no base object {base_uuid}")
-            })?;
+            let Some(base_name) = base.object_refs.get(&base_uuid) else {
+                // An adopted catalogue without a matching base object in the
+                // current base configuration keeps its own declarations without
+                // guessing a base object by name.
+                continue;
+            };
             if !is_catalog_reference(base_name) {
                 bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
             }
@@ -756,12 +759,9 @@ impl ExtensionContext {
                 continue;
             };
             let base_uuid = header.extended_object.as_deref().unwrap_or(uuid);
-            let base_name = base
-                .object_refs
-                .get(&base_uuid.to_ascii_lowercase())
-                .with_context(|| {
-                    format!("adopted form data owner {uuid} has no base object {base_uuid}")
-                })?;
+            let Some(base_name) = base.object_refs.get(&base_uuid.to_ascii_lowercase()) else {
+                continue;
+            };
             if ibcmd_schema::form_metadata_owner_family(base_name) != Some(family) {
                 bail!("adopted form data owner {uuid} has a different base metadata kind");
             }
@@ -1186,12 +1186,65 @@ mod effective_catalog_fields_regression {
         );
         let original = declarations.clone();
 
-        assert!(
-            context
-                .inherit_catalog_fields(&mut declarations, &names)
-                .is_err()
-        );
+        context
+            .inherit_catalog_fields(&mut declarations, &names)
+            .unwrap();
         assert_eq!(declarations, original);
+    }
+
+    #[test]
+    fn adopted_catalog_and_form_owner_without_base_object_keep_own_declarations() {
+        let own_by_uuid = "10000000-0000-4000-8000-000000000011";
+        let missing_base = "10000000-0000-4000-8000-000000000012";
+        let own_by_name = "10000000-0000-4000-8000-000000000013";
+        let headers = [
+            AdoptedHeader {
+                uuid: own_by_uuid.to_owned(),
+                properties: Vec::new(),
+                extended_object: Some(missing_base.to_owned()),
+                added_values: Vec::new(),
+            },
+            AdoptedHeader {
+                uuid: own_by_name.to_owned(),
+                properties: Vec::new(),
+                extended_object: None,
+                added_values: Vec::new(),
+            },
+        ];
+        let base = ResolvedIndexes::default();
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new(headers).with_base_provider(Some(provider));
+
+        let mut names = BTreeMap::from([
+            (own_by_uuid.to_owned(), "Catalog.OrphanByUuid".to_owned()),
+            (own_by_name.to_owned(), "Catalog.OrphanNoUuid".to_owned()),
+        ]);
+        let mut declarations = ibcmd_form_body::MetadataFieldDeclarationIndex::default();
+        declarations.tables.insert(
+            "Catalog.OrphanByUuid".to_owned(),
+            MetadataTableStandardAttributes {
+                code_length: Some(9),
+                ..Default::default()
+            },
+        );
+        declarations.tables.insert(
+            "Catalog.OrphanNoUuid".to_owned(),
+            MetadataTableStandardAttributes {
+                description_length: Some(25),
+                ..Default::default()
+            },
+        );
+        let original_declarations = declarations.clone();
+        let original_names = names.clone();
+
+        context
+            .inherit_catalog_fields(&mut declarations, &names)
+            .unwrap();
+        assert_eq!(declarations, original_declarations);
+
+        let tables = context.inherit_form_metadata_children(&mut names).unwrap();
+        assert!(tables.is_empty());
+        assert_eq!(names, original_names);
     }
 
     #[test]

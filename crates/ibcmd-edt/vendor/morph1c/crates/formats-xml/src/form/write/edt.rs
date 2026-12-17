@@ -299,6 +299,15 @@ pub(crate) fn edt_auto_command_bar(
     if let Some(di) = &acb.display_importance {
         el.push(OutElement::leaf("", "displayImportance", di.clone()));
     }
+    if let Some(PropertyValue::Localized(pairs)) = &acb.tool_tip {
+        if pairs.len() > 1 {
+            for pair in pairs.iter() {
+                el.push(edt_title("toolTip", std::slice::from_ref(pair)));
+            }
+        } else if !pairs.is_empty() {
+            el.push(edt_title("toolTip", pairs));
+        }
+    }
     // Дочерние контролы панели (`<items>`).
     for item in &acb.items {
         el.push(edt_item(item)?);

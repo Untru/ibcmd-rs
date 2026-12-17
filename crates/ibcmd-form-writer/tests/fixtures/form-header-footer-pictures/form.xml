@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="Tbl" id="1">
+			<DataPath>Tbl</DataPath>
+			<ContextMenu name="TblContextMenu" id="2"/>
+			<AutoCommandBar name="TblCommandBar" id="3"/>
+			<ExtendedTooltip name="TblExtendedTooltip" id="4"/>
+			<SearchStringAddition name="TblSearchString" id="5">
+				<AdditionSource>
+					<Item>Tbl</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="TblSearchStringContextMenu" id="6"/>
+				<ExtendedTooltip name="TblSearchStringExtendedTooltip" id="7"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="TblViewStatus" id="8">
+				<AdditionSource>
+					<Item>Tbl</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="TblViewStatusContextMenu" id="9"/>
+				<ExtendedTooltip name="TblViewStatusExtendedTooltip" id="10"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="TblSearchControl" id="11">
+				<AdditionSource>
+					<Item>Tbl</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<ContextMenu name="TblSearchControlContextMenu" id="12"/>
+				<ExtendedTooltip name="TblSearchControlExtendedTooltip" id="13"/>
+			</SearchControlAddition>
+			<ChildItems>
+				<ColumnGroup name="ColGroup" id="14">
+					<HeaderPicture>
+						<xr:Abs>HeaderPicture.png</xr:Abs>
+					</HeaderPicture>
+					<ExtendedTooltip name="ColGroupExtendedTooltip" id="15"/>
+					<ChildItems>
+						<InputField name="ColInput" id="16">
+							<DataPath>Tbl.S</DataPath>
+							<HeaderPicture>
+								<xr:Abs>HeaderPicture.png</xr:Abs>
+							</HeaderPicture>
+							<FooterPicture>
+								<xr:Abs>FooterPicture.png</xr:Abs>
+							</FooterPicture>
+							<ContextMenu name="ColInputContextMenu" id="17"/>
+							<ExtendedTooltip name="ColInputExtendedTooltip" id="18"/>
+						</InputField>
+						<LabelField name="ColLabel" id="19">
+							<DataPath>Tbl.S</DataPath>
+							<HeaderPicture>
+								<xr:Abs>HeaderPicture.png</xr:Abs>
+							</HeaderPicture>
+							<ContextMenu name="ColLabelContextMenu" id="20"/>
+							<ExtendedTooltip name="ColLabelExtendedTooltip" id="21"/>
+						</LabelField>
+						<CheckBoxField name="ColCheck" id="22">
+							<DataPath>Tbl.B</DataPath>
+							<HeaderPicture>
+								<xr:Abs>HeaderPicture.png</xr:Abs>
+							</HeaderPicture>
+							<CheckBoxType>Auto</CheckBoxType>
+							<ContextMenu name="ColCheckContextMenu" id="23"/>
+							<ExtendedTooltip name="ColCheckExtendedTooltip" id="24"/>
+						</CheckBoxField>
+					</ChildItems>
+				</ColumnGroup>
+			</ChildItems>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="Tbl" id="1">
+			<Type>
+				<v8:Type>v8:ValueTable</v8:Type>
+			</Type>
+			<Columns>
+				<Column name="S" id="1">
+					<Type>
+						<v8:Type>xs:string</v8:Type>
+						<v8:StringQualifiers>
+							<v8:Length>10</v8:Length>
+							<v8:AllowedLength>Variable</v8:AllowedLength>
+						</v8:StringQualifiers>
+					</Type>
+				</Column>
+				<Column name="B" id="2">
+					<Type>
+						<v8:Type>xs:boolean</v8:Type>
+					</Type>
+				</Column>
+			</Columns>
+		</Attribute>
+	</Attributes>
+</Form>

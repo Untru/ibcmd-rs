@@ -1,7 +1,7 @@
 //! Restore the descriptors and separately stored bodies of adopted child forms.
 use crate::{
     EdtError,
-    borrowed_children::{adopted_properties, field, parse_binding},
+    borrowed_children::{adopted_properties, field, parse_binding, parse_optional_binding},
     borrowed_descriptors::attach_states,
     borrowed_form,
     borrowed_form_calls::Calls,
@@ -36,7 +36,7 @@ struct AdoptedForm {
     source_path: String,
     source_digest: Option<Sha256Digest>,
     own: ObjectUuid,
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     body: Option<Calls>,
     inherited: Option<FormBody>,
     module_only: Option<Vec<u8>>,
@@ -128,7 +128,8 @@ impl DetachedFormTranslationProof {
 
     fn languages_for(&self, item: &AdoptedForm) -> &[String] {
         if self.forms.get(&item.source_path).is_some_and(|proof| {
-            proof.ids == (item.own, item.base) && item.source_digest == Some(proof.source_digest)
+            item.base.is_some_and(|base| proof.ids == (item.own, base))
+                && item.source_digest == Some(proof.source_digest)
         }) {
             &self.languages
         } else {
@@ -272,8 +273,9 @@ impl Forms {
             if name.trim().is_empty() || name.trim() != name {
                 return Err(EdtError::new("invalid adopted form name"));
             }
-            let (own, base, controls) = parse_binding(&[root], element, "BasicFormExtension")?;
-            if !identities.insert(own) || !bases.insert(base) {
+            let (own, base, controls) =
+                parse_optional_binding(&[root], element, "BasicFormExtension")?;
+            if !identities.insert(own) || base.is_some_and(|base| !bases.insert(base)) {
                 return Err(EdtError::new("duplicate adopted form identity"));
             }
             let mut extended_form = false;
@@ -422,7 +424,9 @@ impl Forms {
                     && let Some(base_forms) = base_forms
                 {
                     if item.inherited.is_some() {
-                        omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
+                        if let Some(base) = item.base {
+                            omit_inherited_button_pngs(&form, base_forms, &item.name, base)?;
+                        }
                     } else if !form.join("Form/Items").exists() {
                         project_borrowed_form_envelopes(
                             &form_xml,
@@ -463,7 +467,10 @@ fn project_borrowed_form_envelopes(
 
     // A missing BaseForm resource leaves the EDT item envelopes unresolved.
     // Use the exact adopted form in the main project to identify its controls.
-    let Some(main) = verified_main_form_path(base_forms, &item.name, item.base)? else {
+    let Some(base) = item.base else {
+        return Ok(());
+    };
+    let Some(main) = verified_main_form_path(base_forms, &item.name, base)? else {
         return Ok(());
     };
     let original = fs::read(output).map_err(EdtError::source)?;
@@ -637,7 +644,7 @@ fn detached_translation_proof_requires_matching_authored_layout_and_form_uuid() 
         source_path: FORM.into(),
         source_digest: Some(Sha256Digest::for_bytes(source.as_bytes())),
         own: ObjectUuid::parse(OWN).unwrap(),
-        base: ObjectUuid::parse(BASE).unwrap(),
+        base: Some(ObjectUuid::parse(BASE).unwrap()),
         body: None,
         inherited: None,
         module_only: None,

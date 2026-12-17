@@ -237,3 +237,39 @@ upstream snapshot. The patch updates the six files below under
   `formats-xml/src/form/tables/field/document_picture.rs` expose `borderColor`
   (`BorderColor`) on `TextDocFieldExtInfo` using the shared `F_EXT_BORDER_COLOR`
   slot already present in the Designer pooled and native order tables.
+
+## Pure-LF EDT sidecars for CommandInterface.cmi and MobileApplicationContent.scc (#1257)
+
+Approved scope for #1257 on 2026-12-17, extending the pinned upstream snapshot.
+The patch updates two files under `crates/ibcmd-edt/vendor/morph1c/crates/`,
+with refreshed hashes in `LOCAL-FILES.json`:
+
+- `pipeline/src/config_interface_read.rs` (`read_config_cmi`) and
+  `pipeline/src/standalone_content_read.rs` (`attach_standalone_content`) accept
+  pure-LF (`\n` with no `\r`) EDT sidecars checked out via `.gitattributes` by
+  re-applying pure-LF framing to the round-trip self-check bytes, matching the
+  existing `read_hpwa` pattern. Mixed CRLF/LF, BOM, and unmodelled markup remain
+  strictly rejected.
+
+## Form blackAndWhiteView and Button/Addition/AutoCommandBar toolTip (#1261)
+
+Approved scope for #1261 on 2026-12-17, extending the pinned upstream snapshot.
+The patch updates 13 form-spec/codec files under
+`crates/ibcmd-edt/vendor/morph1c/crates/`, with refreshed hashes in
+`LOCAL-FILES.json`:
+
+- `core/src/spec/forms/controls/form_field/{consts,specs}.rs`,
+  `formats-xml/src/form/tables/field/document_picture.rs`, and
+  `formats-xml/src/form/tables/des_order.rs` expose `blackAndWhiteView`
+  (`BlackAndWhiteView`, symmetric Bool) on `SpreadSheetDocFieldExtInfo` right
+  before `protection` (`Protection`), verified against native `ibcmd 8.3.27.2214`.
+- `core/src/spec/forms/controls/button.rs`,
+  `formats-xml/src/form/tables/button_decoration.rs`, and
+  `formats-xml/src/form/tables/des_order.rs` wire symmetric localized `toolTip`
+  (`ToolTip`) on `Button` right before `toolTipRepresentation`.
+- `formats-xml/src/form/{read,write}/edt_controls.rs` wire `toolTip` on
+  standalone `form:Addition` items using the existing `F_ADDITION_TOOL_TIP`
+  field already supported by table-owned additions and the Designer codec.
+- `core/src/ir/form/items.rs` and `formats-xml/src/form/{read,write}/{edt,designer}.rs`
+  wire localized `toolTip` (`ToolTip`) on `AutoCommandBar`, verified against
+  native `ibcmd 8.3.27.2214`.

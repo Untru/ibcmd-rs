@@ -19,7 +19,7 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub(crate) struct Children(BTreeMap<ObjectUuid, AdoptedChild>);
 
 struct AdoptedChild {
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     name: String,
     kind: &'static str,
     synonym: bool,
@@ -104,8 +104,11 @@ impl Children {
             if name.trim().is_empty() || name.trim() != name {
                 return Err(EdtError::new("invalid adopted child name"));
             }
-            let (own, base, controls) = parse_binding(frames, element, binding_class(kind))?;
-            if !bases.insert((kind, base)) {
+            let (own, base, controls) =
+                parse_optional_binding(frames, element, binding_class(kind))?;
+            if let Some(base) = base
+                && !bases.insert((kind, base))
+            {
                 return Err(EdtError::new("duplicate adopted child base identity"));
             }
             let mut ancestors = frames.to_vec();
@@ -359,13 +362,13 @@ pub(crate) fn parse_binding<'a>(
     definition: &'a XmlElement,
     expected_class: &str,
 ) -> Result<(ObjectUuid, ObjectUuid, &'a XmlElement), EdtError> {
-    let (own, base, controls) = parse_owner_binding(ancestors, definition, expected_class)?;
+    let (own, base, controls) = parse_optional_binding(ancestors, definition, expected_class)?;
     let base =
         base.ok_or_else(|| EdtError::new("adopted object is missing its binding control"))?;
     Ok((own, base, controls))
 }
 
-pub(super) fn parse_owner_binding<'a>(
+pub(crate) fn parse_optional_binding<'a>(
     ancestors: &[&XmlElement],
     definition: &'a XmlElement,
     expected_class: &str,
@@ -380,10 +383,7 @@ pub(super) fn parse_owner_binding<'a>(
         if leaf_text(control)? != "Checked" {
             return Err(EdtError::new("invalid adopted object binding control"));
         }
-    } else if attribute(definition, "extendedConfigurationObject").is_some()
-        || !ancestors.is_empty()
-        || !matches!(expected_class, "CatalogExtension" | "DocumentExtension")
-    {
+    } else if attribute(definition, "extendedConfigurationObject").is_some() {
         return Err(EdtError::new(
             "adopted object is missing its binding control",
         ));
@@ -406,6 +406,14 @@ pub(super) fn parse_owner_binding<'a>(
         return Err(EdtError::new("self-referential adopted object binding"));
     }
     Ok((own, base, controls))
+}
+
+pub(super) fn parse_owner_binding<'a>(
+    ancestors: &[&XmlElement],
+    definition: &'a XmlElement,
+    expected_class: &str,
+) -> Result<(ObjectUuid, Option<ObjectUuid>, &'a XmlElement), EdtError> {
+    parse_optional_binding(ancestors, definition, expected_class)
 }
 
 pub(super) fn check_binding_class(

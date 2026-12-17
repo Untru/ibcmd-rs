@@ -9455,6 +9455,8 @@ fn spreadsheet_extract_formats_horizontal_unmerge_and_merge_columns_id() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 15,
     };
 
@@ -9603,6 +9605,8 @@ fn spreadsheet_extract_omits_default_print_settings() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
 
@@ -10090,6 +10094,8 @@ fn formats_moxel_renumbers_formats_by_usage_order() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 1,
     };
 
@@ -10166,6 +10172,8 @@ fn formats_moxel_output_count_includes_sparse_referenced_indices() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
 
@@ -10489,6 +10497,8 @@ fn parses_and_formats_moxel_vertical_groups() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 6,
     };
     let xml = format_moxel_spreadsheet_xml(&spreadsheet).unwrap();
@@ -11199,6 +11209,8 @@ fn formats_moxel_zero_column_slots_emit_first_row_format_index() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     })
     .unwrap();
@@ -11311,6 +11323,8 @@ fn moxel_palette_index_control_keeps_column_and_cell_references() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 1,
     };
     let extracted = format_moxel_spreadsheet_xml(&spreadsheet).unwrap();
@@ -11379,6 +11393,8 @@ fn moxel_zero_column_semantic_height_and_vertical_group_are_not_suppressed() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 1,
     };
 
@@ -12174,6 +12190,8 @@ fn formats_moxel_embedded_f527_colors_resolve_by_property() {
             value_types: Vec::new(),
             control_types: Vec::new(),
             mask_refs: Vec::new(),
+            base_sheet: None,
+            extension_method: None,
             height: 0,
         };
         let mut xml = String::new();
@@ -12295,6 +12313,8 @@ fn formats_moxel_minus21_slot_uses_button_text_color() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -12348,6 +12368,8 @@ fn formats_moxel_minus14_slot_uses_field_selection_back_color_in_spreadsheets() 
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -12401,6 +12423,8 @@ fn formats_moxel_minus13_slot_uses_field_alternative_back_color() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -12454,6 +12478,8 @@ fn formats_moxel_field_selected_text_color_style() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -12539,6 +12565,8 @@ fn formats_moxel_report_back_color_styles() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -12692,6 +12720,8 @@ fn formats_moxel_preserve_hidden_false_and_legacy_bottom_alignment() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -12747,6 +12777,8 @@ fn formats_moxel_preserve_explicit_empty_number_and_edit_formats() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: vec![Vec::new()],
+        base_sheet: None,
+        extension_method: None,
         height: 0,
     };
     let mut xml = String::new();
@@ -13858,6 +13890,8 @@ fn formats_moxel_explicit_sparse_column_offset_preserves_internal_order() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 1,
     };
 
@@ -13965,6 +13999,8 @@ fn formats_moxel_sparse_source_output_order_skips_when_explicit_default_format_e
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 1,
     };
 
@@ -14060,6 +14096,8 @@ fn formats_moxel_sparse_source_output_order_leads_with_external_shared_default()
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        base_sheet: None,
+        extension_method: None,
         height: 1,
     };
 

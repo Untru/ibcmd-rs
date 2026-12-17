@@ -256,7 +256,20 @@ fn read_config_cmi(
                 crate::cmi_read::PLACEMENT_MANUAL,
             )
         }
-        Format::Edt => crate::cmi_read::serialize_edt(&ci),
+        Format::Edt => {
+            // EDT sidecars checked out with LF (.gitattributes) or written by
+            // current EDT use pure LF while older exports use CRLF. Re-apply
+            // pure-LF framing to the self-check bytes without normalizing mixed EOL.
+            let back = crate::cmi_read::serialize_edt(&ci);
+            if !bytes.contains(&b'\r') && bytes.contains(&b'\n') {
+                String::from_utf8(back)
+                    .expect("cmi EDT serialization is UTF-8")
+                    .replace("\r\n", "\n")
+                    .into_bytes()
+            } else {
+                back
+            }
+        }
         Format::Cf => unreachable!("cf returned in the caller"),
     };
     self_check(obj, &path, &bytes, &back)?;
