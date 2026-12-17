@@ -95,3 +95,48 @@ a trailing zero, replacing a byte at constant length, changing PartNo, changing
 DataSize, dropping part zero and changing the case of FileName each raised
 55006. The application still checks the prepared snapshot inside the write
 transaction and verifies the counts and physical payloads after staging.
+
+For b1 the full stage wrote all 9,825 parts in 754.1 s. Rust apply completed
+in 64.9 s and emptied ConfigSave. Seven numeric paths in four forms match
+the UUIDs of the attributes removed from their respective owners. Replacing
+just those paths in the source recreates those four exported forms exactly.
+All nine affected forms match the platform export. Check 4 finds 9 of 9,825
+rows unmatched on each side. Check 7 reports no update required. Check 8
+matches 12,178 of 12,179 files. The six changed configVersion attributes
+in ConfigDumpInfo.xml correspond exactly to the six edited descriptor IDs.
+The two exports match after masking just those attributes. This diagnostic
+does not change the strict verdict. The later restriction on UseAlways
+movement was tested on all nine captured form pairs and with synthetic
+negative controls, without rerunning the database write.
+
+## After apply and independent native control
+
+All comparisons below use Config **after** apply, with 9,825 keys on each
+side and no missing or extra keys. FileName, PartNo and Attributes always
+agree. The only differing payload is versions.
+
+| Pair | Creation | Modified | DataSize | BinaryData | Changed generation keys from pristine, left / right | Symmetric difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| b1 native vs Rust | 9 | 9 | 1 | 1 | 10 / 10 | 0 |
+| c1 native vs Rust | 8 | 8 | 1 | 1 | 9 / 9 | 0 |
+| c1 native vs second native | 8 | 8 | 0 | 1 | 9 / 9 | 0 |
+
+For both Rust cases root and the flowcharts equal the pristine Config in all
+seven columns. In all six snapshots (seed, two b1 and three c1) the inflated
+versions map is 756,255 bytes with 9,823 entries in the same order. For
+diagnosis only, substituting the original UUIDs at just the changed generation
+positions reproduces every byte of the seed map. Re-encoding each unmodified
+inflated map with `ibcmd_native_deflate::encode` reproduces its exact stored bytes.
+Lengths are 339,980 for the seed, 339,991 / 340,003 for b1 and
+339,990 / 339,990 / 339,989 for c1 (two native, then Rust).
+
+The second native c1 uses a separate restore and the same partial import.
+Check 7 again requires no update. Strict check 8 against the first native
+c1 matches 12,177 of 12,179 files. Besides the same five IDs with independent
+configVersion values, one DCS template has a Picture value without its ref
+attribute (489,616 vs 489,728 bytes). The first native c1, both b1 exports,
+the original tree and the Rust c1 export all have the same template hash.
+The additional export difference has no corresponding Config body change.
+
+Checks 4 and 8 remain open. No timestamp, UUID or reference from either
+native twin is used to construct the Rust stage.
