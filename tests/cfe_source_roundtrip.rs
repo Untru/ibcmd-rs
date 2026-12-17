@@ -295,3 +295,151 @@ fn common_module_edit_keeps_adopted_sparse_flags() {
         );
     }
 }
+
+#[test]
+fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("ibcmd-cfe-role-owners-{}", std::process::id())));
+    let main = scratch.0.join("base");
+    let source = scratch.0.join("source");
+    fs::create_dir_all(main.join("Catalogs")).unwrap();
+    let template = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/extension_roots/roles/input.cfe");
+    report(command(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        template.as_os_str(),
+        source.as_os_str(),
+        "--platform".as_ref(),
+        "8.3.27".as_ref(),
+    ]));
+    let rights = Path::new("Roles/ТестРасширение_Роль/Ext/Rights.xml");
+    let empty = fs::read_to_string(source.join(rights)).unwrap();
+    let md = |xml: &str| {
+        format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">{xml}</MetaDataObject>"#
+        )
+    };
+    for mode in [
+        "unique",
+        "shared",
+        "reverse",
+        "unused",
+        "bare",
+        "stale",
+        "same-owner",
+    ] {
+        let mut owners = [("Alpha", "Begin", 0), ("Beta", "End", 1)];
+        if mode == "reverse" {
+            owners.reverse();
+        }
+        let mut declarations = String::new();
+        let mut objects = String::new();
+        for (owner, field, i) in owners {
+            let suffix = if matches!(mode, "unique" | "stale") {
+                i
+            } else {
+                0
+            };
+            declarations.push_str(&format!("<Catalog>{owner}</Catalog>"));
+            let attr = format!(
+                r#"<Attribute uuid="a0000000-0000-4000-8000-00000000002{suffix}"><Properties><Name>{field}</Name></Properties></Attribute>"#
+            );
+            let extra = if mode == "same-owner" && owner == "Alpha" {
+                attr.replace("Begin", "Another")
+            } else {
+                String::new()
+            };
+            fs::write(main.join(format!("Catalogs/{owner}.xml")),md(&format!(
+                r#"<Catalog uuid="a0000000-0000-4000-8000-00000000001{i}"><Properties><Name>{owner}</Name></Properties><ChildObjects>{attr}{extra}</ChildObjects></Catalog>"#
+            ))).unwrap();
+            match mode {
+                "unused" => (),
+                "bare" | "stale" => objects.push_str(&format!("<object><name>Catalog.{owner}.Attribute.{field}</name><right><name>View</name><value>true</value></right></object>")),
+                _ => objects.push_str(&format!("<object><name>Catalog.{owner}</name><right><name>Read</name><value>true</value><restrictionByCondition><field>{field}</field><condition>WHERE TRUE</condition></restrictionByCondition></right></object>")),
+            }
+        }
+        fs::write(main.join("Configuration.xml"),md(&format!(
+            r#"<Configuration uuid="a0000000-0000-4000-8000-000000000001"><Properties><Name>Main</Name><CompatibilityMode>Version8_3_27</CompatibilityMode></Properties><ChildObjects>{declarations}</ChildObjects></Configuration>"#
+        ))).unwrap();
+        fs::write(
+            source.join(rights),
+            empty.replace("</Rights>", &format!("{objects}</Rights>")),
+        )
+        .unwrap();
+        let built = scratch.0.join(format!("{mode}.cfe"));
+        let out = scratch.0.join(mode);
+        let result = command(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            "--platform".as_ref(),
+            "8.3.27".as_ref(),
+            "--base-source".as_ref(),
+            main.as_os_str(),
+            "--source-cfe".as_ref(),
+            template.as_os_str(),
+            source.as_os_str(),
+            built.as_os_str(),
+        ]);
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if matches!(mode, "bare" | "same-owner") {
+            assert!(!result.status.success() && !built.exists(), "{mode}");
+
+            assert!(
+                diagnostic.contains("ambiguous main-configuration reference UUID")
+                    && diagnostic.contains("Catalog.Alpha.Attribute"),
+                "{diagnostic}"
+            );
+            continue;
+        }
+        assert!(result.status.success(), "{mode}: {}", diagnostic);
+        if mode == "stale" {
+            let path = main.join("Catalogs/Beta.xml");
+            let body = fs::read_to_string(&path).unwrap();
+            fs::write(path, body.replace("000000000021", "000000000020")).unwrap();
+        }
+        let exported = command(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            "--platform".as_ref(),
+            "8.3.27".as_ref(),
+            "--base-source".as_ref(),
+            main.as_os_str(),
+            built.as_os_str(),
+            out.as_os_str(),
+        ]);
+        if mode == "stale" {
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&exported.stdout),
+                String::from_utf8_lossy(&exported.stderr)
+            );
+            assert!(!exported.status.success() && !out.exists(), "{message}");
+            assert!(message.contains("ambiguous main-configuration reference UUID a0000000-0000-4000-8000-000000000020"), "{message}");
+            continue;
+        }
+        report(exported);
+        let xml = fs::read_to_string(out.join(rights)).unwrap();
+        if mode == "unused" {
+            assert!(!xml.contains("<field>"));
+            continue;
+        }
+        assert_eq!(xml.matches("<field>").count(), 2);
+        for (owner, field, _) in owners {
+            let object = xml
+                .split("<object>")
+                .skip(1)
+                .map(|s| s.split_once("</object>").unwrap().0)
+                .find(|s| s.contains(&format!("<name>Catalog.{owner}</name>")))
+                .unwrap();
+            assert!(
+                object.contains(&format!("<field>{field}</field>")),
+                "{mode}: {object}"
+            );
+        }
+    }
+}

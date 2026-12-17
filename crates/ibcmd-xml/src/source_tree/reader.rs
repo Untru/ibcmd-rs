@@ -54,18 +54,32 @@ impl SourceTreeReader {
         })
     }
     pub fn read(&self, root: impl AsRef<Path>) -> Result<SourceTree, SourceTreeError> {
-        read_with_limits(root, self.limits)
+        read_with_limits(root, self.limits, Intake::General)
+    }
+
+    /// Exclude the root export index before charging any source budgets.
+    /// Other readers, including staged tree verification, see the entire inventory.
+    pub fn read_cf_bootstrap(&self, root: impl AsRef<Path>) -> Result<SourceTree, SourceTreeError> {
+        read_with_limits(root, self.limits, Intake::CfBootstrap)
     }
 }
 pub fn read_source_tree(root: impl AsRef<Path>) -> Result<SourceTree, SourceTreeError> {
-    read_with_limits(root, ReaderLimits::default())
+    SourceTreeReader::default().read(root)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intake {
+    General,
+    Strict,
+    CfBootstrap,
+}
+
 fn read_with_limits(
     root: impl AsRef<Path>,
     limits: ReaderLimits,
+    intake: Intake,
 ) -> Result<SourceTree, SourceTreeError> {
     let mut entries = Vec::new();
-    walk_with_limits(root.as_ref(), limits, &mut |entry| {
+    walk_with_limits(root.as_ref(), limits, intake, &mut |entry| {
         entries.push(entry);
         Ok(())
     })?;
@@ -100,7 +114,7 @@ fn walk_strict(
         total: 0,
         dirs: 1,
         files: 0,
-        strict: true,
+        intake: Intake::Strict,
     };
     visit(root, root, 0, &mut state, accept)
 }
@@ -153,7 +167,7 @@ pub(super) fn verify_with_limits(
         first: SourcePath::new("staging").expect("fixed safe path"),
         second: SourcePath::new("tree").expect("fixed safe path"),
     };
-    walk_with_limits(root, limits, &mut |entry| {
+    walk_with_limits(root, limits, Intake::General, &mut |entry| {
         let original = remaining
             .remove(entry.path().as_str())
             .ok_or_else(mismatch)?;
@@ -171,6 +185,7 @@ pub(super) fn verify_with_limits(
 fn walk_with_limits(
     root: &Path,
     limits: ReaderLimits,
+    intake: Intake,
     accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
 ) -> Result<(), SourceTreeError> {
     let m = fs::symlink_metadata(root)?;
@@ -182,7 +197,7 @@ fn walk_with_limits(
         total: 0,
         dirs: 1,
         files: 0,
-        strict: false,
+        intake,
     };
     visit(root, root, 0, &mut state, accept)
 }
@@ -191,7 +206,7 @@ struct State {
     total: usize,
     dirs: usize,
     files: usize,
-    strict: bool,
+    intake: Intake,
 }
 fn visit(
     root: &Path,
@@ -203,7 +218,7 @@ fn visit(
     if depth > s.limits.depth {
         return Err(SourceTreeError::DepthExceeded);
     }
-    if s.strict {
+    if s.intake == Intake::Strict {
         let metadata = fs::symlink_metadata(dir)?;
         if !metadata.is_dir() || redirect(&metadata) {
             return Err(SourceTreeError::UnsafePath(dir.display().to_string()));
@@ -226,14 +241,25 @@ fn visit(
             .ok()
             .and_then(|p| p.to_str())
             .is_some_and(|p| parent_configuration_resource(&p.replace('\\', "/")));
-        if !s.strict && !parent_resource && matches!(n, ".git" | "target" | ".idea" | ".vscode") {
+        if s.intake != Intake::Strict
+            && !parent_resource
+            && matches!(n, ".git" | "target" | ".idea" | ".vscode")
+        {
             continue;
         }
         if ty.is_symlink()
             || (!ty.is_file() && !ty.is_dir())
-            || s.strict && redirect(&fs::symlink_metadata(&entry_path)?)
+            || s.intake == Intake::Strict && redirect(&fs::symlink_metadata(&entry_path)?)
         {
             return Err(SourceTreeError::UnsafePath(e.path().display().to_string()));
+        }
+        if s.intake == Intake::CfBootstrap && depth == 0 && ty.is_dir() && n == ".ibcmd" {
+            if redirect(&fs::symlink_metadata(&entry_path)?) {
+                return Err(SourceTreeError::UnsafePath(
+                    entry_path.display().to_string(),
+                ));
+            }
+            continue;
         }
         if ty.is_dir() {
             s.dirs += 1;
@@ -248,7 +274,7 @@ fn visit(
         }
         es.push((e, ty));
     }
-    if s.strict && dir != root && es.is_empty() {
+    if s.intake == Intake::Strict && dir != root && es.is_empty() {
         return Err(SourceTreeError::UnsafePath(dir.display().to_string()));
     }
     es.sort_by_key(|(entry, _)| entry.file_name());
@@ -275,44 +301,37 @@ fn visit(
                     actual: usize::MAX,
                 }
             })?;
-            if announced > s.limits.asset_bytes {
-                return Err(SourceTreeError::AssetTooLarge {
-                    path,
-                    actual: announced,
-                });
-            }
-            if s.total
-                .checked_add(announced)
-                .filter(|x| *x <= s.limits.total_bytes)
-                .is_none()
-            {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
+            let check_size = |size| {
+                if size > s.limits.asset_bytes {
+                    return Err(SourceTreeError::AssetTooLarge {
+                        path: path.clone(),
+                        actual: size,
+                    });
+                }
+                let actual = s
+                    .total
+                    .checked_add(size)
+                    .ok_or(SourceTreeError::TotalTooLarge)?;
+                if actual > s.limits.total_bytes {
+                    return Err(SourceTreeError::ReadTotalTooLarge {
+                        path: path.clone(),
+                        actual,
+                        limit: s.limits.total_bytes,
+                    });
+                }
+                Ok(actual)
+            };
+            check_size(announced)?;
             let remaining = s.limits.total_bytes - s.total;
             let read_limit = s.limits.asset_bytes.min(remaining);
-            let f = if s.strict {
+            let f = if s.intake == Intake::Strict {
                 strict_open(&e.path())?
             } else {
                 File::open(e.path())?
             };
             let mut bytes = Vec::with_capacity(announced.min(read_limit));
             f.take((read_limit + 1) as u64).read_to_end(&mut bytes)?;
-            if bytes.len() > s.limits.asset_bytes {
-                return Err(SourceTreeError::AssetTooLarge {
-                    path,
-                    actual: bytes.len(),
-                });
-            }
-            if bytes.len() > remaining {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
-            s.total = s
-                .total
-                .checked_add(bytes.len())
-                .ok_or(SourceTreeError::TotalTooLarge)?;
-            if s.total > s.limits.total_bytes {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
+            s.total = check_size(bytes.len())?;
             // Use the same streaming body validation and descriptor identity
             // rules for both disk inventories and entries built by adapters.
             accept(SourceEntry::from_bytes(path, bytes)?)?;

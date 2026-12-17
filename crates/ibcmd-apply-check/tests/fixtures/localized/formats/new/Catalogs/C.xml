@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+    <Catalog uuid="00000000-0000-4000-8000-000000000003">
+        <Properties>
+            <Name>C</Name>
+            <StandardAttributes><StandardAttribute name="Date"><Format><item><lang>de</lang><content>NZ=0</content></item></Format><EditFormat><item><lang>de</lang><content>NZ=0</content></item></EditFormat></StandardAttribute></StandardAttributes>
+        </Properties>
+        <ChildObjects>
+            <Attribute uuid="00000000-0000-4000-8000-000000000004">
+                <Properties>
+                    <Name>Amount</Name>
+                    <Format><item><lang>de</lang><content>NZ=0</content></item></Format><EditFormat><item><lang>de</lang><content>NZ=0</content></item></EditFormat>
+                    <Type><Type>xs:decimal</Type></Type>
+                </Properties>
+            </Attribute>
+        </ChildObjects>
+    </Catalog>
+</MetaDataObject>

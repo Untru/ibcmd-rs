@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+    <Constant uuid="00000000-0000-4000-8000-000000000001">
+        <Properties>
+            <Name>P</Name>
+            <ToolTip><item><lang>fr</lang><content>Montant</content></item><item><lang>en</lang><content>Amount</content></item></ToolTip>
+        </Properties>
+        <ChildObjects></ChildObjects>
+    </Constant>
+</MetaDataObject>
