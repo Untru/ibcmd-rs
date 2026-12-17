@@ -1039,11 +1039,32 @@ fn load_plan(
     )
     .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?;
 
-    let limits = ResourceLimits::for_input_bytes(fs::metadata(base).context("base")?.len());
+    let mut file = fs::File::open(base).context("base")?;
+    let limits = ResourceLimits::for_input_bytes(file.metadata().context("base")?.len());
+    let profile = StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid");
+    if codec.forms.is_empty() {
+        if ibcmd_cf::writer::try_publish_streamed_overlay(
+            &file,
+            output,
+            profile.clone(),
+            &patch,
+            &mut codec,
+            limits,
+        )
+        .map_err(|error| {
+            let preflight = error
+                .downcast_ref::<ibcmd_cf::overlay::OverlayError>()
+                .and_then(ibcmd_cf::overlay::OverlayError::preflight);
+            publication_error(output, &error, preflight)
+        })? {
+            return Ok(());
+        }
+        std::io::Seek::rewind(&mut file).context("rewind base")?;
+    }
     let archive = decode_archive_uniform(
-        fs::File::open(base).context("base")?,
+        file,
         limits,
-        StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
+        profile,
         StorageProvenance::new("cf load base").expect("static provenance is valid"),
         PayloadEncoding::RawDeflate,
     )
@@ -1084,21 +1105,27 @@ fn publish(
     output: &Path,
     limits: ResourceLimits,
 ) -> Result<()> {
-    publish_overlay_new(archive, patch, codec, output, limits).map_err(|error| {
-        let blockers = error
-            .preflight()
-            .map(|preflight| {
-                preflight
-                    .blockers()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default();
-        anyhow::anyhow!("failed to write `{}`: {error} {blockers}", output.display())
-    })?;
+    publish_overlay_new(archive, patch, codec, output, limits)
+        .map_err(|error| publication_error(output, &error, error.preflight()))?;
     Ok(())
+}
+
+fn publication_error(
+    output: &Path,
+    error: &dyn std::fmt::Display,
+    preflight: Option<&ibcmd_cf::overlay::OverlayPreflightError>,
+) -> anyhow::Error {
+    let blockers = preflight
+        .map(|report| {
+            report
+                .blockers()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!("failed to write `{}`: {error} {blockers}", output.display())
 }
 
 /// A sibling of `output` no run has used.

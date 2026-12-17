@@ -85,8 +85,17 @@ struct WalkPart {
 
 /// Lists `root` on the file-bound pool: one task per folder.
 pub(crate) fn walk(root: &Path) -> TreeWalk {
-    let part = parallel::install_io_bound(|| walk_folder(root, ""))
-        .unwrap_or_else(|_| walk_folder(root, ""));
+    walk_root(root, None)
+}
+
+/// The export index belongs to the source root, never to a nested object.
+pub(crate) fn walk_cf_bootstrap(root: &Path) -> TreeWalk {
+    walk_root(root, Some(crate::load::index::INDEX_DIR))
+}
+
+fn walk_root(root: &Path, excluded_dir: Option<&str>) -> TreeWalk {
+    let part = parallel::install_io_bound(|| walk_folder(root, "", excluded_dir))
+        .unwrap_or_else(|_| walk_folder(root, "", excluded_dir));
     let listing = if part.complete {
         SourceListing::from_entries(root, part.entries).map(Arc::new)
     } else {
@@ -98,7 +107,7 @@ pub(crate) fn walk(root: &Path) -> TreeWalk {
     }
 }
 
-fn walk_folder(dir: &Path, key: &str) -> WalkPart {
+fn walk_folder(dir: &Path, key: &str, excluded_dir: Option<&str>) -> WalkPart {
     let Ok(entries) = fs::read_dir(dir) else {
         return WalkPart::default();
     };
@@ -127,6 +136,9 @@ fn walk_folder(dir: &Path, key: &str) -> WalkPart {
             continue;
         };
         let name = entry.file_name();
+        if kind == Kind::Dir && excluded_dir.is_some_and(|excluded| name == excluded) {
+            continue;
+        }
         let child_key = match name.to_str() {
             Some(name) if key.is_empty() => name.to_string(),
             Some(name) => format!("{key}\\{name}"),
@@ -145,7 +157,7 @@ fn walk_folder(dir: &Path, key: &str) -> WalkPart {
     }
     let children = folders
         .par_iter()
-        .map(|(path, key)| walk_folder(path, key))
+        .map(|(path, key)| walk_folder(path, key, None))
         .collect::<Vec<_>>();
     for child in children {
         part.complete &= child.complete;
