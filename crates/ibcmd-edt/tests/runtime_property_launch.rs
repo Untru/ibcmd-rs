@@ -63,7 +63,8 @@ fn runtime_property_launch_is_accounted_without_changing_xml() {
             PATH,
             "ClientServer=false\r\neclipse.preferences.version=1\r\n",
         ),
-        // BslPreferences reads ClientServer with a default for an absent key.
+        // Admitted by the reader's default for an absent key, not by a
+        // witnessed EDT file.
         with_control(&clean, PATH, "eclipse.preferences.version=1\n"),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -115,7 +116,11 @@ fn invalid_runtime_property_launch_refuses_before_publication() {
             .and_then(|conversion| conversion.publish_new(&xml))
             .unwrap_err();
         for error in [memory, disk] {
-            assert!(error.to_string().contains(PATH), "{error}");
+            let message = error.to_string();
+            assert!(
+                message.contains(PATH) && message.contains("unsupported BSL launch preferences"),
+                "{contents:?}: {message}"
+            );
         }
         assert!(!xml.exists());
     }
