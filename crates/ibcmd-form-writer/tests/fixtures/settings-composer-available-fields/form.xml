@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:dcscor="http://v8.1c.ru/8.1/data/composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="SelectionAvailableTree" id="1749">
+			<Representation>Tree</Representation>
+			<Width>30</Width>
+			<AutoMaxWidth>false</AutoMaxWidth>
+			<MaxWidth>30</MaxWidth>
+			<HeightInTableRows>15</HeightInTableRows>
+			<ChoiceMode>true</ChoiceMode>
+			<HorizontalLines>false</HorizontalLines>
+			<VerticalLines>false</VerticalLines>
+			<DataPath>Composer.Settings.Selection.SelectionAvailableFields</DataPath>
+			<ContextMenu name="SelectionAvailableTreeContextMenu" id="1750"/>
+			<AutoCommandBar name="SelectionAvailableTreeCommandBar" id="1751"/>
+			<ExtendedTooltip name="SelectionAvailableTreeExtendedTooltip" id="1752"/>
+			<SearchStringAddition name="SelectionAvailableTreeSearchString" id="1753">
+				<AdditionSource>
+					<Item>SelectionAvailableTree</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="SelectionAvailableTreeSearchStringContextMenu" id="1754"/>
+				<ExtendedTooltip name="SelectionAvailableTreeSearchStringExtendedTooltip" id="1755"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="SelectionAvailableTreeViewStatus" id="1756">
+				<AdditionSource>
+					<Item>SelectionAvailableTree</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="SelectionAvailableTreeViewStatusContextMenu" id="1757"/>
+				<ExtendedTooltip name="SelectionAvailableTreeViewStatusExtendedTooltip" id="1758"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="SelectionAvailableTreeSearchControl" id="1759">
+				<AdditionSource>
+					<Item>SelectionAvailableTree</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<ContextMenu name="SelectionAvailableTreeSearchControlContextMenu" id="1760"/>
+				<ExtendedTooltip name="SelectionAvailableTreeSearchControlExtendedTooltip" id="1761"/>
+			</SearchControlAddition>
+			<ChildItems>
+				<InputField name="SelectionFieldPicture" id="1764">
+					<DataPath>Composer.Settings.Selection.SelectionAvailableFields.FieldPicture</DataPath>
+					<ShowInHeader>false</ShowInHeader>
+					<ShowInFooter>false</ShowInFooter>
+					<Width>58</Width>
+					<HorizontalStretch>true</HorizontalStretch>
+					<ContextMenu name="SelectionFieldPictureContextMenu" id="1765"/>
+					<ExtendedTooltip name="SelectionFieldPictureExtendedTooltip" id="1766"/>
+				</InputField>
+				<InputField name="SelectionFieldTitle" id="1767">
+					<DataPath>Composer.Settings.Selection.SelectionAvailableFields.Title</DataPath>
+					<ContextMenu name="SelectionFieldTitleContextMenu" id="1768"/>
+					<ExtendedTooltip name="SelectionFieldTitleExtendedTooltip" id="1769"/>
+				</InputField>
+			</ChildItems>
+		</Table>
+		<Table name="OrderAvailableTree" id="1800">
+			<Representation>Tree</Representation>
+			<DataPath>Composer.Settings.Order.OrderAvailableFields</DataPath>
+			<ContextMenu name="OrderAvailableTreeContextMenu" id="1801"/>
+			<AutoCommandBar name="OrderAvailableTreeCommandBar" id="1802"/>
+			<ExtendedTooltip name="OrderAvailableTreeExtendedTooltip" id="1803"/>
+			<SearchStringAddition name="OrderAvailableTreeSearchString" id="1804">
+				<AdditionSource>
+					<Item>OrderAvailableTree</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="OrderAvailableTreeSearchStringContextMenu" id="1805"/>
+				<ExtendedTooltip name="OrderAvailableTreeSearchStringExtendedTooltip" id="1806"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="OrderAvailableTreeViewStatus" id="1807">
+				<AdditionSource>
+					<Item>OrderAvailableTree</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="OrderAvailableTreeViewStatusContextMenu" id="1808"/>
+				<ExtendedTooltip name="OrderAvailableTreeViewStatusExtendedTooltip" id="1809"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="OrderAvailableTreeSearchControl" id="1813">
+				<AdditionSource>
+					<Item>OrderAvailableTree</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<ContextMenu name="OrderAvailableTreeSearchControlContextMenu" id="1814"/>
+				<ExtendedTooltip name="OrderAvailableTreeSearchControlExtendedTooltip" id="1815"/>
+			</SearchControlAddition>
+			<ChildItems>
+				<InputField name="OrderFieldPicture" id="1810">
+					<DataPath>Composer.Settings.Order.OrderAvailableFields.FieldPicture</DataPath>
+					<ContextMenu name="OrderFieldPictureContextMenu" id="1811"/>
+					<ExtendedTooltip name="OrderFieldPictureExtendedTooltip" id="1812"/>
+				</InputField>
+			</ChildItems>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="Composer" id="7">
+			<Type>
+				<v8:Type>dcsset:SettingsComposer</v8:Type>
+			</Type>
+		</Attribute>
+	</Attributes>
+</Form>

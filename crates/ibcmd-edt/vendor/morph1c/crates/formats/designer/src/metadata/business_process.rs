@@ -163,6 +163,14 @@ fn base_lookup(field: FieldId) -> Option<FieldProjection> {
 pub struct DesignerAttribute;
 impl LocusMap for DesignerAttribute {
     fn lookup(&self, field: FieldId) -> Option<FieldProjection> {
+        if field == irc::F_CHOICE_PARAMETERS {
+            return Some(fp(
+                &["ChoiceParameters"],
+                Codec::ChoiceParameters(
+                    formats_xml::choice_parameters::ChoiceParametersDialect::Designer,
+                ),
+            ));
+        }
         base_lookup(field)
     }
 }

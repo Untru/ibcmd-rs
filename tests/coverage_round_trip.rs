@@ -1781,3 +1781,36 @@ fn dimension_type_reduction_domain_round_trips() {
 mod coverage_stored_forms;
 #[path = "common/extension_transitions.rs"]
 mod extension_transitions;
+
+fn check_combined_update(owners: &str) {
+    for platform in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let scratch = TempDirectory::new();
+        let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args([
+                "-B",
+                "tools/coverage/check_combined_update.py",
+                env!("CARGO_BIN_EXE_ibcmd-rs"),
+                platform,
+            ])
+            .arg(scratch.0.join("upgrade"))
+            .arg(owners)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{platform}/{owners}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn combined_extension_preserves_the_structural_update_and_report() {
+    check_combined_update("same");
+}
+
+#[test]
+fn combined_extension_round_trips_distinct_attribute_owners_with_shared_uuid() {
+    check_combined_update("distinct");
+}
