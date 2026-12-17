@@ -370,6 +370,7 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
 }
 
 const MANAGED_ENVIRONMENTS: &str = ".settings/ManagedEnvironments.prefs";
+const RUNTIME_PROPERTY_LAUNCH: &str = ".settings/RuntimePropertyLaunch.prefs";
 
 pub(crate) fn is_checked_project_control(path: &str) -> bool {
     matches!(
@@ -378,6 +379,7 @@ pub(crate) fn is_checked_project_control(path: &str) -> bool {
             | ".project"
             | ".settings/org.eclipse.core.resources.prefs"
             | MANAGED_ENVIRONMENTS
+            | RUNTIME_PROPERTY_LAUNCH
     )
 }
 
@@ -427,6 +429,34 @@ fn validate_managed_environments(bytes: &[u8]) -> Result<(), EdtError> {
     Ok(())
 }
 
+// EDT 2025.2 BslPreferences.detectIsClientServer reads the single boolean
+// `ClientServer` of this node with a default for an absent key. It selects the
+// launch mode the BSL checks assume, not Designer metadata.
+fn validate_runtime_property_launch(bytes: &[u8]) -> Result<(), EdtError> {
+    let invalid = || {
+        EdtError::new(format!(
+            "{RUNTIME_PROPERTY_LAUNCH}: unsupported BSL launch preferences"
+        ))
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut seen = BTreeSet::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
+        let valid = match key {
+            "eclipse.preferences.version" => value == "1",
+            "ClientServer" => matches!(value, "true" | "false"),
+            _ => false,
+        };
+        if !valid || !seen.insert(key) {
+            return Err(invalid());
+        }
+    }
+    if !seen.contains("eclipse.preferences.version") {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
     let mut nature = None;
     for e in tree.entries() {
@@ -440,6 +470,7 @@ pub(crate) fn validate_control(
 ) -> Result<Option<EclipseNature>, EdtError> {
     match path {
         MANAGED_ENVIRONMENTS => validate_managed_environments(bytes)?,
+        RUNTIME_PROPERTY_LAUNCH => validate_runtime_property_launch(bytes)?,
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
             let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
