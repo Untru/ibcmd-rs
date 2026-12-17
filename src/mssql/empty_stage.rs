@@ -12,7 +12,12 @@
 //! with a database's stored Config rows without touching any database, and
 //! `mssql-stage-source-objects --base-free`, which loads it into ConfigSave
 //! with SQL that does not read Config at all.
+//!
+//! Explicit live XML import also uses the compiler. With a matching prepared
+//! target, verification may preserve the active representation after comparing
+//! the source with the active export and again with the complete staged export.
 
+mod existing;
 mod neutral;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1877,6 +1882,17 @@ fn stage_base_free(
     let version = args.source_version.map(|version| version.as_str());
     let mut stage = prepare_empty_stage(&args.source_root, version)?;
     let tail_started = std::time::Instant::now();
+    let proof = std::sync::Arc::new(super::stage_guard::Bindings::default());
+    let changed = if retain_neutral
+        && snapshot.is_some_and(|s| s.holds_configuration())
+        && super::stage_guard::wanted(args.verify)
+        && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none()
+        && let Some(sql) = &sql_override
+    {
+        existing::retain(&mut stage, args, sql, proof.clone())?
+    } else {
+        None
+    };
     let failures = stage.failures().collect::<Vec<_>>();
     // A partial row set is only ever written, never loaded: it lets the
     // bcp file be checked against the audit before every writer is done.
@@ -1925,7 +1941,9 @@ fn stage_base_free(
         Some(super::source_stage_sql(args)?)
     };
     let retained = match &sql {
-        Some(sql) if retain_neutral => neutral::retain(&mut stage, sql, &args.database)?,
+        Some(sql) if retain_neutral && changed.is_none() => {
+            neutral::retain(&mut stage, sql, &args.database)?
+        }
         _ => Vec::new(),
     };
     let rows = stage.rows().collect::<Vec<_>>();
@@ -1959,7 +1977,13 @@ fn stage_base_free(
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
         Some(super::timed_stage_step("verify the staged state", || {
-            super::stage_guard::verify_base_free_stage(args, sql.as_ref(), &bulk, &stage.tree_files)
+            super::stage_guard::verify_base_free_stage(
+                args,
+                sql.as_ref(),
+                &bulk,
+                &stage.tree_files,
+                changed.as_ref().map(|_| proof),
+            )
         })?)
     } else {
         None
@@ -1984,6 +2008,7 @@ fn stage_base_free(
         &table,
         super::bulk_stage_part_count(&bulk),
         &retained,
+        changed.as_deref(),
     );
     fs::write(
         &apply_path,
@@ -2095,7 +2120,7 @@ pub(super) fn build_base_free_bulk_stage_apply_sql(
     table: &str,
     staged_rows: usize,
 ) -> String {
-    base_free_bulk_stage_sql(database, table, staged_rows, &[])
+    base_free_bulk_stage_sql(database, table, staged_rows, &[], None)
 }
 
 fn base_free_bulk_stage_sql(
@@ -2103,17 +2128,21 @@ fn base_free_bulk_stage_sql(
     table: &str,
     staged_rows: usize,
     retained: &[String],
+    changed: Option<&[String]>,
 ) -> String {
     let stage = format!("tempdb.dbo.{}", quote_ident(table));
-    let guard = neutral::guard_sql(retained, &stage);
-    let retained_postimage = neutral::postimage_sql(retained);
-    let retained_rows = if retained.is_empty() {
+    let guard = match changed {
+        Some(names) => existing::guard_sql(names, &stage),
+        None => neutral::guard_sql(retained, &stage),
+    };
+    let retained_postimage = neutral::postimage_sql(changed.is_some() || !retained.is_empty());
+    let retained_rows = if retained.is_empty() && changed.is_none() {
         ""
     } else {
         " WHERE NOT EXISTS (SELECT 1 FROM @retained n WHERE n.name COLLATE DATABASE_DEFAULT = s.FileName)
           UNION ALL
           SELECT c.FileName COLLATE DATABASE_DEFAULT, c.Creation, c.Modified, c.Attributes, c.DataSize, c.BinaryData, c.PartNo
-          FROM dbo.Config c JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = c.FileName WHERE c.PartNo = 0"
+          FROM dbo.Config c JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = c.FileName"
     };
     format!(
         "SET NOCOUNT ON;\n\
@@ -2479,7 +2508,8 @@ mod tests {
             requires_config_row: false,
             blob: b"test row",
         });
-        let statements = base_free_bulk_stage_sql("db", "stage", rows.len(), &["root".to_owned()]);
+        let statements =
+            base_free_bulk_stage_sql("db", "stage", rows.len(), &["root".to_owned()], None);
         let sql =
             super::super::import_guard::protect(Some(&snapshot), "db", "stage", &rows, statements)
                 .unwrap();
