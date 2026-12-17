@@ -36,6 +36,9 @@ use crate::{
     preamble::{Format16ArchiveWriterError, PreambleError, PreambleMode, write_format16_archive},
 };
 
+mod streamed;
+pub use streamed::try_publish_streamed_overlay;
+
 const TEMPORARY_ATTEMPTS: u32 = 1_024;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -651,7 +654,18 @@ pub fn publish_storage_image_new(
     destination: impl AsRef<Path>,
     limits: ResourceLimits,
 ) -> Result<AtomicRepackReport, AtomicRepackError> {
-    let destination = destination.as_ref();
+    publish_checked(
+        destination.as_ref(),
+        |temporary| write_storage_image(temporary, metadata, image, limits),
+        |reopened| validate_repacked_archive(reopened, metadata, image, limits),
+    )
+}
+
+fn publish_checked(
+    destination: &Path,
+    write_output: impl FnOnce(&mut std::io::BufWriter<File>) -> Result<CfWriteReport, CfWriteError>,
+    validate: impl FnOnce(File) -> Result<RepackValidationReport, RepackValidationError>,
+) -> Result<AtomicRepackReport, AtomicRepackError> {
     destination_absent(destination)?;
     let filename = destination
         .file_name()
@@ -661,18 +675,20 @@ pub fn publish_storage_image_new(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
+    let (temporary_path, file) = create_temporary(parent, filename)?;
+    let mut temporary = std::io::BufWriter::new(file);
     let mut guard = TemporaryGuard::new(temporary_path.clone());
 
-    let write = write_storage_image(&mut temporary, metadata, image, limits)
-        .map_err(AtomicRepackError::Write)?;
+    let write = write_output(&mut temporary).map_err(AtomicRepackError::Write)?;
     temporary
         .flush()
         .map_err(|error| atomic_io("flush temporary output", error))?;
     temporary
+        .get_ref()
         .sync_all()
         .map_err(|error| atomic_io("synchronize temporary output", error))?;
     let published_bytes = temporary
+        .get_ref()
         .metadata()
         .map_err(|error| atomic_io("inspect temporary output", error))?
         .len();
@@ -680,8 +696,7 @@ pub fn publish_storage_image_new(
 
     let reopened =
         File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
-    let validation = validate_repacked_archive(reopened, metadata, image, limits)
-        .map_err(AtomicRepackError::Validation)?;
+    let validation = validate(reopened).map_err(AtomicRepackError::Validation)?;
     if write.bytes_written != published_bytes {
         return Err(AtomicRepackError::Validation(
             RepackValidationError::LayoutMismatch {

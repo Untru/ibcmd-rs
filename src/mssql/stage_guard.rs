@@ -243,14 +243,25 @@ pub(super) fn verify_patch_stage(
 /// The guard for a base-free stage: its rows over what the target holds (an
 /// empty infobase's few rows), or over nothing when the stage reaches no
 /// database. `tree_files` is the list of files the stage walked.
+mod bindings;
+pub(super) use bindings::Bindings;
+
+enum Comparison {
+    Default,
+    Active(Arc<Bindings>),
+    Retained(Arc<Bindings>),
+}
+
 pub(super) fn verify_base_free_stage(
     args: &MssqlStageSourceObjectsArgs,
     sql: Option<&SqlExec>,
     rows: &[super::BulkStageRow<'_>],
     tree_files: &[PathBuf],
+    proof: Option<Arc<Bindings>>,
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
-    verify_staged_state(
+    let _engine = ibcmd_cancel::engine();
+    verify_comparison(
         &GuardRequest {
             kind: StageKind::BaseFree,
             source_root: &args.source_root,
@@ -262,7 +273,34 @@ pub(super) fn verify_base_free_stage(
         },
         state_base(base_dir.as_deref(), sql, &args.database, None),
         &staged_rows(rows),
+        proof.map_or(Comparison::Default, Comparison::Retained),
     )
+}
+
+pub(super) fn live_tree_differences(
+    args: &MssqlStageSourceObjectsArgs,
+    tree_files: &[PathBuf],
+    rows: &BTreeMap<String, Arc<Vec<u8>>>,
+    proof: Arc<Bindings>,
+) -> Result<Vec<FileDifference>> {
+    let _engine = ibcmd_cancel::engine();
+    let request = GuardRequest {
+        kind: StageKind::Patch,
+        source_root: &args.source_root,
+        tree: TreeFiles::Listed(tree_files),
+        original: None,
+        removed: &[],
+        path_prefix: &args.path_prefix,
+        source_version: args.source_version,
+    };
+    Ok(compare_state(
+        &request,
+        StateBase::Memory(rows),
+        &[],
+        Comparison::Active(proof),
+    )?
+    .0
+    .differences)
 }
 
 fn staged_rows<'a>(rows: &'a [super::BulkStageRow<'a>]) -> Vec<StagedRow<'a>> {
@@ -297,8 +335,17 @@ pub(crate) fn verify_staged_state_locked(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
+    verify_comparison(request, base, staged, Comparison::Default)
+}
+
+fn verify_comparison(
+    request: &GuardRequest<'_>,
+    base: StateBase<'_>,
+    staged: &[StagedRow<'_>],
+    comparison: Comparison,
+) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged).map_err(|error| {
+    let (outcome, export) = compare_state(request, base, staged,comparison).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
             SPARSE_PATCH_ADVICE
         } else {
@@ -371,6 +418,7 @@ pub(super) fn compare_tree_with_target(
             super::prefetched_base_rows(&args.database),
         ),
         &[],
+        Comparison::Default,
     )?;
     Ok(TargetComparison {
         differences: outcome.differences,
@@ -386,6 +434,7 @@ fn compare_state(
     request: &GuardRequest<'_>,
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
+    comparison: Comparison,
 ) -> Result<(Compared, crate::mssql_dump::StateExportReport)> {
     let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
     let mut comparer = match &request.tree {
@@ -443,6 +492,7 @@ fn compare_state(
         }
     };
     // Delta comparisons against an existing target must still see a mode change.
+    comparer.comparison = comparison;
     comparer.allow_reader_edition = request.kind == StageKind::BaseFree
         && matches!(version, InfobaseConfigSourceVersion::V2_21);
     let comparer = Arc::new(comparer);
@@ -534,6 +584,7 @@ struct Outcome {
 /// compared with the tree's file of the same relative path.
 struct TreeComparer {
     allow_reader_edition: bool,
+    comparison: Comparison,
     output_root: PathBuf,
     tree_root: PathBuf,
     scope: Vec<String>,
@@ -583,6 +634,7 @@ impl TreeComparer {
             tree_root: tree_root.to_path_buf(),
             scope,
             allow_reader_edition: false,
+            comparison: Comparison::Default,
             original: None,
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
@@ -639,6 +691,7 @@ impl TreeComparer {
             tree_root: tree_root.to_path_buf(),
             scope,
             allow_reader_edition: false,
+            comparison: Comparison::Default,
             original: None,
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
@@ -782,6 +835,30 @@ impl FileSink for TreeComparer {
             return Ok(());
         }
         let compare = |source: &[u8]| {
+            match &self.comparison {
+                Comparison::Active(proof) => {
+                    if strict_source_content_equal(&relative, bytes, source) {
+                        if relative.ends_with("/Ext/Form.xml") {
+                            proof.record_form(&relative, sha256_hex(source));
+                        }
+                        return None;
+                    }
+                    proof.record_owner(&relative, bytes, source);
+                    return Some(Difference::Changed { leaves: Vec::new() });
+                }
+                Comparison::Retained(proof) => {
+                    if strict_source_content_equal(&relative, bytes, source)
+                        || proof.allows(&relative, bytes, source)
+                    {
+                        return None;
+                    }
+                    return Some(Difference::Changed {
+                        leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
+                    });
+                }
+                Comparison::Default => {}
+            }
+
             let leaves = compare_content(&relative, bytes, source)?;
             if self.allow_reader_edition
                 && relative == "Configuration.xml"
@@ -796,7 +873,14 @@ impl FileSink for TreeComparer {
             Some(TreeFile {
                 sha256: Some(known),
                 ..
-            }) if *known == sha256_hex(bytes) => None,
+            }) if *known == sha256_hex(bytes) => {
+                if let Comparison::Active(proof) = &self.comparison
+                    && relative.ends_with("/Ext/Form.xml")
+                {
+                    proof.record_form(&relative, known.clone());
+                }
+                None
+            }
             Some(TreeFile {
                 held_bytes: Some(original),
                 ..

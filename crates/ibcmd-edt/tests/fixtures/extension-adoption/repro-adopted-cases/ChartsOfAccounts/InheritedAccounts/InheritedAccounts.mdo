@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:ChartOfAccounts xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000205"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000205">
+  <producedTypes>
+    <objectType typeId="dd000201-0000-4000-8000-000000000205" valueTypeId="dd000211-0000-4000-8000-000000000205"/>
+    <refType typeId="dd000202-0000-4000-8000-000000000205" valueTypeId="dd000212-0000-4000-8000-000000000205"/>
+    <selectionType typeId="dd000203-0000-4000-8000-000000000205" valueTypeId="dd000213-0000-4000-8000-000000000205"/>
+    <listType typeId="dd000204-0000-4000-8000-000000000205" valueTypeId="dd000214-0000-4000-8000-000000000205"/>
+    <managerType typeId="dd000205-0000-4000-8000-000000000205" valueTypeId="dd000215-0000-4000-8000-000000000205"/>
+    <extDimensionTypes typeId="dd000206-0000-4000-8000-000000000205" valueTypeId="dd000216-0000-4000-8000-000000000205"/>
+    <extDimensionTypesRow typeId="dd000207-0000-4000-8000-000000000205" valueTypeId="dd000217-0000-4000-8000-000000000205"/>
+  </producedTypes>
+  <name>InheritedAccounts</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ChartOfAccountsExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+  </extension>
+</mdclass:ChartOfAccounts>
