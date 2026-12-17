@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "xml-2.22",
+  "extends": "xml-2.21",
+  "status": "experimental",
+  "xml_dialect": "2.22",
+  "fingerprints": {
+    "xcf.version": "2.22"
+  },
+  "evidence": [
+    "openspec/changes/add-platform-854/evidence/file.md"
+  ]
+}

@@ -3,6 +3,7 @@ pub const LEGACY_COMPATIBILITY: &str = "Version8_1";
 pub const AUTOMATIC_UPDATE: &str = "Auto";
 pub const KIND: &str = "ChartOfAccounts";
 pub const CLASS: &str = "238e7e88-3c5f-48b2-8a3b-81ebbecb20ed";
+pub const STATE_KIND: &str = "AccSInf";
 pub const TABLE_KIND: &str = "Acc";
 pub const NO_HISTORY: &str = "DontUse";
 pub const CODE_SERIES: &[&str] = &["WholeChartOfAccounts", "WithinSubordination"];

@@ -81,6 +81,10 @@ pub const BUNDLED_PROFILES: &[BundledProfile<'static>] = &[
         json: include_str!("../../../profiles/platform/8.5.1.1529.json"),
     },
     BundledProfile {
+        name: "profiles/platform/8.5.4.2072.json",
+        json: include_str!("../../../profiles/platform/8.5.4.2072.json"),
+    },
+    BundledProfile {
         name: "profiles/xml/2.17.json",
         json: include_str!("../../../profiles/xml/2.17.json"),
     },
@@ -99,6 +103,10 @@ pub const BUNDLED_PROFILES: &[BundledProfile<'static>] = &[
     BundledProfile {
         name: "profiles/xml/2.21.json",
         json: include_str!("../../../profiles/xml/2.21.json"),
+    },
+    BundledProfile {
+        name: "profiles/xml/2.22.json",
+        json: include_str!("../../../profiles/xml/2.22.json"),
     },
     BundledProfile {
         name: "profiles/edt/2025.1-xml-2.20.json",
@@ -314,10 +322,10 @@ mod tests {
     #[test]
     fn bundled_seed_profiles_keep_version_axes_independent() {
         let registry = load_bundled_profile_registry().unwrap();
-        assert_eq!(BUNDLED_PROFILES.len(), 23);
+        assert_eq!(BUNDLED_PROFILES.len(), 25);
         assert_eq!(registry.profiles().len(), BUNDLED_PROFILES.len());
 
-        for version in ["2.17", "2.20", "2.21"] {
+        for version in ["2.17", "2.20", "2.21", "2.22"] {
             let id = ProfileId::parse(&format!("xml-{version}")).unwrap();
             let profile = registry.get(&id).unwrap();
             assert_eq!(profile.status.value, ProfileStatus::Experimental);
@@ -332,12 +340,20 @@ mod tests {
             assert!(profile.dbms.is_none());
             assert_eq!(
                 profile.fingerprints.len(),
-                if version == "2.21" { 3 } else { 1 }
+                if matches!(version, "2.21" | "2.22") {
+                    3
+                } else {
+                    1
+                }
             );
             assert_eq!(profile.fingerprints["xcf.version"].value, version);
             assert_eq!(
                 profile.constants.len(),
-                if version == "2.21" { 3 } else { 1 }
+                if matches!(version, "2.21" | "2.22") {
+                    3
+                } else {
+                    1
+                }
             );
             let expected_capabilities = match version {
                 "2.17" => Vec::new(),
@@ -363,7 +379,7 @@ mod tests {
                         "xml-2.20",
                     ),
                 ],
-                "2.21" => vec![
+                "2.21" | "2.22" => vec![
                     (
                         "xcf:metadata-catalog",
                         CapabilityState::Supported,
@@ -409,24 +425,34 @@ mod tests {
                         ("src/module_blob.rs", "xml-2.17"),
                         ("src/mssql.rs", "xml-2.17"),
                     ],
-                    "2.20" | "2.21" => vec![
-                        ("docs/evidence/migration-xcf-2.20-to-2.21.md", "xml-2.20",),
-                        ("docs/evidence/migration-xcf-2.21-to-2.20.md", "xml-2.20",),
-                        ("src/module_blob.rs", "xml-2.17"),
-                        ("src/mssql.rs", "xml-2.17"),
-                        ("src/source.rs", "xml-2.20"),
-                        (
-                            "tests/fixtures/migrations/2.20-to-2.21/manifest.json",
-                            "xml-2.20",
-                        ),
-                        (
-                            "tests/fixtures/migrations/2.21-to-2.20/manifest.json",
-                            "xml-2.20",
-                        ),
-                        ("tests/migration_2_20_to_2_21.rs", "xml-2.20"),
-                        ("tests/migration_2_21_to_2_20.rs", "xml-2.20"),
-                        ("tests/portable_root_smoke.rs", "xml-2.20"),
-                    ],
+                    "2.20" | "2.21" | "2.22" => {
+                        let mut entries = vec![
+                            ("docs/evidence/migration-xcf-2.20-to-2.21.md", "xml-2.20"),
+                            ("docs/evidence/migration-xcf-2.21-to-2.20.md", "xml-2.20"),
+                            ("src/module_blob.rs", "xml-2.17"),
+                            ("src/mssql.rs", "xml-2.17"),
+                            ("src/source.rs", "xml-2.20"),
+                            (
+                                "tests/fixtures/migrations/2.20-to-2.21/manifest.json",
+                                "xml-2.20",
+                            ),
+                            (
+                                "tests/fixtures/migrations/2.21-to-2.20/manifest.json",
+                                "xml-2.20",
+                            ),
+                            ("tests/migration_2_20_to_2_21.rs", "xml-2.20"),
+                            ("tests/migration_2_21_to_2_20.rs", "xml-2.20"),
+                            ("tests/portable_root_smoke.rs", "xml-2.20"),
+                        ];
+                        if version == "2.22" {
+                            entries.push((
+                                "openspec/changes/add-platform-854/evidence/file.md",
+                                "xml-2.22",
+                            ));
+                            entries.sort_unstable();
+                        }
+                        entries
+                    }
                     _ => unreachable!(),
                 }
             );

@@ -86,23 +86,36 @@ def regressions(expected, current):
     return errors
 
 
+def counts(seen, index, inventory, properties):
+    derived = {k for k, r in properties.items() if r.get("edt_source")}
+    flags = {f"{key}={value}" for key, values in index.values()
+             if "enum" not in properties[key] for value in values}
+    used = len(seen & properties.keys())
+    return {"properties": [used, len(index)],
+            "with_edt_source": [len(seen & derived), len(derived)],
+            "enum_values": [len(seen - flags) - used, len(inventory - flags) - len(index)],
+            "boolean_candidates": [len(seen & flags), len(flags)]}
+
+
+def profile(rows, platform, edition, digest):
+    index, inventory = model(rows, platform, edition)
+    properties = {r["key"]: r for r in rows if r.get("format") == edition and r["record"] == "property"}
+    routes = [(list(route), key, sorted(values), properties[key].get("enum"), properties[key].get("edt_source"))
+              for route, (key, values) in sorted(index.items())]
+    digest.update(json.dumps([platform, edition, routes]).encode())
+    unresolved = sorted(r["key"] for r in rows if r.get("format") == edition
+                        and "enum" in r and r["record"] == "property"
+                        and not index[r["owner"], r["element"], r["designer"]][1])
+    return index, inventory, properties, unresolved
+
+
 def scan():
     rows = [json.loads(line) for line in REGISTRY.read_text(encoding="utf-8").splitlines()]
     digest = hashlib.sha256()
     cases, report = {}, {}
     for platform, edition in BUILDS.items():
         check_domains(rows, platform)
-        index, inventory = model(rows, platform, edition)
-        properties = {r["key"]: r for r in rows if r.get("format") == edition and r["record"] == "property"}
-        derived = {k for k, r in properties.items() if r.get("edt_source")}
-        flags = {f"{key}={value}" for key, values in index.values()
-                 if "enum" not in properties[key] for value in values}
-        routes = [(list(route), key, sorted(values), properties[key].get("enum"), properties[key].get("edt_source"))
-                  for route, (key, values) in sorted(index.items())]
-        digest.update(json.dumps([platform, edition, routes]).encode())
-        unresolved = sorted(r["key"] for r in rows if r.get("format") == edition
-                            and "enum" in r and r["record"] == "property"
-                            and not index[r["owner"], r["element"], r["designer"]][1])
+        index, inventory, properties, unresolved = profile(rows, platform, edition, digest)
         for kind, pattern in [("configuration", "*/native"), ("extension", "extensions/*/native")]:
             name = f"{platform}/{kind}"
             seen = set()
@@ -113,13 +126,9 @@ def scan():
             if not seen:
                 raise ValueError(f"no XML witnesses for {name}")
             cases[name] = sorted(seen)
-            used = len(seen & properties.keys())
-            counts = {"properties": [used, len(index)],
-                      "with_edt_source": [len(seen & derived), len(derived)],
-                      "enum_values": [len(seen - flags) - used, len(inventory - flags) - len(index)],
-                      "boolean_candidates": [len(seen & flags), len(flags)]}
-            print(name, counts, flush=True)
-            report[name] = dict(edition=edition, **counts, unresolved_domains=unresolved,
+            totals = counts(seen, index, inventory, properties)
+            print(name, totals, flush=True)
+            report[name] = dict(edition=edition, **totals, unresolved_domains=unresolved,
                                 missing=sorted(inventory - seen))
     return {"model": digest.hexdigest(), "cases": cases}, report
 

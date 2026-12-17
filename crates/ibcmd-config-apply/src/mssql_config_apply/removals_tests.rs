@@ -761,3 +761,82 @@ fn subsystem_membership_change_preserves_unrelated_fields() {
         false
     ));
 }
+
+#[test]
+fn parent_marker_requires_its_group_payload_and_exact_inventory_delta() {
+    let name = format!("{OWNER}.4");
+    let payload = b"\xef\xbb\xbf{6,0,0,0,1,0}";
+    let active = [CFG, "root", "version", "versions", &name];
+    let after = [CFG, "root", "version", "versions"];
+    let check = |group: &str, body: &[u8], before: &[&str], staged: &[&str]| {
+        let map = |names: &[&str]| {
+            let SqlValue::Binary(bytes) = versions(names) else {
+                unreachable!()
+            };
+            parse_versions(&bytes).unwrap()
+        };
+        parent_marker_matches(&name, group, body, map(before), map(staged), None)
+    };
+    assert!(check(OWNER, payload, &active, &after));
+    assert!(!check(OTHER, payload, &active, &after));
+    assert!(!check(OWNER, b"\xef\xbb\xbf{6,0,1,0,1,0}", &active, &after));
+    assert!(!check(OWNER, payload, &active, &active));
+    assert!(!check(OWNER, payload, &after, &after));
+    assert!(!check(OWNER, payload, &active, &after[1..]));
+    assert!(!check(
+        OWNER,
+        payload,
+        &active,
+        &[CFG, CFG, "root", "version", "versions"]
+    ));
+}
+
+#[test]
+fn parent_marker_allows_only_the_checked_catalog_and_service_generations() {
+    let name = format!("{OWNER}.4");
+    let payload = b"\xef\xbb\xbf{6,0,0,0,1,0}";
+    let map = |names: &[&str]| {
+        let SqlValue::Binary(bytes) = versions(names) else {
+            unreachable!()
+        };
+        parse_versions(&bytes).unwrap()
+    };
+    let active = map(&[CFG, OTHER, "root", "version", "versions", &name]);
+    let mut next = map(&[CFG, OTHER, "root", "version", "versions"]);
+    for (key, version) in &mut next.entries {
+        if key != CFG {
+            *version = Uuid::nil();
+        }
+    }
+    let check = |catalog| {
+        parent_marker_matches(&name, OWNER, payload, active.clone(), next.clone(), catalog)
+    };
+    assert!(check(Some(OTHER)));
+    assert!(!check(None));
+    assert!(!check(Some(CFG)));
+    assert!(parent_marker_owner(&format!("{OWNER}.0")).is_none());
+    assert!(parent_marker_owner("not-an-owner.4").is_none());
+}
+
+#[test]
+fn parent_marker_refuses_mixed_or_dynamic_removals_before_reading_bodies() {
+    let client = Canned::default();
+    let marker = format!("{OWNER}.4");
+    let other = format!("{OTHER}.4");
+    for (names, overlay_rows) in [
+        (vec![marker.clone(), other.clone()], HashSet::new()),
+        (
+            vec![marker],
+            HashSet::from(["DynamicallyUpdated".to_owned()]),
+        ),
+    ] {
+        let input = RemovalInput {
+            client: &client,
+            database: "testdb",
+            names: &names,
+            overlay_rows: &overlay_rows,
+            staged: &[],
+        };
+        assert!(isolated_parent_marker(&input, &[]).unwrap().is_none());
+    }
+}

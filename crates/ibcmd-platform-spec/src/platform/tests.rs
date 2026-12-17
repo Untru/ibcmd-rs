@@ -55,6 +55,20 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
             true,
             &[("palette-colors", palette)][..],
         ),
+        (
+            "8.5.4",
+            InfobaseConfigSourceVersion::V2_22,
+            FormLayout::V8_5_1,
+            false,
+            &[("palette-colors", palette)][..],
+        ),
+        (
+            "8.5.4.2072",
+            InfobaseConfigSourceVersion::V2_22,
+            FormLayout::V8_5_1,
+            true,
+            &[("palette-colors", palette)][..],
+        ),
     ] {
         let spec = parse(name).unwrap();
         assert_eq!(spec.display(), name);
@@ -160,9 +174,9 @@ fn unknown_and_unsupported_versions_are_refused_by_name() {
         "{build}"
     );
 
-    let release = message("8.5.4");
+    let release = message("8.5.5");
     assert!(
-        release.contains("unknown platform release 8.5.4"),
+        release.contains("unknown platform release 8.5.5"),
         "{release}"
     );
 

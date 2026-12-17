@@ -88,12 +88,22 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
     generated_types: &BTreeMap<String, String>,
     policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
+    extract_for_source_layout(bytes, object_refs, generated_types, policy, false)
+}
+
+pub(super) fn extract_for_source_layout(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    generated_types: &BTreeMap<String, String>,
+    policy: MoxelChartSeriesAutomaticName,
+    explicit_absolute_scale: bool,
+) -> Result<String, MxlDiagnostic> {
     let body = ibcmd_compiler::compiler::bodies::mxl::decode_compatible_mxl(bytes)
         .map_err(|error| binary_container_diagnostic(error.to_string()))?;
     // An 8.5 spreadsheet spells its colour and font tuples one revision later.
     let text =
         super::form::layout_8_5_1::rewrite_primitives_8_5_1_in_place(body.native_body_text());
-    extract_moxel_body_xml_with_policy(
+    extract_moxel_body_xml_with_layout(
         &text,
         object_refs,
         generated_types,
@@ -101,6 +111,7 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
         ibcmd_1c_vocab::standard_picture_name,
         None,
         policy.into(),
+        explicit_absolute_scale,
     )
 }
 

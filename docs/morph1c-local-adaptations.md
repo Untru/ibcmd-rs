@@ -1,5 +1,24 @@
 # Maintained morph1c adaptations
 
+## Reversible linkByType payloads (#1162)
+
+The user explicitly requested completing #1162 on 2026-12-16. The adaptation
+is based on `f282e5d1f`, with the same pinned upstream snapshot
+`962eedddd14493a914bae11f11667951de0f23a7` referenced by the issue.
+Its sole vendor source path is `crates/formats-xml/src/link_by_type.rs`.
+Only that path's `LOCAL-FILES.json` hash is refreshed.
+
+The reader checks that packing and splitting reproduce the original path
+and link item before accepting a string value. Ambiguous source paths are
+rejected with the complete original path. The writer rejects noncanonical
+payloads that would otherwise change on a read/write cycle. The existing
+canonical representation, including nonzero link items, is retained.
+
+Regression tests in `crates/ibcmd-edt/tests/link_by_type.rs` exercise both
+metadata projections, writes without source extensions, valid link items
+0 and 2, required Designer link items, and whole-tree conversion refusal.
+This scope adds no permission for other vendor changes.
+
 This document records the exact local patch scope approved by the maintainer for [PR #522](https://github.com/Untru/ibcmd-rs/pull/522). It is a historical approval record, not permission for future vendor changes.
 
 ## Approved scope
@@ -198,3 +217,23 @@ Nested predefined folders with explicit empty types are a separate control.
 That sample already converted on the previous build. No predefined codec or
 Designer section layout was changed. See `tools/coverage/report-reproduction.md`
 and `crates/ibcmd-edt/tests/edt_sparse_preflight_fixes.rs` for reproduction.
+
+## Business process attribute choices, nested CCT predefined folders, and TextDocField borderColor (#1198, #1200, #1218)
+
+Approved scope for #1198, #1200, and #1218 on 2026-12-16, extending the pinned
+upstream snapshot. The patch updates the six files below under
+`crates/ibcmd-edt/vendor/morph1c/crates/`, with updated hashes recorded in
+`LOCAL-FILES.json`. The upstream revision and licence are unchanged.
+
+- `core/src/spec/metadata/business_process_attribute.rs` and
+  `formats/{edt,designer}/src/metadata/business_process.rs` wire the existing
+  typed `ChoiceParameters` codec for top-level `BusinessProcess.Attribute`,
+  mirroring the row-attribute mapping from #1112.
+- `formats-xml/src/predefined_cct.rs` accepts omitted `<type>` on folder nodes
+  (`<isFolder>true</isFolder>`) at both root `<items>` and nested `<content>`
+  levels while keeping `<type>` required on leaf items; Designer emission
+  continues to write `<Type/>`.
+- `core/src/spec/forms/controls/form_field/specs.rs` and
+  `formats-xml/src/form/tables/field/document_picture.rs` expose `borderColor`
+  (`BorderColor`) on `TextDocFieldExtInfo` using the shared `F_EXT_BORDER_COLOR`
+  slot already present in the Designer pooled and native order tables.

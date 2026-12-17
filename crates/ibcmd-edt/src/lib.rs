@@ -18,6 +18,7 @@ mod borrowed_languages;
 mod borrowed_list_paths;
 mod borrowed_nested_forms;
 mod borrowed_predefined;
+mod borrowed_templates;
 mod borrowed_type;
 mod bounded;
 mod codec;

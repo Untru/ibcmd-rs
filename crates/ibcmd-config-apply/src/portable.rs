@@ -314,7 +314,7 @@ fn plan_first_with(
     merge_services(&mut output.files, &bootstrap.files, now)?;
     // Preserve the exact original schema bytes when there is no schema change.
     // Parsed semantics alone must not normalize unrelated physical preimages.
-    if !bootstrap.created_tables.is_empty() {
+    if !bootstrap.created_tables.is_empty() || bootstrap.schema.generation().is_some() {
         output.published_schema = bootstrap.schema.to_text();
     }
     let main = output
@@ -324,8 +324,8 @@ fn plan_first_with(
         .expect("validated snapshot has a main schema");
     main.status = storage::STATUS_IDLE;
     main.current_schema = output.published_schema.clone();
-    main.new_generation_created = storage::EMPTY_GENERATION.to_vec();
-    main.new_generation_dropped = storage::EMPTY_GENERATION.to_vec();
+    // The source is already verified idle. Preserve both native empty
+    // markers, whose framing differs between schema generations.
     let state = output.validate()?;
     ensure!(
         state.staged.is_none(),

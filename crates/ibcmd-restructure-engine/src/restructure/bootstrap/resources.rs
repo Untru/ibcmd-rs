@@ -19,6 +19,7 @@ use ibcmd_metadata_model::metadata_model::{
     bodies_rows::body_row_suffix,
     brace::{NIL_UUID, parse_row_strict},
     common::{CommonPicture, Header, Template, validate_registry_identity},
+    descriptor_for_dialect,
     export::{ExportContext, decode_object, write_document},
     xml::MetadataXml,
 };
@@ -78,7 +79,7 @@ pub(super) fn decode(
         COMMON_PICTURE_KIND => {
             let picture = CommonPicture::from_xml(&object)?;
             ensure!(
-                picture.to_brace() == tree,
+                descriptor_for_dialect(picture.to_brace(), &context.version) == tree,
                 "common picture has an unrepresented descriptor field"
             );
             (picture.header, Body::Picture)
@@ -86,7 +87,7 @@ pub(super) fn decode(
         COMMON_TEMPLATE_KIND => {
             let template = Template::from_xml(&object)?;
             ensure!(
-                template.to_common_brace() == tree,
+                descriptor_for_dialect(template.to_common_brace(), &context.version) == tree,
                 "common template has an unrepresented descriptor field"
             );
             let body = if mxl::SpreadsheetTemplate::matches_native_code(template.template_type) {

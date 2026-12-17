@@ -268,7 +268,7 @@ fn connect(request: &ApplyRequest) -> Result<(SqlExec, ConfigApplyOptions)> {
         db_user: common.db_user.as_deref(),
         db_pwd: common.db_pwd.as_deref(),
         db_pwd_env: &db_pwd_env,
-        need: PlatformNeed::Given,
+        need: PlatformNeed::Publish,
     })?;
     ensure_mssql(&config.dbms)?;
     let profile = native_profile(common, &config.db_server, &config.db_name)?;

@@ -48,6 +48,7 @@ mod external_package;
 mod file_apply;
 mod file_export;
 mod first_profile;
+pub(crate) use first_profile::configured_file_platform;
 mod generation_id;
 pub mod help;
 mod import_out;
@@ -692,6 +693,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     {
         return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
     }
+    let cli_platform = request.common.platform;
     if request.apply {
         if let Err(error) = create_apply::bind_sql_target(&mut request.common) {
             return CREATE.fail_with(&format!("{error:#}"), report.as_deref());
@@ -702,7 +704,16 @@ fn run_create(mut request: CreateRequest) -> i32 {
             Err(error) => return CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
         }
     }
-    let args = create_args(&request);
+    let mut args = create_args(&request);
+    // Keep the bound build for apply. File import resolves configured targets
+    // itself, so a JSON build must not masquerade as a CLI override of its XML.
+    if request.apply
+        && args.db_path.is_some()
+        && args.import_dir.is_some()
+        && args.source_version.is_none()
+    {
+        args.platform = cli_platform;
+    }
     match crate::infobase_create::create_infobase(&args) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
@@ -1035,6 +1046,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
             }),
         );
     }
+    if request.common.db_path.is_none()
+        && let Err(error) =
+            crate::mssql::check_sql_selection_dialects(&request.base_dir, &selection)
+    {
+        return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref());
+    }
     let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
         Ok(value) => IMPORT_FILES.succeed(report.as_deref(), &value),
@@ -1057,6 +1074,8 @@ const LOAD: Operation = Operation {
 pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
     let common = &request.common;
     InfobaseConfigLoadArgs {
+        platform: common.platform,
+        source_version: common.source_version,
         settings: common.settings.clone(),
         native_config: common.native_config.clone(),
         db_path: common.db_path.clone(),

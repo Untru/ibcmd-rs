@@ -568,8 +568,8 @@ pub struct CfExportArgs {
     /// Explicit payload representation; payload bytes are never guessed.
     #[arg(long, value_enum, default_value_t = CfCompression::RawDeflate)]
     pub compression: CfCompression,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
+    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
+    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
     #[arg(
         long,
         value_name = "VERSION",
@@ -616,8 +616,8 @@ pub struct CfOverlayArgs {
     /// Explicit representation of every present top-level CF payload.
     #[arg(long, value_enum, default_value_t = CfCompression::RawDeflate)]
     pub compression: CfCompression,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
+    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
+    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
     #[arg(
         long,
         value_name = "VERSION",
@@ -690,14 +690,45 @@ pub struct CfLoadArgs {
     pub source_version: InfobaseConfigSourceVersion,
 }
 
+#[derive(Debug, Args, Default, PartialEq, Eq)]
+pub struct BootstrapSourceLimits {
+    /// Ordinary configuration XML only. Total input bytes (default 1 GiB, maximum 32 GiB).
+    #[arg(long, value_name = "BYTES")]
+    pub source_total_bytes: Option<usize>,
+    /// Maximum bytes per source file (default 32 MiB, maximum 256 MiB).
+    #[arg(long, value_name = "BYTES")]
+    pub source_file_bytes: Option<usize>,
+    /// Maximum source files (default 65536, maximum 524288).
+    #[arg(long, value_name = "COUNT")]
+    pub source_files: Option<usize>,
+    /// Maximum source directories including the root (default 65536, maximum 524288).
+    #[arg(long, value_name = "COUNT")]
+    pub source_directories: Option<usize>,
+}
+
+impl BootstrapSourceLimits {
+    pub fn reader_limits(&self) -> ibcmd_xml::source_tree::ReaderLimits {
+        let defaults = ibcmd_xml::source_tree::ReaderLimits::default();
+        ibcmd_xml::source_tree::ReaderLimits {
+            files: self.source_files.unwrap_or(defaults.files),
+            directories: self.source_directories.unwrap_or(defaults.directories),
+            asset_bytes: self.source_file_bytes.unwrap_or(defaults.asset_bytes),
+            total_bytes: self.source_total_bytes.unwrap_or(defaults.total_bytes),
+            ..defaults
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct CfBootstrapArgs {
+    #[command(flatten)]
+    pub source_limits: BootstrapSourceLimits,
     /// Complete hierarchical XML source directory.
     pub source_dir: PathBuf,
     /// New .cf, .cfe, .epf or .erf destination. Existing files are never overwritten.
     pub output: PathBuf,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
+    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
+    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
     #[arg(
         long,
         value_name = "VERSION",
@@ -724,15 +755,17 @@ pub struct CfBootstrapArgs {
     pub source_cfe: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
-    /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.
+    /// the base-free CF target. XML 2.22 defaults to the matching platform.
+    /// Other ordinary CF builds default to 8.3.27.1989.
     #[arg(long, default_value = "", hide_default_value = true)]
     pub target_profile: String,
     /// Optional directory with additive experimental JSON profiles.
     #[arg(long)]
     pub profile_dir: Option<PathBuf>,
-    /// Independent physical CF container revision.
-    #[arg(long, value_enum, default_value_t = CfRevision::Format16)]
-    pub revision: CfRevision,
+    /// Ordinary CF container revision. Defaults to format15 for XML 2.22
+    /// and format16 for earlier dialects.
+    #[arg(long, value_enum)]
+    pub revision: Option<CfRevision>,
     /// Native CF storage-version header word.
     #[arg(long, default_value_t = 5)]
     pub storage_version: u32,
@@ -968,6 +1001,8 @@ pub struct InfobaseConfigSaveArgs {
 /// `infobase config load <file.cf>` (#353): the drop-in's arguments.
 #[derive(Debug, Clone)]
 pub struct InfobaseConfigLoadArgs {
+    pub platform: Option<crate::platform::PlatformSpec>,
+    pub source_version: Option<InfobaseConfigSourceVersion>,
     pub settings: Option<PathBuf>,
     pub native_config: Option<PathBuf>,
     /// `--db-path`: a file infobase in place of a DBMS connection.
@@ -6420,7 +6455,7 @@ mod tests {
         assert_eq!(args.source_version, InfobaseConfigSourceVersion::V2_21);
         assert_eq!(args.target_profile, "platform-next");
         assert_eq!(args.profile_dir, Some(PathBuf::from("profiles-local")));
-        assert_eq!(args.revision, CfRevision::Format15);
+        assert_eq!(args.revision, Some(CfRevision::Format15));
         assert_eq!(args.storage_version, 7);
         assert_eq!(args.page_size, Some(1024));
         assert_eq!(args.reserved, 3);

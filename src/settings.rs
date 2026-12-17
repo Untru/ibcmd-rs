@@ -778,8 +778,8 @@ fn platform_folder(executable: &Path) -> Option<String> {
 }
 
 /// The platform of the XML format a source tree's `Configuration.xml`
-/// declares: 2.20 -> 8.3.27, 2.21 -> 8.5.1.
-fn source_tree_platform(source_root: &Path) -> Result<Option<Sourced<PlatformSpec>>> {
+/// declares: 2.20 -> 8.3.27, 2.21 -> 8.5.1, 2.22 -> 8.5.4.
+pub(crate) fn source_tree_platform(source_root: &Path) -> Result<Option<Sourced<PlatformSpec>>> {
     let path = source_root.join("Configuration.xml");
     let Some(version) = crate::metadata_model::export::tree_version(source_root) else {
         return Ok(None);
@@ -787,6 +787,7 @@ fn source_tree_platform(source_root: &Path) -> Result<Option<Sourced<PlatformSpe
     let xml = match version.as_str() {
         "2.20" => InfobaseConfigSourceVersion::V2_20,
         "2.21" => InfobaseConfigSourceVersion::V2_21,
+        "2.22" => InfobaseConfigSourceVersion::V2_22,
         other => bail!(
             "{} declares XML {other}, which no platform ibcmd-rs knows reads or writes",
             path.display()

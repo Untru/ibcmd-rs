@@ -44,7 +44,7 @@ use crate::restructure::caches::xdto_types::{RefNames, attribute_property};
 use crate::restructure::catalog::{AttributeFacts, type_entries};
 use crate::restructure::create;
 use crate::restructure::entry::{RefTables, pattern_types};
-use crate::restructure::extensions::{ChangedObject, ExtensionInputs};
+use crate::restructure::extensions::{AdoptionImage, ChangedObject, ExtensionInputs};
 use crate::restructure::names::{DbNames, deflate, inflate, next_number, version_row};
 use crate::restructure::object::{ObjectFacts, ObjectKind};
 use crate::restructure::registry::{self, ObjectAdditions};
@@ -355,6 +355,8 @@ pub struct CacheUpdate {
 /// The whole plan.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    /// Registry rowversion to hold across an adopted catalog rebuild.
+    pub(crate) adopted_version: Option<[u8; 8]>,
     /// The rebuilt objects, in the order the platform handles them.
     pub objects: Vec<ObjectPlan>,
     /// The new `DBSchema` / `CurrentSchema` text (BOM included).
@@ -1032,6 +1034,66 @@ struct Prepared {
     number: u64,
 }
 
+/// The native twin covers a first section on a simple catalog. Keep the general
+/// adoption check intact for removals, mixed changes and other object kinds.
+fn isolated_catalog_section(
+    inputs: &ExtensionInputs,
+    old: &ObjectFacts,
+    new: &ObjectFacts,
+    refusal: &crate::restructure::extensions::Refusal,
+) -> Option<[u8; 8]> {
+    use crate::restructure::extensions::Refusal;
+    let Refusal::Adopted {
+        adoptions,
+        extension_tables,
+        ..
+    } = refusal
+    else {
+        return None;
+    };
+    let [adoption] = adoptions.as_slice() else {
+        return None;
+    };
+    let (ObjectFacts::Catalog(old), ObjectFacts::Catalog(new)) = (old, new) else {
+        return None;
+    };
+    let [section] = new.sections.as_slice() else {
+        return None;
+    };
+    let [field] = section.attributes.as_slice() else {
+        return None;
+    };
+    let mut unchanged = new.clone();
+    unchanged.sections.clear();
+    let version = adoption.local_version?;
+    (inputs.adoptions_read
+        && inputs.schema_busy.is_none()
+        && inputs.isolated_extension
+        && inputs.registered == 1
+        && inputs.tables.is_empty()
+        && extension_tables.is_empty()
+        && adoption.image == AdoptionImage::Active
+        && adoption.object.name == old.name
+        && adoption
+            .object
+            .extends
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&old.uuid))
+        && !adoption.object.uuid.eq_ignore_ascii_case(&old.uuid)
+        && old == &unchanged
+        && old.attributes.is_empty()
+        && !old.hierarchical
+        && old.owners == 0
+        && old.data_history == 0
+        && section.usage == Some(0)
+        && section.line_number_length == 5
+        && field.indexing == Some(0)
+        && type_entries(&field.pattern_node).is_ok_and(
+            |types| matches!(types.as_slice(), [ty] if matches!(crate::restructure::schema::sql_type(ty), Ok(SqlType::NVarChar(10)))),
+        ))
+    .then_some(version)
+}
+
 /// The stored side: schema and names, and the counters the objects share.
 struct Stored<'a> {
     schema: &'a DbSchema,
@@ -1125,7 +1187,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             number,
         });
     }
-    // An object an extension adopts is the platform's to change (S1-I).
+    // Keep the extension guard in front of allocation, including for mixed plans.
     let tables: Vec<String> = prepared
         .iter()
         .map(|item| format!("{}{}", item.new.kind().table_kind(), item.number))
@@ -1140,7 +1202,19 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             table,
         })
         .collect();
-    crate::restructure::extensions::check(&inputs.extensions, &changed)?;
+    let adopted_version = match crate::restructure::extensions::check(&inputs.extensions, &changed)
+    {
+        Ok(()) => None,
+        Err(refusal) => {
+            let ([], [item]) = (created.as_slice(), prepared.as_slice()) else {
+                return Err(refusal.into());
+            };
+            Some(
+                isolated_catalog_section(&inputs.extensions, &item.old, &item.new, &refusal)
+                    .ok_or(refusal)?,
+            )
+        }
+    };
     // The platform walks the kinds in the configuration's order and the objects of a kind in the order
     // the configuration's descriptor lists them (traced: the types case; not by table number, not by name).
     if prepared.len() > 1 {
@@ -1384,6 +1458,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         caches.push(versions_update(inputs, &names)?);
     }
     Ok(Plan {
+        adopted_version,
         objects,
         new_schema: new_schema.to_text(),
         new_names_text,
@@ -2966,5 +3041,132 @@ impl Plan {
             })
             .collect::<Vec<_>>()
             .join("; ")
+    }
+}
+
+#[cfg(test)]
+mod adopted_section_tests {
+    use super::*;
+    use crate::restructure::extensions::{Adoption, check};
+    use crate::restructure::tests_sections::tree;
+    use ibcmd_restructure::descriptor::AdoptedObject;
+
+    fn local(old: &ObjectFacts, borrowed: &str) -> ExtensionInputs {
+        ExtensionInputs {
+            registered: 1,
+            isolated_extension: true,
+            adoptions_read: true,
+            adoptions: vec![Adoption {
+                extension: "Local".into(),
+                image: AdoptionImage::Active,
+                local_version: Some([1; 8]),
+                object: AdoptedObject {
+                    row: borrowed.to_owned(),
+                    uuid: borrowed.to_owned(),
+                    name: old.name().into(),
+                    extends: Some(old.uuid().into()),
+                },
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn creating_another_catalog_does_not_bypass_the_adoption_guard() {
+        use crate::restructure::catalog::{ATTRIBUTES, record_positions};
+        use crate::restructure::tests_plan::{CATALOG, VERSION, inputs, options};
+        use crate::restructure::tests_sections::{
+            SECTIONS, attributes_of, collection, fresh, recount, rename, stage,
+        };
+
+        let mut stored = tree();
+        let record = stored.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        let tag = record[0].as_atom().unwrap().parse().unwrap();
+        let (positions, _) = record_positions("Catalog", tag).unwrap();
+        record[positions["Hierarchical"]] = Brace::num(0);
+        let mut section = fresh(&collection(&mut stored, SECTIONS)[2], 1, true);
+        let fields = attributes_of(&mut section);
+        fields.truncate(3);
+        recount(fields);
+        for class in [ATTRIBUTES, SECTIONS] {
+            let entries = collection(&mut stored, class);
+            entries.truncate(2);
+            recount(entries);
+        }
+        let old = ObjectFacts::parse(&stored).unwrap();
+        let mut changed = stored.clone();
+        let sections = collection(&mut changed, SECTIONS);
+        sections.push(section);
+        recount(sections);
+        let mut mixed = inputs(&stage(&stored), &stage(&changed));
+        mixed.extensions = local(&old, VERSION);
+        let mut other = stored.clone();
+        rename(&mut other, old.name(), "AnotherCatalog");
+        let text = String::from_utf8(ibcmd_restructure::brace::serialize_row(&other)).unwrap();
+        let other_id = old.uuid().replace(&CATALOG[..8], "fa112233");
+        let other = parse_row(text.replace(CATALOG, &other_id).as_bytes()).unwrap();
+        mixed.staged.new_files.insert(other_id.clone());
+        mixed.staged.new_descriptors.insert(other_id, stage(&other));
+        assert_eq!(create::find_created(&mixed.staged).unwrap().len(), 1);
+        let error = plan(&mixed, &options()).expect_err("mixed plan");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::restructure::extensions::Refusal>(),
+                Some(crate::restructure::extensions::Refusal::Adopted { .. })
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn only_a_verified_first_section_can_cross_the_adoption_guard() {
+        let ObjectFacts::Catalog(mut catalog) = ObjectFacts::parse(&tree()).unwrap() else {
+            unreachable!()
+        };
+        let mut section = catalog.sections.remove(0);
+        catalog.sections.clear();
+        catalog.attributes.clear();
+        catalog.hierarchical = false;
+        catalog.owners = 0;
+        catalog.data_history = 0;
+        section.attributes.truncate(1);
+        section.usage = Some(0);
+        section.line_number_length = 5;
+        let field = &mut section.attributes[0];
+        field.indexing = Some(0);
+        field.pattern_node = parse_row(br#"{"Pattern",{"S",10,1}}"#).unwrap();
+        let old = ObjectFacts::Catalog(catalog.clone());
+        catalog.sections.push(section.clone());
+        let new = ObjectFacts::Catalog(catalog.clone());
+        let changed = ChangedObject {
+            kind: "catalog",
+            name: old.name(),
+            uuid: old.uuid(),
+            table: "Reference20",
+        };
+        let inputs = local(&old, &section.uuid);
+        let permits = |inputs: &ExtensionInputs, new: &ObjectFacts| {
+            let refusal = check(inputs, std::slice::from_ref(&changed)).unwrap_err();
+            isolated_catalog_section(inputs, &old, new, &refusal).is_some()
+        };
+        assert!(permits(&inputs, &new));
+        let reject = |edit: fn(&mut ExtensionInputs)| {
+            let mut other = inputs.clone();
+            edit(&mut other);
+            assert!(!permits(&other, &new));
+        };
+        reject(|i| i.isolated_extension = false);
+        reject(|i| i.adoptions_read = false);
+        reject(|i| i.adoptions[0].local_version = None);
+        reject(|i| i.adoptions[0].image = AdoptionImage::Staged);
+        reject(|i| i.adoptions[0].object.extends = None);
+        reject(|i| i.adoptions[0].object.extends = Some(i.adoptions[0].object.uuid.clone()));
+        reject(|i| i.adoptions.push(i.adoptions[0].clone()));
+        reject(|i| {
+            i.tables.insert("Reference20".into());
+        });
+        assert!(!permits(&inputs, &old));
+        catalog.sections.push(section);
+        assert!(!permits(&inputs, &ObjectFacts::Catalog(catalog)));
     }
 }

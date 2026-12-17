@@ -695,10 +695,7 @@ pub(super) fn append_option(
     configuration: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
 ) {
-    let version = match profile {
-        BootstrapProfile::Platform83 => "8.3.27.2214",
-        BootstrapProfile::Platform85 => "8.5.1.1529",
-    };
+    let version = crate::combined_fixture_build(profile);
     let relative = "FunctionalOptions/CovNetworkOption.xml";
     let path = fixtures
         .join("../1c-fixtures/coverage")

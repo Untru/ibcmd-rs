@@ -119,7 +119,8 @@ impl V76InterfaceCompatibility {
     /// The 8.5 interface lexeme was added in XML 2.21. Common Taxi modes
     /// retain the existing earlier-edition vocabulary.
     pub fn supports_xml_dialect(self, dialect: &str) -> bool {
-        matches!(self, Self::Taxi | Self::TaxiEnableVersion8_2) || dialect == "2.21"
+        matches!(self, Self::Taxi | Self::TaxiEnableVersion8_2)
+            || matches!(dialect, "2.21" | "2.22")
     }
 
     pub fn stored_codes(self) -> (u8, u8) {
