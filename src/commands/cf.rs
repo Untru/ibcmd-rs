@@ -1599,6 +1599,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to export external object: {source:#}"),
         )
     })?;
+    let is_external = external.is_some();
     let export = match external {
         Some(report) => report,
         None => crate::extension::export_packed_cf_archive_with_base(
@@ -1619,7 +1620,17 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
 
     let mut export = export;
-    if args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0) {
+    let missing_root = !is_external
+        && !export.storage.entries.iter().any(|entry| {
+            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
+                && entry
+                    .outputs
+                    .iter()
+                    .any(|output| output == "Configuration.xml")
+        });
+    if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
+        || missing_root
+    {
         // Full update exports are still isolated here: neither the original
         // tree nor its index has changed. Keep every per-entry reason in the
         // report even when the rejected temporary export is removed.
@@ -1628,7 +1639,34 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         }
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
-        if export.storage.opaque > 0 {
+        if missing_root {
+            let reason = export
+                .storage
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.disposition != ibcmd_cf::export::StorageExportDisposition::Supported
+                        && (entry
+                            .outputs
+                            .iter()
+                            .any(|output| output == "Configuration.xml")
+                            || entry.message.is_some())
+                })
+                .and_then(|entry| {
+                    entry
+                        .message
+                        .as_deref()
+                        .map(|msg| format!(" ({}: {msg})", entry.logical_name))
+                })
+                .unwrap_or_default();
+            errors.push(diagnostic(
+                "missing_root_descriptor",
+                format!(
+                    "CF export did not produce Configuration.xml{reason}; see export.storage.entries for names and reasons"
+                ),
+            ));
+        }
+        if args.fail_on_opaque && export.storage.opaque > 0 {
             errors.push(diagnostic(
                 "opaque_export_refused",
                 format!(

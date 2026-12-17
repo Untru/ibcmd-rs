@@ -905,6 +905,16 @@ fn edt_root_command_interface_reports_byte_shape_without_publishing() {
         ));
         assert_eq!(fs::read(back.join(path)).unwrap(), body.as_bytes());
     }
+    // Pure LF in root CommandInterface.cmi is accepted (#1257) and produces identical Designer XML.
+    {
+        let lf_cmi = cmi.replace("\r\n", "\n");
+        fs::write(input.join(path), &lf_cmi).unwrap();
+        let xml_lf = temp.0.join("xml_lf");
+        success(run_profiles(&input, &xml_lf, "edt", "xml", profiles, &[]));
+        let from_crlf = fs::read(temp.0.join("xml0/Ext/CommandInterface.xml")).unwrap();
+        let from_lf = fs::read(xml_lf.join("Ext/CommandInterface.xml")).unwrap();
+        assert_eq!(from_lf, from_crlf);
+    }
     let visibility = cmi.find("  <commandsVisibility>").unwrap();
     let order = cmi.find("  <commandsOrder>").unwrap();
     let end = cmi.find("</cmi:CommandInterface>").unwrap();
@@ -915,11 +925,9 @@ fn edt_root_command_interface_reports_byte_shape_without_publishing() {
         &cmi[end..],
     ]
     .concat();
+    let mixed_eol = cmi.replacen("\r\n", "\n", 1);
     for (body, detail) in [
-        (
-            cmi.replace("\r\n", "\n"),
-            "byte offset 38 (input 0x0A, EDT writer 0x0D)",
-        ),
+        (mixed_eol, "byte offset 38 (input 0x0A, EDT writer 0x0D)"),
         (
             format!("\u{feff}{cmi}"),
             "byte offset 0 (input 0xEF, EDT writer 0x3C)",
@@ -960,4 +968,53 @@ fn edt_root_command_interface_reports_byte_shape_without_publishing() {
         assert!(!target.exists());
         assert_eq!(fs::read(input.join(path)).unwrap(), body.as_bytes());
     }
+}
+
+#[test]
+fn edt_pure_lf_root_cmi_and_mobile_content_convert_cleanly() {
+    let temp = Temp::new("root-lf-sidecars");
+    let input = temp.0.join("edt");
+    catalog_project(&input, "8.3.27");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/ibcmd-edt/tests/fixtures/repro-sparse-cases");
+    let cmi_lf = fs::read_to_string(fixtures.join("root-command-interface-lf.cmi"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let scc_lf = fs::read_to_string(fixtures.join("mobile-application-content-lf.scc"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(!cmi_lf.contains('\r') && cmi_lf.contains('\n'));
+    assert!(!scc_lf.contains('\r') && scc_lf.contains('\n'));
+
+    fs::write(
+        input.join("src/Configuration/CommandInterface.cmi"),
+        &cmi_lf,
+    )
+    .unwrap();
+    fs::write(
+        input.join("src/Configuration/MobileApplicationContent.scc"),
+        &scc_lf,
+    )
+    .unwrap();
+
+    let profiles = ("edt-2025.2-xml-2.20", "xml-2.20");
+    let xml = temp.0.join("xml");
+    success(run_profiles(&input, &xml, "edt", "xml", profiles, &[]));
+
+    let cmi_xml = fs::read_to_string(xml.join("Ext/CommandInterface.xml")).unwrap();
+    assert!(cmi_xml.contains("Catalog.CovTemplate.StandardCommand.OpenList"));
+    let scc_bin = fs::read_to_string(xml.join("Ext/StandaloneConfigurationContent.bin")).unwrap();
+    assert!(scc_bin.contains("<Metadata>Catalog.CovTemplate</Metadata>"));
+
+    // Mixed EOL in MobileApplicationContent.scc must still fail closed.
+    let scc_mixed = scc_lf.replacen('\n', "\r\n", 1);
+    fs::write(
+        input.join("src/Configuration/MobileApplicationContent.scc"),
+        &scc_mixed,
+    )
+    .unwrap();
+    let rejected = temp.0.join("rejected-scc");
+    let result = run_profiles(&input, &rejected, "edt", "xml", profiles, &[]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(!rejected.exists());
 }
