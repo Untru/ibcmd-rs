@@ -132,11 +132,14 @@ fn paths(xml: &[u8]) -> Option<Vec<PathText<'_>>> {
                     b"DataPath" => b"DataPath",
                     _ => b"",
                 };
-                if name == b"UseAlways" {
+                // An attributed field anchors the order of its neighbours.
+                // Keep its XML intact and compare each side separately.
+                if name == b"UseAlways" || (node.name().as_ref() == b"Field" && name != b"Field") {
                     group += 1;
                 }
                 stack.push(name);
             }
+            Event::Empty(node) if node.name().as_ref() == b"Field" => group += 1,
             Event::End(_) => {
                 stack.pop()?;
             }
@@ -284,6 +287,10 @@ mod tests {
     fn projections_do_not_authorize_unrelated_reordering_or_moving_text_across_attributes() {
         let data = "<DataPath>Объект.Field</DataPath>";
         for (old, new) in [
+            (
+                r#"<Field>A</Field><Field id="1">B</Field><Field>Список.Field</Field>"#,
+                r#"<Field>~Список.Field</Field><Field id="1">B</Field><Field>A</Field>"#,
+            ),
             (
                 "<Field>A</Field><Field>B</Field>",
                 "<Field>B</Field><Field>A</Field>",

@@ -22,7 +22,7 @@ pub(super) fn retain(
     sql: &SqlExec,
     proof: std::sync::Arc<crate::mssql::stage_guard::Bindings>,
 ) -> Result<Option<Vec<String>>> {
-    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
     if !stage.preparation_failures.is_empty()
         || !stage.stubs.failures.is_empty()
         || stage.objects.iter().any(|o| {
@@ -54,7 +54,7 @@ pub(super) fn retain(
     let Some(versions) = active.get("versions") else {
         return Ok(None);
     };
-    parse_versions_plain(&inflate_complete_row(versions)?)?.validate_exact_inventory(&names)?;
+
     for row in &stage.service {
         if row.file_name != "versions"
             && inflate_complete_row(&active[&row.file_name])? != inflate_complete_row(&row.blob)?
@@ -103,11 +103,7 @@ pub(super) fn retain(
     }
     // A no-op keeps even the header generation. An edit gives the
     // changed descriptors and the platform service entries fresh UUIDs.
-    let updated = if changes.is_empty() {
-        None
-    } else {
-        Some(crate::module_blob::patch_versions_blob_bytes(versions, &changes, true)?.blob)
-    };
+    let updated = active_versions(versions, &names, &changes)?;
     for o in &mut stage.objects {
         for failure in o.failures.drain(..) {
             let name = failure.file_name.context("missing form body name")?;
@@ -144,6 +140,51 @@ pub(super) fn retain(
     Ok(Some(changed))
 }
 
+fn active_versions(
+    blob: &[u8],
+    names: &BTreeSet<String>,
+    changes: &[String],
+) -> Result<Option<Vec<u8>>> {
+    use ibcmd_restructure::configuration_service::{
+        inflate_complete_row, parse_native_database_versions_plain,
+    };
+    // Native Config may count only a prefix. Bind the entire map, including
+    // the tail, to the physical inventory before borrowing any generation.
+    let map = parse_native_database_versions_plain(&inflate_complete_row(blob)?)?;
+    map.validate_initial_inventory(names)?;
+    if changes.is_empty() {
+        return Ok(None);
+    }
+
+    // The validator folds names and rejects collisions. The byte patcher
+    // needs the original spelling, including optional embedded service keys.
+    let stored = crate::mssql::override_stage::versions_names(blob)?
+        .into_iter()
+        .map(|name| (name.to_lowercase(), name))
+        .collect::<BTreeMap<_, _>>();
+    anyhow::ensure!(
+        stored.keys().eq(map.entries.keys()),
+        "versions spellings do not match the validated map"
+    );
+    let mut keys = changes
+        .iter()
+        .map(|name| {
+            stored
+                .get(&name.to_lowercase())
+                .cloned()
+                .context("missing changed generation")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    keys.extend(
+        ["root", "version", "versions"]
+            .into_iter()
+            .filter_map(|name| stored.get(name).cloned()),
+    );
+    Ok(Some(
+        crate::module_blob::patch_versions_blob_bytes(blob, &keys, false)?.blob,
+    ))
+}
+
 // DataSize is repeated on each part and describes the complete body.
 // Compare physical lengths independently, as SQL pads binary comparisons.
 pub(super) fn guard_sql(changed: &[String], stage: &str) -> String {
@@ -173,6 +214,59 @@ pub(super) fn guard_sql(changed: &[String], stage: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const ID: &str = "a965b982-1ce6-4bad-83f4-70347cb12f4f";
+    fn inventory() -> BTreeSet<String> {
+        ["root", "version", "versions", "owner", "body"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+    #[test]
+    fn native_counted_prefix_still_binds_every_non_service_pair() -> Result<()> {
+        let blob = deflate_raw(format!(r#"{{1,1,"",{ID},"owner",{ID},"body",{ID}}}"#).as_bytes())?;
+        let mut names = inventory();
+        assert!(active_versions(&blob, &names, &[])?.is_none());
+        let patched = active_versions(&blob, &names, &["owner".into()])?.unwrap();
+        let text = String::from_utf8(inflate_raw(&patched)?)?;
+        assert!(text.starts_with(r#"{1,1,"","#));
+        assert!(text.ends_with(&format!(r#""body",{ID}}}"#)));
+        assert!(!text.contains(&format!(r#""owner",{ID}"#)));
+        names.remove("body");
+        assert!(active_versions(&blob, &names, &[]).is_err());
+        let mut extra = inventory();
+        extra.insert("absent".into());
+        assert!(active_versions(&blob, &extra, &[]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn native_generation_updates_keep_key_spelling_and_order() -> Result<()> {
+        let text = format!(
+            r#"{{1,6,"",{ID},"Root",{ID},"version",{ID},"Versions",{ID},"owner",{ID},"body",{ID}}}"#
+        );
+        let blob = deflate_raw(text.as_bytes())?;
+        let patched = active_versions(&blob, &inventory(), &["owner".into()])?.unwrap();
+        let plain = String::from_utf8(inflate_raw(&patched)?)?;
+        assert_eq!(plain.matches(ID).count(), 1);
+        assert!(plain.ends_with(&format!(r#""body",{ID}}}"#)));
+        let keys = |s: &str| {
+            s.split('"')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&plain), keys(&text));
+        Ok(())
+    }
+
+    #[test]
+    fn native_generation_rejects_case_collisions() -> Result<()> {
+        let text = format!(r#"{{1,4,"",{ID},"Root",{ID},"root",{ID},"owner",{ID},"body",{ID}}}"#);
+        let blob = deflate_raw(text.as_bytes())?;
+        assert!(active_versions(&blob, &inventory(), &["owner".into()]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn retention_checks_whole_size_and_each_part_independently() {
         let sql = guard_sql(&["versions".to_owned()], "stage");

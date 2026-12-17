@@ -17,7 +17,9 @@ This run uses 12,179 files and independently populated stages.
 1. Restore the DT with native `infobase create --create-database --restore=<dt>`,
    export the configuration as Administrator and take a checked COPY_ONLY backup.
    Each restore starts with 9,825 physical Config rows (9,822 names) and empty ConfigSave.
-2. Run `scripts/restructure-lab/edit_cases_s2.py` against the reference export.
+2. Set `DDL_NATIVE_TREE` to the absolute path of the export from step 1.
+   Run `python scripts/restructure-lab/edit_cases_s2.py <out> <case>`
+   separately for b1 and c1, with a different output directory for each.
    Overlay each stage onto a separate full copy. In b1 six descriptors lose
    eleven attributes and gain two. In c1 five descriptors widen six strings.
 3. On separate native restores use `infobase config import files --partial`
@@ -161,3 +163,15 @@ Logical reads were sampled from the in-flight SQL staging request before
 completion. The native apply / export times were 8.0 / 31.8 s for b1 and
 14.0 / 19.7 s for c1. In both cases only ConfigDumpInfo.xml differs.
 The affected IDs are exactly the six and five edited descriptors respectively.
+
+## Review regressions
+
+The subsequent changes to native prefix counts, key spelling and attributed
+UseAlways fields were verified offline. The live SQL runs above used
+`26e06c155`. Comparing the revised versions updater to that revision on the
+six retained versions maps with each of the two edit sets gave 12/12 equal
+inflated outputs outside the intended fresh UUIDs. The sets of updated keys
+were unchanged. The revised path check restored 9/9 captured form pairs
+byte for byte. Synthetic tests cover a counted prefix with a trailing body,
+missing and extra inventory entries, a case collision and a projection
+crossing an attributed field. No additional SQL run followed these changes.
