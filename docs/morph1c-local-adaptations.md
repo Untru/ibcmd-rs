@@ -1,5 +1,24 @@
 # Maintained morph1c adaptations
 
+## Reversible linkByType payloads (#1162)
+
+The user explicitly requested completing #1162 on 2026-12-16. The adaptation
+is based on `f282e5d1f`, with the same pinned upstream snapshot
+`962eedddd14493a914bae11f11667951de0f23a7` referenced by the issue.
+Its sole vendor source path is `crates/formats-xml/src/link_by_type.rs`.
+Only that path's `LOCAL-FILES.json` hash is refreshed.
+
+The reader checks that packing and splitting reproduce the original path
+and link item before accepting a string value. Ambiguous source paths are
+rejected with the complete original path. The writer rejects noncanonical
+payloads that would otherwise change on a read/write cycle. The existing
+canonical representation, including nonzero link items, is retained.
+
+Regression tests in `crates/ibcmd-edt/tests/link_by_type.rs` exercise both
+metadata projections, writes without source extensions, valid link items
+0 and 2, required Designer link items, and whole-tree conversion refusal.
+This scope adds no permission for other vendor changes.
+
 This document records the exact local patch scope approved by the maintainer for [PR #522](https://github.com/Untru/ibcmd-rs/pull/522). It is a historical approval record, not permission for future vendor changes.
 
 ## Approved scope
