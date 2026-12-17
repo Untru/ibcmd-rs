@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PREDECESSOR;
 
-use super::properties::{Meaning, meaning};
+use super::properties::{Meaning, allows_uncontrolled, meaning};
 use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
@@ -241,12 +241,10 @@ impl Projector<'_> {
             })?;
             if *state == STATE_NOT_CONTROLLED {
                 // MdExtensionObjectWriter.isCheckedOrExtended excludes None for
-                // controlled properties. It neither overrides the base value
+                // controlled properties (and for an adopted Template whose
+                // body is not overridden). It neither overrides the base value
                 // nor contributes an xr:PropertyState to this object.
-                if !matches!(
-                    meaning,
-                    Meaning::Property(_) | Meaning::PropertyWithState(_)
-                ) {
+                if !allows_uncontrolled(meaning) {
                     bail!(
                         "adopted {element} {}: unexpected uncontrolled property {guid}",
                         header.uuid
@@ -1133,5 +1131,178 @@ mod tests {
             .properties
             .push(("00000000-1111-2222-3333-444444444444".to_owned(), 2));
         assert!(project_object_xml(MODULE_XML, &context(header)).is_err());
+    }
+
+    #[test]
+    fn adopted_properties_and_uncontrolled_template_project_to_native_xml() {
+        use crate::mssql_dump::extension::properties::{Meaning, meaning};
+
+        // Verify all 12 empirically verified (Kind, GUID) mappings from c03.
+        for (kind, guid, expected) in [
+            (
+                "AccountingRegister",
+                "9f36fd70-4bf4-47f6-b235-935f73aab43f",
+                Meaning::Block("RecordSetModule"),
+            ),
+            (
+                "BusinessProcess",
+                "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
+                Meaning::Block("ObjectModule"),
+            ),
+            (
+                "BusinessProcess",
+                "d1b64a2c-8078-4982-8190-8f81aefda192",
+                Meaning::Block("ManagerModule"),
+            ),
+            (
+                "Catalog",
+                "97f5ad64-29e4-410f-8ead-ec0dd5c5e58d",
+                Meaning::Property("ExtendedListPresentation"),
+            ),
+            (
+                "ChartOfAccounts",
+                "37f2fa9d-b276-11d4-9435-004095e12fc7",
+                Meaning::Property("CodeLength"),
+            ),
+            (
+                "ChartOfAccounts",
+                "d1b64a2c-8078-4982-8190-8f81aefda192",
+                Meaning::Block("ManagerModule"),
+            ),
+            (
+                "ChartOfCharacteristicTypes",
+                "37f2fa9f-b276-11d4-9435-004095e12fc7",
+                Meaning::Property("DescriptionLength"),
+            ),
+            (
+                "Dimension",
+                "3ea6b350-4e3e-431e-a01b-42c34ee6d55c",
+                Meaning::Property("Balance"),
+            ),
+            (
+                "Report",
+                "3e8c558e-64b4-405d-8ad3-7faf63b866ba",
+                Meaning::Property("DefaultForm"),
+            ),
+            (
+                "Report",
+                "60b51f1c-0ba8-4004-bfe3-430bd20b68a8",
+                Meaning::Property("DefaultSettingsForm"),
+            ),
+            (
+                "Task",
+                "d1b64a2c-8078-4982-8190-8f81aefda192",
+                Meaning::Block("ManagerModule"),
+            ),
+            (
+                "Template",
+                "8eb4fad1-1fa6-403e-970f-2c12dbb43e23",
+                Meaning::Block("Template"),
+            ),
+        ] {
+            assert_eq!(meaning(kind, guid), Some(expected), "{kind} {guid}");
+        }
+
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+
+        // Uncontrolled Template block (state 0): emits <InternalInfo/> without PropertyState.
+        let tpl_xml = crlf(include_str!(
+            "../../../tests/fixtures/adopted-properties/template-uncontrolled.xml"
+        ));
+        let tpl_header = header(
+            "40000000-0000-4000-8000-000000000001",
+            &[("8eb4fad1-1fa6-403e-970f-2c12dbb43e23", 0), EXTENDED_OBJECT],
+        );
+        let tpl_out = project_object_xml(&tpl_xml, &context(tpl_header)).unwrap();
+        assert!(tpl_out.contains("<InternalInfo/>"), "{tpl_out}");
+        assert!(!tpl_out.contains("<xr:PropertyState>"), "{tpl_out}");
+        assert!(
+            tpl_out.contains("<TemplateType>DataCompositionSchema</TemplateType>"),
+            "{tpl_out}"
+        );
+
+        // Non-template block with state 0 must still fail closed.
+        let mut bad_module = module_header();
+        bad_module
+            .properties
+            .push(("d5963243-262e-4398-b4d7-fb16d06484f6".to_owned(), 0));
+        assert!(project_object_xml(MODULE_XML, &context(bad_module)).is_err());
+
+        // Report DefaultForm / DefaultSettingsForm / DefaultVariantForm project without PropertyState.
+        let rep_xml = crlf(include_str!(
+            "../../../tests/fixtures/adopted-properties/report-forms.xml"
+        ));
+        let rep_header = header(
+            "40000000-0000-4000-8000-000000000002",
+            &[
+                EXTENDED_OBJECT,
+                ("3e8c558e-64b4-405d-8ad3-7faf63b866ba", 3),
+                ("60b51f1c-0ba8-4004-bfe3-430bd20b68a8", 3),
+                ("1021f579-255c-47c6-a880-01bfd163449e", 3),
+            ],
+        );
+        let rep_out = project_object_xml(&rep_xml, &context(rep_header)).unwrap();
+        assert!(
+            rep_out.contains("<DefaultForm>Report.SampleReport.Form.MainForm</DefaultForm>"),
+            "{rep_out}"
+        );
+        assert!(
+            rep_out.contains(
+                "<DefaultSettingsForm>Report.SampleReport.Form.SettingsForm</DefaultSettingsForm>"
+            ),
+            "{rep_out}"
+        );
+        assert!(
+            rep_out.contains(
+                "<DefaultVariantForm>Report.SampleReport.Form.VariantForm</DefaultVariantForm>"
+            ),
+            "{rep_out}"
+        );
+        assert!(!rep_out.contains("<xr:PropertyState>"), "{rep_out}");
+
+        // Catalog ExtendedListPresentation & ExtendedObjectPresentation.
+        let cat_xml = crlf(include_str!(
+            "../../../tests/fixtures/adopted-properties/catalog-extended-presentations.xml"
+        ));
+        let cat_header = header(
+            "40000000-0000-4000-8000-000000000003",
+            &[
+                EXTENDED_OBJECT,
+                ("3613fe2b-442b-4723-a0dd-4bad030dcfa5", 3),
+                ("97f5ad64-29e4-410f-8ead-ec0dd5c5e58d", 3),
+            ],
+        );
+        let cat_out = project_object_xml(&cat_xml, &context(cat_header)).unwrap();
+        assert!(
+            cat_out.contains("<ExtendedObjectPresentation>"),
+            "{cat_out}"
+        );
+        assert!(cat_out.contains("<ExtendedListPresentation>"), "{cat_out}");
+        assert!(!cat_out.contains("<ObjectPresentation/>"), "{cat_out}");
+
+        // AccountingRegister RecordSetModule + Dimension Balance.
+        let reg_xml = crlf(include_str!(
+            "../../../tests/fixtures/adopted-properties/accounting-register-balance-dimension.xml"
+        ));
+        let reg_ctx = ExtensionContext::new([
+            header(
+                "40000000-0000-4000-8000-000000000004",
+                &[EXTENDED_OBJECT, ("9f36fd70-4bf4-47f6-b235-935f73aab43f", 3)],
+            ),
+            header(
+                "40000000-0000-4000-8000-000000000041",
+                &[
+                    EXTENDED_OBJECT,
+                    ("3ea6b350-4e3e-431e-a01b-42c34ee6d55c", 2),
+                    ("b1053250-abe6-11d4-9434-004095e12fc7", 2),
+                ],
+            ),
+        ]);
+        let reg_out = project_object_xml(&reg_xml, &reg_ctx).unwrap();
+        assert!(
+            reg_out.contains("<xr:Property>RecordSetModule</xr:Property>"),
+            "{reg_out}"
+        );
+        assert!(reg_out.contains("<Balance>true</Balance>"), "{reg_out}");
     }
 }

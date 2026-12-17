@@ -41,6 +41,11 @@ container with unchanged info and genuinely changed UTF-8 text. The opaque root
 may re-stamp only its measured final sixteen bytes. The configuration has no
 pending history, markers, deletion list or aliases, and its three touched
 registrations must retain the measured NULL-message/existing-file-list shape.
+For an existing CommonModule there is also a [measured case without exchange plans](../../openspec/changes/allow-initial-85-module-without-exchange-plans/evidence.md).
+It requires a byte-identical descriptor and an explicitly empty ExchangePlan
+collection. Both planning and publication require sysadmin with VIEW ANY
+DEFINITION and no objects named `_ConfigChngR`, `_ConfigChngR_ExtProps` or
+starting with `_Node` in the target database. A partial schema fails closed.
 All row, history, registration and stage guards run before publication.
 
 The subsequent [CommonForm native/own evidence](evidence/platform85/initial-common-form-2026-10-01.md)

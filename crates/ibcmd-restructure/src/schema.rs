@@ -126,7 +126,9 @@ impl DbSchema {
         let mut schema = Self::parse(text)?;
         let mut expanded = false;
         for table in &mut schema.tables {
-            expanded |= normalize_stored_indexes(table)?;
+            let changed = normalize_stored_indexes(table)?;
+            validate_stored_indexes(TableView::new(table)?, changed)?;
+            expanded |= changed;
         }
         if expanded {
             let companion = serialized_schema.context("short indexes require DBSchema")?;
@@ -297,12 +299,18 @@ fn normalize_stored_indexes(table: &mut Brace) -> Result<bool> {
     for subtable in subtables.iter_mut().skip(1) {
         expanded |= normalize_stored_indexes(subtable)?;
     }
-    let table = TableView::new(table)?;
+    Ok(expanded)
+}
+
+// Validate after expansion, while a section still has its owner's context.
+fn validate_stored_indexes(table: TableView<'_>, expanded: bool) -> Result<()> {
     if expanded {
         table.indexes()?;
-        table.subtables()?;
     }
-    Ok(expanded)
+    for child in table.subtables()? {
+        validate_stored_indexes(child, expanded)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -565,6 +573,8 @@ pub use information_register::{InformationRegisterRelations, information_registe
 #[derive(Clone, Copy, Debug)]
 pub struct TableView<'a> {
     items: &'a [Brace],
+    shared_with_sections: bool,
+    has_owner: bool,
 }
 
 impl<'a> TableView<'a> {
@@ -583,10 +593,51 @@ impl<'a> TableView<'a> {
     }
 
     pub fn new(node: &'a Brace) -> Result<Self> {
-        let view = Self {
+        Self::with_parent(node, None)
+    }
+
+    fn with_parent(node: &'a Brace, parent: Option<Self>) -> Result<Self> {
+        let mut view = Self {
             items: Self::checked_core(node)?,
+            shared_with_sections: false,
+            has_owner: false,
         };
-        view.additional_index_names()?;
+        if let Some(parent) = parent {
+            view.has_owner = view.is_subtable()
+                && parent.kind() == "N"
+                && !parent.name().is_empty()
+                && view.owner_name() == parent.name();
+            if parent.shared_with_sections {
+                // The owner validates the complete group below.
+                return Ok(view);
+            }
+        }
+        let (names, declared) = view.index_manifest()?;
+        if declared != names.len() {
+            // 8.3.27 mirrors a section's property on the owner and its siblings.
+            // Exactly one section must contain the actual deferred declaration.
+            ensure!(
+                view.kind() == "N"
+                    && view.owner_name().is_empty()
+                    && names.len() == 1
+                    && declared == 0,
+                "new-generation property lacks all its declarations"
+            );
+            view.shared_with_sections = true;
+            let mut count = 0;
+            for child in view.subtables()? {
+                let (mirrored, local) = child.index_manifest()?;
+                ensure!(
+                    child.has_owner && mirrored == names,
+                    "inconsistent new-generation property on a tabular section"
+                );
+                count += local;
+            }
+            ensure!(
+                count == 1,
+                "shared new-generation index must be declared once"
+            );
+        }
         Ok(view)
     }
 
@@ -645,7 +696,10 @@ impl<'a> TableView<'a> {
         if unsigned(count, "a sub-table count")? != tables.len() as u64 {
             bail!("table {} counts its sub-tables wrong", self.name());
         }
-        tables.iter().map(TableView::new).collect()
+        tables
+            .iter()
+            .map(|node| Self::with_parent(node, Some(*self)))
+            .collect()
     }
 
     pub fn indexes(&self) -> Result<Vec<IndexEntry>> {
@@ -668,6 +722,12 @@ impl<'a> TableView<'a> {
     /// Native new-generation indexes are logical schema declarations rather
     /// than the ordinary immediate ordinal SQL/File index list.
     pub fn additional_index_names(&self) -> Result<Vec<&'a str>> {
+        let (mut names, declared) = self.index_manifest()?;
+        names.truncate(declared);
+        Ok(names)
+    }
+
+    fn index_manifest(&self) -> Result<(Vec<&'a str>, usize)> {
         use ibcmd_schema::metadata_child_storage_facts::{
             ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
         };
@@ -777,9 +837,12 @@ impl<'a> TableView<'a> {
                             let field = field
                                 .as_str()
                                 .context("deferred index field name missing")?;
+                            // A tabular section includes its owner's ID implicitly.
+                            let owner_id = !required && field == "ID" && self.has_owner;
                             ensure!(
                                 seen.insert(field)
-                                    && available.iter().any(|slot| slot.name == field),
+                                    && (owner_id
+                                        || available.iter().any(|slot| slot.name == field)),
                                 "deferred index field absent or duplicated: {field}"
                             );
                         }
@@ -788,11 +851,7 @@ impl<'a> TableView<'a> {
                 _ => bail!("unclassified new-generation index flags"),
             }
         }
-        ensure!(
-            ordinal == names.len(),
-            "new-generation property lacks all its declarations"
-        );
-        Ok(names)
+        Ok((names, ordinal))
     }
 
     /// The fields named by the table's data-separator list (element 9).
@@ -2330,6 +2389,68 @@ fn signed(node: &Brace, what: &str) -> Result<i64> {
 #[cfg(test)]
 mod apply_schema_tests {
     use super::*;
+
+    #[test]
+    fn deferred_subtable_index_can_include_the_implicit_owner_id() {
+        let native = r#"{0,{1,{"Document7","N",7,"",{1,{"ID",0,{1,{"R",0,0,"Document7",2}},"",0}},{1,{"VT9","I",0,"Document7",{1,{"Fld8",0,{1,{"N",5,0,"",0}},"",0}},{0},{2,{"ByFieldFld8",0,{2,"Fld8","ID"},0,0,0,{0},0,0},{"Additional1",0,{1,"Fld8"},0,0,0,{1,"ID"},1,1}},1,"S",{0},{0},"",0,1,"NewGen.AdditionalIndexes","Additional1"}},{0},1,"R",{0},{0},"",0,0}}}"#;
+        let schema = DbSchema::for_apply(native.as_bytes(), None).unwrap();
+        let owner = TableView::new(&schema.tables()[0]).unwrap();
+        let sub = owner.subtables().unwrap().remove(0);
+        assert_eq!(sub.additional_index_names().unwrap(), ["Additional1"]);
+        let indexes = declared_indexes_lossless(&sub, Some(&owner)).unwrap();
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].columns, ["_Fld8", "_Document7_IDRRef"]);
+        let child = schema.tables()[0].as_list().unwrap()[5].as_list().unwrap()[1].clone();
+        let orphan = DbSchema::from_tables(vec![child]);
+        assert!(DbSchema::for_apply(&orphan.to_text(), None).is_err());
+        for invalid in [
+            native.replace(r#""I",0,"Document7""#, r#""I",0,"Document8""#),
+            native.replace(r#"{1,"ID"}"#, r#"{1,"Missing"}"#),
+            native.replace(r#"{1,"ID"}"#, r#"{2,"ID","ID"}"#),
+            native.replace(r#"{1,"ID"}"#, r#"{1,"Fld8"}"#),
+            native.replace(r#""I",0,"Document7""#, r#""I",0,"""#),
+            native.replace(r#""I",0,"Document7""#, r#""N",0,"Document7""#),
+        ] {
+            assert!(DbSchema::for_apply(invalid.as_bytes(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn mirrored_subtable_index_needs_exactly_one_local_declaration() {
+        let declared = r#"{"VT9","I",0,"Document7",{1,{"Fld8",0,{1,{"N",5,0,"",0}},"",0}},{0},{1,{"Additional1",0,{1,"Fld8"},0,0,0,{1,"ID"},1,1}},1,"S",{0},{0},"",0,1,"NewGen.AdditionalIndexes","Additional1"}"#;
+        let sibling = r#"{"VT10","I",0,"Document7",{0},{0},{0},1,"S",{0},{0},"",0,1,"NewGen.AdditionalIndexes","Additional1"}"#;
+        let build =
+            |a: &str, b: &str| {
+                let source = [
+                r#"{0,{1,{"Document7","N",7,"",{1,{"ID",0,{1,{"R",0,0,"Document7",2}},"",0}},{2,"#,
+                a, ",", b,
+                r#"},{0},1,"R",{0},{0},"",0,1,"NewGen.AdditionalIndexes","Additional1"}}}"#,
+            ].concat();
+                DbSchema::for_apply(source.as_bytes(), None)
+            };
+        let schema = build(declared, sibling).unwrap();
+        let owner = schema.view(0).unwrap();
+        let children = owner.subtables().unwrap();
+        assert!(owner.additional_index_names().unwrap().is_empty());
+        assert_eq!(
+            children[0].additional_index_names().unwrap(),
+            ["Additional1"]
+        );
+        assert!(children[1].additional_index_names().unwrap().is_empty());
+        assert!(
+            declared_indexes_lossless(&children[0], Some(&owner))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            DbSchema::for_apply(&schema.to_text(), None).unwrap(),
+            schema
+        );
+        assert!(build(sibling, &sibling.replace("VT10", "VT11")).is_err());
+        assert!(build(declared, &declared.replace("VT9", "VT11")).is_err());
+        assert!(build(declared, &sibling.replace("Document7", "Document8")).is_err());
+        assert!(build(declared, &sibling.replace("Additional1", "Additional2")).is_err());
+    }
 
     #[test]
     fn converts_restored_main_and_nested_index_entries_to_the_apply_format() {

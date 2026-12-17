@@ -293,8 +293,8 @@ and are `structure` until someone does.
 |---|---|
 | `Catalog` | `UseStandardCommands`, `Autonumbering`, `CheckUnique`, `InputByString`, `PredefinedDataUpdate`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
 | `Document` | `UseStandardCommands`, `Autonumbering`, `PostInPrivilegedMode`, `UnpostInPrivilegedMode`, `RealTimePosting`, `RegisterRecordsDeletion`, `RegisterRecordsWritingOnPost`, `SequenceFilling`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
-| `Constant` | `UseStandardCommands`, `ExtendedEdit`, `FillChecking`, `MarkNegatives`, `MultiLine`, `PasswordMode`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
-| `InformationRegister` | `UseStandardCommands`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
+| `Constant` | `ToolTip`, `UseStandardCommands`, `ExtendedEdit`, `FillChecking`, `MarkNegatives`, `MultiLine`, `PasswordMode`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
+| `InformationRegister` | `RecordPresentation`, `ExtendedRecordPresentation`, `UseStandardCommands`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
 | `Enum`, `AccumulationRegister`, `AccountingRegister`, `CalculationRegister`, `ChartOfAccounts`, `ChartOfCharacteristicTypes`, `ChartOfCalculationTypes`, `ExchangePlan`, `BusinessProcess`, `Task` | `UseStandardCommands` |
 | `Configuration` | `Version`, `Vendor`, `UpdateCatalogAddress`, `Copyright`, `BriefInformation`, `DetailedInformation`, `VendorInformationAddress`, `ConfigurationInformationAddress` |
 | `DocumentJournal` | none (the probe of its `UseStandardCommands` made the platform rebuild a registration table) |
@@ -304,10 +304,10 @@ and are `structure` until someone does.
 
 * **Attributes, dimensions, resources, columns, accounting flags, addressing attributes, parameters**: adding,
   dropping or moving one is `structure`; a property is harmless when it is one of `Name` (a rename: the column is
-  named by a number), `Synonym`, `Comment`, `ToolTip`, `FillChecking`, `QuickChoice`, `ChoiceHistoryOnInput`,
+  named by a number), `Synonym`, `Comment`, `ToolTip`, `Format`, `EditFormat`, `FillChecking`, `QuickChoice`, `ChoiceHistoryOnInput`,
   `CreateOnInput`, `MultiLine`, `PasswordMode`, `ExtendedEdit`, `MarkNegatives`, `FillFromFillingValue`,
   `FullTextSearch`, `ChoiceFoldersAndItems`, `DenyIncompleteValues`. Anything else (`Type`, `Indexing`, `Use`,
-  `DataHistory`, `Master`, `MainFilter`, `Format`, `Length`, ...) is `structure`.
+  `DataHistory`, `Master`, `MainFilter`, `Length`, ...) is `structure`.
 * **Standard attributes** (`Code`, `Description`, `Parent`, ...): the same list of properties.
 * **Tabular sections**: adding, dropping or moving one is `structure`; `Name`, `Synonym`, `Comment`, `ToolTip`,
   `FillChecking` and the same list of properties of its own attributes and standard attributes are harmless; adding

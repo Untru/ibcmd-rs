@@ -162,13 +162,20 @@ fn decode_node(el: &Element) -> Result<PropertyValue, String> {
             node[I_CODE] = PropertyValue::Str(code.text.clone());
         }
     }
-    // type (required): `<type>…</type>` (ОписаниеТипов; у папок — пустой `<type/>`).
-    let type_el = it
-        .next()
-        .filter(|c| c.local == "type" && c.prefix.is_empty())
-        .ok_or_else(|| format!("<{}> predefined node missing <type>", el.local))?;
-    type_el.claim();
-    node[I_TYPE] = type_codec::decode(TypeDialect::Edt, type_el)?;
+    // type: `<type>…</type>` (ОписаниеТипов; у папок может быть пустым `<type/>` или
+    // отсутствовать полностью — в обоих случаях канон хранит пустой TypeSpec, а Designer
+    // эмитит `<Type/>`). У листовых элементов `<type>` обязателен.
+    let is_folder = matches!(node[I_FOLDER], PropertyValue::Bool(true));
+    if it
+        .peek()
+        .is_some_and(|c| c.local == "type" && c.prefix.is_empty())
+    {
+        let type_el = it.next().unwrap();
+        type_el.claim();
+        node[I_TYPE] = type_codec::decode(TypeDialect::Edt, type_el)?;
+    } else if !is_folder {
+        return Err(format!("<{}> predefined node missing <type>", el.local));
+    }
     // [content…] recursive (только у папок в witnessed-корпусе; структурно — как Catalog).
     let mut children = Vec::new();
     for c in it {

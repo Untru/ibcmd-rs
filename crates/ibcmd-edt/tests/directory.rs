@@ -1414,6 +1414,24 @@ fn edt_extension_adoption_retains_populated_default_roles() {
 }
 
 #[test]
+fn explicit_unset_language_binding_matches_the_designer_oracle() {
+    let fixture = extension_adoption_fixture();
+    let source = read_xml_source(fixture.join("edt"), ReaderLimits::default()).unwrap();
+    let path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(fixture.join("edt").join(path)).unwrap();
+    let (before, english) = config.split_once("<name>English</name>").unwrap();
+    let english = english.replacen(
+        "<languageCode>Checked</languageCode>",
+        "<extendedConfigurationObject>None</extendedConfigurationObject><languageCode>Checked</languageCode>",
+        1,
+    );
+    let config = format!("{before}<name>English</name>{english}");
+    let project = replace_fixture_source(&source, path, config.as_bytes());
+    let expected = read_xml_source(fixture.join("designer"), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&edt_to_xml(&project, &options()).unwrap().tree, &expected);
+}
+
+#[test]
 fn edt_extension_adoption_matches_designer_fixture_in_both_routes() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");
@@ -1909,4 +1927,186 @@ fn qualified_or_namespace_rebound_eclipse_controls_are_not_consumed_by_local_nam
         let memory = read_xml_source(&path, ReaderLimits::default()).unwrap();
         assert!(edt_to_xml(&Project::from_tree(memory).unwrap(), &options()).is_err());
     }
+}
+
+#[test]
+fn edt_extension_adoption_handles_checked_cct_report_templates_and_chart_of_accounts() {
+    let root = include_str!("fixtures/extension-adoption/edt/src/Configuration/Configuration.mdo");
+    let (header, _) = root.split_once("<styleItems>").unwrap();
+    let configuration = header.replace("8.5.1", "8.3.27")
+        + concat!(
+            "<chartsOfCharacteristicTypes>ChartOfCharacteristicTypes.CheckedChart</chartsOfCharacteristicTypes>",
+            "<chartsOfAccounts>ChartOfAccounts.InheritedAccounts</chartsOfAccounts>",
+            "<reports>Report.TemplateReport</reports>",
+            "</mdclass:Configuration>",
+        );
+    let checked_chart = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/ChartsOfCharacteristicTypes/CheckedChart/CheckedChart.mdo"
+    );
+    let template_report = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/Reports/TemplateReport/TemplateReport.mdo"
+    );
+    let template_txt = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/Reports/TemplateReport/Templates/ExtendedTextTpl/Template.txt"
+    );
+    let inherited_accounts = include_str!(
+        "fixtures/extension-adoption/repro-adopted-cases/ChartsOfAccounts/InheritedAccounts/InheritedAccounts.mdo"
+    );
+
+    let files = [
+        (
+            ".project",
+            include_str!("fixtures/extension-adoption/edt/.project"),
+        ),
+        (
+            "DT-INF/PROJECT.PMF",
+            "Manifest-Version: 1.0\r\nRuntime-Version: 8.3.27\r\nBase-Project: ExtensionBase\r\n",
+        ),
+        (
+            "src/Configuration/Configuration.mdo",
+            configuration.as_str(),
+        ),
+        (
+            "src/ChartsOfCharacteristicTypes/CheckedChart/CheckedChart.mdo",
+            checked_chart,
+        ),
+        (
+            "src/Reports/TemplateReport/TemplateReport.mdo",
+            template_report,
+        ),
+        (
+            "src/Reports/TemplateReport/Templates/ExtendedTextTpl/Template.txt",
+            template_txt,
+        ),
+        (
+            "src/ChartsOfAccounts/InheritedAccounts/InheritedAccounts.mdo",
+            inherited_accounts,
+        ),
+    ];
+    let entries = files
+        .into_iter()
+        .map(|(path, text)| {
+            SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec())
+                .unwrap()
+        })
+        .collect();
+    let project = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let converted = edt_to_xml(&project, &chart_options()).unwrap();
+    let xml = |path: &str| {
+        std::str::from_utf8(
+            converted
+                .tree
+                .entries()
+                .iter()
+                .find(|entry| entry.path().as_str() == path)
+                .unwrap_or_else(|| panic!("missing output {path}"))
+                .bytes(),
+        )
+        .unwrap()
+        .to_owned()
+    };
+
+    // c10b (#1215): Adopted ChartOfCharacteristicTypes with checked code/description/predefined.
+    let cct = xml("ChartsOfCharacteristicTypes/CheckedChart.xml");
+    assert!(
+        cct.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{cct}"
+    );
+    assert!(
+        cct.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000201</ExtendedConfigurationObject>"),
+        "{cct}"
+    );
+    assert!(cct.contains("<CodeLength>9</CodeLength>"), "{cct}");
+    assert!(
+        cct.contains("<CodeAllowedLength>Variable</CodeAllowedLength>"),
+        "{cct}"
+    );
+    assert!(
+        cct.contains("<DescriptionLength>25</DescriptionLength>"),
+        "{cct}"
+    );
+    let cct_predef = xml("ChartsOfCharacteristicTypes/CheckedChart/Ext/Predefined.xml");
+    assert!(
+        cct_predef.contains("<ExtensionState>AdoptedCheck</ExtensionState>"),
+        "{cct_predef}"
+    );
+
+    // c10c (#1217): Adopted Report with extended and bare adopted Templates.
+    let rep = xml("Reports/TemplateReport.xml");
+    assert!(
+        rep.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{rep}"
+    );
+    assert!(
+        rep.contains("<Template>ExtendedTextTpl</Template>"),
+        "{rep}"
+    );
+    assert!(rep.contains("<Template>BareAdoptedTpl</Template>"), "{rep}");
+    let ext_tpl = xml("Reports/TemplateReport/Templates/ExtendedTextTpl.xml");
+    assert!(
+        ext_tpl.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        ext_tpl.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000203</ExtendedConfigurationObject>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        ext_tpl.contains("<xr:Property>Template</xr:Property>")
+            && ext_tpl.contains("<xr:State>Extended</xr:State>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        ext_tpl.contains("<TemplateType>TextDocument</TemplateType>"),
+        "{ext_tpl}"
+    );
+    assert!(
+        xml("Reports/TemplateReport/Templates/ExtendedTextTpl/Ext/Template.txt")
+            .contains("Sample extended text template body")
+    );
+    let bare_tpl = xml("Reports/TemplateReport/Templates/BareAdoptedTpl.xml");
+    assert!(
+        bare_tpl.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{bare_tpl}"
+    );
+    assert!(!bare_tpl.contains("<xr:PropertyState>"), "{bare_tpl}");
+
+    // c13 (#1216): Adopted ChartOfAccounts.
+    let coa = xml("ChartsOfAccounts/InheritedAccounts.xml");
+    assert!(
+        coa.contains("<ObjectBelonging>Adopted</ObjectBelonging>"),
+        "{coa}"
+    );
+    assert!(
+        coa.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000205</ExtendedConfigurationObject>"),
+        "{coa}"
+    );
+    assert!(
+        coa.contains("ChartOfAccountsExtDimensionTypesRow.InheritedAccounts"),
+        "{coa}"
+    );
+
+    // Negative check: Extended template without sidecar must fail closed.
+    let missing_sidecar = Project::from_tree(
+        SourceTree::new(
+            project
+                .tree()
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry.path().as_str()
+                        != "src/Reports/TemplateReport/Templates/ExtendedTextTpl/Template.txt"
+                })
+                .cloned()
+                .collect(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        edt_to_xml(&missing_sidecar, &chart_options())
+            .unwrap_err()
+            .to_string()
+            .contains("without a body sidecar")
+    );
 }

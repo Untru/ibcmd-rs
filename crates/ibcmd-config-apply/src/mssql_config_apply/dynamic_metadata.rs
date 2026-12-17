@@ -103,6 +103,7 @@ struct Owned {
 
 #[derive(Default)]
 pub(super) struct Owners {
+    pub(super) empty_exchange_plans: bool,
     pub(super) kinds: HashMap<String, &'static str>,
     owned: HashMap<String, Owned>,
     common_templates: HashMap<String, TemplateKind>,
@@ -443,13 +444,18 @@ pub(super) fn root_owners(row: &Brace) -> Result<Owners> {
         .iter()
         .copied()
         .collect();
+    use ibcmd_restructure_engine::restructure::caches::root::EXCHANGE_PLAN_KIND;
     let mut owners = Owners::default();
-    visit(
-        row,
-        &classes,
-        &mut std::collections::HashSet::new(),
-        &mut owners.kinds,
-    )?;
+    let mut groups = std::collections::HashSet::new();
+    visit(row, &classes, &mut groups, &mut owners.kinds)?;
+    // A missing collection cannot prove that the configuration has no plans.
+    owners.empty_exchange_plans = groups
+        .iter()
+        .any(|class| classes.get(class.as_str()).copied() == Some(EXCHANGE_PLAN_KIND))
+        && !owners
+            .kinds
+            .values()
+            .any(|kind| *kind == EXCHANGE_PLAN_KIND);
     Ok(owners)
 }
 
@@ -1208,6 +1214,29 @@ mod tests {
                 .bind_children(PARENT, "Catalog", &parent(groups))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn empty_exchange_plan_collection_must_be_explicit() {
+        let classes = crate::metadata_model::export::names::root_class_kinds();
+        let class = classes
+            .iter()
+            .find(|(_, kind)| *kind == "ExchangePlan")
+            .unwrap()
+            .0;
+        let empty = collection(class, "0", &[]);
+        assert!(root_owners(&empty).unwrap().empty_exchange_plans);
+        assert!(
+            !root_owners(&collection(class, "1", &[CHILD]))
+                .unwrap()
+                .empty_exchange_plans
+        );
+        assert!(
+            !root_owners(&collection(classes[0].0, "1", &[CHILD]))
+                .unwrap()
+                .empty_exchange_plans
+        );
+        assert!(root_owners(&crate::brace_list![empty.clone(), empty]).is_err());
     }
 
     #[test]
