@@ -75,8 +75,9 @@ pub struct InfobaseConfigImportReport {
     pub db_user: Option<String>,
     pub native_config: Option<PathBuf>,
     pub source_dir: PathBuf,
-    /// `base-free` (every row compiled from the tree: the target holds none
-    /// of its configuration) or `patch` (the target's own rows patched).
+    /// `base-free` stages the whole tree. On a verified live target this
+    /// may preserve the representation of proven unchanged content.
+    /// `patch` updates selected rows of an existing configuration.
     pub stage_mode: &'static str,
     /// Why that mode: asked for, or what the target's Config holds.
     pub stage_mode_reason: String,
@@ -913,12 +914,15 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     if let Some(report) = crate::file_infobase::import_selected_mssql_scalar(&config, args)? {
         return Ok(finish_report(report));
     }
-    let configuration_uuid =
-        if args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::Auto) {
-            Some(tree_configuration_uuid(&stage_args.source_root)?)
-        } else {
-            None
-        };
+    let configuration_uuid = if args.files.is_empty()
+        && matches!(
+            args.stage_mode,
+            InfobaseImportStageMode::Auto | InfobaseImportStageMode::BaseFree
+        ) {
+        Some(tree_configuration_uuid(&stage_args.source_root)?)
+    } else {
+        None
+    };
     let prepared = crate::mssql::prepare_source_import(
         &stage_args,
         args.trust_server_certificate || config.trust_server_certificate,

@@ -2247,6 +2247,23 @@ fn fetch_all_config_rows(
     Ok(rows)
 }
 
+/// Complete active bodies for verifying a live full-tree stage before publication.
+#[doc(hidden)]
+pub fn active_config_bodies(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
+    let _stored = dynamic_generation::StorageViewScope::begin(database);
+    let mut bodies = BTreeMap::new();
+    for row in fetch_all_config_rows(sql, database)? {
+        anyhow::ensure!(
+            bodies.insert(row.file_name, Arc::new(row.binary)).is_none(),
+            "duplicate active body"
+        );
+    }
+    Ok(bodies)
+}
+
 /// One row of the Config table whole (its parts assembled), or `None` when
 /// the table has no row of that name.
 #[doc(hidden)]
