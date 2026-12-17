@@ -5733,15 +5733,12 @@ fn dump_table_rows_streamed(
         let selected = chunk.iter().cloned().collect::<BTreeSet<_>>();
         let fetch_started = Instant::now();
         let fetch_cpu = process_cpu_ms();
-        let mut rows = fetch_binary_rows(sql, database, table, &selected, use_range_filter)
+        let rows = fetch_binary_rows(sql, database, table, &selected, use_range_filter)
             .with_context(|| {
                 let first = chunk.first().map(String::as_str).unwrap_or("<empty>");
                 let last = chunk.last().map(String::as_str).unwrap_or("<empty>");
                 format!("failed to fetch {table} rows batch {first}..{last}")
             })?;
-        // A SQL range can include a mixed-case marker assigned to another
-        // batch in Rust order, or the `versions` row read already.
-        rows.retain(|row| selected.contains(&row.file_name));
         let elapsed = elapsed_ms(fetch_started);
         timings.fetch_rows_ms += elapsed;
         cpu_add(timings, "fetch_rows", fetch_cpu);
