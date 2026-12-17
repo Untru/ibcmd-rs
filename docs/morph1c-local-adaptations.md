@@ -237,3 +237,16 @@ upstream snapshot. The patch updates the six files below under
   `formats-xml/src/form/tables/field/document_picture.rs` expose `borderColor`
   (`BorderColor`) on `TextDocFieldExtInfo` using the shared `F_EXT_BORDER_COLOR`
   slot already present in the Designer pooled and native order tables.
+
+## Pure-LF EDT sidecars for CommandInterface.cmi and MobileApplicationContent.scc (#1257)
+
+Approved scope for #1257 on 2026-12-17, extending the pinned upstream snapshot.
+The patch updates two files under `crates/ibcmd-edt/vendor/morph1c/crates/`,
+with refreshed hashes in `LOCAL-FILES.json`:
+
+- `pipeline/src/config_interface_read.rs` (`read_config_cmi`) and
+  `pipeline/src/standalone_content_read.rs` (`attach_standalone_content`) accept
+  pure-LF (`\n` with no `\r`) EDT sidecars checked out via `.gitattributes` by
+  re-applying pure-LF framing to the round-trip self-check bytes, matching the
+  existing `read_hpwa` pattern. Mixed CRLF/LF, BOM, and unmodelled markup remain
+  strictly rejected.

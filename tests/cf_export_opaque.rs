@@ -426,3 +426,42 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
     assert_eq!(again["update"]["mode"], "unchanged");
     assert!(again["export"].is_null());
 }
+
+#[test]
+fn export_without_fail_on_opaque_still_fails_when_configuration_xml_is_missing() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("opaque-root.cf");
+    let tree = temp.0.join("out");
+    let mut elements = canonical_configuration_entries("OfflineDemo");
+    elements.pop(); // drop the decodable Configuration root body
+    elements.push(packed(CONFIG, "{999,\"unrecognized-root-record\"}"));
+    let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
+    fs::write(&input, bytes).unwrap();
+
+    for extra in [&[][..], &["--index"][..]] {
+        let dir = if extra.is_empty() {
+            tree.clone()
+        } else {
+            temp.0.join("out-indexed")
+        };
+        let output = run(&input, &dir, "2.20", extra);
+        assert!(
+            !output.status.success(),
+            "missing Configuration.xml must never succeed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["code"] == "missing_root_descriptor"),
+            "{report}"
+        );
+        assert!(!dir.join("Configuration.xml").exists());
+        assert!(!dir.join(".ibcmd/index.tsv").exists());
+    }
+}

@@ -2628,7 +2628,7 @@
     },
     {
       "path": "crates/pipeline/src/config_interface_read.rs",
-      "sha256": "5cf42e09b01aa4e0dca258afc498fa86908cb3eee9a42eec1d33c35142bc3a24"
+      "sha256": "c8504c46add90c64422539bf06069ec51995fb777f0d9dd29da9504f3c1a98d0"
     },
     {
       "path": "crates/pipeline/src/convert.rs",
@@ -2760,7 +2760,7 @@
     },
     {
       "path": "crates/pipeline/src/standalone_content_read.rs",
-      "sha256": "6a04565678140f80f8b438a483b82ba742e8b2fdafb9d1b6c1fcf26873539ede"
+      "sha256": "9f15eddb3e4fbd73a5b97a2401c57f523f81b9776525c92abf7ac69207d3c765"
     },
     {
       "path": "crates/pipeline/src/style_read.rs",
