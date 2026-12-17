@@ -1,0 +1,531 @@
+{
+  "binary_sha256": "f13b6c6b10b3ebad6d7c3aa82ea19448d2a32c8fc03bc9d648ee44a4afc11af3",
+  "runs": [
+    {
+      "build": "8.3.27.2214",
+      "route": "xml",
+      "status": "blocked",
+      "step": "empty_list_after_refusal",
+      "commands": [
+        {
+          "step": "main",
+          "exit": 0
+        },
+        {
+          "step": "main_export",
+          "exit": 0
+        },
+        {
+          "step": "empty_list",
+          "exit": 0
+        },
+        {
+          "step": "truncated",
+          "exit": 4294967295,
+          "reason": "unclassified_refusal"
+        },
+        {
+          "step": "import",
+          "exit": 4294967295,
+          "reason": "missing_cluster"
+        },
+        {
+          "step": "empty_list_after_refusal",
+          "exit": 0
+        }
+      ],
+      "update": "not_run",
+      "repeat": "not_run",
+      "inputs": {
+        "extension_id": "e92fd4be-3b03-59b8-b7d8-e34337e1cd78",
+        "before": "1.2.0.7",
+        "after": "1.2.0.8",
+        "base_sha256": "553d462d978cea7e63b0d3a5a978e076e626e07a21d73b1cef44874519375379",
+        "before_sha256": "e703f6c1d5d2baab5028ad49b5d018e62c0af12afac63076c201e14ca1653fb8",
+        "after_sha256": "065b5fedf01a1e8814e3fd1420e6eac89422ace4c3c65a1b07b96a760070c781",
+        "cfe_sha256": "4145c515adacd5d60e5f0fa0d722c0080b4791e978775de5f16262bc8759baca"
+      },
+      "offline_files": {
+        "before": 55,
+        "after-input": 57
+      },
+      "database_removed": true,
+      "database_fingerprint": "A618B89E372BEA9C30DD62C0BBAF3A65F8129C160AD34B19F5D50B26C5D6CA9A",
+      "profile": "platform-8.3.27.2214",
+      "main_sha256": "bd8a859a12f2d084022dddc2b3747da4066991c962df457f22ca55f4727f3457",
+      "initial": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "after_truncated": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "server_tools": false,
+      "refusal": "missing_cluster",
+      "final": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "scratch_removed": true
+    },
+    {
+      "build": "8.3.27.2214",
+      "route": "cfe",
+      "status": "blocked",
+      "step": "empty_list_after_refusal",
+      "commands": [
+        {
+          "step": "main",
+          "exit": 0
+        },
+        {
+          "step": "main_export",
+          "exit": 0
+        },
+        {
+          "step": "empty_list",
+          "exit": 0
+        },
+        {
+          "step": "truncated",
+          "exit": 4294967295,
+          "reason": "unclassified_refusal"
+        },
+        {
+          "step": "load",
+          "exit": 4294967295,
+          "reason": "not_registered"
+        },
+        {
+          "step": "empty_list_after_refusal",
+          "exit": 0
+        }
+      ],
+      "update": "not_run",
+      "repeat": "not_run",
+      "inputs": {
+        "extension_id": "e92fd4be-3b03-59b8-b7d8-e34337e1cd78",
+        "before": "1.2.0.7",
+        "after": "1.2.0.8",
+        "base_sha256": "553d462d978cea7e63b0d3a5a978e076e626e07a21d73b1cef44874519375379",
+        "before_sha256": "e703f6c1d5d2baab5028ad49b5d018e62c0af12afac63076c201e14ca1653fb8",
+        "after_sha256": "065b5fedf01a1e8814e3fd1420e6eac89422ace4c3c65a1b07b96a760070c781",
+        "cfe_sha256": "4145c515adacd5d60e5f0fa0d722c0080b4791e978775de5f16262bc8759baca"
+      },
+      "offline_files": {
+        "before": 55,
+        "after-input": 57
+      },
+      "database_removed": true,
+      "database_fingerprint": "D5FEA38CA9249017618CAC17C921B4D53FCF68502C47A723BE2ECAECC7584EDF",
+      "profile": "platform-8.3.27.2214",
+      "main_sha256": "bd8a859a12f2d084022dddc2b3747da4066991c962df457f22ca55f4727f3457",
+      "initial": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "after_truncated": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "server_tools": false,
+      "refusal": "not_registered",
+      "final": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "scratch_removed": true
+    },
+    {
+      "build": "8.5.1.1150",
+      "route": "xml",
+      "status": "refused",
+      "step": "empty_list_after_refusal",
+      "commands": [
+        {
+          "step": "main",
+          "exit": 0
+        },
+        {
+          "step": "main_export",
+          "exit": 0
+        },
+        {
+          "step": "empty_list",
+          "exit": 0
+        },
+        {
+          "step": "truncated",
+          "exit": 4294967295,
+          "reason": "unclassified_refusal"
+        },
+        {
+          "step": "import",
+          "exit": 4294967295,
+          "reason": "extension_not_found"
+        },
+        {
+          "step": "empty_list_after_refusal",
+          "exit": 0
+        }
+      ],
+      "update": "not_run",
+      "repeat": "not_run",
+      "inputs": {
+        "extension_id": "e92fd4be-3b03-59b8-b7d8-e34337e1cd78",
+        "before": "1.2.0.7",
+        "after": "1.2.0.8",
+        "base_sha256": "c919ceb31bc4436f09b8f906892928f2178876cd410220e65df9a427d711e266",
+        "before_sha256": "acecd03107930e199d1579300e1e82cc08131002174dcb7547f10b40ddfac73e",
+        "after_sha256": "f7b4b7ea2471d074ea26af0377a4f668546205a4e45c64a2a3b4f47a841bca47",
+        "cfe_sha256": "388bce24621ed228985b7f49a00cee8aae2db7977b2ce1cf0640c0ca34b1e544"
+      },
+      "offline_files": {
+        "before": 55,
+        "after-input": 57
+      },
+      "database_removed": true,
+      "database_fingerprint": "D1AA5308943C5B1940F94A70E54BE4C23276279C8E1FB7026D9A897C57AC66A5",
+      "profile": "platform-8.5.1.1150",
+      "main_sha256": "6bac9ad4264e25c7ff0e5de2f22734a037c3e75f5bff2d224e9c746430db8267",
+      "initial": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "after_truncated": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "server_tools": true,
+      "registered": true,
+      "refusal": "extension_not_found",
+      "final": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "unregistered": true,
+      "scratch_removed": true
+    },
+    {
+      "build": "8.5.1.1150",
+      "route": "cfe",
+      "status": "refused",
+      "step": "empty_list_after_refusal",
+      "commands": [
+        {
+          "step": "main",
+          "exit": 0
+        },
+        {
+          "step": "main_export",
+          "exit": 0
+        },
+        {
+          "step": "empty_list",
+          "exit": 0
+        },
+        {
+          "step": "truncated",
+          "exit": 4294967295,
+          "reason": "unclassified_refusal"
+        },
+        {
+          "step": "load",
+          "exit": 4294967295,
+          "reason": "staging_profile_not_admitted"
+        },
+        {
+          "step": "empty_list_after_refusal",
+          "exit": 0
+        }
+      ],
+      "update": "not_run",
+      "repeat": "not_run",
+      "inputs": {
+        "extension_id": "e92fd4be-3b03-59b8-b7d8-e34337e1cd78",
+        "before": "1.2.0.7",
+        "after": "1.2.0.8",
+        "base_sha256": "c919ceb31bc4436f09b8f906892928f2178876cd410220e65df9a427d711e266",
+        "before_sha256": "acecd03107930e199d1579300e1e82cc08131002174dcb7547f10b40ddfac73e",
+        "after_sha256": "f7b4b7ea2471d074ea26af0377a4f668546205a4e45c64a2a3b4f47a841bca47",
+        "cfe_sha256": "388bce24621ed228985b7f49a00cee8aae2db7977b2ce1cf0640c0ca34b1e544"
+      },
+      "offline_files": {
+        "before": 55,
+        "after-input": 57
+      },
+      "database_removed": true,
+      "database_fingerprint": "A56A939E20CB817502627F4AEF328B5AB7F65A4AAA67311F5B625B04AD0EDF67",
+      "profile": "platform-8.5.1.1150",
+      "main_sha256": "6bac9ad4264e25c7ff0e5de2f22734a037c3e75f5bff2d224e9c746430db8267",
+      "initial": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "after_truncated": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "server_tools": true,
+      "registered": true,
+      "refusal": "staging_profile_not_admitted",
+      "final": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "unregistered": true,
+      "scratch_removed": true
+    },
+    {
+      "build": "8.5.1.1529",
+      "route": "xml",
+      "status": "refused",
+      "step": "empty_list_after_refusal",
+      "commands": [
+        {
+          "step": "main",
+          "exit": 0
+        },
+        {
+          "step": "main_export",
+          "exit": 0
+        },
+        {
+          "step": "empty_list",
+          "exit": 0
+        },
+        {
+          "step": "truncated",
+          "exit": 4294967295,
+          "reason": "unclassified_refusal"
+        },
+        {
+          "step": "import",
+          "exit": 4294967295,
+          "reason": "write_profile_not_admitted"
+        },
+        {
+          "step": "empty_list_after_refusal",
+          "exit": 0
+        }
+      ],
+      "update": "not_run",
+      "repeat": "not_run",
+      "inputs": {
+        "extension_id": "e92fd4be-3b03-59b8-b7d8-e34337e1cd78",
+        "before": "1.2.0.7",
+        "after": "1.2.0.8",
+        "base_sha256": "c919ceb31bc4436f09b8f906892928f2178876cd410220e65df9a427d711e266",
+        "before_sha256": "acecd03107930e199d1579300e1e82cc08131002174dcb7547f10b40ddfac73e",
+        "after_sha256": "f7b4b7ea2471d074ea26af0377a4f668546205a4e45c64a2a3b4f47a841bca47",
+        "cfe_sha256": "d7b151457d11b57bfc4acd1b72429cfb0fd67e8271683f9ae983871dd43487f1"
+      },
+      "offline_files": {
+        "before": 55,
+        "after-input": 57
+      },
+      "database_removed": true,
+      "database_fingerprint": "1B4C0EC10023F4E0377F44D2429C1003749F9C6B3601C2F08881271FC247C3D6",
+      "profile": "platform-8.5.1.1529",
+      "main_sha256": "6bac9ad4264e25c7ff0e5de2f22734a037c3e75f5bff2d224e9c746430db8267",
+      "initial": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "after_truncated": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "server_tools": true,
+      "registered": true,
+      "refusal": "write_profile_not_admitted",
+      "final": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "unregistered": true,
+      "scratch_removed": true
+    },
+    {
+      "build": "8.5.1.1529",
+      "route": "cfe",
+      "status": "refused",
+      "step": "empty_list_after_refusal",
+      "commands": [
+        {
+          "step": "main",
+          "exit": 0
+        },
+        {
+          "step": "main_export",
+          "exit": 0
+        },
+        {
+          "step": "empty_list",
+          "exit": 0
+        },
+        {
+          "step": "truncated",
+          "exit": 4294967295,
+          "reason": "unclassified_refusal"
+        },
+        {
+          "step": "load",
+          "exit": 4294967295,
+          "reason": "not_registered"
+        },
+        {
+          "step": "empty_list_after_refusal",
+          "exit": 0
+        }
+      ],
+      "update": "not_run",
+      "repeat": "not_run",
+      "inputs": {
+        "extension_id": "e92fd4be-3b03-59b8-b7d8-e34337e1cd78",
+        "before": "1.2.0.7",
+        "after": "1.2.0.8",
+        "base_sha256": "c919ceb31bc4436f09b8f906892928f2178876cd410220e65df9a427d711e266",
+        "before_sha256": "acecd03107930e199d1579300e1e82cc08131002174dcb7547f10b40ddfac73e",
+        "after_sha256": "f7b4b7ea2471d074ea26af0377a4f668546205a4e45c64a2a3b4f47a841bca47",
+        "cfe_sha256": "d7b151457d11b57bfc4acd1b72429cfb0fd67e8271683f9ae983871dd43487f1"
+      },
+      "offline_files": {
+        "before": 55,
+        "after-input": 57
+      },
+      "database_removed": true,
+      "database_fingerprint": "54F60AAC38EA9A0FC5642E6476DD0C21657020DAA4D867B6DA2303F149F55368",
+      "profile": "platform-8.5.1.1529",
+      "main_sha256": "6bac9ad4264e25c7ff0e5de2f22734a037c3e75f5bff2d224e9c746430db8267",
+      "initial": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "after_truncated": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "server_tools": true,
+      "registered": true,
+      "refusal": "not_registered",
+      "final": {
+        "Config": 11,
+        "ConfigSave": 0,
+        "ConfigCAS": 0,
+        "ConfigCASSave": 0,
+        "_ExtensionsInfo": 0,
+        "_ExtensionsInfoNGS": 0,
+        "_ExtensionsRestruct": 0,
+        "_ExtensionsRestructNGS": 0
+      },
+      "unregistered": true,
+      "scratch_removed": true
+    }
+  ],
+  "sql_version": "17.0.1165.4",
+  "ok": false
+}
