@@ -1168,6 +1168,7 @@ pub fn plan_with_gate(
     // the list names removals and the gate said it judges them
     let mut judged_deleted = false;
     let mut removals = removals::Removals::default();
+    let mut parent_marker = None;
     if staged
         .iter()
         .any(|row| row.name.eq_ignore_ascii_case("deleted"))
@@ -1196,16 +1197,29 @@ pub fn plan_with_gate(
             .into());
         };
         let (overlay_listed, object_names) = split_removals(&entries, &overlay_rows);
+        let input = removals::RemovalInput {
+            client,
+            database,
+            names: &object_names,
+            overlay_rows: &overlay_rows,
+            staged: &staged,
+        };
         let mut analysis = if object_names.is_empty() {
             removals::RemovalAnalysis::default()
+        } else if entries.len() == 1
+            && options.platform_profile == MssqlNativePlatformProfile::Platform8_3_27_2214
+            && let Some(marker) = removals::isolated_parent_marker(&input, &replaced)?
+        {
+            let mut analysis = removals::RemovalAnalysis::default();
+            analysis
+                .removals
+                .accounted
+                .insert(marker.name.to_ascii_lowercase());
+            analysis.removals.rows.push(marker.name.clone());
+            parent_marker = Some(marker);
+            analysis
         } else {
-            removals::analyze(&removals::RemovalInput {
-                client,
-                database,
-                names: &object_names,
-                overlay_rows: &overlay_rows,
-                staged: &staged,
-            })?
+            removals::analyze(&input)?
         };
         // Removals are measured on 8.3.27 only: the search-information records and the change register
         // of a removed form were compared with the native apply there.
@@ -1846,6 +1860,26 @@ pub fn plan_with_gate(
         }
         fingerprint
     };
+    if let Some(marker) = parent_marker {
+        // Bind the semantic check to the inventories protected by the script's
+        // stage, replacement and removal fingerprints, including the omitted body.
+        let current = read_row_metas(
+            client,
+            &format!("SELECT {ROW_COLUMNS} FROM {db}.dbo.Config ORDER BY FileName, PartNo"),
+        )?;
+        let current_stage = read_row_metas(
+            client,
+            &format!("SELECT {ROW_COLUMNS} FROM {db}.dbo.ConfigSave ORDER BY FileName, PartNo"),
+        )?;
+        let retained = current.iter().filter(|row| row.name != marker.name);
+        ensure!(
+            current_stage == staged
+                && current.len() == replaced.len() + 1
+                && current.contains(&marker)
+                && retained.eq(&replaced),
+            "ParentConfigurations requires the complete unchanged preimage"
+        );
+    }
     report.synonym_records = synonym_records;
     report.removals = (!removals.is_empty()).then(|| RemovalsSummary {
         objects: removals.objects.clone(),
