@@ -31,7 +31,7 @@ use ibcmd_xml::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    cli::{CfBootstrapArgs, CfRevision},
+    cli::CfBootstrapArgs,
     conversion::{TemporaryDirectory, prepare_edt_import_stage_with_base},
     legacy_version::InfobaseConfigSourceVersion,
     platform::PlatformSpec,
@@ -632,7 +632,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             source_cfe: args.build_source_cfe.clone(),
             target_profile: String::new(),
             profile_dir: None,
-            revision: CfRevision::Format16,
+            revision: None,
             storage_version: 5,
             page_size: None,
             reserved: 0,

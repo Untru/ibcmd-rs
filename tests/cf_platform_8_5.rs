@@ -568,3 +568,75 @@ fn form_child_items_title_location_and_table_mark_required_complete_round_trip_8
         edited_form
     );
 }
+
+#[test]
+fn file_854_cf_profile_selects_native_loadable_container() {
+    let scratch = common::temp_dir("file-854-cf-profile");
+    fs::create_dir_all(&*scratch).unwrap();
+    let xml = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage-records/platform-854/xml");
+    for (tag, platform, extra, revision, target) in [
+        (
+            "release",
+            "8.5.4",
+            &[][..],
+            "format15",
+            "platform-8.5.4.2072",
+        ),
+        (
+            "build",
+            "8.5.4.2072",
+            &[][..],
+            "format15",
+            "platform-8.5.4.2072",
+        ),
+        (
+            "explicit",
+            "8.5.4",
+            &[
+                "--revision=format16",
+                "--target-profile=platform-8.3.27.1989",
+            ][..],
+            "format16",
+            "platform-8.3.27.1989",
+        ),
+    ] {
+        let archive = scratch.join(format!("{tag}.cf"));
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--platform", platform])
+            .args(extra)
+            .arg(&xml)
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["source_version"], "2.22");
+        assert_eq!(report["revision"], revision);
+        assert_eq!(report["target_profile"], target);
+        let reader =
+            ibcmd_v8::reader::StreamingReader::open_default(fs::File::open(&archive).unwrap())
+                .unwrap();
+        let physical = match revision {
+            "format15" => ibcmd_v8::format::Revision::Format15,
+            "format16" => ibcmd_v8::format::Revision::Format16,
+            _ => unreachable!(),
+        };
+        assert_eq!(reader.index().revision, physical);
+        let converted = scratch.join(tag);
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .arg("convert")
+            .arg(&archive)
+            .arg(&converted)
+            .args([
+                "--source-format=cf",
+                "--target-format=xml",
+                "--source-profile=platform-8.5.4.2072",
+                "--target-profile=xml-2.22",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_same_tree(&xml, &converted);
+    }
+}
