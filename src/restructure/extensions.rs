@@ -26,12 +26,23 @@ pub fn read_adoptions(sql: &SqlExec, database: &str) -> Result<Vec<Adoption>> {
                 continue;
             }
             read_active |= source.image == "active";
+            let image_kind = match source.image {
+                "active" => AdoptionImage::Active,
+                "staged" => AdoptionImage::Staged,
+                other => anyhow::bail!("unknown extension image {other}"),
+            };
             for object in adopted_objects(&image)
                 .with_context(|| format!("the objects of the extension {:?}", extension.name))?
             {
                 adoptions.push(Adoption {
                     extension: extension.name.clone(),
-                    image: source.image,
+                    image: image_kind,
+                    local_version: (extension.active
+                        && extension.scope
+                            == crate::mssql_extensions::MssqlExtensionScope::Infobase
+                        && !extension.used_in_distributed_infobase
+                        && image_kind == AdoptionImage::Active)
+                        .then_some(extension.registry_version),
                     object,
                 });
             }
