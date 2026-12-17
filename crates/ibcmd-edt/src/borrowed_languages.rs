@@ -483,13 +483,18 @@ fn validate_flags(
             _ => return Err(EdtError::new("unsupported EDT LanguageExtension flags")),
         }
     }
+    let binding = child(flags, "extendedConfigurationObject")?
+        .map(leaf_text)
+        .transpose()?;
+    // EDT's MdObjectExtension defaults the binding control to None. An
+    // explicit default and an omitted control both leave eIsSet false.
+    let valid_binding = matches!(
+        (has_base_uuid, binding.as_deref()),
+        (true, Some("Checked")) | (false, None | Some("None"))
+    );
     if !valid_type
-        || elements != 1 + usize::from(has_base_uuid)
-        || child(flags, "extendedConfigurationObject")?
-            .map(leaf_text)
-            .transpose()?
-            .as_deref()
-            != has_base_uuid.then_some("Checked")
+        || !valid_binding
+        || elements != 1 + usize::from(binding.is_some())
         || required_text(flags, "languageCode")? != "Checked"
         || flags
             .attributes()
@@ -716,6 +721,37 @@ mod tests {
         let output = fs::read_to_string(language).unwrap();
         assert!(output.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
         assert!(!output.contains("ExtendedConfigurationObject"));
+    }
+
+    #[test]
+    fn explicit_none_is_an_unset_binding_only_without_a_base_uuid() {
+        let binding = "<extendedConfigurationObject>Checked</extendedConfigurationObject>";
+        let unset = "<extendedConfigurationObject>None</extendedConfigurationObject>";
+        let unbound = edt().replace(&format!(r#" extendedConfigurationObject="{BASE}""#), "");
+        let explicit = unbound.replace(binding, unset);
+        let canonical = unbound.replace(binding, "");
+        let result = BorrowedLanguages::read(explicit.as_bytes()).unwrap();
+        assert_eq!(
+            result.codec_input,
+            BorrowedLanguages::read(canonical.as_bytes())
+                .unwrap()
+                .codec_input
+        );
+        assert_eq!(result.bindings["Russian"].base, None);
+        for invalid in [
+            edt().replace(binding, unset),
+            edt().replace(binding, ""),
+            explicit.replace(unset, &unset.repeat(2)),
+            explicit.replace(unset, "<other>None</other>"),
+            explicit.replace(">None<", ">Extended<"),
+            explicit.replace(">Checked<", ">None<"),
+            explicit.replace(
+                "</extension>",
+                "<languageCode>Checked</languageCode></extension>",
+            ),
+        ] {
+            assert!(BorrowedLanguages::read(invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]

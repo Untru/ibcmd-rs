@@ -833,3 +833,131 @@ fn edt_window_defaults_respect_explicit_properties_and_target_dialect() {
     assert!(!config.contains("ClientApplicationWindowsOpenVariant"));
     assert!(!config.contains("Version85InterfaceMigrationMode"));
 }
+#[test]
+fn edt_root_command_interface_reports_byte_shape_without_publishing() {
+    let temp = Temp::new("root-cmi");
+    let input = temp.0.join("edt");
+    catalog_project(&input, "8.3.27");
+    let path = "src/Configuration/CommandInterface.cmi";
+    let interface = |first: &str, second: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi">
+  <commandsVisibility>
+    <visibilityFragments>
+      <command>Catalog.CovTemplate.StandardCommand.OpenList</command>
+      <visible/>
+    </visibilityFragments>
+  </commandsVisibility>
+  <commandsOrder>
+    <orderFragments>
+      <group>NavigationPanelOrdinary</group>
+      <commands>Catalog.CovTemplate.StandardCommand.{first}</commands>
+      <commands>Catalog.CovTemplate.StandardCommand.{second}</commands>
+    </orderFragments>
+  </commandsOrder>
+</cmi:CommandInterface>
+"#
+        )
+        .replace('\n', "\r\n")
+    };
+    let profiles = ("edt-2025.2-xml-2.20", "xml-2.20");
+    let cmi = interface("OpenList", "Create");
+    for (index, body) in [&cmi, &interface("Create", "OpenList")]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(input.join(path), body).unwrap();
+        let xml = temp.0.join(format!("xml{index}"));
+        let back = temp.0.join(format!("back{index}"));
+        success(run_profiles(&input, &xml, "edt", "xml", profiles, &[]));
+        let result = fs::read_to_string(xml.join("Ext/CommandInterface.xml")).unwrap();
+        let visibility = result
+            .split_once("<CommandsVisibility>")
+            .unwrap()
+            .1
+            .split_once("</CommandsVisibility>")
+            .unwrap()
+            .0;
+        assert!(
+            visibility.contains("Catalog.CovTemplate.StandardCommand.OpenList")
+                && visibility.contains("<xr:Common>false</xr:Common>")
+        );
+        let order = result
+            .split_once("<CommandsOrder>")
+            .unwrap()
+            .1
+            .split_once("</CommandsOrder>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            order.find("StandardCommand.OpenList").unwrap()
+                < order.find("StandardCommand.Create").unwrap(),
+            index == 0
+        );
+        success(run_profiles(
+            &xml,
+            &back,
+            "xml",
+            "edt",
+            (profiles.1, profiles.0),
+            &[],
+        ));
+        assert_eq!(fs::read(back.join(path)).unwrap(), body.as_bytes());
+    }
+    let visibility = cmi.find("  <commandsVisibility>").unwrap();
+    let order = cmi.find("  <commandsOrder>").unwrap();
+    let end = cmi.find("</cmi:CommandInterface>").unwrap();
+    let reordered = [
+        &cmi[..visibility],
+        &cmi[order..end],
+        &cmi[visibility..order],
+        &cmi[end..],
+    ]
+    .concat();
+    for (body, detail) in [
+        (
+            cmi.replace("\r\n", "\n"),
+            "byte offset 38 (input 0x0A, EDT writer 0x0D)",
+        ),
+        (
+            format!("\u{feff}{cmi}"),
+            "byte offset 0 (input 0xEF, EDT writer 0x3C)",
+        ),
+        (
+            cmi.replace("cmi:", "ci:").replace("xmlns:cmi", "xmlns:ci"),
+            "byte offset 42 (input 0x69, EDT writer 0x6D)",
+        ),
+        (cmi.replace("dt/cmi", "dt/other"), "byte offset 95"),
+        (reordered, "does not round-trip byte-exactly"),
+        (
+            cmi.replace("<visible/>", "<visible />"),
+            "does not round-trip byte-exactly",
+        ),
+        (
+            cmi.replace("commandsOrder", "unknownRegion"),
+            "unmodelled region",
+        ),
+    ] {
+        let target = temp.0.join("rejected");
+        fs::write(input.join(path), &body).unwrap();
+        let result = run_profiles(&input, &target, "edt", "xml", profiles, &[]);
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.status.code(), Some(2), "{message}");
+        assert!(
+            message.contains("CommandInterface.cmi") && message.contains(detail),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("byte offset"),
+            detail.starts_with("byte offset"),
+            "{message}"
+        );
+        assert!(!target.exists());
+        assert_eq!(fs::read(input.join(path)).unwrap(), body.as_bytes());
+    }
+}
