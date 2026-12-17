@@ -233,6 +233,21 @@ impl Plan {
             bail!("the alter method is a research switch of the command, not of the apply");
         }
         let mut sql = String::new();
+        if let Some(version) = self.adopted_version {
+            let version = u64::from_be_bytes(version);
+            assert_that(
+                &mut sql,
+                &format!(
+                    "(SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WITH (TABLOCKX, HOLDLOCK)) <> 1 \
+                     OR NOT EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WHERE _Version = 0x{version:016X}) \
+                     OR EXISTS (SELECT 1 FROM dbo.ConfigCASSave WITH (TABLOCKX, HOLDLOCK)) \
+                     OR EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (HOLDLOCK) WHERE SchemaID = 1) \
+                     OR EXISTS (SELECT 1 FROM sys.tables WHERE name LIKE N'[_]Reference%X1')"
+                ),
+                code::EXTENSIONS_CHANGED,
+                "the borrowed catalog extension changed after planning",
+            );
+        }
         writeln!(sql, "-- restructure: what the extensions keep, before").unwrap();
         writeln!(
             sql,

@@ -181,8 +181,8 @@ pub(super) fn guard_sql(names: &[String], stage: &str) -> String {
 /// Check every column of the borrowed rows before completing the inner
 /// staging transaction. The protected outer transaction additionally binds
 /// the whole prepared payload roster and the unchanged source snapshot.
-pub(super) fn postimage_sql(names: &[String]) -> String {
-    if names.is_empty() {
+pub(super) fn postimage_sql(retained: bool) -> String {
+    if !retained {
         return String::new();
     }
     let projection = |table: &str, alias: &str| {
@@ -190,8 +190,7 @@ pub(super) fn postimage_sql(names: &[String]) -> String {
             "SELECT CONVERT(varbinary(max), {alias}.FileName), DATALENGTH({alias}.FileName), \
         {alias}.PartNo, {alias}.Creation, {alias}.Modified, {alias}.Attributes, {alias}.DataSize, \
         CONVERT(varbinary(max), {alias}.BinaryData), DATALENGTH({alias}.BinaryData) \
-        FROM dbo.{table} {alias} JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = {alias}.FileName \
-        WHERE {alias}.PartNo = 0"
+        FROM dbo.{table} {alias} JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = {alias}.FileName"
         )
     };
     let source = projection("Config", "c");
@@ -203,7 +202,7 @@ pub(super) fn postimage_sql(names: &[String]) -> String {
                OR DATALENGTH(s.FileName) <> DATALENGTH(n.name)
                OR CONVERT(varbinary(max), s.FileName) <> CONVERT(varbinary(max), n.name))
             OR EXISTS ({source} EXCEPT {staged}) OR EXISTS ({staged} EXCEPT {source}) \
-        THROW 55007, 'A retained root or flowchart header or payload changed in ConfigSave', 1;\n"
+        THROW 55007, 'A retained header or payload changed in ConfigSave', 1;\n"
     )
 }
 
@@ -323,7 +322,7 @@ mod tests {
             guard.contains("CONVERT(varbinary(max), c.FileName)")
                 && guard.contains("DATALENGTH(c.FileName)")
         );
-        let postimage = postimage_sql(&["root".into()]);
+        let postimage = postimage_sql(true);
         assert_eq!(postimage.matches(" EXCEPT ").count(), 2);
         assert!(
             postimage.contains("s.Attributes IS NULL") && postimage.contains("s.Attributes <> 0")
@@ -343,7 +342,7 @@ mod tests {
                     && postimage.contains(&format!("s.{field}"))
             );
         }
-        assert!(postimage_sql(&[]).is_empty());
+        assert!(postimage_sql(false).is_empty());
         Ok(())
     }
 
