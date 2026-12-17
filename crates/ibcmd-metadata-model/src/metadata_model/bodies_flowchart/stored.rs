@@ -136,6 +136,7 @@ fn color(value: &NativeValue) -> Result<bool> {
 }
 
 fn style(value: &NativeValue, modern: bool, geometry_transparent: &NativeValue) -> Result<()> {
+    let fields = list(value)?;
     let [
         version,
         back,
@@ -150,15 +151,25 @@ fn style(value: &NativeValue, modern: bool, geometry_transparent: &NativeValue) 
         hyperlink,
         transparent,
         first,
-        second,
-    ] = list(value)?
+        tail @ ..,
+    ] = fields
     else {
         anyhow::bail!("invalid graphical style record")
     };
-    ensure!(
-        num(version)? == l::STYLE_VERSION,
-        "unknown graphical style revision"
-    );
+    let version = num(version)?;
+    match (version, tail) {
+        (l::STYLE_LEGACY_VERSION, []) => {}
+        (l::STYLE_VERSION, [second]) => {
+            ensure!(
+                num(second)? == l::STYLE_RESERVED_VALUE,
+                "unknown graphical style trailer"
+            );
+        }
+        _ => anyhow::bail!(
+            "unsupported graphical style revision {version} with {} fields",
+            fields.len()
+        ),
+    }
     for item in [back, line, foreground] {
         ensure!(
             color(item)? == modern,
@@ -193,26 +204,21 @@ fn style(value: &NativeValue, modern: bool, geometry_transparent: &NativeValue) 
         num(transparent)? == num(geometry_transparent)?,
         "graphical transparency flags disagree"
     );
-    ensure!(
-        num(first)? == 0 && num(second)? == 0,
-        "unknown graphical style trailer"
-    );
+    ensure!(num(first)? == 0, "unknown graphical style trailer");
     Ok(())
 }
 
 fn picture(value: &NativeValue) -> Result<()> {
-    let [version, kind, mask, name, x, y, data_flag, tail @ ..] = list(value)? else {
+    let fields = list(value)?;
+    let [version, kind, mask, name, x, y, data_flag, tail @ ..] = fields else {
         anyhow::bail!("invalid graphical schema picture envelope")
     };
     let [mask] = list(mask)? else {
         anyhow::bail!("invalid graphical schema picture mask")
     };
+    let version = num(version)?;
     ensure!(
-        num(version)? == l::PICTURE_RECORD_VERSION
-            && num(mask)? == 0
-            && text(name)?.is_empty()
-            && num(x)? == -1
-            && num(y)? == -1,
+        num(mask)? == 0 && text(name)?.is_empty() && num(x)? == -1 && num(y)? == -1,
         "unmeasured graphical schema picture record"
     );
     let empty_tail = |tail: &[NativeValue]| -> bool {
@@ -222,11 +228,33 @@ fn picture(value: &NativeValue) -> Result<()> {
         num(zero).ok() == Some(0) && value.as_text().is_some_and(str::is_empty)
     };
     match num(kind)? {
-        l::EMPTY_PICTURE_KIND => ensure!(
-            num(data_flag)? == 1 && empty_tail(tail),
-            "invalid empty graphical schema picture"
-        ),
+        l::EMPTY_PICTURE_KIND => match version {
+            l::PICTURE_LEGACY_VERSION => {
+                let [zero] = tail else {
+                    anyhow::bail!(
+                        "invalid legacy empty graphical schema picture (version {version}, {} fields)",
+                        fields.len()
+                    )
+                };
+                ensure!(
+                    num(data_flag)? == 1 && num(zero)? == 0,
+                    "invalid legacy empty graphical schema picture"
+                );
+            }
+            l::PICTURE_RECORD_VERSION => ensure!(
+                num(data_flag)? == 1 && empty_tail(tail),
+                "invalid empty graphical schema picture"
+            ),
+            _ => anyhow::bail!(
+                "unsupported empty graphical schema picture version {version} with {} fields",
+                fields.len()
+            ),
+        },
         l::INLINE_PICTURE_KIND => {
+            ensure!(
+                version == l::PICTURE_RECORD_VERSION,
+                "unsupported inline graphical schema picture version {version}"
+            );
             let [body, rest @ ..] = tail else {
                 anyhow::bail!("missing inline graphical schema picture")
             };
@@ -254,7 +282,7 @@ fn picture(value: &NativeValue) -> Result<()> {
             );
             super::picture::validate(&bytes)?;
         }
-        _ => anyhow::bail!("unmeasured graphical schema picture kind"),
+        kind => anyhow::bail!("unmeasured graphical schema picture kind {kind}"),
     }
     Ok(())
 }
@@ -284,7 +312,7 @@ fn scheme(value: &NativeValue) -> Result<bool> {
         let key = num(id)?;
         ensure!(
             keys.insert(key) && l::PRINT_PARAMETER_IDS.contains(&key),
-            "duplicate or unmeasured graphical schema print parameter"
+            "duplicate or unmeasured graphical schema print parameter key {key}"
         );
         let [tag, value] = list(parameter)? else {
             anyhow::bail!("invalid graphical schema print parameter")
@@ -296,7 +324,11 @@ fn scheme(value: &NativeValue) -> Result<bool> {
         match key {
             l::PRINT_MONOCHROME => flag(value)?,
             l::PRINT_ORIENTATION => {
-                ensure!(num(value)? == l::PORTRAIT, "unsupported page orientation")
+                let code = num(value)?;
+                ensure!(
+                    l::page_orientation_name(code).is_some(),
+                    "unsupported graphical schema print parameter key {key} value {code}"
+                );
             }
             l::PRINT_FIT => member(value, super::FIT_PAGE_MODES)?,
             _ => {

@@ -7479,9 +7479,9 @@ fn parse_business_process_flowchart_blob(
     type_index: &BTreeMap<String, String>,
     type_index_collisions: &BTreeSet<String>,
     source_version: InfobaseConfigSourceVersion,
-) -> Option<BusinessProcessFlowchart> {
-    let inflated = inflate_raw_deflate(bytes).ok()?;
-    let text = String::from_utf8(inflated).ok()?;
+) -> Result<BusinessProcessFlowchart> {
+    let inflated = inflate_raw_deflate(bytes).context("failed to inflate flowchart payload")?;
+    let text = String::from_utf8(inflated).context("flowchart payload is not valid UTF-8")?;
     // An 8.5 flowchart differs from its 8.3.27 spelling only in its colour and
     // font tuples (BSP `BusinessProcesses/Задание`, member for member). The
     // stored spelling does not follow the XML being written: a configuration
@@ -7513,6 +7513,7 @@ fn parse_business_process_flowchart_text(
         &BTreeMap::new(),
         &BTreeSet::new(),
     )
+    .ok()
 }
 
 /// Structural, object-ref-free proof that raw-deflated text is a graphical-
@@ -7571,18 +7572,40 @@ fn parse_business_process_flowchart_text_with_types(
     metadata_object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     type_index_collisions: &BTreeSet<String>,
-) -> Option<BusinessProcessFlowchart> {
-    let (fields, item_count) = flowchart_grammar_fields(text)?;
-    let scheme = parse_flowchart_scheme(fields.get(1)?, object_refs)?;
-    let trailer_index = item_count.checked_mul(2)?.checked_add(3)?;
-    parse_flowchart_number(fields.get(trailer_index)?)?;
+) -> Result<BusinessProcessFlowchart> {
+    let (fields, item_count) =
+        flowchart_grammar_fields(text).ok_or_else(|| anyhow!("invalid flowchart root grammar"))?;
+    let scheme = parse_flowchart_scheme(
+        fields
+            .get(1)
+            .ok_or_else(|| anyhow!("missing flowchart scheme record"))?,
+        object_refs,
+    )?;
+    let trailer_index = item_count
+        .checked_mul(2)
+        .and_then(|count| count.checked_add(3))
+        .ok_or_else(|| anyhow!("flowchart item count overflow"))?;
+    parse_flowchart_number(
+        fields
+            .get(trailer_index)
+            .ok_or_else(|| anyhow!("missing flowchart trailing counter"))?,
+    )
+    .ok_or_else(|| anyhow!("invalid flowchart trailing counter"))?;
     let mut raw_items = Vec::<(String, String)>::with_capacity(item_count);
     let mut names = BTreeMap::<String, String>::new();
     let mut index = 3usize;
     for _ in 0..item_count {
-        let code = fields.get(index)?.trim().to_string();
-        let body = fields.get(index + 1)?.to_string();
-        let base = parse_flowchart_base(&code, &body)?;
+        let code = fields
+            .get(index)
+            .ok_or_else(|| anyhow!("missing flowchart item code"))?
+            .trim()
+            .to_string();
+        let body = fields
+            .get(index + 1)
+            .ok_or_else(|| anyhow!("missing flowchart item body"))?
+            .to_string();
+        let base = parse_flowchart_base(&code, &body)
+            .ok_or_else(|| anyhow!("invalid flowchart item base for kind {code}"))?;
         names.insert(base.id, base.name);
         raw_items.push((code, body));
         index += 2;
@@ -7601,7 +7624,13 @@ fn parse_business_process_flowchart_text_with_types(
         )?);
     }
 
-    Some(BusinessProcessFlowchart { scheme, items })
+    Ok(BusinessProcessFlowchart { scheme, items })
+}
+
+fn parse_canonical_i64(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let parsed = trimmed.parse::<i64>().ok()?;
+    (trimmed == parsed.to_string()).then_some(parsed)
 }
 
 /// Header record: `{1, back, grid_enabled, hstep, vstep, draw_grid_mode,
@@ -7612,71 +7641,153 @@ fn parse_business_process_flowchart_text_with_types(
 fn parse_flowchart_scheme(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<FlowchartScheme> {
+) -> Result<FlowchartScheme> {
     use ibcmd_schema::graphical_scheme;
-    let outer = split_1c_braced_fields(text, 0)?;
+    let outer = split_1c_braced_fields(text, 0)
+        .ok_or_else(|| anyhow!("invalid flowchart scheme wrapper"))?;
     if outer.len() != 1 {
-        return None;
+        bail!("invalid flowchart scheme wrapper length {}", outer.len());
     }
-    let fields = split_1c_braced_fields(outer.first()?, 0)?;
-    if fields.first()?.trim() != graphical_scheme::SCHEME_MARKER {
-        return None;
+    let fields = split_1c_braced_fields(outer[0], 0)
+        .ok_or_else(|| anyhow!("invalid flowchart scheme tuple"))?;
+    let marker = fields
+        .first()
+        .map(|value| value.trim())
+        .ok_or_else(|| anyhow!("missing flowchart scheme version"))?;
+    if marker != graphical_scheme::SCHEME_MARKER {
+        bail!("unsupported flowchart scheme version {marker}");
     }
-    let back_color = parse_flowchart_color(fields.get(1)?, object_refs)?;
-    let grid_enabled = parse_1c_bool_field(Some(fields.get(2)?))?;
-    let grid_horizontal_step =
-        parse_flowchart_number(fields.get(graphical_scheme::HORIZONTAL_GRID_STEP)?)?;
-    let grid_vertical_step =
-        parse_flowchart_number(fields.get(graphical_scheme::VERTICAL_GRID_STEP)?)?;
+    let back_color = parse_flowchart_color(
+        fields
+            .get(1)
+            .ok_or_else(|| anyhow!("missing flowchart scheme back color"))?,
+        object_refs,
+    )
+    .ok_or_else(|| anyhow!("invalid flowchart scheme back color"))?;
+    let grid_enabled = parse_1c_bool_field(fields.get(2).copied())
+        .ok_or_else(|| anyhow!("invalid flowchart scheme grid flag"))?;
+    let grid_horizontal_step = parse_flowchart_number(
+        fields
+            .get(graphical_scheme::HORIZONTAL_GRID_STEP)
+            .ok_or_else(|| anyhow!("missing flowchart horizontal grid step"))?,
+    )
+    .ok_or_else(|| anyhow!("invalid flowchart horizontal grid step"))?;
+    let grid_vertical_step = parse_flowchart_number(
+        fields
+            .get(graphical_scheme::VERTICAL_GRID_STEP)
+            .ok_or_else(|| anyhow!("missing flowchart vertical grid step"))?,
+    )
+    .ok_or_else(|| anyhow!("invalid flowchart vertical grid step"))?;
     let draw_grid_mode = ibcmd_metadata_model::metadata_model::bodies_flowchart::grid_mode_name(
-        fields.get(5)?.trim(),
-    )?;
-    let count = fields.get(6)?.trim().parse::<usize>().ok()?;
-    if fields.len() != count.checked_mul(2)?.checked_add(7)? {
-        return None;
+        fields
+            .get(5)
+            .ok_or_else(|| anyhow!("missing flowchart draw grid mode"))?
+            .trim(),
+    )
+    .ok_or_else(|| anyhow!("unsupported flowchart draw grid mode {}", fields[5].trim()))?;
+    let count = fields
+        .get(6)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("invalid flowchart print parameter count"))?;
+    if count
+        .checked_mul(graphical_scheme::PRINT_PAIR_FIELDS)
+        .and_then(|pairs| pairs.checked_add(7))
+        != Some(fields.len())
+    {
+        bail!(
+            "flowchart print parameter count {count} does not match {} scheme fields",
+            fields.len()
+        );
     }
-    let mut values = BTreeMap::new();
-    for pair in fields[7..].chunks_exact(2) {
-        let key = pair[0].trim().parse::<u32>().ok()?;
-        let value = split_1c_braced_fields(pair[1], 0)?;
-        if value.len() != 2 || value.first()?.trim() != r#""N""# {
-            return None;
+    let mut values = BTreeMap::<i64, String>::new();
+    for pair in fields[7..].chunks_exact(graphical_scheme::PRINT_PAIR_FIELDS) {
+        let key = parse_canonical_i64(pair[0])
+            .ok_or_else(|| anyhow!("invalid flowchart print parameter key {}", pair[0].trim()))?;
+        let value = split_1c_braced_fields(pair[1], 0).ok_or_else(|| {
+            anyhow!(
+                "invalid flowchart print parameter key {key} value {}",
+                pair[1].trim()
+            )
+        })?;
+        if value.len() != 2 || value[0].trim() != graphical_scheme::PRINT_VALUE_QUOTED_TYPE {
+            bail!(
+                "unsupported flowchart print parameter key {key} value {}",
+                pair[1].trim()
+            );
         }
-        if values
-            .insert(key, parse_flowchart_number(value.get(1)?)?)
-            .is_some()
-        {
-            return None;
+        let parsed_value = parse_flowchart_number(value[1]).ok_or_else(|| {
+            anyhow!(
+                "invalid numeric flowchart print parameter key {key} value {}",
+                value[1].trim()
+            )
+        })?;
+        if values.insert(key, parsed_value.clone()).is_some() {
+            bail!("duplicate flowchart print parameter key {key} value {parsed_value}");
         }
+    }
+    let orientation = match values.remove(&graphical_scheme::PRINT_ORIENTATION) {
+        None => None,
+        Some(raw) => {
+            let name = parse_canonical_i64(&raw).and_then(graphical_scheme::page_orientation_name);
+            Some(name.ok_or_else(|| {
+                anyhow!(
+                    "unsupported flowchart print parameter key {} value {}",
+                    graphical_scheme::PRINT_ORIENTATION,
+                    raw
+                )
+            })?)
+        }
+    };
+    let required_value = |values: &mut BTreeMap<i64, String>, key: i64| -> Result<String> {
+        values
+            .remove(&key)
+            .ok_or_else(|| anyhow!("missing required flowchart print parameter key {key}"))
+    };
+    let paper = values.remove(&graphical_scheme::PRINT_PAPER);
+    let collate = values.remove(&graphical_scheme::PRINT_COLLATE);
+    let copies = values.remove(&graphical_scheme::PRINT_COPIES);
+    let paper_source = values.remove(&graphical_scheme::PRINT_PAPER_SOURCE);
+    let top_margin = required_value(&mut values, graphical_scheme::PRINT_TOP_MARGIN)?;
+    let left_margin = required_value(&mut values, graphical_scheme::PRINT_LEFT_MARGIN)?;
+    let bottom_margin = required_value(&mut values, graphical_scheme::PRINT_BOTTOM_MARGIN)?;
+    let right_margin = required_value(&mut values, graphical_scheme::PRINT_RIGHT_MARGIN)?;
+    let monochrome_raw = required_value(&mut values, graphical_scheme::PRINT_MONOCHROME)?;
+    let black_and_white = match parse_canonical_i64(&monochrome_raw) {
+        Some(0) => false,
+        Some(1) => true,
+        _ => bail!(
+            "unsupported flowchart print parameter key {} value {}",
+            graphical_scheme::PRINT_MONOCHROME,
+            monochrome_raw
+        ),
+    };
+    let fit_raw = required_value(&mut values, graphical_scheme::PRINT_FIT)?;
+    let fit_page_mode = if parse_canonical_i64(&fit_raw) == Some(graphical_scheme::FIT_PAGE_AUTO) {
+        graphical_scheme::FIT_PAGE_AUTO_NAME
+    } else {
+        bail!(
+            "unsupported flowchart print parameter key {} value {}",
+            graphical_scheme::PRINT_FIT,
+            fit_raw
+        );
+    };
+    if let Some((key, value)) = values.into_iter().next() {
+        bail!("unsupported flowchart print parameter key {key} value {value}");
     }
     let print_parameters = FlowchartPrintParameters {
-        paper: values.remove(&0),
-        orientation: match values.remove(&1).as_deref() {
-            None => None,
-            Some("1") => Some("Portrait"),
-            _ => return None,
-        },
-        collate: values.remove(&3),
-        copies: values.remove(&4),
-        paper_source: values.remove(&15),
-        top_margin: values.remove(&6)?,
-        left_margin: values.remove(&7)?,
-        bottom_margin: values.remove(&8)?,
-        right_margin: values.remove(&9)?,
-        black_and_white: match values.remove(&13)?.as_str() {
-            "0" => false,
-            "1" => true,
-            _ => return None,
-        },
-        fit_page_mode: match values.remove(&16)?.as_str() {
-            "0" => "Auto",
-            _ => return None,
-        },
+        paper,
+        orientation,
+        collate,
+        copies,
+        paper_source,
+        top_margin,
+        left_margin,
+        bottom_margin,
+        right_margin,
+        black_and_white,
+        fit_page_mode,
     };
-    if !values.is_empty() {
-        return None;
-    }
-    Some(FlowchartScheme {
+    Ok(FlowchartScheme {
         back_color,
         grid_enabled,
         grid_horizontal_step,
@@ -7716,61 +7827,122 @@ fn parse_flowchart_item(
     metadata_object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     type_index_collisions: &BTreeSet<String>,
-) -> Option<FlowchartItem> {
-    let fields = split_1c_braced_fields(body, 0)?;
-    let base = parse_flowchart_base(code, body)?;
+) -> Result<FlowchartItem> {
+    let fields =
+        split_1c_braced_fields(body, 0).ok_or_else(|| anyhow!("invalid flowchart item tuple"))?;
+    let base = parse_flowchart_base(code, body)
+        .ok_or_else(|| anyhow!("invalid flowchart item base for kind {code}"))?;
     let mut events = Vec::new();
-    let (tag, properties) = match code {
-        "0" => (
+    let kind = parse_canonical_i64(code)
+        .ok_or_else(|| anyhow!("invalid flowchart item kind code {code}"))?;
+    let (tag, properties) = match kind {
+        0 => (
             "Decoration",
-            parse_flowchart_decoration_graphics(fields.get(2)?, object_refs)?,
+            parse_flowchart_decoration_graphics(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing decoration graphics"))?,
+                object_refs,
+            )?,
         ),
-        "1" => {
-            if fields.len() != 7 || fields.get(1)?.trim() != "3" {
-                return None;
+        1 => {
+            if fields.len() != 7
+                || parse_canonical_i64(fields[1])
+                    != Some(ibcmd_schema::business_task::CONNECTION_VERSION)
+            {
+                bail!("invalid flowchart connection record");
             }
-            let mut properties = parse_flowchart_line_graphics(fields.get(6)?, object_refs)?;
-            let from_id = fields.get(2)?.trim();
-            let to_id = fields.get(4)?.trim();
-            if from_id != "-1"
+            let mut properties = parse_flowchart_line_graphics(fields[6], object_refs)?;
+            let from_id = fields[2].trim();
+            let to_id = fields[4].trim();
+            if parse_canonical_i64(from_id) != Some(-1)
                 && let Some(from) = &mut properties.from
             {
-                from.item = names.get(from_id)?.clone();
+                from.item = names
+                    .get(from_id)
+                    .ok_or_else(|| anyhow!("unknown connection source id {from_id}"))?
+                    .clone();
             }
-            if to_id != "-1"
+            if parse_canonical_i64(to_id) != Some(-1)
                 && let Some(to) = &mut properties.to
             {
-                to.item = names.get(to_id)?.clone();
+                to.item = names
+                    .get(to_id)
+                    .ok_or_else(|| anyhow!("unknown connection target id {to_id}"))?
+                    .clone();
             }
-            properties.decorative_line = parse_1c_bool_field(Some(fields.get(5)?))?;
+            properties.decorative_line = parse_1c_bool_field(Some(fields[5]))
+                .ok_or_else(|| anyhow!("invalid connection decorative flag"))?;
             ("ConnectionLine", properties)
         }
-        "2" => {
-            let properties = parse_flowchart_shape_graphics(fields.get(2)?, object_refs)?;
-            events = parse_flowchart_named_events(fields.get(3)?, &["BeforeStart"])?;
+        2 => {
+            let properties = parse_flowchart_shape_graphics(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing start shape graphics"))?,
+                object_refs,
+            )?;
+            events = parse_flowchart_named_events(
+                fields
+                    .get(3)
+                    .ok_or_else(|| anyhow!("missing start events"))?,
+                &["BeforeStart"],
+            )
+            .ok_or_else(|| anyhow!("invalid start events"))?;
             ("Start", properties)
         }
-        "3" => {
-            let properties = parse_flowchart_shape_graphics(fields.get(2)?, object_refs)?;
-            events = parse_flowchart_named_events(fields.get(3)?, &["OnComplete"])?;
+        3 => {
+            let properties = parse_flowchart_shape_graphics(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing completion shape graphics"))?,
+                object_refs,
+            )?;
+            events = parse_flowchart_named_events(
+                fields
+                    .get(3)
+                    .ok_or_else(|| anyhow!("missing completion events"))?,
+                &["OnComplete"],
+            )
+            .ok_or_else(|| anyhow!("invalid completion events"))?;
             ("Completion", properties)
         }
-        "4" => {
-            let (mut properties, tail) =
-                parse_flowchart_shape_graphics_with_tail(fields.get(2)?, object_refs)?;
-            if tail.len() != 3 || tail.first()?.trim() != "3" {
-                return None;
+        4 => {
+            let (mut properties, tail) = parse_flowchart_shape_graphics_with_tail(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing condition shape graphics"))?,
+                object_refs,
+            )?;
+            if tail.len() != 3 || parse_canonical_i64(tail[0]) != Some(3) {
+                bail!("invalid condition shape tail");
             }
-            properties.true_port_index = Some(parse_flowchart_number(tail.get(1)?)?);
-            properties.false_port_index = Some(parse_flowchart_number(tail.get(2)?)?);
-            events = parse_flowchart_named_events(fields.get(3)?, &["ConditionCheck"])?;
+            properties.true_port_index = Some(
+                parse_flowchart_number(tail[1])
+                    .ok_or_else(|| anyhow!("invalid condition true port index"))?,
+            );
+            properties.false_port_index = Some(
+                parse_flowchart_number(tail[2])
+                    .ok_or_else(|| anyhow!("invalid condition false port index"))?,
+            );
+            events = parse_flowchart_named_events(
+                fields
+                    .get(3)
+                    .ok_or_else(|| anyhow!("missing condition events"))?,
+                &["ConditionCheck"],
+            )
+            .ok_or_else(|| anyhow!("invalid condition events"))?;
             ("Condition", properties)
         }
-        "5" => {
-            let (mut properties, tail) =
-                parse_flowchart_shape_graphics_with_tail(fields.get(2)?, object_refs)?;
-            if tail.len() != 3 || tail.first()?.trim() != "3" {
-                return None;
+        5 => {
+            let (mut properties, tail) = parse_flowchart_shape_graphics_with_tail(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing activity shape graphics"))?,
+                object_refs,
+            )?;
+            if tail.len() != 3 || parse_canonical_i64(tail[0]) != Some(3) {
+                bail!("invalid activity shape tail");
             }
             // The two tail numbers are ports, not the group flag: ERP УХ's
             // graphical schemes write `{3,16,1}` on 270 activities whose
@@ -7778,87 +7950,137 @@ fn parse_flowchart_item(
             // activity record's own fourth field, which agrees with the
             // platform on all 353 activities of ERP УХ and Документооборот
             // КОРП.
-            parse_flowchart_number(tail.get(1)?)?;
-            parse_flowchart_number(tail.get(2)?)?;
+            parse_flowchart_number(tail[1]).ok_or_else(|| anyhow!("invalid activity tail port"))?;
+            parse_flowchart_number(tail[2]).ok_or_else(|| anyhow!("invalid activity tail port"))?;
             if fields.len() != 8 {
-                return None;
+                bail!("invalid activity record length {}", fields.len());
             }
-            properties.group = parse_1c_bool_field(Some(fields.get(4)?))?;
-            properties.explanation = fields.get(3).and_then(|value| parse_1c_string(value));
-            properties.task_description = fields.get(7).and_then(|value| parse_1c_string(value));
+            properties.group = parse_1c_bool_field(Some(fields[4]))
+                .ok_or_else(|| anyhow!("invalid activity group flag"))?;
+            properties.explanation = parse_1c_string(fields[3]);
+            properties.task_description = parse_1c_string(fields[7]);
             properties.has_addressing_attributes = true;
             properties.addressing_attributes = parse_flowchart_activity_addressing_attributes(
-                fields.get(6)?,
+                fields[6],
                 object_refs,
                 metadata_object_refs,
                 type_index,
                 type_index_collisions,
-            )?;
-            events = parse_flowchart_activity_events(fields.get(5)?)?;
+            )
+            .ok_or_else(|| anyhow!("invalid activity addressing attributes"))?;
+            events = parse_flowchart_activity_events(fields[5])
+                .ok_or_else(|| anyhow!("invalid activity events"))?;
             ("Activity", properties)
         }
-        "6" => {
-            let (mut properties, tail) =
-                parse_flowchart_shape_graphics_with_tail(fields.get(2)?, object_refs)?;
-            if tail.len() < 2 || tail.first()?.trim() != "2" {
-                return None;
+        6 => {
+            let (mut properties, tail) = parse_flowchart_shape_graphics_with_tail(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing switch shape graphics"))?,
+                object_refs,
+            )?;
+            if tail.len() < 2 || parse_canonical_i64(tail[0]) != Some(2) {
+                bail!("invalid switch shape tail");
             }
-            let case_count = tail.get(1)?.trim().parse::<usize>().ok()?;
-            if tail.len() != case_count.checked_mul(2)?.checked_add(2)?
-                || fields.len() != case_count.checked_add(5)?
-                || fields.get(3)?.trim() != case_count.to_string()
+            let case_count = tail[1]
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| anyhow!("invalid switch case count"))?;
+            if tail.len()
+                != case_count
+                    .checked_mul(2)
+                    .and_then(|count| count.checked_add(2))
+                    .ok_or_else(|| anyhow!("switch case count overflow"))?
+                || fields.len()
+                    != case_count
+                        .checked_add(5)
+                        .ok_or_else(|| anyhow!("switch record length overflow"))?
+                || fields[3].trim().parse::<usize>().ok() != Some(case_count)
             {
-                return None;
+                bail!("mismatched switch case count");
             }
             let mut cases = Vec::with_capacity(case_count);
             for index in 0..case_count {
                 cases.push(FlowchartCase {
-                    name: parse_1c_string(fields.get(4 + index)?)?,
-                    description: parse_flowchart_localized(tail.get(2 + index * 2)?)?,
-                    back_color: parse_flowchart_color(tail.get(3 + index * 2)?, object_refs)?,
+                    name: parse_1c_string(fields[4 + index])
+                        .ok_or_else(|| anyhow!("invalid switch case name"))?,
+                    description: parse_flowchart_localized(tail[2 + index * 2])
+                        .ok_or_else(|| anyhow!("invalid switch case description"))?,
+                    back_color: parse_flowchart_color(tail[3 + index * 2], object_refs)
+                        .ok_or_else(|| anyhow!("invalid switch case color"))?,
                 });
             }
             properties.cases = cases;
-            events =
-                parse_flowchart_named_events(fields.get(4 + case_count)?, &["SwitchProcessing"])?;
+            events = parse_flowchart_named_events(fields[4 + case_count], &["SwitchProcessing"])
+                .ok_or_else(|| anyhow!("invalid switch events"))?;
             ("Switch", properties)
         }
-        "7" => (
+        7 => (
             "Split",
-            parse_flowchart_shape_graphics(fields.get(2)?, object_refs)?,
+            parse_flowchart_shape_graphics(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing split shape graphics"))?,
+                object_refs,
+            )?,
         ),
-        "8" => (
+        8 => (
             "Join",
-            parse_flowchart_shape_graphics(fields.get(2)?, object_refs)?,
+            parse_flowchart_shape_graphics(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing join shape graphics"))?,
+                object_refs,
+            )?,
         ),
-        "9" => {
-            let properties = parse_flowchart_shape_graphics(fields.get(2)?, object_refs)?;
-            events = parse_flowchart_named_events(fields.get(3)?, &["Processing"])?;
+        9 => {
+            let properties = parse_flowchart_shape_graphics(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing processing shape graphics"))?,
+                object_refs,
+            )?;
+            events = parse_flowchart_named_events(
+                fields
+                    .get(3)
+                    .ok_or_else(|| anyhow!("missing processing events"))?,
+                &["Processing"],
+            )
+            .ok_or_else(|| anyhow!("invalid processing events"))?;
             ("Processing", properties)
         }
-        "10" => {
-            let (mut properties, tail) =
-                parse_flowchart_shape_graphics_with_tail(fields.get(2)?, object_refs)?;
-            if tail.len() != 1 || tail.first()?.trim() != "1" || fields.len() != 6 {
-                return None;
+        10 => {
+            let (mut properties, tail) = parse_flowchart_shape_graphics_with_tail(
+                fields
+                    .get(2)
+                    .ok_or_else(|| anyhow!("missing subprocess shape graphics"))?,
+                object_refs,
+            )?;
+            if tail.len() != 1 || parse_canonical_i64(tail[0]) != Some(1) || fields.len() != 6 {
+                bail!("invalid subprocess record");
             }
             // The zero UUID is the empty subprocess the platform still writes
             // as `<Subprocess/>` (Документооборот КОРП,
             // `BusinessProcesses/КомплексныйПроцесс`); a non-zero UUID that
             // resolves to no object refuses the scheme rather than silently
             // dropping the reference.
-            properties.subprocess = match parse_non_zero_uuid(fields.get(4)?.trim()) {
-                Some(uuid) => Some(object_refs.get(&uuid)?.clone()),
+            properties.subprocess = match parse_non_zero_uuid(fields[4].trim()) {
+                Some(uuid) => Some(
+                    object_refs
+                        .get(&uuid)
+                        .ok_or_else(|| anyhow!("unresolved subprocess reference {uuid}"))?
+                        .clone(),
+                ),
                 None => {
-                    if !is_uuid_text(fields.get(4)?.trim()) {
-                        return None;
+                    if !is_uuid_text(fields[4].trim()) {
+                        bail!("invalid subprocess reference");
                     }
                     Some(String::new())
                 }
             };
-            properties.task_description = fields.get(5).and_then(|value| parse_1c_string(value));
+            properties.task_description = parse_1c_string(fields[5]);
             events = parse_flowchart_named_events(
-                fields.get(3)?,
+                fields[3],
                 &[
                     "BeforeCreateTasks",
                     "OnCreateTask",
@@ -7867,13 +8089,14 @@ fn parse_flowchart_item(
                     "BeforeExecute",
                     "BeforeCreateSubBusinessProcesses",
                 ],
-            )?;
+            )
+            .ok_or_else(|| anyhow!("invalid subprocess events"))?;
             ("SubBusinessProcess", properties)
         }
-        _ => return None,
+        other => bail!("unsupported flowchart item kind {other}"),
     };
 
-    Some(FlowchartItem {
+    Ok(FlowchartItem {
         tag,
         id: base.id,
         uuid: base.uuid,
@@ -7955,45 +8178,76 @@ fn flowchart_item_properties(style: FlowchartItemStyle) -> FlowchartItemProperti
 fn parse_flowchart_item_style(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<FlowchartItemStyle> {
+) -> Result<FlowchartItemStyle> {
     use ibcmd_schema::graphical_scheme as layout;
-    let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != layout::STYLE_FIELDS
-        || fields.first()?.trim() != layout::STYLE_VERSION.to_string()
-        || fields.get(layout::STYLE_RESERVED)?.trim() != layout::STYLE_RESERVED_VALUE.to_string()
-    {
-        return None;
+    let fields =
+        split_1c_braced_fields(text, 0).ok_or_else(|| anyhow!("invalid flowchart style tuple"))?;
+    let version = fields
+        .first()
+        .and_then(|value| parse_canonical_i64(value))
+        .ok_or_else(|| anyhow!("invalid flowchart style version"))?;
+    match (version, fields.len()) {
+        (layout::STYLE_LEGACY_VERSION, layout::STYLE_LEGACY_FIELDS) => {}
+        (layout::STYLE_VERSION, layout::STYLE_FIELDS) => {
+            let reserved = fields[layout::STYLE_RESERVED].trim();
+            if parse_canonical_i64(reserved) != Some(layout::STYLE_RESERVED_VALUE) {
+                bail!("unsupported flowchart style reserved value {reserved}");
+            }
+        }
+        (other, len) => {
+            bail!("unsupported flowchart style version {other} with {len} fields");
+        }
     }
-    Some(FlowchartItemStyle {
-        back_color: parse_flowchart_color(fields.get(1)?, object_refs)?,
-        line_color: parse_flowchart_color(fields.get(2)?, object_refs)?,
-        text_color: parse_flowchart_color(fields.get(3)?, object_refs)?,
-        font: parse_flowchart_font_tuple(fields.get(4)?)?,
-        tooltip: parse_flowchart_localized(fields.get(5)?)?,
-        horizontal_align: match fields.get(6)?.trim() {
-            "0" => "Left",
-            "1" => "Center",
-            "2" => "Right",
-            _ => return None,
-        },
-        vertical_align:
-            ibcmd_metadata_model::metadata_model::bodies_flowchart::vertical_align_name(
-                fields.get(7)?.trim(),
-            )?,
-        picture_location: match fields.get(8)?.trim() {
-            "1" => "Left",
-            "2" => "Top",
-            "5" => "Center",
-            _ => return None,
-        },
-        group_number: fields
-            .get(layout::STYLE_GROUP_NUMBER)?
+    let horizontal_align = parse_canonical_i64(fields[6])
+        .and_then(layout::horizontal_align_name)
+        .ok_or_else(|| {
+            anyhow!(
+                "unsupported flowchart horizontal align {}",
+                fields[6].trim()
+            )
+        })?;
+    let vertical_align =
+        ibcmd_metadata_model::metadata_model::bodies_flowchart::vertical_align_name(
+            fields[7].trim(),
+        )
+        .ok_or_else(|| anyhow!("unsupported flowchart vertical align {}", fields[7].trim()))?;
+    let picture_location = parse_canonical_i64(fields[8])
+        .and_then(layout::picture_location_name)
+        .ok_or_else(|| {
+            anyhow!(
+                "unsupported flowchart picture location {}",
+                fields[8].trim()
+            )
+        })?;
+    Ok(FlowchartItemStyle {
+        back_color: parse_flowchart_color(fields[1], object_refs)
+            .ok_or_else(|| anyhow!("invalid flowchart style back color"))?,
+        line_color: parse_flowchart_color(fields[2], object_refs)
+            .ok_or_else(|| anyhow!("invalid flowchart style line color"))?,
+        text_color: parse_flowchart_color(fields[3], object_refs)
+            .ok_or_else(|| anyhow!("invalid flowchart style text color"))?,
+        font: parse_flowchart_font_tuple(fields[4])
+            .ok_or_else(|| anyhow!("invalid flowchart style font"))?,
+        tooltip: parse_flowchart_localized(fields[5])
+            .ok_or_else(|| anyhow!("invalid flowchart style tooltip"))?,
+        horizontal_align,
+        vertical_align,
+        picture_location,
+        group_number: fields[layout::STYLE_GROUP_NUMBER]
             .trim()
             .parse()
-            .ok()?,
-        z_order: parse_flowchart_number(fields.get(9)?)?,
-        hyperlink: parse_1c_bool_field(Some(fields.get(10)?))?,
-        transparent: parse_1c_bool_field(Some(fields.get(11)?))?,
+            .map_err(|_| {
+                anyhow!(
+                    "invalid flowchart style group number {}",
+                    fields[layout::STYLE_GROUP_NUMBER].trim()
+                )
+            })?,
+        z_order: parse_flowchart_number(fields[9])
+            .ok_or_else(|| anyhow!("invalid flowchart style z-order"))?,
+        hyperlink: parse_1c_bool_field(Some(fields[10]))
+            .ok_or_else(|| anyhow!("invalid flowchart style hyperlink flag"))?,
+        transparent: parse_1c_bool_field(Some(fields[11]))
+            .ok_or_else(|| anyhow!("invalid flowchart style transparent flag"))?,
     })
 }
 
@@ -8007,72 +8261,123 @@ fn parse_flowchart_picture_size(value: &str) -> Option<&'static str> {
     }
 }
 
-/// The picture slot: `{4, kind, ...}`. Kind `0` is the empty picture the
-/// platform writes as `<Picture/>`; kind `1` names a standard platform
-/// picture by UUID; kind `3` carries the image inline as `#base64:` and is
-/// published beside the scheme as `Items/<item>/Picture.<ext>`. Any other
-/// kind refuses the whole scheme rather than dropping the picture.
-fn parse_flowchart_picture(text: &str) -> Option<FlowchartPicture> {
-    let fields = split_1c_braced_fields(text, 0)?;
-    if fields.first()?.trim() != "4"
-        || fields.get(3)?.trim() != "\"\""
-        || fields.get(4)?.trim() != "-1"
-        || fields.get(5)?.trim() != "-1"
-    {
-        return None;
+/// The picture slot: `{4, kind, ...}` or legacy empty `{3, 0, {0}, "", -1, -1, 1, 0}`.
+/// Kind `0` is the empty picture the platform writes as an empty element; kind `1`
+/// names a standard platform picture by UUID; kind `3` carries the image inline as
+/// base64 and is published beside the scheme as `Items/<item>/Picture.<ext>`.
+/// Any other kind, version, or length refuses the whole scheme rather than dropping the picture.
+fn parse_flowchart_picture(text: &str) -> Result<FlowchartPicture> {
+    use ibcmd_schema::graphical_scheme as layout;
+    let fields = split_1c_braced_fields(text, 0)
+        .ok_or_else(|| anyhow!("invalid flowchart picture tuple"))?;
+    let version = fields
+        .first()
+        .and_then(|value| parse_canonical_i64(value))
+        .ok_or_else(|| anyhow!("invalid flowchart picture version"))?;
+    let kind = fields
+        .get(1)
+        .and_then(|value| parse_canonical_i64(value))
+        .ok_or_else(|| anyhow!("invalid flowchart picture kind"))?;
+    let common_header_ok = fields.len() >= layout::PICTURE_LEGACY_EMPTY_FIELDS
+        && fields[3].trim() == layout::EMPTY_QUOTED_STRING
+        && parse_canonical_i64(fields[4]) == Some(-1)
+        && parse_canonical_i64(fields[5]) == Some(-1);
+    if !common_header_ok {
+        bail!(
+            "unsupported flowchart picture header (version {version}, kind {kind}, {} fields)",
+            fields.len()
+        );
     }
-    match fields.get(1)?.trim() {
-        "0" => {
-            if fields.len() != 9
-                || split_1c_braced_fields(fields.get(2)?, 0)? != vec!["0"]
-                || fields.get(6)?.trim() != "1"
-                || fields.get(7)?.trim() != "0"
-                || fields.get(8)?.trim() != "\"\""
-            {
-                return None;
+    match kind {
+        layout::EMPTY_PICTURE_KIND => {
+            let mask = split_1c_braced_fields(fields[2], 0)
+                .ok_or_else(|| anyhow!("invalid empty flowchart picture mask"))?;
+            let mask_ok = mask.len() == 1 && parse_canonical_i64(mask[0]) == Some(0);
+            let flags_ok = parse_canonical_i64(fields[6]) == Some(1)
+                && parse_canonical_i64(fields[7]) == Some(0);
+            let version_ok = match (version, fields.len()) {
+                (layout::PICTURE_LEGACY_VERSION, layout::PICTURE_LEGACY_EMPTY_FIELDS) => true,
+                (layout::PICTURE_RECORD_VERSION, layout::PICTURE_EMPTY_FIELDS) => {
+                    fields[8].trim() == layout::EMPTY_QUOTED_STRING
+                }
+                _ => false,
+            };
+            if !mask_ok || !flags_ok || !version_ok {
+                bail!(
+                    "unsupported empty flowchart picture version {version} with {} fields",
+                    fields.len()
+                );
             }
-            Some(FlowchartPicture::Empty)
+            Ok(FlowchartPicture::Empty)
         }
-        "1" => {
-            if fields.len() != 9 || fields.get(7)?.trim() != "0" || fields.get(8)?.trim() != "\"\""
+        layout::REF_PICTURE_KIND => {
+            if version != layout::PICTURE_RECORD_VERSION
+                || fields.len() != layout::PICTURE_REF_FIELDS
+                || parse_canonical_i64(fields[7]) != Some(0)
+                || fields[8].trim() != layout::EMPTY_QUOTED_STRING
             {
-                return None;
+                bail!(
+                    "unsupported reference flowchart picture version {version} with {} fields",
+                    fields.len()
+                );
             }
-            let payload = split_1c_braced_fields(fields.get(2)?, 0)?;
-            if payload.len() != 2 || payload.first()?.trim() != "0" {
-                return None;
+            let payload = split_1c_braced_fields(fields[2], 0)
+                .ok_or_else(|| anyhow!("invalid reference flowchart picture payload"))?;
+            if payload.len() != 2 || parse_canonical_i64(payload[0]) != Some(0) {
+                bail!("invalid reference flowchart picture payload");
             }
-            Some(FlowchartPicture::Ref {
-                reference: standard_picture_name(payload.get(1)?.trim())?,
-                load_transparent: parse_1c_bool_field(Some(fields.get(6)?))?,
+            Ok(FlowchartPicture::Ref {
+                reference: standard_picture_name(payload[1].trim())
+                    .ok_or_else(|| anyhow!("unknown standard flowchart picture"))?,
+                load_transparent: parse_1c_bool_field(Some(fields[6]))
+                    .ok_or_else(|| anyhow!("invalid flowchart picture transparency flag"))?,
             })
         }
-        "3" => {
-            if fields.len() != 10
-                || split_1c_braced_fields(fields.get(2)?, 0)? != vec!["0"]
-                || fields.get(8)?.trim() != "0"
-                || fields.get(9)?.trim() != "\"\""
+        layout::INLINE_PICTURE_KIND => {
+            let mask = split_1c_braced_fields(fields[2], 0)
+                .ok_or_else(|| anyhow!("invalid inline flowchart picture mask"))?;
+            if version != layout::PICTURE_RECORD_VERSION
+                || fields.len() != layout::PICTURE_INLINE_FIELDS
+                || mask.len() != 1
+                || parse_canonical_i64(mask[0]) != Some(0)
+                || parse_canonical_i64(fields[8]) != Some(0)
+                || fields[9].trim() != layout::EMPTY_QUOTED_STRING
             {
-                return None;
+                bail!(
+                    "unsupported inline flowchart picture version {version} with {} fields",
+                    fields.len()
+                );
             }
-            let mut payload = fields.get(7)?.trim();
-            let mut inner = split_1c_braced_fields(payload, 0)?;
-            while inner.len() == 1 && inner.first()?.trim_start().starts_with('{') {
-                payload = inner.first()?.trim();
-                inner = split_1c_braced_fields(payload, 0)?;
+            let mut payload = fields[7].trim();
+            let mut inner = split_1c_braced_fields(payload, 0)
+                .ok_or_else(|| anyhow!("invalid inline flowchart picture payload"))?;
+            while inner.len() == 1 && inner[0].trim_start().starts_with('{') {
+                payload = inner[0].trim();
+                inner = split_1c_braced_fields(payload, 0)
+                    .ok_or_else(|| anyhow!("invalid nested inline flowchart picture payload"))?;
             }
             if inner.len() != 1 {
-                return None;
+                bail!("invalid inline flowchart picture wrapper");
             }
-            let encoded = inner.first()?.trim().strip_prefix("#base64:")?;
-            let data = ibcmd_1c_text::decode_base64_mime_lenient(encoded)?;
-            Some(FlowchartPicture::Embedded {
-                file_name: format!("Picture.{}", flowchart_picture_extension(&data)?),
+            let encoded = inner[0]
+                .trim()
+                .strip_prefix(ibcmd_schema::business_task::BASE64_MARKER)
+                .ok_or_else(|| anyhow!("missing inline flowchart picture base64 prefix"))?;
+            let data = ibcmd_1c_text::decode_base64_mime_lenient(encoded)
+                .ok_or_else(|| anyhow!("invalid inline flowchart picture base64"))?;
+            let ext = flowchart_picture_extension(&data)
+                .ok_or_else(|| anyhow!("unsupported inline flowchart picture format"))?;
+            Ok(FlowchartPicture::Embedded {
+                file_name: format!("Picture.{ext}"),
                 data,
-                load_transparent: parse_1c_bool_field(Some(fields.get(6)?))?,
+                load_transparent: parse_1c_bool_field(Some(fields[6]))
+                    .ok_or_else(|| anyhow!("invalid flowchart picture transparency flag"))?,
             })
         }
-        _ => None,
+        other => bail!(
+            "unsupported flowchart picture kind {other} (version {version}, {} fields)",
+            fields.len()
+        ),
     }
 }
 
@@ -8126,41 +8431,92 @@ fn parse_flowchart_line_record(text: &str) -> Option<FlowchartLineRecord> {
 fn parse_flowchart_shape_graphics_with_tail<'a>(
     text: &'a str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<(FlowchartItemProperties, Vec<&'a str>)> {
-    let outer = split_1c_braced_fields(text, 0)?;
+) -> Result<(FlowchartItemProperties, Vec<&'a str>)> {
+    let outer = split_1c_braced_fields(text, 0)
+        .ok_or_else(|| anyhow!("invalid flowchart shape wrapper"))?;
     if outer.len() != 1 {
-        return None;
+        bail!("invalid flowchart shape wrapper length {}", outer.len());
     }
-    let wrapper = split_1c_braced_fields(outer.first()?, 0)?;
-    let geometry = split_1c_braced_fields(wrapper.first()?, 0)?;
-    if geometry.get(1)?.trim() != "5" {
-        return None;
+    let wrapper = split_1c_braced_fields(outer[0], 0)
+        .ok_or_else(|| anyhow!("invalid flowchart shape inner wrapper"))?;
+    let geometry = split_1c_braced_fields(
+        wrapper
+            .first()
+            .ok_or_else(|| anyhow!("missing flowchart shape geometry"))?,
+        0,
+    )
+    .ok_or_else(|| anyhow!("invalid flowchart shape geometry"))?;
+    if geometry.get(1).and_then(|value| parse_canonical_i64(value))
+        != Some(ibcmd_schema::business_task::SHAPE_GEOMETRY_VERSION)
+    {
+        bail!("unsupported flowchart shape geometry version");
     }
-    let style = parse_flowchart_item_style(geometry.first()?, object_refs)?;
+    let style = parse_flowchart_item_style(geometry[0], object_refs)?;
     let mut properties = flowchart_item_properties(style);
     properties.location = Some(FlowchartLocation {
-        left: parse_flowchart_number(geometry.get(2)?)?,
-        top: parse_flowchart_number(geometry.get(3)?)?,
-        right: parse_flowchart_number(geometry.get(4)?)?,
-        bottom: parse_flowchart_number(geometry.get(5)?)?,
+        left: parse_flowchart_number(
+            geometry
+                .get(2)
+                .ok_or_else(|| anyhow!("missing shape left coordinate"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid shape left coordinate"))?,
+        top: parse_flowchart_number(
+            geometry
+                .get(3)
+                .ok_or_else(|| anyhow!("missing shape top coordinate"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid shape top coordinate"))?,
+        right: parse_flowchart_number(
+            geometry
+                .get(4)
+                .ok_or_else(|| anyhow!("missing shape right coordinate"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid shape right coordinate"))?,
+        bottom: parse_flowchart_number(
+            geometry
+                .get(5)
+                .ok_or_else(|| anyhow!("missing shape bottom coordinate"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid shape bottom coordinate"))?,
     });
-    let point_count = geometry.get(6)?.trim().parse::<usize>().ok()?;
-    let rest = point_count.checked_mul(2)?.checked_add(7)?;
-    if geometry.len() != rest.checked_add(3)? {
-        return None;
+    let point_count = geometry
+        .get(6)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("invalid shape outline point count"))?;
+    let rest = point_count
+        .checked_mul(2)
+        .and_then(|count| count.checked_add(7))
+        .ok_or_else(|| anyhow!("shape outline point count overflow"))?;
+    if rest.checked_add(3) != Some(geometry.len()) {
+        bail!(
+            "shape outline point count {point_count} does not match {} geometry fields",
+            geometry.len()
+        );
     }
-    properties.picture_size = parse_flowchart_picture_size(geometry.get(rest)?)?;
-    properties.picture = parse_flowchart_picture(geometry.get(rest + 1)?)?;
-    properties.border = Some(parse_flowchart_line_record(geometry.get(rest + 2)?)?);
-    Some((properties, wrapper[1..].to_vec()))
+    properties.picture_size = parse_flowchart_picture_size(geometry[rest]).ok_or_else(|| {
+        anyhow!(
+            "unsupported flowchart picture size {}",
+            geometry[rest].trim()
+        )
+    })?;
+    properties.picture = parse_flowchart_picture(geometry[rest + 1])?;
+    properties.border = Some(
+        parse_flowchart_line_record(geometry[rest + 2])
+            .ok_or_else(|| anyhow!("invalid flowchart shape border"))?,
+    );
+    Ok((properties, wrapper[1..].to_vec()))
 }
 
 fn parse_flowchart_shape_graphics(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<FlowchartItemProperties> {
+) -> Result<FlowchartItemProperties> {
     let (properties, tail) = parse_flowchart_shape_graphics_with_tail(text, object_refs)?;
-    (tail.len() == 1 && tail.first()?.trim() == "1").then_some(properties)
+    if tail.len() == 1 && parse_canonical_i64(tail[0]) == Some(1) {
+        Ok(properties)
+    } else {
+        bail!("invalid flowchart shape tail")
+    }
 }
 
 /// Decoration geometry: `{{style, 6, left, top, right, bottom, picture size,
@@ -8172,36 +8528,48 @@ fn parse_flowchart_shape_graphics(
 fn parse_flowchart_decoration_graphics(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<FlowchartItemProperties> {
-    let outer = split_1c_braced_fields(text, 0)?;
+) -> Result<FlowchartItemProperties> {
+    let outer = split_1c_braced_fields(text, 0)
+        .ok_or_else(|| anyhow!("invalid flowchart decoration wrapper"))?;
     if outer.len() != 1 {
-        return None;
+        bail!(
+            "invalid flowchart decoration wrapper length {}",
+            outer.len()
+        );
     }
-    let geometry = split_1c_braced_fields(outer.first()?, 0)?;
+    let geometry = split_1c_braced_fields(outer[0], 0)
+        .ok_or_else(|| anyhow!("invalid flowchart decoration geometry"))?;
     if geometry.len() != 12
-        || geometry.get(1)?.trim() != "6"
-        || !matches!(geometry.get(8)?.trim(), "0" | "1")
-        || geometry.get(10)?.trim() != "0"
-        || geometry.get(11)?.trim() != "0"
+        || parse_canonical_i64(geometry[1])
+            != Some(ibcmd_schema::graphical_scheme::DECORATION_GEOMETRY_VERSION)
+        || !matches!(parse_canonical_i64(geometry[8]), Some(0 | 1))
+        || parse_canonical_i64(geometry[10]) != Some(0)
+        || parse_canonical_i64(geometry[11]) != Some(0)
     {
-        return None;
+        bail!("invalid flowchart decoration geometry framing");
     }
-    let style = parse_flowchart_item_style(geometry.first()?, object_refs)?;
+    let style = parse_flowchart_item_style(geometry[0], object_refs)?;
     let mut properties = flowchart_item_properties(style);
     properties.location = Some(FlowchartLocation {
-        left: parse_flowchart_number(geometry.get(2)?)?,
-        top: parse_flowchart_number(geometry.get(3)?)?,
-        right: parse_flowchart_number(geometry.get(4)?)?,
-        bottom: parse_flowchart_number(geometry.get(5)?)?,
+        left: parse_flowchart_number(geometry[2])
+            .ok_or_else(|| anyhow!("invalid decoration left coordinate"))?,
+        top: parse_flowchart_number(geometry[3])
+            .ok_or_else(|| anyhow!("invalid decoration top coordinate"))?,
+        right: parse_flowchart_number(geometry[4])
+            .ok_or_else(|| anyhow!("invalid decoration right coordinate"))?,
+        bottom: parse_flowchart_number(geometry[5])
+            .ok_or_else(|| anyhow!("invalid decoration bottom coordinate"))?,
     });
-    properties.picture_size = parse_flowchart_picture_size(geometry.get(6)?)?;
-    properties.picture = parse_flowchart_picture(geometry.get(7)?)?;
+    properties.picture_size = parse_flowchart_picture_size(geometry[6])
+        .ok_or_else(|| anyhow!("unsupported decoration picture size {}", geometry[6].trim()))?;
+    properties.picture = parse_flowchart_picture(geometry[7])?;
     properties.shape = Some(
         ibcmd_metadata_model::metadata_model::bodies_flowchart::decoration_shape_name(
-            geometry.get(9)?.trim(),
-        )?,
+            geometry[9].trim(),
+        )
+        .ok_or_else(|| anyhow!("unsupported decoration shape {}", geometry[9].trim()))?,
     );
-    Some(properties)
+    Ok(properties)
 }
 
 /// Line geometry: `{{style, 6, n, points..., line, text_location, from_port,
@@ -8210,66 +8578,130 @@ fn parse_flowchart_decoration_graphics(
 fn parse_flowchart_line_graphics(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<FlowchartItemProperties> {
-    let outer = split_1c_braced_fields(text, 0)?;
+) -> Result<FlowchartItemProperties> {
+    let outer =
+        split_1c_braced_fields(text, 0).ok_or_else(|| anyhow!("invalid flowchart line wrapper"))?;
     if outer.len() != 1 {
-        return None;
+        bail!("invalid flowchart line wrapper length {}", outer.len());
     }
-    let geometry = split_1c_braced_fields(outer.first()?, 0)?;
-    if geometry.get(1)?.trim() != "6" {
-        return None;
+    let geometry = split_1c_braced_fields(outer[0], 0)
+        .ok_or_else(|| anyhow!("invalid flowchart line geometry"))?;
+    if geometry.get(1).and_then(|value| parse_canonical_i64(value))
+        != Some(ibcmd_schema::business_task::LINE_GEOMETRY_VERSION)
+    {
+        bail!("unsupported flowchart line geometry version");
     }
-    let style = parse_flowchart_item_style(geometry.first()?, object_refs)?;
+    let style = parse_flowchart_item_style(geometry[0], object_refs)?;
     let mut properties = flowchart_item_properties(style);
-    let point_count = geometry.get(2)?.trim().parse::<usize>().ok()?;
+    let point_count = geometry
+        .get(2)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("invalid flowchart line pivot point count"))?;
     let mut points = Vec::with_capacity(point_count);
     let mut index = 3usize;
     for _ in 0..point_count {
         points.push(FlowchartPoint {
-            x: parse_flowchart_number(geometry.get(index)?)?,
-            y: parse_flowchart_number(geometry.get(index + 1)?)?,
+            x: parse_flowchart_number(
+                geometry
+                    .get(index)
+                    .ok_or_else(|| anyhow!("missing line pivot x"))?,
+            )
+            .ok_or_else(|| anyhow!("invalid line pivot x"))?,
+            y: parse_flowchart_number(
+                geometry
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("missing line pivot y"))?,
+            )
+            .ok_or_else(|| anyhow!("invalid line pivot y"))?,
         });
         index += 2;
     }
     properties.pivot_points = points;
-    properties.line = Some(parse_flowchart_line_record(geometry.get(index)?)?);
-    properties.text_location = match geometry.get(index + 1)?.trim() {
-        "0" => "FirstSegment",
-        "1" => "Middle",
-        _ => return None,
-    };
+    properties.line = Some(
+        parse_flowchart_line_record(
+            geometry
+                .get(index)
+                .ok_or_else(|| anyhow!("missing line record"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid line record"))?,
+    );
+    properties.text_location = geometry
+        .get(index + 1)
+        .and_then(|value| parse_canonical_i64(value))
+        .and_then(ibcmd_schema::graphical_scheme::text_location_name)
+        .ok_or_else(|| anyhow!("unsupported flowchart line text location"))?;
     properties.from = Some(FlowchartConnectionEnd {
         item: String::new(),
-        port_index: parse_flowchart_number(geometry.get(index + 2)?)?,
+        port_index: parse_flowchart_number(
+            geometry
+                .get(index + 2)
+                .ok_or_else(|| anyhow!("missing line source port"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid line source port"))?,
     });
     properties.to = Some(FlowchartConnectionEnd {
         item: String::new(),
-        port_index: parse_flowchart_number(geometry.get(index + 3)?)?,
+        port_index: parse_flowchart_number(
+            geometry
+                .get(index + 3)
+                .ok_or_else(|| anyhow!("missing line target port"))?,
+        )
+        .ok_or_else(|| anyhow!("invalid line target port"))?,
     });
-    let segment_count = geometry.get(index + 4)?.trim().parse::<usize>().ok()?;
+    let segment_count = geometry
+        .get(index + 4)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("invalid flowchart line segment count"))?;
     index += 5;
     let mut segments = Vec::with_capacity(segment_count);
     for _ in 0..segment_count {
         segments.push(FlowchartSegment {
             start: FlowchartPoint {
-                x: parse_flowchart_number(geometry.get(index)?)?,
-                y: parse_flowchart_number(geometry.get(index + 1)?)?,
+                x: parse_flowchart_number(
+                    geometry
+                        .get(index)
+                        .ok_or_else(|| anyhow!("missing segment start x"))?,
+                )
+                .ok_or_else(|| anyhow!("invalid segment start x"))?,
+                y: parse_flowchart_number(
+                    geometry
+                        .get(index + 1)
+                        .ok_or_else(|| anyhow!("missing segment start y"))?,
+                )
+                .ok_or_else(|| anyhow!("invalid segment start y"))?,
             },
             end: FlowchartPoint {
-                x: parse_flowchart_number(geometry.get(index + 2)?)?,
-                y: parse_flowchart_number(geometry.get(index + 3)?)?,
+                x: parse_flowchart_number(
+                    geometry
+                        .get(index + 2)
+                        .ok_or_else(|| anyhow!("missing segment end x"))?,
+                )
+                .ok_or_else(|| anyhow!("invalid segment end x"))?,
+                y: parse_flowchart_number(
+                    geometry
+                        .get(index + 3)
+                        .ok_or_else(|| anyhow!("missing segment end y"))?,
+                )
+                .ok_or_else(|| anyhow!("invalid segment end y"))?,
             },
-            index: parse_flowchart_number(geometry.get(index + 4)?)?,
+            index: parse_flowchart_number(
+                geometry
+                    .get(index + 4)
+                    .ok_or_else(|| anyhow!("missing segment index"))?,
+            )
+            .ok_or_else(|| anyhow!("invalid segment index"))?,
         });
         index += 5;
     }
     properties.manually_moved_segments = segments;
     if geometry.len() != index + 2 {
-        return None;
+        bail!("invalid flowchart line trailing arrow count");
     }
-    properties.begin_arrow = parse_flowchart_arrow(geometry.get(index)?)?;
-    properties.end_arrow = parse_flowchart_arrow(geometry.get(index + 1)?)?;
-    Some(properties)
+    properties.begin_arrow = parse_flowchart_arrow(geometry[index])
+        .ok_or_else(|| anyhow!("unsupported begin arrow {}", geometry[index].trim()))?;
+    properties.end_arrow = parse_flowchart_arrow(geometry[index + 1])
+        .ok_or_else(|| anyhow!("unsupported end arrow {}", geometry[index + 1].trim()))?;
+    Ok(properties)
 }
 
 fn parse_flowchart_arrow(value: &str) -> Option<&'static str> {
