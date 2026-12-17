@@ -2256,9 +2256,9 @@ pub fn try_parse_moxel_spreadsheet_text(
     )
 }
 
-fn strip_moxel_base_sheet_tail<'a>(
-    fields: Vec<&'a str>,
-) -> (Vec<&'a str>, Option<(&'a str, MoxelExtensionMethod)>) {
+fn strip_moxel_base_sheet_tail(
+    fields: Vec<&str>,
+) -> (Vec<&str>, Option<(&str, MoxelExtensionMethod)>) {
     let len = fields.len();
     if len < 10 {
         return (fields, None);
