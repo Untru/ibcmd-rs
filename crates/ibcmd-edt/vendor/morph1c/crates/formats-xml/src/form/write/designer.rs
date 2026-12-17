@@ -432,6 +432,18 @@ pub(crate) fn designer_auto_command_bar(
     if !acb.visible {
         el.push(OutElement::leaf("", "Visible", "false"));
     }
+    if let Some(PropertyValue::Localized(pairs)) = &acb.tool_tip {
+        if !pairs.is_empty() {
+            let mut t = OutElement::branch("", "ToolTip");
+            for (lang, content) in pairs {
+                let mut it = OutElement::branch("v8", "item");
+                it.push(OutElement::leaf("v8", "lang", lang.as_str().to_string()));
+                it.push(OutElement::leaf("v8", "content", content.clone()));
+                t.push(it);
+            }
+            el.push(t);
+        }
+    }
     // Designer опускает `Left` (свой ACB-дефолт); эмитит иное.
     if let Some(h) = &acb.horizontal_align {
         if h != "Left" {

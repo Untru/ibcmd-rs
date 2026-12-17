@@ -641,6 +641,10 @@ pub(crate) fn read_designer_auto_command_bar(el: &Element) -> Result<AutoCommand
         a.value.clone()
     });
     // Дочерние контролы панели `<ChildItems>` (как правило Button-команды).
+    let tool_tip = match el.child("ToolTip").filter(|c| c.prefix.is_empty()) {
+        Some(tt) => Some(read_designer_title(tt, false)?),
+        None => None,
+    };
     let items = match el.child("ChildItems").filter(|c| c.prefix.is_empty()) {
         Some(ci) => read_designer_child_items(ci)?,
         None => Vec::new(),
@@ -675,13 +679,14 @@ pub(crate) fn read_designer_auto_command_bar(el: &Element) -> Result<AutoCommand
     };
     expect_only_children(
         el,
-        &["Visible", "HorizontalAlign", "Autofill", "ChildItems"],
+        &["Visible", "ToolTip", "HorizontalAlign", "Autofill", "ChildItems"],
     )?;
     Ok(AutoCommandBar {
         name,
         id,
         horizontal_align: ha,
         display_importance,
+        tool_tip,
         auto_fill,
         items,
         visible,

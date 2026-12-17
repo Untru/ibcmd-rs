@@ -405,6 +405,9 @@ pub struct AutoCommandBar {
     /// УправлениеПодключениемDSS.ЗаявлениеНаИзменениеРеквизитовПодключения: EDT
     /// name→id→displayImportance=Low→items; Designer `DisplayImportance="Low"`-атрибут).
     pub display_importance: Option<String>,
+    /// Локализованная подсказка (`toolTip`/`ToolTip`); `None` = пусто, оба формата опускают.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tip: Option<PropertyValue>,
     /// Автозаполнение панели (`autoFill`/`Autofill`) — ДАННЫЕ с ПЕР-ФОРМАТНЫМИ дефолтами
     /// (cross-сверка 104/104 ACB корпуса): EDT-дефолт `false` (эмитит `<autoFill>true`),
     /// Designer-дефолт `true` (эмитит `<Autofill>false`). X-сравним по значению.

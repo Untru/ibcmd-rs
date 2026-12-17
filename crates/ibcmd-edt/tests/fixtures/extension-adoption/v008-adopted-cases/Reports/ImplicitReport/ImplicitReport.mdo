@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Report xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000311">
+  <producedTypes>
+    <objectType typeId="dd000321-0000-4000-8000-000000000311" valueTypeId="dd000322-0000-4000-8000-000000000311"/>
+    <managerType typeId="dd000323-0000-4000-8000-000000000311" valueTypeId="dd000324-0000-4000-8000-000000000311"/>
+  </producedTypes>
+  <name>ImplicitReport</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ReportExtension"/>
+  <useStandardCommands>true</useStandardCommands>
+  <templates uuid="ee000000-0000-4000-8000-000000000312">
+    <name>ImplicitTextTpl</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicTemplateExtension">
+      <template>Extended</template>
+      <templateType>Checked</templateType>
+    </extension>
+    <templateType>TextDocument</templateType>
+  </templates>
+</mdclass:Report>

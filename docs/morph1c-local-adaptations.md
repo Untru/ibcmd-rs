@@ -250,3 +250,26 @@ with refreshed hashes in `LOCAL-FILES.json`:
   re-applying pure-LF framing to the round-trip self-check bytes, matching the
   existing `read_hpwa` pattern. Mixed CRLF/LF, BOM, and unmodelled markup remain
   strictly rejected.
+
+## Form blackAndWhiteView and Button/Addition/AutoCommandBar toolTip (#1261)
+
+Approved scope for #1261 on 2026-12-17, extending the pinned upstream snapshot.
+The patch updates 13 form-spec/codec files under
+`crates/ibcmd-edt/vendor/morph1c/crates/`, with refreshed hashes in
+`LOCAL-FILES.json`:
+
+- `core/src/spec/forms/controls/form_field/{consts,specs}.rs`,
+  `formats-xml/src/form/tables/field/document_picture.rs`, and
+  `formats-xml/src/form/tables/des_order.rs` expose `blackAndWhiteView`
+  (`BlackAndWhiteView`, symmetric Bool) on `SpreadSheetDocFieldExtInfo` right
+  before `protection` (`Protection`), verified against native `ibcmd 8.3.27.2214`.
+- `core/src/spec/forms/controls/button.rs`,
+  `formats-xml/src/form/tables/button_decoration.rs`, and
+  `formats-xml/src/form/tables/des_order.rs` wire symmetric localized `toolTip`
+  (`ToolTip`) on `Button` right before `toolTipRepresentation`.
+- `formats-xml/src/form/{read,write}/edt_controls.rs` wire `toolTip` on
+  standalone `form:Addition` items using the existing `F_ADDITION_TOOL_TIP`
+  field already supported by table-owned additions and the Designer codec.
+- `core/src/ir/form/items.rs` and `formats-xml/src/form/{read,write}/{edt,designer}.rs`
+  wire localized `toolTip` (`ToolTip`) on `AutoCommandBar`, verified against
+  native `ibcmd 8.3.27.2214`.

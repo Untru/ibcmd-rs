@@ -296,6 +296,7 @@ pub(crate) fn read_edt_auto_command_bar(el: &Element) -> Result<AutoCommandBar, 
             c.claim_with_text();
             c.text.clone()
         });
+    let tool_tip = read_edt_title_multi(el, "toolTip")?;
     // Дочерние контролы панели (`<items>` — как правило Button-команды).
     let mut items = Vec::new();
     for c in el
@@ -340,6 +341,7 @@ pub(crate) fn read_edt_auto_command_bar(el: &Element) -> Result<AutoCommandBar, 
             "name",
             "id",
             "displayImportance",
+            "toolTip",
             "items",
             "visible",
             "horizontalAlign",
@@ -351,6 +353,7 @@ pub(crate) fn read_edt_auto_command_bar(el: &Element) -> Result<AutoCommandBar, 
         id,
         horizontal_align: ha,
         display_importance,
+        tool_tip,
         auto_fill,
         items,
         visible,

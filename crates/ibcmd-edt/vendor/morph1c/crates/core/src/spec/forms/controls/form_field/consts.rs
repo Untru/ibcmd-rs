@@ -440,6 +440,10 @@ pub const F_EXT_SHOW_GROUPS: FieldId = FieldId(221);
 pub const F_EXT_ENABLE_START_DRAG: FieldId = FieldId(222);
 /// extInfo: `enableDrag` (OppositeBool).
 pub const F_EXT_ENABLE_DRAG: FieldId = FieldId(223);
+/// extInfo: `blackAndWhiteView` — чёрно-белый просмотр табличного документа (Bool, Symmetric:
+/// оба эмитят `true`, оба опускают дефолт `false`). Метамодель SpreadSheetDocFieldExtInfo:
+/// horizontalScrollBar → **blackAndWhiteView** → protection → selectionShowMode.
+pub const F_EXT_BLACK_AND_WHITE_VIEW: FieldId = FieldId(253);
 /// extInfo: `protection` — защита табличного документа (Bool, Symmetric: оба эмитят `true`,
 /// оба опускают дефолт false). Метамодель SpreadSheetDocFieldExtInfo: horizontalScrollBar →
 /// blackAndWhiteView → **protection** → selectionShowMode. Witness — СнимкиОтчетов ×2 форм:

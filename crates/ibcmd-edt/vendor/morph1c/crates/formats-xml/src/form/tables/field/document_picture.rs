@@ -420,6 +420,16 @@ pub(crate) static SPREADSHEET_FIELD_EXT: &[FieldProj] = &[
             DesOmit::Eq(ff::SCROLL_BAR_DESIGNER_DEFAULT),
         ),
     ),
+    // blackAndWhiteView — Bool Symmetric (оба эмитят true, оба опускают false; native 8.3.27.2214
+    // confirmed: HorizontalScrollBar→BlackAndWhiteView→Protection).
+    fp(
+        ff::F_EXT_BLACK_AND_WHITE_VIEW,
+        "blackAndWhiteView",
+        "BlackAndWhiteView",
+        Region::Ext,
+        Codec::Bool,
+        Policy::Symmetric,
+    ),
     // protection — Bool Symmetric (оба эмитят true, оба опускают false; witness СнимкиОтчетов ×2:
     // EDT horizontalScrollBar→protection→selectionShowMode; метамодель SpreadSheetDocFieldExtInfo).
     fp(

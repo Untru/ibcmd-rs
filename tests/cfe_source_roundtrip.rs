@@ -443,3 +443,40 @@ fn catalog_restrictions_resolve_a_reused_base_attribute_by_owner() {
         }
     }
 }
+
+#[test]
+fn adopted_catalog_without_matching_base_uuid_exports_with_base_source() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/adopted/orphan_no_base");
+    let base =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/empty-xml-8.3.27");
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "ibcmd-orphan-adopted-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )));
+    let out = scratch.0.join("export");
+    fs::create_dir(&scratch.0).unwrap();
+
+    report(command(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        fixture.join("input.cfe").as_os_str(),
+        out.as_os_str(),
+        "--platform".as_ref(),
+        "8.3.27".as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+        "--fail-on-opaque".as_ref(),
+    ]));
+
+    for rel in [
+        "Configuration.xml",
+        "Catalogs/OrphanByUuid.xml",
+        "Catalogs/OrphanNoUuid.xml",
+    ] {
+        let expected = fs::read(fixture.join(rel)).unwrap();
+        let actual = fs::read(out.join(rel)).unwrap();
+        assert_eq!(actual, expected, "{rel} differed from native 8.3.27 export");
+    }
+}

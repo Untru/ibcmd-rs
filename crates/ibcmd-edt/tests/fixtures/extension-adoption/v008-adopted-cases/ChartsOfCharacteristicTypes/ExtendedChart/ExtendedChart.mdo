@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:ChartOfCharacteristicTypes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:core="http://g5.1c.ru/v8/dt/mcore"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000301"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000301">
+  <producedTypes>
+    <objectType typeId="dd000301-0000-4000-8000-000000000301" valueTypeId="dd000311-0000-4000-8000-000000000301"/>
+    <refType typeId="dd000302-0000-4000-8000-000000000301" valueTypeId="dd000312-0000-4000-8000-000000000301"/>
+    <selectionType typeId="dd000303-0000-4000-8000-000000000301" valueTypeId="dd000313-0000-4000-8000-000000000301"/>
+    <listType typeId="dd000304-0000-4000-8000-000000000301" valueTypeId="dd000314-0000-4000-8000-000000000301"/>
+    <managerType typeId="dd000305-0000-4000-8000-000000000301" valueTypeId="dd000315-0000-4000-8000-000000000301"/>
+    <containerType typeId="dd000306-0000-4000-8000-000000000301" valueTypeId="dd000316-0000-4000-8000-000000000301"/>
+  </producedTypes>
+  <name>ExtendedChart</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ChartOfCharacteristicTypesExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension/>
+  </extension>
+  <useStandardCommands>true</useStandardCommands>
+  <type/>
+  <attributes uuid="ee000000-0000-4000-8000-000000000302" extendedConfigurationObject="bb000000-0000-4000-8000-000000000302">
+    <name>AdoptedAttr</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <typeExtension/>
+    </extension>
+    <type/>
+  </attributes>
+  <attributes uuid="ee000000-0000-4000-8000-000000000303">
+    <name>Ext_ExtraAttr</name>
+    <synonym>
+      <key>en</key>
+      <value>Extra Attribute</value>
+    </synonym>
+    <type>
+      <types>String</types>
+      <stringQualifiers>
+        <length>20</length>
+      </stringQualifiers>
+    </type>
+    <minValue xsi:type="core:UndefinedValue"/>
+    <maxValue xsi:type="core:UndefinedValue"/>
+    <fillValue xsi:type="core:UndefinedValue"/>
+    <fullTextSearch>Use</fullTextSearch>
+    <dataHistory>Use</dataHistory>
+  </attributes>
+</mdclass:ChartOfCharacteristicTypes>
