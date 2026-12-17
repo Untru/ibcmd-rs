@@ -540,6 +540,51 @@ fn judge_initial_85_cohort(
     Vec::new()
 }
 
+// Additional evidence for the five-row cohort already checked above. The
+// active descriptor and the root collection are bound again by the transaction.
+fn unregistered_module(
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    owners: &Owners,
+) -> bool {
+    owners.empty_exchange_plans
+        && staged.iter().any(|row| {
+            let RowName::Descriptor(owner) = classify_name(&row.name) else {
+                return false;
+            };
+            owners.role(&owner.to_ascii_lowercase(), "0") == Some(BodyRole::CommonModule)
+                && active.get(&row.key()).is_some_and(|old| {
+                    old.name == row.name
+                        && old.sha256 == row.sha256
+                        && old.attributes == row.attributes
+                        && old.data_size == row.data_size
+                        && old.byte_len == row.byte_len
+                })
+        })
+}
+
+fn unchanged_three_nodes(plan: &registrations::RegistrationPlan) -> bool {
+    plan.is_empty()
+        && plan.missing.is_empty()
+        && plan.added_rows == 0
+        && plan.added_file_rows == 0
+        && plan.changed_objects == 1
+        && plan.nodes.len() == 3
+}
+
+// A missing OBJECT_ID alone also describes hidden metadata or a partial
+// schema. Require the measured execution identity and reject *any* object
+// with a registration or node name. Use the same predicate before writing.
+fn no_registration_schema(db: &str) -> String {
+    format!(
+        "CASE WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 \
+         AND HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW ANY DEFINITION') = 1 \
+         AND NOT EXISTS (SELECT 1 FROM {db}.sys.objects \
+         WHERE name COLLATE Latin1_General_CI_AS IN (N'_ConfigChngR', N'_ConfigChngR_ExtProps') \
+         OR name COLLATE Latin1_General_CI_AS LIKE N'[_]Node%') THEN 1 ELSE 0 END"
+    )
+}
+
 /// The 8.5 native module oracle has two container elements and an unchanged,
 /// measured info record. Bound inflation before the container parser allocates.
 fn initial_85_module_text(blob: &[u8]) -> Result<Vec<u8>> {
@@ -1210,6 +1255,7 @@ pub fn growth_warning(generations: usize) -> Option<String> {
 /// [`DynamicUnsupported`] that the platform has no dynamic apply. An empty `ConfigSave` is a plan with
 /// `nothing_to_apply`.
 struct StageJudgment {
+    unregistered_module: bool,
     staged: Vec<RowMeta>,
     replaced: Vec<RowMeta>,
     active: HashMap<(String, i32), RowMeta>,
@@ -1571,6 +1617,7 @@ fn judge_dynamic_stage(
     }
 
     Ok(StageJudgment {
+        unregistered_module: initial_85 && unregistered_module(&staged, &active, &kinds),
         staged,
         replaced,
         active,
@@ -1759,6 +1806,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         pending_deleted,
         collection,
         gate,
+        unregistered_module,
     } = judge_dynamic_stage(sql, database, options.platform_profile, size, &mut timings)?;
     report.gate = gate;
     let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
@@ -1821,15 +1869,20 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         registrations::RegistrationPlan::default()
     };
     let mut initial_85_registration_guard = String::new();
-    let guarded_files = if initial_85 {
-        if !has_change_registrations
-            || !registration.is_empty()
-            || !registration.missing.is_empty()
-            || registration.added_rows != 0
-            || registration.added_file_rows != 0
-            || registration.changed_objects != 1
-            || registration.nodes.len() != 3
-        {
+    let registered_85 = initial_85 && has_change_registrations;
+    let guarded_files = if initial_85 && !has_change_registrations {
+        let proof = no_registration_schema(&db);
+        if !unregistered_module || scalar_i64(client, &format!("SELECT {proof}"))? != 1 {
+            return Err(NeedsNativeApply::apply(
+                "8.5 requires an unchanged CommonModule descriptor, an empty ExchangePlan collection and a fully visible absent registration schema without nodes".to_owned(),
+            ).into());
+        }
+        initial_85_registration_guard = format!(
+            "IF ({proof}) <> 1 THROW 57318, '8.5 registration schema or visibility changed', 1;\n"
+        );
+        Vec::new()
+    } else if registered_85 {
+        if !unchanged_three_nodes(&registration) {
             return Err(NeedsNativeApply::apply(
                 "8.5 registration state is outside the measured unchanged three-node cohort"
                     .to_owned(),
@@ -1880,7 +1933,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         .map_err(|error| {
         NeedsNativeApply::apply(format!("pending registration file lists: {error:#}"))
     })?;
-    if initial_85 && (!appends.rows.is_empty() || appends.registration_ids.len() != 3) {
+    if registered_85 && (!appends.rows.is_empty() || appends.registration_ids.len() != 3) {
         return Err(NeedsNativeApply::apply(
             "8.5 existing registration file lists are outside the unchanged native cohort"
                 .to_owned(),
@@ -1922,7 +1975,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     }
     precondition.push_str(&appends.guard_sql);
     precondition.push_str(&initial_85_registration_guard);
-    if initial_85 || !registration.dropped_files.is_empty() {
+    if registered_85 || !registration.dropped_files.is_empty() {
         precondition.push_str(
             &dynamic_overlay::node_guard(client, &db, &registration.nodes).map_err(|error| {
                 NeedsNativeApply::apply(format!("pending registration node eligibility: {error:#}"))
@@ -3467,6 +3520,43 @@ mod tests {
         ];
         assert_eq!(judged(&form, true), Vec::<String>::new());
         assert_eq!(owners_of(&form).len(), 1);
+    }
+
+    #[test]
+    fn initial_85_registered_branch_still_requires_three_unchanged_nodes() {
+        let mut plan = registrations::RegistrationPlan {
+            changed_objects: 1,
+            nodes: (1..=3)
+                .map(|id| super::super::objects::RegistrationNode {
+                    plan: 1,
+                    type_ref: "00000001".into(),
+                    reference: format!("{id:032X}"),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(unchanged_three_nodes(&plan));
+        plan.added_file_rows = 1;
+        assert!(!unchanged_three_nodes(&plan));
+        plan.added_file_rows = 0;
+        plan.nodes.pop();
+        assert!(!unchanged_three_nodes(&plan));
+        plan.nodes.clear();
+        assert!(!unchanged_three_nodes(&plan));
+    }
+
+    #[test]
+    fn initial_85_unregistered_module_requires_an_unchanged_descriptor_and_no_plans() {
+        let active = all_active();
+        let mut owners = kinds();
+        assert!(!unregistered_module(&delta(), &active, &owners));
+        owners.empty_exchange_plans = true;
+        assert!(unregistered_module(&delta(), &active, &owners));
+        let mut changed = delta();
+        changed[0].sha256 = "cc".to_owned();
+        assert!(!unregistered_module(&changed, &active, &owners));
+        owners.kinds.insert(MODULE.to_owned(), "CommonForm");
+        assert!(!unregistered_module(&delta(), &active, &owners));
     }
 
     #[test]
