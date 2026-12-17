@@ -133,8 +133,9 @@ impl MxlSpreadsheetWritePlan {
         output_format_index_map: BTreeMap<usize, usize>,
         format_count: usize,
     ) -> Result<Self, MxlDiagnostic> {
-        let projection_complete = format_count > 0
-            && output_format_indices.len() == format_count
+        // Slot zero means no format. A populated sheet can therefore have
+        // an empty identity projection, with no one-based slots to emit.
+        let projection_complete = output_format_indices.len() == format_count
             && output_format_index_map.len() == format_count
             && output_format_indices
                 .iter()
@@ -164,7 +165,8 @@ impl MxlSpreadsheetWritePlan {
                 canonical_to_xml,
                 xml_to_canonical,
             } => {
-                canonical_to_xml.len() == format_count
+                format_count > 0
+                    && canonical_to_xml.len() == format_count
                     && xml_to_canonical.len() == format_count
                     && canonical_to_xml.iter().all(|(canonical, xml)| {
                         *canonical > 0
@@ -199,6 +201,33 @@ mod tests {
     fn palette() -> MxlPaletteProvenance {
         MxlPaletteProvenance {
             raw_slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zero_formats_require_an_empty_identity_projection() {
+        let plan =
+            |map, order, inverse| MxlSpreadsheetWritePlan::new(palette(), map, order, inverse, 0);
+        let empty = MxlFormatReferenceMap::identity(0);
+        plan(empty.clone(), vec![], BTreeMap::new()).unwrap();
+
+        for error in [
+            plan(empty.clone(), vec![1], BTreeMap::new()),
+            plan(empty, vec![], BTreeMap::from([(1, 1)])),
+            plan(MxlFormatReferenceMap::identity(1), vec![], BTreeMap::new()),
+            plan(
+                MxlFormatReferenceMap::Explicit {
+                    canonical_to_xml: BTreeMap::new(),
+                    xml_to_canonical: BTreeMap::new(),
+                },
+                vec![],
+                BTreeMap::new(),
+            ),
+        ] {
+            assert_eq!(
+                error.unwrap_err().code(),
+                "mxl.writer.format-plan-incomplete"
+            );
         }
     }
 

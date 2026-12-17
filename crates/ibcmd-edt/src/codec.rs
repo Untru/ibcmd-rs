@@ -369,18 +369,62 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
     ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
 }
 
-/// Project roots and workspace controls that the EDT lane accounts without
-/// contributing Designer metadata. Anything else outside `src/` fails closed.
-fn is_known_project_control(path: &str) -> bool {
+const MANAGED_ENVIRONMENTS: &str = ".settings/ManagedEnvironments.prefs";
+
+pub(crate) fn is_checked_project_control(path: &str) -> bool {
     matches!(
         path,
         "DT-INF/PROJECT.PMF"
             | ".project"
             | ".settings/org.eclipse.core.resources.prefs"
-            | crate::TRANSLATION_STORAGES_PATH
-    ) || is_workspace_auxiliary(path)
+            | MANAGED_ENVIRONMENTS
+    )
+}
+
+/// Project roots and workspace controls that the EDT lane accounts without
+/// contributing Designer metadata. Anything else outside `src/` fails closed.
+fn is_known_project_control(path: &str) -> bool {
+    is_checked_project_control(path)
+        || path == crate::TRANSLATION_STORAGES_PATH
+        || is_workspace_auxiliary(path)
         || path.starts_with(provenance::PREFIX)
         || interfaces::is_edt_interface_path(path)
+}
+
+// EDT 2025.2 BslPreferences reads one boolean per mcore Environment with a
+// default for absent keys. These select BSL checks, not Designer metadata.
+fn validate_managed_environments(bytes: &[u8]) -> Result<(), EdtError> {
+    let invalid = || {
+        EdtError::new(format!(
+            "{MANAGED_ENVIRONMENTS}: unsupported BSL validation preferences"
+        ))
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut seen = BTreeSet::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
+        let valid = match key {
+            "eclipse.preferences.version" => value == "1",
+            "CLIENT"
+            | "EXTERNAL_CONN"
+            | "MNG_CLIENT"
+            | "MOBILE_AUTONOMOUS_SERVER"
+            | "MOBILE_CLIENT"
+            | "MOBILE_SERVER"
+            | "MOBILE_THIN_CLIENT"
+            | "SERVER"
+            | "THIN_CLIENT"
+            | "WEB_CLIENT" => matches!(value, "true" | "false"),
+            _ => false,
+        };
+        if !valid || !seen.insert(key) {
+            return Err(invalid());
+        }
+    }
+    if !seen.contains("eclipse.preferences.version") {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
@@ -395,6 +439,7 @@ pub(crate) fn validate_control(
     bytes: &[u8],
 ) -> Result<Option<EclipseNature>, EdtError> {
     match path {
+        MANAGED_ENVIRONMENTS => validate_managed_environments(bytes)?,
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
             let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
