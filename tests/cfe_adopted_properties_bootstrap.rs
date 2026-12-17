@@ -1023,6 +1023,117 @@ fn bootstrap_with_reference(
 }
 
 #[test]
+fn source_cfe_catalog_uses_its_own_record_format_before_target_compilation() {
+    let dir = common::temp_dir("cfe-source-catalog-format");
+    let original = dir.join("original.cfe");
+    build_reference_cfe(&dir, EXT_CFG_UUID, &original);
+    // Reuse the synthetic ordinary configuration with the base identities
+    // referenced by the adopted descriptors in the extension.
+    let base = dir.join(format!("seed-{EXT_CFG_UUID}"));
+    for file in [
+        "Configuration.xml",
+        "Catalogs/SampleItems.xml",
+        "Languages/Russian.xml",
+        "Documents/SampleReceipt.xml",
+    ] {
+        let path = base.join(file);
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace(EXT_CFG_UUID, FOREIGN_EXT_CFG_UUID)
+            .replace(LANG_UUID, BASE_LANG_UUID)
+            .replace(CAT_UUID, BASE_CAT_UUID)
+            .replace(ADOPTED_ATTR_UUID, BASE_ADOPTED_ATTR_UUID)
+            .replace(DOC_UUID, BASE_DOC_UUID);
+        fs::write(path, text).unwrap();
+    }
+    let xml = dir.join("xml");
+    let export = |input: &Path, output: &Path| {
+        let result = run_ibcmd(&[
+            "cf",
+            "export",
+            "--platform",
+            "8.3.27",
+            input.to_str().unwrap(),
+            output.to_str().unwrap(),
+        ]);
+        assert!(result.status.success(), "{result:?}");
+    };
+    export(&original, &xml);
+    let config = xml.join("Configuration.xml");
+    let root = fs::read_to_string(&config).unwrap();
+    let build = |reference: &Path, output: &Path, mode: &str| {
+        fs::write(&config, root.replace("Version8_3_27", mode)).unwrap();
+        run_ibcmd(&[
+            "cf",
+            "bootstrap",
+            "--platform",
+            "8.3.27",
+            "--base-source",
+            base.to_str().unwrap(),
+            "--source-cfe",
+            reference.to_str().unwrap(),
+            xml.to_str().unwrap(),
+            output.to_str().unwrap(),
+        ])
+    };
+    let older = dir.join("older.cfe");
+    let result = build(&original, &older, "Version8_3_24");
+    assert!(result.status.success(), "{result:?}");
+    let returned = dir.join("returned.cfe");
+    let result = build(&older, &returned, "Version8_3_27");
+    assert!(result.status.success(), "{result:?}");
+    let (catalog, _) = decode_native_object(&returned, "Catalog", CAT_UUID);
+    assert_eq!(
+        prop_text(&catalog, &["Properties", "CodeLength"]).as_deref(),
+        Some("15")
+    );
+    for (archive, mode) in [(&older, "Version8_3_24"), (&returned, "Version8_3_27")] {
+        let out = dir.join(mode);
+        export(archive, &out);
+        let configuration = fs::read_to_string(out.join("Configuration.xml")).unwrap();
+        assert_eq!(
+            prop_text(
+                &configuration,
+                &["Properties", "ConfigurationExtensionCompatibilityMode"]
+            )
+            .as_deref(),
+            Some(mode)
+        );
+        let file = "Catalogs/SampleItems.xml";
+        assert_eq!(
+            fs::read(out.join(file)).unwrap(),
+            fs::read(xml.join(file)).unwrap()
+        );
+    }
+    // Combine a real writer-produced older row and a newer manifest.
+    // Recompute the digest, leaving the descriptor and its version untouched.
+    let mixed = dir.join("mixed.cfe");
+    let row = native_descriptor(&older, CAT_UUID);
+    write_compact_cfe(&original, EXT_CFG_UUID, &mixed, Some((CAT_UUID, &row)));
+    for (reference, mode, reason) in [
+        (
+            &mixed,
+            "Version8_3_24",
+            "record version 56, the compatibility mode stores 57",
+        ),
+        (
+            &original,
+            "Version8_3_17",
+            "unsupported storage format 80317",
+        ),
+    ] {
+        let output = dir.join("refused.cfe");
+        let result = build(reference, &output, mode);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+        assert!(!output.exists());
+    }
+}
+
+#[test]
 fn source_cfe_preserves_implicit_module_mapping() {
     const CFG: &str = "00000000-0000-0000-0000-000000000014";
     const MODULE: &str = "e0000000-0000-4000-8000-000000000001";
