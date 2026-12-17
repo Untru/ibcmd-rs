@@ -437,6 +437,16 @@ pub(super) fn fetch_rows_direct_hex(
         .with_context(|| format!("failed to parse direct {table} rows for {database}"))
 }
 
+// The BTreeSet order defines both batch bounds and parallel slice cuts.
+// A case-insensitive SQL collation can reverse cuts around a mixed-case
+// generation marker. Use the existing bounded exact-name queries there.
+fn range_eligible(names: &BTreeSet<String>) -> bool {
+    names.iter().all(|name| {
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    })
+}
+
 pub(super) fn fetch_binary_rows(
     sql: &SqlExec,
     database: &str,
@@ -452,6 +462,7 @@ pub(super) fn fetch_binary_rows(
             offline.rows_named(database, table, selected_file_names)?,
         ));
     }
+    let use_range_filter = use_range_filter && range_eligible(selected_file_names);
     if !selected_file_names.is_empty() && !use_range_filter {
         let batches = split_selected_file_names_for_bcp_query(
             database,
@@ -2751,6 +2762,39 @@ mod tests {
         assert!(!serialized.contains("top-secret-query"));
         assert!(!serialized.contains("top-secret-value"));
         assert!(serialized.contains("<query-sha256:"));
+    }
+
+    #[test]
+    fn generation_marker_must_not_split_case_insensitive_ranges() {
+        let marker = "DynamicallyUpdated";
+        let uuid = "c099c30b-8a08-45b0-be7d-9594366e78a5";
+        let mut names = BTreeSet::from(["0".to_owned(), uuid.to_owned(), "versions".to_owned()]);
+        assert!(super::range_eligible(&names));
+        names.insert(marker.to_owned());
+        // Rust orders the marker before c..., Cyrillic_General_CI_AS after.
+        assert!(marker < uuid && marker.to_ascii_lowercase().as_str() > uuid);
+        assert!(!super::range_eligible(&names));
+        let query = build_fetch_binary_rows_query("db", "Config", &names, false);
+        assert!(query.contains("FileName IN ("));
+        assert!(!query.contains("FileName >="));
+    }
+
+    #[test]
+    fn dynamic_export_keeps_multipart_order_and_refuses_duplicate_or_missing_parts() {
+        let part = |part_no, byte| super::BinaryConfigRow {
+            file_name: "c099c30b-8a08-45b0-be7d-9594366e78a5".into(),
+            part_no,
+            data_size: 2,
+            binary: vec![byte],
+        };
+        let assemble = super::assemble_binary_config_rows;
+        let rows = assemble(vec![part(0, 7), part(1, 8)]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].binary, [7, 8]);
+        for bad in [0, 2] {
+            let error = assemble(vec![part(0, 7), part(bad, 8)]).err().unwrap();
+            assert!(error.to_string().contains("part order gap"));
+        }
     }
 
     #[test]

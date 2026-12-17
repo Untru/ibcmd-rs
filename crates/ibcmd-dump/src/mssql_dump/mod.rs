@@ -5739,10 +5739,9 @@ fn dump_table_rows_streamed(
                 let last = chunk.last().map(String::as_str).unwrap_or("<empty>");
                 format!("failed to fetch {table} rows batch {first}..{last}")
             })?;
-        // A range of names spans the `versions` row read already.
-        if selection.is_some() {
-            rows.retain(|row| selected.contains(&row.file_name));
-        }
+        // A SQL range can include a mixed-case marker assigned to another
+        // batch in Rust order, or the `versions` row read already.
+        rows.retain(|row| selected.contains(&row.file_name));
         let elapsed = elapsed_ms(fetch_started);
         timings.fetch_rows_ms += elapsed;
         cpu_add(timings, "fetch_rows", fetch_cpu);
