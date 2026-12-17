@@ -268,13 +268,37 @@ fn decode_plain(plain: Vec<u8>, layout: Layout) -> Result<MxlBody, MxlCodecError
             "12",
             "MOXCEL root revision",
         )?;
-        // The platform closes every body with the same six scalars: all 14 046
-        // ERP УХ and 61 БСП stored spreadsheet rows end `…,0,0,1,0,0,0}`.
+        // The platform closes every body with a 6-field trailer:
+        // - standard: `…,0,0,<ext_method>,0,0,0}` (where `<ext_method>` is `1` Merge or `0` Replace)
+        // - extended template with `<baseSheet>`: `…,0,1,<baseSheet_root>,<ext_method>,0,0,0}`,
+        //   whose last 6 fields are `1,<baseSheet_root>,<ext_method>,0,0,0`.
         let tail = Some(native.tail.as_slice())
             .filter(|tail| tail.len() == SpreadsheetTemplate::TRAILER.len())
             .ok_or_else(|| MxlCodecError::InvalidShape("MOXCEL root has no trailer".to_string()))?;
-        for (field, expected) in tail.iter().zip(SpreadsheetTemplate::TRAILER) {
-            exact_token(field, expected, "MOXCEL trailer")?;
+        let tail_end_ok = tail[2]
+            .as_token()
+            .is_some_and(SpreadsheetTemplate::is_valid_extension_method_token)
+            && tail[3..]
+                .iter()
+                .zip(SpreadsheetTemplate::TRAILER_SUFFIX)
+                .all(|(field, expected)| field.as_token() == Some(expected));
+        let base_sheet_ok = match tail[0].as_token() {
+            Some(token) if token == SpreadsheetTemplate::BASE_SHEET_ABSENT => {
+                tail[1].as_token() == Some(SpreadsheetTemplate::BASE_SHEET_ABSENT)
+            }
+            Some(token) if token == SpreadsheetTemplate::BASE_SHEET_PRESENT => {
+                required_list(&tail[1], "MOXCEL baseSheet")
+                    .ok()
+                    .and_then(|list| list.first())
+                    .and_then(|first| first.as_token())
+                    == Some(SpreadsheetTemplate::ROOT_MARKER_TOKEN)
+            }
+            _ => false,
+        };
+        if !tail_end_ok || !base_sheet_ok {
+            return Err(MxlCodecError::InvalidShape(
+                "native value has invalid MOXCEL trailer shape".to_string(),
+            ));
         }
     }
 
@@ -510,6 +534,10 @@ fn columns(fields: &mut Fields<'_>, default: bool) -> Option<String> {
 /// runs, not individually wrapped lists. Require every boundary including
 /// the final trailer; a well-formed prefix and trailer alone are insufficient.
 fn document_sections(text: &str, legacy: Option<&str>) -> Option<()> {
+    document_sections_depth(text, legacy, true)
+}
+
+fn document_sections_depth(text: &str, legacy: Option<&str>, allow_base_sheet: bool) -> Option<()> {
     let mut fields = Fields::new(text)?;
     for _ in 0..SpreadsheetTemplate::HEAD {
         fields.take()?;
@@ -601,7 +629,21 @@ fn document_sections(text: &str, legacy: Option<&str>) -> Option<()> {
     if legacy.is_some() {
         return fields.done();
     }
-    for expected in SpreadsheetTemplate::TRAILER {
+    fields.exact(SpreadsheetTemplate::TRAILER_PREFIX_SCALAR)?;
+    let has_base_sheet = fields.take()?;
+    if has_base_sheet == SpreadsheetTemplate::BASE_SHEET_PRESENT {
+        if !allow_base_sheet {
+            return None;
+        }
+        let base_sheet = fields.take()?;
+        document_sections_depth(base_sheet, None, false)?;
+    } else if has_base_sheet != SpreadsheetTemplate::BASE_SHEET_ABSENT {
+        return None;
+    }
+    if !SpreadsheetTemplate::is_valid_extension_method_token(fields.take()?) {
+        return None;
+    }
+    for expected in SpreadsheetTemplate::TRAILER_SUFFIX {
         fields.exact(expected)?;
     }
     fields.done()

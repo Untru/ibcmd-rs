@@ -2359,6 +2359,12 @@ impl FormFieldHeaderPictureSchema {
         })
     }
 
+    pub const FIELD_HEADER_BASE_SLOT: usize = 29;
+    pub const FIELD_FOOTER_BASE_SLOT: usize = 30;
+    pub const HEADER_PROPERTY: &'static str = "HeaderPicture";
+    pub const FOOTER_PROPERTY: &'static str = "FooterPicture";
+    pub const CHOICE_BUTTON_PROPERTY: &'static str = "ChoiceButtonPicture";
+
     pub const fn picture_slot(self) -> usize {
         self.picture_slot
     }

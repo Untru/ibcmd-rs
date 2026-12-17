@@ -5854,7 +5854,11 @@ fn data_path_dcs_members(parent: &str) -> &'static [(&'static str, &'static str)
         }
         "Order" | "ItemOrder" => DATA_PATH_DCS_ORDER,
         "UserSettings" => DATA_PATH_DCS_USER_SETTINGS,
-        "Appearance" => DATA_PATH_DCS_APPEARANCE,
+        "Appearance"
+        | "DataParameters"
+        | "ItemDataParameters"
+        | "OutputParameters"
+        | "ItemOutputParameters" => DATA_PATH_DCS_APPEARANCE,
         "FilterAvailableFields"
         | "SelectionAvailableFields"
         | "OrderAvailableFields"
