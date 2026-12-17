@@ -526,6 +526,11 @@ impl MetadataSourceContext {
         self.descriptor_context_cache = Arc::new(std::sync::OnceLock::new());
     }
 
+    /// Only restriction fields carry their owner separately in the role row.
+    pub fn set_scoped_role_fields(&mut self, fields: &BTreeMap<String, BTreeMap<String, String>>) {
+        Arc::make_mut(&mut self.role_rights_source).set_scoped_fields(fields);
+    }
+
     pub fn set_external_form_sources(&mut self, forms: BTreeMap<String, PathBuf>) {
         self.external_form_sources = Arc::new(forms);
     }
