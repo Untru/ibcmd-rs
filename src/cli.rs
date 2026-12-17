@@ -701,7 +701,7 @@ pub struct BootstrapSourceLimits {
     /// Maximum source files (default 65536, maximum 524288).
     #[arg(long, value_name = "COUNT")]
     pub source_files: Option<usize>,
-    /// Maximum source subdirectories (default 65536, maximum 524288).
+    /// Maximum source directories including the root (default 65536, maximum 524288).
     #[arg(long, value_name = "COUNT")]
     pub source_directories: Option<usize>,
 }

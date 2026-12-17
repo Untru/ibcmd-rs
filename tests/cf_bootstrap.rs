@@ -121,7 +121,7 @@ fn configuration_source_budgets_are_checked_before_publication() {
     }
     for args in [
         &["--source-files", "1"][..],
-        &["--source-directories", "1"],
+        &["--source-directories", "3"],
         &["--source-total-bytes", "0"],
         &["--source-file-bytes", "268435457"],
         &["--source-files", "524289"],
@@ -138,8 +138,9 @@ fn configuration_source_budgets_are_checked_before_publication() {
         &size.to_string(),
         "--source-files",
         &files.len().to_string(),
+        // Root, CommonModules, Portable and Ext.
         "--source-directories",
-        "10",
+        "4",
     ]);
     assert!(
         result.status.success(),
