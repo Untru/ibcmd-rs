@@ -171,6 +171,7 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
     (
         "Constant",
         &[
+            "ToolTip",
             "UseStandardCommands",
             "ExtendedEdit",
             "FillChecking",
@@ -184,6 +185,8 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
     (
         "InformationRegister",
         &[
+            "RecordPresentation",
+            "ExtendedRecordPresentation",
             "UseStandardCommands",
             "UpdateDataHistoryImmediatelyAfterWrite",
             "ExecuteAfterWriteDataHistoryVersionProcessing",
@@ -229,6 +232,8 @@ const SAFE_ATTRIBUTE_PROPERTIES: &[&str] = &[
     "Synonym",
     "Comment",
     "ToolTip",
+    "Format",
+    "EditFormat",
     "FillChecking",
     "QuickChoice",
     "ChoiceHistoryOnInput",
