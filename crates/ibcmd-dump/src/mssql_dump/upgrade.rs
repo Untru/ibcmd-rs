@@ -1100,4 +1100,50 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn upgrades_legacy_cct_32_56_owner_without_touching_chart_of_accounts() {
+        let cct_fields = std::iter::once("32".to_string())
+            .chain((1..56).map(|index| index.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cct_old = format!("{{1,{{{cct_fields}}},5,{{a}},{{b}},{{c}},{{d}},{{e}}}}");
+        let upgraded = upgrade_record_by_shape(&cct_old, U).unwrap();
+        let expected_fields = std::iter::once("34".to_string())
+            .chain((1..56).map(|index| index.to_string()))
+            .chain(["0", "0", "0"].into_iter().map(str::to_string))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            upgraded,
+            format!("{{1,{{{expected_fields}}},5,{{a}},{{b}},{{c}},{{d}},{{e}}}}")
+        );
+
+        let coa_fields = std::iter::once("32".to_string())
+            .chain((1..57).map(|index| index.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let coa = format!("{{1,{{{coa_fields}}},7,{{a}},{{b}},{{c}},{{d}},{{e}},{{f}},{{g}}}}");
+        assert_eq!(upgrade_record_by_shape(&coa, U), None);
+    }
+
+    #[test]
+    fn upgrades_legacy_task_addressing_attribute_3_5_wrapper() {
+        let old = format!(
+            "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{3,{{27,a}},0,{U},1}},0}}}}}}"
+        );
+        assert_eq!(
+            upgrade_old_attribute_wrappers(&old).unwrap(),
+            format!(
+                "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{4,{{27,a}},0,{U},1,1}},0}}}}}}"
+            )
+        );
+        let modern = format!(
+            "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{4,{{27,a}},0,{U},1,1}},0}}}}}}"
+        );
+        assert_eq!(upgrade_old_attribute_wrappers(&modern), None);
+        let bad_arity =
+            format!("{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{3,{{27,a}},0,{U}}},0}}}}}}");
+        assert_eq!(upgrade_old_attribute_wrappers(&bad_arity), None);
+    }
 }
