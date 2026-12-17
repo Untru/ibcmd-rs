@@ -851,7 +851,7 @@ fn bootstrap(
     }
     let limits = args.source_limits.reader_limits();
     let tree = ibcmd_xml::source_tree::SourceTreeReader::new(limits)
-        .and_then(|reader| reader.read(&args.source_dir))
+        .and_then(|reader| reader.read_cf_bootstrap(&args.source_dir))
         .map_err(|source| {
             use ibcmd_xml::source_tree::SourceTreeError;
             let detail = match &source {
@@ -878,7 +878,7 @@ fn bootstrap(
         .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
     drop(tree);
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
             })?;
@@ -1068,7 +1068,7 @@ fn bootstrap_base_free(
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;
