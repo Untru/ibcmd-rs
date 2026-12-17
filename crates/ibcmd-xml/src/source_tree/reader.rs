@@ -301,19 +301,27 @@ fn visit(
                     actual: usize::MAX,
                 }
             })?;
-            if announced > s.limits.asset_bytes {
-                return Err(SourceTreeError::AssetTooLarge {
-                    path,
-                    actual: announced,
-                });
-            }
-            if s.total
-                .checked_add(announced)
-                .filter(|x| *x <= s.limits.total_bytes)
-                .is_none()
-            {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
+            let check_size = |size| {
+                if size > s.limits.asset_bytes {
+                    return Err(SourceTreeError::AssetTooLarge {
+                        path: path.clone(),
+                        actual: size,
+                    });
+                }
+                let actual = s
+                    .total
+                    .checked_add(size)
+                    .ok_or(SourceTreeError::TotalTooLarge)?;
+                if actual > s.limits.total_bytes {
+                    return Err(SourceTreeError::ReadTotalTooLarge {
+                        path: path.clone(),
+                        actual,
+                        limit: s.limits.total_bytes,
+                    });
+                }
+                Ok(actual)
+            };
+            check_size(announced)?;
             let remaining = s.limits.total_bytes - s.total;
             let read_limit = s.limits.asset_bytes.min(remaining);
             let f = if s.intake == Intake::Strict {
@@ -323,22 +331,7 @@ fn visit(
             };
             let mut bytes = Vec::with_capacity(announced.min(read_limit));
             f.take((read_limit + 1) as u64).read_to_end(&mut bytes)?;
-            if bytes.len() > s.limits.asset_bytes {
-                return Err(SourceTreeError::AssetTooLarge {
-                    path,
-                    actual: bytes.len(),
-                });
-            }
-            if bytes.len() > remaining {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
-            s.total = s
-                .total
-                .checked_add(bytes.len())
-                .ok_or(SourceTreeError::TotalTooLarge)?;
-            if s.total > s.limits.total_bytes {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
+            s.total = check_size(bytes.len())?;
             // Use the same streaming body validation and descriptor identity
             // rules for both disk inventories and entries built by adapters.
             accept(SourceEntry::from_bytes(path, bytes)?)?;

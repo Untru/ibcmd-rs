@@ -357,6 +357,11 @@ pub enum SourceTreeError {
         actual: usize,
     },
     TotalTooLarge,
+    ReadTotalTooLarge {
+        path: SourcePath,
+        actual: usize,
+        limit: usize,
+    },
     TooManyFiles,
     PathConflict {
         first: SourcePath,
@@ -389,6 +394,14 @@ impl Display for SourceTreeError {
         match self {
             Self::UnsafePath(p) => write!(f, "unsafe source path: {p}"),
             Self::AssetTooLarge { path, actual } => write!(f, "asset {path} too large: {actual}"),
+            Self::ReadTotalTooLarge {
+                path,
+                actual,
+                limit,
+            } => write!(
+                f,
+                "source tree exceeds retained-byte limit at {path}: {actual} bytes (limit {limit} bytes)"
+            ),
             Self::TotalTooLarge => f.write_str("source tree exceeds retained-byte limit"),
             Self::TooManyFiles => f.write_str("source tree has too many files"),
             Self::PathConflict { first, second } => {
@@ -919,7 +932,11 @@ mod tests {
             })
             .unwrap()
             .read(&t.0),
-            Err(SourceTreeError::TotalTooLarge)
+            Err(SourceTreeError::ReadTotalTooLarge {
+                actual: 3,
+                limit: 2,
+                ..
+            })
         ));
     }
     #[test]

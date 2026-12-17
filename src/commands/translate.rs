@@ -622,6 +622,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     };
     let build = super::cf::run_bootstrap(
         CfBootstrapArgs {
+            source_limits: Default::default(),
             source_dir: staged_source,
             output: destination,
             platform: Some(platform),
