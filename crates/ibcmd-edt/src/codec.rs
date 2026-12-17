@@ -371,6 +371,7 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
 
 const MANAGED_ENVIRONMENTS: &str = ".settings/ManagedEnvironments.prefs";
 const RUNTIME_PROPERTY_LAUNCH: &str = ".settings/RuntimePropertyLaunch.prefs";
+const CODE_TEMPLATES: &str = ".settings/com.e1c.g5.v8.dt.lcore.ui.templates.prefs";
 
 pub(crate) fn is_checked_project_control(path: &str) -> bool {
     matches!(
@@ -380,6 +381,7 @@ pub(crate) fn is_checked_project_control(path: &str) -> bool {
             | ".settings/org.eclipse.core.resources.prefs"
             | MANAGED_ENVIRONMENTS
             | RUNTIME_PROPERTY_LAUNCH
+            | CODE_TEMPLATES
     )
 }
 
@@ -457,6 +459,90 @@ fn validate_runtime_property_launch(bytes: &[u8]) -> Result<(), EdtError> {
     Ok(())
 }
 
+// EDT 2025.2 TemplateStorageManager keeps one user code-template storage per
+// key of this node: the storage identifier maps to the Gson form of
+// TemplateStorage, an object whose single `templates` set is never null.
+// Content assist reads them; they carry no Designer metadata, so the members
+// of a template stay opaque here.
+fn validate_code_templates(bytes: &[u8]) -> Result<(), EdtError> {
+    let invalid = || {
+        EdtError::new(format!(
+            "{CODE_TEMPLATES}: unsupported code template preferences"
+        ))
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut seen = BTreeSet::new();
+    let mut versioned = false;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (key, value) = split_property(line).ok_or_else(invalid)?;
+        if key.is_empty() || !seen.insert(key.clone()) {
+            return Err(invalid());
+        }
+        if key == "eclipse.preferences.version" {
+            if value != "1" {
+                return Err(invalid());
+            }
+            versioned = true;
+            continue;
+        }
+        let storage: serde_json::Value = serde_json::from_str(&value).map_err(|_| invalid())?;
+        let valid = storage.as_object().is_some_and(|members| {
+            members.len() == 1
+                && members
+                    .get("templates")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|templates| templates.iter().all(serde_json::Value::is_object))
+        });
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    if !versioned {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// One `key=value` line as java.util.Properties stores it: printable ASCII
+// only, the first unescaped `=` separates the pair, a backslash escapes the
+// next character and `\uXXXX` is a UTF-16 unit. The store escapes a space,
+// `:`, `#` and `!` of a key, so an unescaped one would end or comment the key
+// for Properties.load; such lines and continuation lines are refused.
+fn split_property(line: &str) -> Option<(String, String)> {
+    let mut key = None;
+    let mut units = Vec::new();
+    let mut chars = line.chars();
+    let mut buffer = [0; 2];
+    while let Some(c) = chars.next() {
+        match c {
+            c if !(' '..='~').contains(&c) => return None,
+            '=' if key.is_none() => {
+                key = Some(String::from_utf16(&units).ok()?);
+                units.clear();
+            }
+            ' ' | ':' | '#' | '!' if key.is_none() => return None,
+            '\\' => match chars.next()? {
+                'u' => {
+                    let digits: String = chars.by_ref().take(4).collect();
+                    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    units.push(u16::from_str_radix(&digits, 16).ok()?);
+                }
+                't' => units.push(u16::from(b'\t')),
+                'n' => units.push(u16::from(b'\n')),
+                'r' => units.push(u16::from(b'\r')),
+                'f' => units.push(0x0C),
+                escaped if (' '..='~').contains(&escaped) => {
+                    units.extend_from_slice(escaped.encode_utf16(&mut buffer));
+                }
+                _ => return None,
+            },
+            c => units.extend_from_slice(c.encode_utf16(&mut buffer)),
+        }
+    }
+    Some((key?, String::from_utf16(&units).ok()?))
+}
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
     let mut nature = None;
     for e in tree.entries() {
@@ -471,6 +557,7 @@ pub(crate) fn validate_control(
     match path {
         MANAGED_ENVIRONMENTS => validate_managed_environments(bytes)?,
         RUNTIME_PROPERTY_LAUNCH => validate_runtime_property_launch(bytes)?,
+        CODE_TEMPLATES => validate_code_templates(bytes)?,
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
             let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
