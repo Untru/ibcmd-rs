@@ -107,7 +107,7 @@ in ConfigDumpInfo.xml correspond exactly to the six edited descriptor IDs.
 The two exports match after masking just those attributes. This diagnostic
 does not change the strict verdict. The later restriction on UseAlways
 movement was tested on all nine captured form pairs and with synthetic
-negative controls, without rerunning the database write.
+negative controls. Both writes were then repeated as described below.
 
 ## After apply and independent native control
 
@@ -140,3 +140,24 @@ The additional export difference has no corresponding Config body change.
 
 Checks 4 and 8 remain open. No timestamp, UUID or reference from either
 native twin is used to construct the Rust stage.
+
+## Repeat after restricting UseAlways movement
+
+Both cases ran sequentially on new restores with the same iter binary from
+`26e06c155`, SHA-256
+`183dd446b94b4aba78f214832f255f228f46ba9bcf900e366eaa13d66615317e`.
+Each stage went from zero to 9,825 physical rows. Each Rust apply succeeded
+and emptied ConfigSave. The per-column and generation counts above held on
+both repeats, including exact root and flowchart retention. The seven path
+substitutions in the four owner forms and all nine affected form files were
+checked again against the native export.
+
+| Case | Stage (s) | Observed logical reads, lower bound | Rust apply (s) | #4 unmatched per side | #7 native apply | #8 exact files |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| b1 | 988.5 | 531,448,732 | 136.6 | 9 | no update required | 12,178 / 12,179 |
+| c1 | 1,001.3 | 553,496,416 | 56.7 | 8 | no update required | 12,178 / 12,179 |
+
+Logical reads were sampled from the in-flight SQL staging request before
+completion. The native apply / export times were 8.0 / 31.8 s for b1 and
+14.0 / 19.7 s for c1. In both cases only ConfigDumpInfo.xml differs.
+The affected IDs are exactly the six and five edited descriptors respectively.
