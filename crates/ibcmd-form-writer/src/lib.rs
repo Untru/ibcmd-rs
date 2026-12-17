@@ -305,10 +305,7 @@ pub struct FormXmlAttribute {
     edit: Option<FormXmlRights>,
     id: String,
     name: String,
-    /// Every entry of `<Type>`, in XML order: `<v8:Type>` and `<v8:TypeSet>`
-    /// alike. A type set is a type -- 3 224 attributes of ERP УХ declare one
-    /// and each stores the referenced object's `<xr:TypeId>`, which is what
-    /// `resolve_metadata_type_id` already returns for a `cfg:` name.
+    /// Individual types in XML order. Type sets are stored separately.
     types: Vec<String>,
     /// `<v8:TypeSet>` entries, kept apart from `<v8:Type>` because a
     /// multi-entry pattern is **not** in document order: the type sets
@@ -1384,6 +1381,7 @@ const fn native_flag(value: Option<bool>) -> Option<bool> {
 /// Built once per form; the configuration objects behind it are parsed once
 /// per run, however many paths name them.
 struct NativeDataPaths<'a> {
+    attributes: &'a [FormXmlAttribute],
     items: &'a [FormXmlChildItem],
     form: DataPathForm,
     source: Option<&'a dyn MetadataSource>,
@@ -1392,6 +1390,65 @@ struct NativeDataPaths<'a> {
 }
 
 impl NativeDataPaths<'_> {
+    fn field_binding(&self, tag: &str, path: &str) -> Result<String> {
+        use ibcmd_schema::{
+            GeneratedMetadataOwnerFamily, GeneratedMetadataOwnerRole,
+            parse_generated_metadata_owner,
+        };
+
+        let binding = self.resolve(path);
+        if tag == ibcmd_format_schema::ObjectKind::FormInputField.xml_name()
+            && let Some((root, member)) = path.trim().split_once('.')
+            && !member.contains('.')
+            && (binding.is_none() || member == ibcmd_form_native::ACCOUNTING_RECORD_SET_FILTER)
+            && let Some(owner) = self.attributes.iter().find(|attr| {
+                attr.name == root
+                    && attr.types.iter().any(|ty| {
+                        parse_generated_metadata_owner(ty).is_some_and(|ty| {
+                            ty.family() == GeneratedMetadataOwnerFamily::AccountingRegister
+                                && ty.role() == GeneratedMetadataOwnerRole::RecordSet
+                        })
+                    })
+            })
+        {
+            if member == ibcmd_form_native::ACCOUNTING_RECORD_SET_FILTER {
+                // Check the declarations before trusting the name-keyed lookup:
+                // a duplicate name is overwritten there and a duplicate id
+                // would make the exported binding impossible to invert.
+                if owner.types.len() != 1
+                    || !owner.type_sets.is_empty()
+                    || self
+                        .attributes
+                        .iter()
+                        .filter(|attr| attr.name == root || attr.id == owner.id)
+                        .count()
+                        != 1
+                {
+                    anyhow::bail!(
+                        "<{tag}> binds to {path}: ambiguous record-set owner {root} (id {})",
+                        owner.id
+                    );
+                }
+                if binding.is_some()
+                    && binding
+                        != ibcmd_form_native::standard_attribute_binding(
+                            GeneratedMetadataOwnerFamily::AccountingRegister.token(),
+                            member,
+                            &owner.id,
+                        )
+                {
+                    anyhow::bail!("<{tag}> binds to {path}: ambiguous record-set filter");
+                }
+            }
+            if binding.is_none() {
+                anyhow::bail!(
+                    "<{tag}> binds to {path}: cannot resolve member {member} on record set {root}"
+                );
+            }
+        }
+        binding.ok_or_else(|| anyhow!("<{tag}> binds to {path}, which the writer cannot place"))
+    }
+
     // Older exports can spell the last segment with the editor's name.
     // Require a unique direct child and its actual one-member binding.
     fn choice_link_member(&self, path: &str) -> Option<String> {
@@ -2411,12 +2468,7 @@ fn format_native_child_item(
             "0".to_string()
         };
         let data_path = match item.data_path.as_deref() {
-            Some(path) => data_paths.resolve(path).ok_or_else(|| {
-                anyhow!(
-                    "<{}> binds to {path}, which the writer cannot place",
-                    item.tag
-                )
-            })?,
+            Some(path) => data_paths.field_binding(&item.tag, path)?,
             None => "{0}".to_string(),
         };
         let implicit_services = (context_menu.is_none()
@@ -7109,6 +7161,7 @@ fn format_native_form_body_with_bindings(
         &inherited_dynamic_lists
     };
     let data_paths = NativeDataPaths {
+        attributes: &bindings.attributes,
         items: &bindings.child_items,
         form: native_data_path_form(bindings, binding_lists),
         source,

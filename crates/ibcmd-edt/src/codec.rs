@@ -369,18 +369,62 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
     ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
 }
 
-/// Project roots and workspace controls that the EDT lane accounts without
-/// contributing Designer metadata. Anything else outside `src/` fails closed.
-fn is_known_project_control(path: &str) -> bool {
+const MANAGED_ENVIRONMENTS: &str = ".settings/ManagedEnvironments.prefs";
+
+pub(crate) fn is_checked_project_control(path: &str) -> bool {
     matches!(
         path,
         "DT-INF/PROJECT.PMF"
             | ".project"
             | ".settings/org.eclipse.core.resources.prefs"
-            | crate::TRANSLATION_STORAGES_PATH
-    ) || is_workspace_auxiliary(path)
+            | MANAGED_ENVIRONMENTS
+    )
+}
+
+/// Project roots and workspace controls that the EDT lane accounts without
+/// contributing Designer metadata. Anything else outside `src/` fails closed.
+fn is_known_project_control(path: &str) -> bool {
+    is_checked_project_control(path)
+        || path == crate::TRANSLATION_STORAGES_PATH
+        || is_workspace_auxiliary(path)
         || path.starts_with(provenance::PREFIX)
         || interfaces::is_edt_interface_path(path)
+}
+
+// EDT 2025.2 BslPreferences reads one boolean per mcore Environment with a
+// default for absent keys. These select BSL checks, not Designer metadata.
+fn validate_managed_environments(bytes: &[u8]) -> Result<(), EdtError> {
+    let invalid = || {
+        EdtError::new(format!(
+            "{MANAGED_ENVIRONMENTS}: unsupported BSL validation preferences"
+        ))
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut seen = BTreeSet::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
+        let valid = match key {
+            "eclipse.preferences.version" => value == "1",
+            "CLIENT"
+            | "EXTERNAL_CONN"
+            | "MNG_CLIENT"
+            | "MOBILE_AUTONOMOUS_SERVER"
+            | "MOBILE_CLIENT"
+            | "MOBILE_SERVER"
+            | "MOBILE_THIN_CLIENT"
+            | "SERVER"
+            | "THIN_CLIENT"
+            | "WEB_CLIENT" => matches!(value, "true" | "false"),
+            _ => false,
+        };
+        if !valid || !seen.insert(key) {
+            return Err(invalid());
+        }
+    }
+    if !seen.contains("eclipse.preferences.version") {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
@@ -395,6 +439,7 @@ pub(crate) fn validate_control(
     bytes: &[u8],
 ) -> Result<Option<EclipseNature>, EdtError> {
     match path {
+        MANAGED_ENVIRONMENTS => validate_managed_environments(bytes)?,
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
             let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
@@ -615,6 +660,12 @@ pub(crate) fn eclipse_project(bytes: &[u8], complete: bool) -> Result<EclipsePro
 fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> EdtError {
     use morph1c_pipeline::{ConvertError, KindSupport};
 
+    if let ConvertError::Read { kind, reason, .. } = &mut error
+        && kind == "Configuration"
+        && let Some(detail) = root_command_interface_mismatch(root, reason)
+    {
+        *reason = format!("{detail}. {reason}");
+    }
     if let ConvertError::Unsupported(report) = &mut error
         && report.format == Format::Edt
     {
@@ -628,6 +679,47 @@ fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> E
         }
     }
     EdtError::source(error)
+}
+
+// Both empty and populated EDT interfaces share this fixed prefix in
+// morph1c's cmi_read::serialize_edt. Only explain a proven mismatch here.
+// The body depends on the IR and cannot be inferred from the source alone.
+fn root_command_interface_mismatch(root: &Path, reason: &str) -> Option<String> {
+    use std::io::Read;
+    const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
+    const ROOT: &str = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi""#;
+    let path = root.join("Configuration").join("CommandInterface.cmi");
+    if !reason.starts_with(&format!(
+        "config interface sidecar {}: does not round-trip byte-exactly through the IR",
+        path.display()
+    )) {
+        return None;
+    }
+    disk::ordinary(root, true).ok()?;
+    disk::ordinary(path.parent()?, true).ok()?;
+    disk::ordinary(&path, false).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((DECLARATION.len() + ROOT.len()) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let (offset, expected) = DECLARATION
+        .bytes()
+        .chain(ROOT.bytes())
+        .enumerate()
+        .find(|(i, expected)| bytes.get(*i) != Some(expected))?;
+    let actual = bytes
+        .get(offset)
+        .map_or_else(|| "EOF".to_owned(), |byte| format!("0x{byte:02X}"));
+    let location = if offset < DECLARATION.len() {
+        "XML declaration or CRLF"
+    } else {
+        "root element or namespace"
+    };
+    Some(format!(
+        "Configuration/CommandInterface.cmi: {location} mismatch at byte offset {offset} (input {actual}, EDT writer 0x{expected:02X})"
+    ))
 }
 
 fn predefined_failure(root: &Path, message: &str) -> Option<String> {

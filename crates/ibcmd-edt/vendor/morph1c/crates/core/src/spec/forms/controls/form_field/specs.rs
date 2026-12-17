@@ -398,6 +398,8 @@ fn build_text_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
+        rf(F_EXT_BACK_COLOR, "backColor"),
+        rf(F_EXT_BORDER_COLOR, "borderColor"),
         en(F_EXT_OUTPUT, "output"),
     ]
 }

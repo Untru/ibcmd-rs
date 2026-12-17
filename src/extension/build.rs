@@ -1145,6 +1145,11 @@ pub(crate) fn verify_source(
         .into_iter()
         .filter(|n| match (expected.get(*n), actual.get(*n)) {
             (Some(expected), Some(actual)) if expected == actual => false,
+            // The filesystem writer publishes BSL with a BOM and CRLF. Project
+            // only the source, so any other change to the returned bytes fails.
+            (Some(expected), Some(actual)) if n.ends_with(".bsl") => {
+                crate::mssql_dump::native_module_file_bytes(expected) != *actual
+            }
             (Some(expected), Some(actual)) if n.ends_with(".xml") => {
                 let role_rights = n
                     .strip_prefix("Roles/")
