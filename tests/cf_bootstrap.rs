@@ -83,6 +83,74 @@ fn relative_files(root: &Path) -> Vec<String> {
 }
 
 #[test]
+fn configuration_source_budgets_are_checked_before_publication() {
+    let dir = TempDirectory::new();
+    let output = dir.path().join("budget.cf");
+    let source = fixture_root();
+    let files = relative_files(&source);
+    let len = |path: &str| fs::metadata(source.join(path)).unwrap().len();
+    let total: u64 = files.iter().map(|path| len(path)).sum();
+    let largest = files.iter().max_by_key(|path| len(path)).unwrap();
+    let size = len(largest);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap"])
+            .arg(&source)
+            .arg(&output)
+            .args(["--platform", "8.3.27"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (flag, actual) in [
+        ("--source-total-bytes", total),
+        ("--source-file-bytes", size),
+    ] {
+        let limit = (actual - 1).to_string();
+        let result = run(&[flag, &limit]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{error}");
+        assert!(!output.exists());
+        assert!(
+            error.contains("source_tree_invalid")
+                && error.contains(&limit)
+                && error.contains(&actual.to_string())
+                && files.iter().any(|path| error.contains(path)),
+            "{error}"
+        );
+    }
+    for args in [
+        &["--source-files", "1"][..],
+        &["--source-directories", "3"],
+        &["--source-total-bytes", "0"],
+        &["--source-file-bytes", "268435457"],
+        &["--source-files", "524289"],
+        &["--base-free", "--source-files", "10"],
+    ] {
+        let result = run(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(!output.exists());
+    }
+    let result = run(&[
+        "--source-total-bytes",
+        &total.to_string(),
+        "--source-file-bytes",
+        &size.to_string(),
+        "--source-files",
+        &files.len().to_string(),
+        // Root, CommonModules, Portable and Ext.
+        "--source-directories",
+        "4",
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(output.is_file());
+}
+
+#[test]
 fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files() {
     let manifest = fixture_manifest();
     let fixture = &manifest["fixtures"][0];
@@ -391,4 +459,126 @@ fn copy_tree(source: &Path, target: &Path) {
             fs::copy(source_path, target_path).unwrap();
         }
     }
+}
+
+#[test]
+fn bootstrap_ignores_only_root_index_directory_on_both_routes() {
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    copy_tree(&fixture_root(), &source);
+    let build = |route: &str, variant: &str| {
+        let cf = temp.path().join(format!("{route}-{variant}.cf"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
+            .args(["cf", "bootstrap"])
+            .arg(&source)
+            .arg(&cf)
+            .args(["--platform", "8.3.27"]);
+        if route == "free" {
+            command.arg("--base-free");
+        }
+        let result = command.env("PATH", "").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{route} {variant}: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let exported = cf.with_extension("xml");
+        let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&cf)
+            .arg(&exported)
+            .args(["--platform", "8.3.27"])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            export.status.success(),
+            "{}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+        // versions are fresh on each compilation; compare every source payload.
+        let files = relative_files(&exported)
+            .into_iter()
+            .filter(|p| p != "ConfigDumpInfo.xml")
+            .map(|p| (fs::read(exported.join(&p)).unwrap(), p))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 3);
+        (
+            [
+                "source_files",
+                "metadata_files",
+                "asset_files",
+                "non_source_files",
+                "storage_entries",
+            ]
+            .map(|key| report[key].as_u64().unwrap()),
+            files,
+        )
+    };
+    let controls = ["regular", "free"].map(|route| build(route, "control"));
+    let operational = source.join(".ibcmd");
+    fs::create_dir(&operational).unwrap();
+    let index = operational.join("index.tsv");
+    let mut file = fs::File::create(&index).unwrap();
+    use std::io::Write;
+    file.write_all(b"index-marker").unwrap();
+    file.set_len(42_212_702).unwrap();
+    drop(file);
+    // The base-free descriptor walk must also prune the directory.
+    fs::write(operational.join("state.xml"), b"not metadata").unwrap();
+    for (route, control) in ["regular", "free"].into_iter().zip(controls) {
+        assert_eq!(build(route, "indexed"), control);
+        assert_eq!(fs::metadata(&index).unwrap().len(), 42_212_702);
+        let mut head = [0; 12];
+        std::io::Read::read_exact(&mut fs::File::open(&index).unwrap(), &mut head).unwrap();
+        assert_eq!(&head, b"index-marker");
+        assert_eq!(
+            fs::read(operational.join("state.xml")).unwrap(),
+            b"not metadata"
+        );
+    }
+}
+
+#[test]
+fn convert_keeps_its_complete_xml_inventory() {
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    copy_tree(&fixture_root(), &source);
+    fs::create_dir(source.join(".ibcmd")).unwrap();
+    fs::write(source.join(".ibcmd/state.xml"), "<state/>").unwrap();
+    let cf = temp.path().join("converted.cf");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("convert")
+        .arg(source)
+        .arg(&cf)
+        .args([
+            "--source-format",
+            "xml",
+            "--target-format",
+            "cf",
+            "--source-profile",
+            "xml-2.20",
+            "--target-profile",
+            "platform-8.3.27.1989",
+        ])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(report["output_published"], false);
+    assert_eq!(
+        report["errors"][0]["code"],
+        "conversion.cf-base-free-compile-failed"
+    );
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("state.xml")
+    );
+    assert!(!cf.exists());
 }

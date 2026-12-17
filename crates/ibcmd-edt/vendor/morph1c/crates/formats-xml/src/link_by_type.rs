@@ -61,7 +61,17 @@ pub fn decode(dialect: LinkByTypeDialect, host: &Element) -> Decoded {
         LinkByTypeDialect::Designer => decode_designer_any(host),
     };
     match res {
-        Ok((path, item)) => Decoded::Present(PropertyValue::Str(pack_payload(&path, item))),
+        Ok((path, item)) => {
+            let payload = pack_payload(&path, item);
+            // Validate while path and item are still separate: after entering
+            // Str, a literal suffix and an encoded item cannot be distinguished.
+            if split_payload(&payload) != (path.as_str(), item) {
+                return Decoded::Error(format!(
+                    "linkByType: path {path:?} with linkItem {item} cannot be represented reversibly"
+                ));
+            }
+            Decoded::Present(PropertyValue::Str(payload))
+        }
         Err(e) => Decoded::Error(e),
     }
 }
@@ -244,11 +254,16 @@ pub fn encode(
         other => return Err(format!("linkByType expects Str, got {:?}", other.kind())),
     };
     let (path, item) = split_payload(payload);
+    if pack_payload(path, item) != payload {
+        return Err(format!("linkByType: noncanonical payload {payload:?}"));
+    }
     if item == 0 {
         return encode_with_item(dialect, ns, tag, &PropertyValue::Str(path.to_string()), 0);
     }
     if path.is_empty() {
-        return Err("linkByType: non-zero linkItem with empty path (§1.0)".into());
+        return Err(format!(
+            "linkByType: non-zero linkItem with empty path in {payload:?} (§1.0)"
+        ));
     }
     Ok(match dialect {
         LinkByTypeDialect::Edt => {

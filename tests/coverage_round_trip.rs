@@ -1810,8 +1810,7 @@ fn combined_extension_preserves_the_structural_update_and_report() {
     check_combined_update("same");
 }
 
-// Track the current #1196 refusal separately from round-trip parity.
 #[test]
-fn combined_extension_refuses_unresolved_attribute_owners_before_publication() {
+fn combined_extension_round_trips_distinct_attribute_owners_with_shared_uuid() {
     check_combined_update("distinct");
 }

@@ -22,6 +22,10 @@ pub fn base_free_entries(
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let stage = super::empty_stage::prepare_empty_stage(root, Some(source_version.as_str()))?;
+    collect_entries(stage)
+}
+
+fn collect_entries(stage: super::empty_stage::EmptyStage) -> Result<BTreeMap<String, Vec<u8>>> {
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {
         let shown = failures
@@ -60,16 +64,34 @@ pub fn base_free_entries(
     Ok(entries)
 }
 
-/// [`base_free_entries`] as the patch `cf bootstrap` publishes, and the
-/// entries' total stored bytes.
+/// Preserve the complete inventory used by the XML conversion adapter.
 pub fn base_free_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<(StoragePatch, usize)> {
+    build_patch(|| base_free_entries(root, source_version))
+}
+
+/// Only cf bootstrap treats the root export index as operational data.
+pub(crate) fn bootstrap_patch(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<(StoragePatch, usize)> {
+    build_patch(|| {
+        collect_entries(super::empty_stage::prepare_cf_bootstrap(
+            root,
+            source_version.as_str(),
+        )?)
+    })
+}
+
+fn build_patch(
+    compile: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>>,
+) -> Result<(StoragePatch, usize)> {
     #[cfg(not(feature = "platform-oracle"))]
-    let entries = base_free_entries(root, source_version)?;
+    let entries = compile()?;
     #[cfg(feature = "platform-oracle")]
-    let entries = research_entries(root, source_version)?;
+    let entries = research_entries(compile)?;
     let total: usize = entries.values().map(Vec::len).sum();
     let mut patch = Vec::with_capacity(entries.len());
     for (name, bytes) in entries {
@@ -95,15 +117,14 @@ pub fn base_free_patch(
 /// Entry substitution is an oracle diagnostic, excluded from portable builds.
 #[cfg(feature = "platform-oracle")]
 fn research_entries(
-    root: &Path,
-    source_version: InfobaseConfigSourceVersion,
+    compile: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut entries = if std::env::var_os("IBCMD_RS_BASE_FREE_ENTRIES_FROM").is_some()
         && std::env::var_os("IBCMD_RS_BASE_FREE_KEEP_OURS").is_none()
     {
         BTreeMap::new()
     } else {
-        base_free_entries(root, source_version)?
+        compile()?
     };
     // Diagnostics: IBCMD_RS_BASE_FREE_ENTRIES_FROM=<file.cf> takes every
     // entry from that file instead, except those whose name contains one of

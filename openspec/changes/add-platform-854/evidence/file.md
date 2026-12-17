@@ -46,3 +46,39 @@ The byte comparison covers the logical schema and service payloads above.
 It excludes page addresses, compressed representations, instance identities,
 licensing records, housekeeping files and generation history. No server
 backend, incremental restructuring or client session behavior is inferred.
+
+## Ordinary CF bootstrap and native reload (2026-12-16)
+
+On Windows x64 with 8.5.4.2072, ru_RU, the input was the 14-file
+`coverage-records/platform-854/xml` witness at fixture revision
+`9eaf4a6ad1fc305f10e448415b59f9a3ef654deb`. Its configuration uses
+`Version8_3_27`. On 2f6d587e9 the ordinary `cf bootstrap --platform=8.5.4`
+reported XML 2.22, platform-8.3.27.1989 and format16. Native load of that
+file failed with `Ошибка формата потока`. A separate control with
+`--base-free` produced format15 and native load succeeded.
+
+Repeat with P set to 8.5.4 and 8.5.4.2072, using fresh paths each time.
+Here `ibcmd` is the installed 8.5.4.2072 executable.
+
+```text
+ibcmd-rs cf bootstrap --platform=P XML NEW.cf
+ibcmd infobase create --db-path=DB --data=DATA --create-database --locale=ru_RU --load=NEW.cf --apply --force
+ibcmd infobase config export --db-path=DB --data=DATA EXPORTED
+ibcmd infobase config save --db-path=DB --data=DATA SAVED.cf
+ibcmd-rs convert SAVED.cf RETURNED --source-format=cf --target-format=xml --source-profile=platform-8.5.4.2072 --target-profile=xml-2.22
+```
+
+All five commands returned zero for each selector. Both builds reported
+platform-8.5.4.2072 and format15. In both DBs the raw DBSchema cell and
+inflated DBNames and 16 .si values matched the original witnesses byte
+for byte. The same 18 values matched after own create with XML import and
+apply. Both EXPORTED and RETURNED had precisely the 14 expected paths.
+The 13 configuration files matched byte for byte. Only configVersion
+values differed in ConfigDumpInfo.xml. The reverse route, convert from
+xml-2.22 to platform-8.5.4.2072 followed by native load, apply and
+export, gave the same comparison result.
+
+The platform build and the configuration compatibility mode are separate.
+A probe setting CompatibilityMode to Version8_5_4 produced native metadata
+generation tables and only a version row in CONFIG. That storage layout
+is outside this File witness. Own XML import refuses compatibility 80504.

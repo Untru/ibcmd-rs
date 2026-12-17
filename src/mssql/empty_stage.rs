@@ -840,9 +840,41 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
     reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
     edt_stage: bool,
 ) -> Result<EmptyStage> {
+    prepare_stage(
+        root,
+        version,
+        base,
+        overrides,
+        reference_cfe,
+        edt_stage,
+        source_listing::walk,
+    )
+}
+
+pub(super) fn prepare_cf_bootstrap(root: &Path, version: &str) -> Result<EmptyStage> {
+    prepare_stage(
+        root,
+        Some(version),
+        None,
+        None,
+        None,
+        false,
+        source_listing::walk_cf_bootstrap,
+    )
+}
+
+fn prepare_stage(
+    root: &Path,
+    version: Option<&str>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
+    reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
+    edt_stage: bool,
+    walk: fn(&Path) -> source_listing::TreeWalk,
+) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
-    let walked = source_listing::walk(root);
+    let walked = walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();

@@ -7275,6 +7275,7 @@ struct FlowchartItemStyle {
     horizontal_align: &'static str,
     vertical_align: &'static str,
     picture_location: &'static str,
+    group_number: i32,
     z_order: String,
     hyperlink: bool,
     transparent: bool,
@@ -7959,11 +7960,11 @@ fn parse_flowchart_item_style(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FlowchartItemStyle> {
+    use ibcmd_schema::graphical_scheme as layout;
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != 14
-        || fields.first()?.trim() != "7"
-        || fields.get(12)?.trim() != "0"
-        || fields.get(13)?.trim() != "0"
+    if fields.len() != layout::STYLE_FIELDS
+        || fields.first()?.trim() != layout::STYLE_VERSION.to_string()
+        || fields.get(layout::STYLE_RESERVED)?.trim() != layout::STYLE_RESERVED_VALUE.to_string()
     {
         return None;
     }
@@ -7989,6 +7990,11 @@ fn parse_flowchart_item_style(
             "5" => "Center",
             _ => return None,
         },
+        group_number: fields
+            .get(layout::STYLE_GROUP_NUMBER)?
+            .trim()
+            .parse()
+            .ok()?,
         z_order: parse_flowchart_number(fields.get(9)?)?,
         hyperlink: parse_1c_bool_field(Some(fields.get(10)?))?,
         transparent: parse_1c_bool_field(Some(fields.get(11)?))?,
@@ -8859,7 +8865,7 @@ fn push_flowchart_item_xml(xml: &mut String, item: &FlowchartItem) {
         "\t\t\t\t<LineColor>{}</LineColor>\r\n",
         escape_xml_element_text(&style.line_color)
     ));
-    xml.push_str("\t\t\t\t<GroupNumber>0</GroupNumber>\r\n");
+    push_flowchart_text_element_xml(xml, "GroupNumber", &style.group_number.to_string());
     xml.push_str(&format!(
         "\t\t\t\t<ZOrder>{}</ZOrder>\r\n",
         escape_xml_element_text(&style.z_order)
