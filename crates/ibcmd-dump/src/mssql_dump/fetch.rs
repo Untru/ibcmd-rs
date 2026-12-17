@@ -437,6 +437,16 @@ pub(super) fn fetch_rows_direct_hex(
         .with_context(|| format!("failed to parse direct {table} rows for {database}"))
 }
 
+// The BTreeSet order defines both batch bounds and parallel slice cuts.
+// A case-insensitive SQL collation can reverse cuts around a mixed-case
+// generation marker. Use the existing bounded exact-name queries there.
+fn range_eligible(names: &BTreeSet<String>) -> bool {
+    names.iter().all(|name| {
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    })
+}
+
 pub(super) fn fetch_binary_rows(
     sql: &SqlExec,
     database: &str,
@@ -452,6 +462,24 @@ pub(super) fn fetch_binary_rows(
             offline.rows_named(database, table, selected_file_names)?,
         ));
     }
+    let mut rows = fetch_sql_batch(sql, database, table, selected_file_names, use_range_filter)?;
+    // A SQL range can include a mixed-case marker assigned to another
+    // batch in Rust order, or the versions row read separately. Filter
+    // only after assembly so malformed part sequences still fail closed.
+    if use_range_filter && !selected_file_names.is_empty() {
+        rows.retain(|row| selected_file_names.contains(&row.file_name));
+    }
+    Ok(rows)
+}
+
+fn fetch_sql_batch(
+    sql: &SqlExec,
+    database: &str,
+    table: &str,
+    selected_file_names: &BTreeSet<String>,
+    use_range_filter: bool,
+) -> Result<Vec<BinaryConfigRow>> {
+    let use_range_filter = use_range_filter && range_eligible(selected_file_names);
     if !selected_file_names.is_empty() && !use_range_filter {
         let batches = split_selected_file_names_for_bcp_query(
             database,
@@ -1871,6 +1899,52 @@ mod activation_capture_tests {
         (sql, calls)
     }
 
+    #[test]
+    fn generation_marker_does_not_leak_across_case_insensitive_batches() {
+        let _engine = ibcmd_cancel::engine();
+        let marker = "DynamicallyUpdated";
+        let uuid = "c099c30b-8a08-45b0-be7d-9594366e78a5";
+        let part = |name: &str, number, size, byte| SqlRow {
+            result_set: 0,
+            values: vec![
+                SqlValue::Text(name.to_owned()),
+                SqlValue::Int(number),
+                SqlValue::Int(size),
+                SqlValue::Binary(vec![byte]),
+            ],
+        };
+        // The second range includes the previous batch's marker under
+        // Cyrillic_General_CI_AS. The UUID spans two physical parts.
+        let (sql, calls) = capture(vec![
+            vec![part("0", 0, 1, 1), part(marker, 0, 1, 2)],
+            vec![
+                part(uuid, 0, 2, 3),
+                part(uuid, 1, 2, 4),
+                part(marker, 0, 1, 2),
+                part("e", 0, 1, 5),
+            ],
+        ]);
+        let mut result = Vec::new();
+        for names in [["0", marker], [uuid, "e"]] {
+            let selected = BTreeSet::from(names.map(str::to_owned));
+            let rows = fetch_binary_rows(&sql, "db", "Config", &selected, true).unwrap();
+            result.extend(rows.into_iter().map(|r| (r.file_name, r.binary)));
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("FileName IN ("));
+        assert!(calls[1].contains("FileName >="));
+        assert_eq!(
+            result,
+            [
+                ("0".to_owned(), vec![1]),
+                (marker.to_owned(), vec![2]),
+                (uuid.to_owned(), vec![3, 4]),
+                ("e".to_owned(), vec![5]),
+            ]
+        );
+    }
+
     // The fetch path checks the shared offline image before calling the mock.
     // Hold the same engine lock as the offline_rows tests for each capture.
     #[test]
@@ -2751,6 +2825,24 @@ mod tests {
         assert!(!serialized.contains("top-secret-query"));
         assert!(!serialized.contains("top-secret-value"));
         assert!(serialized.contains("<query-sha256:"));
+    }
+
+    #[test]
+    fn dynamic_export_keeps_multipart_order_and_refuses_duplicate_or_missing_parts() {
+        let part = |part_no, byte| super::BinaryConfigRow {
+            file_name: "c099c30b-8a08-45b0-be7d-9594366e78a5".into(),
+            part_no,
+            data_size: 2,
+            binary: vec![byte],
+        };
+        let assemble = super::assemble_binary_config_rows;
+        let rows = assemble(vec![part(0, 7), part(1, 8)]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].binary, [7, 8]);
+        for bad in [0, 2] {
+            let error = assemble(vec![part(0, 7), part(bad, 8)]).err().unwrap();
+            assert!(error.to_string().contains("part order gap"));
+        }
     }
 
     #[test]
