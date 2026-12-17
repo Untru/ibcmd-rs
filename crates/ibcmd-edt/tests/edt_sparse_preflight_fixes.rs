@@ -194,3 +194,82 @@ fn sparse_characteristic_links_preserve_bound_fields_and_reject_invalid_leaves()
         assert!(matches!(decode(body), Decoded::Error(_)), "{body}");
     }
 }
+
+#[test]
+fn business_process_top_level_attribute_choice_parameters_roundtrip() {
+    let edt = include_bytes!(
+        "fixtures/repro-sparse-cases/business-process-attribute-choice-parameters.mdo"
+    );
+    let edt_reg = FormatRegistry::for_format(Format::Edt).unwrap();
+    let des_reg = FormatRegistry::for_format(Format::Designer).unwrap();
+    let obj = (edt_reg.get("BusinessProcess").unwrap().read)(edt).unwrap();
+    let designer =
+        String::from_utf8((des_reg.get("BusinessProcess").unwrap().write)(&obj).unwrap()).unwrap();
+    assert!(
+        designer.contains("<app:item name=\"Filter.Active\">"),
+        "{designer}"
+    );
+    assert!(designer.contains("false</app:value>"), "{designer}");
+    let back = (des_reg.get("BusinessProcess").unwrap().read)(designer.as_bytes()).unwrap();
+    let re_edt =
+        String::from_utf8((edt_reg.get("BusinessProcess").unwrap().write)(&back).unwrap()).unwrap();
+    assert!(
+        re_edt.contains("<choiceParameters>") && re_edt.contains("<name>Filter.Active</name>"),
+        "{re_edt}"
+    );
+}
+
+#[test]
+fn cct_predefined_folders_accept_missing_type_at_root_and_nested_levels() {
+    let edt =
+        include_bytes!("fixtures/repro-sparse-cases/cct-predefined-nested-folder-without-type.mdo");
+    let edt_reg = FormatRegistry::for_format(Format::Edt).unwrap();
+    let obj = (edt_reg.get("ChartOfCharacteristicTypes").unwrap().read)(edt).unwrap();
+    let predefined = obj
+        .properties
+        .iter()
+        .find_map(|(id, value)| {
+            (*id == morph1c_core::spec::metadata::chart_of_characteristic_types::F_PREDEFINED)
+                .then_some(value)
+        })
+        .expect("predefined field must decode");
+    let PropertyValue::List(items) = predefined else {
+        panic!("expected predefined list");
+    };
+    assert_eq!(items.len(), 2);
+
+    // Leaf items without <type> must still fail closed.
+    let missing_leaf_type = br#"<r><predefined>
+      <items id="32000000-0000-4000-8000-000000000010">
+        <name>BadLeaf</name>
+        <description>Leaf missing type</description>
+        <code>000000010</code>
+      </items>
+    </predefined></r>"#;
+    let parsed = formats_xml::parse(missing_leaf_type).unwrap();
+    assert!(matches!(
+        formats_xml::predefined_cct::decode_edt(&parsed.root),
+        Decoded::Error(ref message) if message.contains("missing <type>")
+    ));
+}
+
+#[test]
+fn text_doc_field_ext_info_border_color_roundtrips() {
+    use formats_xml::form::{FormDialect, read_form, write_form};
+
+    let edt = include_bytes!("fixtures/repro-sparse-cases/text-doc-field-border-color.form");
+    let body = read_form(FormDialect::Edt, edt).unwrap();
+    let designer_bytes = write_form(FormDialect::Designer, &body).unwrap();
+    let designer = String::from_utf8(designer_bytes.clone()).unwrap();
+    assert!(
+        designer.contains("<BorderColor>style:FormBackColor</BorderColor>"),
+        "{designer}"
+    );
+    let back = read_form(FormDialect::Designer, &designer_bytes).unwrap();
+    let re_edt = String::from_utf8(write_form(FormDialect::Edt, &back).unwrap()).unwrap();
+    assert!(
+        re_edt.contains("<borderColor xsi:type=\"core:ColorRef\">")
+            && re_edt.contains("<color>Style.FormBackColor</color>"),
+        "{re_edt}"
+    );
+}

@@ -1,0 +1,24 @@
+{
+  "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "fixtures": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "checks": [
+    {
+      "id": "round-trip",
+      "profile": "Все профили отчёта",
+      "backend": "offline",
+      "before": "Эталоны",
+      "input": "XML",
+      "operation": "Файлы и файловая база",
+      "effect": "Два маршрута совпадают"
+    },
+    {
+      "id": "install",
+      "profile": "8.5.1.1150",
+      "backend": "SQL Server",
+      "before": "Нет расширения",
+      "input": "CFE",
+      "operation": "Установить",
+      "effect": "Активно после переподключения"
+    }
+  ]
+}

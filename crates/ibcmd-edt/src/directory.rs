@@ -541,10 +541,7 @@ fn edt_to_xml(
         .enumerate()
         .filter(|(_, entry)| !entry.path.starts_with("src/"))
     {
-        if matches!(
-            entry.path.as_str(),
-            "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
-        ) {
+        if codec::is_checked_project_control(&entry.path) {
             nature = nature.or(codec::validate_control(
                 &entry.path,
                 &source.inventory.read_entry(index)?,
