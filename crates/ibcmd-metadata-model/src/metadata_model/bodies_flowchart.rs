@@ -194,10 +194,13 @@ const TEXT_LOCATIONS: &[(&str, i64)] = &[("FirstSegment", 0), ("Middle", 1)];
 const ARROWS: &[(&str, i64)] = &[("None", 0), ("Filled", 1), ("Blank", 2)];
 const SHAPES: &[(&str, i64)] = &[
     ("None", 0),
+    ("File", 1),
+    ("Folder", 2),
     ("VerticalBrackets", 9),
     ("Document", 10),
     ("Block", 11),
     ("HorizontalBrackets", 12),
+    ("Ellipse", 13),
 ];
 
 /// XML spelling of the shape field in a stored graphical-scheme decoration.
@@ -359,10 +362,19 @@ impl<'a> Flowchart<'a> {
     }
 
     /// `{7,<back>,<line>,<text>,<font>,<tooltip>,<h align>,<v align>,
-    /// <picture location>,<z order>,<hyperlink>,<transparent>,0,0}`.
+    /// <picture location>,<z order>,<hyperlink>,<transparent>,<group number>,0}`.
     fn style(&self, properties: &Element) -> Result<Brace> {
+        use ibcmd_schema::graphical_scheme as layout;
+        let group = if properties.child("GroupNumber").is_some() {
+            text(properties, "GroupNumber")
+                .trim()
+                .parse::<i32>()
+                .context("GroupNumber must be a signed 32-bit integer")?
+        } else {
+            0
+        };
         Ok(brace_list![
-            Brace::num(7),
+            Brace::num(layout::STYLE_VERSION),
             self.color(text(properties, "BackColor"))?,
             self.color(text(properties, "LineColor"))?,
             self.color(text(properties, "TextColor"))?,
@@ -386,8 +398,8 @@ impl<'a> Flowchart<'a> {
             Brace::num(number(text(properties, "ZOrder"), "ZOrder")?),
             Brace::flag(flag(properties, "Hyperlink")),
             Brace::flag(flag(properties, "Transparent")),
-            Brace::num(0),
-            Brace::num(0),
+            Brace::num(i64::from(group)),
+            Brace::num(layout::STYLE_RESERVED_VALUE),
         ])
     }
 
@@ -970,6 +982,45 @@ fn base64_lines(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphical_schema_decoration_shape_matches_native_codes() {
+        // Designer 8.3.27.2342, XML 2.20: only the decoration shape varied.
+        let root = std::env::temp_dir().join(format!("ibcmd-flowchart-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let template = root.join("CommonTemplates/T.xml");
+        let body = template_body_path(&template);
+        fs::create_dir_all(body.parent().unwrap()).unwrap();
+        let seed = include_str!(
+            "../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
+        );
+        for (shape, stored) in [
+            ("None", 0),
+            ("File", 1),
+            ("Folder", 2),
+            ("VerticalBrackets", 9),
+            ("Ellipse", 13),
+        ] {
+            fs::write(&body, seed.replace("Block", shape)).unwrap();
+            let context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
+            let row = graphical_schema_row(&template, &context).unwrap().unwrap();
+            assert_eq!(
+                row.at(&[4, 2, 0, 9]).unwrap(),
+                &Brace::num(stored),
+                "{shape}"
+            );
+            assert_eq!(decoration_shape_name(&stored.to_string()), Some(shape));
+        }
+        assert_eq!(decoration_shape_name("999"), None);
+        fs::write(&body, seed.replace("Block", "UnknownShape")).unwrap();
+        let context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
+        assert!(
+            graphical_schema_row(&template, &context)
+                .unwrap_err()
+                .to_string()
+                .contains("no flowchart code for Shape")
+        );
+    }
 
     #[test]
     fn graphical_schema_stores_multiline_title_and_layout_specific_colour() {

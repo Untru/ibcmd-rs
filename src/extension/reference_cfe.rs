@@ -279,15 +279,14 @@ impl ReferenceCfe {
             }
         }
 
+        // The XML describes the destination. Decode the inherited properties
+        // using the source archive's validated format, even when retargeting.
         let storage_format = manifest.identity.storage_format;
-        let compat = source_cfg_obj
-            .path(&["Properties", "ConfigurationExtensionCompatibilityMode"])
-            .and_then(|prop| Compat::parse(prop.text.trim()))
-            .unwrap_or(Compat(
-                storage_format / 10_000,
-                (storage_format / 100) % 100,
-                storage_format % 100,
-            ));
+        let compat = Compat(
+            storage_format / 10_000,
+            (storage_format / 100) % 100,
+            storage_format % 100,
+        );
         let export_context = ExportContext {
             names: name_index,
             version: version.as_str().to_owned(),

@@ -1,5 +1,7 @@
 # ERP УХ: remaining native apply traces (#336)
 
+The [3.3.5.1 attribute measurement](evidence/native-apply-uh/attribute-3351-2342.md) covers case 2 on 8.3.27.2342. The inventory and blocked status below are historical. The new-database case requires a separate trace.
+
 Status on 2026-10-23: **blocked, not measured**. This runbook and the synthetic
 artifact-gate tests are preparation, not ERP УХ acceptance. Base: master
 `f9ebb8dd`; no donor PR or stacked implementation is required.

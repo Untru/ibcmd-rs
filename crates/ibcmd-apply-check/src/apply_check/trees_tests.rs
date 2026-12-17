@@ -356,3 +356,29 @@ fn the_content_of_an_exchange_plan_is_compared_as_a_set() {
         assert_eq!(verdict.reasons[0].property, "Content");
     }
 }
+
+fn localized_fixture(case: &str) -> Verdict {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/localized")
+        .join(case);
+    check_trees(&root.join("old"), &root.join("new")).unwrap()
+}
+
+#[test]
+fn localized_presentations_do_not_restructure_storage() {
+    let verdict = localized_fixture("display");
+    assert!(!verdict.needs_restructuring, "{:?}", verdict.reasons);
+    assert_eq!(verdict.notes.len(), 12);
+}
+
+#[test]
+fn localized_formats_leave_type_changes_visible() {
+    let verdict = localized_fixture("formats");
+    assert!(verdict.needs_restructuring);
+    assert_eq!(verdict.reasons.len(), 1, "{:?}", verdict.reasons);
+    assert_eq!(
+        verdict.reasons[0].property,
+        "ChildObjects/Attribute[Amount]/Properties/Type/Type"
+    );
+    assert_eq!(verdict.notes.len(), 4);
+}

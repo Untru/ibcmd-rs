@@ -294,17 +294,25 @@ fn prepared_parts_sql(table: &str, parts: &[PreparedPart<'_>]) -> Result<String>
     );
     let expected = "SELECT CONVERT(varbinary(max), FileName), CONVERT(bigint, DATALENGTH(FileName)), \
         Kind, DataSize, PartNo, ByteLength, PayloadHash FROM @ImportExpectedParts";
-    // EXCEPT alone discards duplicates, so independently check exact physical count.
+    let stage = ident(table);
+    let count = parts.len();
+    // Hold the transport table until the protected body consumes it. A
+    // transaction at READ COMMITTED alone does not pin it across statements.
     writeln!(
         sql,
-        "IF (SELECT COUNT_BIG(*) FROM tempdb.dbo.{table}) <> {count} \
-         OR EXISTS ({expected} EXCEPT {actual}) \
-         OR EXISTS ({actual} EXCEPT {expected}) \
-         THROW 55192, 'loaded staging parts differ from the complete prepared bytes', 1;",
-        table = ident(table),
-        count = parts.len()
+        "DECLARE @IbcmdStagedPartCount bigint;\n\
+         SELECT @IbcmdStagedPartCount = COUNT_BIG(*) FROM tempdb.dbo.{stage} WITH (TABLOCK, HOLDLOCK) OPTION (RECOMPILE);\n\
+         IF @IbcmdStagedPartCount <> {count} THROW 55192, 'loaded staging parts differ from the complete prepared bytes', 1;"
     )
     .unwrap();
+    append_differences(
+        &mut sql,
+        &actual,
+        expected,
+        "FileName, NameLength, Kind, DataSize, PartNo, ByteLength, PayloadHash",
+        "@IbcmdStagedPartCount",
+        "THROW 55192, 'loaded staging parts differ from the complete prepared bytes', 1;",
+    );
     Ok(sql)
 }
 
@@ -315,12 +323,42 @@ fn published_parts_sql(count: usize) -> String {
         (SELECT FileName FROM @ImportExpectedParts)";
     let expected = "SELECT CONVERT(varbinary(max), FileName), CONVERT(bigint, DATALENGTH(FileName)), \
         DataSize, PartNo, ByteLength, PayloadHash FROM @ImportExpectedParts";
-    format!(
-        "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave WHERE FileName COLLATE Latin1_General_100_BIN2 IN \
-         (SELECT FileName FROM @ImportExpectedParts)) <> {count} \
-         OR EXISTS ({expected} EXCEPT {actual}) OR EXISTS ({actual} EXCEPT {expected}) \
-         THROW 55193, 'published ConfigSave parts differ from the complete prepared bytes', 1;\n"
-    )
+    let mut sql = format!(
+        "DECLARE @IbcmdPublishedPartCount bigint;\n\
+         SELECT @IbcmdPublishedPartCount = COUNT_BIG(*) FROM dbo.ConfigSave WHERE FileName COLLATE Latin1_General_100_BIN2 IN \
+         (SELECT FileName FROM @ImportExpectedParts) OPTION (RECOMPILE);\n\
+         IF @IbcmdPublishedPartCount <> {count} THROW 55193, 'published ConfigSave parts differ from the complete prepared bytes', 1;\n"
+    );
+    append_differences(
+        &mut sql,
+        actual,
+        expected,
+        "FileName, NameLength, DataSize, PartNo, ByteLength, PayloadHash",
+        "@IbcmdPublishedPartCount",
+        "THROW 55193, 'published ConfigSave parts differ from the complete prepared bytes', 1;",
+    );
+    sql
+}
+
+// EXCEPT discards duplicates, so callers first check physical cardinality.
+// Compile each comparison after populating the table variable. Counting
+// differences avoids the EXISTS row goal that repeatedly scanned large
+// inputs even when the expected and actual inventories were identical.
+fn append_differences(
+    sql: &mut String,
+    actual: &str,
+    expected: &str,
+    columns: &str,
+    variable: &str,
+    failure: &str,
+) {
+    for (left, right) in [(expected, actual), (actual, expected)] {
+        writeln!(
+            sql,
+            "SELECT {variable} = COUNT_BIG(*) FROM ({left} EXCEPT {right}) AS delta({columns}) OPTION (RECOMPILE);\n\
+             IF {variable} <> 0 {failure}"
+        ).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +436,30 @@ mod tests {
     }
 
     #[test]
+    fn large_import_comparisons_compile_after_materialization_without_exists_row_goals() {
+        let part = PreparedPart {
+            file_name: "row",
+            requires_config_row: false,
+            data_size: 1,
+            part_no: 0,
+            bytes: &[7],
+        };
+        let staged = prepared_parts_sql("stage", &[part]).unwrap();
+        let published = published_parts_sql(1);
+        for (sql, error) in [(&staged, "THROW 55192"), (&published, "THROW 55193")] {
+            assert_eq!(sql.matches(" EXCEPT ").count(), 2);
+            assert_eq!(sql.matches("OPTION (RECOMPILE)").count(), 3);
+            assert_eq!(sql.matches("COUNT_BIG(*)").count(), 3);
+            assert!(!sql.contains("OR EXISTS"));
+            assert!(sql.rfind("OPTION (RECOMPILE)").unwrap() < sql.rfind(error).unwrap());
+        }
+        assert!(
+            staged.rfind("INSERT INTO @ImportExpectedParts").unwrap()
+                < staged.find("OPTION (RECOMPILE)").unwrap()
+        );
+    }
+
+    #[test]
     fn publication_guards_complete_long_parts_inside_transaction() {
         let mut bytes = vec![0xA7; 10001];
         let render = |bytes: &[u8]| {
@@ -428,7 +490,12 @@ mod tests {
         let expected = original.find("@ImportExpectedParts").unwrap();
         let write = original.find("DELETE FROM dbo.ConfigSave").unwrap();
         assert!(transaction < lock && lock < expected && expected < write);
-        assert!(original.contains("COUNT_BIG(*) FROM tempdb.dbo.[stage]]name]) <> 1"));
+        assert!(
+            original
+                .contains("COUNT_BIG(*) FROM tempdb.dbo.[stage]]name] WITH (TABLOCK, HOLDLOCK)")
+        );
+        assert!(original.contains("IF @IbcmdStagedPartCount <> 1 THROW 55192"));
+        assert!(original.contains("IF @IbcmdPublishedPartCount <> 1 THROW 55193"));
         assert!(original.contains("N'file''name'"));
         assert!(original.contains("IF @@TRANCOUNT > 0 ROLLBACK"));
     }

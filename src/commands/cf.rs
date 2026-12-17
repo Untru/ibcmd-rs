@@ -696,6 +696,18 @@ fn bootstrap(
         crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
             bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
         })?;
+    if args.source_limits != Default::default()
+        && (args.base_free
+            || edt.is_some()
+            || package.intent != crate::compiler::artifact::PackageIntent::Configuration)
+    {
+        return Err(bootstrap_failure(
+            &args,
+            "source_tree_invalid",
+            "source limits require ordinary configuration XML bootstrap without --base-free"
+                .to_owned(),
+        ));
+    }
     if package.intent != crate::compiler::artifact::PackageIntent::Extension {
         for (provided, option) in [
             (args.base_source.is_some(), "--base-source"),
@@ -760,12 +772,13 @@ fn bootstrap(
             format!("failed to load target profiles: {source:#}"),
         )
     })?;
+    let xml_222 = args.source_version == crate::legacy_version::InfobaseConfigSourceVersion::V2_22;
     let source_platform = args.platform.or_else(|| {
-        extension
+        (extension || xml_222)
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if (args.base_free || extension)
+    if (args.base_free || extension || xml_222)
         && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
@@ -837,30 +850,43 @@ fn bootstrap(
     if args.base_free {
         return bootstrap_base_free(args, storage_profile);
     }
-    let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
-        bootstrap_failure(
-            &args,
-            "source_tree_invalid",
-            format!(
-                "failed to read source tree `{}`: {source}",
-                args.source_dir.display()
-            ),
-        )
-    })?;
+    let limits = args.source_limits.reader_limits();
+    let tree = ibcmd_xml::source_tree::SourceTreeReader::new(limits)
+        .and_then(|reader| reader.read_cf_bootstrap(&args.source_dir))
+        .map_err(|source| {
+            use ibcmd_xml::source_tree::SourceTreeError;
+            let detail = match &source {
+                SourceTreeError::AssetTooLarge { .. } => {
+                    format!("{source} (limit {} bytes)", limits.asset_bytes)
+                }
+                SourceTreeError::TooManyFiles => format!("{source} (limit {})", limits.files),
+                SourceTreeError::TooManyDirectories => {
+                    format!("{source} (limit {})", limits.directories)
+                }
+                SourceTreeError::InvalidLimits => format!("{source}: {limits:?}"),
+                _ => source.to_string(),
+            };
+            bootstrap_failure(
+                &args,
+                "source_tree_invalid",
+                format!(
+                    "failed to read source tree `{}`: {detail}",
+                    args.source_dir.display()
+                ),
+            )
+        })?;
     let counts = inspect_bootstrap_source_tree(&tree)
         .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
+    drop(tree);
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
             })?;
     let storage_entries = patch.len();
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
-    let revision = match args.revision {
-        CfRevision::Format15 => Revision::Format15,
-        CfRevision::Format16 => Revision::Format16,
-    };
+    let revision = bootstrap_revision(&args);
     let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
         .with_reserved(args.reserved);
     if let Some(page_size) = args.page_size {
@@ -1040,7 +1066,7 @@ fn bootstrap_base_free(
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
     let (patch, retained) =
-        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;
@@ -1124,7 +1150,7 @@ fn bootstrap_external(
             "--target-profile",
         ),
         (args.profile_dir.is_some(), "--profile-dir"),
-        (args.revision != CfRevision::Format16, "--revision"),
+        (args.revision == Some(CfRevision::Format15), "--revision"),
         (args.storage_version != 5, "--storage-version"),
         (args.page_size.is_some(), "--page-size"),
         (args.reserved != 0, "--reserved"),
@@ -1355,11 +1381,20 @@ fn bootstrap_source_validation_failure(
     )
 }
 
+// Native 8.5.4.2072 rejects the paged format16 writer's output on load.
+// Keep an explicit container choice independent of the XML selector.
+fn bootstrap_revision(args: &CfBootstrapArgs) -> Revision {
+    use crate::legacy_version::InfobaseConfigSourceVersion;
+    match args.revision {
+        Some(CfRevision::Format15) => Revision::Format15,
+        Some(CfRevision::Format16) => Revision::Format16,
+        None if args.source_version == InfobaseConfigSourceVersion::V2_22 => Revision::Format15,
+        None => Revision::Format16,
+    }
+}
+
 fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> CfCommandError {
-    let revision = match args.revision {
-        CfRevision::Format15 => Revision::Format15,
-        CfRevision::Format16 => Revision::Format16,
-    };
+    let revision = bootstrap_revision(args);
     CfCommandError {
         report: Box::new(CfCommandReport::Bootstrap(CfBootstrapReport {
             schema_version: REPORT_SCHEMA_VERSION,
@@ -2929,6 +2964,7 @@ mod tests {
         let source = temp.source_tree();
         let output = temp.0.join("configuration.cf");
         let args = || CfBootstrapArgs {
+            source_limits: Default::default(),
             source_dir: source.clone(),
             output: output.clone(),
             platform: None,
@@ -2938,7 +2974,7 @@ mod tests {
             source_cfe: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
-            revision: CfRevision::Format16,
+            revision: None,
             storage_version: 5,
             page_size: None,
             reserved: 0,

@@ -50,7 +50,7 @@ def run(exe, platform, root, different_names):
     base = root / "owners"
     owner_case(root / "combined-base", base, different_names=different_names)
 
-    def cf(action, source, target, context, previous=None, refused=False):
+    def cf(action, source, target, context, previous=None):
         args = [exe, "cf", action, source, target, "--platform", platform,
                 "--base-source", context, "--no-prompt"]
         if previous:
@@ -59,25 +59,16 @@ def run(exe, platform, root, different_names):
             args.append("--fail-on-opaque")
         result = subprocess.run(args, capture_output=True)
         message = (result.stdout + result.stderr).decode("utf-8", "replace")
-        if refused:
-            require(result.returncode == 2 and not target.exists() and all(
-                part in message for part in ("extension_compile_failed",
-                                             "ambiguous main-configuration reference UUID",
-                                             "SharedTag", "OtherTag")),
-                    f"{platform}: review owner resolution against #1196: {message}")
-        else:
-            require(result.returncode == 0, f"{platform}/{action}/{target.name}: {message}")
+        require(result.returncode == 0, f"{platform}/{action}/{target.name}: {message}")
 
     before, update, combined = (root / f"{case}.cfe" for case in ("before", "update", "combined"))
     if not different_names:
         cf("export", before, root / "original", root / "base")
         compare(root / "before", root / "original", "1.2.0.7", 55)
     cf("bootstrap", root / "update", update, root / "base", before)
-    if different_names:
-        cf("bootstrap", root / "combined", combined, base, update, refused=True)
-        return
-    cf("export", update, root / "updated", root / "base")
-    compare(root / "update", root / "updated", "1.2.0.8", 57)
+    if not different_names:
+        cf("export", update, root / "updated", root / "base")
+        compare(root / "update", root / "updated", "1.2.0.8", 57)
     cf("bootstrap", root / "combined", combined, base, update)
     cf("export", combined, root / "out", base)
     compare(root / "combined", root / "out", "1.2.0.9", 63)

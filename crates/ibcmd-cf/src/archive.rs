@@ -311,12 +311,35 @@ where
     C: FnMut(&EntryIndex) -> PayloadEncoding,
 {
     let mut reader = StreamingReader::open(source, limits).map_err(ArchiveDecodeError::Reader)?;
+    decode_indexed(
+        &mut reader,
+        source_profile,
+        provenance,
+        &mut classify,
+        &mut PayloadDecoder::new(limits),
+        |_| true,
+    )
+}
+
+/// Retain only entries needed by the overlay. The caller must stream and
+/// validate the remaining chains against the same aggregate decoder budget.
+pub(crate) fn decode_indexed<R: Read + Seek>(
+    reader: &mut StreamingReader<R>,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    classify: &mut impl FnMut(&EntryIndex) -> PayloadEncoding,
+    decoder: &mut PayloadDecoder,
+    select: impl Fn(&str) -> bool,
+) -> Result<CfArchive, ArchiveDecodeError> {
     reject_duplicate_names(reader.index())?;
-    let metadata = read_metadata(&mut reader)?;
-    let mut decoder = PayloadDecoder::new(limits);
-    let mut entries = Vec::with_capacity(reader.index().entries.len());
+    let metadata = read_metadata(reader)?;
+    let limits = decoder.budget().limits();
+    let mut entries = Vec::new();
 
     for index in 0..reader.index().entries.len() {
+        if !select(&reader.index().entries[index].name) {
+            continue;
+        }
         let native = reader.index().entries[index].clone();
         let raw_header = reader
             .read_entry_header(index)
