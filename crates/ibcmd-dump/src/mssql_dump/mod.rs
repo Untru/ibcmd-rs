@@ -6888,18 +6888,29 @@ fn dump_table_row_bytes(
             ))
         } else if let Some(extension) = extension::active()
             && let Some(row) = context.metadata_texts_by_file_name.get(file_name)
-            && let Some(xml) = extension::root::extension_root_xml(
+            && let Some(root_result) = extension::root::extension_root_xml(
                 &extension,
                 &row.text,
                 file_name,
                 context.configuration_root_object_refs,
                 context.source_version,
             )
+            .transpose()
         {
-            Ok(ExtractedMetadataSourceXml {
-                relative_path: PathBuf::from("Configuration.xml"),
-                xml: xml.into_bytes(),
-            })
+            match root_result {
+                Ok(xml) => Ok(ExtractedMetadataSourceXml {
+                    relative_path: PathBuf::from("Configuration.xml"),
+                    xml: xml.into_bytes(),
+                }),
+                Err(rejection) => {
+                    extension.note_diagnostic(file_name, rejection.to_string());
+                    Err(MetadataSourceExtractionDiagnostic::legacy_option_none(
+                        MetadataSourceFailureClass::Unsupported,
+                        "configuration",
+                        rejection.signature(),
+                    ))
+                }
+            }
         } else if let Some(row) = context.metadata_texts_by_file_name.get(file_name) {
             Err(classify_unextracted_metadata_row(row, context.form_refs))
         } else {

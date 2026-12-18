@@ -54,6 +54,12 @@ pub(crate) struct ReferenceCfe {
     /// Metadata objects reachable from the extension root (lowercase UUID -> kind).
     owned_objects: BTreeMap<String, &'static str>,
     export_context: ExportContext,
+    /// Newer compatibility modes used as fallback when `--source-cfe` was
+    /// compiled by a newer platform edition that promoted individual descriptor
+    /// rows above `manifest.identity.storage_format` (e.g. a `Version8_3_17`
+    /// extension whose `Catalog` row was promoted from record version 56 to 57
+    /// by 8.3.27).
+    promoted_export_contexts: Vec<ExportContext>,
 }
 
 impl ReferenceCfe {
@@ -280,13 +286,25 @@ impl ReferenceCfe {
         }
 
         // The XML describes the destination. Decode the inherited properties
-        // using the source archive's validated format, even when retargeting.
+        // using the source archive's validated format, even when retargeting,
+        // and allow known newer record formats promoted by a newer platform
+        // edition that compiled `--source-cfe` (mirroring
+        // `apply_check::plan::Decoder::decode_stored`).
         let storage_format = manifest.identity.storage_format;
         let compat = Compat(
             storage_format / 10_000,
             (storage_format / 100) % 100,
             storage_format % 100,
         );
+        let promoted_export_contexts = [Compat(8, 3, 25), Compat(8, 3, 27), Compat(8, 5, 1)]
+            .into_iter()
+            .filter(|&promoted| promoted > compat)
+            .map(|promoted| ExportContext {
+                names: name_index.clone(),
+                version: version.as_str().to_owned(),
+                compat: promoted,
+            })
+            .collect();
         let export_context = ExportContext {
             names: name_index,
             version: version.as_str().to_owned(),
@@ -298,6 +316,7 @@ impl ReferenceCfe {
             entries,
             owned_objects,
             export_context,
+            promoted_export_contexts,
         })
     }
 
@@ -372,7 +391,8 @@ impl ReferenceCfe {
             "--source-cfe descriptor {kind} ({uuid_lc}) header UUID mismatch: {header_uuid}"
         );
 
-        let xml = export_descriptor(kind, normalized.as_bytes(), &self.export_context)
+        let xml = self
+            .export_reference_descriptor(kind, normalized.as_bytes())
             .with_context(|| {
                 format!("failed to decode --source-cfe descriptor {kind} ({uuid_lc})")
             })?;
@@ -383,5 +403,18 @@ impl ReferenceCfe {
             element: document.object()?.clone(),
             implicit_bases,
         }))
+    }
+
+    fn export_reference_descriptor(&self, kind: &str, normalized: &[u8]) -> Result<String> {
+        let first = export_descriptor(kind, normalized, &self.export_context);
+        if first.is_ok() {
+            return first;
+        }
+        for promoted in &self.promoted_export_contexts {
+            if let Ok(xml) = export_descriptor(kind, normalized, promoted) {
+                return Ok(xml);
+            }
+        }
+        first
     }
 }

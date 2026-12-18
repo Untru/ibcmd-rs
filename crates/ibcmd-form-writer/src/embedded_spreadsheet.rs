@@ -147,6 +147,15 @@ impl Node {
         if !node.children.is_empty() && node.text.trim().is_empty() {
             node.text.clear();
         }
+        if stored::is_color_element(&node.name)
+            && node.children.is_empty()
+            && let Some((prefix, local)) = node.text.split_once(':')
+            && let Some(canonical) = scope
+                .get(prefix)
+                .and_then(|uri| stored::canonical_color_prefix(uri))
+        {
+            node.text = format!("{canonical}:{local}");
+        }
         Ok(node)
     }
 
@@ -431,11 +440,25 @@ fn encode(settings: &Node) -> Result<String> {
         .filter(|child| child.name == stored::FONT)
         .map(font)
         .collect::<Result<Vec<_>>>()?;
+    let mut number_formats = Vec::new();
+    let mut colors = vec![
+        stored::DEFAULT_FORM_BACK_COLOR_RECORD.to_owned(),
+        stored::DEFAULT_FORM_TEXT_COLOR_RECORD.to_owned(),
+    ];
     let formats = settings
         .children
         .iter()
         .filter(|child| child.name == stored::FORMAT)
-        .map(|node| format(node, fonts.len(), lines.len()))
+        .map(|node| {
+            format(
+                node,
+                fonts.len(),
+                lines.len(),
+                &language_ids,
+                &mut number_formats,
+                &mut colors,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let format_ref = |node: &Node| -> Result<u32> {
         let index = node.number("formatIndex")?;
@@ -526,7 +549,7 @@ fn encode(settings: &Node) -> Result<String> {
             let cell = outer
                 .one("c")?
                 .ok_or_else(|| anyhow!("cell has no inner c"))?;
-            cell.only(&["f", "tl"])?;
+            cell.only(stored::ALLOWED_CELL_CHILDREN)?;
             let format = cell
                 .one("f")?
                 .map(|node| node.value()?.parse::<usize>().map_err(anyhow::Error::from))
@@ -536,37 +559,15 @@ fn encode(settings: &Node) -> Result<String> {
             let text = cell
                 .one("tl")?
                 .ok_or_else(|| anyhow!("embedded cell has no supported localized text"))?;
-            text.only(&["v8:item"])?;
-            let values = text
-                .children
-                .iter()
-                .map(|item| {
-                    item.only(&["v8:lang", "v8:content"])?;
-                    let lang = item
-                        .one("v8:lang")?
-                        .ok_or_else(|| anyhow!("text item has no language"))?
-                        .value()?;
-                    ensure!(
-                        language_ids.contains(lang),
-                        "cell text names an undeclared language"
-                    );
-                    let value = item
-                        .one("v8:content")?
-                        .ok_or_else(|| anyhow!("text item has no content"))?
-                        .value()?;
-                    Ok(format!(
-                        "{{{},{}}}",
-                        format_1c_string(lang),
-                        format_1c_string(value)
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let text = if values.is_empty() {
-                "{1,0}".to_string()
-            } else {
-                format!("{{1,{},{}}}", values.len(), values.join(","))
-            };
-            cells.push((column, stored::text_cell(format, &text)));
+            let text = localized_text(text, &language_ids)?;
+            let detail_ref = cell
+                .one(stored::DETAIL_REFERENCE)?
+                .map(|_| cell.number(stored::DETAIL_REFERENCE))
+                .transpose()?;
+            cells.push((
+                column,
+                stored::text_cell_with_detail_ref(format, &text, detail_ref),
+            ));
         }
         rows.push(stored::row(index, row_format, &cells));
     }
@@ -621,7 +622,13 @@ fn encode(settings: &Node) -> Result<String> {
         formats: &formats,
         fonts: &fonts,
     }
-    .encode_with_columns(&lines, column_default, &overrides))
+    .encode_with_tables(
+        &lines,
+        column_default,
+        &overrides,
+        &number_formats,
+        &colors[2..],
+    ))
 }
 
 fn cell_line(node: &Node) -> Result<String> {
@@ -650,11 +657,86 @@ fn cell_line(node: &Node) -> Result<String> {
     stored::cell_line(&style.text, width, gap).ok_or_else(|| anyhow!("unsupported cell line"))
 }
 
-fn format(node: &Node, fonts: usize, lines: usize) -> Result<String> {
-    node.only(&["font", "border", "fillType", "width"])?;
+fn localized_text(node: &Node, language_ids: &BTreeSet<&str>) -> Result<String> {
+    node.only(&["v8:item"])?;
+    let values = node
+        .children
+        .iter()
+        .map(|item| {
+            item.only(&["v8:lang", "v8:content"])?;
+            let lang = item
+                .one("v8:lang")?
+                .ok_or_else(|| anyhow!("text item has no language"))?
+                .value()?;
+            ensure!(
+                language_ids.contains(lang),
+                "cell text names an undeclared language"
+            );
+            let value = item
+                .one("v8:content")?
+                .ok_or_else(|| anyhow!("text item has no content"))?
+                .value()?;
+            Ok(format!(
+                "{{{},{}}}",
+                format_1c_string(lang),
+                format_1c_string(value)
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if values.is_empty() {
+        Ok("{1,0}".to_string())
+    } else {
+        Ok(format!("{{1,{},{}}}", values.len(), values.join(",")))
+    }
+}
+
+fn color_slot(value: &str, colors: &mut Vec<String>) -> Result<usize> {
+    let record = match stored::parse_color_value(value)
+        .ok_or_else(|| anyhow!("unsupported embedded spreadsheet color `{value}`"))?
+    {
+        stored::ColorValue::Auto => stored::color_auto_record().to_owned(),
+        stored::ColorValue::Rgb(r, g, b) => stored::color_rgb_record(r, g, b),
+        stored::ColorValue::Style(name) => {
+            let item = ibcmd_1c_vocab::style_item::color_by_name(name)
+                .ok_or_else(|| anyhow!("unknown style color `{value}`"))?;
+            stored::color_style_record(item.code)
+        }
+        stored::ColorValue::Web(name) => {
+            let code = ibcmd_1c_vocab::web_color::by_name(name)
+                .ok_or_else(|| anyhow!("unknown web color `{value}`"))?;
+            stored::color_web_record(code)
+        }
+        stored::ColorValue::Windows(name) => {
+            let code = ibcmd_1c_vocab::windows_color::by_name(name)
+                .ok_or_else(|| anyhow!("unknown windows color `{value}`"))?;
+            stored::color_windows_record(code)
+        }
+        stored::ColorValue::Palette(name) => {
+            let index = ibcmd_1c_vocab::palette::index_of(name)
+                .ok_or_else(|| anyhow!("unknown palette color `{value}`"))?;
+            stored::color_palette_record(index)
+        }
+    };
+    if let Some(existing) = colors.iter().position(|entry| entry == &record) {
+        return Ok(existing);
+    }
+    let index = colors.len();
+    colors.push(record);
+    Ok(index)
+}
+
+fn format(
+    node: &Node,
+    fonts: usize,
+    lines: usize,
+    language_ids: &BTreeSet<&str>,
+    number_formats: &mut Vec<String>,
+    colors: &mut Vec<String>,
+) -> Result<String> {
+    node.only(stored::ALLOWED_FORMAT_CHILDREN)?;
     let border = node
-        .one("border")?
-        .map(|_| node.number("border"))
+        .one(stored::BORDER)?
+        .map(|_| node.number(stored::BORDER))
         .transpose()?
         .map(|n| n as usize);
     ensure!(
@@ -662,25 +744,93 @@ fn format(node: &Node, fonts: usize, lines: usize) -> Result<String> {
         "format border is outside line table"
     );
     let font = node
-        .one("font")?
+        .one(stored::FONT)?
         .map(|value| value.value()?.parse::<usize>().map_err(anyhow::Error::from))
         .transpose()?;
     ensure!(
         font.is_none_or(|font| font < fonts),
         "format font is outside table"
     );
-    let width = node
-        .one("width")?
-        .map(|_| node.number("width"))
+    let border_color = node
+        .one(stored::BORDER_COLOR)?
+        .map(|value| color_slot(value.value()?, colors))
         .transpose()?;
-    let fill = match node.one("fillType")?.map(Node::value).transpose()? {
+    let width = node
+        .one(stored::WIDTH)?
+        .map(|_| node.number(stored::WIDTH))
+        .transpose()?;
+    let horizontal_alignment = node
+        .one(stored::HORIZONTAL_ALIGNMENT)?
+        .map(|value| {
+            let text = value.value()?;
+            stored::horizontal_alignment_code(text)
+                .ok_or_else(|| anyhow!("unsupported embedded format horizontalAlignment `{text}`"))
+        })
+        .transpose()?;
+    let vertical_alignment = node
+        .one(stored::VERTICAL_ALIGNMENT)?
+        .map(|value| {
+            let text = value.value()?;
+            stored::vertical_alignment_code(text)
+                .ok_or_else(|| anyhow!("unsupported embedded format verticalAlignment `{text}`"))
+        })
+        .transpose()?;
+    let back_color = node
+        .one(stored::BACK_COLOR)?
+        .map(|value| color_slot(value.value()?, colors))
+        .transpose()?;
+    let text_placement = node
+        .one(stored::TEXT_PLACEMENT)?
+        .map(|value| {
+            let text = value.value()?;
+            stored::text_placement_code(text)
+                .ok_or_else(|| anyhow!("unsupported embedded format textPlacement `{text}`"))
+        })
+        .transpose()?;
+    let fill = match node.one(stored::FILL_TYPE)?.map(Node::value).transpose()? {
         None => false,
         Some(stored::TEXT_FILL) => true,
         _ => bail!("unsupported embedded format fillType"),
     };
-    Ok(stored::text_format_with_border(
-        font, width, fill, None, border,
-    ))
+    let number_format = node
+        .one(stored::FORMAT)?
+        .map(|nested| -> Result<usize> {
+            let record = localized_text(nested, language_ids)?;
+            if let Some(existing) = number_formats.iter().position(|entry| entry == &record) {
+                return Ok(existing);
+            }
+            let index = number_formats.len();
+            number_formats.push(record);
+            Ok(index)
+        })
+        .transpose()?;
+    let indent = node
+        .one(stored::INDENT)?
+        .map(|_| node.number(stored::INDENT))
+        .transpose()?;
+    let column_size_change = node
+        .one(stored::COLUMN_SIZE_CHANGE)?
+        .map(|value| {
+            let text = value.value()?;
+            stored::column_size_change_code(text)
+                .ok_or_else(|| anyhow!("unsupported embedded format columnSizeChange `{text}`"))
+        })
+        .transpose()?;
+    Ok(stored::encode_format(&stored::FormatSpec {
+        font,
+        border,
+        border_color,
+        width,
+        horizontal_alignment,
+        vertical_alignment,
+        back_color,
+        text_placement,
+        fill,
+        protection: None,
+        number_format,
+        indent,
+        column_size_change,
+    }))
 }
 
 fn font(node: &Node) -> Result<String> {
@@ -934,6 +1084,69 @@ mod tests {
                 with_text_cells(&xml, "Sheet").is_err(),
                 "accepted loss: {before} -> {after}"
             );
+        }
+    }
+
+    #[test]
+    fn extended_format_children_and_cell_detail_reference_round_trip_with_native_masks() {
+        let style_ns = stored::STYLE_COLOR_NAMESPACE;
+        let web_ns = stored::WEB_COLOR_NAMESPACE;
+        let win_ns = stored::WIN_COLOR_NAMESPACE;
+        let ui_ns = stored::UI_NAMESPACE;
+        let xml = format!(
+            "<Form xmlns=\"{FORM_NS}\" xmlns:mxl=\"{SHEET_NS}\" xmlns:v8=\"{CORE_NS}\" xmlns:v8ui=\"{ui_ns}\" xmlns:style=\"{style_ns}\" xmlns:web=\"{web_ns}\" xmlns:win=\"{win_ns}\" xmlns:xsi=\"{XSI_NS}\">\
+             <Attributes><Attribute name=\"Sheet\"><Settings xsi:type=\"mxl:SpreadsheetDocument\">\
+             <mxl:languageSettings><mxl:currentLanguage>ru</mxl:currentLanguage><mxl:defaultLanguage>ru</mxl:defaultLanguage>\
+             <mxl:languageInfo><mxl:id>ru</mxl:id><mxl:code>Русский</mxl:code><mxl:description>Русский</mxl:description></mxl:languageInfo></mxl:languageSettings>\
+             <mxl:columns><mxl:size>2</mxl:size></mxl:columns>\
+             <mxl:rowsItem><mxl:index>0</mxl:index><mxl:row>\
+             <mxl:c><mxl:c><mxl:f>1</mxl:f><mxl:tl><v8:item><v8:lang>ru</v8:lang><v8:content>Header</v8:content></v8:item></mxl:tl></mxl:c></mxl:c>\
+             <mxl:c><mxl:c><mxl:f>2</mxl:f><mxl:tl><v8:item><v8:lang>ru</v8:lang><v8:content>Amount</v8:content></v8:item></mxl:tl><mxl:r>0</mxl:r></mxl:c></mxl:c>\
+             </mxl:row></mxl:rowsItem>\
+             <mxl:defaultFormatIndex>3</mxl:defaultFormatIndex><mxl:height>1</mxl:height><mxl:vgRows>1</mxl:vgRows>\
+             <mxl:line width=\"1\" gap=\"false\"><v8ui:style xsi:type=\"v8ui:SpreadsheetDocumentCellLineType\">Solid</v8ui:style></mxl:line>\
+             <mxl:font faceName=\"Arial\" height=\"10\" bold=\"true\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>\
+             <mxl:format><mxl:font>0</mxl:font><mxl:border>0</mxl:border><mxl:borderColor>style:ReportLineColor</mxl:borderColor><mxl:width>96</mxl:width><mxl:verticalAlignment>Top</mxl:verticalAlignment><mxl:backColor>style:ReportHeaderBackColor</mxl:backColor><mxl:textPlacement>Wrap</mxl:textPlacement><mxl:columnSizeChange>QuickChange</mxl:columnSizeChange></mxl:format>\
+             <mxl:format><mxl:font>0</mxl:font><mxl:border>0</mxl:border><mxl:borderColor>#112233</mxl:borderColor><mxl:width>96</mxl:width><mxl:horizontalAlignment>Right</mxl:horizontalAlignment><mxl:verticalAlignment>Center</mxl:verticalAlignment><mxl:backColor>web:AliceBlue</mxl:backColor><mxl:textPlacement>Cut</mxl:textPlacement><mxl:format><v8:item><v8:lang>ru</v8:lang><v8:content>ЧЦ=15; ЧДЦ=2</v8:content></v8:item></mxl:format><mxl:indent>2</mxl:indent><mxl:columnSizeChange>Normal</mxl:columnSizeChange></mxl:format>\
+             <mxl:format><mxl:borderColor>auto</mxl:borderColor><mxl:width>72</mxl:width><mxl:horizontalAlignment>Left</mxl:horizontalAlignment><mxl:verticalAlignment>Bottom</mxl:verticalAlignment><mxl:backColor>win:WindowBackground</mxl:backColor><mxl:textPlacement>Block</mxl:textPlacement><mxl:indent>0</mxl:indent></mxl:format>\
+             </Settings></Attribute></Attributes></Form>"
+        );
+        let record = with_text_cells(&xml, "Sheet").unwrap().unwrap();
+        // Exact native 8.3.27.2214 format masks & cell detail ref record:
+        assert!(
+            record.contains("{8589953727,0,0,0,0,0,2,96,0,3,3,1}"),
+            "{record}"
+        );
+        assert!(
+            record.contains("{9680473023,0,0,0,0,0,4,96,2,24,5,1,0,2,0}"),
+            "{record}"
+        );
+        assert!(
+            record.contains("{20,2,{\"#\",3031edd8-c3df-47b2-98ca-47f628d4ec18,{0}},{1,1,{\"ru\",\"Amount\"}},0}"),
+            "{record}"
+        );
+
+        // Invalid enum/color values are refused.
+        for bad in [
+            xml.replace("style:ReportLineColor", "style:NoSuchColor"),
+            xml.replace("web:AliceBlue", "web:NoSuchWebColor"),
+            xml.replace("win:WindowBackground", "win:NoSuchWinColor"),
+            xml.replace("#112233", "#1122ZZ"),
+            xml.replace(
+                "<mxl:horizontalAlignment>Right",
+                "<mxl:horizontalAlignment>Diagonal",
+            ),
+            xml.replace(
+                "<mxl:verticalAlignment>Top",
+                "<mxl:verticalAlignment>Middle",
+            ),
+            xml.replace("<mxl:textPlacement>Wrap", "<mxl:textPlacement>Overflow"),
+            xml.replace(
+                "<mxl:columnSizeChange>QuickChange",
+                "<mxl:columnSizeChange>Frozen",
+            ),
+        ] {
+            assert!(with_text_cells(&bad, "Sheet").is_err());
         }
     }
 }

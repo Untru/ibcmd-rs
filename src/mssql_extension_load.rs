@@ -418,8 +418,9 @@ pub fn activate_staged_extension(
 ) -> Result<MssqlExtensionActivationReport> {
     extension_activation_mode(args.platform_profile, args.mode)?;
     // An argument check costs nothing; the verification costs two rac calls
-    // and a SQL probe (#409 F-6).
-    if !args.allow_non_lab {
+    // and a SQL probe (#409 F-6). Dry-run only renders a preview without
+    // executing SQL writes, so it does not require --allow-non-lab.
+    if !args.dry_run && !args.allow_non_lab {
         bail!("direct extension writes require explicit --allow-non-lab");
     }
     let profile_verification = verify_mssql_native_profile_for_extension_write(
@@ -479,7 +480,7 @@ pub(crate) fn activate_staged_extension_verified(
     {
         bail!("8.3.27.2342 extension publication requires physical registration verification");
     }
-    if !args.allow_non_lab {
+    if !args.dry_run && !args.allow_non_lab {
         bail!("direct extension writes require explicit --allow-non-lab");
     }
     let password = if args.sql_user.is_some() {
@@ -615,7 +616,7 @@ pub(crate) fn activate_staged_extension_verified(
         crate::mssql_extension_activation::ExtensionServiceMarkerSnapshot {
             present: marker_rows.len() == 1,
         },
-        args.allow_non_lab,
+        args.allow_non_lab || args.dry_run,
     )?;
     let schema = if !plan.is_no_op() {
         let root = CasHash::parse_hex(&extension.active_cas_root)?;
@@ -1883,6 +1884,58 @@ mod tests {
         let error =
             activate_staged_extension(&args).expect_err("unadmitted build must fail closed");
         assert!(error.to_string().contains("not declared"));
+    }
+
+    #[test]
+    fn activate_staged_extension_allows_dry_run_without_allow_non_lab_and_rejects_real_write() {
+        let mut args = MssqlActivateStagedExtensionArgs {
+            platform_profile: MssqlNativePlatformProfile::Platform8_3_27_2342,
+            rac: PathBuf::from("must-not-run-rac-missing-executable"),
+            ras_endpoint: "localhost:1545".to_owned(),
+            cluster_id: None,
+            infobase_id: None,
+            infobase_user: None,
+            infobase_pwd: None,
+            sqlcmd: Some(PathBuf::from("must-not-run-sqlcmd")),
+            bcp_executable: Some(PathBuf::from("must-not-run-bcp")),
+            server: "must-not-connect".to_owned(),
+            sql_user: None,
+            sql_pwd: None,
+            sql_pwd_env: "MUST_NOT_READ".to_owned(),
+            database: "must_not_connect".to_owned(),
+            extension: "Test".to_owned(),
+            mode: crate::cli::MssqlMainActivationModeArg::Online,
+            dry_run: true,
+            allow_non_lab: false,
+            sqlcmd_trust_cert: true,
+            script_output: None,
+            recovery_output: None,
+        };
+        // --dry-run must bypass the --allow-non-lab write refusal and proceed
+        // to target verification (failing here because the dummy rac binary
+        // does not exist, NOT because of --allow-non-lab).
+        let dry_run_err = activate_staged_extension(&args)
+            .expect_err("dummy rac path should fail at profile verification")
+            .to_string();
+        assert!(
+            !dry_run_err.contains("--allow-non-lab"),
+            "dry-run must not require --allow-non-lab: {dry_run_err}"
+        );
+        assert!(
+            dry_run_err.contains("missing --cluster-id"),
+            "expected dry-run to reach profile verification: {dry_run_err}"
+        );
+
+        // Real activation (dry_run = false) without --allow-non-lab MUST be
+        // rejected immediately before touching rac or SQL.
+        args.dry_run = false;
+        let write_err = activate_staged_extension(&args)
+            .expect_err("real activation without --allow-non-lab must fail")
+            .to_string();
+        assert!(
+            write_err.contains("direct extension writes require explicit --allow-non-lab"),
+            "unexpected error for real write without --allow-non-lab: {write_err}"
+        );
     }
 
     #[test]

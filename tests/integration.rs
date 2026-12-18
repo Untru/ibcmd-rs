@@ -105,6 +105,7 @@ mod template_fonts;
 mod translation_acceptance;
 mod translation_cli;
 mod translation_profile;
+mod v009_cfe_and_forms;
 mod v009_flowchart_legacy;
 mod v009_legacy_forms;
 mod v009_moxel_legacy;

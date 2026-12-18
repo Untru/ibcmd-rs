@@ -97,7 +97,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("CodeType"),
         ),
         rule(
-            &["Catalog", "ChartOfCharacteristicTypes"],
+            &["Catalog", "ChartOfAccounts", "ChartOfCharacteristicTypes"],
             "37f2fa9f-b276-11d4-9435-004095e12fc7",
             Property("DescriptionLength"),
         ),
@@ -149,6 +149,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
                 "DataProcessor",
                 "ExchangePlan",
                 "BusinessProcess",
+                "Task",
             ],
             "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
             Block("ObjectModule"),
@@ -163,6 +164,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
                 "Constant",
                 "InformationRegister",
                 "AccumulationRegister",
+                "AccountingRegister",
                 "ExchangePlan",
                 "ChartOfCharacteristicTypes",
                 "ChartOfAccounts",
@@ -329,7 +331,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("ExtendedListPresentation"),
         ),
         rule(
-            &["Dimension"],
+            &["Dimension", "Resource"],
             "3ea6b350-4e3e-431e-a01b-42c34ee6d55c",
             Property("Balance"),
         ),
