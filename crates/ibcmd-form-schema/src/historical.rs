@@ -9,11 +9,88 @@ pub enum HistoricalForm {
 }
 
 impl HistoricalForm {
+    pub const CHOICE_PARAMETER_LINKS_PRIMARY_TAG: &str = "5006";
+    pub const CHOICE_PARAMETER_LINKS_MIRROR_TAG: &str = "5007";
+    pub const INPUT_FIELD_OPTIONS_PRIMARY_LINKS_SLOT: usize = 26;
+    pub const INPUT_FIELD_OPTIONS_MIRROR_LINKS_SLOT: usize = 64;
+
     pub fn candidate(input: &str) -> bool {
         input
             .strip_prefix('{')
             .and_then(|value| value.split_once(','))
             .is_some_and(|(marker, _)| matches!(marker.trim(), "2" | "3"))
+    }
+
+    pub fn export_upgraded_root(container: &str, root: &str) -> bool {
+        match container {
+            "3" => matches!(root, "38" | "42" | "46" | "48"),
+            "2" => matches!(root, "36" | "37" | "38"),
+            _ => false,
+        }
+    }
+
+    pub fn is_legacy_root_tag(root: &str) -> bool {
+        matches!(root, "36" | "37" | "38" | "42" | "46" | "48")
+    }
+
+    pub fn uses_short_root_trailer(root: &str) -> bool {
+        matches!(root, "36" | "37" | "38")
+    }
+
+    pub fn uses_legacy_attribute_markers(root: &str) -> bool {
+        matches!(root, "36" | "37" | "38")
+    }
+
+    pub fn uses_html_field_32_upgrade(root: &str) -> bool {
+        matches!(root, "36" | "37")
+    }
+
+    pub fn is_html_field_32_upgrade(old_tag: &str, new_tag: &str) -> bool {
+        old_tag == "32" && new_tag == "37"
+    }
+
+    pub fn learned_rule_roots(root: &str) -> &'static [&'static str] {
+        match root {
+            "36" => &["36", "37", "42"],
+            "37" => &["37", "42"],
+            "38" => &["38", "42"],
+            "42" => &["42"],
+            "46" => &["46", "42"],
+            "48" => &["48", "42"],
+            _ => &["42"],
+        }
+    }
+
+    pub fn is_upgraded_input_field_options(new_tag: &str, len: usize, tail: &[&str]) -> bool {
+        new_tag == "36" && len == 66 && tail.contains(&"{5007,0}")
+    }
+
+    pub fn is_choice_parameter_links_primary_tag(tag: &str) -> bool {
+        matches!(tag, "5004" | "5006")
+    }
+
+    pub fn choice_parameter_link_path_segments(mode: &str) -> Option<usize> {
+        match mode {
+            "1" => Some(1),
+            "2" => Some(2),
+            _ => None,
+        }
+    }
+
+    pub fn is_choice_parameter_link_value_change(code: &str) -> bool {
+        matches!(code, "0" | "1")
+    }
+
+    pub fn is_attributes_container_tag(tag: &str) -> bool {
+        tag == "4"
+    }
+
+    pub fn is_attribute_record_tag(tag: &str) -> bool {
+        tag == "9"
+    }
+
+    pub fn is_upgraded_root_tag(tag: &str) -> bool {
+        tag == "50"
     }
 
     pub fn additive_item_options(revision: &str) -> bool {
