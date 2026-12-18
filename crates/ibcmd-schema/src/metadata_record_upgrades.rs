@@ -51,6 +51,12 @@ pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerReco
         ("38", 51) => ("40", ",0,0"),
         ("37", 50) => ("40", ",0,0,0"),
         ("34", 46) => ("40", ",2,{1,{0,0}},{1,2,0},0,0,0,0"),
+        // ChartOfCharacteristicTypes: revision 32 (56 members) ends before
+        // revision 34's (59 members) three trailing data-history slots
+        // (`DataHistory`, `UpdateDataHistoryImmediatelyAfterWrite`,
+        // `ExecuteAfterWriteDataHistoryVersionProcessing`), all zero (`DontUse`,
+        // `false`, `false`).
+        ("32", 56) => ("34", ",0,0,0"),
         _ => return None,
     };
     Some(OwnerRecordUpgrade {
@@ -163,6 +169,17 @@ pub const ATTRIBUTE_WRAPPER_UPGRADES: &[AttributeWrapperUpgrade] = &[
         source_revision: "6",
         source_members: 7,
         target_revision: "9",
+        appended_members: ",1",
+    },
+    // Task addressing attribute: revision 3 stores common record, indexing,
+    // addressing dimension and full-text search (5 members), lacking
+    // revision 4's trailing data-history slot (6 members), which defaults to
+    // `Use` (`1`).
+    AttributeWrapperUpgrade {
+        collection_id: "e97c0570-251c-4566-b0f1-10686820f143",
+        source_revision: "3",
+        source_members: 5,
+        target_revision: "4",
         appended_members: ",1",
     },
 ];
@@ -394,6 +411,24 @@ mod tests {
             (catalog.target_revision, catalog.appended_members),
             ("56", ",0,0")
         );
+        let cct = history_owner_upgrade("32", 56).unwrap();
+        assert_eq!(
+            (cct.target_revision, cct.appended_members),
+            ("34", ",0,0,0")
+        );
+        assert!(history_owner_upgrade("32", 57).is_none());
+        assert!(history_owner_upgrade("32", 55).is_none());
+        let addressing = "e97c0570-251c-4566-b0f1-10686820f143";
+        let addressing_upgrade = wrapper(addressing, "3", 5).unwrap();
+        assert_eq!(
+            (
+                addressing_upgrade.target_revision,
+                addressing_upgrade.appended_members
+            ),
+            ("4", ",1")
+        );
+        assert!(wrapper(addressing, "3", 6).is_none());
+        assert!(wrapper(addressing, "4", 6).is_none());
     }
 
     #[test]
