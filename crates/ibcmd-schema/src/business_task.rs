@@ -85,10 +85,16 @@ pub const FLOWCHART_POINTS: &[(i64, i64, usize, &[i64], usize)] = &[
 ];
 pub const SHAPE_GEOMETRY_VERSION: i64 = 5;
 pub const LINE_GEOMETRY_VERSION: i64 = 6;
+pub const STYLE_LEGACY_VERSION: i64 = 6;
+pub const STYLE_LEGACY_FIELDS: usize = 13;
 pub const STYLE_VERSION: i64 = 7;
+pub const STYLE_FIELDS: usize = 14;
 pub const LINE_RECORD_VERSION: i64 = 4;
 pub const CONNECTION_VERSION: i64 = 3;
+pub const PICTURE_LEGACY_VERSION: i64 = 3;
+pub const PICTURE_LEGACY_EMPTY_FIELDS: usize = 8;
 pub const PICTURE_RECORD_VERSION: i64 = 4;
+pub const PICTURE_EMPTY_FIELDS: usize = 9;
 pub const COLOR_LEGACY_VERSION: i64 = 3;
 pub const COLOR_MODERN_VERSION: i64 = 4;
 pub const AUTO_FONT_LEGACY_VERSION: i64 = 7;

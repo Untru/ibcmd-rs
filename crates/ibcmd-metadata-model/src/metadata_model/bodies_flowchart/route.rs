@@ -103,11 +103,26 @@ fn color(value: &Brace) -> Result<bool> {
     Ok(modern)
 }
 fn style(value: &Brace, modern: bool) -> Result<()> {
-    let [_, back, line, foreground, font, tooltip, remaining @ ..] =
-        has_version(value, l::STYLE_VERSION, 14)?
+    let fields = list(value)?;
+    let [
+        version,
+        back,
+        line,
+        foreground,
+        font,
+        tooltip,
+        remaining @ ..,
+    ] = fields
     else {
-        unreachable!()
+        anyhow::bail!("invalid flowchart style record framing");
     };
+    match (num(version)?, fields.len()) {
+        (l::STYLE_LEGACY_VERSION, l::STYLE_LEGACY_FIELDS) => {}
+        (l::STYLE_VERSION, l::STYLE_FIELDS) => {}
+        (other, len) => {
+            anyhow::bail!("unsupported flowchart style record version {other} with {len} fields")
+        }
+    }
     for item in [back, line, foreground] {
         ensure!(color(item)? == modern, "mixed flowchart color revisions");
     }
@@ -153,15 +168,13 @@ fn line(value: &Brace) -> Result<()> {
     Ok(())
 }
 fn picture(value: &Brace) -> Result<()> {
-    let [version, kind, mask, name, x, y, data_flag, tail @ ..] = list(value)? else {
+    let fields = list(value)?;
+    let [version, kind, mask, name, x, y, data_flag, tail @ ..] = fields else {
         anyhow::bail!("invalid flowchart picture envelope")
     };
+    let version = num(version)?;
     ensure!(
-        num(version)? == l::PICTURE_RECORD_VERSION
-            && list(mask)? == [Brace::num(0)]
-            && text(name)?.is_empty()
-            && num(x)? == -1
-            && num(y)? == -1,
+        list(mask)? == [Brace::num(0)] && text(name)?.is_empty() && num(x)? == -1 && num(y)? == -1,
         "unmeasured flowchart picture record"
     );
     let empty_tail = |tail: &[Brace]| -> bool {
@@ -171,11 +184,33 @@ fn picture(value: &Brace) -> Result<()> {
         zero == &Brace::num(0) && value.as_str().is_some_and(str::is_empty)
     };
     match num(kind)? {
-        l::EMPTY_PICTURE_KIND => ensure!(
-            num(data_flag)? == 1 && empty_tail(tail),
-            "invalid empty flowchart picture"
-        ),
+        l::EMPTY_PICTURE_KIND => match version {
+            l::PICTURE_LEGACY_VERSION => {
+                let [zero] = tail else {
+                    anyhow::bail!(
+                        "invalid legacy empty flowchart picture (version {version}, {} fields)",
+                        fields.len()
+                    )
+                };
+                ensure!(
+                    num(data_flag)? == 1 && zero == &Brace::num(0),
+                    "invalid legacy empty flowchart picture"
+                );
+            }
+            l::PICTURE_RECORD_VERSION => ensure!(
+                num(data_flag)? == 1 && empty_tail(tail),
+                "invalid empty flowchart picture"
+            ),
+            _ => anyhow::bail!(
+                "unsupported empty flowchart picture version {version} with {} fields",
+                fields.len()
+            ),
+        },
         l::INLINE_PICTURE_KIND => {
+            ensure!(
+                version == l::PICTURE_RECORD_VERSION,
+                "unsupported inline flowchart picture version {version}"
+            );
             let [body, rest @ ..] = tail else {
                 anyhow::bail!("missing inline flowchart picture")
             };
@@ -196,7 +231,7 @@ fn picture(value: &Brace) -> Result<()> {
                 .context("invalid flowchart inline picture base64")?;
             super::picture::validate(&bytes)?;
         }
-        _ => anyhow::bail!("unmeasured flowchart picture kind"),
+        kind => anyhow::bail!("unmeasured flowchart picture kind {kind}"),
     }
     Ok(())
 }
@@ -322,7 +357,7 @@ fn scheme(value: &Brace) -> Result<bool> {
         let key = num(&pair[0])?;
         ensure!(
             keys.insert(key) && l::PRINT_PARAMETER_IDS.contains(&key),
-            "duplicate or unmeasured flowchart print parameter"
+            "duplicate or unmeasured flowchart print parameter key {key}"
         );
         let [tag, value] = list(&pair[1])? else {
             anyhow::bail!("invalid flowchart print parameter")
@@ -331,7 +366,13 @@ fn scheme(value: &Brace) -> Result<bool> {
             text(tag)? == l::PRINT_VALUE_TYPE,
             "unknown flowchart print parameter type"
         );
-        num(value)?;
+        let parsed = num(value)?;
+        if key == ibcmd_schema::graphical_scheme::PRINT_ORIENTATION {
+            ensure!(
+                ibcmd_schema::graphical_scheme::page_orientation_name(parsed).is_some(),
+                "unsupported flowchart print parameter key {key} value {parsed}"
+            );
+        }
     }
     Ok(modern)
 }

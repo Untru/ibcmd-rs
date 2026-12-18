@@ -295,8 +295,12 @@ impl<'a> Flowchart<'a> {
         }
         if let Some(orientation) = print.child_text("PageOrientation") {
             parameters.extend(parameter(
-                1,
-                code(&[("Portrait", 1)], orientation, "PageOrientation")?,
+                ibcmd_schema::graphical_scheme::PRINT_ORIENTATION,
+                code(
+                    ibcmd_schema::graphical_scheme::PAGE_ORIENTATIONS,
+                    orientation,
+                    "PageOrientation",
+                )?,
             ));
         }
         for (key, name) in [(3, "Collate"), (4, "Copies")] {
