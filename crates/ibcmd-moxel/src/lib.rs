@@ -1523,6 +1523,11 @@ pub enum MoxelDrawingKind {
     /// The tail-less shape record, which publishes no
     /// element after `zOrder` and always publishes `pictureSize` `Stretch`.
     Shape(&'static str),
+    /// Embedded OLE/ActiveX object drawing (kind `4`, type
+    /// `621e95f1-064f-11d4-9400-008048da11f9` or 13-field nil-UUID form),
+    /// which native 8.3.27.2214 publishes as `<drawingType>Object</drawingType>`
+    /// with `pictureSize` `Stretch` and no element after `zOrder`.
+    Object,
     Picture {
         picture_size: &'static str,
         picture_index: usize,
@@ -6804,9 +6809,9 @@ pub fn parse_moxel_drawings(
     let shapes = root_shapes(fields);
     let mut drawings = Vec::new();
     for (index, field) in fields.iter().enumerate() {
-        // A drawing record holds twelve or fourteen fields.
+        // A drawing record holds twelve, thirteen (nil-UUID Object) or fourteen fields.
         if !root_shape_allows(shapes.as_deref(), index, |shape| {
-            shape.len == 12 || shape.len == 14
+            matches!(shape.len, 12..=14)
         }) {
             continue;
         }
@@ -6829,6 +6834,67 @@ pub fn parse_moxel_drawings(
 /// (8.3.27.2214) exposed six such losses at once -- `Ellipse`, `Chart`,
 /// `GanttChart`, `PivotChart`, `Dendrogram` and `GeographicalSchema` -- while
 /// the export reported success.
+const MOXEL_OBJECT_DRAWING_TYPE_UUID: &str = "621e95f1-064f-11d4-9400-008048da11f9";
+const MOXEL_CHART_TYPE_UUID: &str = "a8b97779-1a4b-4059-b09c-807f86d2a461";
+const MOXEL_GANTT_CHART_TYPE_UUID: &str = "e5fdc112-5c84-4a16-9728-72b85692b6e2";
+const MOXEL_NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
+fn extract_moxel_chart_version_token(payload_text: &str) -> Option<&str> {
+    let payload = split_1c_braced_fields(payload_text, 0)?;
+    if payload.len() != 2 || compact_moxel_chart_token(payload.first()?) != "{11}" {
+        return None;
+    }
+    let data = split_1c_braced_fields(payload.get(1)?, 0)?;
+    let ver = data.first()?.trim();
+    (!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit())).then_some(ver)
+}
+
+fn describe_undecodable_moxel_drawing(parts: &[&str], field: &str) -> String {
+    let snippet: String = field.chars().take(96).collect();
+    let kind_code = parts.get(1).map(|v| v.trim());
+    if parts.len() == 14 && kind_code == Some("10") {
+        let type_uuid = parts.get(11).map(|v| v.trim()).unwrap_or("");
+        let payload = parts.get(12).copied().unwrap_or("");
+        if type_uuid.eq_ignore_ascii_case(MOXEL_CHART_TYPE_UUID)
+            && let Some(ver) = extract_moxel_chart_version_token(payload)
+        {
+            return format!("chart version {ver}: {snippet}");
+        }
+        if type_uuid.eq_ignore_ascii_case(MOXEL_GANTT_CHART_TYPE_UUID)
+            && let Some(wrapped) = split_1c_braced_fields(payload, 0)
+            && wrapped.len() == 1
+            && let Some(gantt_fields) = split_1c_braced_fields(wrapped[0], 0)
+            && let Some(gantt_ver) = gantt_fields.first().map(|v| v.trim())
+            && !gantt_ver.is_empty()
+            && gantt_ver.bytes().all(|b| b.is_ascii_digit())
+        {
+            let nested_ver = gantt_fields
+                .get(1)
+                .and_then(|chart_slot| split_1c_braced_fields(chart_slot, 0))
+                .filter(|triple| triple.len() == 3 && triple[0].trim() == "0")
+                .and_then(|triple| {
+                    let data = split_1c_braced_fields(triple[2], 0)?;
+                    let ver = data.first()?.trim();
+                    (!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit())).then_some(ver)
+                });
+            return match nested_ver {
+                Some(chart_ver) => {
+                    format!(
+                        "gantt chart version {gantt_ver} (chart version {chart_ver}): {snippet}"
+                    )
+                }
+                None => format!("gantt chart version {gantt_ver}: {snippet}"),
+            };
+        }
+    }
+    if kind_code == Some("4")
+        && let Some(type_uuid) = parts.get(11).map(|v| v.trim())
+    {
+        return format!("object drawing type {type_uuid}: {snippet}");
+    }
+    snippet
+}
+
 fn moxel_undecodable_drawing(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
@@ -6841,7 +6907,7 @@ fn moxel_undecodable_drawing(
             continue;
         }
         if parse_moxel_drawing(field, object_refs).is_none() {
-            return Some(field.chars().take(96).collect());
+            return Some(describe_undecodable_moxel_drawing(&parts, field));
         }
     }
     None
@@ -6853,7 +6919,9 @@ fn moxel_undecodable_drawing(
 /// A cell note is the same record grammar under kind 6, but the platform
 /// publishes it as a note rather than as a `<drawing>`, so it is not a loss.
 fn moxel_drawing_head(parts: &[&str]) -> bool {
-    if !matches!(parts.len(), 12 | 14) {
+    let valid_arity = matches!(parts.len(), 12 | 14)
+        || (parts.len() == 13 && parts.get(1).map(|value| value.trim()) == Some("4"));
+    if !valid_arity {
         return false;
     }
     if parse_moxel_drawing_format_record(parts.first().copied().unwrap_or("")).is_none() {
@@ -6973,15 +7041,46 @@ fn parse_moxel_drawing_format_record(text: &str) -> Option<(usize, MoxelDrawingM
 /// not ordered or non-negative: 9 records end left of where they begin, 2 end
 /// above, and one publishes `beginColumnOffset` `-1`.  The range guard this
 /// replaces refused those.
+/// Validates the wrapped OLE/ActiveX payload carried in member 12 of a kind-4
+/// `Object` drawing (`621e95f1-064f-11d4-9400-008048da11f9`).
+///
+/// Evidence (native 8.3.27.2214 `ibcmd config load` + `config export`):
+/// kind-4 records with type `621e95f1-064f-11d4-9400-008048da11f9` store
+/// `{{<ver>,<clsid>,<props>,<aspect>,<blob>,<flags>,<w>,<h>,<preview>,<tail>}}`
+/// (observed versions `2` and `3`, CLSIDs `5c4eb2bc-9ba3-4c78-8799-8322eb1b0bea`
+/// and `44f02ecc-3c4a-4473-ad07-b0db9048ad9f`), and the platform always exports
+/// `<drawingType>Object</drawingType>` with `autoSize` from member 13,
+/// `pictureSize` `Stretch`, and no `<object>` child element.
+fn validate_moxel_object_drawing_payload(text: &str) -> Option<()> {
+    let outer = split_1c_braced_fields(text, 0)?;
+    if outer.len() != 1 {
+        return None;
+    }
+    let inner = split_1c_braced_fields(outer.first()?, 0)?;
+    if inner.len() != 10 {
+        return None;
+    }
+    if !matches!(inner.first()?.trim(), "2" | "3") {
+        return None;
+    }
+    parse_uuid_field(inner.get(1)?.trim())?;
+    split_1c_braced_fields(inner.get(2)?, 0)?;
+    inner.get(3)?.trim().parse::<i64>().ok()?;
+    split_1c_braced_fields(inner.get(4)?, 0)?;
+    inner.get(5)?.trim().parse::<i64>().ok()?;
+    inner.get(6)?.trim().parse::<i64>().ok()?;
+    inner.get(7)?.trim().parse::<i64>().ok()?;
+    split_1c_braced_fields(inner.get(8)?, 0)?;
+    split_1c_braced_fields(inner.get(9)?, 0)?;
+    Some(())
+}
+
 pub fn parse_moxel_drawing(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<MoxelDrawing> {
-    const CHART_TYPE_UUID: &str = "a8b97779-1a4b-4059-b09c-807f86d2a461";
-    const GANTT_CHART_TYPE_UUID: &str = "e5fdc112-5c84-4a16-9728-72b85692b6e2";
-
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != 12 && fields.len() != 14 {
+    if !matches!(fields.len(), 12..=14) {
         return None;
     }
     let (format_index, members) = parse_moxel_drawing_format_record(fields.first()?)?;
@@ -7003,8 +7102,29 @@ pub fn parse_moxel_drawing(
             MoxelDrawingKind::Shape(shape),
             fields.get(11)?.trim() != "0",
         )
+    } else if fields.len() == 13 {
+        // Native 8.3.27.2214 writes a 13-field kind-4 record with the nil UUID
+        // (omitting the payload slot) when round-tripping `<drawingType>Object</drawingType>`.
+        if kind_code != "4" || fields.get(11)?.trim() != MOXEL_NIL_UUID {
+            return None;
+        }
+        (
+            MoxelDrawingKind::Object,
+            parse_moxel_chart_bool(fields.get(12)?)?,
+        )
     } else {
         match kind_code {
+            "4" if fields
+                .get(11)?
+                .trim()
+                .eq_ignore_ascii_case(MOXEL_OBJECT_DRAWING_TYPE_UUID) =>
+            {
+                validate_moxel_object_drawing_payload(fields.get(12)?)?;
+                (
+                    MoxelDrawingKind::Object,
+                    parse_moxel_chart_bool(fields.get(13)?)?,
+                )
+            }
             "5" => {
                 let picture_index = fields.get(11)?.trim().parse::<usize>().ok()?;
                 // Code 3 is `Tile`. Evidence (native ERP УХ 3.2.12.6): over the
@@ -7033,7 +7153,10 @@ pub fn parse_moxel_drawing(
                 )
             }
             // The chart family shares kind 10 and separates on the type uuid.
-            "10" if fields.get(11)?.trim().eq_ignore_ascii_case(CHART_TYPE_UUID)
+            "10" if fields
+                .get(11)?
+                .trim()
+                .eq_ignore_ascii_case(MOXEL_CHART_TYPE_UUID)
                 && fields.get(13)?.trim() == "0" =>
             {
                 (
@@ -7054,7 +7177,7 @@ pub fn parse_moxel_drawing(
             "10" if fields
                 .get(11)?
                 .trim()
-                .eq_ignore_ascii_case(GANTT_CHART_TYPE_UUID)
+                .eq_ignore_ascii_case(MOXEL_GANTT_CHART_TYPE_UUID)
                 && fields.get(13)?.trim() == "0" =>
             {
                 let wrapped = split_1c_braced_fields(fields.get(12)?, 0)?;
@@ -7150,36 +7273,60 @@ fn moxel_chart_type(code: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelChart> {
-    if text.len() > MAX_MOXEL_CHART_BYTES {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoxelChartVersion {
+    V53,
+    V54,
+    V67,
+    V73,
+    V74,
+    V75,
+}
+
+impl MoxelChartVersion {
+    fn post_base_len(self) -> Option<usize> {
+        match self {
+            Self::V53 | Self::V54 => None,
+            Self::V67 => Some(81),
+            Self::V73 => Some(91),
+            Self::V74 => Some(97),
+            Self::V75 => Some(105),
+        }
     }
-    let payload = split_1c_braced_fields(text, 0)?;
-    if payload.len() != 2 || compact_moxel_chart_token(payload.first()?) != "{11}" {
-        return None;
-    }
-    let data = split_1c_braced_fields(payload.get(1)?, 0)?;
-    // The record's own version. `post`'s fixed part is six slots shorter in
-    // 73 than in 74, and nothing else about the record moves.
-    //
-    // Evidence: ERP УХ 3.2.12.6's `Reports/ДосьеКонтрагента/Templates/
-    // ФинансовыйАнализ` and 1С:УТ 11.5.27.75's report of the same name carry
-    // the same `Gauge` chart, one stored as 73 and one as 74; walked member
-    // for member the two records agree from the version onward and diverge
-    // only at the end, where 74 carries six trailing `0` members 73 does not.
-    // Over every chart record of the stand (ERP УХ, 1С:УТ and Документооборот
-    // КОРП 3.0.21.3, both versions, `series_count` 0, 1 and 75) `post.len()`
-    // is `base + 3*series + points + series*points` with `base` 91 for 73 and
-    // 97 for 74, with no exception; the highest `post` slot this reader ever
-    // reads is `rectangle_start + 11`, far ahead of the six.
-    //
-    // Platform 8.5 writes 75: the 74 record plus eight trailing colours
-    // (8.5.1.1150 BSP, both `GanttChart` templates: all eight automatic,
-    // and the native tree prints nothing for them). The 8.5.1.1529 light
-    // palette also exports without extra elements. Other tails refuse.
-    let post_base_len = match data.first()?.trim() {
-        "73" => 91usize,
-        "74" => 97usize,
+}
+
+struct MoxelChartPostDecoded {
+    color_palette: MoxelChartPalette,
+    reference_bands_palette: MoxelChartPalette,
+    points_scale: MoxelChartScale,
+    values_scale: MoxelChartScale,
+    x_labels_orientation: Option<&'static str>,
+    has_extended_scales: bool,
+    is_title_init: bool,
+    animation_auto: bool,
+    rebuild_time: usize,
+    spline_strain: usize,
+    translucence_percent: String,
+    funnel_neck_height_percent: String,
+    funnel_neck_width_percent: String,
+    funnel_gap_sum_percent: String,
+    values_axis: MoxelChartAxis,
+    points_axis: MoxelChartAxis,
+    elements_chart: MoxelChartRectangle,
+    elements_legend: MoxelChartRectangle,
+    elements_title: MoxelChartRectangle,
+    legend_placement: Option<&'static str>,
+    plot_placement: Option<&'static str>,
+    title_placement: Option<&'static str>,
+}
+
+fn parse_moxel_chart_version(data: &[&str]) -> Option<MoxelChartVersion> {
+    match data.first()?.trim() {
+        "53" => Some(MoxelChartVersion::V53),
+        "54" => Some(MoxelChartVersion::V54),
+        "67" => Some(MoxelChartVersion::V67),
+        "73" => Some(MoxelChartVersion::V73),
+        "74" => Some(MoxelChartVersion::V74),
         "75" => {
             let appended = data.get(data.len().checked_sub(8)?..)?;
             // Both 8.5.1.1529 CovModernSheetChart fixtures also omit the
@@ -7200,10 +7347,293 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
             if !colors.clone().all(|value| value == "{3,4,{0}}") && !colors.eq(light) {
                 return None;
             }
-            105usize
+            Some(MoxelChartVersion::V75)
         }
+        _ => None,
+    }
+}
+
+/// Decodes the `post` tail for legacy Chart versions `53` and `54`.
+///
+/// Evidence (native 8.3.27.2214 `ibcmd config load` + `config export`):
+/// * Version `53` ends after `post[19]` (20 slots, or 21 with a trailing `"0"`):
+///   `animation` is always `Auto` and `rebuildTime` is always `0`.
+/// * Version `54` adds `post[20]` (`animation`), `post[21]` (`rebuildTime`),
+///   and `post[22]` (`00000000-...`), ending after 23 slots (or 24 with a
+///   trailing `"0"`).
+/// * Both versions read `elementsChart`/`elementsLegend`/`elementsTitle` from
+///   `tail[82..94]`, synthesize `legendPlacement`/`plotAreaPlacement`/
+///   `titleAreaPlacement` from `isShowLegend`/`isShowTitle`, read
+///   `colorPalette` from `post[0]` (where code `1` maps to `Auto`) and
+///   `xLabelsOrientation` / `pointsScale.labelOrientation` from `post[1]`, and
+///   keep series/point colours and markers directly from their own records.
+fn parse_moxel_chart_legacy_post(
+    version: MoxelChartVersion,
+    tail: &[&str],
+    post: &[&str],
+    is_show_title: bool,
+    is_show_legend: bool,
+) -> Option<MoxelChartPostDecoded> {
+    let required_len = match version {
+        MoxelChartVersion::V53 => 20usize,
+        MoxelChartVersion::V54 => 23usize,
         _ => return None,
     };
+    let valid_len = post.len() == required_len
+        || (post.len() == required_len + 1 && post.get(required_len)?.trim() == "0");
+    if !valid_len {
+        return None;
+    }
+    let is_title_init = parse_moxel_chart_bool(post.get(7)?)?;
+    validate_moxel_chart_legacy_post_prefix(
+        post,
+        is_title_init,
+        version == MoxelChartVersion::V54,
+    )?;
+    let palette_name = moxel_chart_legacy_palette_name(post.first()?)?;
+    let color_palette = MoxelChartPalette {
+        name: palette_name,
+        gradient_start_color: None,
+    };
+    let x_labels_orientation = moxel_chart_labels_orientation(post.get(1)?)?;
+    let points_scale = MoxelChartScale {
+        label_orientation: x_labels_orientation,
+        ..MoxelChartScale::default()
+    };
+    let (animation_auto, rebuild_time) = match version {
+        MoxelChartVersion::V53 => (true, 0),
+        MoxelChartVersion::V54 => (
+            match post.get(20)?.trim() {
+                "0" => true,
+                "2" => false,
+                _ => return None,
+            },
+            parse_moxel_chart_usize(post.get(21)?)?,
+        ),
+        _ => return None,
+    };
+    let spline_strain = parse_moxel_chart_usize(post.get(12)?)?;
+    let translucence_percent = normalize_moxel_chart_decimal(post.get(11)?)?;
+    let funnel_neck_height_percent = moxel_chart_fraction_to_percent(post.get(13)?)?;
+    let funnel_neck_width_percent = moxel_chart_fraction_to_percent(post.get(14)?)?;
+    let funnel_gap_sum_percent = moxel_chart_fraction_to_percent(post.get(15)?)?;
+    let elements_chart = parse_moxel_chart_rectangle(tail.get(82..86)?)?;
+    let elements_legend = parse_moxel_chart_rectangle(tail.get(86..90)?)?;
+    let elements_title = parse_moxel_chart_rectangle(tail.get(90..94)?)?;
+    Some(MoxelChartPostDecoded {
+        has_extended_scales: color_palette.name.is_some(),
+        color_palette,
+        reference_bands_palette: MoxelChartPalette::default(),
+        points_scale,
+        values_scale: MoxelChartScale::default(),
+        x_labels_orientation,
+        is_title_init,
+        animation_auto,
+        rebuild_time,
+        spline_strain,
+        translucence_percent,
+        funnel_neck_height_percent,
+        funnel_neck_width_percent,
+        funnel_gap_sum_percent,
+        values_axis: MoxelChartAxis::default(),
+        points_axis: MoxelChartAxis::default(),
+        elements_chart,
+        elements_legend,
+        elements_title,
+        legend_placement: Some(if is_show_legend {
+            "UseCoordinates"
+        } else {
+            "None"
+        }),
+        plot_placement: Some("UseCoordinates"),
+        title_placement: Some(if is_show_title {
+            "UseCoordinates"
+        } else {
+            "None"
+        }),
+    })
+}
+
+/// Decodes the `post` tail for Chart versions `67`, `73`, `74`, and `75`.
+///
+/// Version `67` ends immediately after `referenceBandsColorPaletteDescription`
+/// (`post_base_len = 81`, vs `91` for `73`, `97` for `74`, and `105` for `75`).
+/// `post[23]` declares `id_count` (`0`, `series_count`, or `1 + series_count`):
+/// when `id_count == 0` (verified against native 8.3.27.2214 for `Chart67`
+/// `len=198`), only the `{0,k,0}` id entries are omitted while the `1 +
+/// series_count` `{0,0}` entries and legend list remain intact.
+#[allow(clippy::too_many_arguments)]
+fn parse_moxel_chart_v67_plus_post(
+    post_base_len: usize,
+    post: &[&str],
+    series_count: usize,
+    point_count: usize,
+    real_series: &mut [MoxelChartSeries],
+    real_extra_series: &mut MoxelChartSeries,
+    real_points: &mut [MoxelChartPoint],
+    object_refs: &BTreeMap<String, String>,
+) -> Option<MoxelChartPostDecoded> {
+    let n_scale = series_count.checked_add(1)?;
+    let id_count = parse_moxel_chart_usize(post.get(23)?)?;
+    if id_count != 0 && id_count != series_count && id_count != n_scale {
+        return None;
+    }
+    let series_point_product = series_count.checked_mul(point_count)?;
+    let expected_post_len = post_base_len
+        .checked_sub(1)?
+        .checked_add(id_count)?
+        .checked_add(2usize.checked_mul(series_count)?)?
+        .checked_add(point_count)?
+        .checked_add(series_point_product)?;
+    if post.len() != expected_post_len {
+        return None;
+    }
+    let axes_position = 26usize.checked_add(id_count)?.checked_add(series_count)?;
+    let rectangle_start = (chart_layout::RECTANGLES_START - 101)
+        .checked_add(id_count)?
+        .checked_add(2usize.checked_mul(series_count)?)?
+        .checked_add(point_count)?;
+    let color_palette =
+        parse_moxel_chart_palette(post.get(rectangle_start.checked_add(16)?)?, object_refs)?;
+    let reference_bands_palette =
+        parse_moxel_chart_palette(post.get(rectangle_start.checked_add(17)?)?, object_refs)?;
+    if moxel_chart_palette_name(post.first()?)? != color_palette.name {
+        return None;
+    }
+    let points_scale =
+        parse_moxel_chart_scale(post.get(axes_position.checked_add(12)?)?, object_refs)?;
+    let values_scale =
+        parse_moxel_chart_scale(post.get(axes_position.checked_add(13)?)?, object_refs)?;
+    parse_moxel_chart_scale(post.get(axes_position.checked_add(14)?)?, object_refs)?;
+    let x_labels_orientation = moxel_chart_labels_orientation(post.get(1)?)?;
+    if x_labels_orientation != points_scale.label_orientation {
+        return None;
+    }
+    let mirrored_start = post.get(axes_position.checked_add(17)?)?;
+    let mirrored_start = if compact_moxel_chart_token(mirrored_start) == "{3,4,{0}}" {
+        None
+    } else {
+        Some(parse_moxel_chart_color_with_refs(
+            mirrored_start,
+            object_refs,
+        )?)
+    };
+    if mirrored_start != color_palette.gradient_start_color {
+        return None;
+    }
+    let has_extended_scales = color_palette.name.is_some();
+    let is_title_init = parse_moxel_chart_bool(post.get(7)?)?;
+    let animation_auto = match post.get(20)?.trim() {
+        "0" => true,
+        "2" => false,
+        _ => return None,
+    };
+    let legend_start = axes_position.checked_add(20)?;
+    for (index, series) in real_series
+        .iter_mut()
+        .chain(std::iter::once(real_extra_series))
+        .enumerate()
+    {
+        let entry = post.get(legend_start.checked_add(point_count)?.checked_add(index)?)?;
+        let fields = split_1c_braced_fields(entry, 0)?;
+        if fields.len() != 10 {
+            return None;
+        }
+        series.color = parse_moxel_chart_color(fields.first()?)?;
+        series.marker = moxel_chart_marker(fields.get(1)?)?;
+    }
+    for (index, point) in real_points.iter_mut().enumerate() {
+        let entry = post.get(legend_start.checked_add(index)?)?;
+        let fields = split_1c_braced_fields(entry, 0)?;
+        if fields.len() != 1 {
+            return None;
+        }
+        point.color = parse_moxel_chart_color(fields.first()?)?;
+    }
+    validate_moxel_chart_v74_post(
+        post,
+        series_count,
+        id_count,
+        is_title_init,
+        axes_position,
+        rectangle_start,
+    )?;
+    let rebuild_time = parse_moxel_chart_usize(post.get(21)?)?;
+    let spline_strain = parse_moxel_chart_usize(post.get(12)?)?;
+    let translucence_percent = normalize_moxel_chart_decimal(post.get(11)?)?;
+    let funnel_neck_height_percent = moxel_chart_fraction_to_percent(post.get(13)?)?;
+    let funnel_neck_width_percent = moxel_chart_fraction_to_percent(post.get(14)?)?;
+    let funnel_gap_sum_percent = moxel_chart_fraction_to_percent(post.get(15)?)?;
+    let values_axis = parse_moxel_chart_axis(post.get(axes_position)?)?;
+    let points_axis = parse_moxel_chart_axis(post.get(axes_position.checked_add(1)?)?)?;
+    let elements_chart =
+        parse_moxel_chart_rectangle(post.get(rectangle_start..rectangle_start + 4)?)?;
+    let elements_legend =
+        parse_moxel_chart_rectangle(post.get(rectangle_start + 4..rectangle_start + 8)?)?;
+    let elements_title =
+        parse_moxel_chart_rectangle(post.get(rectangle_start + 8..rectangle_start + 12)?)?;
+    let legend_placement = match post
+        .get(rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::LEGEND_PLACEMENT))?
+        .trim()
+    {
+        chart_layout::DEFAULT_PLACEMENT => None,
+        "5" => Some("UseCoordinates"),
+        "6" => Some("None"),
+        _ => return None,
+    };
+    let plot_placement = match post
+        .get(rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::PLOT_PLACEMENT))?
+        .trim()
+    {
+        chart_layout::DEFAULT_PLACEMENT => None,
+        "1" => Some("UseCoordinates"),
+        _ => return None,
+    };
+    let title_placement = match post
+        .get(rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::TITLE_PLACEMENT))?
+        .trim()
+    {
+        chart_layout::DEFAULT_PLACEMENT => None,
+        "1" => Some("UseCoordinates"),
+        "8" => Some("None"),
+        _ => return None,
+    };
+    Some(MoxelChartPostDecoded {
+        color_palette,
+        reference_bands_palette,
+        points_scale,
+        values_scale,
+        x_labels_orientation,
+        has_extended_scales,
+        is_title_init,
+        animation_auto,
+        rebuild_time,
+        spline_strain,
+        translucence_percent,
+        funnel_neck_height_percent,
+        funnel_neck_width_percent,
+        funnel_gap_sum_percent,
+        values_axis,
+        points_axis,
+        elements_chart,
+        elements_legend,
+        elements_title,
+        legend_placement,
+        plot_placement,
+        title_placement,
+    })
+}
+
+fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelChart> {
+    if text.len() > MAX_MOXEL_CHART_BYTES {
+        return None;
+    }
+    let payload = split_1c_braced_fields(text, 0)?;
+    if payload.len() != 2 || compact_moxel_chart_token(payload.first()?) != "{11}" {
+        return None;
+    }
+    let data = split_1c_braced_fields(payload.get(1)?, 0)?;
+    let version = parse_moxel_chart_version(&data)?;
     if data.len() > MAX_MOXEL_CHART_POINTS * 16 {
         return None;
     }
@@ -7279,19 +7709,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     let real_data_count = series_count.checked_mul(point_count)?;
     let real_data_slots = real_data_count.checked_mul(3)?;
     let post_start = 100usize.checked_add(real_data_slots)?;
-    // `post.len()` and therefore `expected_tail_len` are not a function of
-    // `point_count` alone: the scale-item id-list pair (`N = 1 +
-    // series_count` records) and the per-scale legend list (`point_count +
-    // series_count + 1` records) both grow with `series_count` too, proven
-    // by the seed evidence above -- reducing to the pre-existing
-    // `200 + point_count * 5` at `series_count == 1`.
-    let series_point_product = series_count.checked_mul(point_count)?;
-    let post_len = post_base_len
-        .checked_add(3usize.checked_mul(series_count)?)?
-        .checked_add(point_count)?
-        .checked_add(series_point_product)?;
-    let expected_tail_len = post_start.checked_add(post_len)?;
-    if tail.len() != expected_tail_len || post_start > tail.len() {
+    if post_start > tail.len() {
         return None;
     }
 
@@ -7467,148 +7885,19 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     }
 
     let post = tail.get(post_start..)?;
-    if post.len() != post_len {
-        return None;
-    }
-    // `axes_position` is the absolute `post` index of `valuesAxis`: right
-    // after the length-prefixed scale-item id-list pair described above
-    // (`N` itself, `N` `{0,K,0}` records, `N` `{0,0}` records and one
-    // trailing `"0"`), so `24 + 2*N + 1` with `N = 1 + series_count`.
-    // `rectangle_start` is the absolute `post` index of `elementsChart`,
-    // proven by the same seed evidence: `63 + 3*series_count + point_count`,
-    // reducing to the pre-existing `66 + point_count` at `series_count == 1`.
-    let axes_position = 27usize.checked_add(2usize.checked_mul(series_count)?)?;
-    let rectangle_start = (chart_layout::RECTANGLES_START - 100)
-        .checked_add(3usize.checked_mul(series_count)?)?
-        .checked_add(point_count)?;
-    // `post[0]` and `post[1]` used to be read as a single two-state gate,
-    // `("0","0")` or `("14","2")` and nothing else. They are two independent
-    // codes, each mirroring the block that owns it: `post[0]` is the
-    // document's colour-palette code (`14` = none named) and `post[1]` the
-    // labels-orientation code (`2` = `Auto`). The two-state reading refused
-    // `DataProcessors/АналитическийБланкСводнаяТаблица/Templates/
-    // МакетФакторныйАнализВодопад` of ERP УХ 3.2.12.6, whose `("13","1")` is
-    // simply `Gradient` and `Vertical`. See
-    // `docs/evidence/form-chart-legend-list-and-placements-20260827.md`.
-    let color_palette =
-        parse_moxel_chart_palette(post.get(rectangle_start.checked_add(16)?)?, object_refs)?;
-    let reference_bands_palette =
-        parse_moxel_chart_palette(post.get(rectangle_start.checked_add(17)?)?, object_refs)?;
-    if moxel_chart_palette_name(post.first()?)? != color_palette.name {
-        return None;
-    }
-    let points_scale =
-        parse_moxel_chart_scale(post.get(axes_position.checked_add(12)?)?, object_refs)?;
-    let values_scale =
-        parse_moxel_chart_scale(post.get(axes_position.checked_add(13)?)?, object_refs)?;
-    // `axes_position + 14` is `seriesScale`'s own record; no chart record of
-    // the stand carries anything but the default there, and none publishes a
-    // `<d3p1:seriesScale>` block, so it is walked for shape only.
-    parse_moxel_chart_scale(post.get(axes_position.checked_add(14)?)?, object_refs)?;
-    let x_labels_orientation = moxel_chart_labels_orientation(post.get(1)?)?;
-    if x_labels_orientation != points_scale.label_orientation {
-        return None;
-    }
-    // `axes_position + 17` mirrors the palette record's own gradient start
-    // colour; the pair is cross-checked rather than either being asserted a
-    // literal.
-    let mirrored_start = post.get(axes_position.checked_add(17)?)?;
-    let mirrored_start = if compact_moxel_chart_token(mirrored_start) == "{3,4,{0}}" {
-        None
-    } else {
-        Some(parse_moxel_chart_color_with_refs(
-            mirrored_start,
+    let decoded_post = match version.post_base_len() {
+        Some(post_base_len) => parse_moxel_chart_v67_plus_post(
+            post_base_len,
+            post,
+            series_count,
+            point_count,
+            &mut real_series,
+            &mut real_extra_series,
+            &mut real_points,
             object_refs,
-        )?)
+        )?,
+        None => parse_moxel_chart_legacy_post(version, tail, post, is_show_title, is_show_legend)?,
     };
-    if mirrored_start != color_palette.gradient_start_color {
-        return None;
-    }
-    // The one thing `post[0]` still gates that the corpus cannot name from
-    // its own slot: whether a real series' published name is the stored one
-    // or the automatic one. Over the whole corpus every record that names a
-    // palette has no real series at all, so the two readings agree; this
-    // keeps the previously measured behaviour rather than inventing a new
-    // one. See `push_moxel_chart_series_text_xml`.
-    let has_extended_scales = color_palette.name.is_some();
-    let is_title_init = match post.get(7)?.trim() {
-        "1" => true,
-        "0" => false,
-        _ => return None,
-    };
-    let animation_auto = match post.get(20)?.trim() {
-        "0" => true,
-        "2" => false,
-        _ => return None,
-    };
-    // A series' and a point's published `color`, and a series' published
-    // `marker`, are resolved values the record carries in its own
-    // per-scale-item legend list -- not the design-time cache that sits in
-    // the series/point record itself.
-    //
-    // The list starts right after the fifteen axis-tail literals
-    // (`axes_position + 20`) and runs `point_count` one-member colour
-    // records followed by `series_count + 1` ten-member records whose first
-    // two members are the colour and the marker code; fifteen fixed slots
-    // then separate it from `elementsChart`. The member counts are the
-    // corpus's own: all 176 series entries carry ten members and all 52
-    // point entries carry one.
-    //
-    // Evidence: pairing every list entry of all 58 chart records of the
-    // stand against the `<d3p1:realSeriesData>`/`<d3p1:realExSeriesData>`/
-    // `<d3p1:realPointData>` block that carries its `<d3p1:id>` gives 228
-    // pairings and no mismatch. It is also the only reading that fits
-    // `ДиагностикаОтчетности_Подсказки`, where 79 of 81 series and points
-    // publish their real colour and exactly two -- ids 10792 and 10793 --
-    // publish `auto`/`Auto`: those two store a real cached colour
-    // (`{3,0,{7051715}}`, `{3,0,{13222065}}`) and marker code `1` in their
-    // own record, and `{3,4,{0}}` with marker code `4` in the list. The
-    // previous rule (reset every series to `auto` when `elementsIsInit` is
-    // clear) was measured on `ДлительностьОтложенногоОбновления/...` alone
-    // and would spell all 76 of this record's series `auto`.
-    let legend_start = axes_position.checked_add(20)?;
-    for (index, series) in real_series
-        .iter_mut()
-        .chain(std::iter::once(&mut real_extra_series))
-        .enumerate()
-    {
-        let entry = post.get(legend_start.checked_add(point_count)?.checked_add(index)?)?;
-        let fields = split_1c_braced_fields(entry, 0)?;
-        if fields.len() != 10 {
-            return None;
-        }
-        series.color = parse_moxel_chart_color(fields.first()?)?;
-        series.marker = moxel_chart_marker(fields.get(1)?)?;
-    }
-    for (index, point) in real_points.iter_mut().enumerate() {
-        let entry = post.get(legend_start.checked_add(index)?)?;
-        let fields = split_1c_braced_fields(entry, 0)?;
-        if fields.len() != 1 {
-            return None;
-        }
-        point.color = parse_moxel_chart_color(fields.first()?)?;
-    }
-    validate_moxel_chart_v74_post(
-        post,
-        series_count,
-        is_title_init,
-        axes_position,
-        rectangle_start,
-    )?;
-    let rebuild_time = parse_moxel_chart_usize(post.get(21)?)?;
-    let spline_strain = parse_moxel_chart_usize(post.get(12)?)?;
-    let translucence_percent = normalize_moxel_chart_decimal(post.get(11)?)?;
-    let funnel_neck_height_percent = moxel_chart_fraction_to_percent(post.get(13)?)?;
-    let funnel_neck_width_percent = moxel_chart_fraction_to_percent(post.get(14)?)?;
-    let funnel_gap_sum_percent = moxel_chart_fraction_to_percent(post.get(15)?)?;
-    let values_axis = parse_moxel_chart_axis(post.get(axes_position)?)?;
-    let points_axis = parse_moxel_chart_axis(post.get(axes_position.checked_add(1)?)?)?;
-    let elements_chart =
-        parse_moxel_chart_rectangle(post.get(rectangle_start..rectangle_start + 4)?)?;
-    let elements_legend =
-        parse_moxel_chart_rectangle(post.get(rectangle_start + 4..rectangle_start + 8)?)?;
-    let elements_title =
-        parse_moxel_chart_rectangle(post.get(rectangle_start + 8..rectangle_start + 12)?)?;
 
     Some(MoxelChart {
         border: parse_moxel_chart_border(tail.get(chart_layout::BORDER)?)?,
@@ -7618,36 +7907,9 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         ch_border_color: parse_moxel_chart_color(tail.get(chart_layout::CHART_BORDER_COLOR)?)?,
         transparent_title: parse_moxel_chart_bool(tail.get(chart_layout::TRANSPARENT_TITLE)?)?,
         transparent_legend: parse_moxel_chart_bool(tail.get(chart_layout::TRANSPARENT_LEGEND)?)?,
-        legend_placement: match post
-            .get(
-                rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::LEGEND_PLACEMENT),
-            )?
-            .trim()
-        {
-            chart_layout::DEFAULT_PLACEMENT => None,
-            "5" => Some("UseCoordinates"),
-            "6" => Some("None"),
-            _ => return None,
-        },
-        plot_placement: match post
-            .get(rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::PLOT_PLACEMENT))?
-            .trim()
-        {
-            chart_layout::DEFAULT_PLACEMENT => None,
-            "1" => Some("UseCoordinates"),
-            _ => return None,
-        },
-        title_placement: match post
-            .get(
-                rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::TITLE_PLACEMENT),
-            )?
-            .trim()
-        {
-            chart_layout::DEFAULT_PLACEMENT => None,
-            "1" => Some("UseCoordinates"),
-            "8" => Some("None"),
-            _ => return None,
-        },
+        legend_placement: decoded_post.legend_placement,
+        plot_placement: decoded_post.plot_placement,
+        title_placement: decoded_post.title_placement,
         front_colors,
         series_cur_id,
         points_cur_id,
@@ -7663,8 +7925,8 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         title,
         is_show_title,
         is_show_legend,
-        has_extended_scales,
-        is_title_init,
+        has_extended_scales: decoded_post.has_extended_scales,
+        is_title_init: decoded_post.is_title_init,
         ttl_border,
         lg_border,
         ch_border,
@@ -7679,8 +7941,8 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         max_series,
         base_val,
         is_outline,
-        animation_auto,
-        rebuild_time,
+        animation_auto: decoded_post.animation_auto,
+        rebuild_time: decoded_post.rebuild_time,
         legend_scroll_enable,
         is_randomized_new_values,
         gauge_bands,
@@ -7692,26 +7954,26 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         user_min_value,
         elements_is_init,
         real_data_items,
-        spline_strain,
-        translucence_percent,
-        funnel_neck_height_percent,
-        funnel_neck_width_percent,
-        funnel_gap_sum_percent,
-        elements_chart,
-        elements_legend,
-        elements_title,
-        values_axis,
-        points_axis,
-        x_labels_orientation,
+        spline_strain: decoded_post.spline_strain,
+        translucence_percent: decoded_post.translucence_percent,
+        funnel_neck_height_percent: decoded_post.funnel_neck_height_percent,
+        funnel_neck_width_percent: decoded_post.funnel_neck_width_percent,
+        funnel_gap_sum_percent: decoded_post.funnel_gap_sum_percent,
+        elements_chart: decoded_post.elements_chart,
+        elements_legend: decoded_post.elements_legend,
+        elements_title: decoded_post.elements_title,
+        values_axis: decoded_post.values_axis,
+        points_axis: decoded_post.points_axis,
+        x_labels_orientation: decoded_post.x_labels_orientation,
         is_show_scale: parse_moxel_chart_bool(tail.get(34)?)?,
         is_show_scale_vl: parse_moxel_chart_bool(tail.get(35)?)?,
         is_show_series_scale: parse_moxel_chart_bool(tail.get(36)?)?,
         is_show_points_scale: parse_moxel_chart_bool(tail.get(37)?)?,
         is_show_values_scale: parse_moxel_chart_bool(tail.get(38)?)?,
-        color_palette,
-        reference_bands_palette,
-        points_scale,
-        values_scale,
+        color_palette: decoded_post.color_palette,
+        reference_bands_palette: decoded_post.reference_bands_palette,
+        points_scale: decoded_post.points_scale,
+        values_scale: decoded_post.values_scale,
     })
 }
 
@@ -8465,10 +8727,23 @@ fn moxel_chart_palette_name(code: &str) -> Option<Option<&'static str>> {
     match code.trim() {
         "0" => Some(Some("Palette8")),
         "1" => Some(Some("Palette32")),
+        "2" => Some(Some("Pastel")),
+        "3" => Some(Some("Bright")),
         "13" => Some(Some("Gradient")),
         "14" => Some(None),
         _ => None,
     }
+}
+
+/// Palette codes carried by `post[0]` in legacy Chart `53` and `54`.
+///
+/// Verified against native 8.3.27.2214: code `1` maps to `Auto` (`None`) rather
+/// than `Palette32`, while `0`/`2`/`3`/`13`/`14` match `moxel_chart_palette_name`.
+fn moxel_chart_legacy_palette_name(code: &str) -> Option<Option<&'static str>> {
+    if code.trim() == "1" {
+        return Some(None);
+    }
+    moxel_chart_palette_name(code)
 }
 
 /// A chart colour that may name a configuration style item by uuid.
@@ -8844,10 +9119,6 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
         (73, "1"),
         (74, "0"),
         (76, "{3,0,{11119017}}"),
-        (82, "0"),
-        (83, "0"),
-        (85, "0"),
-        (91, "0"),
         (94, "0"),
         (97, "\"\""),
         (98, "0"),
@@ -8858,17 +9129,12 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
     }) {
         return None;
     }
-    // `tail[84]`, `[86]`, `[87]`, `[88]`, `[90]`, `[92]`, `[93]` are a
-    // design-time-only cache cluster no observation ties to any XML content
-    // (same treatment as `post[41..43]`, see `parse_moxel_chart`'s doc
-    // comment). It is not gated on `elementsIsInit`: it carries real
-    // geometry on records whose legend and title areas were ever laid out
-    // (the six seeds and `АнализЖурналаРегистрации/...`) and the fixed
-    // `0,0,0,1,0,1,1` reset on records where they were not -- which covers
-    // `ДлительностьОтложенногоОбновления/...` (`elementsIsInit == false`)
-    // and all twelve of 1С:УТ 11.5.27.75's `ФинансовыйАнализ` charts
-    // (`elementsIsInit == true`) alike. Only existence is required.
-    for index in [84, 86, 87, 88, 90, 92, 93] {
+    // `tail[82..94]` holds the twelve rectangle floats (`elementsChart`,
+    // `elementsLegend`, `elementsTitle`): read directly in versions `53`/`54`
+    // and retained as a design-time geometry cache in `67`+. Only existence is
+    // required here (legacy versions parse all twelve with
+    // `parse_moxel_chart_rectangle`).
+    for index in 82..94 {
         tail.get(index)?;
     }
     Some(())
@@ -8894,6 +9160,39 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
 ///   al. in `parse_moxel_chart`. A seed that only flips those three XML
 ///   booleans to `true` (leaving `pointsScale` etc. untouched) flips
 ///   `post[7..10)` to `"1","1","1"`.
+fn validate_moxel_chart_legacy_post_prefix(
+    post: &[&str],
+    is_title_init: bool,
+    has_v54_tail: bool,
+) -> Option<()> {
+    let trio = if is_title_init { "1" } else { "0" };
+    let expected = [
+        (2, "{7,3,0,1,100}"),
+        (3, "1"),
+        (4, "{3,4,{0}}"),
+        (5, "{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e}"),
+        (6, "{3,4,{0}}"),
+        (7, trio),
+        (8, trio),
+        (9, trio),
+        (10, "0"),
+        (16, "{4,0,{0},1,1,0,e5cabe59-d992-4d31-8086-3116931aff81,0}"),
+        (17, "{3,0,{0}}"),
+    ];
+    if !expected.iter().all(|(index, value)| {
+        post.get(*index)
+            .is_some_and(|slot| compact_moxel_chart_token(slot) == *value)
+    }) {
+        return None;
+    }
+    parse_moxel_chart_usize(post.get(18)?)?;
+    parse_moxel_chart_usize(post.get(19)?)?;
+    if has_v54_tail && post.get(22)?.trim() != MOXEL_NIL_UUID {
+        return None;
+    }
+    Some(())
+}
+
 fn validate_moxel_chart_v74_post_prefix(post: &[&str], is_title_init: bool) -> Option<()> {
     let trio = if is_title_init { "1" } else { "0" };
     // `post[20]` is where `elements_is_init` itself is read from (see
@@ -8945,13 +9244,19 @@ fn validate_moxel_chart_v74_post_prefix(post: &[&str], is_title_init: bool) -> O
 /// `{0,10719,0}`...`{0,10793,0}` -- the ids of its own 75 series, which the
 /// record also spells one by one in its `realSeriesData` run and in
 /// `seriesCurId`.
-fn validate_moxel_chart_v74_scale_id_list(post: &[&str], series_count: usize) -> Option<()> {
-    let n = post.get(23)?.trim().parse::<usize>().ok()?;
-    // The list's own length bounds `N`: it spends `2*N + 2` slots of `post`.
-    if n != series_count.checked_add(1)? || n.checked_mul(2)? > post.len() {
+fn validate_moxel_chart_v74_scale_id_list(
+    post: &[&str],
+    series_count: usize,
+    id_count: usize,
+) -> Option<()> {
+    let n_scale = series_count.checked_add(1)?;
+    if id_count != 0 && id_count != series_count && id_count != n_scale {
         return None;
     }
-    for k in 0..n {
+    if id_count.checked_add(n_scale)? > post.len() {
+        return None;
+    }
+    for k in 0..id_count {
         let record = split_1c_braced_fields(post.get(24usize.checked_add(k)?)?, 0)?;
         if record.len() != 3
             || record.first()?.trim() != "0"
@@ -8961,17 +9266,14 @@ fn validate_moxel_chart_v74_scale_id_list(post: &[&str], series_count: usize) ->
             return None;
         }
     }
-    for k in 0..n {
-        let index = 24usize.checked_add(n)?.checked_add(k)?;
+    let zero_pairs_start = 24usize.checked_add(id_count)?;
+    for k in 0..n_scale {
+        let index = zero_pairs_start.checked_add(k)?;
         if compact_moxel_chart_token(post.get(index)?) != "{0,0}" {
             return None;
         }
     }
-    (post
-        .get(24usize.checked_add(2usize.checked_mul(n)?)?)?
-        .trim()
-        == "0")
-        .then_some(())
+    (post.get(zero_pairs_start.checked_add(n_scale)?)?.trim() == "0").then_some(())
 }
 
 /// The fixed literals between the axes and the per-scale legend list,
@@ -9030,12 +9332,13 @@ fn validate_moxel_chart_v74_rectangle_check(post: &[&str], rectangle_start: usiz
 fn validate_moxel_chart_v74_post(
     post: &[&str],
     series_count: usize,
+    id_count: usize,
     is_title_init: bool,
     axes_position: usize,
     rectangle_start: usize,
 ) -> Option<()> {
     validate_moxel_chart_v74_post_prefix(post, is_title_init)?;
-    validate_moxel_chart_v74_scale_id_list(post, series_count)?;
+    validate_moxel_chart_v74_scale_id_list(post, series_count, id_count)?;
     validate_moxel_chart_v74_post_axes_tail(post, axes_position)?;
     validate_moxel_chart_v74_rectangle_check(post, rectangle_start)
 }
@@ -14518,6 +14821,7 @@ fn push_moxel_drawing_xml_with_policy(
     xml.push_str("\t<drawing>\r\n");
     let drawing_type = match drawing.kind {
         MoxelDrawingKind::Shape(shape) => shape,
+        MoxelDrawingKind::Object => "Object",
         MoxelDrawingKind::Picture { .. } => "Picture",
         MoxelDrawingKind::Chart(_) => "Chart",
         MoxelDrawingKind::GanttChart(_) => "GanttChart",
@@ -14624,13 +14928,14 @@ fn push_moxel_drawing_xml_with_policy(
     let picture_size = match &drawing.kind {
         MoxelDrawingKind::Picture { picture_size, .. } => *picture_size,
         MoxelDrawingKind::Shape(_)
+        | MoxelDrawingKind::Object
         | MoxelDrawingKind::Chart(_)
         | MoxelDrawingKind::GanttChart(_) => "Stretch",
     };
     _ = write!(xml, "\t\t<pictureSize>{picture_size}</pictureSize>\r\n");
     _ = write!(xml, "\t\t<zOrder>{}</zOrder>\r\n", drawing.z_order);
     match &drawing.kind {
-        MoxelDrawingKind::Shape(_) => {}
+        MoxelDrawingKind::Shape(_) | MoxelDrawingKind::Object => {}
         MoxelDrawingKind::Picture { picture_index, .. } => {
             _ = write!(xml, "\t\t<pictureIndex>{picture_index}</pictureIndex>\r\n");
         }
@@ -16340,6 +16645,88 @@ a8b97779-1a4b-4059-b09c-807f86d2a461,{0},0}";
         // A note (kind 6) is not a `<drawing>` and is not a loss.
         let note = "{{0,21},6,2,8,60,42,3,14,84,3,3,0,{0}}";
         assert!(moxel_undecodable_drawing(&[note], &BTreeMap::new()).is_none());
+    }
+
+    #[test]
+    fn kind4_object_drawing_decodes_known_types_and_rejects_unknown_ones() {
+        let drawing_a = "{{0,1},4,0,0,0,0,1,1,0,0,1,621e95f1-064f-11d4-9400-008048da11f9,\
+{{3,5c4eb2bc-9ba3-4c78-8799-8322eb1b0bea,{0},2,{#base64:AA==},8,100,100,{#base64:AA==},{0}}},0}";
+        let parsed_a =
+            parse_moxel_drawing(drawing_a, &BTreeMap::new()).expect("DrawingA must decode");
+        assert!(matches!(parsed_a.kind, MoxelDrawingKind::Object));
+        assert!(!parsed_a.auto_size);
+
+        let drawing_b_auto = "{{0,1},4,0,0,0,0,1,1,0,0,2,621e95f1-064f-11d4-9400-008048da11f9,\
+{{3,44f02ecc-3c4a-4473-ad07-b0db9048ad9f,{0},2,{#base64:AA==},8,100,100,{#base64:AA==},{0}}},1}";
+        let parsed_b = parse_moxel_drawing(drawing_b_auto, &BTreeMap::new())
+            .expect("DrawingB with autoSize=1 must decode");
+        assert!(matches!(parsed_b.kind, MoxelDrawingKind::Object));
+        assert!(parsed_b.auto_size);
+
+        let nil_13 = "{{0,1},4,0,0,0,0,1,1,0,0,3,00000000-0000-0000-0000-000000000000,0}";
+        let parsed_nil = parse_moxel_drawing(nil_13, &BTreeMap::new())
+            .expect("13-field nil-UUID Object must decode");
+        assert!(matches!(parsed_nil.kind, MoxelDrawingKind::Object));
+        assert!(!parsed_nil.auto_size);
+
+        // Unknown kind-4 UUID (e.g. Chart UUID serialized as base64Binary) must fail closed.
+        let unknown_uuid = "{{0,1},4,0,0,0,0,1,1,0,0,4,a8b97779-1a4b-4059-b09c-807f86d2a461,\
+{{3,5c4eb2bc-9ba3-4c78-8799-8322eb1b0bea,{0},2,{#base64:AA==},8,100,100,{#base64:AA==},{0}}},0}";
+        assert!(parse_moxel_drawing(unknown_uuid, &BTreeMap::new()).is_none());
+        let diag = moxel_undecodable_drawing(&[unknown_uuid], &BTreeMap::new())
+            .expect("unknown kind-4 UUID must report diagnostic");
+        assert!(
+            diag.contains("object drawing type a8b97779-1a4b-4059-b09c-807f86d2a461"),
+            "unexpected diagnostic: {diag}"
+        );
+
+        // Malformed kind-4 payload must fail closed.
+        let bad_payload = "{{0,1},4,0,0,0,0,1,1,0,0,5,621e95f1-064f-11d4-9400-008048da11f9,{0},0}";
+        assert!(parse_moxel_drawing(bad_payload, &BTreeMap::new()).is_none());
+    }
+
+    #[test]
+    fn undecodable_chart_and_gantt_diagnostics_report_nested_chart_versions() {
+        let unsupported_chart = "{{0,1},10,0,0,0,0,1,1,0,0,1,\
+a8b97779-1a4b-4059-b09c-807f86d2a461,{{11},{52,0,0}},0}";
+        let chart_diag = moxel_undecodable_drawing(&[unsupported_chart], &BTreeMap::new())
+            .expect("chart v52 must be reported");
+        assert!(
+            chart_diag.contains("chart version 52"),
+            "missing chart version in diagnostic: {chart_diag}"
+        );
+
+        let unsupported_gantt = "{{0,1},10,0,0,0,0,1,1,0,0,1,\
+e5fdc112-5c84-4a16-9728-72b85692b6e2,{{17,{0,{11},{99,0,0}},0}},0}";
+        let gantt_diag = moxel_undecodable_drawing(&[unsupported_gantt], &BTreeMap::new())
+            .expect("gantt with chart v99 must be reported");
+        assert!(
+            gantt_diag.contains("gantt chart version 17 (chart version 99)"),
+            "missing gantt/nested chart version in diagnostic: {gantt_diag}"
+        );
+    }
+
+    #[test]
+    fn legacy_chart_v53_and_v54_accept_optional_trailing_zero_and_refuse_nonzero() {
+        let v53 =
+            include_str!("../../../tests/fixtures/v009-moxel-legacy/chart-v53-payload.txt").trim();
+        let v53_plus_zero = v53.strip_suffix("}}").unwrap().to_owned() + ",0}}";
+        let v53_plus_nonzero = v53.strip_suffix("}}").unwrap().to_owned() + ",1}}";
+        assert_eq!(
+            parse_and_render_moxel_chart_for_test(&v53_plus_zero),
+            parse_and_render_moxel_chart_for_test(v53)
+        );
+        assert!(parse_and_render_moxel_chart_for_test(&v53_plus_nonzero).is_none());
+
+        let v54 =
+            include_str!("../../../tests/fixtures/v009-moxel-legacy/chart-v54-payload.txt").trim();
+        let v54_plus_zero = v54.strip_suffix("}}").unwrap().to_owned() + ",0}}";
+        let v54_plus_nonzero = v54.strip_suffix("}}").unwrap().to_owned() + ",2}}";
+        assert_eq!(
+            parse_and_render_moxel_chart_for_test(&v54_plus_zero),
+            parse_and_render_moxel_chart_for_test(v54)
+        );
+        assert!(parse_and_render_moxel_chart_for_test(&v54_plus_nonzero).is_none());
     }
 
     #[test]
