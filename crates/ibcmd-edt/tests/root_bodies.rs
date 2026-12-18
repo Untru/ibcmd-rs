@@ -134,22 +134,48 @@ fn ordinary_reader_rejects_conflicts_and_preserves_large_bodies() {
     assert!(write_config(Format::Edt, &cfg, dir.path()).is_err());
 
     for format in [Format::Designer, Format::Edt] {
-        for empty in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            write_config(format, &ordinary(), dir.path()).unwrap();
-            let body = dir.path().join(if format == Format::Designer {
-                "CommonForms/OpaqueOrdinary/Ext/Form.bin"
-            } else {
-                "CommonForms/OpaqueOrdinary/Form.oform"
-            });
-            std::fs::remove_file(&body).unwrap();
-            if empty {
-                std::fs::write(&body, []).unwrap();
-            } else {
-                std::fs::create_dir(&body).unwrap();
-            }
-            assert!(read_config(format, dir.path(), &opts()).is_err());
-        }
+        // Non-regular ordinary form body (e.g. directory) remains rejected.
+        let dir = tempfile::tempdir().unwrap();
+        write_config(format, &ordinary(), dir.path()).unwrap();
+        let body = dir.path().join(if format == Format::Designer {
+            "CommonForms/OpaqueOrdinary/Ext/Form.bin"
+        } else {
+            "CommonForms/OpaqueOrdinary/Form.oform"
+        });
+        std::fs::remove_file(&body).unwrap();
+        std::fs::create_dir(&body).unwrap();
+        assert!(read_config(format, dir.path(), &opts()).is_err());
+
+        // #1295: 0-byte regular ordinary form body is accepted and round-trips symmetrically.
+        let empty_dir = tempfile::tempdir().unwrap();
+        write_config(format, &ordinary(), empty_dir.path()).unwrap();
+        let empty_body = empty_dir.path().join(if format == Format::Designer {
+            "CommonForms/OpaqueOrdinary/Ext/Form.bin"
+        } else {
+            "CommonForms/OpaqueOrdinary/Form.oform"
+        });
+        std::fs::write(&empty_body, []).unwrap();
+        let parsed = read_config(format, empty_dir.path(), &opts()).unwrap().0;
+        let form = &parsed
+            .objects
+            .iter()
+            .find(|o| o.name == "OpaqueOrdinary")
+            .unwrap()
+            .form_bodies[0];
+        assert_eq!(form.ordinary_body.as_deref(), Some([].as_slice()));
+        let other = if format == Format::Designer {
+            Format::Edt
+        } else {
+            Format::Designer
+        };
+        let out_dir = tempfile::tempdir().unwrap();
+        write_config(other, &parsed, out_dir.path()).unwrap();
+        let other_body = out_dir.path().join(if other == Format::Designer {
+            "CommonForms/OpaqueOrdinary/Ext/Form.bin"
+        } else {
+            "CommonForms/OpaqueOrdinary/Form.oform"
+        });
+        assert_eq!(std::fs::read(other_body).unwrap(), Vec::<u8>::new());
     }
 }
 #[test]

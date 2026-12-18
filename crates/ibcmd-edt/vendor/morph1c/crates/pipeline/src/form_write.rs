@@ -157,7 +157,6 @@ fn write_form_bodies_current(
             if !declared_ordinary
                 || form.body != FormBody::new()
                 || form.module.is_some()
-                || bytes.is_empty()
             {
                 return Err(ConvertError::Write {
                     kind: kind.to_string(),

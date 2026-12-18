@@ -925,6 +925,7 @@ pub(crate) fn read_designer_tooltip_body(el: &Element) -> Result<TooltipBody, Fo
             "HorizontalAlign",
             "VerticalAlign",
             "Title",
+            "ToolTip",
             "Events",
         ],
     )?;

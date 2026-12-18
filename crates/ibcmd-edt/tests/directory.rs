@@ -638,13 +638,13 @@ fn edt_extension_adoption_rejects_inconsistent_compound_controls() {
             "Documents/ProbeDocument/ProbeDocument.suppress",
             "fqn=\"Document.ProbeDocument\"",
             "fqn=\"Document.WrongDocument\"",
-            "invalid EDT document check suppression",
+            "invalid EDT check suppression",
         ),
         (
             "Documents/ProbeDocument/ProbeDocument.suppress",
             "<suppress:SuppressGenericObject ",
             "<?unexpected value?>\n<suppress:SuppressGenericObject ",
-            "invalid EDT document check suppression",
+            "invalid EDT check suppression",
         ),
     ] {
         let path = format!("src/{path}");
@@ -1558,9 +1558,50 @@ fn edt_extension_adoption_rejects_contradictory_fixture_controls() {
     let language_end = language_start
         + config[language_start..].find("</languages>").unwrap()
         + "</languages>".len();
-    let invalid_language =
+    let checked_missing_binding =
         std::fs::read_to_string(fixture.join("invalid/LanguageWithCheckedMissingBinding.xml"))
             .unwrap();
+    // #1185: adopted language without base UUID attribute but with Checked flag
+    // converts cleanly and matches the unbound adopted Designer XML.
+    let valid_unbound_checked_config = format!(
+        "{}{}{}",
+        &config[..language_start],
+        checked_missing_binding.trim_end(),
+        &config[language_end..]
+    );
+    let converted_unbound = edt_to_xml(
+        &replace_fixture_source(
+            &source,
+            config_path,
+            valid_unbound_checked_config.as_bytes(),
+        ),
+        &options(),
+    )
+    .unwrap();
+    let english_xml = std::str::from_utf8(
+        converted_unbound
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == "Languages/English.xml")
+            .unwrap()
+            .bytes(),
+    )
+    .unwrap();
+    assert!(english_xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+    assert!(!english_xml.contains("<ExtendedConfigurationObject>"));
+
+    // Base UUID attribute paired with <extendedConfigurationObject>None</extendedConfigurationObject>
+    // remains contradictory and must be rejected.
+    let invalid_language = checked_missing_binding
+        .replace(
+            r#"<languages uuid="44444444-4444-4444-8444-444444444444">"#,
+            r#"<languages uuid="44444444-4444-4444-8444-444444444444" extendedConfigurationObject="55555555-5555-4555-8555-555555555555">"#,
+        )
+        .replace(
+            "<extendedConfigurationObject>Checked</extendedConfigurationObject>",
+            "<extendedConfigurationObject>None</extendedConfigurationObject>",
+        );
     let invalid_config = format!(
         "{}{}{}",
         &config[..language_start],

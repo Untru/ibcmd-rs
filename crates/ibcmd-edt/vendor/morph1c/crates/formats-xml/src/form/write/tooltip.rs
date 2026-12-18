@@ -58,6 +58,7 @@ pub(crate) fn push_tooltip_body(el: &mut OutElement, body: &TooltipBody) -> Resu
     if let Some(PropertyValue::Localized(pairs)) = get(ld::F_TITLE) {
         push_edt_title_multi(el, "title", pairs);
     }
+    emit_field_edt(el, tt_field(ld::F_TOOL_TIP), &body.properties)?;
     if body.formatted {
         el.push(OutElement::leaf("", "formatted", "true"));
     }

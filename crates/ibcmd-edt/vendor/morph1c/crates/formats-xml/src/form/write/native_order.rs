@@ -29,6 +29,7 @@ pub(super) fn apply(el: &mut OutElement) {
             "TextColor",
             "Font",
             "Title",
+            "ToolTip",
             "GroupHorizontalAlign",
             "GroupVerticalAlign",
             "OnMainServerUnavailableBehavior",

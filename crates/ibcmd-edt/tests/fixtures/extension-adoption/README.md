@@ -28,14 +28,14 @@
 | `role-rights-no-final-newline.rights` | Файл прав без CRLF после закрывающего тега даёт тот же XML, что и файл с завершающим CRLF |
 | `role-rights-compact-object.rights` | Однострочная запись объекта и булевых прав даёт тот же XML, что и многострочная |
 | `role-rights-compact-document.rights` | Однострочный документ с пространством имён прав и без `xsi:type` даёт тот же XML для простых булевых прав |
-| `ProbeDocument.suppress` | Настройка проверки префикса документа относится к EDT. Проверяется точное имя документа, XML метаданных не меняется |
+| `ProbeDocument.suppress` | Настройка проверки кода относится к EDT. Проверяется точный `fqn` и закрытый формат `<suppressions>`, XML метаданных не меняется |
 | `sparse-form-defaults.form` | Явные значения по умолчанию у видимости поля, группы и таблицы, представления кнопки, заголовка и длины строки сверяются с разреженным XML |
 | `form-quoted-label.form` | Кавычки в тексте EDT совпадают с XML-экранированием `&quot;`. Литеральная последовательность `&quot;` после декодирования остаётся отличием |
 | `ordinary-form-defaults.form` | Комментарий в прологе, явный `autoFill=false` и правила доступа по умолчанию у колонки `ValueTable`. При ограничениях у родительского реквизита пропуски прав не заполняются |
 | `adopted-enum/` | Расширенный синоним и модуль менеджера перечисления, сохранение нового и заимствованных значений, многоязычный синоним значения и отсутствие неявных `UseStandardCommands` в обратном XML |
 | `README.md`, `docs/`, `.settings/` | Файлы рабочей среды учитываются при чтении проекта и отсутствуют в XML |
 | `invalid/ModuleWithExtendedServer.mdo` | Недопустимое состояние Extended для булева свойства Server |
-| `invalid/LanguageWithCheckedMissingBinding.xml` | Флаг Checked без соответствующего базового UUID |
+| `invalid/LanguageWithCheckedMissingBinding.xml` | Регрессия #1185: флаг `Checked` без базового UUID принимается как непривязанный заимствованный язык; противоречие `(base UUID, None)` остаётся отклоняемым |
 | `invalid/ConfigurationWithExtendedDefaultLanguage.xml` | Состояние Extended для проверяемого значения языка по умолчанию |
 | `invalid/ConfigurationWithUnknownCheckedProperty.xml` | Неизвестное свойство корня даже при состоянии Checked |
 | `invalid/DefinedTypeUnsupportedMemberState.xml` | Состояние Extended у члена типа, для которого подтверждён Checked |

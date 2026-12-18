@@ -273,3 +273,32 @@ The patch updates 13 form-spec/codec files under
 - `core/src/ir/form/items.rs` and `formats-xml/src/form/{read,write}/{edt,designer}.rs`
   wire localized `toolTip` (`ToolTip`) on `AutoCommandBar`, verified against
   native `ibcmd 8.3.27.2214`.
+
+## ExtendedTooltip toolTip, HomePageWorkArea OneColumn default, and empty ordinary form bodies (#1279, #1295)
+
+Approved scope for #1279 and #1295 on 2026-12-17, extending the pinned upstream
+snapshot. The patch updates nine files under `crates/ibcmd-edt/vendor/morph1c/crates/`,
+with refreshed hashes in `LOCAL-FILES.json`:
+
+- `formats-xml/src/form/tables/button_decoration.rs`,
+  `formats-xml/src/form/{read,write}/{edt_controls,designer_controls}.rs`,
+  `formats-xml/src/form/write/tooltip.rs`, and
+  `formats-xml/src/form/write/native_order.rs` wire localized `toolTip`
+  (`ToolTip`, symmetric) on `ExtendedTooltip` (`TOOLTIP_BODY` via existing
+  `label_decoration::F_TOOL_TIP`), emitted between `Title` and
+  `GroupHorizontalAlign` in Designer XML (verified against native `ibcmd 8.3.27.2214`)
+  and between `title` and `formatted`/`type` in EDT. Unknown children inside
+  `<extendedTooltip>` / `<ExtendedTooltip>` remain rejected.
+- `pipeline/src/config_interface_read.rs` supports the implicit EDT default
+  `OneColumn` template when `<workingAreaTemplate>` is omitted in
+  `HomePageWorkArea.hpwa`, mapping symmetrically to Designer `<WorkingAreaTemplate>OneColumn</WorkingAreaTemplate>`
+  with a single `<Column>` element (and self-closing empty columns matching native
+  8.3.27.2214). Explicit EDT default `OneColumn`, unknown template names, extra
+  columns on `OneColumn`, and mixed EOL remain rejected.
+- `pipeline/src/form_read.rs` (`read_ordinary_body`) and
+  `pipeline/src/form_write.rs` accept 0-byte regular ordinary form body files
+  (`Form.oform` / `Ext/Form.bin`) while keeping non-regular paths (directories,
+  symlinks) and managed-form/module conflicts rejected.
+
+Positive and rejection coverage lives in `crates/ibcmd-edt/tests/v009_edt_fixes.rs`,
+`crates/ibcmd-edt/tests/root_bodies.rs`, and `crates/ibcmd-edt/tests/directory.rs`.

@@ -1314,7 +1314,13 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             v,
         )?
     } else {
-        BorrowedDescriptors::default()
+        BorrowedDescriptors::read_ide_suppressions(
+            project
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
+            &edt_root,
+        )?
     };
     descriptors.write_codec_input(&edt_root)?;
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
