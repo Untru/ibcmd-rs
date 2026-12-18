@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
@@ -14,6 +16,56 @@ use ibcmd_rs::plan::SourceDiffSignatureOptions;
 /// spent their time waiting on each other for it.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn write_stdout_str(text: &str) {
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(text.as_bytes()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("failed printing to stdout: {error}"),
+    }
+}
+
+fn write_stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut stdout = std::io::stdout().lock();
+    match writeln!(stdout, "{args}") {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("failed printing to stdout: {error}"),
+    }
+}
+
+fn is_stdout_broken_pipe_message(message: &str) -> bool {
+    if !message.contains("failed printing to stdout:") {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("broken pipe")
+        || lower.contains("pipe is being closed")
+        || lower.contains("pipe has been ended")
+        || lower.contains("(os error 32)")
+        || lower.contains("(os error 109)")
+        || lower.contains("(os error 232)")
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        Some(s)
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        Some(s.as_str())
+    } else {
+        None
+    }
+}
+
+macro_rules! println {
+    () => {
+        write_stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        write_stdout_line(format_args!($($arg)*))
+    };
+}
 
 /// The commands walk deeply nested sources (form item trees, brace bodies) on
 /// the calling thread, whose default stack on Windows is 1 MiB; they run on a
@@ -30,13 +82,23 @@ fn main() -> Result<()> {
         .collect();
 
     let captured_panic: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    if report_config.enabled || report_config.telemetry_enabled {
+    let broken_pipe_panic = Arc::new(AtomicBool::new(false));
+    let capture_report = report_config.enabled || report_config.telemetry_enabled;
+    {
         let slot = Arc::clone(&captured_panic);
+        let broken_pipe = Arc::clone(&broken_pipe_panic);
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let bt = std::backtrace::Backtrace::force_capture();
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(format!("{info}\n\nBacktrace:\n{bt}"));
+            let rendered = info.to_string();
+            if is_stdout_broken_pipe_message(&rendered) {
+                broken_pipe.store(true, Ordering::SeqCst);
+                return;
+            }
+            if capture_report {
+                let bt = std::backtrace::Backtrace::force_capture();
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(format!("{info}\n\nBacktrace:\n{bt}"));
+                }
             }
             prev(info);
         }));
@@ -76,19 +138,20 @@ fn main() -> Result<()> {
             Err(error)
         }
         Err(panic) => {
+            if broken_pipe_panic.load(Ordering::SeqCst)
+                || panic_payload_message(panic.as_ref()).is_some_and(is_stdout_broken_pipe_message)
+            {
+                return Ok(());
+            }
             if report_config.enabled || report_config.telemetry_enabled {
                 let details = captured_panic
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take())
                     .unwrap_or_else(|| {
-                        if let Some(s) = panic.downcast_ref::<&str>() {
-                            (*s).to_owned()
-                        } else if let Some(s) = panic.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "command thread panicked".to_owned()
-                        }
+                        panic_payload_message(panic.as_ref())
+                            .unwrap_or("command thread panicked")
+                            .to_owned()
                     });
                 error_report::handle_failure(
                     &report_config,
@@ -105,6 +168,17 @@ fn main() -> Result<()> {
     }
 }
 
+fn exit_clap_error(error: clap::Error) -> ! {
+    let rendered = error.render().to_string();
+    let code = error.exit_code();
+    if error.use_stderr() {
+        let _ = std::io::stderr().write_all(rendered.as_bytes());
+    } else {
+        write_stdout_str(&rendered);
+    }
+    std::process::exit(code);
+}
+
 fn run(
     cli_args: Vec<OsString>,
     raw_args: &[String],
@@ -113,8 +187,10 @@ fn run(
 ) -> Result<()> {
     // Parsed through the matches, which the settings of the database commands
     // read to tell a given flag from its default.
-    let matches = Cli::command().get_matches_from(cli_args);
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let matches = Cli::command()
+        .try_get_matches_from(cli_args)
+        .unwrap_or_else(|error| exit_clap_error(error));
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| exit_clap_error(error));
     let subcommand = matches
         .subcommand()
         .map(|(_, matches)| matches.clone())

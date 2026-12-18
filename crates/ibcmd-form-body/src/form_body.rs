@@ -26091,7 +26091,7 @@ const CALCULATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 11] = 
 ///
 /// The record-set editor in #1117 also addresses the Active attribute.
 /// Its marker belongs to this register family, not to a calculation register.
-const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 4] =
+const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 5] =
     ibcmd_1c_vocab::INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES;
 
 /// The register family and metadata reference a `cfg:<Family>RecordSet.<Name>`
@@ -27592,6 +27592,21 @@ pub fn form_settings_composer_member(
             ("10001", "Parameter", None),
             ("10002", "ValuePicture", None),
             ("10003", "Value", None),
+            (
+                ibcmd_form_schema::FORM_SETTINGS_APPEARANCE_DATE_MEMBER.1,
+                ibcmd_form_schema::FORM_SETTINGS_APPEARANCE_DATE_MEMBER.0,
+                None,
+            ),
+            (
+                ibcmd_form_schema::FORM_SETTINGS_APPEARANCE_START_DATE_MEMBER.1,
+                ibcmd_form_schema::FORM_SETTINGS_APPEARANCE_START_DATE_MEMBER.0,
+                None,
+            ),
+            (
+                ibcmd_form_schema::FORM_SETTINGS_APPEARANCE_END_DATE_MEMBER.1,
+                ibcmd_form_schema::FORM_SETTINGS_APPEARANCE_END_DATE_MEMBER.0,
+                None,
+            ),
         ],
         // `10001` is the collection's own picture member, the one a table's
         // row picture names. Single observation, UT 11.5.27.75

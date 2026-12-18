@@ -40,6 +40,7 @@
 //! empty), and spells the compatibility of `80501` as `Version8_5_1`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use super::properties::{Meaning, meaning};
 use super::{ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED};
@@ -51,19 +52,79 @@ use crate::mssql_dump::{
     push_optional_simple_property_xml, refs,
 };
 
-/// `Configuration.xml` of an extension, or `None` (the row stays opaque) when
-/// the record is not one this reader can name every printed member of.
+/// Structured reason why an extension root `Configuration.xml` record was
+/// rejected instead of silently falling back to an opaque `object_code_missing`
+/// classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtensionRootRejection {
+    signature: &'static str,
+    detail: String,
+}
+
+impl ExtensionRootRejection {
+    fn new(uuid: &str, signature: &'static str, detail: impl fmt::Display) -> Self {
+        Self {
+            signature,
+            detail: format!("extension root {uuid}: {detail}"),
+        }
+    }
+
+    pub(crate) fn signature(&self) -> &'static str {
+        self.signature
+    }
+}
+
+impl fmt::Display for ExtensionRootRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// `Configuration.xml` of an extension.
+///
+/// Returns `Ok(None)` when `text` is not an extension root record,
+/// `Ok(Some(xml))` when every printed member is recognized, and
+/// `Err(ExtensionRootRejection)` with an explicit diagnostic reason when an
+/// extension root record cannot be exported.
 pub(crate) fn extension_root_xml(
     context: &ExtensionContext,
     text: &str,
     uuid: &str,
     object_refs: &BTreeMap<String, String>,
     source_version: InfobaseConfigSourceVersion,
-) -> Option<String> {
-    let parts = refs::extension_root_parts(text, uuid, object_refs)?;
-    let adopted = context.adopted(&parts.header_uuid)?;
+) -> Result<Option<String>, ExtensionRootRejection> {
+    let Some(parts) = refs::extension_root_parts(text, uuid, object_refs) else {
+        if refs::parse_configuration_header_uuid(text)
+            .is_some_and(|header_uuid| context.is_root_header(&header_uuid))
+        {
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_envelope_parse_failed",
+                "failed to parse configuration root envelope or layout",
+            ));
+        }
+        return Ok(None);
+    };
+    let adopted = context.adopted(&parts.header_uuid).ok_or_else(|| {
+        ExtensionRootRejection::new(
+            uuid,
+            "extension_root_missing_adopted_header",
+            format!("missing adopted header for {}", parts.header_uuid),
+        )
+    })?;
     let fields = &parts.fields;
-    let field = |index: usize| fields.get(index).map(String::as_str);
+    let field = |index: usize, label: &str| -> Result<&str, ExtensionRootRejection> {
+        fields.get(index).map(String::as_str).ok_or_else(|| {
+            ExtensionRootRejection::new(
+                uuid,
+                "extension_root_missing_tuple_field",
+                format!(
+                    "missing tuple field[{index}] ({label}); tuple has {} fields",
+                    fields.len()
+                ),
+            )
+        })
+    };
 
     // What the header lists.
     let mut adopted_names = Vec::<&'static str>::new();
@@ -92,14 +153,26 @@ pub(crate) fn extension_root_xml(
             Meaning::Group("RootExtAssets") => {
                 // Each of the three is a changed block (state 3).
                 if *state != STATE_EXTENDED {
-                    return None;
+                    return Err(ExtensionRootRejection::new(
+                        uuid,
+                        "extension_root_invalid_asset_group_state",
+                        format!(
+                            "RootExtAssets property {guid} has state {state}, expected {STATE_EXTENDED}"
+                        ),
+                    ));
                 }
                 asset_members += 1;
             }
             Meaning::Group(_)
             | Meaning::Multi(_)
             | Meaning::PropertyWithState(_)
-            | Meaning::ExtendedObject => return None,
+            | Meaning::ExtendedObject => {
+                return Err(ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_unsupported_property_meaning",
+                    format!("unsupported root property meaning {meaning:?} for {guid}"),
+                ));
+            }
         }
     }
     // Whatever the order of the header list, the platform writes the states of
@@ -114,33 +187,72 @@ pub(crate) fn extension_root_xml(
             ("Logo", "Extended"),
             ("Splash", "Extended"),
         ]),
-        _ => return None,
+        other => {
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_incomplete_asset_group",
+                format!("incomplete RootExtAssets group ({other} of 3 members)"),
+            ));
+        }
     }
 
     let controlled = |name: &str| adopted_names.contains(&name);
     let mut insert = String::new();
-    let purpose = match field(44)? {
+    let purpose_raw = field(44, "ConfigurationExtensionPurpose")?;
+    let purpose = match purpose_raw {
         "0" => "Patch",
         "1" => "Customization",
         "2" => "AddOn",
-        _ => return None,
+        other => {
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_invalid_purpose",
+                format!("unsupported ConfigurationExtensionPurpose value `{other}` in field[44]"),
+            ));
+        }
     };
     push_optional_simple_property_xml(&mut insert, "ConfigurationExtensionPurpose", Some(purpose));
-    let keep_mapping = match field(49)? {
+    let keep_mapping_raw = field(49, "KeepMappingToExtendedConfigurationObjectsByIDs")?;
+    let keep_mapping = match keep_mapping_raw {
         "0" => "false",
         "1" => "true",
-        _ => return None,
+        other => {
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_invalid_keep_mapping",
+                format!(
+                    "unsupported KeepMappingToExtendedConfigurationObjectsByIDs value `{other}` in field[49]"
+                ),
+            ));
+        }
     };
     push_optional_simple_property_xml(
         &mut insert,
         "KeepMappingToExtendedConfigurationObjectsByIDs",
         Some(keep_mapping),
     );
-    let name_prefix = parse_1c_quoted_string(field(42)?)?;
+    let name_prefix_raw = field(42, "NamePrefix")?;
+    let name_prefix = parse_1c_quoted_string(name_prefix_raw).ok_or_else(|| {
+        ExtensionRootRejection::new(
+            uuid,
+            "extension_root_invalid_name_prefix",
+            format!("invalid quoted NamePrefix value `{name_prefix_raw}` in field[42]"),
+        )
+    })?;
     push_optional_simple_property_xml(&mut insert, "NamePrefix", Some(&name_prefix));
-    let compatibility = refs::configuration_compatibility_mode_xml_for(field(43)?, source_version)?;
+    let compat_raw = field(43, "ConfigurationExtensionCompatibilityMode")?;
+    let compatibility = refs::configuration_compatibility_mode_xml_for(compat_raw, source_version)
+        .ok_or_else(|| {
+            ExtensionRootRejection::new(
+                uuid,
+                "extension_root_unsupported_compatibility_mode",
+                format!(
+                    "unsupported ConfigurationExtensionCompatibilityMode `{compat_raw}` in field[43]"
+                ),
+            )
+        })?;
     let tuple_8_5_1 = source_version == InfobaseConfigSourceVersion::V2_21 && fields.len() == 77;
-    if let Ok(packed_version) = field(43)?.parse::<u32>() {
+    if let Ok(packed_version) = compat_raw.parse::<u32>() {
         context.note_compatibility(packed_version);
     }
     push_optional_simple_property_xml(
@@ -149,25 +261,54 @@ pub(crate) fn extension_root_xml(
         Some(&compatibility),
     );
     if controlled("DefaultRunMode") {
-        let default_run_mode = match field(21)? {
+        let run_mode_raw = field(21, "DefaultRunMode")?;
+        let default_run_mode = match run_mode_raw {
             "0" => "OrdinaryApplication",
             "1" => "ManagedApplication",
             "2" => "Auto",
-            _ => return None,
+            other => {
+                return Err(ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_invalid_default_run_mode",
+                    format!("unsupported DefaultRunMode value `{other}` in field[21]"),
+                ));
+            }
         };
         push_optional_simple_property_xml(&mut insert, "DefaultRunMode", Some(default_run_mode));
     }
     if controlled("UsePurposes") {
-        insert.push_str(&use_purposes_xml(field(33)?)?);
+        let raw = field(33, "UsePurposes")?;
+        let rendered = use_purposes_xml(raw).ok_or_else(|| {
+            ExtensionRootRejection::new(
+                uuid,
+                "extension_root_invalid_use_purposes",
+                format!("invalid UsePurposes value `{raw}` in field[33]"),
+            )
+        })?;
+        insert.push_str(&rendered);
     }
-    let script_variant = match field(3)? {
+    let script_variant_raw = field(3, "ScriptVariant")?;
+    let script_variant = match script_variant_raw {
         "0" => "English",
         "1" => "Russian",
-        _ => return None,
+        other => {
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_invalid_script_variant",
+                format!("unsupported ScriptVariant value `{other}` in field[3]"),
+            ));
+        }
     };
     push_optional_simple_property_xml(&mut insert, "ScriptVariant", Some(script_variant));
     if controlled("DefaultRoles") {
-        let roles = default_roles(field(39)?, object_refs)?;
+        let raw = field(39, "DefaultRoles")?;
+        let roles = default_roles(raw, object_refs).ok_or_else(|| {
+            ExtensionRootRejection::new(
+                uuid,
+                "extension_root_unresolved_default_roles",
+                format!("failed to resolve DefaultRoles value `{raw}` in field[39]"),
+            )
+        })?;
         if roles.is_empty() {
             insert.push_str("\t\t\t<DefaultRoles/>\r\n");
         } else {
@@ -180,19 +321,30 @@ pub(crate) fn extension_root_xml(
             insert.push_str("\t\t\t</DefaultRoles>\r\n");
         }
     }
-    push_optional_simple_property_xml(
-        &mut insert,
-        "Vendor",
-        Some(&parse_1c_quoted_string(field(14)?)?),
-    );
-    push_optional_simple_property_xml(
-        &mut insert,
-        "Version",
-        Some(&parse_1c_quoted_string(field(15)?)?),
-    );
+    let vendor_raw = field(14, "Vendor")?;
+    let vendor = parse_1c_quoted_string(vendor_raw).ok_or_else(|| {
+        ExtensionRootRejection::new(
+            uuid,
+            "extension_root_invalid_vendor",
+            format!("invalid quoted Vendor value `{vendor_raw}` in field[14]"),
+        )
+    })?;
+    push_optional_simple_property_xml(&mut insert, "Vendor", Some(&vendor));
+    let version_raw = field(15, "Version")?;
+    let version_text = parse_1c_quoted_string(version_raw).ok_or_else(|| {
+        ExtensionRootRejection::new(
+            uuid,
+            "extension_root_invalid_version",
+            format!("invalid quoted Version value `{version_raw}` in field[15]"),
+        )
+    })?;
+    push_optional_simple_property_xml(&mut insert, "Version", Some(&version_text));
     if source_version == InfobaseConfigSourceVersion::V2_21 {
         let (caption, short_caption) = if tuple_8_5_1 {
-            (parse_1c_synonyms(field(64)?), parse_1c_synonyms(field(65)?))
+            (
+                parse_1c_synonyms(field(64, "Caption")?),
+                parse_1c_synonyms(field(65, "ShortCaption")?),
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -216,24 +368,48 @@ pub(crate) fn extension_root_xml(
         if !controlled(name) {
             continue;
         }
-        let id = field(index)?;
+        let id = field(index, name)?;
         let reference = if id == super::NIL_UUID {
             ""
         } else {
             let base = context.base_indexes();
             object_refs
                 .get(id)
-                .or_else(|| base.and_then(|index| index.object_refs.get(id)))?
+                .or_else(|| base.and_then(|index| index.object_refs.get(id)))
+                .ok_or_else(|| {
+                    ExtensionRootRejection::new(
+                        uuid,
+                        "extension_root_unresolved_default_reference",
+                        format!("unresolved {name} reference {id} in field[{index}]"),
+                    )
+                })?
         };
         if !reference.is_empty() && !reference.starts_with(expected) {
-            return None;
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_mismatched_default_reference",
+                format!(
+                    "{name} reference `{reference}` does not match expected prefix `{expected}`"
+                ),
+            ));
         }
         push_optional_simple_property_xml(&mut insert, name, Some(reference));
     }
     if controlled("DefaultLanguage") {
-        let language = object_refs.get(field(10)?)?;
+        let language_id = field(10, "DefaultLanguage")?;
+        let language = object_refs.get(language_id).ok_or_else(|| {
+            ExtensionRootRejection::new(
+                uuid,
+                "extension_root_unresolved_default_language",
+                format!("unresolved DefaultLanguage reference {language_id} in field[10]"),
+            )
+        })?;
         if !language.starts_with("Language.") {
-            return None;
+            return Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_invalid_default_language",
+                format!("DefaultLanguage reference `{language}` is not a Language object"),
+            ));
         }
         push_optional_simple_property_xml(&mut insert, "DefaultLanguage", Some(language));
     }
@@ -246,19 +422,22 @@ pub(crate) fn extension_root_xml(
         ("VendorInformationAddress", 7),
         ("ConfigurationInformationAddress", 8),
     ] {
-        push_localized_property(
-            &mut insert,
-            "\t\t\t",
-            name,
-            &parse_1c_synonyms(field(index)?),
-        );
+        let raw = field(index, name)?;
+        push_localized_property(&mut insert, "\t\t\t", name, &parse_1c_synonyms(raw));
     }
     if controlled("ModalityUseMode") {
-        let modality = match field(36)? {
+        let modality_raw = field(36, "ModalityUseMode")?;
+        let modality = match modality_raw {
             "0" => "Use",
             "1" => "UseWithWarnings",
             "2" => "DontUse",
-            _ => return None,
+            other => {
+                return Err(ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_invalid_modality_use_mode",
+                    format!("unsupported ModalityUseMode value `{other}` in field[36]"),
+                ));
+            }
         };
         push_optional_simple_property_xml(&mut insert, "ModalityUseMode", Some(modality));
     }
@@ -269,15 +448,37 @@ pub(crate) fn extension_root_xml(
             // Native V76 stores a pair: (3,3) Taxi, (3,6) 8.5+Taxi,
             // (2,2) Taxi+8.2. Use the same evidenced authority as CF roots.
             refs::configuration_v76_interface_mode(text, uuid)
-                .ok()??
+                .map_err(|error| {
+                    ExtensionRootRejection::new(
+                        uuid,
+                        "extension_root_unsupported_interface_mode",
+                        format!("failed to read v76 InterfaceCompatibilityMode: {error:#}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    ExtensionRootRejection::new(
+                        uuid,
+                        "extension_root_unsupported_interface_mode",
+                        "missing v76 InterfaceCompatibilityMode coordinates",
+                    )
+                })?
                 .xml_name()
         } else {
-            match field(38)? {
+            let iface_raw = field(38, "InterfaceCompatibilityMode")?;
+            match iface_raw {
                 "0" => "Version8_2",
                 "1" => "Version8_2EnableTaxi",
                 "2" => "TaxiEnableVersion8_2",
                 "3" => "Taxi",
-                _ => return None,
+                other => {
+                    return Err(ExtensionRootRejection::new(
+                        uuid,
+                        "extension_root_unsupported_interface_mode",
+                        format!(
+                            "unsupported InterfaceCompatibilityMode value `{other}` in field[38]"
+                        ),
+                    ));
+                }
             }
         };
         push_optional_simple_property_xml(
@@ -288,22 +489,69 @@ pub(crate) fn extension_root_xml(
     }
     if controlled("CompatibilityMode") {
         // The configuration's own compatibility mode, member 26.
-        let own = refs::configuration_compatibility_mode_xml_for(field(26)?, source_version)?;
+        let own_raw = field(26, "CompatibilityMode")?;
+        let own = refs::configuration_compatibility_mode_xml_for(own_raw, source_version)
+            .ok_or_else(|| {
+                ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_unsupported_own_compatibility_mode",
+                    format!("unsupported CompatibilityMode `{own_raw}` in field[26]"),
+                )
+            })?;
         push_optional_simple_property_xml(&mut insert, "CompatibilityMode", Some(&own));
     }
 
-    let mut xml = format_full_metadata_source_xml("Configuration", &parts.header, source_version);
+    let child_objects = parts.child_objects.as_deref().ok_or_else(|| {
+        ExtensionRootRejection::new(
+            uuid,
+            "extension_root_unresolved_child_objects",
+            "failed to resolve one or more ChildObjects references in Configuration root",
+        )
+    })?;
+    let xml = assemble_extension_root_xml(
+        &parts.header,
+        &parts.contained_objects,
+        child_objects,
+        &insert,
+        &states,
+        source_version,
+    )
+    .ok_or_else(|| {
+        ExtensionRootRejection::new(
+            uuid,
+            "extension_root_xml_assembly_failed",
+            "failed to assemble Configuration.xml from root sections",
+        )
+    })?;
+    if !unknown.is_empty() {
+        context.note_diagnostic(uuid, format!(
+            "extension root {uuid}: controlled properties {} are not known; only known root properties retained",
+            unknown.join(", ")
+        ));
+    }
+    Ok(Some(xml))
+}
+
+fn assemble_extension_root_xml(
+    header: &crate::mssql_dump::MetadataHeader,
+    contained_objects: &[crate::mssql_dump::ConfigurationContainedObject],
+    child_objects: &[crate::mssql_dump::ConfigurationRootChildObject],
+    insert: &str,
+    states: &[(&'static str, &'static str)],
+    source_version: InfobaseConfigSourceVersion,
+) -> Option<String> {
+    let mut xml = format_full_metadata_source_xml("Configuration", header, source_version);
     // ObjectBelonging opens the properties.
     let properties_open = xml.find("\t\t<Properties>\r\n")? + "\t\t<Properties>\r\n".len();
     xml.insert_str(
         properties_open,
         "\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n",
     );
-    insert_metadata_properties_xml(&mut xml, &insert);
-    insert_configuration_internal_info_xml(&mut xml, &parts.contained_objects).ok()?;
+    insert_metadata_properties_xml(&mut xml, insert);
+    insert_configuration_internal_info_xml(&mut xml, contained_objects).ok()?;
     if !states.is_empty() {
         let mut property_states = String::new();
-        for (name, state) in &states {
+        for (name, state) in states {
             property_states.push_str(&format!(
                 "\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>{name}</xr:Property>\r\n\t\t\t\t<xr:State>{state}</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n"
             ));
@@ -311,13 +559,7 @@ pub(crate) fn extension_root_xml(
         let close = xml.find("\t\t</InternalInfo>\r\n")?;
         xml.insert_str(close, &property_states);
     }
-    insert_configuration_root_child_objects_xml(&mut xml, parts.child_objects.as_deref()?);
-    if !unknown.is_empty() {
-        context.note_diagnostic(uuid, format!(
-            "extension root {uuid}: controlled properties {} are not known; only known root properties retained",
-            unknown.join(", ")
-        ));
-    }
+    insert_configuration_root_child_objects_xml(&mut xml, child_objects);
     Some(xml)
 }
 
@@ -461,5 +703,42 @@ mod tests {
         assert!(use_purposes_xml(foreign).is_none());
         let unknown = format!("{{1,{{\"#\",{CLASS},3}}}}");
         assert!(use_purposes_xml(&unknown).is_none());
+    }
+
+    #[test]
+    fn extension_root_returns_ok_none_for_non_root_and_explicit_rejection_for_invalid_root() {
+        let context = ExtensionContext::new(Vec::new());
+        let non_root = extension_root_xml(
+            &context,
+            "{1,{2,0}}",
+            "11111111-1111-4111-8111-111111111111",
+            &BTreeMap::new(),
+            InfobaseConfigSourceVersion::V2_20,
+        )
+        .unwrap();
+        assert!(non_root.is_none());
+
+        // A valid root header whose envelope cannot be parsed must surface an
+        // explicit rejection instead of silently returning None.
+        let header_uuid = "22222222-2222-4222-8222-222222222222";
+        let root_ctx = ExtensionContext::new(Vec::new()).with_root_header(Some(header_uuid.into()));
+        let malformed_root = format!(
+            "{{2,1,9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,0,{header_uuid}}},\"Broken\"}}"
+        );
+        if refs::parse_configuration_header_uuid(&malformed_root).is_some() {
+            let err = extension_root_xml(
+                &root_ctx,
+                &malformed_root,
+                "11111111-1111-4111-8111-111111111111",
+                &BTreeMap::new(),
+                InfobaseConfigSourceVersion::V2_20,
+            )
+            .unwrap_err();
+            assert_eq!(err.signature(), "extension_root_envelope_parse_failed");
+            assert!(
+                err.to_string()
+                    .contains("extension root 11111111-1111-4111-8111-111111111111")
+            );
+        }
     }
 }

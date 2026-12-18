@@ -74,6 +74,13 @@ pub use ibcmd_format_schema::form::{
 /// public deep-binding native records store this member after Settings/Selection.
 pub const FORM_SETTINGS_SELECTION_USE_MEMBER: (&str, &str) = ("Use", "10000");
 
+/// Remaining DataParameters / OutputParameters (Appearance) members verified on
+/// native 8.3.27.2214 alongside `Use` (10000), `Parameter` (10001),
+/// `ValuePicture` (10002), and `Value` (10003).
+pub const FORM_SETTINGS_APPEARANCE_DATE_MEMBER: (&str, &str) = ("Date", "10004");
+pub const FORM_SETTINGS_APPEARANCE_START_DATE_MEMBER: (&str, &str) = ("StartDate", "10005");
+pub const FORM_SETTINGS_APPEARANCE_END_DATE_MEMBER: (&str, &str) = ("EndDate", "10006");
+
 /// Whether an object-reference path names a metadata tabular section.
 pub fn is_tabular_section_object_ref(reference: &str) -> bool {
     reference.contains(".TabularSection.")

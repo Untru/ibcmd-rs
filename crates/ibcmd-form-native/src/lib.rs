@@ -5520,6 +5520,9 @@ const DATA_PATH_DCS_APPEARANCE: &[(&str, &str)] = &[
     ("Parameter", "10001"),
     ("ValuePicture", "10002"),
     ("Value", "10003"),
+    ("Date", "10004"),
+    ("StartDate", "10005"),
+    ("EndDate", "10006"),
 ];
 const DATA_PATH_DCS_FILTER_AVAILABLE_FIELDS: &[(&str, &str)] =
     &[("FieldPicture", "10000"), ("Title", "10001")];
@@ -5653,6 +5656,11 @@ const DATA_PATH_STANDARD_ATTRIBUTES: &[(&str, &str, &str)] = &[
     ("InformationRegister", "Period", "-2"),
     ("InformationRegister", "Recorder", "-3"),
     ("InformationRegister", "LineNumber", "-4"),
+    (
+        "InformationRegister",
+        ACCOUNTING_RECORD_SET_FILTER,
+        "-60001",
+    ),
     ("Task", "Number", "-2"),
     ("Task", "Date", "-3"),
     ("Task", "BusinessProcess", "-7"),
