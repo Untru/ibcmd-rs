@@ -684,24 +684,68 @@ pub fn owned_record_revision(details_tag: &str, arity: usize) -> Option<&'static
         .find(|spec| spec.revision_tag == details_tag && spec.arity == arity)
 }
 
-pub const CATALOG_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::CatalogCommand,
-    base_profile: ProfileId::V8_3_27,
-    revision: OWNED_RECORD_REVISIONS[0],
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+const fn owned_command_subclass(class: MdClass) -> ClassSchema {
+    ClassSchema {
+        class,
+        parents: &[MdClass::BasicCommand],
+        is_abstract: false,
+        header: None,
+        fields: &[],
+        transient: &[],
+        produced_types: &[],
+        inline_children: &[],
+        xml_order: None,
+        edt_order: None,
+    }
+}
 
-pub const DOCUMENT_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::DocumentCommand,
-    base_profile: ProfileId::V8_3_27,
-    revision: OWNED_RECORD_REVISIONS[0],
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+pub const EXCHANGE_PLAN_COMMAND: ClassSchema = owned_command_subclass(MdClass::ExchangePlanCommand);
+pub const CHART_OF_CHARACTERISTIC_TYPES_COMMAND: ClassSchema =
+    owned_command_subclass(MdClass::ChartOfCharacteristicTypesCommand);
+pub const CHART_OF_ACCOUNTS_COMMAND: ClassSchema =
+    owned_command_subclass(MdClass::ChartOfAccountsCommand);
+pub const CHART_OF_CALCULATION_TYPES_COMMAND: ClassSchema =
+    owned_command_subclass(MdClass::ChartOfCalculationTypesCommand);
+pub const BUSINESS_PROCESS_COMMAND: ClassSchema =
+    owned_command_subclass(MdClass::BusinessProcessCommand);
+pub const TASK_COMMAND: ClassSchema = owned_command_subclass(MdClass::TaskCommand);
+pub const ENUM_COMMAND: ClassSchema = owned_command_subclass(MdClass::EnumCommand);
+pub const DOCUMENT_JOURNAL_COMMAND: ClassSchema =
+    owned_command_subclass(MdClass::DocumentJournalCommand);
+pub const REPORT_COMMAND: ClassSchema = owned_command_subclass(MdClass::ReportCommand);
+pub const DATA_PROCESSOR_COMMAND: ClassSchema =
+    owned_command_subclass(MdClass::DataProcessorCommand);
+
+const fn owned_command_base(kind: ObjectKind) -> BaseObjectSchema {
+    BaseObjectSchema {
+        kind,
+        base_profile: ProfileId::V8_3_27,
+        revision: OWNED_RECORD_REVISIONS[0],
+        fields: &[],
+        child_collection_class: None,
+        child_xml_tag: None,
+        child_edt_tag: None,
+    }
+}
+
+pub const CATALOG_COMMAND_BASE: BaseObjectSchema = owned_command_base(ObjectKind::CatalogCommand);
+pub const DOCUMENT_COMMAND_BASE: BaseObjectSchema = owned_command_base(ObjectKind::DocumentCommand);
+pub const EXCHANGE_PLAN_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ExchangePlanCommand);
+pub const CHART_OF_CHARACTERISTIC_TYPES_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ChartOfCharacteristicTypesCommand);
+pub const CHART_OF_ACCOUNTS_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ChartOfAccountsCommand);
+pub const CHART_OF_CALCULATION_TYPES_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ChartOfCalculationTypesCommand);
+pub const BUSINESS_PROCESS_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::BusinessProcessCommand);
+pub const TASK_COMMAND_BASE: BaseObjectSchema = owned_command_base(ObjectKind::TaskCommand);
+pub const ENUM_COMMAND_BASE: BaseObjectSchema = owned_command_base(ObjectKind::EnumCommand);
+pub const DOCUMENT_JOURNAL_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::DocumentJournalCommand);
+pub const REPORT_COMMAND_BASE: BaseObjectSchema = owned_command_base(ObjectKind::ReportCommand);
+pub const DATA_PROCESSOR_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::DataProcessorCommand);
 
 pub const DELTAS: &[ProfileDelta] = &[];

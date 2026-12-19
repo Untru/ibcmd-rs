@@ -21,7 +21,11 @@ pub mod basic_tabular_section;
 pub mod basic_template;
 pub mod bot;
 pub mod builtin_types;
+pub mod business_process;
 pub mod catalog;
+pub mod chart_of_accounts;
+pub mod chart_of_calculation_types;
+pub mod chart_of_characteristic_types;
 pub mod command_group;
 pub mod command_interface;
 pub mod commands;
@@ -29,8 +33,12 @@ pub mod common_command;
 pub mod common_module;
 pub mod configuration;
 pub mod configuration_root;
+pub mod data_processor;
 pub mod document;
+pub mod document_journal;
 pub mod edt;
+pub mod enum_object;
+pub mod exchange_plan;
 pub mod extension_properties;
 pub mod form;
 pub mod form_commands;
@@ -46,10 +54,12 @@ pub mod mxl;
 pub mod picture;
 pub mod pictures;
 pub mod profiles;
+pub mod report;
 pub mod role;
 pub mod role_rights;
 pub mod standard_attribute_bag;
 pub mod subsystem;
+pub mod task;
 pub mod web_service;
 pub mod websocket_client;
 pub mod ws_reference;
@@ -179,6 +189,61 @@ pub enum ObjectKind {
     FormField,
     FormCheckBoxField,
     FormPictureField,
+    ExchangePlan,
+    ExchangePlanAttribute,
+    ExchangePlanTabularSection,
+    ExchangePlanCommand,
+    ExchangePlanForm,
+    ChartOfCharacteristicTypes,
+    ChartOfCharacteristicTypesAttribute,
+    ChartOfCharacteristicTypesTabularSection,
+    ChartOfCharacteristicTypesCommand,
+    ChartOfCharacteristicTypesForm,
+    ChartOfAccounts,
+    ChartOfAccountsAttribute,
+    ChartOfAccountsTabularSection,
+    AccountingFlag,
+    ExtDimensionAccountingFlag,
+    ChartOfAccountsCommand,
+    ChartOfAccountsForm,
+    ChartOfCalculationTypes,
+    ChartOfCalculationTypesAttribute,
+    ChartOfCalculationTypesTabularSection,
+    ChartOfCalculationTypesCommand,
+    ChartOfCalculationTypesForm,
+    BusinessProcess,
+    BusinessProcessAttribute,
+    BusinessProcessTabularSection,
+    BusinessProcessCommand,
+    BusinessProcessForm,
+    Task,
+    TaskAttribute,
+    TaskTabularSection,
+    AddressingAttribute,
+    TaskCommand,
+    TaskForm,
+    Enum,
+    EnumValue,
+    EnumCommand,
+    EnumForm,
+    DocumentJournal,
+    DocumentJournalColumn,
+    DocumentJournalCommand,
+    DocumentJournalForm,
+    Report,
+    ReportAttribute,
+    ReportTabularSection,
+    ReportTabularSectionAttribute,
+    ReportCommand,
+    ReportForm,
+    ExternalReport,
+    DataProcessor,
+    DataProcessorAttribute,
+    DataProcessorTabularSection,
+    DataProcessorTabularSectionAttribute,
+    DataProcessorCommand,
+    DataProcessorForm,
+    ExternalDataProcessor,
 }
 
 impl ObjectKind {
@@ -225,6 +290,61 @@ impl ObjectKind {
         ObjectKind::FormField,
         ObjectKind::FormCheckBoxField,
         ObjectKind::FormPictureField,
+        ObjectKind::ExchangePlan,
+        ObjectKind::ExchangePlanAttribute,
+        ObjectKind::ExchangePlanTabularSection,
+        ObjectKind::ExchangePlanCommand,
+        ObjectKind::ExchangePlanForm,
+        ObjectKind::ChartOfCharacteristicTypes,
+        ObjectKind::ChartOfCharacteristicTypesAttribute,
+        ObjectKind::ChartOfCharacteristicTypesTabularSection,
+        ObjectKind::ChartOfCharacteristicTypesCommand,
+        ObjectKind::ChartOfCharacteristicTypesForm,
+        ObjectKind::ChartOfAccounts,
+        ObjectKind::ChartOfAccountsAttribute,
+        ObjectKind::ChartOfAccountsTabularSection,
+        ObjectKind::AccountingFlag,
+        ObjectKind::ExtDimensionAccountingFlag,
+        ObjectKind::ChartOfAccountsCommand,
+        ObjectKind::ChartOfAccountsForm,
+        ObjectKind::ChartOfCalculationTypes,
+        ObjectKind::ChartOfCalculationTypesAttribute,
+        ObjectKind::ChartOfCalculationTypesTabularSection,
+        ObjectKind::ChartOfCalculationTypesCommand,
+        ObjectKind::ChartOfCalculationTypesForm,
+        ObjectKind::BusinessProcess,
+        ObjectKind::BusinessProcessAttribute,
+        ObjectKind::BusinessProcessTabularSection,
+        ObjectKind::BusinessProcessCommand,
+        ObjectKind::BusinessProcessForm,
+        ObjectKind::Task,
+        ObjectKind::TaskAttribute,
+        ObjectKind::TaskTabularSection,
+        ObjectKind::AddressingAttribute,
+        ObjectKind::TaskCommand,
+        ObjectKind::TaskForm,
+        ObjectKind::Enum,
+        ObjectKind::EnumValue,
+        ObjectKind::EnumCommand,
+        ObjectKind::EnumForm,
+        ObjectKind::DocumentJournal,
+        ObjectKind::DocumentJournalColumn,
+        ObjectKind::DocumentJournalCommand,
+        ObjectKind::DocumentJournalForm,
+        ObjectKind::Report,
+        ObjectKind::ReportAttribute,
+        ObjectKind::ReportTabularSection,
+        ObjectKind::ReportTabularSectionAttribute,
+        ObjectKind::ReportCommand,
+        ObjectKind::ReportForm,
+        ObjectKind::ExternalReport,
+        ObjectKind::DataProcessor,
+        ObjectKind::DataProcessorAttribute,
+        ObjectKind::DataProcessorTabularSection,
+        ObjectKind::DataProcessorTabularSectionAttribute,
+        ObjectKind::DataProcessorCommand,
+        ObjectKind::DataProcessorForm,
+        ObjectKind::ExternalDataProcessor,
     ];
 
     /// Canonical Designer XML element name.
@@ -251,13 +371,72 @@ impl ObjectKind {
             Self::Bot => "Bot",
             Self::WebSocketClient => "WebSocketClient",
             Self::Catalog => "Catalog",
-            Self::CatalogAttribute | Self::DocumentAttribute | Self::TabularSectionAttribute => {
-                "Attribute"
-            }
-            Self::CatalogTabularSection | Self::DocumentTabularSection => "TabularSection",
-            Self::CatalogCommand | Self::DocumentCommand => "Command",
-            Self::CatalogForm | Self::DocumentForm | Self::Form => "Form",
             Self::Document => "Document",
+            Self::ExchangePlan => "ExchangePlan",
+            Self::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+            Self::ChartOfAccounts => "ChartOfAccounts",
+            Self::ChartOfCalculationTypes => "ChartOfCalculationTypes",
+            Self::BusinessProcess => "BusinessProcess",
+            Self::Task => "Task",
+            Self::Enum => "Enum",
+            Self::EnumValue => "EnumValue",
+            Self::DocumentJournal => "DocumentJournal",
+            Self::DocumentJournalColumn => "Column",
+            Self::Report => "Report",
+            Self::ExternalReport => "ExternalReport",
+            Self::DataProcessor => "DataProcessor",
+            Self::ExternalDataProcessor => "ExternalDataProcessor",
+            Self::AccountingFlag => "AccountingFlag",
+            Self::ExtDimensionAccountingFlag => "ExtDimensionAccountingFlag",
+            Self::AddressingAttribute => "AddressingAttribute",
+            Self::CatalogAttribute
+            | Self::DocumentAttribute
+            | Self::TabularSectionAttribute
+            | Self::ExchangePlanAttribute
+            | Self::ChartOfCharacteristicTypesAttribute
+            | Self::ChartOfAccountsAttribute
+            | Self::ChartOfCalculationTypesAttribute
+            | Self::BusinessProcessAttribute
+            | Self::TaskAttribute
+            | Self::ReportAttribute
+            | Self::ReportTabularSectionAttribute
+            | Self::DataProcessorAttribute
+            | Self::DataProcessorTabularSectionAttribute => "Attribute",
+            Self::CatalogTabularSection
+            | Self::DocumentTabularSection
+            | Self::ExchangePlanTabularSection
+            | Self::ChartOfCharacteristicTypesTabularSection
+            | Self::ChartOfAccountsTabularSection
+            | Self::ChartOfCalculationTypesTabularSection
+            | Self::BusinessProcessTabularSection
+            | Self::TaskTabularSection
+            | Self::ReportTabularSection
+            | Self::DataProcessorTabularSection => "TabularSection",
+            Self::CatalogCommand
+            | Self::DocumentCommand
+            | Self::ExchangePlanCommand
+            | Self::ChartOfCharacteristicTypesCommand
+            | Self::ChartOfAccountsCommand
+            | Self::ChartOfCalculationTypesCommand
+            | Self::BusinessProcessCommand
+            | Self::TaskCommand
+            | Self::EnumCommand
+            | Self::DocumentJournalCommand
+            | Self::ReportCommand
+            | Self::DataProcessorCommand => "Command",
+            Self::CatalogForm
+            | Self::DocumentForm
+            | Self::ExchangePlanForm
+            | Self::ChartOfCharacteristicTypesForm
+            | Self::ChartOfAccountsForm
+            | Self::ChartOfCalculationTypesForm
+            | Self::BusinessProcessForm
+            | Self::TaskForm
+            | Self::EnumForm
+            | Self::DocumentJournalForm
+            | Self::ReportForm
+            | Self::DataProcessorForm
+            | Self::Form => "Form",
             Self::Template => "Template",
             Self::FormTable => "Table",
             Self::FormInputField => "InputField",
@@ -296,26 +475,19 @@ impl ObjectKind {
             Self::WebSocketClient => Some("mdclass:WebSocketClient"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Document => Some("mdclass:Document"),
-            Self::CatalogAttribute
-            | Self::CatalogTabularSection
-            | Self::CatalogCommand
-            | Self::CatalogForm
-            | Self::DocumentAttribute
-            | Self::DocumentTabularSection
-            | Self::DocumentCommand
-            | Self::DocumentForm
-            | Self::TabularSectionAttribute
-            | Self::Template
-            | Self::Form
-            | Self::FormTable
-            | Self::FormInputField
-            | Self::FormButton
-            | Self::FormPage
-            | Self::FormUsualGroup
-            | Self::FormPictureDecoration
-            | Self::FormField
-            | Self::FormCheckBoxField
-            | Self::FormPictureField => None,
+            Self::ExchangePlan => Some("mdclass:ExchangePlan"),
+            Self::ChartOfCharacteristicTypes => Some("mdclass:ChartOfCharacteristicTypes"),
+            Self::ChartOfAccounts => Some("mdclass:ChartOfAccounts"),
+            Self::ChartOfCalculationTypes => Some("mdclass:ChartOfCalculationTypes"),
+            Self::BusinessProcess => Some("mdclass:BusinessProcess"),
+            Self::Task => Some("mdclass:Task"),
+            Self::Enum => Some("mdclass:Enum"),
+            Self::DocumentJournal => Some("mdclass:DocumentJournal"),
+            Self::Report => Some("mdclass:Report"),
+            Self::ExternalReport => Some("mdclass:ExternalReport"),
+            Self::DataProcessor => Some("mdclass:DataProcessor"),
+            Self::ExternalDataProcessor => Some("mdclass:ExternalDataProcessor"),
+            _ => None,
         }
     }
 }
@@ -388,11 +560,13 @@ pub enum ValueKind {
     KeyValueStringList,
     FieldRefList,
     StandardAttributes,
+    StandardTabularSections,
     Characteristics,
     TypedValue,
     LinkByType,
     ChoiceParameterLinks,
     ChoiceParameters,
+    EnumValueColor,
     Picture,
     CommandGroup,
     Shortcut,
@@ -568,6 +742,10 @@ pub enum SlotAccounting {
     GeneratedTypeId(&'static str),
     /// Generated type `ValueId` UUID for the named category.
     GeneratedValueId(&'static str),
+    /// Exchange plan `<InternalInfo><xr:ThisNode>` UUID slot.
+    ThisNode,
+    /// Dormant reserved UUID slot that encodes as nil UUID (e.g. `Task` slots 13 & 14).
+    NilUuidDefault,
     /// Decoded by the named [`FieldSpec`].
     Field(FieldId),
     /// Secondary coordinate of a [`BraceSlot::TuplePair`] or split field (primary slot holds `Field(id)`).
@@ -659,55 +837,12 @@ pub struct ResolvedSchema {
     edt_indices: HashMap<&'static str, usize>,
 }
 
-const OBJECT_KIND_COUNT: usize = 42;
+const OBJECT_KIND_COUNT: usize = ObjectKind::ALL.len();
 const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
 fn kind_index(kind: ObjectKind) -> usize {
-    match kind {
-        ObjectKind::Configuration => 0,
-        ObjectKind::Language => 1,
-        ObjectKind::Role => 2,
-        ObjectKind::Style => 3,
-        ObjectKind::CommonModule => 4,
-        ObjectKind::CommonCommand => 5,
-        ObjectKind::CommandGroup => 6,
-        ObjectKind::Subsystem => 7,
-        ObjectKind::XDTOPackage => 8,
-        ObjectKind::WebService => 9,
-        ObjectKind::WebServiceOperation => 10,
-        ObjectKind::WebServiceParameter => 11,
-        ObjectKind::HTTPService => 12,
-        ObjectKind::URLTemplate => 13,
-        ObjectKind::HTTPServiceMethod => 14,
-        ObjectKind::WSReference => 15,
-        ObjectKind::IntegrationService => 16,
-        ObjectKind::IntegrationServiceChannel => 17,
-        ObjectKind::Bot => 18,
-        ObjectKind::WebSocketClient => 19,
-        ObjectKind::Catalog => 20,
-        ObjectKind::CatalogAttribute => 21,
-        ObjectKind::CatalogTabularSection => 22,
-        ObjectKind::CatalogCommand => 23,
-        ObjectKind::CatalogForm => 24,
-        ObjectKind::Document => 25,
-        ObjectKind::DocumentAttribute => 26,
-        ObjectKind::DocumentTabularSection => 27,
-        ObjectKind::DocumentCommand => 28,
-        ObjectKind::DocumentForm => 29,
-        ObjectKind::TabularSectionAttribute => 30,
-        ObjectKind::Template => 31,
-        ObjectKind::Form => 32,
-        ObjectKind::FormTable => 33,
-        ObjectKind::FormInputField => 34,
-        ObjectKind::FormButton => 35,
-        ObjectKind::FormPage => 36,
-        ObjectKind::FormUsualGroup => 37,
-        ObjectKind::FormPictureDecoration => 38,
-        ObjectKind::FormField => 39,
-        ObjectKind::FormCheckBoxField => 40,
-        ObjectKind::FormPictureField => 41,
-    }
+    kind as usize
 }
 
 fn profile_index(profile: ProfileId) -> usize {
@@ -1117,6 +1252,93 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::DocumentTabularSection => Some(md_object::MdClass::DocumentTabularSection),
         ObjectKind::DocumentCommand => Some(md_object::MdClass::DocumentCommand),
         ObjectKind::DocumentForm => Some(md_object::MdClass::DocumentForm),
+        ObjectKind::ExchangePlan => Some(md_object::MdClass::ExchangePlan),
+        ObjectKind::ExchangePlanAttribute => Some(md_object::MdClass::ExchangePlanAttribute),
+        ObjectKind::ExchangePlanTabularSection => {
+            Some(md_object::MdClass::ExchangePlanTabularSection)
+        }
+        ObjectKind::ExchangePlanCommand => Some(md_object::MdClass::ExchangePlanCommand),
+        ObjectKind::ExchangePlanForm => Some(md_object::MdClass::ExchangePlanForm),
+        ObjectKind::ChartOfCharacteristicTypes => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypes)
+        }
+        ObjectKind::ChartOfCharacteristicTypesAttribute => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesAttribute)
+        }
+        ObjectKind::ChartOfCharacteristicTypesTabularSection => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesTabularSection)
+        }
+        ObjectKind::ChartOfCharacteristicTypesCommand => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesCommand)
+        }
+        ObjectKind::ChartOfCharacteristicTypesForm => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesForm)
+        }
+        ObjectKind::ChartOfAccounts => Some(md_object::MdClass::ChartOfAccounts),
+        ObjectKind::ChartOfAccountsAttribute => Some(md_object::MdClass::ChartOfAccountsAttribute),
+        ObjectKind::ChartOfAccountsTabularSection => {
+            Some(md_object::MdClass::ChartOfAccountsTabularSection)
+        }
+        ObjectKind::AccountingFlag => Some(md_object::MdClass::AccountingFlag),
+        ObjectKind::ExtDimensionAccountingFlag => {
+            Some(md_object::MdClass::ExtDimensionAccountingFlag)
+        }
+        ObjectKind::ChartOfAccountsCommand => Some(md_object::MdClass::ChartOfAccountsCommand),
+        ObjectKind::ChartOfAccountsForm => Some(md_object::MdClass::ChartOfAccountsForm),
+        ObjectKind::ChartOfCalculationTypes => Some(md_object::MdClass::ChartOfCalculationTypes),
+        ObjectKind::ChartOfCalculationTypesAttribute => {
+            Some(md_object::MdClass::ChartOfCalculationTypesAttribute)
+        }
+        ObjectKind::ChartOfCalculationTypesTabularSection => {
+            Some(md_object::MdClass::ChartOfCalculationTypesTabularSection)
+        }
+        ObjectKind::ChartOfCalculationTypesCommand => {
+            Some(md_object::MdClass::ChartOfCalculationTypesCommand)
+        }
+        ObjectKind::ChartOfCalculationTypesForm => {
+            Some(md_object::MdClass::ChartOfCalculationTypesForm)
+        }
+        ObjectKind::BusinessProcess => Some(md_object::MdClass::BusinessProcess),
+        ObjectKind::BusinessProcessAttribute => Some(md_object::MdClass::BusinessProcessAttribute),
+        ObjectKind::BusinessProcessTabularSection => {
+            Some(md_object::MdClass::BusinessProcessTabularSection)
+        }
+        ObjectKind::BusinessProcessCommand => Some(md_object::MdClass::BusinessProcessCommand),
+        ObjectKind::BusinessProcessForm => Some(md_object::MdClass::BusinessProcessForm),
+        ObjectKind::Task => Some(md_object::MdClass::Task),
+        ObjectKind::TaskAttribute => Some(md_object::MdClass::TaskAttribute),
+        ObjectKind::TaskTabularSection => Some(md_object::MdClass::TaskTabularSection),
+        ObjectKind::AddressingAttribute => Some(md_object::MdClass::AddressingAttribute),
+        ObjectKind::TaskCommand => Some(md_object::MdClass::TaskCommand),
+        ObjectKind::TaskForm => Some(md_object::MdClass::TaskForm),
+        ObjectKind::Enum => Some(md_object::MdClass::Enum),
+        ObjectKind::EnumValue => Some(md_object::MdClass::EnumValue),
+        ObjectKind::EnumCommand => Some(md_object::MdClass::EnumCommand),
+        ObjectKind::EnumForm => Some(md_object::MdClass::EnumForm),
+        ObjectKind::DocumentJournal => Some(md_object::MdClass::DocumentJournal),
+        ObjectKind::DocumentJournalColumn => Some(md_object::MdClass::DocumentJournalColumn),
+        ObjectKind::DocumentJournalCommand => Some(md_object::MdClass::DocumentJournalCommand),
+        ObjectKind::DocumentJournalForm => Some(md_object::MdClass::DocumentJournalForm),
+        ObjectKind::Report => Some(md_object::MdClass::Report),
+        ObjectKind::ReportAttribute => Some(md_object::MdClass::ReportAttribute),
+        ObjectKind::ReportTabularSection => Some(md_object::MdClass::ReportTabularSection),
+        ObjectKind::ReportTabularSectionAttribute => {
+            Some(md_object::MdClass::ReportTabularSectionAttribute)
+        }
+        ObjectKind::ReportCommand => Some(md_object::MdClass::ReportCommand),
+        ObjectKind::ReportForm => Some(md_object::MdClass::ReportForm),
+        ObjectKind::ExternalReport => Some(md_object::MdClass::ExternalReport),
+        ObjectKind::DataProcessor => Some(md_object::MdClass::DataProcessor),
+        ObjectKind::DataProcessorAttribute => Some(md_object::MdClass::DataProcessorAttribute),
+        ObjectKind::DataProcessorTabularSection => {
+            Some(md_object::MdClass::DataProcessorTabularSection)
+        }
+        ObjectKind::DataProcessorTabularSectionAttribute => {
+            Some(md_object::MdClass::DataProcessorTabularSectionAttribute)
+        }
+        ObjectKind::DataProcessorCommand => Some(md_object::MdClass::DataProcessorCommand),
+        ObjectKind::DataProcessorForm => Some(md_object::MdClass::DataProcessorForm),
+        ObjectKind::ExternalDataProcessor => Some(md_object::MdClass::ExternalDataProcessor),
         ObjectKind::TabularSectionAttribute => Some(md_object::MdClass::TabularSectionAttribute),
         ObjectKind::Template => Some(md_object::MdClass::Template),
         _ => None,
@@ -1183,6 +1405,172 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
             common_command::DELTAS,
         ),
         ObjectKind::DocumentForm => (&basic_form::DOCUMENT_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::ExchangePlan => (&exchange_plan::BASE, exchange_plan::DELTAS),
+        ObjectKind::ExchangePlanAttribute => (
+            &basic_feature::EXCHANGE_PLAN_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ExchangePlanTabularSection => (
+            &basic_tabular_section::EXCHANGE_PLAN_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ExchangePlanCommand => (
+            &common_command::EXCHANGE_PLAN_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExchangePlanForm => (&basic_form::EXCHANGE_PLAN_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::ChartOfCharacteristicTypes => (
+            &chart_of_characteristic_types::BASE,
+            chart_of_characteristic_types::DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesAttribute => (
+            &basic_feature::CHART_OF_CHARACTERISTIC_TYPES_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesTabularSection => (
+            &basic_tabular_section::CHART_OF_CHARACTERISTIC_TYPES_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesCommand => (
+            &common_command::CHART_OF_CHARACTERISTIC_TYPES_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesForm => (
+            &basic_form::CHART_OF_CHARACTERISTIC_TYPES_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ChartOfAccounts => (&chart_of_accounts::BASE, chart_of_accounts::DELTAS),
+        ObjectKind::ChartOfAccountsAttribute => (
+            &basic_feature::CHART_OF_ACCOUNTS_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfAccountsTabularSection => (
+            &basic_tabular_section::CHART_OF_ACCOUNTS_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::AccountingFlag => (
+            &basic_feature::ACCOUNTING_FLAG_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ExtDimensionAccountingFlag => (
+            &basic_feature::EXT_DIMENSION_ACCOUNTING_FLAG_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfAccountsCommand => (
+            &common_command::CHART_OF_ACCOUNTS_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ChartOfAccountsForm => {
+            (&basic_form::CHART_OF_ACCOUNTS_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::ChartOfCalculationTypes => (
+            &chart_of_calculation_types::BASE,
+            chart_of_calculation_types::DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesAttribute => (
+            &basic_feature::CHART_OF_CALCULATION_TYPES_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesTabularSection => (
+            &basic_tabular_section::CHART_OF_CALCULATION_TYPES_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesCommand => (
+            &common_command::CHART_OF_CALCULATION_TYPES_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesForm => (
+            &basic_form::CHART_OF_CALCULATION_TYPES_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::BusinessProcess => (&business_process::BASE, business_process::DELTAS),
+        ObjectKind::BusinessProcessAttribute => (
+            &basic_feature::BUSINESS_PROCESS_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::BusinessProcessTabularSection => (
+            &basic_tabular_section::BUSINESS_PROCESS_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::BusinessProcessCommand => (
+            &common_command::BUSINESS_PROCESS_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::BusinessProcessForm => {
+            (&basic_form::BUSINESS_PROCESS_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::Task => (&task::BASE, task::DELTAS),
+        ObjectKind::TaskAttribute => (
+            &basic_feature::TASK_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::TaskTabularSection => (
+            &basic_tabular_section::TASK_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::AddressingAttribute => (
+            &basic_feature::ADDRESSING_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::TaskCommand => (&common_command::TASK_COMMAND_BASE, common_command::DELTAS),
+        ObjectKind::TaskForm => (&basic_form::TASK_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::Enum => (&enum_object::BASE, enum_object::DELTAS),
+        ObjectKind::EnumValue => (
+            &enum_object::ENUM_VALUE_BASE,
+            enum_object::ENUM_VALUE_DELTAS,
+        ),
+        ObjectKind::EnumCommand => (&common_command::ENUM_COMMAND_BASE, common_command::DELTAS),
+        ObjectKind::EnumForm => (&basic_form::ENUM_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::DocumentJournal => (&document_journal::BASE, document_journal::DELTAS),
+        ObjectKind::DocumentJournalColumn => {
+            (&document_journal::COLUMN_BASE, document_journal::DELTAS)
+        }
+        ObjectKind::DocumentJournalCommand => (
+            &common_command::DOCUMENT_JOURNAL_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::DocumentJournalForm => {
+            (&basic_form::DOCUMENT_JOURNAL_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::Report => (&report::BASE, report::DELTAS),
+        ObjectKind::ReportAttribute => (
+            &basic_feature::REPORT_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ReportTabularSection => (
+            &basic_tabular_section::REPORT_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ReportTabularSectionAttribute => (
+            &basic_feature::REPORT_TABULAR_SECTION_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ReportCommand => (&common_command::REPORT_COMMAND_BASE, common_command::DELTAS),
+        ObjectKind::ReportForm => (&basic_form::REPORT_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::ExternalReport => (&report::EXTERNAL_BASE, report::EXTERNAL_DELTAS),
+        ObjectKind::DataProcessor => (&data_processor::BASE, data_processor::DELTAS),
+        ObjectKind::DataProcessorAttribute => (
+            &basic_feature::DATA_PROCESSOR_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::DataProcessorTabularSection => (
+            &basic_tabular_section::DATA_PROCESSOR_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::DataProcessorTabularSectionAttribute => (
+            &basic_feature::DATA_PROCESSOR_TABULAR_SECTION_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::DataProcessorCommand => (
+            &common_command::DATA_PROCESSOR_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::DataProcessorForm => {
+            (&basic_form::DATA_PROCESSOR_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::ExternalDataProcessor => {
+            (&data_processor::EXTERNAL_BASE, data_processor::DELTAS)
+        }
         ObjectKind::TabularSectionAttribute => (
             &basic_feature::TABULAR_SECTION_ATTRIBUTE_BASE,
             basic_feature::EMPTY_DELTAS,

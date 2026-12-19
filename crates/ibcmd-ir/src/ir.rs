@@ -143,6 +143,17 @@ pub struct ChoiceParameterIr {
     pub value: TypedValueIr,
 }
 
+/// Predefined chart tabular section with its own standard attributes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardSectionIr {
+    pub name: String,
+    pub synonym: LocalizedText,
+    pub comment: String,
+    pub tool_tip: LocalizedText,
+    pub fill_checking: String,
+    pub attributes: Vec<StandardAttributeIr>,
+}
+
 /// Canonical `<xr:StandardAttribute>` property bag entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandardAttributeIr {
@@ -214,6 +225,7 @@ pub enum IrValue {
     KeyValueStrings(Vec<(String, String)>),
     FieldRefList(Vec<String>),
     StandardAttributes(Vec<StandardAttributeIr>),
+    StandardTabularSections(Vec<StandardSectionIr>),
     Characteristics(Vec<CharacteristicIr>),
     TypedValue(TypedValueIr),
     LinkByType(Option<LinkByTypeIr>),
@@ -323,6 +335,7 @@ impl IrValue {
             (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
             (Self::XdtoPackages(v), None) => v.is_empty(),
             (Self::KeyValueStrings(v), None) => v.is_empty(),
+            (Self::StandardTabularSections(v), None) => v.is_empty(),
             (Self::StandardAttributes(v), None) => v.is_empty(),
             (Self::Characteristics(v), None) => v.is_empty(),
             (Self::TypedValue(v), None) => v.is_undefined(),
@@ -357,7 +370,7 @@ impl IrValue {
                     .map_err(|_| anyhow::anyhow!("invalid unsigned integer value `{raw}`"))?;
                 Ok(Self::UInt(value))
             }
-            ValueKind::Str | ValueKind::WrappedStr { .. } => {
+            ValueKind::Str | ValueKind::EnumValueColor | ValueKind::WrappedStr { .. } => {
                 Ok(Self::Str(text.unwrap_or("").to_owned()))
             }
             ValueKind::Uuid => Ok(Self::Uuid(text.unwrap_or("").trim().to_ascii_lowercase())),
@@ -394,6 +407,7 @@ impl IrValue {
             | ValueKind::XdtoPackageList
             | ValueKind::KeyValueStringList
             | ValueKind::FieldRefList
+            | ValueKind::StandardTabularSections
             | ValueKind::StandardAttributes
             | ValueKind::Characteristics
             | ValueKind::TypedValue
@@ -423,6 +437,8 @@ pub struct IrObject {
     pub header: Option<crate::md_header::MdObjectHeader>,
     /// Generated runtime types (`<InternalInfo><xr:GeneratedType>` / `<producedTypes>`).
     pub generated_types: Vec<GeneratedTypeIr>,
+    /// Exchange-plan node identity (Designer InternalInfo, EDT root attribute).
+    pub this_node: Option<String>,
     /// Inline nested child objects stored inside the parent row
     /// (e.g. `Attribute`, `TabularSection`, `Command`, `Operation` -> `Parameter`,
     /// `URLTemplate` -> `Method`, `IntegrationServiceChannel`).
@@ -484,6 +500,7 @@ impl IrObject {
             fields: BTreeMap::new(),
             header: None,
             generated_types: Vec::new(),
+            this_node: None,
             children: Vec::new(),
             owned_refs: Vec::new(),
             child_names: Vec::new(),
@@ -567,6 +584,14 @@ impl FormIr {
 
 /// Bidirectional metadata reference resolver (`UUID <-> FullName`).
 pub trait RefResolver {
+    /// Palette names are supplied by the metadata vocabulary at the adapter boundary.
+    fn palette_name(&self, _index: u8) -> Option<String> {
+        None
+    }
+    fn palette_index(&self, _name: &str) -> Option<u8> {
+        None
+    }
+
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
 

@@ -348,6 +348,61 @@ pub enum MdClass {
     DocumentTabularSection,
     DocumentCommand,
     DocumentForm,
+    ExchangePlan,
+    ExchangePlanAttribute,
+    ExchangePlanTabularSection,
+    ExchangePlanCommand,
+    ExchangePlanForm,
+    ChartOfCharacteristicTypes,
+    ChartOfCharacteristicTypesAttribute,
+    ChartOfCharacteristicTypesTabularSection,
+    ChartOfCharacteristicTypesCommand,
+    ChartOfCharacteristicTypesForm,
+    ChartOfAccounts,
+    ChartOfAccountsAttribute,
+    ChartOfAccountsTabularSection,
+    AccountingFlag,
+    ExtDimensionAccountingFlag,
+    ChartOfAccountsCommand,
+    ChartOfAccountsForm,
+    ChartOfCalculationTypes,
+    ChartOfCalculationTypesAttribute,
+    ChartOfCalculationTypesTabularSection,
+    ChartOfCalculationTypesCommand,
+    ChartOfCalculationTypesForm,
+    BusinessProcess,
+    BusinessProcessAttribute,
+    BusinessProcessTabularSection,
+    BusinessProcessCommand,
+    BusinessProcessForm,
+    Task,
+    TaskAttribute,
+    TaskTabularSection,
+    AddressingAttribute,
+    TaskCommand,
+    TaskForm,
+    Enum,
+    EnumValue,
+    EnumCommand,
+    EnumForm,
+    DocumentJournal,
+    DocumentJournalColumn,
+    DocumentJournalCommand,
+    DocumentJournalForm,
+    Report,
+    ReportAttribute,
+    ReportTabularSection,
+    ReportTabularSectionAttribute,
+    ReportCommand,
+    ReportForm,
+    ExternalReport,
+    DataProcessor,
+    DataProcessorAttribute,
+    DataProcessorTabularSection,
+    DataProcessorTabularSectionAttribute,
+    DataProcessorCommand,
+    DataProcessorForm,
+    ExternalDataProcessor,
     Configuration,
 }
 
@@ -517,6 +572,101 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         }
         MdClass::DocumentCommand => Some(&crate::common_command::DOCUMENT_COMMAND),
         MdClass::DocumentForm => Some(&crate::basic_form::DOCUMENT_FORM),
+        MdClass::ExchangePlan => Some(&crate::exchange_plan::EXCHANGE_PLAN),
+        MdClass::ExchangePlanAttribute => Some(&crate::basic_feature::EXCHANGE_PLAN_ATTRIBUTE),
+        MdClass::ExchangePlanTabularSection => {
+            Some(&crate::basic_tabular_section::EXCHANGE_PLAN_TABULAR_SECTION)
+        }
+        MdClass::ExchangePlanCommand => Some(&crate::common_command::EXCHANGE_PLAN_COMMAND),
+        MdClass::ExchangePlanForm => Some(&crate::basic_form::EXCHANGE_PLAN_FORM),
+        MdClass::ChartOfCharacteristicTypes => {
+            Some(&crate::chart_of_characteristic_types::CHART_OF_CHARACTERISTIC_TYPES)
+        }
+        MdClass::ChartOfCharacteristicTypesAttribute => {
+            Some(&crate::basic_feature::CHART_OF_CHARACTERISTIC_TYPES_ATTRIBUTE)
+        }
+        MdClass::ChartOfCharacteristicTypesTabularSection => {
+            Some(&crate::basic_tabular_section::CHART_OF_CHARACTERISTIC_TYPES_TABULAR_SECTION)
+        }
+        MdClass::ChartOfCharacteristicTypesCommand => {
+            Some(&crate::common_command::CHART_OF_CHARACTERISTIC_TYPES_COMMAND)
+        }
+        MdClass::ChartOfCharacteristicTypesForm => {
+            Some(&crate::basic_form::CHART_OF_CHARACTERISTIC_TYPES_FORM)
+        }
+        MdClass::ChartOfAccounts => Some(&crate::chart_of_accounts::CHART_OF_ACCOUNTS),
+        MdClass::ChartOfAccountsAttribute => {
+            Some(&crate::basic_feature::CHART_OF_ACCOUNTS_ATTRIBUTE)
+        }
+        MdClass::ChartOfAccountsTabularSection => {
+            Some(&crate::basic_tabular_section::CHART_OF_ACCOUNTS_TABULAR_SECTION)
+        }
+        MdClass::AccountingFlag => Some(&crate::basic_feature::ACCOUNTING_FLAG),
+        MdClass::ExtDimensionAccountingFlag => {
+            Some(&crate::basic_feature::EXT_DIMENSION_ACCOUNTING_FLAG)
+        }
+        MdClass::ChartOfAccountsCommand => Some(&crate::common_command::CHART_OF_ACCOUNTS_COMMAND),
+        MdClass::ChartOfAccountsForm => Some(&crate::basic_form::CHART_OF_ACCOUNTS_FORM),
+        MdClass::ChartOfCalculationTypes => {
+            Some(&crate::chart_of_calculation_types::CHART_OF_CALCULATION_TYPES)
+        }
+        MdClass::ChartOfCalculationTypesAttribute => {
+            Some(&crate::basic_feature::CHART_OF_CALCULATION_TYPES_ATTRIBUTE)
+        }
+        MdClass::ChartOfCalculationTypesTabularSection => {
+            Some(&crate::basic_tabular_section::CHART_OF_CALCULATION_TYPES_TABULAR_SECTION)
+        }
+        MdClass::ChartOfCalculationTypesCommand => {
+            Some(&crate::common_command::CHART_OF_CALCULATION_TYPES_COMMAND)
+        }
+        MdClass::ChartOfCalculationTypesForm => {
+            Some(&crate::basic_form::CHART_OF_CALCULATION_TYPES_FORM)
+        }
+        MdClass::BusinessProcess => Some(&crate::business_process::BUSINESS_PROCESS),
+        MdClass::BusinessProcessAttribute => {
+            Some(&crate::basic_feature::BUSINESS_PROCESS_ATTRIBUTE)
+        }
+        MdClass::BusinessProcessTabularSection => {
+            Some(&crate::basic_tabular_section::BUSINESS_PROCESS_TABULAR_SECTION)
+        }
+        MdClass::BusinessProcessCommand => Some(&crate::common_command::BUSINESS_PROCESS_COMMAND),
+        MdClass::BusinessProcessForm => Some(&crate::basic_form::BUSINESS_PROCESS_FORM),
+        MdClass::Task => Some(&crate::task::TASK),
+        MdClass::TaskAttribute => Some(&crate::basic_feature::TASK_ATTRIBUTE),
+        MdClass::TaskTabularSection => Some(&crate::basic_tabular_section::TASK_TABULAR_SECTION),
+        MdClass::AddressingAttribute => Some(&crate::basic_feature::ADDRESSING_ATTRIBUTE),
+        MdClass::TaskCommand => Some(&crate::common_command::TASK_COMMAND),
+        MdClass::TaskForm => Some(&crate::basic_form::TASK_FORM),
+        MdClass::Enum => Some(&crate::enum_object::ENUM),
+        MdClass::EnumValue => Some(&crate::enum_object::ENUM_VALUE),
+        MdClass::EnumCommand => Some(&crate::common_command::ENUM_COMMAND),
+        MdClass::EnumForm => Some(&crate::basic_form::ENUM_FORM),
+        MdClass::DocumentJournal => Some(&crate::document_journal::DOCUMENT_JOURNAL),
+        MdClass::DocumentJournalColumn => Some(&crate::document_journal::DOCUMENT_JOURNAL_COLUMN),
+        MdClass::DocumentJournalCommand => Some(&crate::common_command::DOCUMENT_JOURNAL_COMMAND),
+        MdClass::DocumentJournalForm => Some(&crate::basic_form::DOCUMENT_JOURNAL_FORM),
+        MdClass::Report => Some(&crate::report::REPORT),
+        MdClass::ReportAttribute => Some(&crate::basic_feature::REPORT_ATTRIBUTE),
+        MdClass::ReportTabularSection => {
+            Some(&crate::basic_tabular_section::REPORT_TABULAR_SECTION)
+        }
+        MdClass::ReportTabularSectionAttribute => {
+            Some(&crate::basic_feature::REPORT_TABULAR_SECTION_ATTRIBUTE)
+        }
+        MdClass::ReportCommand => Some(&crate::common_command::REPORT_COMMAND),
+        MdClass::ReportForm => Some(&crate::basic_form::REPORT_FORM),
+        MdClass::ExternalReport => Some(&crate::report::EXTERNAL_REPORT),
+        MdClass::DataProcessor => Some(&crate::data_processor::DATA_PROCESSOR),
+        MdClass::DataProcessorAttribute => Some(&crate::basic_feature::DATA_PROCESSOR_ATTRIBUTE),
+        MdClass::DataProcessorTabularSection => {
+            Some(&crate::basic_tabular_section::DATA_PROCESSOR_TABULAR_SECTION)
+        }
+        MdClass::DataProcessorTabularSectionAttribute => {
+            Some(&crate::basic_feature::DATA_PROCESSOR_TABULAR_SECTION_ATTRIBUTE)
+        }
+        MdClass::DataProcessorCommand => Some(&crate::common_command::DATA_PROCESSOR_COMMAND),
+        MdClass::DataProcessorForm => Some(&crate::basic_form::DATA_PROCESSOR_FORM),
+        MdClass::ExternalDataProcessor => Some(&crate::data_processor::EXTERNAL_DATA_PROCESSOR),
         _ => None,
     }
 }

@@ -361,6 +361,14 @@ fn decode_xml_object_node(
         let internal = obj_node
             .child("InternalInfo")
             .ok_or_else(|| anyhow!("<{}> missing <InternalInfo>", kind.xml_name()))?;
+        if kind == ObjectKind::ExchangePlan {
+            let id = internal
+                .child_text("ThisNode")
+                .map(str::trim)
+                .filter(|id| is_uuid(id))
+                .ok_or_else(|| anyhow!("missing or invalid ExchangePlan ThisNode"))?;
+            object.this_node = Some(id.to_ascii_lowercase());
+        }
         for child in &internal.children {
             if child.local != "GeneratedType" {
                 continue;
@@ -445,6 +453,17 @@ fn decode_xml_object_node(
         object.set(spec.id, value);
     }
 
+    // The versioned EnumValue tuple always carries a colour, even when
+    // the optional Designer property is absent.
+    if let Some(spec) = schema.field(ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR)
+        && object.get(spec.id).is_none()
+    {
+        object.set(
+            spec.id,
+            IrValue::parse_text(spec.value_kind, spec.xml.default_xml)?,
+        );
+    }
+
     if is_strict_ws_client {
         for spec in schema.xml_fields_iter() {
             if matches!(
@@ -476,10 +495,7 @@ fn decode_xml_object_node(
                 &child_ns,
                 &mut object,
             )?;
-        } else if matches!(
-            kind,
-            ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection
-        ) {
+        } else if ibcmd_format_schema::basic_tabular_section::is_tabular_section_kind(kind) {
             for child in &child_objects.children {
                 if child.local != "Attribute" {
                     if strict_unknown {
@@ -492,7 +508,9 @@ fn decode_xml_object_node(
                 }
                 object.children.push(decode_xml_object_node(
                     child,
-                    ObjectKind::TabularSectionAttribute,
+                    ibcmd_format_schema::basic_tabular_section::tabular_section_attribute_kind(
+                        kind,
+                    ),
                     profile,
                     strict_unknown,
                     resolver,
@@ -741,7 +759,6 @@ fn decode_db_child_objects(
     ancestor_namespaces: &[&[(String, String)]],
     object: &mut IrObject,
 ) -> Result<()> {
-    use ibcmd_format_schema::basic_db_object::DbCollectionKind;
     for child in &child_objects.children {
         let matched = db_spec
             .collections
@@ -757,53 +774,23 @@ fn decode_db_child_objects(
             }
             continue;
         };
-        match coll.kind {
-            DbCollectionKind::Attributes(attr_kind) => {
-                object.children.push(decode_xml_object_node(
-                    child,
-                    attr_kind,
-                    profile,
-                    strict_unknown,
-                    resolver,
-                    ancestor_namespaces,
-                )?);
-            }
-            DbCollectionKind::TabularSections(ts_kind) => {
-                object.children.push(decode_xml_object_node(
-                    child,
-                    ts_kind,
-                    profile,
-                    strict_unknown,
-                    resolver,
-                    ancestor_namespaces,
-                )?);
-            }
-            DbCollectionKind::Commands { kind: cmd_kind, .. } => {
-                object.children.push(decode_xml_object_node(
-                    child,
-                    cmd_kind,
-                    profile,
-                    strict_unknown,
-                    resolver,
-                    ancestor_namespaces,
-                )?);
-            }
-            DbCollectionKind::Forms(form_kind) => {
-                object.owned_refs.push(crate::ir::OwnedChildRefIr {
-                    kind: form_kind,
-                    xml_tag: "Form".to_owned(),
-                    short_name: child.text.trim().to_owned(),
-                    uuid: String::new(),
-                });
-            }
-            DbCollectionKind::Templates => {
-                object.owned_refs.push(crate::ir::OwnedChildRefIr {
-                    kind: ObjectKind::Template,
-                    xml_tag: "Template".to_owned(),
-                    short_name: child.text.trim().to_owned(),
-                    uuid: String::new(),
-                });
-            }
+        let kind = coll.kind.child_kind();
+        if coll.kind.is_owned_ref() {
+            object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                kind,
+                xml_tag: coll.xml_tag.to_owned(),
+                short_name: child.text.trim().to_owned(),
+                uuid: String::new(),
+            });
+        } else {
+            object.children.push(decode_xml_object_node(
+                child,
+                kind,
+                profile,
+                strict_unknown,
+                resolver,
+                ancestor_namespaces,
+            )?);
         }
     }
     Ok(())
@@ -868,6 +855,41 @@ fn decode_xml_field(
                 fields.push(item.text.trim().to_owned());
             }
             Ok(IrValue::FieldRefList(fields))
+        }
+        ValueKind::StandardTabularSections => {
+            let mut sections = Vec::new();
+            for item in &node.children {
+                if item.local != "StandardTabularSection" {
+                    bail!("invalid StandardTabularSections child {}", item.local);
+                }
+                let loc = |name: &str| {
+                    item.child(name)
+                        .map(decode_localized_xml)
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                };
+                sections.push(crate::ir::StandardSectionIr {
+                    name: item
+                        .attr("name")
+                        .ok_or_else(|| anyhow!("missing standard section name"))?
+                        .to_owned(),
+                    synonym: loc("Synonym")?,
+                    comment: item.child_text("Comment").unwrap_or_default().to_owned(),
+                    tool_tip: loc("ToolTip")?,
+                    fill_checking: item
+                        .child_text("FillChecking")
+                        .ok_or_else(|| anyhow!("missing standard section FillChecking"))?
+                        .to_owned(),
+                    attributes: item
+                        .child("StandardAttributes")
+                        .map(|attrs| {
+                            crate::typed_value::decode_standard_attributes_xml(attrs, resolver)
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
+                });
+            }
+            Ok(IrValue::StandardTabularSections(sections))
         }
         ValueKind::StandardAttributes => Ok(IrValue::StandardAttributes(
             crate::typed_value::decode_standard_attributes_xml(node, resolver)?,
@@ -1003,6 +1025,12 @@ fn encode_xml_object_node(
             out.push_str(&format!("{inner_indent}<InternalInfo/>\r\n"));
         } else {
             out.push_str(&format!("{inner_indent}<InternalInfo>\r\n"));
+            if let Some(node) = &object.this_node {
+                out.push_str(&format!(
+                    "{prop_indent}<xr:ThisNode>{}</xr:ThisNode>\r\n",
+                    escape_xml(node)
+                ));
+            }
             for produced in schema.produced_types {
                 let gt = object.generated_type(produced.category).ok_or_else(|| {
                     anyhow!(
@@ -1092,6 +1120,8 @@ fn encode_xml_object_node(
                         | ValueKind::UInt
                         | ValueKind::Enum(_)
                         | ValueKind::VersionToken
+                        | ValueKind::StandardTabularSections
+                        | ValueKind::EnumValueColor
                         | ValueKind::StandardAttributes => {
                             bail!(
                                 "{:?}@{profile:?}: missing required field `{}` (no XML default)",
@@ -1132,10 +1162,7 @@ fn encode_xml_object_node(
             &next_parent,
             resolver,
         )?;
-    } else if matches!(
-        object.kind,
-        ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection
-    ) {
+    } else if ibcmd_format_schema::basic_tabular_section::is_tabular_section_kind(object.kind) {
         if object.children.is_empty() {
             out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
         } else {
@@ -1481,6 +1508,38 @@ fn write_xml_field(
                         "{indent}\t<xr:Field>{}</xr:Field>\r\n",
                         escape_xml(f)
                     ));
+                }
+                out.push_str(&format!("{indent}</{tag}>\r\n"));
+            }
+        }
+        IrValue::StandardTabularSections(sections) => {
+            use crate::typed_value::{
+                write_leaf, write_localized_xml, write_standard_attributes_xml,
+            };
+            if !sections.is_empty() {
+                out.push_str(&format!("{indent}<{tag}>\r\n"));
+                let inner = format!("{indent}\t\t");
+                for section in sections {
+                    out.push_str(&format!(
+                        "{indent}\t<xr:StandardTabularSection name=\"{}\">\r\n",
+                        escape_xml(&section.name)
+                    ));
+                    write_localized_xml(out, &inner, "xr:Synonym", &section.synonym);
+                    write_leaf(out, &inner, "xr:Comment", &section.comment);
+                    write_localized_xml(out, &inner, "xr:ToolTip", &section.tool_tip);
+                    write_leaf(out, &inner, "xr:FillChecking", &section.fill_checking);
+                    if section.attributes.is_empty() {
+                        write_leaf(out, &inner, "xr:StandardAttributes", "");
+                    } else {
+                        write_standard_attributes_xml(
+                            out,
+                            &inner,
+                            "xr:StandardAttributes",
+                            &section.attributes,
+                            resolver,
+                        )?;
+                    }
+                    out.push_str(&format!("{indent}\t</xr:StandardTabularSection>\r\n"));
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }

@@ -89,13 +89,17 @@ pub fn standard_attribute_codes(kind: &str) -> Option<&'static [(&'static str, i
     Some(match kind {
         "Catalog" => ibcmd_format_schema::catalog::STANDARD_ATTRIBUTES,
         "Document" => ibcmd_format_schema::document::STANDARD_ATTRIBUTES,
-        "ExchangePlan" => ibcmd_restructure::descriptor::EXCHANGE_PLAN_STANDARD,
-        "ChartOfCharacteristicTypes" => ibcmd_restructure::descriptor::CCT_STANDARD,
-        "ChartOfAccounts" => ibcmd_restructure::descriptor::COA_STANDARD,
-        "ChartOfCalculationTypes" => ibcmd_restructure::descriptor::CCALC_STANDARD,
-        "BusinessProcess" => ibcmd_restructure::descriptor::BUSINESS_PROCESS_STANDARD,
-        "Task" => ibcmd_restructure::descriptor::TASK_STANDARD,
-        "Enum" => ibcmd_restructure::descriptor::ENUM_STANDARD,
+        "ExchangePlan" => ibcmd_format_schema::exchange_plan::STANDARD_ATTRIBUTES,
+        "ChartOfCharacteristicTypes" => {
+            ibcmd_format_schema::chart_of_characteristic_types::STANDARD_ATTRIBUTES
+        }
+        "ChartOfAccounts" => ibcmd_format_schema::chart_of_accounts::STANDARD_ATTRIBUTES,
+        "ChartOfCalculationTypes" => {
+            ibcmd_format_schema::chart_of_calculation_types::STANDARD_ATTRIBUTES
+        }
+        "BusinessProcess" => ibcmd_format_schema::business_process::STANDARD_ATTRIBUTES,
+        "Task" => ibcmd_format_schema::task::STANDARD_ATTRIBUTES,
+        "Enum" => ibcmd_format_schema::enum_object::STANDARD_ATTRIBUTES,
         "InformationRegister" => ibcmd_restructure::descriptor::INFORMATION_REGISTER_STANDARD,
         "AccumulationRegister" => &[
             ("RecordType", -9),
@@ -126,14 +130,7 @@ pub fn standard_attribute_codes(kind: &str) -> Option<&'static [(&'static str, i
             ("LineNumber", -3),
             ("Recorder", -2),
         ],
-        "DocumentJournal" => &[
-            ("Type", -60003),
-            ("Ref", -101),
-            ("Date", -100),
-            ("Posted", -7),
-            ("DeletionMark", -4),
-            ("Number", -2),
-        ],
+        "DocumentJournal" => ibcmd_format_schema::document_journal::STANDARD_ATTRIBUTES,
         _ => return None,
     })
 }
@@ -1951,7 +1948,7 @@ pub fn write_characteristics_xml(
 // Small XML writing helpers
 // ---------------------------------------------------------------------------
 
-fn write_leaf(out: &mut String, indent: &str, tag: &str, text: &str) {
+pub(crate) fn write_leaf(out: &mut String, indent: &str, tag: &str, text: &str) {
     if text.is_empty() {
         out.push_str(&format!("{indent}<{tag}/>\r\n"));
     } else {
@@ -1966,7 +1963,12 @@ fn write_bool_leaf(out: &mut String, indent: &str, tag: &str, value: bool) {
     ));
 }
 
-fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(String, String)]) {
+pub(crate) fn write_localized_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    pairs: &[(String, String)],
+) {
     if pairs.is_empty() {
         out.push_str(&format!("{indent}<{tag}/>\r\n"));
         return;

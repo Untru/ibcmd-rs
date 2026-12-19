@@ -649,6 +649,23 @@ pub(super) fn metadata_source_for_object_fields(
         }
         16 => Some(("Constant", "Constants")),
         17 => Some(("DataProcessor", "DataProcessors")),
+        // Older owners share numeric codes with other families. Only the
+        // complete schema shape and matching object header select a reader.
+        18 | 19 | 25 | 29 | 31..=33 | 35
+            if header_index.is_some()
+                && ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
+                    code,
+                    fields.len(),
+                    header_index,
+                )
+                .is_some() =>
+        {
+            ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
+                code,
+                fields.len(),
+                header_index,
+            )
+        }
         19 => Some(("Report", "Reports")),
         20 if header_index == Some(5) => Some(("Enum", "Enums")),
         20 if header_index == Some(3) => Some(("Report", "Reports")),

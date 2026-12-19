@@ -103,17 +103,22 @@ fn encode_edt_mdo_with_schema(
         .ok_or_else(|| anyhow!("{:?} has no EDT .mdo root element", object.kind))?;
 
     let needs_core_ns = object_needs_core_ns(object, schema);
+    let node_attr = object
+        .this_node
+        .as_deref()
+        .map(|id| format!(" thisNode=\"{}\"", escape_xml(id)))
+        .unwrap_or_default();
 
     let mut out = String::with_capacity(1024);
     out.push_str(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{eol}"));
     if needs_core_ns {
         out.push_str(&format!(
-            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
+            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\"{node_attr}>{eol}",
             object.uuid
         ));
     } else {
         out.push_str(&format!(
-            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
+            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\"{node_attr}>{eol}",
             object.uuid
         ));
     }
@@ -251,7 +256,8 @@ fn write_edt_object_body(
                 }
             }
             (
-                IrValue::StandardAttributes(_)
+                IrValue::StandardTabularSections(_)
+                | IrValue::StandardAttributes(_)
                 | IrValue::Characteristics(_)
                 | IrValue::TypedValue(_)
                 | IrValue::LinkByType(_)
@@ -316,6 +322,27 @@ fn write_edt_object_body(
         }
     }
 
+    for child in &object.children {
+        if let Some((tag, _, _)) = db_children(object.kind).find(|(_, kind, _)| *kind == child.kind)
+        {
+            let child_schema = ResolvedSchema::resolve_cached(child.kind, schema.profile);
+            out.push_str(&format!(
+                "{field_indent}<{tag} uuid=\"{}\">{eol}",
+                escape_xml(&child.uuid)
+            ));
+            write_edt_object_body(out, child, child_schema, &nested_indent, eol, resolver)?;
+            out.push_str(&format!("{field_indent}</{tag}>{eol}"));
+        }
+    }
+    for child in &object.owned_refs {
+        if let Some((tag, _, _)) = db_children(object.kind).find(|(_, kind, _)| *kind == child.kind)
+        {
+            out.push_str(&format!(
+                "{field_indent}<{tag}>{}</{tag}>{eol}",
+                escape_xml(&child.short_name)
+            ));
+        }
+    }
     for spec in schema.inline_children {
         let child_schema = ResolvedSchema::resolve_cached(spec.kind, schema.profile);
         for child in object
@@ -432,6 +459,27 @@ pub fn decode_edt_mdo_with_resolver(
     Ok(object)
 }
 
+fn db_children(kind: ObjectKind) -> impl Iterator<Item = (String, ObjectKind, bool)> {
+    use ibcmd_format_schema::basic_tabular_section as ts;
+    let collections = crate::db_object_codec::db_wire_spec(kind)
+        .into_iter()
+        .flat_map(|db| db.collections);
+    collections
+        .map(|coll| {
+            let mut tag = coll.xml_tag.to_owned();
+            tag[..1].make_ascii_lowercase();
+            tag.push('s');
+            (tag, coll.kind.child_kind(), coll.kind.is_owned_ref())
+        })
+        .chain(ts::is_tabular_section_kind(kind).then(|| {
+            (
+                "attributes".to_owned(),
+                ts::tabular_section_attribute_kind(kind),
+                false,
+            )
+        }))
+}
+
 fn decode_edt_node(
     doc: &XmlNode,
     kind: ObjectKind,
@@ -443,6 +491,13 @@ fn decode_edt_node(
         .attr("uuid")
         .ok_or_else(|| anyhow!("EDT .mdo <{}> missing uuid attribute", doc.local))?;
     let mut object = IrObject::new(kind, uuid);
+    if kind == ObjectKind::ExchangePlan {
+        let node = doc
+            .attr("thisNode")
+            .filter(|id| crate::typed_value::is_uuid(id))
+            .ok_or_else(|| anyhow!("invalid or missing ExchangePlan thisNode"))?;
+        object.this_node = Some(node.to_ascii_lowercase());
+    }
 
     // Pre-populate repeated/localized accumulators.
     let mut localized_acc: std::collections::BTreeMap<ibcmd_format_schema::FieldId, LocalizedText> =
@@ -475,6 +530,23 @@ fn decode_edt_node(
                     .attr("valueTypeId")
                     .ok_or_else(|| anyhow!("EDT <{}> missing valueTypeId", entry.local))?;
                 object.set_generated_type(spec.category, type_id, value_id);
+            }
+            continue;
+        }
+        if let Some((_, child_kind, owned)) =
+            db_children(kind).find(|(tag, _, _)| *tag == child.local)
+        {
+            if owned {
+                object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                    kind: child_kind,
+                    xml_tag: child_kind.xml_name().to_owned(),
+                    short_name: child.text.trim().to_owned(),
+                    uuid: String::new(),
+                });
+            } else {
+                object
+                    .children
+                    .push(decode_edt_node(child, child_kind, profile, resolver)?);
             }
             continue;
         }
@@ -634,7 +706,8 @@ fn decode_edt_node(
             ValueKind::EnumList(_) => {
                 object.set(spec.id, IrValue::EnumList(Vec::new()));
             }
-            ValueKind::StandardAttributes
+            ValueKind::StandardTabularSections
+            | ValueKind::StandardAttributes
             | ValueKind::Characteristics
             | ValueKind::TypedValue
             | ValueKind::LinkByType

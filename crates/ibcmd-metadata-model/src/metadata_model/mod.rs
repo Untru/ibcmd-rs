@@ -662,6 +662,10 @@ pub(crate) fn profile_for_version(version: &str) -> Result<ibcmd_format_schema::
 pub struct ContextResolver<'a>(pub &'a DescriptorContext);
 
 impl ibcmd_ir::RefResolver for ContextResolver<'_> {
+    fn palette_index(&self, name: &str) -> Option<u8> {
+        ibcmd_1c_vocab::palette::index_of(name)
+    }
+
     fn uuid_of(&self, full_name: &str) -> Option<&str> {
         self.0.index.uuid_of(full_name)
     }
@@ -687,6 +691,10 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
 pub(crate) struct ExportResolver<'a>(pub(crate) &'a export::NameIndex);
 
 impl ibcmd_ir::RefResolver for ExportResolver<'_> {
+    fn palette_name(&self, index: u8) -> Option<String> {
+        ibcmd_1c_vocab::spellings::palette(index)
+    }
+
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
         None
     }
@@ -1023,8 +1031,6 @@ fn compile_descriptor_with_layout(
             )?,
             _ => bail!("unsupported initial external-source child"),
         }
-    } else if matches!(layout, Layout::Writer) {
-        objects::compile_in_writer_layout(&object, context)?
     } else {
         compile_object(&object, context)?
     };

@@ -29,7 +29,7 @@ pub(crate) use crate::metadata_model::attribute::{
 };
 #[allow(unused_imports)]
 pub(crate) use crate::metadata_model::types::export::{
-    data_path_text, design_time_ref_text, field_text, metadata_ref_text, standard_attribute_name,
+    data_path_text, design_time_ref_text, metadata_ref_text, standard_attribute_name,
     type_children, type_element, value_element,
 };
 #[allow(unused_imports)]
@@ -223,24 +223,6 @@ pub(crate) fn standard_attribute_elements(
         out.push(standard_attribute(name, bag, owner, context)?);
     }
     Ok(out)
-}
-
-/// `{0}` -> none; `{1,<body>}` -> `<StandardAttributes>`.
-pub(crate) fn standard_attributes_element(
-    qname: &str,
-    node: &Brace,
-    codes: &[(&'static str, i64)],
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<Option<Element>> {
-    let fields = list(node)?;
-    match fields {
-        [flag] if atom(flag)? == "0" => Ok(None),
-        [flag, body] if atom(flag)? == "1" => Ok(Some(
-            el(qname).children(standard_attribute_elements(body, codes, owner, context)?),
-        )),
-        _ => bail!("bad standard attributes {}", short(node)),
-    }
 }
 
 /// The bag of one standard attribute -> `<xr:StandardAttribute name=..>`

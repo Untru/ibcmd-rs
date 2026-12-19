@@ -1,5 +1,5 @@
 //! Registers and their kin: InformationRegister, AccumulationRegister,
-//! AccountingRegister, CalculationRegister, Recalculation, DocumentJournal,
+//! AccountingRegister, CalculationRegister, Recalculation,
 //! Sequence, DocumentNumerator.
 //!
 //! Every kind is a typed model read from the XML (`from_xml`) and written as
@@ -38,7 +38,6 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
         "AccountingRegister" => AccountingRegister::from_xml(object, context)?.to_brace(),
         "CalculationRegister" => CalculationRegister::from_xml(object, context)?.to_brace(),
         "Recalculation" => Recalculation::from_xml(object, context)?.to_brace(),
-        "DocumentJournal" => DocumentJournal::from_xml(object, context)?.to_brace(),
         "Sequence" => Sequence::from_xml(object, context)?.to_brace(),
         "DocumentNumerator" => DocumentNumerator::from_xml(object)?.to_brace(),
         _ => Err(super::not_yet(object)),
@@ -285,18 +284,6 @@ fn calculation_register_marker(name: &str) -> Option<Brace> {
         "CalculationType" => -4,
         "LineNumber" => -3,
         "Recorder" => -2,
-        _ => return None,
-    }))
-}
-
-fn document_journal_marker(name: &str) -> Option<Brace> {
-    Some(marker(match name {
-        "Type" => -60003,
-        "Ref" => -101,
-        "Date" => -100,
-        "Posted" => -7,
-        "DeletionMark" => -4,
-        "Number" => -2,
         _ => return None,
     }))
 }
@@ -1160,104 +1147,6 @@ impl Recalculation {
             Brace::List(fields),
             Brace::num(1),
             collection(RECALCULATION_DIMENSIONS, self.dimensions),
-        ])
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DocumentJournal.
-
-struct DocumentJournal {
-    list: Vec<Brace>,
-    manager: Vec<Brace>,
-    selection: Vec<Brace>,
-    header: Brace,
-    default_form: Brace,
-    use_standard_commands: Brace,
-    registered_documents: Brace,
-    include_help_in_contents: Brace,
-    standard_attributes: Brace,
-    auxiliary_form: Brace,
-    presentations: [Brace; 3],
-    templates: Vec<Brace>,
-    columns: Vec<Brace>,
-    commands: Vec<Brace>,
-    forms: Vec<Brace>,
-}
-
-impl DocumentJournal {
-    fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let props = Props::new(object)?;
-        let mut columns = Vec::new();
-        for field in fields(object, "Column")? {
-            columns.push(wrap(vec![
-                Brace::num(4),
-                md_base(&field.uuid, field.properties),
-                md_ref_list(context, field.properties.child("References"))?,
-                field.code("Indexing", INDEXING)?,
-            ]));
-        }
-        Ok(Self {
-            list: generated(object, &["List"])?,
-            manager: generated(object, &["Manager"])?,
-            selection: generated(object, &["Selection"])?,
-            header: props.header(),
-            default_form: props.reference(context, "DefaultForm")?,
-            use_standard_commands: props.flag("UseStandardCommands")?,
-            registered_documents: md_ref_list(
-                context,
-                props.properties.child("RegisteredDocuments"),
-            )?,
-            include_help_in_contents: props.flag("IncludeHelpInContents")?,
-            standard_attributes: StandardAttributes::from_xml(
-                object,
-                context,
-                document_journal_marker,
-            )?
-            .to_brace(),
-            auxiliary_form: props.reference(context, "AuxiliaryForm")?,
-            presentations: [
-                props.localized("ListPresentation"),
-                props.localized("ExtendedListPresentation"),
-                props.localized("Explanation"),
-            ],
-            templates: owned_uuids(object, context, "Template")?,
-            columns,
-            commands: commands(object, context)?,
-            forms: owned_uuids(object, context, "Form")?,
-        })
-    }
-
-    /// `{1,{26,<List pair>,{0,<md base>},DefaultForm,UseStandardCommands,
-    /// RegisteredDocuments,IncludeHelpInContents,<Manager pair>,
-    /// <Selection pair>,<standard attributes>,AuxiliaryForm,
-    /// ListPresentation,ExtendedListPresentation,Explanation},4,templates,
-    /// columns,commands,forms}`; a column is `{4,<md base>,References,
-    /// Indexing}`.
-    #[allow(clippy::wrong_self_convention)]
-    fn to_brace(self) -> Result<Brace> {
-        let mut fields = vec![Brace::num(26)];
-        fields.extend(self.list);
-        fields.push(brace_list![Brace::num(0), self.header]);
-        fields.extend([
-            self.default_form,
-            self.use_standard_commands,
-            self.registered_documents,
-            self.include_help_in_contents,
-        ]);
-        fields.extend(self.manager);
-        fields.extend(self.selection);
-        fields.push(self.standard_attributes);
-        fields.push(self.auxiliary_form);
-        fields.extend(self.presentations);
-        Ok(brace_list![
-            Brace::num(1),
-            Brace::List(fields),
-            Brace::num(4),
-            collection(TEMPLATES, self.templates),
-            collection(JOURNAL_COLUMNS, self.columns),
-            collection(JOURNAL_COMMANDS, self.commands),
-            collection(JOURNAL_FORMS, self.forms),
         ])
     }
 }

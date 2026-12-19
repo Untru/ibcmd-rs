@@ -1,21 +1,4 @@
-//! Reference objects: Catalog, Document, ExchangePlan, the three charts,
-//! BusinessProcess, Task, Report, DataProcessor, Enum.
-//!
-//! Every kind is `{1,<owner record>,<n>,<collection>...}`: the owner record
-//! is a flat list of slots (generated types, the md header, properties) and
-//! each collection is `{<class uuid>,<count>,<item>...}`, the collections in
-//! uuid order. A kind is a [`Layout`]: its slots named by the XML property
-//! each carries, and its collections -- the model a row is compiled from and,
-//! read the other way, decoded into. The parts every kind composes live in
-//! `objects_parts.rs`: standard attributes, commands, tabular sections,
-//! attribute wrappers, characteristics, field and metadata references.
-//!
-//! Record versions normally follow the configuration's compatibility mode.
-//! The 2.20 patch importer uses the writer layout for catalogs and documents.
-//! 8.3.24 stores the older versions; 8.3.27 adds
-//! `LineNumberLength` to tabular sections, `TypeReductionMode` to standard
-//! attributes and a constant tail to attributes; 8.5.1 adds
-//! `AuxiliaryVariantForm` to reports and colours to enum values.
+//! Shared identity and body references for schema-driven application descriptors.
 
 #[path = "objects_export.rs"]
 pub(crate) mod export;
@@ -23,12 +6,11 @@ pub(crate) mod export;
 #[doc(hidden)]
 pub mod parts;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_schema::business_task as task_layout;
 use ibcmd_schema::metadata_kind as kind_name;
 use uuid::Uuid;
 
-use self::parts::{Compat, Obj, restore_crlf};
 use super::brace::Brace;
 use super::{DescriptorContext, ObjectXml};
 pub(crate) use ibcmd_restructure::descriptor::*;
@@ -93,25 +75,8 @@ pub fn matches_native_task_projection(stored: &Brace, rebuilt: &Brace) -> Result
 }
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    compile_record(Obj::new(object, context)?)
-}
-
-pub(super) fn compile_in_writer_layout(
-    object: &ObjectXml<'_>,
-    context: &DescriptorContext,
-) -> Result<Brace> {
-    let mut source = Obj::new(object, context)?;
-    let [major, minor, patch] = context.platform().release();
-    source.compat = source.compat.max(Compat(major, minor, patch));
-    compile_record(source)
-}
-
-fn compile_record(source: Obj<'_>) -> Result<Brace> {
-    let kind = source.xml.kind;
-    let layout = layout(kind).ok_or_else(|| anyhow!("{kind} is not a reference object"))?;
-    let mut tree = source.compile(layout)?;
-    restore_crlf(&mut tree);
-    Ok(tree)
+    let codec = super::ir_codec::for_kind(object.kind).context("unregistered object descriptor")?;
+    super::ir_codec::compile_row_from_object(codec, object, context)
 }
 
 /// Body-owning collection identities from the existing typed layouts.
