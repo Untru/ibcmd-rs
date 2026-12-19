@@ -663,6 +663,9 @@ impl IrObject {
         let class = match self.kind {
             ObjectKind::Catalog => "CatalogExtension",
             ObjectKind::Document => "DocumentExtension",
+            ObjectKind::CatalogAttribute
+            | ObjectKind::DocumentAttribute
+            | ObjectKind::TabularSectionAttribute => "BasicFeatureExtension",
             ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection => {
                 "MdObjectExtension"
             }
