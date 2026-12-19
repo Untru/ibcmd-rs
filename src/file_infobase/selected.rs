@@ -250,7 +250,7 @@ fn plan_stage(
         );
         let xml = source.held.source_bytes(path)?;
         let (id, kind, name) = if owner.kind == "CommonModule" {
-            let props = crate::module_blob::parse_common_module_xml_properties(&xml)?;
+            let props = crate::module_blob::parse_common_module_properties(&xml)?;
             (props.uuid, owner.kind.clone(), props.name)
         } else {
             let props = crate::module_blob::parse_simple_metadata_xml_properties(&xml)?;

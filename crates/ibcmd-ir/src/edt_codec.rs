@@ -7,32 +7,84 @@
 //! flat sibling lists (`<content>`, `<subsystems>`).
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_format_schema::md_object::WriteTarget;
 use ibcmd_format_schema::{EdtListMode, ObjectKind, ProfileId, ResolvedSchema, ValueKind};
 
 use crate::ir::{
-    IrObject, IrValue, LocalizedText, PictureIr, check_profile_representability,
-    validate_profile_compatibility,
+    IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver,
+    check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
 use crate::xml_codec::{XmlNode, escape_xml, parse_xml_root};
 
 /// Encodes [`IrObject`] into canonical EDT `.mdo` XML using `ResolvedSchema`
 /// (LF line endings).
 pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
-    encode_edt_mdo_with_eol(object, profile, "\n")
+    encode_edt_mdo_with_resolver(object, profile, &MapResolver::default())
+}
+
+/// Encodes canonical EDT `.mdo` XML with an explicit reference/type resolver.
+pub fn encode_edt_mdo_with_resolver(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
+    encode_edt_mdo_with_eol_resolver(object, profile, "\n", resolver)
 }
 
 /// Encodes [`IrObject`] into canonical EDT `.mdo` XML with explicit line
 /// endings (`"\n"` or `"\r\n"`).
 pub fn encode_edt_mdo_with_eol(object: &IrObject, profile: ProfileId, eol: &str) -> Result<String> {
+    encode_edt_mdo_with_eol_resolver(object, profile, eol, &MapResolver::default())
+}
+
+fn encode_edt_mdo_with_eol_resolver(
+    object: &IrObject,
+    profile: ProfileId,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     check_profile_representability(object, profile)?;
     validate_profile_compatibility(object, profile)?;
-    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
+    encode_edt_mdo_with_schema(object, schema, eol, resolver)
+}
+
+/// Encodes [`IrObject`] into EDT `.mdo` XML projected to `target` schema
+/// revision (LF line endings).
+pub fn encode_edt_mdo_to(
+    object: &IrObject,
+    profile: ProfileId,
+    target: WriteTarget,
+) -> Result<String> {
+    encode_edt_mdo_with_eol_to(object, profile, target, "\n")
+}
+
+/// Encodes [`IrObject`] into EDT `.mdo` XML projected to `target` schema
+/// revision with explicit line endings.
+pub fn encode_edt_mdo_with_eol_to(
+    object: &IrObject,
+    profile: ProfileId,
+    target: WriteTarget,
+    eol: &str,
+) -> Result<String> {
+    let schema = ResolvedSchema::resolve_for_target_cached(object.kind, profile, target.schema);
+    check_schema_representability(object, schema)?;
+    validate_profile_compatibility(object, profile)?;
+    encode_edt_mdo_with_schema(object, schema, eol, &MapResolver::default())
+}
+
+fn encode_edt_mdo_with_schema(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     let root_tag = object
         .kind
         .edt_mdo_root()
         .ok_or_else(|| anyhow!("{:?} has no EDT .mdo root element", object.kind))?;
 
-    let needs_picture_ns = schema.edt_fields_in_order().iter().any(|spec| {
+    let needs_picture_ns = schema.edt_fields_iter().any(|spec| {
         spec.value_kind == ValueKind::Picture
             && object
                 .get(spec.id)
@@ -54,7 +106,7 @@ pub fn encode_edt_mdo_with_eol(object: &IrObject, profile: ProfileId, eol: &str)
         ));
     }
 
-    for spec in schema.edt_fields_in_order() {
+    for spec in schema.edt_fields_iter() {
         let Some(edt) = spec.edt else {
             continue;
         };
@@ -119,26 +171,20 @@ pub fn encode_edt_mdo_with_eol(object: &IrObject, profile: ProfileId, eol: &str)
                     spec.id.0
                 );
             }
-            (IrValue::Picture(picture), _) => match picture {
-                PictureIr::Empty => {}
-                PictureIr::Ref {
-                    reference,
-                    load_transparent,
-                } => {
-                    let derived = reference.starts_with("StdPicture.");
-                    if *load_transparent != derived {
-                        bail!(
-                            "picture `{reference}` has LoadTransparent={load_transparent}, which EDT cannot represent (expected {derived})"
-                        );
-                    }
-                    out.push_str(&format!(
-                        "  <{} xsi:type=\"core:PictureRef\">{eol}    <picture>{}</picture>{eol}  </{}>{eol}",
-                        edt.tag,
-                        escape_xml(reference),
-                        edt.tag
-                    ));
+            (IrValue::Picture(picture), _) => {
+                out.push_str(&crate::picture_codec::encode_edt_field(
+                    picture, edt.tag, eol,
+                )?);
+            }
+            (IrValue::TypePattern(pattern), _) => {
+                if crate::type_pattern::is_empty_pattern(pattern) {
+                    continue;
                 }
-            },
+                let nodes = crate::type_pattern::encode_edt(pattern, resolver)?;
+                out.push_str(&format!("  <{}>{eol}", edt.tag));
+                write_edt_type_nodes(&mut out, &nodes, "    ", eol);
+                out.push_str(&format!("  </{}>{eol}", edt.tag));
+            }
         }
     }
 
@@ -176,7 +222,7 @@ pub fn encode_edt_inline_entity_with_eol(
 ) -> Result<String> {
     check_profile_representability(object, profile)?;
     validate_profile_compatibility(object, profile)?;
-    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut out = String::with_capacity(256);
     out.push_str(&format!(
         "{indent}<{element_tag} uuid=\"{}\">{eol}",
@@ -184,7 +230,7 @@ pub fn encode_edt_inline_entity_with_eol(
     ));
     let field_indent = format!("{indent}  ");
     let nested_indent = format!("{indent}    ");
-    for spec in schema.edt_fields_in_order() {
+    for spec in schema.edt_fields_iter() {
         let Some(edt) = spec.edt else {
             continue;
         };
@@ -264,10 +310,45 @@ pub fn encode_edt_inline_entity_with_eol(
                     spec.id.0
                 );
             }
+            (IrValue::TypePattern(_), _) => {
+                bail!(
+                    "inline EDT entity `{element_tag}` does not support type description field `{}`",
+                    spec.id.0
+                );
+            }
         }
     }
     out.push_str(&format!("{indent}</{element_tag}>{eol}"));
     Ok(out)
+}
+
+fn write_edt_type_nodes(
+    out: &mut String,
+    nodes: &[crate::type_pattern::TypeNode],
+    indent: &str,
+    eol: &str,
+) {
+    for node in nodes {
+        let name = if node.prefix.is_empty() {
+            node.tag.to_owned()
+        } else {
+            format!("{}:{}", node.prefix, node.tag)
+        };
+        if node.children.is_empty() {
+            if node.text.is_empty() {
+                out.push_str(&format!("{indent}<{name}/>{eol}"));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{name}>{}</{name}>{eol}",
+                    escape_xml(&node.text)
+                ));
+            }
+        } else {
+            out.push_str(&format!("{indent}<{name}>{eol}"));
+            write_edt_type_nodes(out, &node.children, &format!("{indent}  "), eol);
+            out.push_str(&format!("{indent}</{name}>{eol}"));
+        }
+    }
 }
 
 /// Decodes a standalone XML fragment for an inline EDT entity (such as
@@ -283,7 +364,17 @@ pub fn decode_edt_inline_entity(
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,
 /// automatically restoring EDT's declared implicit defaults for omitted fields.
 pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve(kind, profile);
+    decode_edt_mdo_with_resolver(bytes, kind, profile, &MapResolver::default())
+}
+
+/// Decodes EDT `.mdo` XML with an explicit reference/type resolver.
+pub fn decode_edt_mdo_with_resolver(
+    bytes: &[u8],
+    kind: ObjectKind,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
     let doc = parse_xml_root(bytes)?;
     let uuid = doc
         .attr("uuid")
@@ -325,20 +416,14 @@ pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Res
                 list_acc.entry(spec.id).or_default().push(text.to_owned());
             }
             ValueKind::Picture => {
-                let reference = child
-                    .child("picture")
-                    .ok_or_else(|| anyhow!("EDT <picture> missing <picture> child"))?
-                    .text
-                    .trim()
-                    .to_owned();
-                let load_transparent = reference.starts_with("StdPicture.");
                 object.set(
                     spec.id,
-                    IrValue::Picture(PictureIr::Ref {
-                        reference,
-                        load_transparent,
-                    }),
+                    IrValue::Picture(crate::picture_codec::decode_edt_node(child)?),
                 );
+            }
+            ValueKind::TypeDescription => {
+                let pattern = crate::type_pattern::decode_edt(child, resolver)?;
+                object.set(spec.id, IrValue::TypePattern(pattern));
             }
             other => {
                 let value = IrValue::parse_text(other, Some(&child.text))?;
@@ -355,7 +440,7 @@ pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Res
     }
 
     // Restore EDT implicit defaults for omitted fields declared in the schema.
-    for spec in schema.edt_fields_in_order() {
+    for spec in schema.edt_fields_iter() {
         if object.get(spec.id).is_some() {
             continue;
         }
@@ -372,6 +457,20 @@ pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Res
             ValueKind::Picture => {
                 object.set(spec.id, IrValue::Picture(PictureIr::Empty));
             }
+            ValueKind::TypeDescription => {
+                object.set(
+                    spec.id,
+                    IrValue::TypePattern(ibcmd_restructure::brace::Brace::List(vec![
+                        ibcmd_restructure::brace::Brace::str("Pattern"),
+                    ])),
+                );
+            }
+            ValueKind::CommandGroup => {
+                object.set(spec.id, IrValue::Ref(String::new()));
+            }
+            ValueKind::Shortcut => {
+                object.set(spec.id, IrValue::Str(String::new()));
+            }
             ValueKind::DesignTimeRef { .. } => {
                 object.set(spec.id, IrValue::Ref(String::new()));
             }
@@ -383,6 +482,11 @@ pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Res
         }
     }
 
+    object.header = Some(crate::ir::header_from_fields(
+        &object,
+        schema,
+        &object.uuid.clone(),
+    ));
     validate_profile_compatibility(&object, profile)?;
     Ok(object)
 }
@@ -398,4 +502,64 @@ fn decode_edt_localized_entry(node: &XmlNode) -> Result<(String, String)> {
         .map(|v| v.text.clone())
         .unwrap_or_default();
     Ok((key, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_format_schema::role as role_schema;
+    use ibcmd_format_schema::{FieldId, SchemaRevision};
+
+    fn schema_with_v4_field() -> (ResolvedSchema, FieldId) {
+        let mut schema = ResolvedSchema::resolve(ObjectKind::Role, ProfileId::V8_3_27);
+        let mut future = schema
+            .fields
+            .iter()
+            .find(|field| field.id == role_schema::F_COMMENT)
+            .copied()
+            .expect("Role Comment field");
+        future.id = FieldId("Role.FutureV4Field");
+        future.since = SchemaRevision::V4;
+        future.xml.tag = "FutureV4Field";
+        future.edt = Some(ibcmd_format_schema::EdtBinding {
+            tag: "futureV4Field",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        });
+        let id = future.id;
+        schema.fields.push(future);
+        schema.edt_order.push(id);
+        (schema, id)
+    }
+
+    #[test]
+    fn mdo_writer_downgrades_by_dropping_v4_properties() {
+        let (schema, future_id) = schema_with_v4_field();
+        let mut object = IrObject::new(ObjectKind::Role, "00090429-5429-451f-ab46-3a46bc232a60");
+        object.set(role_schema::F_NAME, IrValue::Str("Роль".to_owned()));
+        object.set(
+            role_schema::F_SYNONYM,
+            IrValue::Localized(vec![("ru".to_owned(), "Роль".to_owned())]),
+        );
+        object.set(role_schema::F_COMMENT, IrValue::Str(String::new()));
+        object.set(future_id, IrValue::Str("future".to_owned()));
+
+        let v3 = encode_edt_mdo_with_schema(
+            &object,
+            &schema.for_target(SchemaRevision::V3),
+            "\n",
+            &MapResolver::default(),
+        )
+        .unwrap();
+        assert!(!v3.contains("futureV4Field"), "{v3}");
+
+        let v4 = encode_edt_mdo_with_schema(
+            &object,
+            &schema.for_target(SchemaRevision::V4),
+            "\n",
+            &MapResolver::default(),
+        )
+        .unwrap();
+        assert!(v4.contains("<futureV4Field>future</futureV4Field>"), "{v4}");
+    }
 }

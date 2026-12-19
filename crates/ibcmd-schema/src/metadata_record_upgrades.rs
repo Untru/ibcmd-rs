@@ -245,12 +245,6 @@ impl LegacyMetadataRecordLayout {
     pub fn document_journal_owner(members: usize, attribute_prefix: &str) -> bool {
         members == 17 && attribute_prefix == "{1,{1,6,{-60003},"
     }
-    pub fn command_group_owner(tag: &str, members: usize) -> bool {
-        tag == "3" && members == 7
-    }
-    pub fn command_picture(tag: &str, members: usize) -> bool {
-        tag == "3" && members == 8
-    }
     pub fn common_command_root(tag: &str, members: usize) -> bool {
         tag == "1" && members == 3
     }
@@ -404,7 +398,6 @@ mod tests {
         );
         assert!(!ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{24,x}"));
         assert!(ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{27,x}"));
-        assert!(!LegacyMetadataRecordLayout::command_picture("4", 8));
         assert!(!LegacyMetadataRecordLayout::common_command_envelope("2", 3));
     }
     #[test]

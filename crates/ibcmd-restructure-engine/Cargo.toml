@@ -12,6 +12,7 @@ ibcmd-1c-text = { path = "../ibcmd-1c-text" }
 ibcmd-compiler-families = { path = "../ibcmd-compiler-families" }
 ibcmd-form-body = { path = "../ibcmd-form-body" }
 ibcmd-format-schema = { path = "../ibcmd-format-schema" }
+ibcmd-ir = { path = "../ibcmd-ir" }
 ibcmd-metadata-model = { path = "../ibcmd-metadata-model" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 ibcmd-restructure = { path = "../ibcmd-restructure" }

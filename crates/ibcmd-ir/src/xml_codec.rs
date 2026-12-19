@@ -5,13 +5,14 @@
 //! only for `>= V8_5_1`) directly from [`ResolvedSchema`].
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_format_schema::md_object::WriteTarget;
 use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, ValueKind, XmlEmptyStyle};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::ir::{
-    IrObject, IrValue, LocalizedText, PictureIr, check_profile_representability,
-    validate_profile_compatibility,
+    IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver,
+    check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
 
 const UTF8_BOM: &str = "\u{feff}";
@@ -66,11 +67,16 @@ const XML_HEADER_2_21_PREFIX: &str = concat!(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct XmlNode {
+pub struct XmlNode {
     pub local: String,
+    pub prefix: String,
     pub attrs: Vec<(String, String)>,
     pub text: String,
     pub children: Vec<XmlNode>,
+    /// `xmlns[:prefix]` declarations on this element, in document order.
+    pub namespaces: Vec<(String, String)>,
+    /// Resolved namespace URI of a QName-valued `<Type>`/`<TypeSet>` text.
+    pub type_name_namespace: Option<String>,
 }
 
 impl XmlNode {
@@ -84,6 +90,30 @@ impl XmlNode {
     pub fn child(&self, local: &str) -> Option<&XmlNode> {
         self.children.iter().find(|c| c.local == local)
     }
+
+    pub fn child_text(&self, local: &str) -> Option<&str> {
+        self.child(local).map(|child| child.text.as_str())
+    }
+}
+
+fn resolve_type_name_namespace(node: &mut XmlNode, ancestors: &[XmlNode]) {
+    if !ibcmd_schema::metadata_storage_facts::type_description_name_member(&node.local) {
+        return;
+    }
+    let Some((prefix, _)) = node.text.trim().split_once(':') else {
+        return;
+    };
+    node.type_name_namespace = node
+        .namespaces
+        .iter()
+        .chain(
+            ancestors
+                .iter()
+                .rev()
+                .flat_map(|ancestor| ancestor.namespaces.iter()),
+        )
+        .find(|(name, _)| name == prefix)
+        .map(|(_, uri)| uri.clone());
 }
 
 pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
@@ -95,24 +125,33 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
 
     let make_node = |e: &BytesStart<'_>, reader: &Reader<&[u8]>| -> Result<XmlNode> {
         let qname = String::from_utf8(e.name().as_ref().to_vec())?;
-        let local = qname
+        let (prefix, local) = qname
             .rsplit_once(':')
-            .map_or(qname.as_str(), |(_, l)| l)
-            .to_owned();
+            .map_or(("", qname.as_str()), |(prefix, local)| (prefix, local));
         let mut attrs = Vec::new();
+        let mut namespaces = Vec::new();
         for attr in e.attributes().with_checks(false) {
             let attr = attr?;
             let key = String::from_utf8(attr.key.as_ref().to_vec())?;
             let val = attr
                 .decode_and_unescape_value(reader.decoder())?
                 .into_owned();
-            attrs.push((key, val));
+            if key == "xmlns" {
+                namespaces.push((String::new(), val));
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                namespaces.push((prefix.to_owned(), val));
+            } else {
+                attrs.push((key, val));
+            }
         }
         Ok(XmlNode {
-            local,
+            local: local.to_owned(),
+            prefix: prefix.to_owned(),
             attrs,
             text: String::new(),
             children: Vec::new(),
+            namespaces,
+            type_name_namespace: None,
         })
     };
 
@@ -122,7 +161,8 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
                 stack.push(make_node(&e, &reader)?);
             }
             Event::Empty(e) => {
-                let node = make_node(&e, &reader)?;
+                let mut node = make_node(&e, &reader)?;
+                resolve_type_name_namespace(&mut node, &stack);
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
                 } else {
@@ -160,7 +200,8 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
                 }
             }
             Event::End(_) => {
-                let finished = stack.pop().ok_or_else(|| anyhow!("unbalanced XML end"))?;
+                let mut finished = stack.pop().ok_or_else(|| anyhow!("unbalanced XML end"))?;
+                resolve_type_name_namespace(&mut finished, &stack);
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(finished);
                 } else {
@@ -189,8 +230,37 @@ pub fn decode_metadata_xml(
     profile: ProfileId,
     strict_unknown: bool,
 ) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve(kind, profile);
+    decode_metadata_xml_with_resolver(
+        bytes,
+        kind,
+        profile,
+        strict_unknown,
+        &MapResolver::default(),
+    )
+}
+
+/// Decodes Designer `<MetaDataObject>` XML with explicit reference/type resolver.
+pub fn decode_metadata_xml_with_resolver(
+    bytes: &[u8],
+    kind: ObjectKind,
+    profile: ProfileId,
+    strict_unknown: bool,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
     let doc = parse_xml_root(bytes)?;
+    decode_metadata_xml_node(&doc, kind, profile, strict_unknown, resolver)
+}
+
+/// Decodes an already parsed `<MetaDataObject>` DOM node directly, without
+/// serializing it back to XML and parsing again.
+pub fn decode_metadata_xml_node(
+    doc: &XmlNode,
+    kind: ObjectKind,
+    profile: ProfileId,
+    strict_unknown: bool,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
     if doc.local != "MetaDataObject" {
         bail!("expected <MetaDataObject>, got <{}>", doc.local);
     }
@@ -216,7 +286,7 @@ pub fn decode_metadata_xml(
             }
             continue;
         };
-        let value = decode_xml_field(child, spec.value_kind)?;
+        let value = decode_xml_field(child, spec.value_kind, resolver)?;
         object.set(spec.id, value);
     }
 
@@ -237,11 +307,20 @@ pub fn decode_metadata_xml(
         }
     }
 
+    object.header = Some(crate::ir::header_from_fields(
+        &object,
+        schema,
+        &object.uuid.clone(),
+    ));
     validate_profile_compatibility(&object, profile)?;
     Ok(object)
 }
 
-fn decode_xml_field(node: &XmlNode, kind: ValueKind) -> Result<IrValue> {
+fn decode_xml_field(
+    node: &XmlNode,
+    kind: ValueKind,
+    resolver: &dyn RefResolver,
+) -> Result<IrValue> {
     match kind {
         ValueKind::Localized => {
             let mut pairs = LocalizedText::new();
@@ -281,19 +360,20 @@ fn decode_xml_field(node: &XmlNode, kind: ValueKind) -> Result<IrValue> {
             }
             Ok(IrValue::RefList(refs))
         }
-        ValueKind::Picture => {
-            let Some(ref_node) = node.child("Ref") else {
-                return Ok(IrValue::Picture(PictureIr::Empty));
-            };
-            let load_transparent = node
-                .child("LoadTransparent")
-                .map(|n| n.text.trim() == "true")
-                .unwrap_or(true);
-            Ok(IrValue::Picture(PictureIr::Ref {
-                reference: ref_node.text.trim().to_owned(),
-                load_transparent,
-            }))
+        ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_designer_xml(
+            node,
+        )?)),
+        ValueKind::CommandGroup => {
+            let reference = node.text.trim();
+            if reference.is_empty() {
+                bail!("empty command group");
+            }
+            Ok(IrValue::Ref(reference.to_owned()))
         }
+        ValueKind::Shortcut => Ok(IrValue::Str(node.text.trim().to_owned())),
+        ValueKind::TypeDescription => Ok(IrValue::TypePattern(
+            crate::type_pattern::decode_designer(node, resolver)?,
+        )),
         other => IrValue::parse_text(other, Some(&node.text)),
     }
 }
@@ -301,10 +381,50 @@ fn decode_xml_field(node: &XmlNode, kind: ValueKind) -> Result<IrValue> {
 /// Encodes [`IrObject`] into exact native Designer XML (UTF-8 BOM, CRLF, tabs)
 /// directly in `profile`'s canonical property order.
 pub fn encode_metadata_xml(object: &IrObject, profile: ProfileId) -> Result<String> {
+    encode_metadata_xml_with_resolver(object, profile, &MapResolver::default())
+}
+
+/// Encodes Designer XML with an explicit reference/type resolver.
+pub fn encode_metadata_xml_with_resolver(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     check_profile_representability(object, profile)?;
     validate_profile_compatibility(object, profile)?;
-    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
+    encode_metadata_xml_with_schema(object, profile, schema, resolver)
+}
 
+/// Encodes [`IrObject`] into Designer XML projected to `target` schema
+/// revision. Properties newer than `target` are dropped instead of refused.
+pub fn encode_metadata_xml_to(
+    object: &IrObject,
+    profile: ProfileId,
+    target: WriteTarget,
+) -> Result<String> {
+    encode_metadata_xml_to_with_resolver(object, profile, target, &MapResolver::default())
+}
+
+/// Encodes Designer XML projected to `target` with an explicit resolver.
+pub fn encode_metadata_xml_to_with_resolver(
+    object: &IrObject,
+    profile: ProfileId,
+    target: WriteTarget,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
+    let schema = ResolvedSchema::resolve_for_target_cached(object.kind, profile, target.schema);
+    check_schema_representability(object, schema)?;
+    validate_profile_compatibility(object, profile)?;
+    encode_metadata_xml_with_schema(object, profile, schema, resolver)
+}
+
+fn encode_metadata_xml_with_schema(
+    object: &IrObject,
+    profile: ProfileId,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     let mut out = String::with_capacity(2048);
     out.push_str(UTF8_BOM);
     if profile.has_palette_namespace() {
@@ -319,7 +439,7 @@ pub fn encode_metadata_xml(object: &IrObject, profile: ProfileId) -> Result<Stri
     out.push_str(&format!("\t<{root_tag} uuid=\"{}\">\r\n", object.uuid));
     out.push_str("\t\t<Properties>\r\n");
 
-    for spec in schema.xml_fields_in_order() {
+    for spec in schema.xml_fields_iter() {
         let Some(value) = object.get(spec.id) else {
             if spec.xml.empty_style == XmlEmptyStyle::SelfClosing {
                 if let Some(default_xml) = spec.xml.default_xml {
@@ -336,7 +456,10 @@ pub fn encode_metadata_xml(object: &IrObject, profile: ProfileId) -> Result<Stri
                         | ValueKind::Localized
                         | ValueKind::DesignTimeRef { .. }
                         | ValueKind::DesignTimeRefList { .. }
-                        | ValueKind::Picture => true,
+                        | ValueKind::Picture
+                        | ValueKind::CommandGroup
+                        | ValueKind::Shortcut
+                        | ValueKind::TypeDescription => true,
                         ValueKind::Enum(map) => map.from_xml(None).is_some(),
                         ValueKind::Bool | ValueKind::Int | ValueKind::VersionToken => false,
                     };
@@ -359,6 +482,7 @@ pub fn encode_metadata_xml(object: &IrObject, profile: ProfileId) -> Result<Stri
             spec.xml.empty_style,
             spec.xml.default_xml,
             value,
+            resolver,
         )?;
     }
 
@@ -390,9 +514,9 @@ pub fn encode_form_element_properties_xml(
     indent: &str,
 ) -> Result<String> {
     check_profile_representability(object, profile)?;
-    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut out = String::new();
-    for spec in schema.xml_fields_in_order() {
+    for spec in schema.xml_fields_iter() {
         if let Some(value) = object.get(spec.id) {
             write_xml_field(
                 &mut out,
@@ -401,6 +525,7 @@ pub fn encode_form_element_properties_xml(
                 spec.xml.empty_style,
                 spec.xml.default_xml,
                 value,
+                &MapResolver::default(),
             )?;
         }
     }
@@ -413,7 +538,7 @@ pub fn decode_form_element_properties_xml(
     kind: ObjectKind,
     profile: ProfileId,
 ) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve(kind, profile);
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
     let doc = parse_xml_root(xml_fragment.as_bytes())?;
     let mut object = IrObject::new(kind, "");
     for child in &doc.children {
@@ -423,7 +548,7 @@ pub fn decode_form_element_properties_xml(
                 child.local
             );
         };
-        let value = decode_xml_field(child, spec.value_kind)?;
+        let value = decode_xml_field(child, spec.value_kind, &MapResolver::default())?;
         object.set(spec.id, value);
     }
     Ok(object)
@@ -436,6 +561,7 @@ fn write_xml_field(
     empty_style: XmlEmptyStyle,
     default_xml: Option<&str>,
     value: &IrValue,
+    resolver: &dyn RefResolver,
 ) -> Result<()> {
     if empty_style == XmlEmptyStyle::OmitWhenDefault && value.matches_default(default_xml) {
         return Ok(());
@@ -505,30 +631,90 @@ fn write_xml_field(
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
         }
-        IrValue::Picture(picture) => match picture {
-            PictureIr::Empty => {
+        IrValue::Picture(picture) => {
+            let rendered = crate::picture_codec::encode_designer_xml(picture);
+            if rendered.children.is_empty() && !matches!(picture, PictureIr::Empty) {
+                bail!("picture encoder returned an empty non-empty picture");
+            }
+            if rendered.children.is_empty() {
                 if empty_style == XmlEmptyStyle::SelfClosing {
                     out.push_str(&format!("{indent}<{tag}/>\r\n"));
                 }
-            }
-            PictureIr::Ref {
-                reference,
-                load_transparent,
-            } => {
+            } else {
                 out.push_str(&format!("{indent}<{tag}>\r\n"));
-                out.push_str(&format!(
-                    "{indent}\t<xr:Ref>{}</xr:Ref>\r\n",
-                    escape_xml(reference)
-                ));
-                out.push_str(&format!(
-                    "{indent}\t<xr:LoadTransparent>{}</xr:LoadTransparent>\r\n",
-                    if *load_transparent { "true" } else { "false" }
-                ));
+                for child in &rendered.children {
+                    write_xml_node(out, child, &format!("{indent}\t"))?;
+                }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
-        },
+        }
+        IrValue::TypePattern(pattern) => {
+            if crate::type_pattern::is_empty_pattern(pattern) {
+                if empty_style == XmlEmptyStyle::SelfClosing {
+                    out.push_str(&format!("{indent}<{tag}/>\r\n"));
+                }
+                return Ok(());
+            }
+            let nodes = crate::type_pattern::encode_designer(pattern, resolver)?;
+            out.push_str(&format!("{indent}<{tag}>\r\n"));
+            write_type_nodes(out, &nodes, &format!("{indent}\t"));
+            out.push_str(&format!("{indent}</{tag}>\r\n"));
+        }
     }
     Ok(())
+}
+
+fn write_xml_node(out: &mut String, node: &XmlNode, indent: &str) -> Result<()> {
+    let name = if node.prefix.is_empty() {
+        node.local.clone()
+    } else {
+        format!("{}:{}", node.prefix, node.local)
+    };
+    let mut attrs = String::new();
+    for (key, value) in &node.attrs {
+        attrs.push_str(&format!(" {key}=\"{}\"", escape_xml(value)));
+    }
+    if node.children.is_empty() {
+        if node.text.is_empty() {
+            out.push_str(&format!("{indent}<{name}{attrs}/>\r\n"));
+        } else {
+            out.push_str(&format!(
+                "{indent}<{name}{attrs}>{}</{name}>\r\n",
+                escape_xml(&node.text)
+            ));
+        }
+    } else {
+        out.push_str(&format!("{indent}<{name}{attrs}>\r\n"));
+        for child in &node.children {
+            write_xml_node(out, child, &format!("{indent}\t"))?;
+        }
+        out.push_str(&format!("{indent}</{name}>\r\n"));
+    }
+    Ok(())
+}
+
+fn write_type_nodes(out: &mut String, nodes: &[crate::type_pattern::TypeNode], indent: &str) {
+    for node in nodes {
+        let name = if node.prefix.is_empty() {
+            node.tag.to_owned()
+        } else {
+            format!("{}:{}", node.prefix, node.tag)
+        };
+        if node.children.is_empty() {
+            if node.text.is_empty() {
+                out.push_str(&format!("{indent}<{name}/>\r\n"));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{name}>{}</{name}>\r\n",
+                    escape_xml(&node.text)
+                ));
+            }
+        } else {
+            out.push_str(&format!("{indent}<{name}>\r\n"));
+            write_type_nodes(out, &node.children, &format!("{indent}\t"));
+            out.push_str(&format!("{indent}</{name}>\r\n"));
+        }
+    }
 }
 
 pub(crate) fn escape_xml(input: &str) -> String {
@@ -542,4 +728,62 @@ pub(crate) fn escape_xml(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_format_schema::language as lang_schema;
+    use ibcmd_format_schema::{FieldId, SchemaRevision};
+
+    fn schema_with_v4_field() -> (ResolvedSchema, FieldId) {
+        let mut schema = ResolvedSchema::resolve(ObjectKind::Language, ProfileId::V8_3_27);
+        let mut future = schema
+            .fields
+            .iter()
+            .find(|field| field.id == lang_schema::F_LANGUAGE_CODE)
+            .copied()
+            .expect("LanguageCode field");
+        future.id = FieldId("Language.FutureV4Field");
+        future.since = SchemaRevision::V4;
+        future.xml.tag = "FutureV4Field";
+        future.edt = None;
+        let id = future.id;
+        schema.fields.push(future);
+        schema.xml_order.push(id);
+        (schema, id)
+    }
+
+    #[test]
+    fn xml_writer_downgrades_by_dropping_v4_properties() {
+        let (schema, future_id) = schema_with_v4_field();
+        let mut object =
+            IrObject::new(ObjectKind::Language, "00090429-5429-451f-ab46-3a46bc232a60");
+        object.set(lang_schema::F_NAME, IrValue::Str("Русский".to_owned()));
+        object.set(
+            lang_schema::F_SYNONYM,
+            IrValue::Localized(vec![("ru".to_owned(), "Русский".to_owned())]),
+        );
+        object.set(lang_schema::F_COMMENT, IrValue::Str(String::new()));
+        object.set(lang_schema::F_LANGUAGE_CODE, IrValue::Str("ru".to_owned()));
+        object.set(future_id, IrValue::Str("future".to_owned()));
+
+        let v3 = encode_metadata_xml_with_schema(
+            &object,
+            ProfileId::V8_3_27,
+            &schema.for_target(SchemaRevision::V3),
+            &MapResolver::default(),
+        )
+        .unwrap();
+        assert!(!v3.contains("FutureV4Field"), "{v3}");
+
+        let v4 = encode_metadata_xml_with_schema(
+            &object,
+            ProfileId::V8_3_27,
+            &schema.for_target(SchemaRevision::V4),
+            &MapResolver::default(),
+        )
+        .unwrap();
+        assert!(v4.contains("<FutureV4Field>future</FutureV4Field>"), "{v4}");
+    }
 }

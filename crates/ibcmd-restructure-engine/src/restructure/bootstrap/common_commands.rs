@@ -1,32 +1,58 @@
 //! Cache values of a verified native CommonCommand descriptor.
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_ir::ir::{IrObject, PictureIr};
+use ibcmd_ir::si_project::project_common_command_si;
 use ibcmd_metadata_model::metadata_model::{
-    DescriptorContext, ObjectXml,
-    common::{CommonCommand, PictureSource, crlf_strings, localized_brace},
-    xml::{Element, MetadataXml},
+    ContextResolver, DescriptorContext,
+    common::{Header, Localized, crlf_strings, localized_brace},
+    decode_metadata_element, projection,
 };
-use ibcmd_restructure::{brace::Brace, service_cache::command_service_cache as layout};
+use ibcmd_restructure::brace::Brace;
+use ibcmd_restructure::service_cache::command_service_cache as layout;
 use std::path::Path;
 
-use super::command_groups::{typed, validate_picture_identity};
+use super::command_groups::typed;
 use crate::restructure::caches::help_props::Entry;
+
+/// Command facts used by the service-cache bootstrap. They are projected from
+/// the shared schema-driven IR object, not re-parsed here.
+pub(super) struct CommandFacts {
+    pub header: Header,
+    /// Resolved command-group UUID.
+    pub group: String,
+    pub tooltip: Localized,
+    pub picture: PictureIr,
+    /// `{0,<key>,<modifiers>}`, `{0,0,0}` when none.
+    pub shortcut: Brace,
+    pub representation: i64,
+    pub parameter_type: Brace,
+    pub parameter_use_mode: i64,
+    pub modifies_data: bool,
+    pub include_help_in_contents: bool,
+}
 
 pub(super) fn decode(
     xml: &[u8],
-    path: &Path,
+    _path: &Path,
     context: &DescriptorContext,
-) -> Result<CommonCommand> {
-    let doc = MetadataXml::parse(xml)?;
-    decode_element(doc.object()?, layout::COMMON_COMMAND_KIND, path, context)
+) -> Result<CommandFacts> {
+    let doc = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(xml)?;
+    decode_element(
+        doc.object()?,
+        layout::COMMON_COMMAND_KIND,
+        Path::new(""),
+        context,
+    )
 }
 
 pub(super) fn decode_element(
-    element: &Element,
+    element: &ibcmd_metadata_model::metadata_model::xml::Element,
     kind: &str,
-    path: &Path,
+    _path: &Path,
     context: &DescriptorContext,
-) -> Result<CommonCommand> {
+) -> Result<CommandFacts> {
     ensure!(element.name == kind, "command descriptor kind mismatch");
     let props = element
         .child("Properties")
@@ -49,25 +75,29 @@ pub(super) fn decode_element(
             super::wire_uuid(identity).context("invalid command parameter type UUID")?;
         }
     }
-    let command = CommonCommand::from_xml(
-        &ObjectXml {
-            element,
-            kind,
-            uuid: element
-                .attr("uuid")
-                .context("common command identity")?
-                .to_owned(),
-            name: props
-                .child_text("Name")
-                .context("common command name")?
-                .to_owned(),
-            path,
-        },
-        context,
-    )?;
-    super::wire_uuid(&command.group).context("invalid command group UUID")?;
-    validate_picture_identity(&command.picture)?;
-    Ok(command)
+    let object = decode_metadata_element(element, ObjectKind::CommonCommand, context)?;
+    command_facts(&object, context)
+}
+
+fn command_facts(object: &IrObject, context: &DescriptorContext) -> Result<CommandFacts> {
+    let profile = ProfileId::from_xml_version(&context.version)
+        .context("unsupported metadata XML version for command projection")?;
+    let resolver = ContextResolver(context);
+    let si = project_common_command_si(object, profile, &resolver)?;
+    super::wire_uuid(&si.group).context("invalid command group UUID")?;
+    let picture = projection::resolve_picture_for_storage(&si.picture, context)?;
+    Ok(CommandFacts {
+        header: projection::header(object),
+        group: si.group,
+        tooltip: si.tooltip,
+        picture,
+        shortcut: si.shortcut,
+        representation: si.representation,
+        parameter_type: si.parameter_type,
+        parameter_use_mode: si.parameter_use_mode,
+        modifies_data: si.modifies_data,
+        include_help_in_contents: si.include_help_in_contents,
+    })
 }
 
 fn numeric(id: &str, value: i64) -> (String, Brace) {
@@ -77,7 +107,7 @@ fn numeric(id: &str, value: i64) -> (String, Brace) {
     )
 }
 
-pub(super) fn properties(command: &CommonCommand) -> Result<Entry> {
+pub(super) fn properties(command: &CommandFacts) -> Result<Entry> {
     let mut props = Vec::new();
     props.push(typed(
         layout::COMMAND_IDENTITY,
@@ -102,8 +132,13 @@ pub(super) fn properties(command: &CommonCommand) -> Result<Entry> {
             ]),
         ));
     }
-    if command.picture.source != PictureSource::None {
-        props.push(typed(layout::COMMAND_PICTURE, command.picture.to_brace()));
+    if !command.picture.is_empty() {
+        let picture = ibcmd_ir::picture_codec::encode_brace(
+            &command.picture,
+            &ibcmd_ir::ir::MapResolver::default(),
+            "common command picture",
+        )?;
+        props.push(typed(layout::COMMAND_PICTURE, picture));
     }
     if command.representation != layout::DEFAULT_REPRESENTATION {
         props.push(numeric(

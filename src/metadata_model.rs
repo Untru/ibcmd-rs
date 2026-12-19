@@ -105,7 +105,7 @@ pub mod common {
         reason = "the re-export hides a widened item from the public glob"
     )]
     pub(crate) use ibcmd_metadata_model::metadata_model::common::{
-        MAIN_SERVER_UNAVAILABLE_BEHAVIORS, PARAMETER_USE_MODES, REPRESENTATIONS,
+        MAIN_SERVER_UNAVAILABLE_BEHAVIORS, PARAMETER_USE_MODES,
     };
 }
 
