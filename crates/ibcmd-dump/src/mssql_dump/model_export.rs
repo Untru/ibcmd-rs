@@ -152,13 +152,13 @@ fn root_text_row(texts: &[MetadataTextRow]) -> Option<&MetadataTextRow> {
 pub(super) type IndependentInputs = HashMap<String, (Vec<u8>, String)>;
 
 fn original_for_names<'a>(
-    inputs: Option<&'a IndependentInputs>,
+    inputs: &'a IndependentInputs,
     file_name: &str,
     kind: &str,
     stored: &[u8],
 ) -> Result<Cow<'a, [u8]>> {
     if is_independent_leaf(kind)
-        && let Some((source, raw)) = inputs.and_then(|rows| rows.get(file_name))
+        && let Some((source, raw)) = inputs.get(file_name)
         && source == stored
     {
         return Ok(Cow::Borrowed(raw.as_bytes()));
@@ -168,8 +168,10 @@ fn original_for_names<'a>(
 
 /// What each metadata row is, from the rows alone.
 pub(super) struct ModelPlan {
-    /// Only prepare output eagerly when every descriptor will be exported.
-    pub(super) independent_inputs: Option<IndependentInputs>,
+    /// Only selected descriptors are eligible for eager output.
+    pub(super) independent_inputs: IndependentInputs,
+    #[cfg(test)]
+    descriptor_decodes: std::sync::atomic::AtomicUsize,
     version: String,
     compatibility_mode: Option<String>,
     compat: Compat,
@@ -183,6 +185,12 @@ pub(super) struct ModelPlan {
 }
 
 impl ModelPlan {
+    #[cfg(test)]
+    fn count_decode(&self) {
+        self.descriptor_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(super) fn new(
         metadata_rows: &[ConfigRow],
         texts: &[MetadataTextRow],
@@ -292,7 +300,9 @@ impl ModelPlan {
             kinds.retain(|uuid, _| !owned_kinds.contains_key(uuid));
         }
         Self {
-            independent_inputs: None,
+            independent_inputs: IndependentInputs::new(),
+            #[cfg(test)]
+            descriptor_decodes: Default::default(),
             version: source_version.as_str().to_string(),
             compatibility_mode,
             compat,
@@ -495,7 +505,7 @@ impl ModelExport {
             ..ModelIndexReport::default()
         };
 
-        let independent = plan.independent_inputs.take();
+        let independent = std::mem::take(&mut plan.independent_inputs);
         // Every top-level object (and the root) of a kind with
         // `object_names`, in parallel.
         let named = parallel::install_memory_bound_or_inline(|| {
@@ -520,25 +530,24 @@ impl ModelExport {
                             .ok_or_else(|| anyhow!("no stored row"))?
                             .binary_bytes()?
                             .into_owned();
-                        let raw = original_for_names(
-                            independent.as_ref(),
-                            &row.file_name,
-                            kind,
-                            &stored,
-                        )?;
+                        let raw = original_for_names(&independent, &row.file_name, kind, &stored)?;
                         let ((names, descriptor), upgraded) = decode_raw_or_upgraded_used(
                             &raw,
                             &row.file_name,
                             Some(kind),
                             |text, upgraded| {
                                 let tree = parse_row(text)?;
-                                if independent.is_some()
+                                if matches!(raw, Cow::Borrowed(_))
                                     && !upgraded
                                     && let Some((names, xml)) =
                                         prepare_independent_xml(kind, &tree, &plan.version)
                                 {
+                                    #[cfg(test)]
+                                    plan.count_decode();
                                     return Ok((names, Some(PreparedDescriptor::Xml(xml))));
                                 }
+                                #[cfg(test)]
+                                plan.count_decode();
                                 let names = object_names(kind, &tree)?;
                                 let retained = retain_row.then_some(PreparedDescriptor::Tree(tree));
                                 Ok((names, retained))
@@ -828,6 +837,8 @@ impl ModelExport {
         tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
         upgraded: bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.plan.count_decode();
         if try_decode_descriptor_ir(kind, tree, &self.context)?.is_some() {
             return Ok(());
         }
@@ -842,6 +853,8 @@ impl ModelExport {
         tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
         upgraded: bool,
     ) -> Result<RenderedRow> {
+        #[cfg(test)]
+        self.plan.count_decode();
         if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
             return Ok(RenderedRow::Xml(xml));
         }
@@ -1440,29 +1453,27 @@ mod tests {
             let mut plan = ModelPlan::new_with_options(&rows, &texts, version, true);
             plan.independent_inputs = independent_inputs;
             let id = &rows[0].file_name;
+            let commands = build_metadata_command_reference_index_from_texts(&texts);
+            let command = &commands[id];
+            assert_eq!(command.kind, "CommonModule");
+            assert_eq!(command.name, "Модуль");
+            assert!(command.use_standard_commands);
+            assert!(eds_export::build(&texts, version.as_str()).is_none());
+            assert!(eds_export::owner_names(&texts).is_empty());
             let stored = rows[0].binary_bytes().unwrap();
             assert!(matches!(
-                original_for_names(
-                    plan.independent_inputs.as_ref(),
-                    id,
-                    "CommonModule",
-                    &stored
-                )
-                .unwrap(),
+                original_for_names(&plan.independent_inputs, id, "CommonModule", &stored).unwrap(),
                 Cow::Borrowed(_)
             ));
             let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
             assert_eq!(model.names().name(id), Some("CommonModule.Модуль"));
-            let ready = model
-                .with_stored_row(
-                    id,
-                    &stored,
-                    "CommonModule",
-                    |xml| xml.as_bytes().to_vec(),
-                    |_, _| panic!("unchanged descriptor decoded again after building names"),
-                )
-                .unwrap();
-            assert_eq!(ready, golden);
+            let decodes = || {
+                model
+                    .plan
+                    .descriptor_decodes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            assert_eq!(decodes(), 1);
             model.validate_descriptor_values(id, &stored).unwrap();
             let exported = model.export_row(&texts[0], &stored).unwrap().unwrap();
             assert_eq!(
@@ -1470,6 +1481,7 @@ mod tests {
                 PathBuf::from("CommonModules/Модуль.xml")
             );
             assert_eq!(exported.xml, golden);
+            assert_eq!(decodes(), 1);
 
             let changed = std::str::from_utf8(golden)
                 .unwrap()
@@ -1477,12 +1489,13 @@ mod tests {
             let updated = common_module_row(changed.as_bytes(), profile);
             let bytes = updated.binary_bytes().unwrap();
             let (_, inputs) = audit_for_model(&rows, true);
-            let raw = original_for_names(inputs.as_ref(), id, "CommonModule", &bytes).unwrap();
+            let raw = original_for_names(&inputs, id, "CommonModule", &bytes).unwrap();
             assert!(matches!(raw, Cow::Owned(_)));
             assert_eq!(raw.as_ref(), raw_row_bytes(&bytes).unwrap());
             let fresh = model.export_row(&texts[0], &bytes).unwrap().unwrap();
             assert_ne!(fresh.xml, exported.xml);
             assert_eq!(fresh.xml, changed.as_bytes());
+            assert_eq!(decodes(), 2);
         }
     }
 
@@ -1533,6 +1546,27 @@ mod tests {
             let mut plan = ModelPlan::new_with_options(&rows, &texts, version, true);
             plan.independent_inputs = independent_inputs;
             let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
+            // Selecting just the job still needs the module name, but not its XML.
+            let (selected, inputs) = audit_for_model(&rows[..1], true);
+            let index = metadata_for_index(&rows, &rows[..1], &selected.rows);
+            let mut partial = ModelPlan::new_with_options(&rows, &index, version, true);
+            partial.independent_inputs = inputs;
+            let partial =
+                ModelExport::build(partial, &rows, &index, &[], None, None, None).unwrap();
+            let module = &rows[1].file_name;
+            assert!(matches!(
+                model.prepared_rows[module].descriptor,
+                PreparedDescriptor::Xml(_)
+            ));
+            assert!(matches!(
+                partial.prepared_rows[module].descriptor,
+                PreparedDescriptor::Tree(_)
+            ));
+            let job = partial
+                .export_row(&index[0], &rows[0].binary_bytes().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.xml, *files[0].1);
             for ((row, text), (path, xml)) in rows.iter().zip(&texts).zip(&files) {
                 let out = model
                     .export_row(text, &row.binary_bytes().unwrap())
@@ -1642,7 +1676,8 @@ mod tests {
         names.insert_name(catalog, "Catalog.Owner.2026");
         names.insert_name(form, "Catalog.Owner.2026.Form.Form.1");
         let plan = ModelPlan {
-            independent_inputs: None,
+            independent_inputs: IndependentInputs::new(),
+            descriptor_decodes: Default::default(),
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
@@ -1683,7 +1718,8 @@ mod tests {
         let mut names = NameIndex::default();
         names.insert_name(catalog, "Catalog.Owner.");
         let plan = ModelPlan {
-            independent_inputs: None,
+            independent_inputs: IndependentInputs::new(),
+            descriptor_decodes: Default::default(),
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
@@ -1705,7 +1741,8 @@ mod tests {
         names.insert_name(first, "Catalog.Owner.2026.Form.Form.1");
         names.insert_name(second, "Catalog.Owner.2026.Form.form.1");
         let plan = ModelPlan {
-            independent_inputs: None,
+            independent_inputs: IndependentInputs::new(),
+            descriptor_decodes: Default::default(),
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),

@@ -86,18 +86,6 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
     index
 }
 
-/// The `<UseStandardCommands>` of a kind whose row the metadata model decodes,
-/// read at the slot the model writes the object's own XML from. The platform
-/// keeps the raw `<code>:<uuid>` sentinel for such an object when it is
-/// `false`: measured on a database whose staged constant has
-/// `<UseStandardCommands>false</UseStandardCommands>`, where the subsystem that
-/// hides the constant's `Open` command prints the sentinel and this export
-/// printed the name.
-fn model_use_standard_commands(kind: &str, text: &str) -> Option<bool> {
-    let row = ibcmd_metadata_model::metadata_model::brace::parse_row(text.as_bytes()).ok()?;
-    ibcmd_metadata_model::metadata_model::simple::export::use_standard_commands(kind, &row)
-}
-
 /// The target's own `<UseStandardCommands>`, read through the same decoder and
 /// at the same slot the kind's own properties parser uses -- offset 31 of the
 /// normalized owner fields for `Catalog`, offset 23 for `Document`, logical
@@ -185,7 +173,9 @@ fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeade
         // document's own `Documents/<name>.xml`, through the same owner-graph
         // decoder.
         "Document" => owner_graph::OwnerGraphFamily::Document,
-        _ => return model_use_standard_commands(kind, text),
+        // The model exposes this flag only for Constant, handled above.
+        // Other kinds have no declaration to discover by parsing the row.
+        _ => return None,
     };
     let slot = match kind {
         "Catalog" => 31,

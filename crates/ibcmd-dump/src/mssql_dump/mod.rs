@@ -4492,7 +4492,6 @@ fn dump_table_rows_streamed(
             &selected_metadata_rows,
             extract_metadata_xml
                 && !inventory_only
-                && selected_file_names.is_empty()
                 && incremental.is_none()
                 && !profile_indexes_only(),
         )
@@ -6234,14 +6233,11 @@ fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit
 fn audit_for_model(
     rows: &[ConfigRow],
     prepare_xml: bool,
-) -> (
-    MetadataTextRowsAudit,
-    Option<model_export::IndependentInputs>,
-) {
+) -> (MetadataTextRowsAudit, model_export::IndependentInputs) {
     use ibcmd_metadata_model::metadata_model::export::is_independent_leaf;
 
     let mut audit = MetadataTextRowsAudit::default();
-    let mut independent_inputs = prepare_xml.then(model_export::IndependentInputs::default);
+    let mut independent_inputs = model_export::IndependentInputs::default();
     // `map` over this indexed iterator collects in source order, so only the
     // expensive independent inflate/parse work is parallel; collision and
     // diagnostic ordering below remains byte-for-byte deterministic.
@@ -6274,8 +6270,8 @@ fn audit_for_model(
     for (row_audit, input) in row_audits.into_iter().flatten() {
         match row_audit {
             MetadataTextRowAudit::Extracted(mut metadata) => {
-                if let (Some(inputs), Some(input)) = (&mut independent_inputs, input) {
-                    inputs.insert(metadata.file_name.clone(), *input);
+                if let Some(input) = input {
+                    independent_inputs.insert(metadata.file_name.clone(), *input);
                 }
                 normalize_direct_form_metadata(&mut metadata);
                 audit.rows.push(metadata);
@@ -7137,7 +7133,9 @@ fn dump_table_row_bytes(
     };
 
     let mut module_text_rows = 0;
-    let module_text_relative = if context.extract_module_text {
+    // A decoded descriptor cannot also be a BSL container. Its module body
+    // has a separate storage row, which still follows the normal path.
+    let module_text_relative = if context.extract_module_text && !model_row {
         let started = Instant::now();
         let module_text = match unpack_module_blob_text(bytes) {
             Ok(text) => Some(text),
