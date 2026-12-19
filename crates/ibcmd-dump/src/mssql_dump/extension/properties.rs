@@ -4,7 +4,8 @@
 #[doc(hidden)]
 pub use ibcmd_format_schema::extension_properties::guid_for;
 pub(crate) use ibcmd_format_schema::extension_properties::{
-    Meaning, allows_uncontrolled, is_type_property, meaning, suppresses_empty_extended_state,
+    Meaning, allows_uncontrolled_property, always_printed_states, is_type_property, meaning,
+    suppresses_empty_extended_state,
 };
 
 #[cfg(test)]

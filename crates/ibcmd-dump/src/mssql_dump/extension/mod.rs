@@ -2021,8 +2021,9 @@ pub fn normalize_reference_descriptor(text: &str) -> Result<(String, BTreeMap<St
         let Some(base) = header.extended_object else {
             continue;
         };
-        if header.properties.iter().any(|(guid, _)| {
+        if header.properties.iter().any(|(guid, state)| {
             guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)
+                && *state != STATE_NOT_CONTROLLED
         }) {
             continue;
         }
@@ -3029,5 +3030,22 @@ mod tests {
                 upstream_case_differences(&root, case)
             );
         }
+    }
+
+    #[test]
+    fn reference_descriptor_treats_state_0_extended_object_as_implicit_base() {
+        let uuid = "00000000-0000-4000-8000-00000000001e";
+        let base = "00000000-0000-4000-8000-000000000028";
+        let state_0 = format!(
+            "{{1,{{3,{{1,0,{uuid}}},\"Item\",{{0}},\"\",1,1,{EXTENDED_OBJECT_PROPERTY},0,{base},0}},0}}"
+        );
+        let (_, implicit_0) = normalize_reference_descriptor(&state_0).unwrap();
+        assert_eq!(implicit_0.get(uuid).map(String::as_str), Some(base));
+
+        let state_2 = format!(
+            "{{1,{{3,{{1,0,{uuid}}},\"Item\",{{0}},\"\",1,1,{EXTENDED_OBJECT_PROPERTY},2,{base},0}},0}}"
+        );
+        let (_, implicit_2) = normalize_reference_descriptor(&state_2).unwrap();
+        assert!(implicit_2.is_empty());
     }
 }
