@@ -999,9 +999,25 @@ impl ModelExport {
         })())
     }
 
-    pub(super) fn descriptor_relative_path(&self, file_name: &str) -> Option<PathBuf> {
+    /// A bad field can prevent the IR decoder from contributing a name.
+    /// Its verified top-level header still identifies the requested file.
+    /// This path is only for validation, never for output or references.
+    pub(super) fn validation_path(
+        &self,
+        file_name: &str,
+        header: Option<&MetadataHeader>,
+    ) -> Option<PathBuf> {
         let kind = self.plan.kind_of(file_name)?;
-        self.relative_path(file_name, kind)
+        self.relative_path(file_name, kind).or_else(|| {
+            let header = header?;
+            if !self.plan.kinds.contains_key(file_name)
+                || header.uuid != file_name
+                || !ibcmd_1c_text::is_source_path_segment(&header.name)
+            {
+                return None;
+            }
+            Some(PathBuf::from(kind_folder(kind)?).join(format!("{}.xml", header.name)))
+        })
     }
 
     /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the

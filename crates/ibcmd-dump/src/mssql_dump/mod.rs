@@ -6868,7 +6868,15 @@ fn dump_table_row_bytes(
             ));
         }
         if let Some((requested, validator)) = context.requested_descriptor
-            && validator.descriptor_relative_path(file_name).as_deref()
+            && validator
+                .validation_path(
+                    file_name,
+                    context
+                        .metadata_texts_by_file_name
+                        .get(file_name)
+                        .and_then(|row| row.header.as_ref()),
+                )
+                .as_deref()
                 == Some(Path::new(requested))
         {
             validator.validate_descriptor_values(file_name, bytes)?;

@@ -16,6 +16,29 @@ use crate::ir::{
     check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
 
+/// A decoded value outside its schema's domain cannot be converted by a
+/// permissive fallback without losing its meaning. Keep this distinct from
+/// an unimplemented model layout, which may still have a legacy writer.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum UnsupportedDescriptorValue {
+    Boolean(String),
+    Enumeration(i64),
+    NonNumericEnumeration(String),
+}
+impl std::fmt::Display for UnsupportedDescriptorValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Boolean(value) => write!(formatter, "expected 0/1, got {value}"),
+            Self::Enumeration(code) => write!(formatter, "code {code} is not mapped"),
+            Self::NonNumericEnumeration(value) => {
+                write!(formatter, "expected an integer enum code, got {value}")
+            }
+        }
+    }
+}
+impl std::error::Error for UnsupportedDescriptorValue {}
+
 // ---------------------------------------------------------------------------
 // Primitive Brace helpers
 // ---------------------------------------------------------------------------
@@ -452,11 +475,19 @@ fn decode_field_value(
     label: &str,
 ) -> Result<IrValue> {
     match kind {
-        ValueKind::Bool => match as_i64(node, label)? {
-            0 => Ok(IrValue::Bool(false)),
-            1 => Ok(IrValue::Bool(true)),
-            other => bail!("{label}: invalid boolean wire code {other}"),
-        },
+        ValueKind::Bool => {
+            let invalid = || {
+                UnsupportedDescriptorValue::Boolean(
+                    node.as_atom().unwrap_or("<non-atom>").to_owned(),
+                )
+            };
+            match as_i64(node, label).map_err(|error| error.context(invalid()))? {
+                0 => Ok(IrValue::Bool(false)),
+                1 => Ok(IrValue::Bool(true)),
+                other => Err(anyhow!(invalid())
+                    .context(format!("{label}: invalid boolean wire code {other}"))),
+            }
+        }
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
         ValueKind::UInt => Ok(IrValue::UInt(as_u64(node, label)?)),
         ValueKind::Str => Ok(IrValue::Str(to_lf(as_str(node, label)?))),
@@ -510,10 +541,18 @@ fn decode_field_value(
         ValueKind::Shortcut => decode_shortcut(node, label),
         ValueKind::TypeDescription => decode_type_pattern(node, label),
         ValueKind::Enum(map) => {
-            let atom = as_atom(node, label)?;
-            let entry = map
-                .from_brace(atom)
-                .ok_or_else(|| anyhow!("{label}: unrecognized wire enum code `{atom}`"))?;
+            let atom = as_atom(node, label).map_err(|error| {
+                error.context(UnsupportedDescriptorValue::NonNumericEnumeration(
+                    "<non-atom>".to_owned(),
+                ))
+            })?;
+            let entry = map.from_brace(atom).ok_or_else(|| {
+                let invalid = match atom.parse() {
+                    Ok(code) => UnsupportedDescriptorValue::Enumeration(code),
+                    Err(_) => UnsupportedDescriptorValue::NonNumericEnumeration(atom.to_owned()),
+                };
+                anyhow!(invalid).context(format!("{label}: unrecognized wire enum code `{atom}`"))
+            })?;
             Ok(IrValue::Enum(entry.xml.map(str::to_owned)))
         }
         ValueKind::VersionToken => Ok(IrValue::Enum(Some(decode_version_token(node, label)?))),
