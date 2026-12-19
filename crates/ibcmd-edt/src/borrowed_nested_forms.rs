@@ -37,6 +37,7 @@ struct AdoptedForm {
     source_digest: Option<Sha256Digest>,
     own: ObjectUuid,
     base: Option<ObjectUuid>,
+    extended_synonym: bool,
     body: Option<Calls>,
     inherited: Option<FormBody>,
     module_only: Option<Vec<u8>>,
@@ -279,6 +280,7 @@ impl Forms {
                 return Err(EdtError::new("duplicate adopted form identity"));
             }
             let mut extended_form = false;
+            let mut extended_synonym = false;
             for entry in controls.children() {
                 let Some(flag) = field(entry)? else { continue };
                 require_unqualified_element(&[root, element, controls], flag)?;
@@ -287,6 +289,9 @@ impl Forms {
                     "form" if !extended_form && leaf_text(flag)? == "Extended" => {
                         extended_form = true
                     }
+                    "synonym" if !extended_synonym && leaf_text(flag)? == "Extended" => {
+                        extended_synonym = true
+                    }
                     name => {
                         return Err(EdtError::new(format!(
                             "unsupported adopted form control {name}"
@@ -294,17 +299,22 @@ impl Forms {
                     }
                 }
             }
+            let mut found_synonym = false;
             for entry in element.children() {
                 let Some(p) = field(entry)? else { continue };
                 require_unqualified_element(&[root, element], p)?;
-                if !matches!(
-                    p.name().raw(),
-                    "name" | "comment" | "objectBelonging" | "extension"
-                ) {
-                    return Err(EdtError::new(
-                        "unsupported adopted form descriptor property",
-                    ));
+                match p.name().raw() {
+                    "name" | "comment" | "objectBelonging" | "extension" => {}
+                    "synonym" if extended_synonym => found_synonym = true,
+                    _ => {
+                        return Err(EdtError::new(
+                            "unsupported adopted form descriptor property",
+                        ));
+                    }
                 }
+            }
+            if extended_synonym && !found_synonym {
+                return Err(EdtError::new("inconsistent adopted form synonym"));
             }
             let form = format!("{owner}/Forms/{name}");
             let current = format!("{form}/Form.form");
@@ -387,6 +397,7 @@ impl Forms {
                         source_digest,
                         own,
                         base,
+                        extended_synonym,
                         body,
                         inherited,
                         module_only,
@@ -645,6 +656,7 @@ fn detached_translation_proof_requires_matching_authored_layout_and_form_uuid() 
         source_digest: Some(Sha256Digest::for_bytes(source.as_bytes())),
         own: ObjectUuid::parse(OWN).unwrap(),
         base: Some(ObjectUuid::parse(BASE).unwrap()),
+        extended_synonym: false,
         body: None,
         inherited: None,
         module_only: None,
@@ -754,7 +766,12 @@ impl AdoptedForm {
                 "generated adopted form descriptor differs from its source",
             ));
         }
-        let properties = adopted_properties(properties, self.base, &["FormType"])?;
+        let retained: &[&str] = if self.extended_synonym {
+            &["Synonym", "FormType"]
+        } else {
+            &["FormType"]
+        };
+        let properties = adopted_properties(properties, self.base, retained)?;
         let descriptor = replace_child(descriptor, properties);
         let descriptor = attach_states(root, descriptor, &[("Form", "Extended")])?;
         let out = serialize(&doc.with_root(replace_child(root, descriptor)))?;

@@ -81,6 +81,7 @@ pub fn attach_flowchart(
     // ВЕРСИЕЙ ИСТОЧНИКА: версия — свойство файла, детектится из его корня, §1.6).
     let back = match (format, src_version) {
         (Format::Designer, Some(v)) => serialize_designer(&canon, v),
+        (Format::Edt, _) => serialize_edt_matching_source(&canon, &bytes),
         _ => serialize(format, &canon),
     };
     if back != bytes {
@@ -223,15 +224,19 @@ pub(crate) fn canonicalize(
     bytes: &[u8],
 ) -> Result<(Vec<u8>, Option<FormatVersion>), String> {
     match format {
-        // EDT: BOM'а нет; CRLF в текстовых узлах → LF (структурные CRLF не трогаем).
+        // EDT: BOM'а нет; pure CRLF или pure LF (mixed CRLF/LF или bare CR — §1.0-отказ).
+        // Канон всегда держит структурный CRLF и LF внутри текстовых узлов.
         Format::Edt => {
             if bytes.starts_with(BOM) {
                 return Err("EDT sidecar carries a BOM (witnessed: it does NOT) — §1.0".into());
             }
-            Ok((
-                crate::dcs_read::transcode_text_node_newlines(bytes, false),
-                None,
-            ))
+            let pure_lf = detect_edt_pure_lf(bytes)?;
+            let canon = if pure_lf {
+                transcode_structural_lf_to_crlf(bytes)
+            } else {
+                crate::dcs_read::transcode_text_node_newlines(bytes, false)
+            };
+            Ok((canon, None))
         }
         // Designer: снять BOM и корневой `version=` — его ЗНАЧЕНИЕ детектится как witnessed
         // версия формата (2.20 ERP / 2.21 SSL; текстовые узлы УЖЕ LF — канон).
@@ -283,6 +288,67 @@ pub(crate) fn serialize(format: Format, canon: &[u8]) -> Vec<u8> {
         Format::Designer => serialize_designer(canon, crate::sidecar_version::write_target()),
         Format::Cf => Vec::new(), // контейнер — не файловый сайдкар.
     }
+}
+
+/// Re-apply pure-LF framing to canonical EDT serialization for §1.0 read self-check
+/// when the source EDT sidecar uses pure LF (e.g. `.gitattributes` LF checkout).
+pub(crate) fn serialize_edt_matching_source(canon: &[u8], source: &[u8]) -> Vec<u8> {
+    let back = serialize(Format::Edt, canon);
+    if !source.contains(&b'\r') && source.contains(&b'\n') {
+        crate::template_read::normalize_newlines(&back, false)
+    } else {
+        back
+    }
+}
+
+/// Validate EDT line endings: pure CRLF (`Ok(false)`), pure LF (`Ok(true)`), or no
+/// line breaks (`Ok(false)`). Mixed CRLF/LF or bare CR fails closed (§1.0).
+fn detect_edt_pure_lf(bytes: &[u8]) -> Result<bool, String> {
+    let has_cr = bytes.contains(&b'\r');
+    let has_lf = bytes.contains(&b'\n');
+    if !has_cr {
+        return Ok(has_lf);
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return Err("EDT sidecar carries bare CR line endings (§1.0)".into());
+        }
+        if b == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+            return Err("EDT sidecar carries mixed CRLF/LF line endings (§1.0)".into());
+        }
+    }
+    Ok(false)
+}
+
+/// Convert structural LF whitespace between tags to CRLF while preserving text-node LF.
+fn transcode_structural_lf_to_crlf(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 64);
+    let n = body.len();
+    let mut i = 0usize;
+    while i < n {
+        if body[i] == b'<' {
+            let start = i;
+            while i < n && body[i] != b'>' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            out.extend_from_slice(&body[start..i]);
+        } else {
+            let start = i;
+            while i < n && body[i] != b'<' {
+                i += 1;
+            }
+            let run = &body[start..i];
+            if run.iter().any(|b| !b.is_ascii_whitespace()) {
+                out.extend_from_slice(run);
+            } else {
+                out.extend_from_slice(&crate::template_read::normalize_newlines(run, true));
+            }
+        }
+    }
+    out
 }
 
 /// Designer-байты из канона под ЗАДАННОЙ версией формата: BOM + ` version="…"` в корневой тег

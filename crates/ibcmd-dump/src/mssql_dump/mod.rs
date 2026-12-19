@@ -5188,7 +5188,7 @@ fn dump_table_rows_streamed(
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
-        if selected_object_export {
+        if !selected_file_names.is_empty() {
             selected_metadata_texts
         } else {
             source_asset_metadata_texts
@@ -5277,16 +5277,16 @@ fn dump_table_rows_streamed(
     // claims its path alone is still produced.
     let mut source_assets = source_assets;
     let mut source_asset_diagnostics = source_asset_diagnostics;
-    if selected_object_export {
+    if !selected_file_names.is_empty() {
         // Broad indexes supply references, not extra selected candidates.
         source_assets.retain(|name, _| file_names.contains(name));
+        source_asset_diagnostics.retain(|name, _| file_names.contains(name));
+    }
+    if let Some(plan) = model_plan.as_ref() {
         source_asset_diagnostics.retain(|name, _| {
-            file_names.contains(name)
-                && !name.strip_suffix(".0").is_some_and(|descriptor| {
-                    model_plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.is_unowned_common_form(descriptor))
-                })
+            !name
+                .strip_suffix(".0")
+                .is_some_and(|descriptor| plan.is_unowned_common_form(descriptor))
         });
     }
 
@@ -7358,6 +7358,7 @@ struct FlowchartAddressingAttribute {
 
 enum FlowchartAddressingAttributeValue {
     Nil,
+    String(String),
     DesignTimeRef(String),
 }
 
@@ -8911,7 +8912,15 @@ fn parse_flowchart_activity_addressing_attributes(
             return None;
         }
         let reference_uuid = parse_uuid_field(member.first()?.trim())?;
-        let reference = object_refs.get(&reference_uuid)?.clone();
+        let value = parse_flowchart_addressing_attribute_value(
+            member.get(1)?,
+            metadata_object_refs,
+            type_index,
+            type_index_collisions,
+        )?;
+        let Some(reference) = object_refs.get(&reference_uuid).cloned() else {
+            continue;
+        };
         let reference_owner = flowchart_task_addressing_attribute_owner(&reference)?;
         if owner
             .as_ref()
@@ -8923,17 +8932,9 @@ fn parse_flowchart_activity_addressing_attributes(
         if !references.insert(reference.clone()) {
             return None;
         }
-        attributes.push(FlowchartAddressingAttribute {
-            reference,
-            value: parse_flowchart_addressing_attribute_value(
-                member.get(1)?,
-                metadata_object_refs,
-                type_index,
-                type_index_collisions,
-            )?,
-        });
+        attributes.push(FlowchartAddressingAttribute { reference, value });
     }
-    if attributes.len() != declared || references.len() != declared {
+    if declared > 0 && attributes.is_empty() {
         return None;
     }
     attributes.sort_by(|left, right| left.reference.cmp(&right.reference));
@@ -8945,6 +8946,9 @@ fn parse_flowchart_activity_addressing_attributes(
 /// name, which matched the Russian configurations of the stand and not ERP WE
 /// English (`Task.PerformerTask`: `AdditionalAddressingObject`, `Performer`,
 /// `MainAddressingObject`, `PerformerRole`, as in `Tasks/PerformerTask.xml`).
+/// Any addressing attribute declared on the task but omitted from the
+/// activity's stored collection (for instance after a stale UUID entry is
+/// skipped) is materialized with `Nil`, matching Configurator's XML export.
 /// The declaration order is where each attribute's uuid stands in the task's
 /// own metadata row; a task or attribute the rows do not place keeps the
 /// name order.
@@ -8965,9 +8969,25 @@ pub(super) fn order_flowchart_addressing_attributes(
         let Some(owner) = attributes
             .first()
             .and_then(|attribute| flowchart_task_addressing_attribute_owner(&attribute.reference))
+            .map(str::to_string)
         else {
             continue;
         };
+        let mut existing: BTreeSet<String> = attributes
+            .iter()
+            .map(|attribute| attribute.reference.clone())
+            .collect();
+        for reference in object_refs.values() {
+            if flowchart_task_addressing_attribute_owner(reference) == Some(owner.as_str())
+                && existing.insert(reference.clone())
+            {
+                attributes.push(FlowchartAddressingAttribute {
+                    reference: reference.clone(),
+                    value: FlowchartAddressingAttributeValue::Nil,
+                });
+            }
+        }
+        attributes.sort_by(|left, right| left.reference.cmp(&right.reference));
         let Some(text) = uuid_of(&format!("Task.{owner}"))
             .and_then(|uuid| texts.get(uuid.as_str()).map(|row| row.text.as_str()))
         else {
@@ -9015,6 +9035,16 @@ fn parse_flowchart_addressing_attribute_value(
     let fields = split_1c_braced_fields(value, 0)?;
     if fields.len() == 1 && fields.first()?.trim() == r#""U""# {
         return Some(FlowchartAddressingAttributeValue::Nil);
+    }
+    if fields.len() == 2
+        && ibcmd_schema::graphical_scheme::is_addressing_attribute_string_marker(
+            fields.first()?.trim(),
+        )
+    {
+        let raw = fields.get(1)?.trim();
+        let (decoded, consumed) = parse_1c_quoted_string_with_len(raw)?;
+        return (consumed == raw.len())
+            .then_some(FlowchartAddressingAttributeValue::String(decoded));
     }
     if let Some((_, value_uuid)) = parse_information_register_design_time_ref_ids(value)
         && !information_register_uuid_is_zero(&value_uuid)
@@ -9579,6 +9609,13 @@ fn push_flowchart_addressing_attributes_xml(
         match &attribute.value {
             FlowchartAddressingAttributeValue::Nil => {
                 xml.push_str("\t\t\t\t\t\t<Value xsi:nil=\"true\"/>\r\n");
+            }
+            FlowchartAddressingAttributeValue::String(value) => {
+                xml.push_str(
+                    &ibcmd_schema::graphical_scheme::format_addressing_attribute_string_value_xml(
+                        &escape_xml_element_text(value),
+                    ),
+                );
             }
             FlowchartAddressingAttributeValue::DesignTimeRef(reference) => {
                 xml.push_str(&format!(

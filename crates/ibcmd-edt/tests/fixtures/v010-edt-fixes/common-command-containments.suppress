@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<suppress:SuppressGenericObject xmlns:suppress="http://g5.1c.ru/v8/dt/check/suppress/model" fqn="CommonCommand.ProbeCommand">
+  <containments fqn="commands:ProbeCommand">
+    <suppressions key="com.e1c.v8codestyle.md:extension-md-object-prefix" value="true"/>
+  </containments>
+</suppress:SuppressGenericObject>

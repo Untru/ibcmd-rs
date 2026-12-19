@@ -110,3 +110,17 @@ pub fn text_location_name(code: i64) -> Option<&'static str> {
         .iter()
         .find_map(|&(name, value)| (value == code).then_some(name))
 }
+
+pub const ADDRESSING_ATTRIBUTE_STRING_MARKER: &str = "\"S\"";
+
+pub fn is_addressing_attribute_string_marker(field: &str) -> bool {
+    field == ADDRESSING_ATTRIBUTE_STRING_MARKER
+}
+
+pub fn format_addressing_attribute_string_value_xml(escaped_value: &str) -> String {
+    if escaped_value.is_empty() {
+        "\t\t\t\t\t\t<Value xsi:type=\"xs:string\"/>\r\n".to_string()
+    } else {
+        format!("\t\t\t\t\t\t<Value xsi:type=\"xs:string\">{escaped_value}</Value>\r\n")
+    }
+}
