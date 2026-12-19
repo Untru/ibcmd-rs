@@ -21,12 +21,14 @@ use ibcmd_ir::brace_codec::{
 };
 use ibcmd_ir::edt_codec::{
     decode_edt_inline_entity, decode_edt_mdo_with_resolver, encode_edt_inline_entity_with_eol,
-    encode_edt_mdo_with_resolver,
+    encode_edt_mdo_to, encode_edt_mdo_with_resolver,
 };
 use ibcmd_ir::ir::{
     BorderIr, ColorIr, FontIr, FontKindIr, IrObject, IrValue, MapResolver, StyleValueIr,
 };
-use ibcmd_ir::xml_codec::{decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver};
+use ibcmd_ir::xml_codec::{
+    decode_metadata_xml_with_resolver, encode_metadata_xml_to, encode_metadata_xml_with_resolver,
+};
 use ibcmd_restructure::brace::{Brace, parse_row};
 
 const U1: &str = "11111111-1111-4111-8111-111111111111";
@@ -590,6 +592,7 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
 
         for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
             if profile < min_profile {
+                assert_palette_rejected_by_explicit_targets(&obj);
                 assert!(
                     encode_style_item_row(&obj, profile, &resolver).is_err(),
                     "case {idx} must fail closed on {profile:?}"
@@ -608,6 +611,20 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
             );
 
             let xml = encode_metadata_xml_with_resolver(&obj, profile, &resolver).unwrap();
+            if type_name == "Font" {
+                let aliased = xml
+                    .replace("xmlns:xsi=", "xmlns:i=")
+                    .replace("xsi:type", "i:type");
+                let font = decode_metadata_xml_with_resolver(
+                    aliased.as_bytes(),
+                    ObjectKind::StyleItem,
+                    profile,
+                    true,
+                    &resolver,
+                )
+                .unwrap();
+                assert_eq!(font.fields, obj.fields);
+            }
             let from_xml = decode_metadata_xml_with_resolver(
                 xml.as_bytes(),
                 ObjectKind::StyleItem,
@@ -658,7 +675,11 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
             ))
         );
     }
+}
 
+#[test]
+fn style_item_honors_xsi_type_with_any_prefix() {
+    let resolver = MapResolver::default();
     // Mismatched `<Type>Font</Type>` carrying `<Value xsi:type="v8ui:Color">`.
     let mismatched_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -674,14 +695,16 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
 	</StyleItem>
 </MetaDataObject>"#
     );
-    let ir = decode_metadata_xml_with_resolver(
-        mismatched_xml.as_bytes(),
-        ObjectKind::StyleItem,
-        ProfileId::V8_3_27,
-        true,
-        &resolver,
-    )
-    .unwrap();
+    let decode = |xml: &str| {
+        decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::StyleItem,
+            ProfileId::V8_3_27,
+            true,
+            &resolver,
+        )
+    };
+    let ir = decode(&mismatched_xml).unwrap();
     assert_eq!(
         ir.get(si::F_TYPE),
         Some(&IrValue::Enum(Some("Font".to_owned())))
@@ -697,6 +720,22 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
     let row = encode_style_item_row(&ir, ProfileId::V8_3_27, &resolver).unwrap();
     let round_tripped = decode_style_item_row(&row, ProfileId::V8_3_27, &resolver).unwrap();
     assert_eq!(round_tripped.fields, ir.fields);
+
+    let aliased = mismatched_xml
+        .replace("xmlns:xsi=", "xmlns:i=")
+        .replace("xsi:type", "i:type");
+    assert_eq!(decode(&aliased).unwrap().fields, ir.fields);
+    let shadowed = aliased.replace("<Value ", r#"<Value xmlns:i="urn:other" "#);
+    assert!(decode(&shadowed).is_err());
+}
+
+fn assert_palette_rejected_by_explicit_targets(obj: &IrObject) {
+    for target in [md::WriteTarget::V3, md::WriteTarget::V4] {
+        assert!(encode_metadata_xml_to(obj, ProfileId::V8_3_27, target).is_err());
+        assert!(encode_edt_mdo_to(obj, ProfileId::V8_3_27, target).is_err());
+        encode_metadata_xml_to(obj, ProfileId::V8_5_1, target).unwrap();
+        encode_edt_mdo_to(obj, ProfileId::V8_5_1, target).unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +770,7 @@ fn palette_color_round_trips_on_8_5_1_and_fails_closed_on_8_3_27() {
         obj.set(pc::F_COLOR, IrValue::Color(color.clone()));
 
         // Fail closed on 8.3.27.
+        assert_palette_rejected_by_explicit_targets(&obj);
         assert!(encode_palette_color_row(&obj, ProfileId::V8_3_27, &resolver).is_err());
         assert!(encode_metadata_xml_with_resolver(&obj, ProfileId::V8_3_27, &resolver).is_err());
 

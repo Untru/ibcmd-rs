@@ -866,14 +866,36 @@ impl RefResolver for MapResolver {
     }
 }
 
-/// Fail-closed check: verifies every non-default property stored in `object`
-/// can be losslessly represented in `target_profile`.
-pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
-    if object.kind == ObjectKind::PaletteColor && target_profile < ProfileId::V8_5_1 {
+fn check_palette_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    if target_profile >= ProfileId::V8_5_1 {
+        return Ok(());
+    }
+    if object.kind == ObjectKind::PaletteColor {
         bail!(
             "PaletteColor requires profile V8_5_1+, cannot be represented in target profile {target_profile:?} (loss_policy=error)"
         );
     }
+    for (&field_id, value) in &object.fields {
+        if matches!(
+            value,
+            IrValue::Color(ColorIr::Palette(_))
+                | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Palette(_)))
+        ) {
+            bail!(
+                "{:?}.{}: palette color cannot be represented in target profile {:?} (loss_policy=error)",
+                object.kind,
+                field_id.0,
+                target_profile
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed check: verifies every non-default property stored in `object`
+/// can be losslessly represented in `target_profile`.
+pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    check_palette_representability(object, target_profile)?;
     let target_schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
     for (&field_id, value) in &object.fields {
         if let Some(target_spec) = target_schema.field(field_id) {
@@ -883,20 +905,6 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
                     object.kind,
                     field_id.0,
                     target_spec.min_profile,
-                    target_profile
-                );
-            }
-            if target_profile < ProfileId::V8_5_1
-                && matches!(
-                    value,
-                    IrValue::Color(ColorIr::Palette(_))
-                        | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Palette(_)))
-                )
-            {
-                bail!(
-                    "{:?}.{}: palette color cannot be represented in target profile {:?} (loss_policy=error)",
-                    object.kind,
-                    field_id.0,
                     target_profile
                 );
             }
@@ -955,6 +963,7 @@ pub fn check_schema_representability(
     object: &IrObject,
     target_schema: &ResolvedSchema,
 ) -> Result<()> {
+    check_palette_representability(object, target_schema.profile)?;
     for (&field_id, value) in &object.fields {
         let Some(target_spec) = target_schema.field(field_id) else {
             continue;
