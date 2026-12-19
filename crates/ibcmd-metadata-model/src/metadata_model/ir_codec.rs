@@ -39,6 +39,18 @@ pub(crate) enum IrCodec {
     WebSocketClient,
     Catalog,
     Document,
+    Constant,
+    DefinedType,
+    SessionParameter,
+    CommonAttribute,
+    FunctionalOption,
+    FunctionalOptionsParameter,
+    EventSubscription,
+    ScheduledJob,
+    DocumentNumerator,
+    Sequence,
+    FilterCriterion,
+    SettingsStorage,
 }
 
 impl IrCodec {
@@ -64,6 +76,18 @@ impl IrCodec {
             Self::WebSocketClient => ObjectKind::WebSocketClient,
             Self::Catalog => ObjectKind::Catalog,
             Self::Document => ObjectKind::Document,
+            Self::Constant => ObjectKind::Constant,
+            Self::DefinedType => ObjectKind::DefinedType,
+            Self::SessionParameter => ObjectKind::SessionParameter,
+            Self::CommonAttribute => ObjectKind::CommonAttribute,
+            Self::FunctionalOption => ObjectKind::FunctionalOption,
+            Self::FunctionalOptionsParameter => ObjectKind::FunctionalOptionsParameter,
+            Self::EventSubscription => ObjectKind::EventSubscription,
+            Self::ScheduledJob => ObjectKind::ScheduledJob,
+            Self::DocumentNumerator => ObjectKind::DocumentNumerator,
+            Self::Sequence => ObjectKind::Sequence,
+            Self::FilterCriterion => ObjectKind::FilterCriterion,
+            Self::SettingsStorage => ObjectKind::SettingsStorage,
         }
     }
 }
@@ -91,6 +115,20 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         ibcmd_format_schema::websocket_client::KIND => Some(IrCodec::WebSocketClient),
         ibcmd_schema::metadata_kind::CATALOG_KIND => Some(IrCodec::Catalog),
         ibcmd_schema::metadata_kind::DOCUMENT_KIND => Some(IrCodec::Document),
+        ibcmd_schema::metadata_kind::CONSTANT_KIND => Some(IrCodec::Constant),
+        ibcmd_schema::metadata_kind::DEFINED_TYPE_KIND => Some(IrCodec::DefinedType),
+        ibcmd_format_schema::session_parameter::KIND => Some(IrCodec::SessionParameter),
+        ibcmd_format_schema::common_attribute::KIND => Some(IrCodec::CommonAttribute),
+        ibcmd_format_schema::functional_option::KIND => Some(IrCodec::FunctionalOption),
+        ibcmd_format_schema::functional_options_parameter::KIND => {
+            Some(IrCodec::FunctionalOptionsParameter)
+        }
+        ibcmd_format_schema::event_subscription::KIND => Some(IrCodec::EventSubscription),
+        ibcmd_schema::metadata_kind::SCHEDULED_JOB_KIND => Some(IrCodec::ScheduledJob),
+        ibcmd_format_schema::document_numerator::KIND => Some(IrCodec::DocumentNumerator),
+        ibcmd_format_schema::sequence::KIND => Some(IrCodec::Sequence),
+        ibcmd_schema::metadata_kind::FILTER_CRITERION_KIND => Some(IrCodec::FilterCriterion),
+        ibcmd_format_schema::settings_storage::KIND => Some(IrCodec::SettingsStorage),
         _ => None,
     }
 }
@@ -294,6 +332,38 @@ pub(crate) fn decode_row_ir(
         IrCodec::WebSocketClient => bc::decode_websocket_client_row(row, profile, resolver),
         IrCodec::Catalog => bc::decode_catalog_row(row, profile, resolver),
         IrCodec::Document => bc::decode_document_row(row, profile, resolver),
+        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row(row, profile, resolver),
+        IrCodec::DefinedType => {
+            ibcmd_ir::brace_codec::decode_defined_type_row(row, profile, resolver)
+        }
+        IrCodec::SessionParameter => {
+            ibcmd_ir::brace_codec::decode_session_parameter_row(row, profile, resolver)
+        }
+        IrCodec::CommonAttribute => {
+            ibcmd_ir::brace_codec::decode_common_attribute_row(row, profile, resolver)
+        }
+        IrCodec::FunctionalOption => {
+            ibcmd_ir::brace_codec::decode_functional_option_row(row, profile, resolver)
+        }
+        IrCodec::FunctionalOptionsParameter => {
+            ibcmd_ir::brace_codec::decode_functional_options_parameter_row(row, profile, resolver)
+        }
+        IrCodec::EventSubscription => {
+            ibcmd_ir::brace_codec::decode_event_subscription_row(row, profile, resolver)
+        }
+        IrCodec::ScheduledJob => {
+            ibcmd_ir::brace_codec::decode_scheduled_job_row(row, profile, resolver)
+        }
+        IrCodec::DocumentNumerator => {
+            ibcmd_ir::brace_codec::decode_document_numerator_row(row, profile, resolver)
+        }
+        IrCodec::Sequence => ibcmd_ir::brace_codec::decode_sequence_row(row, profile, resolver),
+        IrCodec::FilterCriterion => {
+            ibcmd_ir::brace_codec::decode_filter_criterion_row(row, profile, resolver)
+        }
+        IrCodec::SettingsStorage => {
+            ibcmd_ir::brace_codec::decode_settings_storage_row(row, profile, resolver)
+        }
     };
     result.map_err(map_wire_error)
 }
@@ -321,6 +391,24 @@ pub(crate) fn encode_row_ir(
         IrCodec::WebService => bc::encode_web_service_row(object, profile, resolver),
         IrCodec::HTTPService => bc::encode_http_service_row(object, profile, resolver),
         IrCodec::WSReference => bc::encode_ws_reference_row(object, profile, resolver),
+        IrCodec::Constant => ibcmd_ir::brace_codec::encode_constant_row(object, profile, resolver),
+        IrCodec::DefinedType => {
+            ibcmd_ir::brace_codec::encode_defined_type_row(object, profile, resolver)
+        }
+        IrCodec::SessionParameter => {
+            ibcmd_ir::brace_codec::encode_session_parameter_row(object, profile, resolver)
+        }
+        IrCodec::CommonAttribute => {
+            ibcmd_ir::brace_codec::encode_common_attribute_row(object, profile, resolver)
+        }
+        IrCodec::FunctionalOption => {
+            ibcmd_ir::brace_codec::encode_functional_option_row(object, profile, resolver)
+        }
+        IrCodec::FunctionalOptionsParameter => {
+            ibcmd_ir::brace_codec::encode_functional_options_parameter_row(
+                object, profile, resolver,
+            )
+        }
         IrCodec::IntegrationService => {
             bc::encode_integration_service_row(object, profile, resolver)
         }
@@ -338,6 +426,22 @@ pub(crate) fn encode_row_ir(
         ),
         IrCodec::Bot => bc::encode_bot_row(object, profile, resolver),
         IrCodec::WebSocketClient => bc::encode_websocket_client_row(object, profile, resolver),
+        IrCodec::EventSubscription => {
+            ibcmd_ir::brace_codec::encode_event_subscription_row(object, profile, resolver)
+        }
+        IrCodec::ScheduledJob => {
+            ibcmd_ir::brace_codec::encode_scheduled_job_row(object, profile, resolver)
+        }
+        IrCodec::DocumentNumerator => {
+            ibcmd_ir::brace_codec::encode_document_numerator_row(object, profile, resolver)
+        }
+        IrCodec::Sequence => ibcmd_ir::brace_codec::encode_sequence_row(object, profile, resolver),
+        IrCodec::FilterCriterion => {
+            ibcmd_ir::brace_codec::encode_filter_criterion_row(object, profile, resolver)
+        }
+        IrCodec::SettingsStorage => {
+            ibcmd_ir::brace_codec::encode_settings_storage_row(object, profile, resolver)
+        }
     }
 }
 
@@ -390,7 +494,7 @@ impl RefResolver for NamesPassStyleResolver {
     }
 }
 
-struct RawUnresolvedResolver;
+pub(crate) struct RawUnresolvedResolver;
 
 impl RefResolver for RawUnresolvedResolver {
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
@@ -420,6 +524,11 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
         IrCodec::StyleItem | IrCodec::PaletteColor => {
             decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver)?
         }
+        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
+            normalize_854_headers(row).as_ref(),
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver,
+        )?,
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()

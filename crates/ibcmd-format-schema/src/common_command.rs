@@ -626,6 +626,20 @@ pub const DOCUMENT_COMMAND: ClassSchema = ClassSchema {
     edt_order: Some(OWNED_COMMAND_EDT_ORDER),
 };
 
+/// `FilterCriterionCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
+pub const FILTER_CRITERION_COMMAND: ClassSchema = ClassSchema {
+    class: MdClass::FilterCriterionCommand,
+    parents: &[MdClass::BasicCommand],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(OWNED_COMMAND_XML_ORDER),
+    edt_order: Some(OWNED_COMMAND_EDT_ORDER),
+};
+
 /// Owned command details tuple (revisions `7`/`8`, 12 slots): slot 6 is always `0`.
 pub const OWNED_DETAILS_REV_7_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
@@ -696,6 +710,16 @@ pub const CATALOG_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
 
 pub const DOCUMENT_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::DocumentCommand,
+    base_profile: ProfileId::V8_3_27,
+    revision: OWNED_RECORD_REVISIONS[0],
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const FILTER_CRITERION_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FilterCriterionCommand,
     base_profile: ProfileId::V8_3_27,
     revision: OWNED_RECORD_REVISIONS[0],
     fields: &[],

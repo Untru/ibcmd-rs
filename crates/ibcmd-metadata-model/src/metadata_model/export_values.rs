@@ -19,9 +19,8 @@ use crate::metadata_model::xml::Element;
 // pair. Re-exported here for the decoders that call them.
 #[allow(unused_imports)]
 pub(crate) use crate::metadata_model::attribute::export::{
-    ATTRIBUTE_BODY_PROPERTIES, AttributeElements, attribute_elements, attribute_header,
-    attribute_properties, choice_parameter_links_element, choice_parameters_element,
-    link_by_type_element, typed_header_elements,
+    attribute_header, attribute_properties, choice_parameter_links_element,
+    choice_parameters_element, link_by_type_element,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::metadata_model::attribute::{
@@ -29,8 +28,8 @@ pub(crate) use crate::metadata_model::attribute::{
 };
 #[allow(unused_imports)]
 pub(crate) use crate::metadata_model::types::export::{
-    data_path_text, design_time_ref_text, field_text, metadata_ref_text, standard_attribute_name,
-    type_children, type_element, value_element,
+    data_path_text, design_time_ref_text, field_text, standard_attribute_name, type_children,
+    type_element, value_element,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::metadata_model::types::standard_attribute_codes;
@@ -380,18 +379,4 @@ fn standard_attribute(
             payload(bag::KEY_CHOICE_PARAMETERS)?,
             names,
         )?))
-}
-
-// ---------------------------------------------------------------------------
-// Procedures.
-
-/// A procedure (`<module uuid>`, `"method"`) -> `CommonModule.X.method`;
-/// empty for the nil module and an empty name.
-pub(crate) fn handler_text(module: &Brace, method: &Brace, names: &NameIndex) -> Result<String> {
-    let module = atom(module)?;
-    let method = string(method)?;
-    if is_nil(module) && method.is_empty() {
-        return Ok(String::new());
-    }
-    Ok(format!("{}.{method}", reference_name(module, names)?))
 }

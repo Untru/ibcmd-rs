@@ -9,22 +9,20 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_metadata_blob::{
     MetadataSourceContext, PackedCommonModuleMetadataBlob, PackedSimpleMetadataBlob, hex_sha256,
     parse_simple_metadata_xml_properties, patch_metadata_header_blob,
 };
 use ibcmd_module_blob::{deflate_raw, inflate_raw};
-use ibcmd_restructure::brace_list;
 use ibcmd_schema::metadata_kind::{
     COMMAND_GROUP_KIND, COMMON_COMMAND_KIND, CONSTANT_KIND, DEFINED_TYPE_KIND,
 };
 
 use super::brace::{Brace, parse_row, serialize_row};
-use super::common::{self, Header};
-use super::types::type_pattern;
+use super::common;
 use super::xml::{Element, MetadataXml};
-use super::{DescriptorContext, ObjectXml, absent_on_adopted, attribute};
+use super::{DescriptorContext, ObjectXml, absent_on_adopted};
 
 /// Compile a `CommonModule` metadata descriptor through `ibcmd-metadata-model`
 /// while verifying identity against the active base row and preserving any
@@ -160,12 +158,14 @@ fn compile_kind_with_base(
 ) -> Result<Brace> {
     if kind == COMMON_COMMAND_KIND {
         compile_common_command_with_base(object, base_row, context)
-    } else if let Some(codec) = super::ir_codec::for_kind(kind) {
-        super::ir_codec::compile_row_from_object(codec, object, context)
     } else if kind == DEFINED_TYPE_KIND {
         compile_defined_type_with_base(object, base_row, context)
-    } else {
+    } else if kind == CONSTANT_KIND {
         compile_constant_with_base(object, base_row, context)
+    } else if let Some(codec) = super::ir_codec::for_kind(kind) {
+        super::ir_codec::compile_row_from_object(codec, object, context)
+    } else {
+        bail!("unsupported base-preserving metadata kind {kind}")
     }
 }
 
@@ -210,33 +210,32 @@ fn compile_defined_type_with_base(
     base_row: &Brace,
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    let inner = base_row
-        .as_list()
-        .and_then(|items| items.get(1))
-        .and_then(Brace::as_list)
-        .filter(|fields| fields.len() >= 5)
-        .ok_or_else(|| anyhow!("defined type base row has an unsupported layout"))?;
+    use ibcmd_format_schema::defined_type as dt;
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = super::ContextResolver(context);
+    let base_ir = ibcmd_ir::brace_codec::decode_defined_type_row(
+        base_row,
+        profile,
+        &super::ir_codec::RawUnresolvedResolver,
+    )
+    .context("defined type base row has an unsupported layout")?;
     let props = object.properties()?;
-    let pattern = if is_empty_xml_element(props.child("Type")) {
+    let mut ir = ibcmd_ir::xml_codec::decode_xml_patch(
+        &super::xml_node_from_element(object.element),
+        &base_ir,
+        profile,
+        &resolver,
+    )?;
+    if is_empty_xml_element(props.child("Type")) {
         if absent_on_adopted(props, "Type") {
-            inner[4].clone()
+            if let Some(base_type) = base_ir.get(dt::F_TYPE) {
+                ir.set(dt::F_TYPE, base_type.clone());
+            }
         } else {
             bail!("DefinedType metadata XML is missing Type property");
         }
-    } else {
-        type_pattern(props.child("Type"), context)?
-    };
-    Ok(brace_list![
-        Brace::num(1),
-        brace_list![
-            inner[0].clone(),
-            inner[1].clone(),
-            inner[2].clone(),
-            Header::of(object)?.to_brace(),
-            pattern,
-        ],
-        Brace::num(0),
-    ])
+    }
+    ibcmd_ir::brace_codec::encode_defined_type_row(&ir, profile, &resolver)
 }
 
 fn compile_constant_with_base(
@@ -244,60 +243,52 @@ fn compile_constant_with_base(
     base_row: &Brace,
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    let mut row = base_row.clone();
+    use ibcmd_format_schema::{basic_feature as bf, constant as c, md_object};
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = super::ContextResolver(context);
+    let mut base_ir = ibcmd_ir::brace_codec::decode_constant_row(
+        base_row,
+        profile,
+        &super::ir_codec::RawUnresolvedResolver,
+    )
+    .context("constant base row has an unsupported layout")?;
+    let slot11 = base_row
+        .as_list()
+        .and_then(|root| root.get(1))
+        .and_then(Brace::as_list)
+        .and_then(|fields| fields.get(c::UNREPRESENTED_SLOT))
+        .cloned();
     let props = object.properties()?;
-    let header = Header::of(object)?.to_brace();
-    let pattern = if is_empty_xml_element(props.child("Type")) {
-        if absent_on_adopted(props, "Type") {
-            None
-        } else {
+    let patch_ir = ibcmd_ir::xml_codec::decode_xml_patch(
+        &super::xml_node_from_element(object.element),
+        &base_ir,
+        profile,
+        &resolver,
+    )?;
+    if is_empty_xml_element(props.child("Type")) {
+        if !absent_on_adopted(props, "Type") {
             bail!("Constant metadata XML is missing Type property");
         }
-    } else {
-        Some(type_pattern(props.child("Type"), context)?)
-    };
-
-    let outer = row
-        .as_list_mut()
-        .and_then(|items| items.get_mut(1))
-        .and_then(Brace::as_list_mut)
-        .ok_or_else(|| anyhow!("constant base row has an unsupported layout"))?;
-    ensure!(
-        outer.len() >= 8,
-        "constant object has {} fields, expected at least 8",
-        outer.len()
-    );
-    if props.child("UseStandardCommands").is_some() {
-        outer[7] = attribute::bool_prop(props, "UseStandardCommands")?;
+    } else if let Some(new_type) = patch_ir.get(bf::F_TYPE) {
+        base_ir.set(bf::F_TYPE, new_type.clone());
     }
-    ensure!(
-        patch_typed_header(&mut outer[1], &object.uuid, &header, pattern.as_ref()),
-        "constant typed object header not found for {}",
-        object.uuid
-    );
-    Ok(row)
-}
-
-fn patch_typed_header(
-    node: &mut Brace,
-    uuid: &str,
-    header: &Brace,
-    pattern: Option<&Brace>,
-) -> bool {
-    let Some(items) = node.as_list_mut() else {
-        return false;
-    };
-    if items.len() >= 3 && items[0].as_atom() == Some("2") && find_header(&items[1], uuid).is_some()
-    {
-        items[1] = header.clone();
-        if let Some(pattern) = pattern {
-            items[2] = pattern.clone();
+    for header_field in [
+        md_object::F_NAME,
+        md_object::F_SYNONYM,
+        md_object::F_COMMENT,
+        md_object::F_OBJECT_BELONGING,
+        md_object::F_EXTENDED_OBJECT,
+    ] {
+        if let Some(value) = patch_ir.get(header_field) {
+            base_ir.set(header_field, value.clone());
         }
-        return true;
     }
-    items
-        .iter_mut()
-        .any(|child| patch_typed_header(child, uuid, header, pattern))
+    if props.child("UseStandardCommands").is_some()
+        && let Some(value) = patch_ir.get(c::F_USE_STANDARD_COMMANDS)
+    {
+        base_ir.set(c::F_USE_STANDARD_COMMANDS, value.clone());
+    }
+    ibcmd_ir::brace_codec::encode_constant_row_with_slot11(&base_ir, profile, &resolver, slot11)
 }
 
 fn parse_xml_with_inherited_namespaces(xml: &[u8]) -> Result<MetadataXml> {

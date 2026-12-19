@@ -681,6 +681,14 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
         types::predefined_item_id(kind, name, item, self.0).map(Some)
     }
+
+    fn external_constant_pattern(&self, extended_object_uuid: &str) -> Option<Brace> {
+        self.0
+            .index
+            .external_constant_patterns
+            .get(&extended_object_uuid.to_ascii_lowercase())
+            .cloned()
+    }
 }
 
 /// Resolver over the export-time name index.

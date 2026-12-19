@@ -39,8 +39,6 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
         "CalculationRegister" => CalculationRegister::from_xml(object, context)?.to_brace(),
         "Recalculation" => Recalculation::from_xml(object, context)?.to_brace(),
         "DocumentJournal" => DocumentJournal::from_xml(object, context)?.to_brace(),
-        "Sequence" => Sequence::from_xml(object, context)?.to_brace(),
-        "DocumentNumerator" => DocumentNumerator::from_xml(object)?.to_brace(),
         _ => Err(super::not_yet(object)),
     }
 }
@@ -81,16 +79,6 @@ const REGISTER_TYPE: &[(&str, i64)] = &[("Balance", 0), ("Turnovers", 1)];
 /// `2` `Month`, `3` `Day`.
 const CALCULATION_REGISTER_PERIODICITY: &[(&str, i64)] =
     &[("Year", 0), ("Quarter", 1), ("Month", 2), ("Day", 3)];
-const MOVE_BOUNDARY_ON_POSTING: &[(&str, i64)] = &[("Move", 0), ("DontMove", 1)];
-const NUMBER_TYPE: &[(&str, i64)] = &[("Number", 0), ("String", 1)];
-const NUMBER_ALLOWED_LENGTH: &[(&str, i64)] = &[("Fixed", 0), ("Variable", 1)];
-const NUMBER_PERIODICITY: &[(&str, i64)] = &[
-    ("Nonperiodical", 0),
-    ("Year", 1),
-    ("Quarter", 2),
-    ("Month", 3),
-    ("Day", 4),
-];
 
 // Collection class ids, in the order the rows keep them (sorted).
 const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
@@ -125,8 +113,6 @@ const RECALCULATION_DIMENSIONS: &str = "3c456b74-4ea5-4b22-a957-e9fad9133b54";
 const JOURNAL_COLUMNS: &str = "5aee69df-0513-4c6c-9815-103102471712";
 const JOURNAL_COMMANDS: &str = "a49a35ce-120a-4c80-8eea-b0618479cd70";
 const JOURNAL_FORMS: &str = "ec81ad10-ca07-11d5-b9a5-0050bae0a95d";
-
-const SEQUENCE_DIMENSIONS: &str = "437488c0-35e2-11d6-a3c7-0050bae0a776";
 
 pub(crate) fn owned_command_collection(kind: &str) -> Option<&'static str> {
     match kind {
@@ -357,11 +343,6 @@ impl<'a> Field<'a> {
     /// simple-objects track's shared encoder).
     fn body(&self, context: &DescriptorContext) -> Result<Brace> {
         attribute::attribute_body(&self.uuid, self.properties, context)
-    }
-    /// `{2,<md base>,<type>}`: the head of the body, all a sequence
-    /// dimension keeps.
-    fn typed_header(&self, context: &DescriptorContext) -> Result<Brace> {
-        attribute::typed_header(&self.uuid, self.properties, context)
     }
 }
 
@@ -1262,111 +1243,6 @@ impl DocumentJournal {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Sequence.
-
-struct Sequence {
-    generated: Vec<Brace>,
-    header: Brace,
-    documents: Brace,
-    register_records: Brace,
-    move_boundary_on_posting: Brace,
-    data_lock_control_mode: Brace,
-    dimensions: Vec<Brace>,
-}
-
-impl Sequence {
-    fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let props = Props::new(object)?;
-        let mut dimensions = Vec::new();
-        for field in fields(object, "Dimension")? {
-            dimensions.push(wrap(vec![
-                Brace::num(0),
-                field.typed_header(context)?,
-                md_ref_list(context, field.properties.child("DocumentMap"))?,
-                md_ref_list(context, field.properties.child("RegisterRecordsMap"))?,
-            ]));
-        }
-        Ok(Self {
-            generated: generated(object, &["Record", "Manager", "RecordSet"])?,
-            header: props.header(),
-            documents: md_ref_list(context, props.properties.child("Documents"))?,
-            register_records: md_ref_list(context, props.properties.child("RegisterRecords"))?,
-            move_boundary_on_posting: props
-                .code("MoveBoundaryOnPosting", MOVE_BOUNDARY_ON_POSTING)?,
-            data_lock_control_mode: props.code("DataLockControlMode", DATA_LOCK_CONTROL_MODE)?,
-            dimensions,
-        })
-    }
-
-    /// `{1,{6,<3 generated pairs>,{0,<md base>},Documents,RegisterRecords,
-    /// MoveBoundaryOnPosting,DataLockControlMode},1,dimensions}`; a dimension
-    /// is `{0,{2,<md base>,<type>},DocumentMap,RegisterRecordsMap}`.
-    #[allow(clippy::wrong_self_convention)]
-    fn to_brace(self) -> Result<Brace> {
-        let mut fields = vec![Brace::num(6)];
-        fields.extend(self.generated);
-        fields.push(brace_list![Brace::num(0), self.header]);
-        fields.extend([
-            self.documents,
-            self.register_records,
-            self.move_boundary_on_posting,
-            self.data_lock_control_mode,
-        ]);
-        Ok(brace_list![
-            Brace::num(1),
-            Brace::List(fields),
-            Brace::num(1),
-            collection(SEQUENCE_DIMENSIONS, self.dimensions),
-        ])
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DocumentNumerator.
-
-struct DocumentNumerator {
-    header: Brace,
-    number_type: Brace,
-    number_length: i64,
-    number_periodicity: Brace,
-    check_unique: Brace,
-    number_allowed_length: Brace,
-}
-
-impl DocumentNumerator {
-    fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let props = Props::new(object)?;
-        Ok(Self {
-            header: props.header(),
-            number_type: props.code("NumberType", NUMBER_TYPE)?,
-            number_length: props.number("NumberLength")?,
-            number_periodicity: props.code("NumberPeriodicity", NUMBER_PERIODICITY)?,
-            check_unique: props.flag("CheckUnique")?,
-            number_allowed_length: props.code("NumberAllowedLength", NUMBER_ALLOWED_LENGTH)?,
-        })
-    }
-
-    /// `{1,{3,<md base>,NumberType,NumberLength,NumberPeriodicity,
-    /// CheckUnique,NumberAllowedLength},0}`
-    #[allow(clippy::wrong_self_convention)]
-    fn to_brace(self) -> Result<Brace> {
-        Ok(brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(3),
-                self.header,
-                self.number_type,
-                Brace::num(self.number_length),
-                self.number_periodicity,
-                self.check_unique,
-                self.number_allowed_length,
-            ],
-            Brace::num(0),
-        ])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1413,7 +1289,7 @@ mod tests {
             r#"<MetaDataObject {NAMESPACES} version="2.20"><DocumentNumerator uuid="5c85fe94-66e5-42be-852a-9c90f6242257"><Properties><Name>СчетаФактурыВыданные</Name><Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Счета-фактуры выданные</v8:content></v8:item><v8:item><v8:lang>en</v8:lang><v8:content>Issued tax invoices</v8:content></v8:item></Synonym><Comment/><NumberType>String</NumberType><NumberLength>12</NumberLength><NumberAllowedLength>Fixed</NumberAllowedLength><NumberPeriodicity>Year</NumberPeriodicity><CheckUnique>false</CheckUnique></Properties></DocumentNumerator></MetaDataObject>"#
         );
         let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
-        let tree = compile(
+        let tree = crate::metadata_model::compile_object(
             &object(&doc, "DocumentNumerator"),
             &context("Version8_3_27"),
         )

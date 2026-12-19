@@ -25,8 +25,9 @@ use ibcmd_restructure::brace_list;
 
 use crate::brace_codec::InlineBrace;
 use crate::ir::{
-    CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, DbWriteCompat, InvalidWireValue,
-    LinkByTypeIr, LocalizedText, RefResolver, StandardAttributeIr, TypedValueIr,
+    CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, CommonAttributeContentItemIr,
+    DbWriteCompat, InvalidWireValue, LinkByTypeIr, LocalizedText, RefResolver, StandardAttributeIr,
+    TypedValueIr,
 };
 use crate::xml_codec::{XmlNode, escape_xml};
 
@@ -2017,6 +2018,176 @@ fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(Stri
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));
 }
+
+// ---------------------------------------------------------------------------
+// CommonAttribute.Content (Brace <-> Designer XML <-> EDT .mdo)
+// ---------------------------------------------------------------------------
+
+pub fn decode_common_attribute_content_brace(
+    node: &Brace,
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Vec<CommonAttributeContentItemIr>> {
+    use ibcmd_format_schema::common_attribute::CONTENT_USE_VALUES;
+    use ibcmd_schema::common_attribute as layout;
+    let fields = as_list(node, label)?;
+    let [tag, count, entries @ ..] = fields else {
+        bail!("{label}: missing content header")
+    };
+    let count = usize::try_from(as_i64(count, label)?)?;
+    if as_i64(tag, label)? != layout::CONTENT_VERSION
+        || count.checked_mul(layout::CONTENT_ITEM_WIDTH) != Some(entries.len())
+    {
+        bail!("{label}: invalid CommonAttribute content header or count");
+    }
+    let mut out = Vec::with_capacity(count);
+    for (idx, pair) in entries.chunks_exact(layout::CONTENT_ITEM_WIDTH).enumerate() {
+        let meta_uuid = as_atom(&pair[0], label)?.to_ascii_lowercase();
+        let metadata = resolve_name_or_raw(&meta_uuid, resolver)?;
+        let usage = as_list(&pair[1], label)?;
+        if usage.len() != layout::CONTENT_USE_FIELDS
+            || as_i64(&usage[0], label)? != layout::CONTENT_USE_VERSION
+        {
+            bail!("{label}: invalid CommonAttribute content item {idx}");
+        }
+        let use_mode = decode_enum_wire(
+            item(usage, layout::CONTENT_USE_SLOT, label)?,
+            &CONTENT_USE_VALUES,
+        )?
+        .ok_or_else(|| anyhow!("{label}: content item {idx} missing use mode"))?;
+        let cond_uuid = as_atom(item(usage, layout::CONTENT_CONDITION_SLOT, label)?, label)?
+            .to_ascii_lowercase();
+        let conditional_separation = resolve_name_or_raw(&cond_uuid, resolver)?;
+        out.push(CommonAttributeContentItemIr {
+            metadata,
+            use_mode,
+            conditional_separation,
+        });
+    }
+    Ok(out)
+}
+
+pub fn encode_common_attribute_content_brace(
+    items: &[CommonAttributeContentItemIr],
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Brace> {
+    use ibcmd_format_schema::common_attribute::CONTENT_USE_VALUES;
+    use ibcmd_schema::common_attribute as layout;
+    let mut out =
+        Vec::with_capacity(layout::CONTENT_ITEMS_START + items.len() * layout::CONTENT_ITEM_WIDTH);
+    out.push(Brace::num(layout::CONTENT_VERSION));
+    out.push(Brace::num(items.len() as i64));
+    for entry in items {
+        let meta_uuid = resolve_uuid_or_explicit(&entry.metadata, resolver)?;
+        let use_code = encode_enum_wire(&entry.use_mode, &CONTENT_USE_VALUES, label)?;
+        let cond_uuid = if entry.conditional_separation.trim().is_empty() {
+            NIL_UUID.to_owned()
+        } else {
+            resolve_uuid_or_explicit(&entry.conditional_separation, resolver)?
+        };
+        out.push(Brace::uuid(&meta_uuid));
+        out.push(brace_list![
+            Brace::num(layout::CONTENT_USE_VERSION),
+            use_code,
+            Brace::uuid(&cond_uuid),
+        ]);
+    }
+    Ok(Brace::List(out))
+}
+
+pub fn decode_common_attribute_content_xml(
+    node: &XmlNode,
+) -> Result<Vec<CommonAttributeContentItemIr>> {
+    let mut out = Vec::with_capacity(node.children.len());
+    for entry in &node.children {
+        if entry.local != "Item" {
+            bail!("CommonAttribute.Content unexpected child <{}>", entry.local);
+        }
+        let metadata = entry
+            .child_text("Metadata")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let use_mode = entry
+            .child_text("Use")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Auto")
+            .to_owned();
+        let conditional_separation = entry
+            .child_text("ConditionalSeparation")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        out.push(CommonAttributeContentItemIr {
+            metadata,
+            use_mode,
+            conditional_separation,
+        });
+    }
+    Ok(out)
+}
+
+pub fn write_common_attribute_content_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    items: &[CommonAttributeContentItemIr],
+) {
+    if items.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return;
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    let item_indent = format!("{indent}\t");
+    let field_indent = format!("{indent}\t\t");
+    for entry in items {
+        out.push_str(&format!("{item_indent}<xr:Item>\r\n"));
+        write_leaf(out, &field_indent, "xr:Metadata", &entry.metadata);
+        write_leaf(out, &field_indent, "xr:Use", &entry.use_mode);
+        if !entry.conditional_separation.is_empty() {
+            write_leaf(
+                out,
+                &field_indent,
+                "xr:ConditionalSeparation",
+                &entry.conditional_separation,
+            );
+        }
+        out.push_str(&format!("{item_indent}</xr:Item>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+}
+
+pub fn decode_common_attribute_content_item_edt(
+    node: &XmlNode,
+) -> Result<CommonAttributeContentItemIr> {
+    let metadata = node
+        .child_text("metadata")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let use_mode = node
+        .child_text("use")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Auto")
+        .to_owned();
+    let conditional_separation = node
+        .child_text("conditionalSeparation")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Ok(CommonAttributeContentItemIr {
+        metadata,
+        use_mode,
+        conditional_separation,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// EDT .mdo codecs for TypedValue / ChoiceParameterLinks / ChoiceParameters / LinkByType
+// ---------------------------------------------------------------------------
 
 pub fn decode_typed_value_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
     let xsi_type = node

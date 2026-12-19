@@ -378,25 +378,6 @@ fn raw_data_path(segments: &[Brace]) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-// ---------------------------------------------------------------------------
-// References.
-
-/// `{"#",157fa490-...,{1,<uuid>}}` -> the full name it names, the uuid when
-/// nothing does.
-pub(crate) fn metadata_ref_text(node: &Brace, names: &NameIndex) -> Result<String> {
-    let fields = list(node)?;
-    if fields.first().and_then(Brace::as_str) != Some("#")
-        || atom(item(fields, 1)?)? != METADATA_OBJECT_REF_TYPE
-    {
-        bail!("not a metadata reference: {}", short(node));
-    }
-    let uuid = atom(item(list(item(fields, 2)?)?, 1)?)?;
-    Ok(names
-        .name(uuid)
-        .map(str::to_string)
-        .unwrap_or_else(|| uuid.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

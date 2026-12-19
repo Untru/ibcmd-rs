@@ -17,14 +17,12 @@ use super::{
     ACCUM_RESOURCES, CALC_ATTRIBUTES, CALC_COMMANDS, CALC_DIMENSIONS, CALC_FORMS,
     CALC_RECALCULATIONS, CALC_RESOURCES, CALCULATION_REGISTER_PERIODICITY, EXT_DIMENSION,
     EXT_DIMENSION_TYPE, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES,
-    JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS, RECALCULATION_DIMENSIONS,
-    SEQUENCE_DIMENSIONS, TEMPLATES,
+    JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS, RECALCULATION_DIMENSIONS, TEMPLATES,
 };
 use super::{
     BINARY_DATA_STORAGE_LOCATION_USE, DATA_HISTORY, DATA_LOCK_CONTROL_MODE, EDIT_TYPE,
-    FULL_TEXT_SEARCH, INDEXING, INFORMATION_REGISTER_PERIODICITY, MOVE_BOUNDARY_ON_POSTING,
-    NUMBER_ALLOWED_LENGTH, NUMBER_PERIODICITY, NUMBER_TYPE, REGISTER_TYPE, TYPE_REDUCTION_MODE,
-    WRITE_MODE,
+    FULL_TEXT_SEARCH, INDEXING, INFORMATION_REGISTER_PERIODICITY, REGISTER_TYPE,
+    TYPE_REDUCTION_MODE, WRITE_MODE,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
@@ -454,8 +452,6 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         "CalculationRegister" => calculation_register(row, context),
         "Recalculation" => recalculation(row, context),
         "DocumentJournal" => document_journal(row, context),
-        "Sequence" => sequence(row, context),
-        "DocumentNumerator" => document_numerator(row),
         other => bail!("{other} is not a register kind"),
     }
     .with_context(|| format!("{kind} row"))
@@ -1187,76 +1183,6 @@ fn document_journal(row: &Brace, context: &ExportContext) -> Result<Element> {
     Ok(object(kind, &head.uuid, internal, properties, children))
 }
 
-fn sequence(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let kind = "Sequence";
-    let head = wrapped_header(row.slot(7)?)?;
-    let internal = internal_info(
-        |category| format!("{kind}{category}.{}", head.name),
-        row.owner,
-        &[("Record", 1), ("Manager", 3), ("RecordSet", 5)],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(code(
-            "MoveBoundaryOnPosting",
-            row.slot(10)?,
-            MOVE_BOUNDARY_ON_POSTING,
-        )?)
-        .child(references("Documents", row.slot(8)?, context)?)
-        .child(references("RegisterRecords", row.slot(9)?, context)?)
-        .child(code(
-            "DataLockControlMode",
-            row.slot(11)?,
-            DATA_LOCK_CONTROL_MODE,
-        )?);
-    let children = children_of(&row, SEQUENCE_DIMENSIONS, |record| {
-        let typed = list(item(record, 1)?)?;
-        let head = header(item(typed, 1)?)?;
-        let [name, synonym, comment] = header_elements(&head)?;
-        Ok(el("Dimension").attr("uuid", head.uuid.clone()).child(
-            el("Properties")
-                .child(name)
-                .child(synonym)
-                .child(comment)
-                .child(type_element("Type", item(typed, 2)?, &context.names)?)
-                .child(references("DocumentMap", item(record, 2)?, context)?)
-                .child(references("RegisterRecordsMap", item(record, 3)?, context)?),
-        ))
-    })?;
-    Ok(object(kind, &head.uuid, internal, properties, children))
-}
-
-fn document_numerator(row: &Brace) -> Result<Element> {
-    let root = list(row)?;
-    let record = list(item(root, 1)?)?;
-    let head = header(item(record, 1)?)?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(code("NumberType", item(record, 2)?, NUMBER_TYPE)?)
-        .child(leaf("NumberLength", atom(item(record, 3)?)?))
-        .child(code(
-            "NumberAllowedLength",
-            item(record, 6)?,
-            NUMBER_ALLOWED_LENGTH,
-        )?)
-        .child(code(
-            "NumberPeriodicity",
-            item(record, 4)?,
-            NUMBER_PERIODICITY,
-        )?)
-        .child(flag("CheckUnique", item(record, 5)?)?);
-    Ok(el("DocumentNumerator")
-        .attr("uuid", head.uuid)
-        .child(properties))
-}
-
 // ---------------------------------------------------------------------------
 // Names.
 
@@ -1307,17 +1233,6 @@ pub(crate) fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
 /// register's name, which its own row does not hold: the register's row
 /// lists it only by uuid.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
-    if kind == "DocumentNumerator" {
-        let head = header(item(list(item(list(row)?, 1)?)?, 1)?)?;
-        return Ok(ObjectNames {
-            type_definition: None,
-            full_name: format!("{kind}.{}", head.name),
-            uuid: head.uuid,
-            children: Vec::new(),
-            types: Vec::new(),
-            string_types: Vec::new(),
-        });
-    }
     if kind == "Recalculation" {
         bail!("a recalculation's names start with its register's, which its row does not hold");
     }
@@ -1405,11 +1320,6 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             &[("Selection", 10), ("List", 1), ("Manager", 8)],
             &[(JOURNAL_COLUMNS, "Column"), (JOURNAL_COMMANDS, "Command")],
         ),
-        "Sequence" => (
-            7,
-            &[("Record", 1), ("Manager", 3), ("RecordSet", 5)],
-            &[(SEQUENCE_DIMENSIONS, "Dimension")],
-        ),
         other => bail!("{other} is not a register kind"),
     };
     let head = wrapped_header(parsed.slot(header_slot + shift)?)?;
@@ -1444,10 +1354,6 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                     header(item(list(item(list(body)?, 2)?)?, 9)?)?
                 }
                 "Column" => header(item(list(item(list(stored)?, 0)?)?, 1)?)?,
-                _ if kind == "Sequence" => {
-                    let record = list(item(list(stored)?, 0)?)?;
-                    header(item(list(item(record, 1)?)?, 1)?)?
-                }
                 _ => attribute_header(item(list(item(list(stored)?, 0)?)?, 1)?)?,
             };
             out.children

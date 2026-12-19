@@ -285,6 +285,30 @@ fn write_edt_object_body(
                     write_characteristic(out, field_indent, v, eol, resolver)?;
                 }
             }
+            (IrValue::CommonAttributeContent(items), _) => {
+                for item in items {
+                    out.push_str(&format!("{field_indent}<{}>{eol}", edt.tag));
+                    if !item.metadata.is_empty() {
+                        out.push_str(&format!(
+                            "{nested_indent}<metadata>{}</metadata>{eol}",
+                            escape_xml(&item.metadata)
+                        ));
+                    }
+                    if item.use_mode != "Auto" {
+                        out.push_str(&format!(
+                            "{nested_indent}<use>{}</use>{eol}",
+                            escape_xml(&item.use_mode)
+                        ));
+                    }
+                    if !item.conditional_separation.is_empty() {
+                        out.push_str(&format!(
+                            "{nested_indent}<conditionalSeparation>{}</conditionalSeparation>{eol}",
+                            escape_xml(&item.conditional_separation)
+                        ));
+                    }
+                    out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
+                }
+            }
             (IrValue::TypedValue(tv), _) => {
                 if tv.is_undefined() {
                     continue;
@@ -394,6 +418,20 @@ fn write_edt_object_body(
             ));
         }
     }
+    for owned in &object.owned_refs {
+        let tag = match (object.kind, owned.kind) {
+            (ObjectKind::FilterCriterion | ObjectKind::SettingsStorage, ObjectKind::Form) => {
+                "forms"
+            }
+            (ObjectKind::SettingsStorage, ObjectKind::Template) => "templates",
+            _ => continue,
+        };
+        out.push_str(&format!(
+            "{field_indent}<{tag}>{}</{tag}>{eol}",
+            escape_xml(&owned.short_name)
+        ));
+    }
+
     for spec in schema.inline_children {
         let child_schema = ResolvedSchema::resolve_cached(spec.kind, schema.profile);
         for child in object
@@ -655,6 +693,10 @@ fn decode_edt_node(
         Vec<(String, String)>,
     > = std::collections::BTreeMap::new();
 
+    let mut ca_content_acc: std::collections::BTreeMap<
+        ibcmd_format_schema::FieldId,
+        Vec<crate::ir::CommonAttributeContentItemIr>,
+    > = std::collections::BTreeMap::new();
     let mut links_acc: std::collections::BTreeMap<
         ibcmd_format_schema::FieldId,
         Vec<crate::ir::ChoiceParameterLinkIr>,
@@ -703,6 +745,22 @@ fn decode_edt_node(
             }
             continue;
         }
+        let owned_kind = match (kind, child.local.as_str()) {
+            (ObjectKind::FilterCriterion | ObjectKind::SettingsStorage, "forms") => {
+                Some(ObjectKind::Form)
+            }
+            (ObjectKind::SettingsStorage, "templates") => Some(ObjectKind::Template),
+            _ => None,
+        };
+        if let Some(kind) = owned_kind {
+            object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                kind,
+                xml_tag: kind.xml_name().to_owned(),
+                short_name: child.text.trim().to_owned(),
+                uuid: String::new(),
+            });
+            continue;
+        }
         if schema.child_edt_tag == Some(child.local.as_str()) {
             object.child_names.push(child.text.trim().to_owned());
             continue;
@@ -727,7 +785,8 @@ fn decode_edt_node(
                 let (key, value) = decode_edt_localized_entry(child)?;
                 localized_acc.entry(spec.id).or_default().push((key, value));
             }
-            ValueKind::DesignTimeRefList { expected_kind } => {
+            ValueKind::DesignTimeRefList { expected_kind }
+            | ValueKind::CompactDesignTimeRefList { expected_kind } => {
                 let text = child.text.trim();
                 if let Some(expected) = expected_kind
                     && !text.starts_with(&format!("{expected}."))
@@ -787,6 +846,18 @@ fn decode_edt_node(
                 if let Some(xml) = entry.xml {
                     list_acc.entry(spec.id).or_default().push(xml.to_owned());
                 }
+            }
+            ValueKind::FunctionalOptionContent => {
+                list_acc
+                    .entry(spec.id)
+                    .or_default()
+                    .push(child.text.trim().to_owned());
+            }
+            ValueKind::CommonAttributeContent => {
+                ca_content_acc
+                    .entry(spec.id)
+                    .or_default()
+                    .push(crate::typed_value::decode_common_attribute_content_item_edt(child)?);
             }
             ValueKind::Picture => {
                 object.set(
@@ -861,6 +932,9 @@ fn decode_edt_node(
         object.set(id, IrValue::KeyValueStrings(pairs));
     }
 
+    for (id, items) in ca_content_acc {
+        object.set(id, IrValue::CommonAttributeContent(items));
+    }
     for (id, links) in links_acc {
         object.set(id, IrValue::ChoiceParameterLinks(links));
     }
@@ -880,8 +954,13 @@ fn decode_edt_node(
             ValueKind::Localized => {
                 object.set(spec.id, IrValue::Localized(Vec::new()));
             }
-            ValueKind::DesignTimeRefList { .. } => {
+            ValueKind::DesignTimeRefList { .. }
+            | ValueKind::CompactDesignTimeRefList { .. }
+            | ValueKind::FunctionalOptionContent => {
                 object.set(spec.id, IrValue::RefList(Vec::new()));
+            }
+            ValueKind::CommonAttributeContent => {
+                object.set(spec.id, IrValue::CommonAttributeContent(Vec::new()));
             }
             ValueKind::XdtoQName { .. } => {
                 object.set(
@@ -918,6 +997,17 @@ fn decode_edt_node(
                     IrValue::Characteristics(std::mem::take(&mut chars)),
                 );
             }
+            ValueKind::Picture => {
+                object.set(spec.id, IrValue::Picture(PictureIr::Empty));
+            }
+            ValueKind::TypeDescription => {
+                object.set(
+                    spec.id,
+                    IrValue::TypePattern(ibcmd_restructure::brace::Brace::List(vec![
+                        ibcmd_restructure::brace::Brace::str("Pattern"),
+                    ])),
+                );
+            }
             ValueKind::TypedValue => {
                 object.set(
                     spec.id,
@@ -933,25 +1023,13 @@ fn decode_edt_node(
             ValueKind::LinkByType => {
                 object.set(spec.id, IrValue::LinkByType(None));
             }
-            ValueKind::Picture => {
-                object.set(spec.id, IrValue::Picture(PictureIr::Empty));
-            }
-            ValueKind::TypeDescription => {
-                object.set(
-                    spec.id,
-                    IrValue::TypePattern(ibcmd_restructure::brace::Brace::List(vec![
-                        ibcmd_restructure::brace::Brace::str("Pattern"),
-                    ])),
-                );
-            }
-            ValueKind::CommandGroup => {
+            ValueKind::CommandGroup
+            | ValueKind::DesignTimeRef { .. }
+            | ValueKind::WrappedDesignTimeRef { .. } => {
                 object.set(spec.id, IrValue::Ref(String::new()));
             }
-            ValueKind::Shortcut => {
+            ValueKind::Shortcut | ValueKind::Handler | ValueKind::EventName => {
                 object.set(spec.id, IrValue::Str(String::new()));
-            }
-            ValueKind::DesignTimeRef { .. } => {
-                object.set(spec.id, IrValue::Ref(String::new()));
             }
             other => {
                 if let Some(default_val) = edt.implicit_default {

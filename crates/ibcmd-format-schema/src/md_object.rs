@@ -353,6 +353,20 @@ pub enum MdClass {
     DocumentTabularSection,
     DocumentCommand,
     DocumentForm,
+    Constant,
+    DefinedType,
+    SessionParameter,
+    CommonAttribute,
+    FunctionalOption,
+    FunctionalOptionsParameter,
+    EventSubscription,
+    ScheduledJob,
+    DocumentNumerator,
+    Sequence,
+    SequenceDimension,
+    FilterCriterion,
+    FilterCriterionCommand,
+    SettingsStorage,
     Configuration,
 }
 
@@ -529,6 +543,22 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         }
         MdClass::DocumentCommand => Some(&crate::common_command::DOCUMENT_COMMAND),
         MdClass::DocumentForm => Some(&crate::basic_form::DOCUMENT_FORM),
+        MdClass::Constant => Some(&crate::constant::CONSTANT),
+        MdClass::DefinedType => Some(&crate::defined_type::DEFINED_TYPE),
+        MdClass::SessionParameter => Some(&crate::session_parameter::SESSION_PARAMETER),
+        MdClass::CommonAttribute => Some(&crate::common_attribute::COMMON_ATTRIBUTE),
+        MdClass::FunctionalOption => Some(&crate::functional_option::FUNCTIONAL_OPTION),
+        MdClass::FunctionalOptionsParameter => {
+            Some(&crate::functional_options_parameter::FUNCTIONAL_OPTIONS_PARAMETER)
+        }
+        MdClass::EventSubscription => Some(&crate::event_subscription::EVENT_SUBSCRIPTION),
+        MdClass::ScheduledJob => Some(&crate::scheduled_job::SCHEDULED_JOB),
+        MdClass::DocumentNumerator => Some(&crate::document_numerator::DOCUMENT_NUMERATOR),
+        MdClass::Sequence => Some(&crate::sequence::SEQUENCE),
+        MdClass::SequenceDimension => Some(&crate::sequence::SEQUENCE_DIMENSION),
+        MdClass::FilterCriterion => Some(&crate::filter_criterion::FILTER_CRITERION),
+        MdClass::FilterCriterionCommand => Some(&crate::common_command::FILTER_CRITERION_COMMAND),
+        MdClass::SettingsStorage => Some(&crate::settings_storage::SETTINGS_STORAGE),
         _ => None,
     }
 }

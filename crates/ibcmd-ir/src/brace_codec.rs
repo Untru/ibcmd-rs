@@ -478,22 +478,50 @@ fn decode_field_value(
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
         ValueKind::DesignTimeRef { expected_kind } => {
             let uuid = as_atom(node, label)?.to_ascii_lowercase();
-            if uuid == NIL_UUID {
-                return Ok(IrValue::Ref(String::new()));
-            }
-            let name = resolver
-                .name_of(&uuid)
-                .ok_or_else(|| anyhow!("{label}: unresolved uuid `{uuid}`"))?;
-            if let Some(expected) = expected_kind
+            let name = crate::typed_value::resolve_name_or_raw(&uuid, resolver)?;
+            if !name.is_empty()
+                && !is_uuid(&name)
+                && let Some(expected) = expected_kind
                 && !name.starts_with(&format!("{expected}."))
             {
                 bail!("{label}: expected `{expected}.*`, resolved `{name}`");
             }
-            Ok(IrValue::Ref(name.to_owned()))
+            Ok(IrValue::Ref(name))
         }
-        ValueKind::DesignTimeRefList { expected_kind } => Ok(IrValue::RefList(
+        ValueKind::WrappedDesignTimeRef { expected_kind } => {
+            let items = as_list(node, label)?;
+            if items.len() != 2 || as_i64(&items[0], label)? != 1 {
+                bail!("{label}: wrapped design-time ref must be {{1, <uuid>}}");
+            }
+            let uuid = as_atom(&items[1], label)?.to_ascii_lowercase();
+            let name = crate::typed_value::resolve_name_or_raw(&uuid, resolver)?;
+            if !name.is_empty()
+                && !is_uuid(&name)
+                && let Some(expected) = expected_kind
+                && !name.starts_with(&format!("{expected}."))
+            {
+                bail!("{label}: expected `{expected}.*`, resolved `{name}`");
+            }
+            Ok(IrValue::Ref(name))
+        }
+        ValueKind::DesignTimeRefList { expected_kind }
+        | ValueKind::CompactDesignTimeRefList { expected_kind } => Ok(IrValue::RefList(
             decode_design_time_ref_list(node, expected_kind, resolver, label)?,
         )),
+        ValueKind::FunctionalOptionContent => Ok(IrValue::RefList(
+            decode_functional_option_content(node, resolver, label)?,
+        )),
+        ValueKind::CommonAttributeContent => Ok(IrValue::CommonAttributeContent(
+            crate::typed_value::decode_common_attribute_content_brace(node, resolver, label)?,
+        )),
+        ValueKind::EventName => {
+            let native = as_str(node, label)?;
+            let xml = ibcmd_format_schema::event_subscription::xml_event_name(native);
+            Ok(IrValue::Str(xml.to_owned()))
+        }
+        ValueKind::Handler => {
+            bail!("{label}: Handler requires HandlerModule/HandlerMethod slots")
+        }
         ValueKind::XdtoQName { .. } => decode_xdto_qname(node, label),
         ValueKind::XdtoPackageList => {
             bail!("{label}: XdtoPackageList requires paired tuple slot decoding")
@@ -549,21 +577,58 @@ fn encode_field_value(
         (IrValue::Localized(l), ValueKind::Localized) => Ok(encode_localized(l)),
         (IrValue::Uuid(u), ValueKind::Uuid) => Ok(Brace::uuid(u)),
         (IrValue::Ref(r), ValueKind::DesignTimeRef { expected_kind }) => {
-            if r.is_empty() {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
                 return Ok(Brace::nil_uuid());
             }
-            if let Some(expected) = expected_kind
-                && !r.starts_with(&format!("{expected}."))
+            if !is_uuid(trimmed)
+                && !trimmed.starts_with("0:")
+                && let Some(expected) = expected_kind
+                && !trimmed.starts_with(&format!("{expected}."))
             {
-                bail!("{label}: expected `{expected}.*`, got `{r}`");
+                bail!("{label}: expected `{expected}.*`, got `{trimmed}`");
             }
-            let uuid = resolver
-                .uuid_of(r)
-                .ok_or_else(|| anyhow!("{label}: unknown ref `{r}`"))?;
-            Ok(Brace::uuid(uuid))
+            let uuid = crate::typed_value::resolve_uuid_or_explicit(trimmed, resolver)?;
+            Ok(Brace::uuid(&uuid))
+        }
+        (IrValue::Ref(r), ValueKind::WrappedDesignTimeRef { expected_kind }) => {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
+                return Ok(brace_list![Brace::num(1), Brace::nil_uuid()]);
+            }
+            if !is_uuid(trimmed)
+                && !trimmed.starts_with("0:")
+                && let Some(expected) = expected_kind
+                && !trimmed.starts_with(&format!("{expected}."))
+            {
+                bail!("{label}: expected `{expected}.*`, got `{trimmed}`");
+            }
+            let uuid = crate::typed_value::resolve_uuid_or_explicit(trimmed, resolver)?;
+            Ok(brace_list![Brace::num(1), Brace::uuid(&uuid)])
         }
         (IrValue::RefList(refs), ValueKind::DesignTimeRefList { expected_kind }) => {
             encode_design_time_ref_list(refs, expected_kind, resolver, label)
+        }
+        (IrValue::RefList(refs), ValueKind::CompactDesignTimeRefList { expected_kind }) => {
+            if refs.is_empty() {
+                Ok(brace_list![Brace::num(0)])
+            } else {
+                encode_design_time_ref_list(refs, expected_kind, resolver, label)
+            }
+        }
+        (IrValue::RefList(refs), ValueKind::FunctionalOptionContent) => {
+            encode_functional_option_content(refs, resolver)
+        }
+        (IrValue::CommonAttributeContent(items), ValueKind::CommonAttributeContent) => {
+            crate::typed_value::encode_common_attribute_content_brace(items, resolver, label)
+        }
+        (IrValue::Str(s), ValueKind::EventName) => {
+            if s.trim().is_empty() {
+                return Ok(Brace::str(""));
+            }
+            let native = ibcmd_schema::event_subscription::descriptor_native_event_name(s.trim())
+                .ok_or_else(|| anyhow!("{label}: unknown event name `{s}`"))?;
+            Ok(Brace::str(native))
         }
         (value, ValueKind::XdtoQName { .. }) => encode_xdto_qname(value, label),
         (IrValue::XdtoPackages(items), ValueKind::XdtoPackageList) => {
@@ -663,13 +728,58 @@ pub fn decode_tuple_with_revision(
     let mut object = IrObject::new(schema.kind, "");
     let mut generated_type_ids: Vec<(&'static str, String)> = Vec::new();
     let mut generated_value_ids: Vec<(&'static str, String)> = Vec::new();
+    let mut handler_modules: Vec<(ibcmd_format_schema::FieldId, String)> = Vec::new();
+    let mut handler_methods: Vec<(ibcmd_format_schema::FieldId, String)> = Vec::new();
     for (index, accounting) in revision.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::RevisionTag
             | SlotAccounting::IgnoredWithoutOutput
+            | SlotAccounting::IgnoredWithDefault(_)
             | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::FieldPairSecond(_)
             | SlotAccounting::FieldGroup(_) => {}
+            SlotAccounting::AttributeBody => {
+                let owner = crate::typed_value::OwnerContext {
+                    kind: schema.kind.xml_name(),
+                    full_name: "",
+                };
+                let body_obj = crate::db_object_codec::decode_attribute_body(
+                    &items[index],
+                    schema.kind,
+                    schema,
+                    owner,
+                    resolver,
+                )?;
+                object.uuid = body_obj.uuid;
+                object.header = body_obj.header;
+                for (k, v) in body_obj.fields {
+                    object.set(k, v);
+                }
+            }
+            SlotAccounting::TypedHeader(type_field_id) => {
+                let typed = as_list(&items[index], "typed header")?;
+                if typed.len() != 3 || as_i64(&typed[0], "typed header")? != 2 {
+                    bail!(
+                        "{:?}@{:?}: invalid typed header",
+                        schema.kind,
+                        schema.profile
+                    );
+                }
+                let header = crate::md_header::MdObjectHeader::decode(&typed[1])?;
+                populate_md_header_fields(&mut object, &header, schema);
+                let label = format!("{:?}.{}", schema.kind, type_field_id.0);
+                let pat = decode_type_pattern(&typed[2], &label)?;
+                object.set(*type_field_id, pat);
+            }
+            SlotAccounting::HandlerModule(field_id) => {
+                let uuid = as_atom(&items[index], "handler module")?.to_ascii_lowercase();
+                let resolved = crate::typed_value::resolve_name_or_raw(&uuid, resolver)?;
+                handler_modules.push((*field_id, resolved));
+            }
+            SlotAccounting::HandlerMethod(field_id) => {
+                let method = as_str(&items[index], "handler method")?.to_owned();
+                handler_methods.push((*field_id, method));
+            }
             SlotAccounting::GeneratedTypeId(category) => {
                 let uuid = as_atom(&items[index], "generated type id")?.to_ascii_lowercase();
                 if !is_uuid(&uuid) {
@@ -694,32 +804,7 @@ pub fn decode_tuple_with_revision(
             }
             SlotAccounting::Header | SlotAccounting::WrappedHeader => {
                 let header = crate::md_header::MdObjectHeader::decode(&items[index])?;
-                object.uuid = header.uuid.clone();
-                for spec in &schema.fields {
-                    match spec.brace {
-                        BraceSlot::HeaderName => {
-                            object.set(spec.id, IrValue::Str(header.name.clone()));
-                        }
-                        BraceSlot::HeaderSynonym => {
-                            object.set(spec.id, IrValue::Localized(header.synonym.clone()));
-                        }
-                        BraceSlot::HeaderComment => {
-                            object.set(spec.id, IrValue::Str(header.comment.clone()));
-                        }
-                        BraceSlot::HeaderBelonging
-                            if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
-                        {
-                            object.set(spec.id, IrValue::Str("Adopted".to_owned()));
-                        }
-                        BraceSlot::HeaderExtendedObject => {
-                            if let Some(base) = &header.extended_configuration_object {
-                                object.set(spec.id, IrValue::Uuid(base.clone()));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                object.header = Some(header);
+                populate_md_header_fields(&mut object, &header, schema);
             }
             SlotAccounting::ConstDefault(expected_raw) => {
                 let actual = items[index].format_inline();
@@ -769,6 +854,22 @@ pub fn decode_tuple_with_revision(
                 object.set(*field_id, val);
             }
         }
+    }
+
+    for (field_id, module) in handler_modules {
+        let method = handler_methods
+            .iter()
+            .find(|(id, _)| *id == field_id)
+            .map(|(_, m)| m.as_str())
+            .unwrap_or("");
+        let combined = if module.is_empty() && method.is_empty() {
+            String::new()
+        } else if method.is_empty() {
+            module
+        } else {
+            format!("{module}.{method}")
+        };
+        object.set(field_id, IrValue::Str(combined));
     }
 
     for produced in schema.produced_types {
@@ -889,96 +990,76 @@ pub fn encode_tuple_to(
             SlotAccounting::RevisionTag => {
                 tuple_items.push(Brace::atom(schema.revision.revision_tag));
             }
-            SlotAccounting::Header | SlotAccounting::WrappedHeader => {
-                let name = schema
-                    .fields
-                    .iter()
-                    .find(|f| f.brace == BraceSlot::HeaderName)
-                    .and_then(|f| object.get(f.id))
-                    .and_then(IrValue::as_str)
-                    .unwrap_or_else(|| object.name());
-                let syn = schema
-                    .fields
-                    .iter()
-                    .find(|f| f.brace == BraceSlot::HeaderSynonym)
-                    .and_then(|f| object.get(f.id))
-                    .and_then(IrValue::as_localized)
-                    .unwrap_or(&[]);
-                let comment = schema
-                    .fields
-                    .iter()
-                    .find(|f| f.brace == BraceSlot::HeaderComment)
-                    .and_then(|f| object.get(f.id))
-                    .and_then(IrValue::as_str)
-                    .unwrap_or("");
-                let mut header = object.header.clone().unwrap_or_else(|| {
-                    crate::md_header::MdObjectHeader::native(
-                        &object.uuid,
-                        name,
-                        syn.to_vec(),
-                        comment,
-                    )
-                });
-                header.uuid = object.uuid.clone();
-                header.name = name.to_owned();
-                header.synonym = syn.to_vec();
-                header.comment = comment.to_owned();
-                for spec in &schema.fields {
-                    match spec.brace {
-                        BraceSlot::HeaderBelonging => {
-                            if let Some(value) = object.get(spec.id).and_then(IrValue::as_str) {
-                                header.belonging = match value {
-                                    "0" | "Native" | "native" => {
-                                        crate::md_header::ObjectBelonging::Native
-                                    }
-                                    "1" | "Adopted" | "adopted" => {
-                                        crate::md_header::ObjectBelonging::Adopted
-                                    }
-                                    other => {
-                                        anyhow::bail!("unknown ObjectBelonging {other:?}")
-                                    }
-                                };
-                            }
-                        }
-                        BraceSlot::HeaderExtendedObject => {
-                            if let Some(value) = object.get(spec.id).and_then(IrValue::as_str)
-                                && !value.is_empty()
-                            {
-                                header.extended_configuration_object = Some(value.to_owned());
-                            }
-                        }
-                        _ => {}
+            SlotAccounting::Header
+            | SlotAccounting::WrappedHeader
+            | SlotAccounting::TypedHeader(_) => {
+                let encoded = build_md_header_from_ir(object, schema)?.encode_to(target.header)?;
+                match accounting {
+                    SlotAccounting::WrappedHeader => {
+                        tuple_items.push(brace_list![Brace::num(0), encoded]);
                     }
-                }
-                let encoded = header.encode_to(target.header)?;
-                if matches!(accounting, SlotAccounting::WrappedHeader) {
-                    tuple_items.push(brace_list![Brace::num(0), encoded]);
-                } else {
-                    tuple_items.push(encoded);
+                    SlotAccounting::TypedHeader(type_field_id) => {
+                        let pat = object
+                            .get(*type_field_id)
+                            .and_then(IrValue::as_type_pattern)
+                            .cloned()
+                            .unwrap_or_else(|| brace_list![Brace::str("Pattern")]);
+                        tuple_items.push(brace_list![Brace::num(2), encoded, pat]);
+                    }
+                    _ => tuple_items.push(encoded),
                 }
             }
-            SlotAccounting::ConstDefault(raw) => {
+            SlotAccounting::AttributeBody => {
+                tuple_items.push(crate::db_object_codec::encode_attribute_body(
+                    object, schema, resolver,
+                )?);
+            }
+            SlotAccounting::HandlerModule(field_id) => {
+                let text = object
+                    .get(*field_id)
+                    .and_then(IrValue::as_str)
+                    .unwrap_or("");
+                let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
+                let (module, _) = encode_handler_pair(text, resolver, &label)?;
+                tuple_items.push(module);
+            }
+            SlotAccounting::HandlerMethod(field_id) => {
+                let text = object
+                    .get(*field_id)
+                    .and_then(IrValue::as_str)
+                    .unwrap_or("");
+                let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
+                let (_, method) = encode_handler_pair(text, resolver, &label)?;
+                tuple_items.push(method);
+            }
+            SlotAccounting::ConstDefault(raw) | SlotAccounting::IgnoredWithDefault(raw) => {
                 tuple_items.push(parse_const_default(raw)?);
             }
             SlotAccounting::Field(field_id) => {
                 let spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
-                let value = object.get(*field_id).ok_or_else(|| {
-                    anyhow!(
-                        "{} missing required field {}",
-                        schema.kind.xml_name(),
-                        field_id.0
-                    )
-                })?;
                 let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
-                tuple_items.push(encode_field_value(
-                    value,
-                    spec.value_kind,
-                    schema.profile,
-                    resolver,
-                    &label,
-                )?);
+                let encoded = match object.get(*field_id) {
+                    Some(value) => encode_field_value(
+                        value,
+                        spec.value_kind,
+                        schema.profile,
+                        resolver,
+                        &label,
+                    )?,
+                    None => {
+                        let fallback = default_missing_field_value(spec, &label)?;
+                        encode_field_value(
+                            &fallback,
+                            spec.value_kind,
+                            schema.profile,
+                            resolver,
+                            &label,
+                        )?
+                    }
+                };
+                tuple_items.push(encoded);
             }
             SlotAccounting::GeneratedTypeId(category) => {
                 let gt = object.generated_type(category).ok_or_else(|| {
@@ -1983,6 +2064,204 @@ pub fn encode_bot_row(
     encode_standard_row(object, profile, resolver)
 }
 
+fn populate_md_header_fields(
+    object: &mut IrObject,
+    header: &crate::md_header::MdObjectHeader,
+    schema: &ResolvedSchema,
+) {
+    object.uuid = header.uuid.clone();
+    for spec in &schema.fields {
+        match spec.brace {
+            BraceSlot::HeaderName => {
+                object.set(spec.id, IrValue::Str(header.name.clone()));
+            }
+            BraceSlot::HeaderSynonym => {
+                object.set(spec.id, IrValue::Localized(header.synonym.clone()));
+            }
+            BraceSlot::HeaderComment => {
+                object.set(spec.id, IrValue::Str(to_lf(&header.comment)));
+            }
+            BraceSlot::HeaderBelonging
+                if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
+            {
+                object.set(spec.id, IrValue::Str("Adopted".to_owned()));
+            }
+            BraceSlot::HeaderExtendedObject => {
+                if let Some(base) = &header.extended_configuration_object {
+                    object.set(spec.id, IrValue::Uuid(base.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    object.header = Some(header.clone());
+}
+
+fn build_md_header_from_ir(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+) -> Result<crate::md_header::MdObjectHeader> {
+    let name = schema
+        .fields
+        .iter()
+        .find(|f| f.brace == BraceSlot::HeaderName)
+        .and_then(|f| object.get(f.id))
+        .and_then(IrValue::as_str)
+        .unwrap_or_else(|| object.name());
+    let syn = schema
+        .fields
+        .iter()
+        .find(|f| f.brace == BraceSlot::HeaderSynonym)
+        .and_then(|f| object.get(f.id))
+        .and_then(IrValue::as_localized)
+        .unwrap_or(&[]);
+    let comment = schema
+        .fields
+        .iter()
+        .find(|f| f.brace == BraceSlot::HeaderComment)
+        .and_then(|f| object.get(f.id))
+        .and_then(IrValue::as_str)
+        .unwrap_or("");
+    let mut header = object.header.clone().unwrap_or_else(|| {
+        crate::md_header::MdObjectHeader::native(&object.uuid, name, syn.to_vec(), comment)
+    });
+    header.uuid = object.uuid.clone();
+    header.name = name.to_owned();
+    header.synonym = syn.to_vec();
+    header.comment = comment.to_owned();
+    for spec in &schema.fields {
+        match spec.brace {
+            BraceSlot::HeaderBelonging => {
+                if let Some(value) = object.get(spec.id).and_then(IrValue::as_str) {
+                    header.belonging = match value {
+                        "0" | "Native" | "native" => crate::md_header::ObjectBelonging::Native,
+                        "1" | "Adopted" | "adopted" => crate::md_header::ObjectBelonging::Adopted,
+                        other => anyhow::bail!("unknown ObjectBelonging {other:?}"),
+                    };
+                }
+            }
+            BraceSlot::HeaderExtendedObject => {
+                if let Some(value) = object.get(spec.id).and_then(IrValue::as_str)
+                    && !value.is_empty()
+                {
+                    header.extended_configuration_object = Some(value.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(header)
+}
+
+fn default_missing_field_value(
+    spec: &ibcmd_format_schema::FieldSpec,
+    label: &str,
+) -> Result<IrValue> {
+    if let Some(default_xml) = spec.xml.default_xml {
+        return default_ir_value(spec.value_kind, default_xml, label);
+    }
+    match spec.value_kind {
+        ValueKind::Str | ValueKind::EventName | ValueKind::Shortcut | ValueKind::Handler => {
+            Ok(IrValue::Str(String::new()))
+        }
+        ValueKind::Localized => Ok(IrValue::Localized(Vec::new())),
+        ValueKind::DesignTimeRef { .. } | ValueKind::WrappedDesignTimeRef { .. } => {
+            Ok(IrValue::Ref(String::new()))
+        }
+        ValueKind::DesignTimeRefList { .. }
+        | ValueKind::CompactDesignTimeRefList { .. }
+        | ValueKind::FunctionalOptionContent => Ok(IrValue::RefList(Vec::new())),
+        ValueKind::CommonAttributeContent => Ok(IrValue::CommonAttributeContent(Vec::new())),
+        ValueKind::TypeDescription => Ok(IrValue::TypePattern(brace_list![Brace::str("Pattern")])),
+        ValueKind::TypedValue => Ok(IrValue::TypedValue(crate::ir::TypedValueIr::Undefined)),
+        ValueKind::ChoiceParameterLinks => Ok(IrValue::ChoiceParameterLinks(Vec::new())),
+        ValueKind::ChoiceParameters => Ok(IrValue::ChoiceParameters(Vec::new())),
+        ValueKind::LinkByType => Ok(IrValue::LinkByType(None)),
+        _ => bail!("{label}: missing required field"),
+    }
+}
+
+fn decode_functional_option_content(
+    node: &Brace,
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Vec<String>> {
+    use ibcmd_format_schema::functional_option::CONTENT_ITEM_TYPE;
+    let items = as_list(node, label)?;
+    let [tag, count, entries @ ..] = items else {
+        bail!("{label}: missing content header")
+    };
+    if as_i64(tag, label)? != 0 || usize::try_from(as_i64(count, label)?)? != entries.len() {
+        bail!("{label}: invalid functional option content header");
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let [marker, class, packet] = as_list(entry, label)? else {
+            bail!("{label}: invalid functional option content entry");
+        };
+        let [version, reference] = as_list(packet, label)? else {
+            bail!("{label}: invalid functional option content item");
+        };
+        if as_str(marker, label)? != "#"
+            || as_atom(class, label)? != CONTENT_ITEM_TYPE
+            || as_i64(version, label)? != 0
+        {
+            bail!("{label}: invalid functional option content item header");
+        }
+        let crate::ir::TypedValueIr::MdObjectRef(name) =
+            crate::typed_value::decode_typed_value_brace(reference, resolver)?
+        else {
+            bail!("{label}: expected a metadata reference");
+        };
+        out.push(name);
+    }
+    Ok(out)
+}
+
+fn encode_functional_option_content(refs: &[String], resolver: &dyn RefResolver) -> Result<Brace> {
+    use ibcmd_format_schema::functional_option::CONTENT_ITEM_TYPE;
+    let mut out = Vec::with_capacity(2 + refs.len());
+    out.push(Brace::num(0));
+    out.push(Brace::num(refs.len() as i64));
+    for name in refs {
+        let reference = crate::typed_value::encode_typed_value_brace(
+            &crate::ir::TypedValueIr::MdObjectRef(name.clone()),
+            resolver,
+        )?;
+        out.push(brace_list![
+            Brace::str("#"),
+            Brace::uuid(CONTENT_ITEM_TYPE),
+            brace_list![Brace::num(0), reference],
+        ]);
+    }
+    Ok(Brace::List(out))
+}
+
+fn encode_handler_pair(
+    text: &str,
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<(Brace, Brace)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok((Brace::nil_uuid(), Brace::str("")));
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 2 && is_uuid(parts[0]) {
+        return Ok((
+            Brace::uuid(&parts[0].to_ascii_lowercase()),
+            Brace::str(parts[1]),
+        ));
+    }
+    if parts.len() != 3 || parts[0] != "CommonModule" {
+        bail!("{label}: handler must be `CommonModule.<Module>.<Method>`, got `{trimmed}`");
+    }
+    let module_ref = format!("CommonModule.{}", parts[1]);
+    let uuid = crate::typed_value::resolve_uuid_or_explicit(&module_ref, resolver)
+        .map_err(|err| anyhow!("{label}: {err}"))?;
+    Ok((Brace::uuid(&uuid), Brace::str(parts[2])))
+}
+
 /// Decodes a `WebSocketClient` descriptor row `{1, {0, <header>, ...}, 0}`.
 pub fn decode_websocket_client_row(
     row: &Brace,
@@ -1999,6 +2278,488 @@ pub fn encode_websocket_client_row(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     encode_standard_row(object, profile, resolver)
+}
+
+// ---------------------------------------------------------------------------
+// Service & Typed MdObject Row Codecs (#1348)
+// ---------------------------------------------------------------------------
+
+/// Decodes a `Constant` descriptor row (rev `16`). Fails closed on historical
+/// rev `14` which omits `ConstantValueKey` required by 8.3.27.
+pub fn decode_constant_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let object = decode_constant_row_allowing_rev14(row, profile, resolver)?;
+    if object.generated_type("ValueKey").is_none() {
+        bail!(
+            "Constant record version 14 (12 fields) omits ConstantValueKey required by 8.3.27 (expected version 16, 17 fields)"
+        );
+    }
+    Ok(object)
+}
+
+/// Decodes a `Constant` descriptor row, accepting historical rev `14` via
+/// declarative `REV_14_SPEC` (used for name-index construction and upgrade tests).
+pub fn decode_constant_row_allowing_rev14(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_inline_row_with_revision(
+        ObjectKind::Constant,
+        row,
+        profile,
+        resolver,
+        ibcmd_format_schema::constant::record_revision,
+    )
+}
+
+/// Encodes a `Constant` [`IrObject`] into a canonical rev `16` descriptor row.
+pub fn encode_constant_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_constant_row_with_slot11(object, profile, resolver, None)
+}
+
+/// Encodes a `Constant` [`IrObject`], optionally preserving an existing slot-11
+/// value on incremental descriptor patching.
+pub fn encode_constant_row_with_slot11(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+    slot11: Option<Brace>,
+) -> Result<Brace> {
+    let mut row = encode_standard_row(object, profile, resolver)?;
+    if let Some(preserved) = slot11
+        && let Some(root) = row.as_list_mut()
+        && let Some(payload) = root.get_mut(1).and_then(Brace::as_list_mut)
+        && let Some(slot) = payload.get_mut(ibcmd_format_schema::constant::UNREPRESENTED_SLOT)
+    {
+        *slot = preserved;
+    }
+    Ok(row)
+}
+
+pub fn decode_defined_type_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::DefinedType, row, profile, resolver)
+}
+
+pub fn encode_defined_type_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+pub fn decode_session_parameter_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::SessionParameter, row, profile, resolver)
+}
+
+pub fn encode_session_parameter_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+pub fn decode_common_attribute_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::CommonAttribute, row, profile, resolver)
+}
+
+pub fn encode_common_attribute_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Reads only the validated identity and data-separation switch from an ordinary
+/// `CommonAttribute` descriptor row (envelope, header identity, `DataSeparation`,
+/// and `SeparatedDataUse`), leaving unrelated slots such as `Indexing` to
+/// downstream restructure classification.
+pub fn decode_common_attribute_separator_identity(row: &Brace) -> Result<(String, String, bool)> {
+    use ibcmd_format_schema::common_attribute;
+    use ibcmd_schema::common_attribute as layout;
+    let root = as_list(row, "CommonAttribute row")?;
+    if root.len() != layout::ROW_FIELDS
+        || root[layout::ROW_VERSION_SLOT] != Brace::num(layout::ROW_VERSION)
+        || root[layout::ROW_FOOTER_SLOT] != Brace::num(layout::ROW_FOOTER)
+    {
+        bail!("invalid ordinary CommonAttribute descriptor envelope");
+    }
+    let rev = &common_attribute::BASE.revision;
+    let fields = as_list(&root[layout::ROW_PAYLOAD_SLOT], "CommonAttribute record")?;
+    if fields.len() != rev.arity
+        || as_atom(&fields[0], "CommonAttribute version")? != rev.revision_tag
+    {
+        bail!("invalid ordinary CommonAttribute descriptor record");
+    }
+    let body = as_list(&fields[layout::BODY_SLOT], "CommonAttribute body")?;
+    if body.len() != layout::BODY_FIELDS || body[0] != Brace::num(layout::BODY_VERSION) {
+        bail!("invalid ordinary CommonAttribute body");
+    }
+    let typed = as_list(
+        &body[layout::TYPED_HEADER_SLOT],
+        "CommonAttribute typed header",
+    )?;
+    if typed.len() != layout::TYPED_HEADER_FIELDS
+        || typed[0] != Brace::num(layout::TYPED_HEADER_VERSION)
+    {
+        bail!("invalid ordinary CommonAttribute typed header");
+    }
+    as_list(
+        &typed[layout::TYPED_HEADER_PATTERN],
+        "CommonAttribute pattern",
+    )?;
+    let header_node = &typed[layout::TYPED_HEADER_IDENTITY];
+    let header_list = as_list(header_node, "CommonAttribute md header")?;
+    let identity = as_list(
+        item(
+            header_list,
+            layout::HEADER_IDENTITY_SLOT,
+            "CommonAttribute header identity",
+        )?,
+        "CommonAttribute header identity",
+    )?;
+    if identity.len() != layout::HEADER_IDENTITY_FIELDS
+        || identity[layout::HEADER_IDENTITY_VERSION] != Brace::num(1)
+        || identity[layout::HEADER_IDENTITY_RESERVED] != Brace::num(0)
+    {
+        bail!("invalid ordinary CommonAttribute header identity");
+    }
+    let header = crate::md_header::MdObjectHeader::decode(header_node)?;
+    let slot_of = |target: ibcmd_format_schema::FieldId| -> Result<usize> {
+        rev.slots
+            .iter()
+            .position(|slot| matches!(slot, SlotAccounting::Field(id) if *id == target))
+            .ok_or_else(|| anyhow!("CommonAttribute schema missing slot {}", target.0))
+    };
+    let use_mode_slot = slot_of(common_attribute::F_SEPARATED_DATA_USE)?;
+    crate::typed_value::decode_enum_wire(
+        &fields[use_mode_slot],
+        &common_attribute::SEPARATED_DATA_USE_VALUES,
+    )?;
+    let sep_slot = slot_of(common_attribute::F_DATA_SEPARATION)?;
+    let sep = crate::typed_value::decode_enum_wire(
+        &fields[sep_slot],
+        &common_attribute::DATA_SEPARATION_VALUES,
+    )?;
+    Ok((header.uuid, header.name, sep.as_deref() == Some("Separate")))
+}
+
+pub fn decode_functional_option_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::FunctionalOption, row, profile, resolver)
+}
+
+pub fn encode_functional_option_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+pub fn decode_functional_options_parameter_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(
+        ObjectKind::FunctionalOptionsParameter,
+        row,
+        profile,
+        resolver,
+    )
+}
+
+pub fn encode_functional_options_parameter_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+pub fn decode_event_subscription_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::EventSubscription, row, profile, resolver)
+}
+
+pub fn encode_event_subscription_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+pub fn decode_scheduled_job_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::ScheduledJob, row, profile, resolver)
+}
+
+pub fn encode_scheduled_job_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+pub fn decode_document_numerator_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::DocumentNumerator, row, profile, resolver)
+}
+
+pub fn encode_document_numerator_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a `Sequence` descriptor row (rev `6` or historical rev `5`) with
+/// inline `SequenceDimension` children via [`decode_inline_row_with_revision`].
+pub fn decode_sequence_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_format_schema::sequence;
+    decode_inline_row_with_revision(
+        ObjectKind::Sequence,
+        row,
+        profile,
+        resolver,
+        sequence::record_revision,
+    )
+}
+
+/// Encodes a `Sequence` [`IrObject`] (canonical rev `6`) with inline `Dimensions`.
+pub fn encode_sequence_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_inline_row(object, profile, resolver)
+}
+
+fn find_collection_entries<'a>(
+    root: &'a [Brace],
+    class_id: &str,
+    label: &str,
+) -> Result<&'a [Brace]> {
+    let declared = usize::try_from(as_i64(item(root, 2, label)?, label)?)?;
+    if declared.checked_add(3) != Some(root.len()) {
+        bail!("{label}: collection count mismatch");
+    }
+    for section in &root[3..] {
+        let (class, entries) = crate::db_object_codec::collection_members(section)?;
+        if class == class_id {
+            return Ok(entries);
+        }
+    }
+    bail!("{label}: missing collection {class_id}")
+}
+
+fn decode_owned_ref_collection(
+    entries: &[Brace],
+    owner_full_name: &str,
+    kind: ObjectKind,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<crate::ir::OwnedChildRefIr>> {
+    let tag = kind.xml_name();
+    entries
+        .iter()
+        .map(|entry| {
+            let uuid = as_atom(entry, tag)?.to_ascii_lowercase();
+            let short_name =
+                crate::db_object_codec::owned_short_name(tag, &uuid, owner_full_name, resolver)?;
+            Ok(crate::ir::OwnedChildRefIr {
+                kind,
+                xml_tag: tag.to_owned(),
+                short_name,
+                uuid,
+            })
+        })
+        .collect()
+}
+
+fn encode_owned_ref_collection(
+    class_id: &str,
+    owner_full_name: &str,
+    xml_tag: &str,
+    object: &IrObject,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let refs =
+        crate::db_object_codec::encode_owned_refs(object, xml_tag, owner_full_name, resolver)?;
+    Ok(crate::db_object_codec::make_collection(class_id, refs))
+}
+
+/// Decodes a `FilterCriterion` descriptor row with owned `Form` refs and inline
+/// `FilterCriterionCommand` children (reusing `db_object_codec::decode_owned_command_item`).
+pub fn decode_filter_criterion_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_format_schema::filter_criterion as fc;
+    let root = as_list(row, "FilterCriterion row")?;
+    if root.len() < 3 || as_i64(&root[0], "FilterCriterion row")? != 1 {
+        bail!("FilterCriterion row must open with 1");
+    }
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::FilterCriterion, profile);
+    let mut object = decode_tuple(&root[1], schema, resolver)?;
+    let full_name = format!("FilterCriterion.{}", object.name());
+    let forms = decode_owned_ref_collection(
+        find_collection_entries(root, fc::FORMS_COLLECTION_ID, "FilterCriterion")?,
+        &full_name,
+        ObjectKind::Form,
+        resolver,
+    )?;
+    object.owned_refs.extend(forms);
+    for stored in find_collection_entries(root, fc::COMMANDS_COLLECTION_ID, "FilterCriterion")? {
+        object
+            .children
+            .push(crate::db_object_codec::decode_owned_command_item(
+                stored,
+                ObjectKind::FilterCriterionCommand,
+                true,
+                profile,
+                resolver,
+            )?);
+    }
+    Ok(object)
+}
+
+/// Encodes a `FilterCriterion` [`IrObject`] with owned `Form` and `Command` collections.
+pub fn encode_filter_criterion_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    use ibcmd_format_schema::filter_criterion as fc;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::FilterCriterion, profile);
+    let tuple = encode_tuple(object, schema, resolver)?;
+    let full_name = format!("FilterCriterion.{}", object.name());
+    let forms = encode_owned_ref_collection(
+        fc::FORMS_COLLECTION_ID,
+        &full_name,
+        "Form",
+        object,
+        resolver,
+    )?;
+    let cmds = object
+        .children
+        .iter()
+        .filter(|child| child.kind == ObjectKind::FilterCriterionCommand)
+        .map(|cmd| crate::db_object_codec::encode_owned_command_item(cmd, true, profile, resolver))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(brace_list![
+        Brace::num(1),
+        tuple,
+        Brace::num(2),
+        forms,
+        crate::db_object_codec::make_collection(fc::COMMANDS_COLLECTION_ID, cmds),
+    ])
+}
+
+/// Decodes a `SettingsStorage` descriptor row with owned `Template` and `Form` refs.
+pub fn decode_settings_storage_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_format_schema::settings_storage as ss;
+    let root = as_list(row, "SettingsStorage row")?;
+    if root.len() < 3 || as_i64(&root[0], "SettingsStorage row")? != 1 {
+        bail!("SettingsStorage row must open with 1");
+    }
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::SettingsStorage, profile);
+    let mut object = decode_tuple(&root[1], schema, resolver)?;
+    let full_name = format!("SettingsStorage.{}", object.name());
+    let forms = decode_owned_ref_collection(
+        find_collection_entries(root, ss::FORMS_COLLECTION_ID, "SettingsStorage")?,
+        &full_name,
+        ObjectKind::Form,
+        resolver,
+    )?;
+    let templates = decode_owned_ref_collection(
+        find_collection_entries(root, ss::TEMPLATES_COLLECTION_ID, "SettingsStorage")?,
+        &full_name,
+        ObjectKind::Template,
+        resolver,
+    )?;
+    object.owned_refs.extend(forms);
+    object.owned_refs.extend(templates);
+    Ok(object)
+}
+
+/// Encodes a `SettingsStorage` [`IrObject`] with owned `Template` and `Form` collections.
+pub fn encode_settings_storage_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    use ibcmd_format_schema::settings_storage as ss;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::SettingsStorage, profile);
+    let tuple = encode_tuple(object, schema, resolver)?;
+    let full_name = format!("SettingsStorage.{}", object.name());
+    let templates = encode_owned_ref_collection(
+        ss::TEMPLATES_COLLECTION_ID,
+        &full_name,
+        "Template",
+        object,
+        resolver,
+    )?;
+    let forms = encode_owned_ref_collection(
+        ss::FORMS_COLLECTION_ID,
+        &full_name,
+        "Form",
+        object,
+        resolver,
+    )?;
+    Ok(brace_list![
+        Brace::num(1),
+        tuple,
+        Brace::num(2),
+        templates,
+        forms,
+    ])
 }
 
 /// Applies non-default modeled fields of `object` directly onto an existing
@@ -2181,6 +2942,11 @@ pub fn decode_form_root_trailer(
             | SlotAccounting::GeneratedValueId(_)
             | SlotAccounting::FieldGroup(_)
             | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::TypedHeader(_)
+            | SlotAccounting::AttributeBody
+            | SlotAccounting::HandlerModule(_)
+            | SlotAccounting::HandlerMethod(_)
+            | SlotAccounting::IgnoredWithDefault(_)
             | SlotAccounting::FieldPairSecond(_) => {}
         }
     }
@@ -2278,6 +3044,11 @@ pub fn decode_form_item_tail(
             | SlotAccounting::GeneratedValueId(_)
             | SlotAccounting::FieldGroup(_)
             | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::TypedHeader(_)
+            | SlotAccounting::AttributeBody
+            | SlotAccounting::HandlerModule(_)
+            | SlotAccounting::HandlerMethod(_)
+            | SlotAccounting::IgnoredWithDefault(_)
             | SlotAccounting::FieldPairSecond(_) => {}
         }
     }
