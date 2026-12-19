@@ -171,6 +171,9 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
     (
         "Constant",
         &[
+            "ExtendedPresentation",
+            "Format",
+            "EditFormat",
             "ToolTip",
             "UseStandardCommands",
             "ExtendedEdit",
@@ -182,6 +185,7 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
             "ExecuteAfterWriteDataHistoryVersionProcessing",
         ],
     ),
+    ("CommonAttribute", &["Format", "EditFormat", "ToolTip"]),
     (
         "InformationRegister",
         &[
@@ -215,6 +219,8 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
             "Version",
             "Vendor",
             "UpdateCatalogAddress",
+            "Caption",
+            "ShortCaption",
             "Copyright",
             "BriefInformation",
             "DetailedInformation",
@@ -308,6 +314,13 @@ pub fn decide(kind: &str, change: &Change) -> Decision {
     }
 }
 
+const STANDARD_TABULAR_SECTIONS_TAGS: &[&str] = &["StandardTabularSections"];
+const STANDARD_TABULAR_SECTION_TAGS: &[&str] = &["StandardTabularSection"];
+const STANDARD_ATTRIBUTES_TAGS: &[&str] = &["StandardAttributes"];
+const STANDARD_ATTRIBUTE_TAGS: &[&str] = &["StandardAttribute"];
+const SAFE_STANDARD_TABULAR_SECTION_PROPERTIES: &[&str] =
+    &["Synonym", "Comment", "ToolTip", "FillChecking"];
+
 fn decide_property(kind: &str, names: &[&str]) -> Decision {
     let Some(tag) = names.first().copied() else {
         return structure(RuleId::PropertiesChanged);
@@ -319,6 +332,33 @@ fn decide_property(kind: &str, names: &[&str]) -> Decision {
                 safe(RuleId::StandardAttributePresentation)
             }
             _ => structure(RuleId::StandardAttributePropertyNotCovered),
+        };
+    }
+    if STANDARD_TABULAR_SECTIONS_TAGS.contains(&tag) {
+        // `StandardTabularSections/StandardTabularSection[ExtDimensionTypes]/Synonym`
+        // `StandardTabularSections/StandardTabularSection[ExtDimensionTypes]/StandardAttributes/StandardAttribute[LineNumber]/ToolTip`
+        if !names
+            .get(1)
+            .is_some_and(|section| STANDARD_TABULAR_SECTION_TAGS.contains(section))
+        {
+            return structure(RuleId::TabularSectionPropertyNotCovered);
+        }
+        return match names.get(2).copied() {
+            Some(property) if SAFE_STANDARD_TABULAR_SECTION_PROPERTIES.contains(&property) => {
+                safe(RuleId::TabularSectionPresentation)
+            }
+            Some(property) if STANDARD_ATTRIBUTES_TAGS.contains(&property) => {
+                match (names.get(3).copied(), names.get(4).copied()) {
+                    (Some(attr), Some(attr_prop))
+                        if STANDARD_ATTRIBUTE_TAGS.contains(&attr)
+                            && SAFE_ATTRIBUTE_PROPERTIES.contains(&attr_prop) =>
+                    {
+                        safe(RuleId::TabularSectionStandardAttributePresentation)
+                    }
+                    _ => structure(RuleId::TabularSectionStandardAttributeNotCovered),
+                }
+            }
+            _ => structure(RuleId::TabularSectionPropertyNotCovered),
         };
     }
     if safe_property(kind, tag) {
@@ -769,5 +809,143 @@ mod tests {
                 "{tag}"
             );
         }
+    }
+
+    #[test]
+    fn localized_presentation_properties_and_standard_tabular_sections_are_safe() {
+        for tag in [
+            "ToolTip",
+            "ExtendedPresentation",
+            "Format",
+            "EditFormat",
+            "Synonym",
+            "Explanation",
+        ] {
+            assert_eq!(
+                class("Constant", &["Properties", tag, "item", "lang"], modified()),
+                Class::Safe,
+                "Constant.{tag}"
+            );
+            assert_eq!(
+                class(
+                    "Constant",
+                    &["Properties", tag, "item", "content"],
+                    modified()
+                ),
+                Class::Safe,
+                "Constant.{tag}"
+            );
+        }
+        for tag in ["Type", "Mask", "DataHistory", "UnknownProp"] {
+            assert_eq!(
+                class("Constant", &["Properties", tag], modified()),
+                Class::Structure,
+                "Constant.{tag}"
+            );
+        }
+        for tag in ["ToolTip", "Format", "EditFormat", "Synonym", "Comment"] {
+            assert_eq!(
+                class(
+                    "CommonAttribute",
+                    &["Properties", tag, "item", "lang"],
+                    modified()
+                ),
+                Class::Safe,
+                "CommonAttribute.{tag}"
+            );
+        }
+        for tag in ["Type", "DataSeparation", "Indexing", "UnknownProp"] {
+            assert_eq!(
+                class("CommonAttribute", &["Properties", tag], modified()),
+                Class::Structure,
+                "CommonAttribute.{tag}"
+            );
+        }
+        for tag in ["Caption", "ShortCaption"] {
+            assert_eq!(
+                class(
+                    "Configuration",
+                    &["Properties", tag, "item", "content"],
+                    modified()
+                ),
+                Class::Safe,
+                "Configuration.{tag}"
+            );
+        }
+        for tag in ["Synonym", "Comment", "ToolTip", "FillChecking"] {
+            assert_eq!(
+                class(
+                    "ChartOfAccounts",
+                    &[
+                        "Properties",
+                        "StandardTabularSections",
+                        "StandardTabularSection",
+                        tag,
+                        "item",
+                        "lang",
+                    ],
+                    modified()
+                ),
+                Class::Safe,
+                "StandardTabularSection.{tag}"
+            );
+        }
+        assert_eq!(
+            class(
+                "ChartOfAccounts",
+                &[
+                    "Properties",
+                    "StandardTabularSections",
+                    "StandardTabularSection",
+                    "StandardAttributes",
+                    "StandardAttribute",
+                    "ToolTip",
+                    "item",
+                    "content",
+                ],
+                modified()
+            ),
+            Class::Safe
+        );
+        assert_eq!(
+            class(
+                "ChartOfAccounts",
+                &[
+                    "Properties",
+                    "StandardTabularSections",
+                    "StandardTabularSection",
+                    "UnknownProp",
+                ],
+                modified()
+            ),
+            Class::Structure
+        );
+        assert_eq!(
+            class(
+                "ChartOfAccounts",
+                &[
+                    "Properties",
+                    "StandardTabularSections",
+                    "StandardTabularSection",
+                    "StandardAttributes",
+                    "StandardAttribute",
+                    "DataHistory",
+                ],
+                modified()
+            ),
+            Class::Structure
+        );
+        assert_eq!(
+            class(
+                "ChartOfAccounts",
+                &[
+                    "Properties",
+                    "StandardTabularSections",
+                    "StandardTabularSection",
+                ],
+                ChangeOp::Removed
+            ),
+            Class::Structure
+        );
     }
 }
