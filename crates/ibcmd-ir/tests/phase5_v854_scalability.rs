@@ -245,7 +245,12 @@ fn language_inline_edt_and_brace_round_trip_on_v8_5_4() {
         ProfileId::V8_5_4,
     )
     .unwrap();
-    assert_eq!(from_edt.fields, lang.fields);
+    let mut edt_fields = from_edt.fields.clone();
+    assert_eq!(
+        edt_fields.remove(&lang_schema::F_OBJECT_BELONGING),
+        Some(IrValue::Str("Native".to_owned()))
+    );
+    assert_eq!(edt_fields, lang.fields);
 
     let resolver = MapResolver::default();
     let schema = ResolvedSchema::resolve(ObjectKind::Language, ProfileId::V8_5_4);

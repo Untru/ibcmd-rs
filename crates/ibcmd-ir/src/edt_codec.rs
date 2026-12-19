@@ -83,6 +83,7 @@ fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
             .get(spec.id)
             .and_then(IrValue::as_xdto_packages)
             .is_some_and(|v| !v.is_empty()),
+        ValueKind::Color | ValueKind::StyleValue => object.get(spec.id).is_some(),
         _ => false,
     });
     own || object.children.iter().any(|child| {
@@ -282,6 +283,22 @@ fn write_edt_object_body(
                 out.push_str(&crate::picture_codec::encode_edt_field(
                     picture, edt.tag, eol,
                 )?);
+            }
+            (IrValue::Color(color), _) => {
+                out.push_str(&crate::style_codec::encode_color_edt(
+                    color,
+                    edt.tag,
+                    field_indent,
+                    eol,
+                ));
+            }
+            (IrValue::StyleValue(value), _) => {
+                out.push_str(&crate::style_codec::encode_style_value_edt(
+                    value,
+                    edt.tag,
+                    field_indent,
+                    eol,
+                ));
             }
             (IrValue::TypePattern(pattern), _) => {
                 if crate::type_pattern::is_empty_pattern(pattern) {
@@ -537,6 +554,21 @@ fn decode_edt_node(
                 object.set(
                     spec.id,
                     IrValue::Picture(crate::picture_codec::decode_edt_node(child)?),
+                );
+            }
+            ValueKind::Color => {
+                object.set(
+                    spec.id,
+                    IrValue::Color(crate::style_codec::decode_color_edt(child, &child.local)?),
+                );
+            }
+            ValueKind::StyleValue => {
+                object.set(
+                    spec.id,
+                    IrValue::StyleValue(crate::style_codec::decode_style_value_edt(
+                        child,
+                        &child.local,
+                    )?),
                 );
             }
             ValueKind::TypeDescription => {

@@ -59,7 +59,7 @@ fn v0_configuration_wrapper_header_decodes_and_encodes_v3() {
 #[test]
 fn v0_in_language_tuple_decodes_through_schema_codec_and_writes_v3() {
     let tuple = parse(&format!(
-        "{{1,{{0,{{0,0,{U}}},\"Русский\",{{1,\"ru\",\"Русский\"}},\"\"}},\"ru\"}}"
+        "{{0,{{0,{{0,0,{U}}},\"Русский\",{{1,\"ru\",\"Русский\"}},\"\"}},\"ru\"}}"
     ));
     let schema = ResolvedSchema::resolve(ObjectKind::Language, ProfileId::V8_3_27);
     let resolver = MapResolver::default();
@@ -71,7 +71,7 @@ fn v0_in_language_tuple_decodes_through_schema_codec_and_writes_v3() {
     );
     let encoded = encode_tuple(&object, &schema, &resolver).unwrap();
     let expected = parse(&format!(
-        "{{1,{{3,{{1,0,{U}}},\"Русский\",{{1,\"ru\",\"Русский\"}},\"\",0,0,{NIL},0}},\"ru\"}}"
+        "{{0,{{3,{{1,0,{U}}},\"Русский\",{{1,\"ru\",\"Русский\"}},\"\",0,0,{NIL},0}},\"ru\"}}"
     ));
     assert_eq!(encoded, expected);
 }

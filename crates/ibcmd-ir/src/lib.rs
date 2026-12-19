@@ -15,11 +15,13 @@ pub mod md_header;
 pub mod migrate;
 pub mod picture_codec;
 pub mod si_project;
+pub mod style_codec;
 pub mod type_pattern;
 pub mod xml_codec;
 
 pub use ir::{
-    FormIr, IrObject, IrValue, MapResolver, PictureIr, RefResolver, check_profile_representability,
-    check_schema_representability, validate_profile_compatibility,
+    BorderIr, ColorIr, FontIr, FontKindIr, FormIr, IrObject, IrValue, MapResolver, PictureIr,
+    RefResolver, StyleValueIr, check_profile_representability, check_schema_representability,
+    validate_profile_compatibility,
 };
 pub use md_header::{MdObjectHeader, ObjectBelonging, PropertyState};

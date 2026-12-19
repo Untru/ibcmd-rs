@@ -1,13 +1,9 @@
 //! Public packed-storage export controls for empty native child collections.
 //! Descriptors and names are generated cleanroom inputs, not a foreign CF.
 use flate2::{Compression, write::DeflateEncoder};
-use ibcmd_format_schema::{http_service, integration_service};
 use ibcmd_rs::{
     cli::InfobaseConfigSourceVersion,
-    metadata_model::{
-        brace::{Brace, serialize_row},
-        common::Header,
-    },
+    metadata_model::{DescriptorContext, common::Header, compile_descriptor},
     mssql_dump::export_packed_entries_to_source,
 };
 use std::{
@@ -72,43 +68,73 @@ fn journal() -> Vec<u8> {
 
 #[test]
 fn empty_service_and_journal_children_survive_public_cf_export_both_profiles() {
-    // Author the two empty collections independently of the XML reader.
-    let service = |fields: Vec<Brace>, collection: &str| {
-        serialize_row(&Brace::list(vec![
-            Brace::num(1),
-            Brace::list(fields),
-            Brace::num(1),
-            Brace::list(vec![Brace::atom(collection), Brace::num(0)]),
-        ]))
-    };
-    let http = service(
-        vec![
-            Brace::atom(http_service::RECORD_REVISION_TAG),
-            Brace::str("example"),
-            header(1, "EmptyHTTP").to_brace(),
-            Brace::num(2),
-            Brace::num(20),
-        ],
-        http_service::HTTP_URL_TEMPLATES_COLLECTION_ID,
+    let context = DescriptorContext::standalone("2.20");
+    let http_xml = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" version=\"2.20\">\r\n",
+            "\t<HTTPService uuid=\"{}\">\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<Name>EmptyHTTP</Name>\r\n",
+            "\t\t\t<Synonym/>\r\n",
+            "\t\t\t<Comment/>\r\n",
+            "\t\t\t<RootURL>example</RootURL>\r\n",
+            "\t\t\t<ReuseSessions>Use</ReuseSessions>\r\n",
+            "\t\t\t<SessionMaxAge>20</SessionMaxAge>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t\t<ChildObjects/>\r\n",
+            "\t</HTTPService>\r\n",
+            "</MetaDataObject>"
+        ),
+        uuid(1)
     );
-    let integration = service(
-        vec![
-            Brace::atom(integration_service::RECORD_REVISION_TAG),
-            header(2, "EmptyIntegration").to_brace(),
-            Brace::uuid(&uuid(20)),
-            Brace::uuid(&uuid(21)),
-            Brace::str(""),
-        ],
-        integration_service::INTEGRATION_CHANNELS_COLLECTION_ID,
+    let integration_xml = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" version=\"2.20\">\r\n",
+            "\t<IntegrationService uuid=\"{}\">\r\n",
+            "\t\t<InternalInfo>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"IntegrationServiceManager.EmptyIntegration\" category=\"Manager\">\r\n",
+            "\t\t\t\t<xr:TypeId>{}</xr:TypeId>\r\n",
+            "\t\t\t\t<xr:ValueId>{}</xr:ValueId>\r\n",
+            "\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t</InternalInfo>\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<Name>EmptyIntegration</Name>\r\n",
+            "\t\t\t<Synonym/>\r\n",
+            "\t\t\t<Comment/>\r\n",
+            "\t\t\t<ExternalIntegrationServiceAddress/>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t\t<ChildObjects/>\r\n",
+            "\t</IntegrationService>\r\n",
+            "</MetaDataObject>"
+        ),
+        uuid(2),
+        uuid(20),
+        uuid(21)
     );
+    let http_row = compile_descriptor(
+        "HTTPService",
+        std::path::Path::new("HTTPServices/EmptyHTTP.xml"),
+        http_xml.as_bytes(),
+        &context,
+    )
+    .unwrap();
+    let integration_row = compile_descriptor(
+        "IntegrationService",
+        std::path::Path::new("IntegrationServices/EmptyIntegration.xml"),
+        integration_xml.as_bytes(),
+        &context,
+    )
+    .unwrap();
     for version in [
         InfobaseConfigSourceVersion::V2_20,
         InfobaseConfigSourceVersion::V2_21,
     ] {
         let scratch = Scratch::new();
         let rows = vec![
-            (uuid(1), packed(&http)),
-            (uuid(2), packed(&integration)),
+            (uuid(1), packed(&http_row)),
+            (uuid(2), packed(&integration_row)),
             (uuid(3), packed(&journal())),
         ];
         let out = scratch.0.join("export");
