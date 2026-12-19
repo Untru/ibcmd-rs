@@ -1218,16 +1218,7 @@ fn encode_xml_object_node(
             }
             continue;
         };
-        write_xml_field(
-            out,
-            &prop_indent,
-            spec.xml.tag,
-            spec.value_kind,
-            spec.xml.empty_style,
-            spec.xml.default_xml,
-            value,
-            resolver,
-        )?;
+        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver)?;
     }
     out.push_str(&format!("{inner_indent}</Properties>\r\n"));
 
@@ -1365,10 +1356,8 @@ pub fn encode_form_element_properties_xml(
             write_xml_field(
                 &mut out,
                 indent,
-                spec.xml.tag,
-                spec.value_kind,
-                spec.xml.empty_style,
-                spec.xml.default_xml,
+                object.kind,
+                spec,
                 value,
                 &MapResolver::default(),
             )?;
@@ -1406,18 +1395,19 @@ pub fn decode_form_element_properties_xml(
     Ok(object)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_xml_field(
     out: &mut String,
     indent: &str,
-    tag: &str,
-    value_kind: ValueKind,
-    empty_style: XmlEmptyStyle,
-    default_xml: Option<&str>,
+    owner_kind: ObjectKind,
+    spec: &ibcmd_format_schema::FieldSpec,
     value: &IrValue,
     resolver: &dyn RefResolver,
 ) -> Result<()> {
-    if empty_style == XmlEmptyStyle::OmitWhenDefault && value.matches_default(default_xml) {
+    let tag = spec.xml.tag;
+    let empty_style = spec.xml.empty_style;
+    let value_kind = spec.value_kind;
+    if empty_style == XmlEmptyStyle::OmitWhenDefault && value.matches_default(spec.xml.default_xml)
+    {
         return Ok(());
     }
     match value {
@@ -1439,7 +1429,17 @@ fn write_xml_field(
                     out.push_str(&format!("{indent}<{tag}/>\r\n"));
                 }
             } else {
-                out.push_str(&format!("{indent}<{tag}>{}</{tag}>\r\n", escape_xml(s)));
+                // Interface strings keep their literal line endings on read.
+                // Preserve CRLF pairs while still escaping a standalone CR.
+                let text = if owner_kind == ObjectKind::Interface && s.contains("\r\n") {
+                    s.split("\r\n")
+                        .map(escape_xml)
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                } else {
+                    escape_xml(s)
+                };
+                out.push_str(&format!("{indent}<{tag}>{text}</{tag}>\r\n"));
             }
         }
         IrValue::Enum(None) => {

@@ -738,11 +738,19 @@ pub fn try_export_descriptor_xml(
 
 /// A stored row (inflated, BOM optional) -> the XML file text.
 pub fn export_descriptor(kind: &str, row: &[u8], context: &ExportContext) -> Result<String> {
-    let tree = parse_row(row)?;
-    if let Some(xml) = try_export_descriptor_xml(kind, &tree, context)? {
+    export_parsed_descriptor(kind, &parse_row(row)?, context)
+}
+
+/// Render the same row that a caller has already parsed for identity checks.
+pub fn export_parsed_descriptor(
+    kind: &str,
+    tree: &Brace,
+    context: &ExportContext,
+) -> Result<String> {
+    if let Some(xml) = try_export_descriptor_xml(kind, tree, context)? {
         return Ok(xml);
     }
-    let object = decode_object(kind, &tree, context)?;
+    let object = decode_object(kind, tree, context)?;
     Ok(write_document(&object, &context.version))
 }
 
