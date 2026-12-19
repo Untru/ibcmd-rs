@@ -152,6 +152,7 @@ pub(crate) fn decode_sections(
         bail!("missing StandardTabularSections count")
     };
     if tag != &Brace::num(0)
+        || items.is_empty()
         || items.len() % 2 != 0
         || usize::try_from(as_i64(count, "StandardTabularSections count")?)? != items.len() / 2
     {

@@ -25,6 +25,8 @@ use ibcmd_metadata_model::metadata_model::{
     objects::parts::Compat,
     xml::{Element, MetadataXml},
 };
+use ibcmd_restructure::descriptor::{Slot, layout};
+use ibcmd_restructure_engine::restructure::caches::slots::owner_record;
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
@@ -390,6 +392,29 @@ impl ReferenceCfe {
             header_uuid.eq_ignore_ascii_case(&uuid_lc),
             "--source-cfe descriptor {kind} ({uuid_lc}) header UUID mismatch: {header_uuid}"
         );
+
+        if kind == ibcmd_schema::metadata_kind::CATALOG_KIND {
+            let (owner, tag) = owner_record(&tree)?;
+            ensure!(
+                ibcmd_format_schema::catalog::is_known_owner_revision(
+                    &tag.to_string(),
+                    owner.len()
+                ),
+                "--source-cfe {kind} ({uuid_lc}): unsupported record version {tag} with {} slots",
+                owner.len()
+            );
+            // A newer writer can promote a catalog in an older archive. The
+            // reverse would mix a legacy row with a modern source manifest.
+            let Some(Slot::Tag(legacy, modern, _)) = layout(kind).and_then(|l| l.slots.first())
+            else {
+                bail!("missing {kind} record version layout");
+            };
+            ensure!(
+                tag != *legacy
+                    || self.export_context.compat.for_descriptor(kind) < Compat(8, 3, 27),
+                "--source-cfe {kind} ({uuid_lc}): record version {tag}, the compatibility mode stores {modern}"
+            );
+        }
 
         let xml = self
             .export_reference_descriptor(kind, normalized.as_bytes())

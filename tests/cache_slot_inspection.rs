@@ -38,74 +38,83 @@ fn compiled(kind: &str, mode: &str, dialect: &str) -> Compiled {
     let configuration = envelope(&format!(
         r#"<Configuration uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>TestConfiguration</Name><CompatibilityMode>{mode}</CompatibilityMode></Properties><ChildObjects/></Configuration>"#
     ));
-    let mut properties = BTreeMap::new();
-    for name in [
-        "FoldersOnTop",
-        "CheckUnique",
-        "Autonumbering",
-        "UseStandardCommands",
-        "IncludeHelpInContents",
-        "Hierarchical",
-        "LimitLevelCount",
-        "QuickChoice",
-        "UpdateDataHistoryImmediatelyAfterWrite",
-        "ExecuteAfterWriteDataHistoryVersionProcessing",
-        "PostInPrivilegedMode",
-        "UnpostInPrivilegedMode",
-        "DistributedInfoBase",
-        "IncludeConfigurationExtensions",
-    ] {
-        properties.insert(name, "false".to_owned());
-    }
-    for name in [
-        "LevelCount",
-        "CodeLength",
-        "DescriptionLength",
-        "NumberLength",
-    ] {
-        properties.insert(name, "0".to_owned());
-    }
-    for (name, value) in [
-        ("EditType", "InList"),
-        ("CodeSeries", "WholeCatalog"),
-        ("CodeType", "String"),
-        ("DefaultPresentation", "AsDescription"),
-        ("HierarchyType", "HierarchyFoldersAndItems"),
-        ("SubordinationUse", "ToItems"),
-        ("ChoiceMode", "FromForm"),
-        ("DataLockControlMode", "Managed"),
-        ("FullTextSearch", "DontUse"),
-        ("CodeAllowedLength", "Variable"),
-        ("CreateOnInput", "DontUse"),
-        ("PredefinedDataUpdate", "Auto"),
-        ("ChoiceHistoryOnInput", "Auto"),
-        ("DataHistory", "DontUse"),
-        ("SearchStringModeOnInputByString", "Begin"),
-        ("FullTextSearchOnInputByString", "DontUse"),
-        ("ChoiceDataGetModeOnInputByString", "Directly"),
-        ("NumberType", "String"),
-        ("NumberPeriodicity", "Nonperiodical"),
-        ("Posting", "Deny"),
-        ("RegisterRecordsDeletion", "AutoDelete"),
-        ("RealTimePosting", "Deny"),
-        ("SequenceFilling", "AutoFill"),
-        ("RegisterRecordsWritingOnPost", "WriteSelected"),
-        ("NumberAllowedLength", "Variable"),
-    ] {
-        properties.insert(name, value.to_owned());
-    }
-    if kind == "ChartOfCharacteristicTypes" {
-        properties.insert("CodeSeries", "WholeCharacteristicKind".to_owned());
-        properties.insert("Type", "<v8:Type>xs:string</v8:Type>".to_owned());
-    }
-    if kind == "Catalog" {
-        properties.insert("Owners", "<Item>Catalog.Sample</Item>".to_owned());
-    }
+    let mut properties = vec![
+        ("UseStandardCommands", "false"),
+        ("IncludeHelpInContents", "false"),
+    ];
+    let input = format!("<xr:Field>{kind}.Sample.StandardAttribute.Ref</xr:Field>");
     if kind != "Report" {
-        properties.insert(
-            "InputByString",
-            format!("<Field>{kind}.Sample.StandardAttribute.Ref</Field>"),
-        );
+        properties.extend([
+            ("InputByString", input.as_str()),
+            ("SearchStringModeOnInputByString", "Begin"),
+            ("FullTextSearchOnInputByString", "DontUse"),
+            ("ChoiceDataGetModeOnInputByString", "Directly"),
+            ("CreateOnInput", "DontUse"),
+            ("ChoiceHistoryOnInput", "Auto"),
+            ("DataLockControlMode", "Managed"),
+            ("FullTextSearch", "DontUse"),
+            ("DataHistory", "DontUse"),
+            ("UpdateDataHistoryImmediatelyAfterWrite", "false"),
+            ("ExecuteAfterWriteDataHistoryVersionProcessing", "false"),
+        ]);
+    }
+    if matches!(
+        kind,
+        "Catalog" | "ChartOfCharacteristicTypes" | "ExchangePlan"
+    ) {
+        properties.extend([
+            ("CodeLength", "0"),
+            ("DescriptionLength", "0"),
+            ("CodeAllowedLength", "Variable"),
+            ("DefaultPresentation", "AsDescription"),
+            ("EditType", "InList"),
+            ("QuickChoice", "false"),
+            ("ChoiceMode", "FromForm"),
+        ]);
+    }
+    if matches!(kind, "Catalog" | "ChartOfCharacteristicTypes" | "Document") {
+        properties.extend([("CheckUnique", "false"), ("Autonumbering", "false")]);
+    }
+    if matches!(kind, "Catalog" | "ChartOfCharacteristicTypes") {
+        properties.extend([
+            ("FoldersOnTop", "false"),
+            ("Hierarchical", "false"),
+            ("PredefinedDataUpdate", "Auto"),
+        ]);
+    }
+    match kind {
+        "Catalog" => properties.extend([
+            ("CodeSeries", "WholeCatalog"),
+            ("CodeType", "String"),
+            ("HierarchyType", "HierarchyFoldersAndItems"),
+            ("LimitLevelCount", "false"),
+            ("LevelCount", "0"),
+            ("SubordinationUse", "ToItems"),
+            ("Owners", "<xr:Item>Catalog.Sample</xr:Item>"),
+        ]),
+        "ChartOfCharacteristicTypes" => properties.extend([
+            ("CodeSeries", "WholeCharacteristicKind"),
+            ("Type", "<v8:Type>xs:string</v8:Type>"),
+        ]),
+        "Document" => properties.extend([
+            ("NumberType", "String"),
+            ("NumberLength", "0"),
+            ("NumberAllowedLength", "Variable"),
+            ("NumberPeriodicity", "Nonperiodical"),
+            ("Posting", "Deny"),
+            ("RegisterRecordsDeletion", "AutoDelete"),
+            ("RealTimePosting", "Deny"),
+            ("SequenceFilling", "AutoFill"),
+            ("RegisterRecordsWritingOnPost", "WriteSelected"),
+            ("PostInPrivilegedMode", "false"),
+            ("UnpostInPrivilegedMode", "false"),
+        ]),
+        "ExchangePlan" => properties.extend([
+            ("DistributedInfoBase", "false"),
+            ("IncludeConfigurationExtensions", "false"),
+        ]),
+        "Report" => {}
+        _ => panic!("unsupported slot fixture {kind}"),
     }
     let properties = properties
         .into_iter()

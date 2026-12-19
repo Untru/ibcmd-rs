@@ -9,10 +9,9 @@ use std::borrow::Cow;
 use anyhow::{Result, anyhow};
 use ibcmd_format_schema::{ObjectKind, ProfileId};
 use ibcmd_ir::db_object_codec::{self, db_wire_spec};
-use ibcmd_ir::ir::{DbWriteCompat, InvalidWireValue, IrObject, RefResolver};
+use ibcmd_ir::ir::{DbWriteCompat, IrObject, RefResolver};
 
 use super::brace::Brace;
-use super::export::values::UnsupportedDescriptorValue;
 use super::export::{self, ModelNames};
 use super::objects::parts::{Compat, compatibility, restore_crlf};
 use super::xml::Element;
@@ -191,19 +190,6 @@ fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool)
     }
 }
 
-fn map_wire_error(error: anyhow::Error) -> anyhow::Error {
-    if let Some(invalid) = error.downcast_ref::<InvalidWireValue>() {
-        return match invalid {
-            InvalidWireValue::Boolean(v) => UnsupportedDescriptorValue::Boolean(v.clone()).into(),
-            InvalidWireValue::Enumeration(c) => UnsupportedDescriptorValue::Enumeration(*c).into(),
-            InvalidWireValue::NonNumericEnumeration(v) => {
-                UnsupportedDescriptorValue::NonNumericEnumeration(v.clone()).into()
-            }
-        };
-    }
-    error
-}
-
 pub(crate) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
@@ -336,7 +322,7 @@ pub(crate) fn decode_row_ir(
     use ibcmd_ir::brace_codec as bc;
     let normalized = normalize_854_headers(row);
     let row = normalized.as_ref();
-    let result = match codec {
+    match codec {
         IrCodec::CommonModule => bc::decode_common_module_row(row, profile, resolver),
         IrCodec::CommonCommand => bc::decode_common_command_row(row, profile, resolver),
         IrCodec::CommandGroup => bc::decode_command_group_row(row, profile, resolver),
@@ -393,8 +379,7 @@ pub(crate) fn decode_row_ir(
             profile,
             resolver,
         ),
-    };
-    result.map_err(map_wire_error)
+    }
 }
 
 pub(crate) fn encode_row_ir(
@@ -559,14 +544,12 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             normalize_854_headers(row).as_ref(),
             ProfileId::V8_3_27,
             &RawUnresolvedResolver,
-        )
-        .map_err(map_wire_error)?,
+        )?,
         IrCodec::SettingsStorage => ibcmd_ir::brace_codec::decode_settings_storage_names(
             normalize_854_headers(row).as_ref(),
             ProfileId::V8_3_27,
             &RawUnresolvedResolver,
-        )
-        .map_err(map_wire_error)?,
+        )?,
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()

@@ -1385,6 +1385,17 @@ fn encode_xml_object_node(
             }
             continue;
         };
+        // Interface comments retain the literal CRLF pair on read. Designer
+        // writes the same pair, while a standalone CR remains a reference.
+        if object.kind == ObjectKind::Interface
+            && spec.xml.tag == "Comment"
+            && let IrValue::Str(comment) = value
+            && comment.contains("\r\n")
+        {
+            let escaped = escape_xml(comment).replace("&#xD;\n", "\r\n");
+            out.push_str(&format!("{prop_indent}<Comment>{escaped}</Comment>\r\n"));
+            continue;
+        }
         if object.kind == ObjectKind::FilterCriterion
             && spec.id == ibcmd_format_schema::filter_criterion::F_TYPE
             && let IrValue::TypePattern(pattern) = value

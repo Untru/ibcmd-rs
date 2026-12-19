@@ -873,6 +873,7 @@ fn interface_round_trips_inverted_switchable_multiline_and_rejects_malformed() {
 
             let xml = encode_metadata_xml_with_resolver(&obj, profile, &resolver).unwrap();
             assert!(xml.contains(&format!("<Switchable>{switchable}</Switchable>")));
+            assert!(xml.contains("<Comment>Line one\r\nLine two</Comment>"));
             let from_xml = decode_metadata_xml_with_resolver(
                 xml.as_bytes(),
                 ObjectKind::Interface,

@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1417,6 +1417,16 @@ fn should_skip_run_telemetry(command: &str) -> bool {
     )
 }
 
+// Redirected cf/convert errors are a single JSON document. Drop-in
+// export commands also promise byte-exact stderr for callers.
+fn show_telemetry_upload_hint(command: &str, stderr_is_terminal: bool) -> bool {
+    stderr_is_terminal
+        || !(matches!(
+            command.split_ascii_whitespace().next(),
+            Some("cf" | "convert")
+        ) || command == "infobase config export")
+}
+
 /// Records a successful command run when opt-in telemetry (`--report-issue` or `--telemetry`) is enabled.
 /// Silently ignores any network error so successful commands never fail or stall.
 pub fn handle_success(
@@ -1487,6 +1497,8 @@ pub fn handle_failure(
         );
         if let Ok(resp) = post_run(&format!("{base_url}/v1/run"), &payload)
             && let Some(token) = resp.upload_token.as_deref()
+            && (panic
+                || show_telemetry_upload_hint(&payload.command, std::io::stderr().is_terminal()))
         {
             crate::repro_upload::offer_repro_upload(
                 config,
@@ -1855,6 +1867,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_upload_hint_keeps_redirected_json_errors_parseable() {
+        for command in [
+            "cf bootstrap",
+            "cf export",
+            "convert",
+            "infobase config export",
+        ] {
+            assert!(!show_telemetry_upload_hint(command, false));
+            assert!(show_telemetry_upload_hint(command, true));
+        }
+        assert!(show_telemetry_upload_hint("infobase config import", false));
+        assert!(show_telemetry_upload_hint("translate", false));
     }
 
     #[test]

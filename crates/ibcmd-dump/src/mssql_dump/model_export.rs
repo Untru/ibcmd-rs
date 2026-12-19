@@ -895,7 +895,16 @@ impl ModelExport {
         if self.extension && self.plan.root.as_deref() == Some(row.file_name.as_str()) {
             return None;
         }
-        let relative_path = self.relative_path(&row.file_name, kind)?;
+        let Some(relative_path) = self.relative_path(&row.file_name, kind) else {
+            // A rejected field can prevent name indexing. Preserve the typed
+            // refusal for this row without publishing an unverified name.
+            if let Err(error) = self.parse_stored_row(&row.file_name, stored, kind, |tree, upgraded| {
+                self.validate_parsed_row(kind, &row.file_name, tree, upgraded)
+            }) && error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() {
+                return Some(Err(error));
+            }
+            return None;
+        };
         Some((|| {
             let decoded =
                 self.parse_stored_row(&row.file_name, stored, kind, |tree, upgraded| {
@@ -930,9 +939,25 @@ impl ModelExport {
         })())
     }
 
-    pub(super) fn descriptor_relative_path(&self, file_name: &str) -> Option<PathBuf> {
+    /// A bad field can prevent the IR decoder from contributing a name.
+    /// Its verified top-level header still identifies the requested file.
+    /// This path is only for validation, never for output or references.
+    pub(super) fn validation_path(
+        &self,
+        file_name: &str,
+        header: Option<&MetadataHeader>,
+    ) -> Option<PathBuf> {
         let kind = self.plan.kind_of(file_name)?;
-        self.relative_path(file_name, kind)
+        self.relative_path(file_name, kind).or_else(|| {
+            let header = header?;
+            if !self.plan.kinds.contains_key(file_name)
+                || header.uuid != file_name
+                || !ibcmd_1c_text::is_source_path_segment(&header.name)
+            {
+                return None;
+            }
+            Some(PathBuf::from(kind_folder(kind)?).join(format!("{}.xml", header.name)))
+        })
     }
 
     /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the
