@@ -218,8 +218,10 @@ mod tests {
         ] {
             assert!(source_input_matches(source.as_bytes(), native.as_bytes(), &Fixed).is_err());
         }
-        // A row cannot store an empty object. A nonempty owned entry,
-        // including an explicit denial, must survive the projection.
+        // A row cannot store an empty object. A nonempty owned entry whose
+        // value diverges from `setForAttributesByDefault` (including an
+        // explicit denial when the default is `true`, or an explicit grant
+        // when the default is `false`) must survive the projection.
         let with_owned = |rights: &str| {
             native.replace(
                 "</Rights>",
@@ -229,12 +231,22 @@ mod tests {
         assert!(
             source_input_matches(with_owned("").as_bytes(), native.as_bytes(), &Fixed).unwrap()
         );
-        for value in [false, true] {
-            let owned = with_owned(&format!(
-                "<right><name>View</name><value>{value}</value></right>"
-            ));
-            assert!(!source_input_matches(owned.as_bytes(), native.as_bytes(), &Fixed).unwrap());
-        }
+        let owned_denial = with_owned("<right><name>View</name><value>false</value></right>");
+        assert!(!source_input_matches(owned_denial.as_bytes(), native.as_bytes(), &Fixed).unwrap());
+        let owned_default = with_owned("<right><name>View</name><value>true</value></right>");
+        assert!(source_input_matches(owned_default.as_bytes(), native.as_bytes(), &Fixed).unwrap());
+        let native_attr_false = native.replace(
+            "<object>",
+            "<setForAttributesByDefault>false</setForAttributesByDefault><object>",
+        );
+        let owned_grant = native_attr_false.replace(
+            "</Rights>",
+            "<object><name>Catalog.A.Attribute.B</name><right><name>View</name><value>true</value></right></object></Rights>",
+        );
+        assert!(
+            !source_input_matches(owned_grant.as_bytes(), native_attr_false.as_bytes(), &Fixed)
+                .unwrap()
+        );
     }
 
     #[test]
