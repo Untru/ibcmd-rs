@@ -10,6 +10,7 @@ use crate::{
         attribute, child, insert_before, leaf_text, namespace, remove_child, replace_child,
         require_unqualified_element, required_text, serialize, value,
     },
+    borrowed_nested_forms::Forms,
     borrowed_predefined::Predefined,
     borrowed_type, bounded,
 };
@@ -189,6 +190,7 @@ struct Descriptor {
     enum_values: Option<EnumValues>,
     predefined: Predefined,
     children: Children,
+    forms: Forms,
 }
 
 #[derive(Default)]
@@ -219,6 +221,12 @@ fn simple_reference(reference: &str, prefix: &str) -> bool {
     })
 }
 
+pub(crate) fn is_valid_command_group(group: &str) -> bool {
+    (group.trim() == group
+        && ibcmd_format_schema::form_commands::common_command_group_uuid(group).is_some())
+        || simple_reference(group, "CommandGroup.")
+}
+
 impl BorrowedDescriptors {
     pub(crate) fn read<'a>(
         paths: impl Iterator<Item = &'a str>,
@@ -232,9 +240,9 @@ impl BorrowedDescriptors {
             let Some((directory, entry)) = path.split_once('/') else {
                 continue;
             };
-            if let Some(expected_fqn) = suppression_expected_fqn(path, &paths) {
+            if let Some(target) = suppression_target(path, &paths) {
                 let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-                validate_ide_check_suppression(&expected_fqn, &bytes)
+                validate_ide_check_suppression(&target, &bytes)
                     .map_err(|error| EdtError::new(format!("{path}: {error}")))?;
                 result.ide_suppressions.insert(path.to_owned());
                 continue;
@@ -287,10 +295,23 @@ impl BorrowedDescriptors {
                 None
             };
             let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-            if let Some(mut descriptor) =
-                Descriptor::read(shape, folder, subsystem_parent.as_deref(), &bytes)
-                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?
+            if let Some(mut descriptor) = Descriptor::read(
+                shape,
+                folder,
+                subsystem_parent.as_deref(),
+                &bytes,
+                root,
+                &paths,
+                version,
+            )
+            .map_err(|error| EdtError::new(format!("{path}: {error}")))?
             {
+                result
+                    .staged_inputs
+                    .append(&mut descriptor.forms.staged_bodies);
+                result
+                    .adopted_compound_assets
+                    .append(&mut descriptor.forms.consumed);
                 if shape.kind == "CommonPicture"
                     && fs::read_dir(root.join(directory).join(folder))
                         .map_err(EdtError::source)?
@@ -414,9 +435,9 @@ impl BorrowedDescriptors {
         let mut result = Self::default();
         let paths: BTreeSet<_> = paths.collect();
         for &path in &paths {
-            if let Some(expected_fqn) = suppression_expected_fqn(path, &paths) {
+            if let Some(target) = suppression_target(path, &paths) {
                 let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-                validate_ide_check_suppression(&expected_fqn, &bytes)
+                validate_ide_check_suppression(&target, &bytes)
                     .map_err(|error| EdtError::new(format!("{path}: {error}")))?;
                 result.ide_suppressions.insert(path.to_owned());
             }
@@ -508,9 +529,17 @@ impl BorrowedDescriptors {
                 let path = root.join(owner).join(format!("{}.xml", entry.name));
                 let bytes = fs::read(&path).map_err(EdtError::source)?;
                 fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
-                entry
-                    .predefined
-                    .write_designer(&root.join(owner).join(&entry.name))?;
+                let owner_dir = root.join(owner).join(&entry.name);
+                entry.predefined.write_designer(&owner_dir)?;
+                let base_forms = base_source
+                    .filter(|_| entry.base.is_some())
+                    .map(|base| base.join(owner).join(&entry.name).join("Forms"));
+                entry.forms.write_designer(
+                    &owner_dir,
+                    version,
+                    base_forms.as_deref(),
+                    translation_proof,
+                )?;
                 for block in known_blocks(entry.shape.kind) {
                     let file = root
                         .join(entry.shape.directory)
@@ -656,24 +685,71 @@ fn suppression_object_kind(directory: &str) -> Option<&'static str> {
     })
 }
 
-fn suppression_expected_fqn(path: &str, paths: &BTreeSet<&str>) -> Option<String> {
+struct SuppressionTarget {
+    is_subsystem: bool,
+    expected_fqns: Vec<String>,
+}
+
+fn suppression_target(path: &str, paths: &BTreeSet<&str>) -> Option<SuppressionTarget> {
     let stem_path = path.strip_suffix(".suppress")?;
-    let sibling_mdo = format!("{stem_path}.mdo");
-    if !paths.contains(sibling_mdo.as_str()) {
-        return None;
-    }
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() == 3 {
         let (directory, name, file) = (parts[0], parts[1], parts[2]);
-        if file.strip_suffix(".suppress") == Some(name)
-            && bounded::component(name).is_ok()
+        if bounded::component(name).is_err() {
+            return None;
+        }
+        if directory == "CommonForms" && file == "Form.suppress" {
+            let sibling_form = format!("{directory}/{name}/Form.form");
+            let sibling_mdo = format!("{directory}/{name}/{name}.mdo");
+            if paths.contains(sibling_form.as_str()) && paths.contains(sibling_mdo.as_str()) {
+                return Some(SuppressionTarget {
+                    is_subsystem: false,
+                    expected_fqns: vec![
+                        format!("CommonForm.{name}"),
+                        format!("CommonForm.{name}.Form"),
+                    ],
+                });
+            }
+            return None;
+        }
+        let sibling_mdo = format!("{stem_path}.mdo");
+        if paths.contains(sibling_mdo.as_str())
+            && file.strip_suffix(".suppress") == Some(name)
             && let Some(kind) = suppression_object_kind(directory)
         {
-            return Some(format!("{kind}.{name}"));
+            return Some(SuppressionTarget {
+                is_subsystem: kind == "Subsystem",
+                expected_fqns: vec![format!("{kind}.{name}")],
+            });
+        }
+        return None;
+    }
+    if parts.len() == 5
+        && parts[2] == "Forms"
+        && parts[4] == "Form.suppress"
+        && bounded::component(parts[1]).is_ok()
+        && bounded::component(parts[3]).is_ok()
+        && let Some(kind) = suppression_object_kind(parts[0])
+    {
+        let (directory, owner, form_name) = (parts[0], parts[1], parts[3]);
+        let sibling_form = format!("{directory}/{owner}/Forms/{form_name}/Form.form");
+        let owner_mdo = format!("{directory}/{owner}/{owner}.mdo");
+        if paths.contains(sibling_form.as_str()) && paths.contains(owner_mdo.as_str()) {
+            return Some(SuppressionTarget {
+                is_subsystem: false,
+                expected_fqns: vec![
+                    format!("{kind}.{owner}.Form.{form_name}"),
+                    format!("{kind}.{owner}.Form.{form_name}.Form"),
+                ],
+            });
         }
         return None;
     }
     if parts.first() == Some(&"Subsystems") && parts.len() >= 5 && parts.len() % 2 == 1 {
+        let sibling_mdo = format!("{stem_path}.mdo");
+        if !paths.contains(sibling_mdo.as_str()) {
+            return None;
+        }
         let file = *parts.last()?;
         let mut names = Vec::with_capacity(parts.len() / 2);
         for pair in parts[..parts.len() - 1].chunks_exact(2) {
@@ -683,20 +759,34 @@ fn suppression_expected_fqn(path: &str, paths: &BTreeSet<&str>) -> Option<String
             names.push(pair[1]);
         }
         if file.strip_suffix(".suppress") == names.last().copied() {
-            return Some(format!("Subsystem.{}", names.join(".Subsystem.")));
+            return Some(SuppressionTarget {
+                is_subsystem: true,
+                expected_fqns: vec![format!("Subsystem.{}", names.join(".Subsystem."))],
+            });
         }
     }
     None
 }
 
-fn validate_ide_check_suppression(expected_fqn: &str, bytes: &[u8]) -> Result<(), EdtError> {
+const SUPPRESS_NS: &str = "http://g5.1c.ru/v8/dt/check/suppress/model";
+const MAX_SUPPRESS_CONTAINMENT_DEPTH: usize = 8;
+
+fn validate_ide_check_suppression(
+    target: &SuppressionTarget,
+    bytes: &[u8],
+) -> Result<(), EdtError> {
     let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
     let root = document.root();
-    if root.name().local() != "SuppressGenericObject"
-        || namespace(&[root], root.name().prefix())
-            != Some("http://g5.1c.ru/v8/dt/check/suppress/model")
-        || attribute(root, "fqn") != Some(expected_fqn)
-        || root.attributes().len() != 2
+    let root_kind_ok = if target.is_subsystem {
+        matches!(
+            root.name().local(),
+            "SuppressSubsystem" | "SuppressGenericObject"
+        )
+    } else {
+        root.name().local() == "SuppressGenericObject"
+    };
+    if !root_kind_ok
+        || namespace(&[root], root.name().prefix()) != Some(SUPPRESS_NS)
         || document
             .before_root()
             .iter()
@@ -705,31 +795,137 @@ fn validate_ide_check_suppression(expected_fqn: &str, bytes: &[u8]) -> Result<()
     {
         return Err(EdtError::new("invalid EDT check suppression"));
     }
-    let mut keys = BTreeSet::new();
-    for node in root.children() {
-        let entry = match node {
-            XmlNode::Text(text) if text.value().trim().is_empty() => continue,
-            XmlNode::Element(child) if child.name().raw() == "suppressions" => child,
-            _ => return Err(EdtError::new("unsupported EDT check suppression")),
-        };
-        require_unqualified_element(&[root], entry)?;
-        let Some(key) = attribute(entry, "key") else {
-            return Err(EdtError::new("unsupported EDT check suppression"));
-        };
-        if entry.attributes().len() != 2
-            || key.is_empty()
-            || !key.bytes().all(|b| b > 0x20 && b < 0x7F)
-            || !matches!(attribute(entry, "value"), Some("true" | "false"))
-            || !entry.children().is_empty()
-            || !keys.insert(key)
-        {
-            return Err(EdtError::new("unsupported EDT check suppression"));
+    let mut saw_fqn = false;
+    let mut saw_suppressed = false;
+    let mut saw_ns = false;
+    for attr in root.attributes() {
+        match attr.kind() {
+            AttributeKind::Namespace(_) => {
+                if saw_ns || attr.value() != SUPPRESS_NS {
+                    return Err(EdtError::new("invalid EDT check suppression"));
+                }
+                saw_ns = true;
+            }
+            AttributeKind::Ordinary(name) => match name.raw() {
+                "fqn" if !saw_fqn && target.expected_fqns.iter().any(|fqn| fqn == attr.value()) => {
+                    saw_fqn = true;
+                }
+                "suppressed" if !saw_suppressed && matches!(attr.value(), "true" | "false") => {
+                    saw_suppressed = true;
+                }
+                _ => return Err(EdtError::new("invalid EDT check suppression")),
+            },
         }
     }
-    if keys.is_empty() {
+    if !saw_fqn {
+        return Err(EdtError::new("invalid EDT check suppression"));
+    }
+    let entries = validate_suppression_children(&[root], root, 0)?;
+    if entries == 0 {
         return Err(EdtError::new("EDT check suppression is missing its entry"));
     }
     Ok(())
+}
+
+fn validate_suppression_children(
+    ancestors: &[&XmlElement],
+    parent: &XmlElement,
+    depth: usize,
+) -> Result<usize, EdtError> {
+    let mut keys = BTreeSet::new();
+    let mut containments = BTreeSet::new();
+    let mut total_entries = 0usize;
+    for node in parent.children() {
+        let child = match node {
+            XmlNode::Text(text) if text.value().trim().is_empty() => continue,
+            XmlNode::Element(child) => child,
+            _ => return Err(EdtError::new("unsupported EDT check suppression")),
+        };
+        require_unqualified_element(ancestors, child)?;
+        match child.name().raw() {
+            "suppressions" => {
+                let key = validate_suppression_entry(child)?;
+                if !keys.insert(key) {
+                    return Err(EdtError::new("unsupported EDT check suppression"));
+                }
+                total_entries += 1;
+            }
+            "containments" => {
+                if depth >= MAX_SUPPRESS_CONTAINMENT_DEPTH {
+                    return Err(EdtError::new("unsupported EDT check suppression"));
+                }
+                let fqn = validate_containment_attributes(child)?;
+                if !containments.insert(fqn) {
+                    return Err(EdtError::new("unsupported EDT check suppression"));
+                }
+                let mut next_ancestors = ancestors.to_vec();
+                next_ancestors.push(child);
+                let nested = validate_suppression_children(&next_ancestors, child, depth + 1)?;
+                if nested == 0 {
+                    return Err(EdtError::new("unsupported EDT check suppression"));
+                }
+                total_entries += nested;
+            }
+            _ => return Err(EdtError::new("unsupported EDT check suppression")),
+        }
+    }
+    Ok(total_entries)
+}
+
+fn validate_suppression_entry(entry: &XmlElement) -> Result<&str, EdtError> {
+    if !entry.children().is_empty() {
+        return Err(EdtError::new("unsupported EDT check suppression"));
+    }
+    let mut key = None;
+    let mut value = None;
+    for attr in entry.attributes() {
+        match attr.kind() {
+            AttributeKind::Ordinary(name) => match name.raw() {
+                "key" if key.is_none() => key = Some(attr.value()),
+                "value" if value.is_none() => value = Some(attr.value()),
+                _ => return Err(EdtError::new("unsupported EDT check suppression")),
+            },
+            AttributeKind::Namespace(_) => {
+                return Err(EdtError::new("unsupported EDT check suppression"));
+            }
+        }
+    }
+    let Some(key) = key else {
+        return Err(EdtError::new("unsupported EDT check suppression"));
+    };
+    if key.is_empty()
+        || !key.bytes().all(|b| b > 0x20 && b < 0x7F)
+        || !matches!(value, Some("true" | "false"))
+    {
+        return Err(EdtError::new("unsupported EDT check suppression"));
+    }
+    Ok(key)
+}
+
+fn validate_containment_attributes(containment: &XmlElement) -> Result<&str, EdtError> {
+    let mut fqn = None;
+    let mut saw_suppressed = false;
+    for attr in containment.attributes() {
+        match attr.kind() {
+            AttributeKind::Ordinary(name) => match name.raw() {
+                "fqn" if fqn.is_none() => fqn = Some(attr.value()),
+                "suppressed" if !saw_suppressed && matches!(attr.value(), "true" | "false") => {
+                    saw_suppressed = true;
+                }
+                _ => return Err(EdtError::new("unsupported EDT check suppression")),
+            },
+            AttributeKind::Namespace(_) => {
+                return Err(EdtError::new("unsupported EDT check suppression"));
+            }
+        }
+    }
+    let Some(fqn) = fqn else {
+        return Err(EdtError::new("unsupported EDT check suppression"));
+    };
+    if fqn.is_empty() || fqn.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(EdtError::new("unsupported EDT check suppression"));
+    }
+    Ok(fqn)
 }
 
 fn normalize_role_rights(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -831,6 +1027,9 @@ impl Descriptor {
         folder: &str,
         subsystem_parent: Option<&str>,
         bytes: &[u8],
+        source: &Path,
+        paths: &BTreeSet<&str>,
+        version: FormatVersion,
     ) -> Result<Option<Self>, EdtError> {
         let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
         let root = document.root();
@@ -907,7 +1106,7 @@ impl Descriptor {
         }
         if shape.kind == "CommonCommand" {
             let group = required_text(root, "group")?;
-            if group != "FormCommandBarImportant" && !simple_reference(&group, "CommandGroup.") {
+            if !is_valid_command_group(&group) {
                 return Err(EdtError::new("unsupported adopted common command group"));
             }
         }
@@ -941,7 +1140,18 @@ impl Descriptor {
             .then(|| EnumValues::prepare(root))
             .transpose()?;
         let codec_root = prepared_enum.as_ref().map_or(root, |(root, _)| root);
-        let mut sparse = remove_child(&remove_child(codec_root, "extension"), "objectBelonging");
+        let (codec_root, forms) = if shape.kind == "ChartOfCharacteristicTypes" {
+            Forms::prepare(
+                codec_root,
+                &format!("{}/{}", shape.directory, folder),
+                source,
+                paths,
+                version,
+            )?
+        } else {
+            (codec_root.clone(), Forms::default())
+        };
+        let mut sparse = remove_child(&remove_child(&codec_root, "extension"), "objectBelonging");
         let (staged, predefined) = Predefined::prepare(
             &sparse,
             states.checked_predefined || states.extended_predefined,
@@ -996,7 +1206,8 @@ impl Descriptor {
                             )
                     )
                     || (shape.kind == "ChartOfCharacteristicTypes"
-                        && (collection_kind(name).is_some()
+                        && (name == "forms"
+                            || collection_kind(name).is_some()
                             || (name == "predefined"
                                 && (states.checked_predefined || states.extended_predefined))
                             || CHART_CHECKED.iter().any(|(edt, designer)| {
@@ -1140,6 +1351,7 @@ impl Descriptor {
             enum_values: prepared_enum.map(|(_, values)| values),
             predefined,
             children,
+            forms,
         }))
     }
 

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<chart:Chart xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:chart="http://g5.1c.ru/v8/dt/chart/model" xmlns:core="http://g5.1c.ru/v8/dt/mcore">
+  <seriesCurId>1</seriesCurId>
+  <isSeriesDesign>true</isSeriesDesign>
+  <realExSeriesData>
+    <properties>
+      <id>1</id>
+      <valInfo xsi:type="core:UndefinedValue"/>
+      <line>
+        <width>2</width>
+        <style>Solid</style>
+      </line>
+      <marker>Auto</marker>
+      <text>
+        <key>#</key>
+        <value>Pivot</value>
+      </text>
+      <key xsi:type="core:UndefinedValue"/>
+    </properties>
+  </realExSeriesData>
+  <labelsColor xsi:type="core:ColorDef">
+    <red>51</red>
+    <green>51</green>
+    <blue>51</blue>
+  </labelsColor>
+  <ttlBorder xsi:type="core:BorderDef"/>
+  <chFont xsi:type="core:FontRef">
+    <font>Style.NormalTextFont</font>
+    <height>6.0</height>
+  </chFont>
+  <baseVal>0</baseVal>
+  <translucenceMode>Auto</translucenceMode>
+  <valuesAxis>
+    <interval>
+      <leftIsNum>true</leftIsNum>
+      <rightIsNum>true</rightIsNum>
+    </interval>
+  </valuesAxis>
+</chart:Chart>

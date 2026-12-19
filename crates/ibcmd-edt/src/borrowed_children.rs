@@ -181,10 +181,7 @@ impl Children {
                 let group = required_text(element, "group")?;
                 if !checked_group
                     || !parameter_type
-                    || !matches!(
-                        group.as_str(),
-                        "NavigationPanelOrdinary" | "FormCommandBarImportant"
-                    )
+                    || !crate::borrowed_descriptors::is_valid_command_group(&group)
                 {
                     return Err(EdtError::new("unsupported adopted child command controls"));
                 }
