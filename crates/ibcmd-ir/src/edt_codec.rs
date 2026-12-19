@@ -213,7 +213,10 @@ fn write_edt_object_body(
                     out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
                 }
             }
-            (IrValue::RefList(refs), EdtListMode::RepeatedSibling) => {
+            (
+                IrValue::RefList(refs) | IrValue::FieldRefList(refs) | IrValue::EnumList(refs),
+                EdtListMode::RepeatedSibling,
+            ) => {
                 for r in refs {
                     out.push_str(&format!(
                         "{field_indent}<{}>{}</{}>{eol}",
@@ -223,11 +226,11 @@ fn write_edt_object_body(
                     ));
                 }
             }
-            (IrValue::RefList(_), EdtListMode::None) => {
-                bail!(
-                    "field {} is RefList without RepeatedSibling mode",
-                    spec.id.0
-                );
+            (
+                IrValue::RefList(_) | IrValue::FieldRefList(_) | IrValue::EnumList(_),
+                EdtListMode::None,
+            ) => {
+                bail!("field {} is a list without RepeatedSibling mode", spec.id.0);
             }
             (IrValue::XdtoQName { namespace, name }, _) => {
                 if !namespace.is_empty() || !name.is_empty() {
@@ -247,6 +250,15 @@ fn write_edt_object_body(
                     out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
                 }
             }
+            (
+                IrValue::StandardAttributes(_)
+                | IrValue::Characteristics(_)
+                | IrValue::TypedValue(_)
+                | IrValue::LinkByType(_)
+                | IrValue::ChoiceParameterLinks(_)
+                | IrValue::ChoiceParameters(_),
+                _,
+            ) => {}
             (IrValue::XdtoPackages(items), _) => {
                 for item in items {
                     let (xsi_type, text) = match item {
@@ -533,6 +545,24 @@ fn decode_edt_node(
                 let (key, value) = decode_edt_localized_entry(child)?;
                 kv_acc.entry(spec.id).or_default().push((key, value));
             }
+            ValueKind::FieldRefList => {
+                list_acc
+                    .entry(spec.id)
+                    .or_default()
+                    .push(child.text.trim().to_owned());
+            }
+            ValueKind::EnumList(map) => {
+                let text = child.text.trim();
+                let entry = map
+                    .from_edt(Some(text))
+                    .or_else(|| map.from_xml(Some(text)))
+                    .ok_or_else(|| {
+                        anyhow!("EDT <{}> unsupported enum value `{text}`", child.local)
+                    })?;
+                if let Some(xml) = entry.xml {
+                    list_acc.entry(spec.id).or_default().push(xml.to_owned());
+                }
+            }
             ValueKind::Picture => {
                 object.set(
                     spec.id,
@@ -554,7 +584,12 @@ fn decode_edt_node(
         object.set(id, IrValue::Localized(pairs));
     }
     for (id, items) in list_acc {
-        object.set(id, IrValue::RefList(items));
+        let value = match schema.field(id).map(|s| s.value_kind) {
+            Some(ValueKind::FieldRefList) => IrValue::FieldRefList(items),
+            Some(ValueKind::EnumList(_)) => IrValue::EnumList(items),
+            _ => IrValue::RefList(items),
+        };
+        object.set(id, value);
     }
     for (id, items) in xdto_pkg_acc {
         object.set(id, IrValue::XdtoPackages(items));
@@ -593,6 +628,18 @@ fn decode_edt_node(
             ValueKind::KeyValueStringList => {
                 object.set(spec.id, IrValue::KeyValueStrings(Vec::new()));
             }
+            ValueKind::FieldRefList => {
+                object.set(spec.id, IrValue::FieldRefList(Vec::new()));
+            }
+            ValueKind::EnumList(_) => {
+                object.set(spec.id, IrValue::EnumList(Vec::new()));
+            }
+            ValueKind::StandardAttributes
+            | ValueKind::Characteristics
+            | ValueKind::TypedValue
+            | ValueKind::LinkByType
+            | ValueKind::ChoiceParameterLinks
+            | ValueKind::ChoiceParameters => {}
             ValueKind::Picture => {
                 object.set(spec.id, IrValue::Picture(PictureIr::Empty));
             }

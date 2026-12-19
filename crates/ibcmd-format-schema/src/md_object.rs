@@ -305,6 +305,19 @@ pub struct TransientField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MdClass {
     MdObject,
+    DataHistorySupport,
+    AdditionalIndexesContainer,
+    BasicDbObject,
+    BasicFeature,
+    DbObjectAttribute,
+    HierarchicalDbObjectAttribute,
+    TabularSectionAttribute,
+    BasicTabularSection,
+    DbObjectTabularSection,
+    HierarchicalDbObjectTabularSection,
+    BasicForm,
+    BasicTemplate,
+    Template,
     Style,
     Role,
     Language,
@@ -326,6 +339,15 @@ pub enum MdClass {
     Bot,
     WebSocketClient,
     Catalog,
+    CatalogAttribute,
+    CatalogTabularSection,
+    CatalogCommand,
+    CatalogForm,
+    Document,
+    DocumentAttribute,
+    DocumentTabularSection,
+    DocumentCommand,
+    DocumentForm,
     Configuration,
 }
 
@@ -440,6 +462,27 @@ pub const STYLE_DELTAS: &[ProfileDelta] = &[];
 pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
     match class {
         MdClass::MdObject => Some(&MD_OBJECT),
+        MdClass::DataHistorySupport => Some(&crate::basic_db_object::DATA_HISTORY_SUPPORT),
+        MdClass::AdditionalIndexesContainer => {
+            Some(&crate::basic_db_object::ADDITIONAL_INDEXES_CONTAINER)
+        }
+        MdClass::BasicDbObject => Some(&crate::basic_db_object::BASIC_DB_OBJECT),
+        MdClass::BasicFeature => Some(&crate::basic_feature::BASIC_FEATURE),
+        MdClass::DbObjectAttribute => Some(&crate::basic_feature::DB_OBJECT_ATTRIBUTE),
+        MdClass::HierarchicalDbObjectAttribute => {
+            Some(&crate::basic_feature::HIERARCHICAL_DB_OBJECT_ATTRIBUTE)
+        }
+        MdClass::TabularSectionAttribute => Some(&crate::basic_feature::TABULAR_SECTION_ATTRIBUTE),
+        MdClass::BasicTabularSection => Some(&crate::basic_tabular_section::BASIC_TABULAR_SECTION),
+        MdClass::DbObjectTabularSection => {
+            Some(&crate::basic_tabular_section::DB_OBJECT_TABULAR_SECTION)
+        }
+        MdClass::HierarchicalDbObjectTabularSection => {
+            Some(&crate::basic_tabular_section::HIERARCHICAL_DB_OBJECT_TABULAR_SECTION)
+        }
+        MdClass::BasicForm => Some(&crate::basic_form::BASIC_FORM),
+        MdClass::BasicTemplate => Some(&crate::basic_template::BASIC_TEMPLATE),
+        MdClass::Template => Some(&crate::basic_template::TEMPLATE),
         MdClass::Style => Some(&STYLE),
         MdClass::CommonModule => Some(&crate::common_module::COMMON_MODULE),
         MdClass::BasicCommand => Some(&crate::common_command::BASIC_COMMAND),
@@ -460,6 +503,20 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         }
         MdClass::Bot => Some(&crate::bot::BOT),
         MdClass::WebSocketClient => Some(&crate::websocket_client::WEB_SOCKET_CLIENT),
+        MdClass::Catalog => Some(&crate::catalog::CATALOG),
+        MdClass::CatalogAttribute => Some(&crate::basic_feature::CATALOG_ATTRIBUTE),
+        MdClass::CatalogTabularSection => {
+            Some(&crate::basic_tabular_section::CATALOG_TABULAR_SECTION)
+        }
+        MdClass::CatalogCommand => Some(&crate::common_command::CATALOG_COMMAND),
+        MdClass::CatalogForm => Some(&crate::basic_form::CATALOG_FORM),
+        MdClass::Document => Some(&crate::document::DOCUMENT),
+        MdClass::DocumentAttribute => Some(&crate::basic_feature::DOCUMENT_ATTRIBUTE),
+        MdClass::DocumentTabularSection => {
+            Some(&crate::basic_tabular_section::DOCUMENT_TABULAR_SECTION)
+        }
+        MdClass::DocumentCommand => Some(&crate::common_command::DOCUMENT_COMMAND),
+        MdClass::DocumentForm => Some(&crate::basic_form::DOCUMENT_FORM),
         _ => None,
     }
 }

@@ -678,11 +678,17 @@ pub(super) fn metadata_source_for_object_fields(
         32 => Some(("ChartOfAccounts", "ChartsOfAccounts")),
         33 if header_index == Some(1) => Some(("Task", "Tasks")),
         33 => Some(("InformationRegister", "InformationRegisters")),
+        34 | 37
+            if ibcmd_format_schema::basic_db_object::owner_kind_and_folder(code, fields.len())
+                .is_some() =>
+        {
+            ibcmd_format_schema::basic_db_object::owner_kind_and_folder(code, fields.len())
+        }
         34 => Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes")),
         35 => Some(("ChartOfCalculationTypes", "ChartsOfCalculationTypes")),
         36 | 37 => Some(("ExchangePlan", "ExchangePlans")),
-        40 => Some(("Document", "Documents")),
-        56 | 57 => Some(("Catalog", "Catalogs")),
+        38 | 40 => Some(("Document", "Documents")),
+        46 | 47 | 52..=57 => Some(("Catalog", "Catalogs")),
         _ => None,
     }
 }

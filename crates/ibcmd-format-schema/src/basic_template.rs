@@ -1,0 +1,157 @@
+//! Declarative descriptor-only class hierarchy for `BasicTemplate` and owned
+//! `Template` (`MdClass.xcore`).
+//!
+//! Template bodies (MXL / DCS / binary payloads) are out of scope here; this
+//! module models only the metadata descriptor record (`{2, <type>, <header>}`).
+
+use crate::basic_db_object::{TEMPLATES_COLLECTION_CLASS, enum_field};
+use crate::md_object::{
+    ClassSchema, F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdClass,
+    TransientField,
+};
+use crate::{
+    BaseObjectSchema, EnumEntry, FieldId, FieldSpec, ObjectKind, ProfileDelta, ProfileId,
+    RevisionSpec, SlotAccounting, ValueMap,
+};
+
+/// Platform class UUID of owned `Template` collections.
+pub const TEMPLATE_CLASS: &str = TEMPLATES_COLLECTION_CLASS;
+
+/// `TemplateType` (`SpreadsheetDocument` 0 .. `AddIn` 9).
+pub const TEMPLATE_TYPE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("SpreadsheetDocument"),
+        edt: Some("SpreadsheetDocument"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("BinaryData"),
+        edt: Some("BinaryData"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("ActiveDocument"),
+        edt: Some("ActiveDocument"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("HTMLDocument"),
+        edt: Some("HTMLDocument"),
+    },
+    EnumEntry {
+        brace: "4",
+        xml: Some("TextDocument"),
+        edt: Some("TextDocument"),
+    },
+    EnumEntry {
+        brace: "5",
+        xml: Some("GeographicalSchema"),
+        edt: Some("GeographicalSchema"),
+    },
+    EnumEntry {
+        brace: "6",
+        xml: Some("DataCompositionSchema"),
+        edt: Some("DataCompositionSchema"),
+    },
+    EnumEntry {
+        brace: "7",
+        xml: Some("DataCompositionAppearanceTemplate"),
+        edt: Some("DataCompositionAppearanceTemplate"),
+    },
+    EnumEntry {
+        brace: "8",
+        xml: Some("GraphicalSchema"),
+        edt: Some("GraphicalSchema"),
+    },
+    EnumEntry {
+        brace: "9",
+        xml: Some("AddIn"),
+        edt: Some("AddIn"),
+    },
+]);
+
+pub const F_TEMPLATE_TYPE: FieldId = FieldId("BasicTemplate.TemplateType");
+
+const BASIC_TEMPLATE_FIELDS: &[FieldSpec] = &[enum_field(
+    F_TEMPLATE_TYPE,
+    "84bb2ea5-9bcf-47e8-9d48-1b72249944a9",
+    &TEMPLATE_TYPE_VALUES,
+    "TemplateType",
+    "templateType",
+    "SpreadsheetDocument",
+    "SpreadsheetDocument",
+)];
+
+const BASIC_TEMPLATE_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_TEMPLATE_TYPE,
+];
+
+/// `abstract class BasicTemplate extends MdObject` (descriptor only).
+pub const BASIC_TEMPLATE: ClassSchema = ClassSchema {
+    class: MdClass::BasicTemplate,
+    parents: &[MdClass::MdObject],
+    is_abstract: true,
+    header: None,
+    fields: BASIC_TEMPLATE_FIELDS,
+    transient: &[
+        TransientField {
+            id: FieldId("BasicTemplate.Template"),
+            property_id: Some("8eb4fad1-1fa6-403e-970f-2c12dbb43e23"),
+            edt_tag: "template",
+            xml_tag: Some("Template"),
+        },
+        TransientField {
+            id: FieldId("BasicTemplate.SuppressObject"),
+            property_id: Some("07aa73ed-9e65-49c1-a6ca-f852cbb72b3f"),
+            edt_tag: "suppressObject",
+            xml_tag: None,
+        },
+    ],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(BASIC_TEMPLATE_XML_ORDER),
+    edt_order: None,
+};
+
+/// `class Template extends BasicTemplate` (descriptor only).
+pub const TEMPLATE: ClassSchema = ClassSchema {
+    class: MdClass::Template,
+    parents: &[MdClass::BasicTemplate],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: None,
+    edt_order: None,
+};
+
+/// Owned template record `{2, <TemplateType>, <header>}`.
+const OWNED_REV_2_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Field(F_TEMPLATE_TYPE),
+    SlotAccounting::Header,
+];
+
+pub const BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::Template,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "2",
+        arity: 3,
+        slots: OWNED_REV_2_SLOTS,
+    },
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const DELTAS: &[ProfileDelta] = &[];
