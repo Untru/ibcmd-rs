@@ -18,6 +18,21 @@ pub fn is_standard_member_kind(kind: &str) -> bool {
     matches!(kind, "StandardAttribute" | "StandardTabularSection")
 }
 
+/// Nested-object rights whose default value is governed by `setForAttributesByDefault`.
+pub fn is_attribute_default_right(name: &str) -> bool {
+    matches!(name, "View" | "Edit")
+}
+
+/// Nested-object category segments (`Kind.Name.<Category>.<Leaf>`) that name an
+/// action/channel rather than a data attribute and therefore ignore
+/// `setForAttributesByDefault`.
+pub fn is_action_like_nested_rights_category(category: &str) -> bool {
+    matches!(
+        category,
+        "Command" | "Subsystem" | "Operation" | "URLTemplate" | "IntegrationServiceChannel"
+    )
+}
+
 pub fn source_version_supported(version: &str) -> bool {
     matches!(version, "2.20" | "2.21")
 }

@@ -12332,15 +12332,28 @@ pub fn normalize_moxel_merge_order(merges: &mut Vec<MoxelMerge>) {
         return;
     }
     let mut ordered = Vec::with_capacity(merges.len());
-    ordered.extend(
-        merges
-            .iter()
-            .filter(|merge| merge.row >= 0 && merge.column >= 0)
-            .cloned(),
-    );
-    // Native XML orders finite regions by row and column. The later phases
-    // keep their existing order for unbounded axes.
-    ordered.sort_by_key(|merge| (merge.row, merge.column));
+    let mut finite = merges
+        .iter()
+        .filter(|merge| merge.row >= 0 && merge.column >= 0)
+        .cloned()
+        .collect::<Vec<_>>();
+    // Native XML orders finite regions by row and column and deduplicates
+    // identical finite entries (corpus-stored-merge-rules). Unbounded-axis
+    // phases (`r < 0` or `c < 0`) keep their existing order and multiplicity
+    // (measured on 8.3.27.2214: repeated `<r>-1</r>` and `<c>-1</c>` merges
+    // are preserved verbatim).
+    finite.sort_by_key(|merge| (merge.row, merge.column));
+    let mut seen_finite = BTreeSet::new();
+    finite.retain(|merge| {
+        seen_finite.insert((
+            merge.row,
+            merge.column,
+            merge.height,
+            merge.width,
+            merge.columns_id.clone(),
+        ))
+    });
+    ordered.extend(finite);
     ordered.extend(
         merges
             .iter()
@@ -12359,20 +12372,7 @@ pub fn normalize_moxel_merge_order(merges: &mut Vec<MoxelMerge>) {
             .filter(|merge| merge.row < 0 && merge.column < 0)
             .cloned(),
     );
-    if ordered.len() == merges.len() {
-        // An equal anchor can still name a different extent or column system.
-        let mut seen = BTreeSet::new();
-        ordered.retain(|merge| {
-            seen.insert((
-                merge.row,
-                merge.column,
-                merge.height,
-                merge.width,
-                merge.columns_id.clone(),
-            ))
-        });
-        *merges = ordered;
-    }
+    *merges = ordered;
 }
 
 pub fn parse_moxel_merge_region_list(

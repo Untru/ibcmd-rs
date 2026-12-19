@@ -96,14 +96,19 @@ pub(super) fn run(mut common: Common, name: String) -> i32 {
         .context("extension delete completed, but stdout failed")?;
         Ok(())
     })();
+    const COMMAND: &str = "infobase config extension delete";
     match result {
         Ok(()) => 0,
         Err(error) if error.downcast_ref::<MissingExtensionDelete>().is_some() => {
-            let _ = write!(std::io::stderr().lock(), "[ERROR] {error}{ending}");
+            let message = error.to_string();
+            let _ = write!(std::io::stderr().lock(), "[ERROR] {message}{ending}");
+            crate::error_report::record_error(Some(COMMAND), &message);
             EXIT_UNSUPPORTED
         }
         Err(error) => {
-            let _ = write!(std::io::stderr().lock(), "[ERROR] {error:#}{ending}");
+            let message = format!("{error:#}");
+            let _ = write!(std::io::stderr().lock(), "[ERROR] {message}{ending}");
+            crate::error_report::record_error(Some(COMMAND), &message);
             EXIT_FAILED
         }
     }

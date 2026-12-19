@@ -14,8 +14,10 @@ use crate::sql::{
 };
 
 pub(super) fn run(mut common: Common) -> i32 {
+    const COMMAND: &str = "infobase config generation-id";
     if let Err(error) = read_requested_password(&mut common) {
         eprintln!("[ERROR] {error}");
+        crate::error_report::record_error(Some(COMMAND), &error);
         return EXIT_FAILED;
     }
     match read(&common) {
@@ -30,7 +32,9 @@ pub(super) fn run(mut common: Common) -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("[ERROR] {error:#}");
+            let message = format!("{error:#}");
+            eprintln!("[ERROR] {message}");
+            crate::error_report::record_error(Some(COMMAND), &message);
             EXIT_FAILED
         }
     }

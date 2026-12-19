@@ -552,7 +552,7 @@ impl Operation {
         0
     }
 
-    fn fail_with(&self, message: &str, report: Option<&Path>) -> i32 {
+    fn print_failure(&self, message: &str) {
         for line in message.lines() {
             eprintln!("[ERROR] {line}");
         }
@@ -561,6 +561,16 @@ impl Operation {
             self.title,
             self.ended.trim_end_matches('.')
         );
+    }
+
+    fn print_refusal(&self, message: &str) {
+        for line in message.lines() {
+            eprintln!("[ERROR] {line}");
+        }
+    }
+
+    fn fail_with(&self, message: &str, report: Option<&Path>) -> i32 {
+        self.print_failure(message);
         self.record_failure(message, report);
         EXIT_FAILED
     }
@@ -568,9 +578,7 @@ impl Operation {
     /// The operation is not carried out because this version does not serve
     /// what it needs: the reason alone, exit 1.
     fn refuse_with(&self, message: &str, report: Option<&Path>) -> i32 {
-        for line in message.lines() {
-            eprintln!("[ERROR] {line}");
-        }
+        self.print_refusal(message);
         self.record_failure(message, report);
         EXIT_UNSUPPORTED
     }
@@ -763,6 +771,7 @@ impl OutputReport {
     }
 
     fn record_failure(&self, operation: Operation, message: &str) {
+        crate::error_report::record_error(Some(operation.command), message);
         let failure = FailureReport {
             operation: operation.command,
             ok: false,
@@ -774,15 +783,15 @@ impl OutputReport {
     }
 
     fn fail(&self, operation: Operation, message: &str) -> i32 {
-        let code = operation.fail_with(message, None);
+        operation.print_failure(message);
         self.record_failure(operation, message);
-        code
+        EXIT_FAILED
     }
 
     fn refuse(&self, operation: Operation, message: &str) -> i32 {
-        let code = operation.refuse_with(message, None);
+        operation.print_refusal(message);
         self.record_failure(operation, message);
-        code
+        EXIT_UNSUPPORTED
     }
 }
 
@@ -1424,5 +1433,27 @@ mod tests {
         ] {
             assert_eq!(refusal_exit_code(&refusal), EXIT_UNSUPPORTED, "{refusal:?}");
         }
+    }
+
+    #[test]
+    fn output_report_record_failure_and_fail_capture_error_once() {
+        let _ = crate::error_report::take_recorded_error();
+        let report = OutputReport::None;
+        let reason = "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог out не пуст.";
+        report.record_failure(EXPORT, reason);
+        assert_eq!(
+            crate::error_report::take_recorded_error(),
+            Some((
+                Some("infobase config export".to_string()),
+                reason.to_string()
+            ))
+        );
+
+        let full_required = full_export_required_message(false);
+        assert_eq!(report.fail(EXPORT, &full_required), EXIT_FAILED);
+        assert_eq!(
+            crate::error_report::take_recorded_error(),
+            Some((Some("infobase config export".to_string()), full_required))
+        );
     }
 }
