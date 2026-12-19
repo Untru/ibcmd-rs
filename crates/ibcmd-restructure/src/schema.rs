@@ -837,8 +837,8 @@ impl<'a> TableView<'a> {
                             let field = field
                                 .as_str()
                                 .context("deferred index field name missing")?;
-                            // A tabular section includes its owner's ID implicitly.
-                            let owner_id = !required && field == "ID" && self.has_owner;
+                            // A tabular section exposes its owner's ID implicitly alongside its own fields.
+                            let owner_id = field == "ID" && self.has_owner;
                             ensure!(
                                 seen.insert(field)
                                     && (owner_id
