@@ -673,6 +673,34 @@ pub fn has_ir_codec(kind: &str) -> bool {
     super::ir_codec::for_kind(kind).is_some()
 }
 
+/// An independent leaf has no owned descriptor lists and no outgoing
+/// metadata references. Its own name is still needed by other objects.
+pub fn is_independent_leaf(kind: &str) -> bool {
+    matches!(
+        super::ir_codec::for_kind(kind),
+        Some(super::ir_codec::IrCodec::CommonModule)
+    )
+}
+
+/// Prepare a leaf without the global name index. If the original row cannot
+/// be rendered, the normal decoder still owns upgrades and diagnostics.
+pub fn prepare_independent_xml(
+    kind: &str,
+    tree: &Brace,
+    version: &str,
+) -> Option<(ObjectNames, String)> {
+    if !is_independent_leaf(kind) {
+        return None;
+    }
+    let codec = super::ir_codec::for_kind(kind)?;
+    let profile = super::profile_for_version(version).ok()?;
+    let object =
+        super::ir_codec::decode_row_ir(codec, tree, profile, &ibcmd_ir::ir::MapResolver::default())
+            .ok()?;
+    let xml = ibcmd_ir::xml_codec::encode_metadata_xml(&object, profile).ok()?;
+    Some((object.names().ok()?, xml))
+}
+
 /// Decodes a parsed descriptor row directly into canonical IR for kinds with
 /// a schema-driven IR codec. Non-IR kinds return `None`.
 pub fn try_decode_descriptor_ir(

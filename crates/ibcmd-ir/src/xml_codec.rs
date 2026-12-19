@@ -636,13 +636,48 @@ fn decode_xml_xdto_packages(node: &XmlNode) -> Result<IrValue> {
     Ok(IrValue::XdtoPackages(items))
 }
 
-fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
-    let type_attr = xsi_type_attr(node);
-    if type_attr.is_some_and(|ty| ty.rsplit(':').next() != Some("ValueList")) {
-        bail!("{} must be a ValueList", node.local);
+/// Resolve both the attribute and its QName value in the scope where
+/// they occur. A nearer binding shadows a declaration on the document.
+fn list_type_matches(
+    node: &XmlNode,
+    parents: &[&XmlNode],
+    ancestors: &[&[(String, String)]],
+    expected_prefix: &str,
+    expected_local: &str,
+) -> bool {
+    let [(key, value)] = node.attrs.as_slice() else {
+        return false;
+    };
+    let (value_prefix, local) = value.split_once(':').unwrap_or(("", value));
+    // MetadataXml stores attribute local names. The extension compiler and
+    // export audit pass its detached object, without the document bindings.
+    if key == "type" && ancestors.first().is_some_and(|root| root.is_empty()) {
+        return local == expected_local;
     }
-    if node.attrs.len() != usize::from(type_attr.is_some()) {
-        bail!("{} unsupported attribute", node.local);
+    let Some((attr_prefix, "type")) = key.split_once(':') else {
+        return false;
+    };
+    let namespace = |prefix: &str| {
+        node.namespaces
+            .iter()
+            .chain(parents.iter().flat_map(|parent| parent.namespaces.iter()))
+            .chain(ancestors.iter().rev().flat_map(|scope| scope.iter()))
+            .find(|(name, _)| name == prefix)
+            .map(|(_, uri)| uri.as_str())
+    };
+    local == expected_local
+        && namespace(attr_prefix) == standard_namespace("xsi")
+        && namespace(value_prefix) == standard_namespace(expected_prefix)
+}
+
+fn decode_xml_key_value_strings(
+    node: &XmlNode,
+    ancestors: &[&[(String, String)]],
+) -> Result<IrValue> {
+    if (!node.attrs.is_empty() || !node.children.is_empty())
+        && !list_type_matches(node, &[], ancestors, "xr", "ValueList")
+    {
+        bail!("{} must be a ValueList", node.local);
     }
     if !node.text.trim().is_empty() {
         bail!("{} has direct text", node.local);
@@ -674,10 +709,9 @@ fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
             bail!("{} check state cannot be stored", node.local);
         }
         if value.local != "Value"
-            || value.attrs.len() != 1
             || value.children.len() != 2
             || !value.text.trim().is_empty()
-            || xsi_type_attr(value).is_none_or(|ty| ty.rsplit(':').next() != Some("KeyAndValue"))
+            || !list_type_matches(value, &[entry, node], ancestors, "v8", "KeyAndValue")
         {
             bail!("{} must contain KeyAndValue", node.local);
         }
@@ -686,8 +720,7 @@ fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
         for (element, name) in [(key, "Key"), (text, "Value")] {
             if element.local != name
                 || !element.children.is_empty()
-                || element.attrs.len() != 1
-                || xsi_type_attr(element).is_none_or(|ty| ty.rsplit(':').next() != Some("string"))
+                || !list_type_matches(element, &[value, entry, node], ancestors, "xs", "string")
             {
                 bail!("{} {name} must be a string", node.local);
             }
@@ -744,7 +777,7 @@ fn decode_xml_field(
         }
         ValueKind::XdtoQName { .. } => decode_xml_xdto_qname(node, ancestor_namespaces),
         ValueKind::XdtoPackageList => decode_xml_xdto_packages(node),
-        ValueKind::KeyValueStringList => decode_xml_key_value_strings(node),
+        ValueKind::KeyValueStringList => decode_xml_key_value_strings(node, ancestor_namespaces),
         ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_designer_xml(
             node,
         )?)),

@@ -3324,14 +3324,14 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let mut metadata_audit = if extract_metadata_xml
+    let (mut metadata_audit, independent_inputs) = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
     {
-        build_metadata_text_rows_audited(&rows)
+        audit_for_model(&rows, extract_metadata_xml)
     } else {
-        MetadataTextRowsAudit::default()
+        Default::default()
     };
     if let Some(verified) = verified_cf {
         // These service rows are completely validated, not unrecognized
@@ -3828,8 +3828,9 @@ fn dump_table_rows_with_options_mode(
     };
     let active_extension = extension::active();
     let model_export = if extract_metadata_xml {
-        let plan =
+        let mut plan =
             model_export::ModelPlan::new_with_options(&rows, metadata_texts, source_version, true);
+        plan.independent_inputs = independent_inputs;
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             let predefined_rows: Vec<ConfigRow> = rows
@@ -4221,7 +4222,6 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
 
 #[expect(
     clippy::drop_non_drop,
-    clippy::if_same_then_else,
     clippy::redundant_locals,
     clippy::too_many_arguments,
     reason = "moved verbatim in #559; cleanup later"
@@ -4483,14 +4483,20 @@ fn dump_table_rows_streamed(
         Vec::new()
     };
     let metadata_texts_started = Instant::now();
-    let selected_metadata_audit = if extract_metadata_xml
+    let (selected_metadata_audit, independent_inputs) = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
     {
-        build_metadata_text_rows_audited(&selected_metadata_rows)
+        audit_for_model(
+            &selected_metadata_rows,
+            extract_metadata_xml
+                && !inventory_only
+                && incremental.is_none()
+                && !profile_indexes_only(),
+        )
     } else {
-        MetadataTextRowsAudit::default()
+        Default::default()
     };
     let selected_metadata_texts = &selected_metadata_audit.rows;
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
@@ -4618,16 +4624,16 @@ fn dump_table_rows_streamed(
         && !selected_metadata_rows.is_empty()
     {
         let metadata_texts_started = Instant::now();
-        let selected_form_file_names = form_metadata_file_names(&selected_metadata_rows);
-        let direct_metadata_file_names = selected_metadata_direct_reference_file_names(
-            &build_metadata_text_rows(&selected_metadata_rows),
-        );
+        let selected_form_file_names = form_metadata_file_names(selected_metadata_texts);
+        let direct_metadata_file_names =
+            selected_metadata_direct_reference_file_names(selected_metadata_texts);
         timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
         if !direct_metadata_file_names.is_empty() {
             let metadata_fetch_started = Instant::now();
             let direct_metadata_rows =
                 fetch_config_rows(sql, database, table, &direct_metadata_file_names)?;
-            let mut direct_form_file_names = form_metadata_file_names(&direct_metadata_rows);
+            let mut direct_form_file_names =
+                form_metadata_file_names(&build_metadata_text_rows(&direct_metadata_rows));
             direct_form_file_names.extend(selected_form_file_names.iter().cloned());
             let elapsed = elapsed_ms(metadata_fetch_started);
             timings.prepare_metadata_fetch_ms += elapsed;
@@ -4793,23 +4799,22 @@ fn dump_table_rows_streamed(
             merge_config_rows_by_file_name(write_index_rows, supplemental_owner_rows.clone());
     }
     let metadata_texts_started = Instant::now();
-    let index_metadata_texts = if extract_metadata_xml
+    let index_metadata_texts = if !(extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
-        || needs_source_layout_refs
+        || needs_source_layout_refs)
     {
-        if inventory_only && selected_metadata_rows.len() == metadata_rows.len() {
-            // The per-selection audit decoded this exact sequence already.
-            selected_metadata_texts.to_vec()
-        } else if broad_metadata_indexes {
-            build_metadata_text_rows(&metadata_rows)
-        } else if selected_configuration_index_needs.is_some() && !metadata_rows.is_empty() {
-            build_metadata_text_rows(&metadata_rows)
-        } else {
-            build_metadata_text_rows(&selected_metadata_rows)
-        }
+        Cow::Borrowed(&[][..])
+    } else if broad_metadata_indexes
+        || (selected_configuration_index_needs.is_some() && !metadata_rows.is_empty())
+    {
+        metadata_for_index(
+            &metadata_rows,
+            &selected_metadata_rows,
+            selected_metadata_texts,
+        )
     } else {
-        Vec::new()
+        Cow::Borrowed(selected_metadata_texts.as_slice())
     };
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
@@ -5524,7 +5529,8 @@ fn dump_table_rows_streamed(
     // `--model-export`: the descriptors of the modelled kinds are decoded
     // from their rows; names come from an index of the whole row set, so a
     // run that fetched only part of it keeps the legacy converters.
-    let model = if let Some(plan) = model_plan {
+    let model = if let Some(mut plan) = model_plan {
+        plan.independent_inputs = independent_inputs;
         let started = Instant::now();
         let model_cpu = process_cpu_ms();
         let predefined_names = plan.predefined_body_file_names();
@@ -6216,12 +6222,22 @@ struct MetadataTextRowsAudit {
     misses: BTreeMap<String, MetadataExtractionMissReason>,
 }
 
+fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit {
+    audit_for_model(rows, false).0
+}
+
 #[expect(
     clippy::nonminimal_bool,
     reason = "moved verbatim in #559; cleanup later"
 )]
-fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit {
+fn audit_for_model(
+    rows: &[ConfigRow],
+    prepare_xml: bool,
+) -> (MetadataTextRowsAudit, model_export::IndependentInputs) {
+    use ibcmd_metadata_model::metadata_model::export::is_independent_leaf;
+
     let mut audit = MetadataTextRowsAudit::default();
+    let mut independent_inputs = model_export::IndependentInputs::default();
     // `map` over this indexed iterator collects in source order, so only the
     // expensive independent inflate/parse work is parallel; collision and
     // diagnostic ordering below remains byte-for-byte deterministic.
@@ -6231,19 +6247,32 @@ fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit
                 if row.file_name.contains('.') {
                     return None;
                 }
-                Some(match row.binary_bytes() {
-                    Ok(bytes) => metadata_text_row_audit_from_blob(&row.file_name, &bytes),
-                    Err(_) => MetadataTextRowAudit::Miss(MetadataExtractionMiss {
+                let Ok(bytes) = row.binary_bytes() else {
+                    let miss = MetadataExtractionMiss {
                         file_name: row.file_name.clone(),
                         reason: MetadataExtractionMissReason::Inflate,
-                    }),
-                })
+                    };
+                    return Some((MetadataTextRowAudit::Miss(miss), None));
+                };
+                let (result, original) = metadata::audit_with_original(&row.file_name, &bytes);
+                let input = if prepare_xml
+                    && let MetadataTextRowAudit::Extracted(text) = &result
+                    && text.kind.as_deref().is_some_and(is_independent_leaf)
+                {
+                    original.map(|raw| Box::new((bytes.into_owned(), raw)))
+                } else {
+                    None
+                };
+                Some((result, input))
             })
             .collect::<Vec<_>>()
     });
-    for row_audit in row_audits.into_iter().flatten() {
+    for (row_audit, input) in row_audits.into_iter().flatten() {
         match row_audit {
             MetadataTextRowAudit::Extracted(mut metadata) => {
+                if let Some(input) = input {
+                    independent_inputs.insert(metadata.file_name.clone(), *input);
+                }
                 normalize_direct_form_metadata(&mut metadata);
                 audit.rows.push(metadata);
             }
@@ -6267,7 +6296,7 @@ fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit
     // With each row's kind settled by the root, records stored in an older
     // version are upgraded before any index or reader sees them.
     upgrade::upgrade_metadata_text_rows(&mut audit.rows);
-    audit
+    (audit, independent_inputs)
 }
 
 /// The kind of every top-level object as the configuration root lists it:
@@ -6347,6 +6376,20 @@ fn is_configuration_metadata_row(metadata: &MetadataTextRow) -> bool {
     parse_configuration_reference_text_for_row(&metadata.text, &metadata.file_name).is_some()
 }
 
+/// A broader fetch can change the root, order, or contents even when the
+/// number of rows is unchanged. Only reuse the audit of the exact input.
+fn metadata_for_index<'a>(
+    rows: &[ConfigRow],
+    selected: &[ConfigRow],
+    audited: &'a [MetadataTextRow],
+) -> Cow<'a, [MetadataTextRow]> {
+    if rows == selected {
+        Cow::Borrowed(audited)
+    } else {
+        Cow::Owned(build_metadata_text_rows(rows))
+    }
+}
+
 fn build_metadata_text_rows(rows: &[ConfigRow]) -> Vec<MetadataTextRow> {
     build_metadata_text_rows_audited(rows).rows
 }
@@ -6391,14 +6434,13 @@ fn selected_root_metadata_candidates(
     (candidates, !has_ambiguous_miss)
 }
 
-fn form_metadata_file_names(rows: &[ConfigRow]) -> BTreeSet<String> {
-    build_metadata_text_rows(rows)
-        .into_iter()
+fn form_metadata_file_names(rows: &[MetadataTextRow]) -> BTreeSet<String> {
+    rows.iter()
         .filter(|row| {
             is_form_metadata_text(&row.text, &row.file_name)
                 || is_direct_code14_form_metadata_text(&row.text, &row.file_name)
         })
-        .map(|row| row.file_name)
+        .map(|row| row.file_name.clone())
         .collect()
 }
 
@@ -7091,7 +7133,9 @@ fn dump_table_row_bytes(
     };
 
     let mut module_text_rows = 0;
-    let module_text_relative = if context.extract_module_text {
+    // A decoded descriptor cannot also be a BSL container. Its module body
+    // has a separate storage row, which still follows the normal path.
+    let module_text_relative = if context.extract_module_text && !model_row {
         let started = Instant::now();
         let module_text = match unpack_module_blob_text(bytes) {
             Ok(text) => Some(text),
