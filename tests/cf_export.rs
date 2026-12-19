@@ -142,15 +142,30 @@ fn clean_room_cf_exports_known_families_with_an_empty_path() {
         .output()
         .unwrap();
 
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "rootless clean-room archive without Configuration.xml must fail with missing_root_descriptor\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout on refusal: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(report["command"], "export");
-    assert_eq!(report["ok"], true);
+    assert_eq!(report["ok"], false);
+    assert_eq!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["code"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["missing_root_descriptor"]
+    );
     assert_eq!(report["export"]["storage"]["physical_entries"], 5);
     assert_eq!(report["export"]["storage"]["logical_entries"], 5);
     assert_eq!(report["export"]["storage"]["supported"], 1);
@@ -174,8 +189,28 @@ fn header_only_configuration_is_opaque_instead_of_a_published_stub() {
     let out = temp.path().join("source");
     fs::write(&input, configuration_archive(false)).unwrap();
     let run = crate::common::export(&input, &out);
-    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
-    assert!(run.status.success());
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        run.stdout.is_empty(),
+        "unexpected stdout on refusal: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let report: Value = serde_json::from_slice(&run.stderr).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["code"] == "missing_root_descriptor"),
+        "{report}"
+    );
     assert_eq!(report["export"]["storage"]["opaque"], 1);
     assert!(!out.join("Configuration.xml").exists());
 }

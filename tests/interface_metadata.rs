@@ -64,10 +64,39 @@ fn interface_descriptor_preserves_names_and_switchable_both_directions() {
                 ibcmd_core::limits::ResourceLimits::default(),
             )
             .unwrap();
+            let config_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            let mut config_index = ibcmd_rs::metadata_model::index::ConfigIndex::default();
+            config_index
+                .objects_by_uuid
+                .insert(ID.to_owned(), "Interface.OwnInterface".to_owned());
+            config_index.objects.insert(
+                "Interface.OwnInterface".to_owned(),
+                ibcmd_rs::metadata_model::index::ObjectEntry {
+                    kind: "Interface".to_owned(),
+                    name: "OwnInterface".to_owned(),
+                    uuid: ID.to_owned(),
+                    full_name: "Interface.OwnInterface".to_owned(),
+                    path: std::path::PathBuf::from("Interfaces/OwnInterface.xml"),
+                },
+            );
+            let packed_config = ibcmd_cf::payload::encode_payload(
+                ibcmd_cf::payload::PayloadEncoding::RawDeflate,
+                &crate::cf_ordinary_empty_families::configuration_record(
+                    config_uuid,
+                    "OwnInterfaceRoot",
+                    "<Interface>OwnInterface</Interface>",
+                    config_index,
+                ),
+                ibcmd_core::limits::ResourceLimits::default(),
+            )
+            .unwrap();
             let archive =
                 ibcmd_v8::writer::write_format15_to_vec(&ibcmd_v8::writer::Format15Document::new(
                     7,
-                    vec![ibcmd_v8::writer::Format15Element::named(ID, Some(packed))],
+                    vec![
+                        ibcmd_v8::writer::Format15Element::named(config_uuid, Some(packed_config)),
+                        ibcmd_v8::writer::Format15Element::named(ID, Some(packed)),
+                    ],
                 ))
                 .unwrap();
             let cf = root.join("own.cf");

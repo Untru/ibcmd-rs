@@ -19,7 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PREDECESSOR;
 
-use super::properties::{Meaning, allows_uncontrolled, meaning, suppresses_empty_extended_state};
+use super::properties::{
+    Meaning, allows_uncontrolled_property, always_printed_states, meaning,
+    suppresses_empty_extended_state,
+};
 use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
@@ -233,18 +236,14 @@ impl Projector<'_> {
         let mut multi_values = BTreeMap::<&'static str, (String, bool)>::new();
         let mut extended_object = false;
         for (guid, state) in &header.properties {
-            let meaning = meaning(&element, guid).ok_or_else(|| {
-                anyhow!(
-                    "adopted {element} {} lists property {guid}, which the extension export does not know",
-                    header.uuid
-                )
-            })?;
             if *state == STATE_NOT_CONTROLLED {
                 // MdExtensionObjectWriter.isCheckedOrExtended excludes None for
-                // controlled properties (and for an adopted Template whose
-                // body is not overridden). It neither overrides the base value
-                // nor contributes an xr:PropertyState to this object.
-                if !allows_uncontrolled(meaning) {
+                // controlled properties, multi-state properties,
+                // ExtendedConfigurationObject, and adopted Template blocks
+                // whose body is not overridden. It neither overrides the base
+                // value nor contributes an xr:PropertyState or
+                // ExtendedConfigurationObject to this object.
+                if !allows_uncontrolled_property(&element, guid) {
                     bail!(
                         "adopted {element} {}: unexpected uncontrolled property {guid}",
                         header.uuid
@@ -252,6 +251,12 @@ impl Projector<'_> {
                 }
                 continue;
             }
+            let meaning = meaning(&element, guid).ok_or_else(|| {
+                anyhow!(
+                    "adopted {element} {} lists property {guid}, which the extension export does not know",
+                    header.uuid
+                )
+            })?;
             if *state == STATE_NOTIFY {
                 match meaning {
                     Meaning::Property("Source") if element == "EventSubscription" => {
@@ -336,6 +341,11 @@ impl Projector<'_> {
                 "adopted {element} {}: ExtendedConfigurationObject and its property entry disagree",
                 header.uuid
             );
+        }
+        for &(name, state) in always_printed_states(&element) {
+            if !states.iter().any(|(existing, _)| *existing == name) {
+                states.push((name, state));
+            }
         }
         // The modules and forms in the platform's order, then the multi-state
         // properties, whatever the order of the header list.
@@ -1303,5 +1313,80 @@ mod tests {
             "{reg_out}"
         );
         assert!(reg_out.contains("<Balance>true</Balance>"), "{reg_out}");
+    }
+
+    #[test]
+    fn uncontrolled_extended_object_and_multi_properties_omit_xml_and_fail_closed_when_unknown() {
+        // State 0 ExtendedConfigurationObject omits <ExtendedConfigurationObject>
+        // on both top-level and nested adopted elements while keeping the base UUID.
+        let nested_xml = "<MetaDataObject>\r\n\t<Document uuid=\"00000000-0000-4000-8000-00000000001e\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Item</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t\t<ChildObjects>\r\n\t\t\t<Attribute uuid=\"00000000-0000-4000-8000-000000000051\">\r\n\t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>Field</Name>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t</Properties>\r\n\t\t\t</Attribute>\r\n\t\t</ChildObjects>\r\n\t</Document>\r\n</MetaDataObject>";
+        let ctx = ExtensionContext::new([
+            header(
+                "00000000-0000-4000-8000-00000000001e",
+                &[EXTENDED_OBJECT, ("367b60f5-2ad5-4399-a6b0-3dd8e4ac3650", 0)],
+            ),
+            header(
+                "00000000-0000-4000-8000-000000000051",
+                &[(EXTENDED_OBJECT.0, STATE_NOT_CONTROLLED)],
+            ),
+        ]);
+        let projected = project_object_xml(nested_xml, &ctx).unwrap();
+        assert_eq!(
+            projected.matches("<ExtendedConfigurationObject>").count(),
+            1
+        );
+        assert!(
+            ctx.adopted("00000000-0000-4000-8000-000000000051")
+                .unwrap()
+                .extended_object
+                .is_some()
+        );
+
+        // State 0 on Multi properties (DefinedType.Type and Command.CommandParameterType)
+        // emits neither the property nor MultiState.
+        let dt_xml = "<MetaDataObject>\r\n\t<DefinedType uuid=\"00000000-0000-4000-8000-00000000001e\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Item</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Type/>\r\n\t\t</Properties>\r\n\t</DefinedType>\r\n</MetaDataObject>";
+        let dt_out = project_object_xml(
+            dt_xml,
+            &context(header(
+                "00000000-0000-4000-8000-00000000001e",
+                &[EXTENDED_OBJECT, ("b1053250-abe6-11d4-9434-004095e12fc7", 0)],
+            )),
+        )
+        .unwrap();
+        assert!(!dt_out.contains("<Type"));
+        assert!(!dt_out.contains("MultiState"));
+
+        // State-0-only properties succeed in state 0 and remain fail-closed in state 2.
+        let pic_xml = "<MetaDataObject>\r\n\t<CommonPicture uuid=\"00000000-0000-4000-8000-00000000001e\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Item</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</CommonPicture>\r\n</MetaDataObject>";
+        let pic_ok = project_object_xml(
+            pic_xml,
+            &context(header(
+                "00000000-0000-4000-8000-00000000001e",
+                &[EXTENDED_OBJECT, ("475defa1-3251-4561-b313-24639a93ed63", 0)],
+            )),
+        );
+        assert!(pic_ok.is_ok());
+        let pic_err = project_object_xml(
+            pic_xml,
+            &context(header(
+                "00000000-0000-4000-8000-00000000001e",
+                &[EXTENDED_OBJECT, ("475defa1-3251-4561-b313-24639a93ed63", 2)],
+            )),
+        );
+        assert!(pic_err.is_err());
+
+        // Adopted Subsystem without 7f676314 still emits CommandInterface Extended.
+        let sub_xml = "<MetaDataObject>\r\n\t<Subsystem uuid=\"00000000-0000-4000-8000-00000000001e\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Item</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</Subsystem>\r\n</MetaDataObject>";
+        let sub_out = project_object_xml(
+            sub_xml,
+            &context(header(
+                "00000000-0000-4000-8000-00000000001e",
+                &[EXTENDED_OBJECT, ("58e51e5d-aee0-41ea-89c0-b0962a74d237", 0)],
+            )),
+        )
+        .unwrap();
+        assert!(sub_out.contains(
+            "<xr:Property>CommandInterface</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>"
+        ));
     }
 }
