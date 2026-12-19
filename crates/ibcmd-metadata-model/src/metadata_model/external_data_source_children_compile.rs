@@ -5,16 +5,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail, ensure};
+use ibcmd_format_schema::ObjectKind;
+use ibcmd_ir::{
+    db_object_codec,
+    ir::{DbWriteCompat, IrValue},
+};
 use ibcmd_restructure::brace_list;
 use ibcmd_schema::external_data_source_children as schema;
 use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 use super::attribute::{attribute_body, bool_prop, string_prop};
-use super::brace::{Brace, parse_row};
+use super::brace::Brace;
 use super::export::{ExportContext, write_document};
 use super::external_data_source_children::{decode_row, owned_names};
-use super::objects::parts::{Obj, collection};
-use super::types::{metadata_ref, typed_value};
+use super::objects::parts::{Obj, restore_crlf};
+
 use super::xml::Element;
 use super::{DescriptorContext, ObjectXml, native_text};
 
@@ -56,28 +61,6 @@ fn identity(raw: &str) -> Result<String> {
     Ok(id.to_string())
 }
 
-fn complete_body(obj: &Obj<'_>, kind: &str) -> Result<Vec<Brace>> {
-    let mut body = vec![Brace::List(vec![]); schema::body_arity(kind)];
-    body[schema::BODY_RECORD_CODE_SLOT] = Brace::atom(schema::record_code(kind));
-    body[schema::BODY_HEADER_SLOT] = obj.wrapped_header();
-    let mut ids = BTreeSet::from([identity(&obj.xml.uuid)?]);
-    for category in schema::categories(kind) {
-        let [type_id, value_id] = obj.generated(category.category)?;
-        for id in [&type_id, &value_id] {
-            ensure!(
-                ids.insert(identity(
-                    id.as_atom()
-                        .ok_or_else(|| anyhow!("invalid generated EDS identity"))?
-                )?),
-                "duplicate generated EDS identity"
-            );
-        }
-        body[category.body_slot] = type_id;
-        body[category.body_slot + 1] = value_id;
-    }
-    Ok(body)
-}
-
 fn logical_name<'a>(object: &ObjectXml<'_>, context: &'a DescriptorContext) -> Result<&'a str> {
     let full = context
         .index
@@ -96,7 +79,7 @@ fn logical_name<'a>(object: &ObjectXml<'_>, context: &'a DescriptorContext) -> R
     Ok(full)
 }
 
-fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str) -> Result<Brace> {
+fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str) -> Result<String> {
     let member = format!("{full}.{kind}.{name}");
     let entry = context
         .index
@@ -107,7 +90,7 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
         entry.kind == kind && entry.name == name,
         "invalid EDS child {member}"
     );
-    Ok(Brace::uuid(&identity(&entry.uuid)?))
+    identity(&entry.uuid)
 }
 
 /// A form slot cannot name an arbitrary object or an inline field. Choice
@@ -147,46 +130,22 @@ fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<Strin
     identity(uuid)
 }
 
-fn field_reference(obj: &Obj<'_>, full: &str, name: &str) -> Result<Brace> {
-    let text = obj.text(name);
-    if text.is_empty() {
-        Ok(Brace::nil_uuid())
-    } else {
-        Ok(Brace::uuid(&field_id(obj.cx, full, text)?))
-    }
-}
-
-fn field_refs(obj: &Obj<'_>, full: &str, name: &str, key: bool) -> Result<Brace> {
+fn validate_field_refs(obj: &Obj<'_>, full: &str, name: &str) -> Result<()> {
     let children = obj
         .props
         .child(name)
         .map(|container| container.children.as_slice())
         .unwrap_or_default();
     let mut seen = BTreeSet::new();
-    let mut refs = vec![Brace::num(0), Brace::atom(children.len())];
     for child in children {
         ensure!(
             child.name == schema::FIELD_KIND,
             "unexpected EDS field reference member"
         );
         let id = field_id(obj.cx, full, &child.text)?;
-        ensure!(seen.insert(id.clone()), "duplicate EDS field reference");
-        refs.push(brace_list![
-            Brace::str("#"),
-            Brace::uuid(if key {
-                schema::KEY_FIELD_REF_TYPE
-            } else {
-                schema::INPUT_BY_STRING_REF_TYPE
-            }),
-            brace_list![Brace::flag(key), Brace::uuid(&id)]
-        ]);
+        ensure!(seen.insert(id), "duplicate EDS field reference");
     }
-    let refs = Brace::List(refs);
-    Ok(if key {
-        refs
-    } else {
-        brace_list![Brace::num(1), refs]
-    })
+    Ok(())
 }
 
 fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
@@ -215,56 +174,39 @@ fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
     ])
 }
 
-fn owner_collections(obj: &Obj<'_>, full: &str, kind: &str) -> Result<Vec<Brace>> {
-    let mut forms = Vec::new();
-    let mut templates = Vec::new();
-    let mut fields = Vec::new();
+fn validate_members(obj: &Obj<'_>, full: &str, kind: &str) -> Result<()> {
     let mut seen = BTreeSet::new();
-    for child in obj
+    let cube = kind == schema::CUBE_KIND;
+    for child in &obj
         .xml
         .child_objects()
         .ok_or_else(|| anyhow!("EDS child graph has no ChildObjects"))?
         .children
-        .iter()
     {
-        match child.name.as_str() {
-            schema::FORM_KIND | schema::TEMPLATE_KIND => {
-                let id = named_member(obj.cx, full, &child.name, &child.text)?;
-                ensure!(
-                    seen.insert(id.as_atom().expect("named member identity").to_owned()),
-                    "duplicate EDS named child identity"
-                );
-                if child.name == schema::FORM_KIND {
-                    forms.push(id);
-                } else {
-                    templates.push(id);
-                }
-            }
-            schema::FIELD_KIND => {
-                let id = identity(
-                    child
-                        .attr("uuid")
-                        .ok_or_else(|| anyhow!("missing EDS Field identity"))?,
-                )?;
-                ensure!(seen.insert(id.clone()), "duplicate EDS field identity");
-                let name = child
-                    .path(&["Properties", "Name"])
-                    .ok_or_else(|| anyhow!("EDS Field has no Name"))?;
-                ensure!(
-                    field_id(obj.cx, full, &format!("{full}.Field.{}", name.text))? == id,
-                    "EDS Field identity differs from source graph"
-                );
-                fields.push(inline_field(obj.cx, child)?);
-            }
-            other => bail!("unrepresented EDS {kind} child {other}"),
-        }
+        let tag = child.name.as_str();
+        let id = if matches!(tag, schema::FORM_KIND | schema::TEMPLATE_KIND)
+            || (cube && tag == schema::DIMENSION_TABLE_KIND)
+        {
+            named_member(obj.cx, full, tag, &child.text)?
+        } else if (cube && matches!(tag, schema::DIMENSION_KIND | schema::RESOURCE_KIND))
+            || (!cube && tag == schema::FIELD_KIND)
+        {
+            let id = inline_identity(obj, full, child)?;
+            let props = child
+                .child(schema::XML_PROPERTIES)
+                .ok_or_else(|| anyhow!("EDS inline member has no Properties"))?;
+            form_reference(
+                obj.cx,
+                props.child_text("ChoiceForm").unwrap_or_default(),
+                true,
+            )?;
+            id
+        } else {
+            bail!("unrepresented EDS {kind} child {tag}")
+        };
+        ensure!(seen.insert(id), "duplicate EDS child identity");
     }
-    Ok(vec![
-        collection(schema::forms_collection(kind), forms),
-        collection(schema::TEMPLATES_COLLECTION, templates),
-        collection(schema::commands_collection(kind), vec![]),
-        collection(schema::FIELDS_COLLECTION, fields),
-    ])
+    Ok(())
 }
 
 pub(super) fn compile_table(
@@ -280,134 +222,20 @@ pub(super) fn compile_table(
         "invalid external-source Table owner"
     );
     let obj = Obj::new(object, context)?;
-    let mut body = complete_body(&obj, schema::TABLE_KIND)?;
-    body[schema::TABLE_TYPE_SLOT] = obj.code("TableType", &[("Table", 0), ("Expression", 1)])?;
-    let data_type = obj.text(schema::TABLE_DATA_TYPE_PROPERTY);
-    let normalized = schema::normalize_table_data_type(
-        data_type,
-        obj.props
-            .child("KeyFields")
-            .map_or(0, |keys| keys.children.len()),
-    );
-    let data_type_normalized = data_type != normalized;
-    let code = schema::TABLE_DATA_TYPE_CODES
-        .iter()
-        .find_map(|(name, code)| (*name == normalized).then_some(*code))
-        .ok_or_else(|| anyhow!("unknown external-source TableDataType {data_type}"))?;
-    body[schema::TABLE_TABLE_DATA_TYPE_SLOT] = Brace::num(code);
-    body[schema::TABLE_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
-    body[schema::TABLE_EXPRESSION_IN_DATA_SOURCE_SLOT] = brace_list![
-        Brace::num(0),
-        string_prop(obj.props, "ExpressionInDataSource"),
-        string_prop(obj.props, "ExpressionInDataSource"),
-        brace_list![Brace::num(0), Brace::num(0), Brace::num(0)]
-    ];
-    body[schema::TABLE_KEY_FIELDS_SLOT] = field_refs(&obj, full, "KeyFields", true)?;
-    body[schema::TABLE_INPUT_BY_STRING_SLOT] = field_refs(&obj, full, "InputByString", false)?;
-    body[schema::TABLE_DATA_LOCK_FIELDS_SLOT] = field_refs(&obj, full, "DataLockFields", false)?;
-    for (slot, name) in [
-        (schema::TABLE_PRESENTATION_FIELD_SLOT, "PresentationField"),
-        (schema::TABLE_PARENT_FIELD_SLOT, "ParentField"),
-        (schema::TABLE_DATA_VERSION_FIELD_SLOT, "DataVersionField"),
-    ] {
-        body[slot] = field_reference(&obj, full, name)?;
+    for name in ["KeyFields", "InputByString", "DataLockFields"] {
+        validate_field_refs(&obj, full, name)?;
     }
-    body[schema::TABLE_UNFILLED_PARENT_VALUE_SLOT] =
-        typed_value(obj.props.child("UnfilledParentValue"), context)?;
-    body[schema::TABLE_CHARACTERISTICS_SLOT] = obj.characteristics()?;
-    for (slot, name) in [
-        (
-            schema::TABLE_USE_STANDARD_COMMANDS_SLOT,
-            "UseStandardCommands",
-        ),
-        (schema::TABLE_QUICK_CHOICE_SLOT, "QuickChoice"),
-        (
-            schema::TABLE_INCLUDE_HELP_IN_CONTENTS_SLOT,
-            "IncludeHelpInContents",
-        ),
-        (schema::TABLE_READ_ONLY_SLOT, "ReadOnly"),
-    ] {
-        body[slot] = obj.flag(name)?;
+    for name in ["PresentationField", "ParentField", "DataVersionField"] {
+        if !obj.text(name).is_empty() {
+            field_id(context, full, obj.text(name))?;
+        }
     }
-    for (slot, name) in [
-        (schema::TABLE_DEFAULT_OBJECT_FORM_SLOT, "DefaultObjectForm"),
-        (schema::TABLE_DEFAULT_RECORD_FORM_SLOT, "DefaultRecordForm"),
-        (schema::TABLE_DEFAULT_LIST_FORM_SLOT, "DefaultListForm"),
-        (schema::TABLE_DEFAULT_CHOICE_FORM_SLOT, "DefaultChoiceForm"),
-    ] {
-        body[slot] = form_reference(context, obj.text(name), false)?;
-    }
-    for (slot, name) in [
-        (schema::TABLE_OBJECT_PRESENTATION_SLOT, "ObjectPresentation"),
-        (
-            schema::TABLE_EXTENDED_OBJECT_PRESENTATION_SLOT,
-            "ExtendedObjectPresentation",
-        ),
-        (schema::TABLE_RECORD_PRESENTATION_SLOT, "RecordPresentation"),
-        (
-            schema::TABLE_EXTENDED_RECORD_PRESENTATION_SLOT,
-            "ExtendedRecordPresentation",
-        ),
-        (schema::TABLE_LIST_PRESENTATION_SLOT, "ListPresentation"),
-        (
-            schema::TABLE_EXTENDED_LIST_PRESENTATION_SLOT,
-            "ExtendedListPresentation",
-        ),
-        (schema::TABLE_EXPLANATION_SLOT, "Explanation"),
-    ] {
-        body[slot] = obj.loc(name);
-    }
-    body[schema::TABLE_CREATE_ON_INPUT_SLOT] =
-        obj.code("CreateOnInput", &[("Auto", 0), ("DontUse", 1), ("Use", 2)])?;
-    body[schema::TABLE_SEARCH_MODES_SLOT] = brace_list![
-        obj.code(
-            "SearchStringModeOnInputByString",
-            &[("Begin", 1), ("AnyPart", 2)]
-        )?,
-        Brace::num(2),
-        obj.code(
-            "ChoiceDataGetModeOnInputByString",
-            &[("Directly", 0), ("Background", 1)]
-        )?
-    ];
-    body[schema::TABLE_CHOICE_HISTORY_ON_INPUT_SLOT] =
-        obj.code("ChoiceHistoryOnInput", &[("Auto", 0), ("DontUse", 1)])?;
-    body[schema::TABLE_TRANSACTIONS_ISOLATION_LEVEL_SLOT] = obj.code(
-        "TransactionsIsolationLevel",
-        &[
-            ("Auto", 0),
-            ("ReadUncommitted", 1),
-            ("ReadCommitted", 2),
-            ("RepeatableRead", 3),
-            ("Serializable", 4),
-        ],
-    )?;
-    body[schema::TABLE_EDIT_TYPE_SLOT] = obj.code(
-        "EditType",
-        &[("InList", 0), ("InDialog", 1), ("BothWays", 2)],
-    )?;
-    body[schema::TABLE_DATA_LOCK_CONTROL_MODE_SLOT] = obj.code(
-        "DataLockControlMode",
-        &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)],
-    )?;
-    let based_on = obj
-        .props
-        .child("BasedOn")
-        .map(|el| el.children.as_slice())
-        .unwrap_or_default();
-    let mut refs = vec![Brace::num(0), Brace::atom(based_on.len())];
-    for entry in based_on {
-        refs.push(metadata_ref(&entry.text, context)?);
-    }
-    body[schema::TABLE_BASED_ON_SLOT] = Brace::List(refs);
     finish_descriptor(
         &obj,
-        schema::TABLE_KIND,
-        body,
-        owner_collections(&obj, full, schema::TABLE_KIND)?,
+        ObjectKind::ExternalDataSourceTable,
         original,
-        data_type_normalized,
         export,
+        &[],
     )
 }
 
@@ -472,73 +300,6 @@ pub(super) fn verify_members(
     Ok(())
 }
 
-fn cube_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
-    let mut forms = Vec::new();
-    let mut templates = Vec::new();
-    let mut tables = Vec::new();
-    let mut dimensions = Vec::new();
-    let mut resources = Vec::new();
-    let mut seen = BTreeSet::new();
-    for child in &obj
-        .xml
-        .child_objects()
-        .ok_or_else(|| anyhow!("EDS Cube has no ChildObjects"))?
-        .children
-    {
-        match child.name.as_str() {
-            schema::FORM_KIND | schema::TEMPLATE_KIND | schema::DIMENSION_TABLE_KIND => {
-                let id = named_member(obj.cx, full, &child.name, &child.text)?;
-                ensure!(
-                    seen.insert(id.as_atom().expect("named member UUID").to_owned()),
-                    "duplicate EDS named child identity"
-                );
-                match child.name.as_str() {
-                    schema::FORM_KIND => forms.push(id),
-                    schema::TEMPLATE_KIND => templates.push(id),
-                    _ => tables.push(id),
-                }
-            }
-            schema::DIMENSION_KIND | schema::RESOURCE_KIND => {
-                let id = inline_identity(obj, full, child)?;
-                ensure!(seen.insert(id.clone()), "duplicate EDS inline identity");
-                let props = child
-                    .child(schema::XML_PROPERTIES)
-                    .ok_or_else(|| anyhow!("EDS inline member has no Properties"))?;
-                form_reference(
-                    obj.cx,
-                    props.child_text("ChoiceForm").unwrap_or_default(),
-                    true,
-                )?;
-                let body = attribute_body(&id, props, obj.cx)?;
-                if child.name == schema::DIMENSION_KIND {
-                    dimensions.push(brace_list![
-                        brace_list![Brace::num(schema::INLINE_DIMENSION_RECORD_CODE), body],
-                        Brace::num(0)
-                    ]);
-                } else {
-                    resources.push(brace_list![
-                        brace_list![
-                            Brace::num(schema::INLINE_RESOURCE_RECORD_CODE),
-                            body,
-                            string_prop(props, "NameInDataSource")
-                        ],
-                        Brace::num(0)
-                    ]);
-                }
-            }
-            other => bail!("unrepresented EDS Cube child {other}"),
-        }
-    }
-    Ok(vec![
-        collection(schema::CUBE_FORMS_COLLECTION, forms),
-        collection(schema::TEMPLATES_COLLECTION, templates),
-        collection(schema::CUBE_COMMANDS_COLLECTION, vec![]),
-        collection(schema::CUBE_DIMENSION_TABLES_COLLECTION, tables),
-        collection(schema::CUBE_INLINE_DIMENSIONS_COLLECTION, dimensions),
-        collection(schema::CUBE_INLINE_RESOURCES_COLLECTION, resources),
-    ])
-}
-
 pub(super) fn compile_cube(
     object: &ObjectXml<'_>,
     original: &[u8],
@@ -552,38 +313,12 @@ pub(super) fn compile_cube(
         "invalid external-source Cube owner"
     );
     let obj = Obj::new(object, context)?;
-    let mut body = complete_body(&obj, schema::CUBE_KIND)?;
-    body[schema::CUBE_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
-    body[schema::CUBE_USE_STANDARD_COMMANDS_SLOT] = obj.flag("UseStandardCommands")?;
-    body[schema::CUBE_INCLUDE_HELP_IN_CONTENTS_SLOT] = obj.flag("IncludeHelpInContents")?;
-    body[schema::CUBE_DEFAULT_RECORD_FORM_SLOT] =
-        form_reference(context, obj.text("DefaultRecordForm"), false)?;
-    body[schema::CUBE_DEFAULT_LIST_FORM_SLOT] =
-        form_reference(context, obj.text("DefaultListForm"), false)?;
-    for (slot, name) in [
-        (schema::CUBE_RECORD_PRESENTATION_SLOT, "RecordPresentation"),
-        (
-            schema::CUBE_EXTENDED_RECORD_PRESENTATION_SLOT,
-            "ExtendedRecordPresentation",
-        ),
-        (schema::CUBE_LIST_PRESENTATION_SLOT, "ListPresentation"),
-        (
-            schema::CUBE_EXTENDED_LIST_PRESENTATION_SLOT,
-            "ExtendedListPresentation",
-        ),
-        (schema::CUBE_EXPLANATION_SLOT, "Explanation"),
-    ] {
-        body[slot] = obj.loc(name);
-    }
-    body[schema::CUBE_CHARACTERISTICS_SLOT] = obj.characteristics()?;
     finish_descriptor(
         &obj,
-        schema::CUBE_KIND,
-        body,
-        cube_collections(&obj, full)?,
+        ObjectKind::ExternalDataSourceCube,
         original,
-        false,
         export,
+        &[],
     )
 }
 
@@ -675,76 +410,14 @@ pub(super) fn compile_dimension_table(
         "invalid external-source DimensionTable owner"
     );
     let obj = Obj::new(object, context)?;
-    let mut body = complete_body(&obj, schema::DIMENSION_TABLE_KIND)?;
-    body[schema::DIMENSION_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
-    body[schema::DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT] =
-        string_prop(obj.props, "HierarchyNameInDataSource");
-    body[schema::DIMENSION_PRESENTATION_FIELD_SLOT] =
-        field_reference(&obj, full, "PresentationField")?;
-    body[schema::DIMENSION_LEVEL_NUMBER_SLOT] =
-        Brace::atom(obj.text("LevelNumber").parse::<u64>()?);
-    body[schema::DIMENSION_UNFILLED_PARENT_VALUE_SLOT] =
-        typed_value(obj.props.child("UnfilledParentValue"), context)?;
-    for (slot, name) in [
-        (schema::DIMENSION_HIERARCHICAL_SLOT, "Hierarchical"),
-        (
-            schema::DIMENSION_USE_STANDARD_COMMANDS_SLOT,
-            "UseStandardCommands",
-        ),
-        (schema::DIMENSION_QUICK_CHOICE_SLOT, "QuickChoice"),
-        (
-            schema::DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT,
-            "IncludeHelpInContents",
-        ),
-    ] {
-        body[slot] = obj.flag(name)?;
-    }
-    for (slot, name) in [
-        (
-            schema::DIMENSION_DEFAULT_OBJECT_FORM_SLOT,
-            "DefaultObjectForm",
-        ),
-        (schema::DIMENSION_DEFAULT_LIST_FORM_SLOT, "DefaultListForm"),
-        (
-            schema::DIMENSION_DEFAULT_CHOICE_FORM_SLOT,
-            "DefaultChoiceForm",
-        ),
-    ] {
-        body[slot] = form_reference(context, obj.text(name), false)?;
-    }
-    for (slot, name) in [
-        (
-            schema::DIMENSION_OBJECT_PRESENTATION_SLOT,
-            "ObjectPresentation",
-        ),
-        (
-            schema::DIMENSION_EXTENDED_OBJECT_PRESENTATION_SLOT,
-            "ExtendedObjectPresentation",
-        ),
-        (schema::DIMENSION_LIST_PRESENTATION_SLOT, "ListPresentation"),
-        (
-            schema::DIMENSION_EXTENDED_LIST_PRESENTATION_SLOT,
-            "ExtendedListPresentation",
-        ),
-        (schema::DIMENSION_EXPLANATION_SLOT, "Explanation"),
-    ] {
-        body[slot] = obj.loc(name);
-    }
-    for default in schema::DIMENSION_TABLE_UNMODELED_DEFAULTS {
-        let wrapped = parse_row(default.wrapped_value.as_bytes())?;
-        let [value] = wrapped
-            .as_list()
-            .ok_or_else(|| anyhow!("invalid EDS schema default"))?
-        else {
-            bail!("invalid EDS schema default arity")
-        };
-        body[default.body_slot] = value.clone();
+    if !obj.text("PresentationField").is_empty() {
+        field_id(context, full, obj.text("PresentationField"))?;
     }
     let [member, parent] = hidden_dimension_ids(context, stored_ids)?;
-    let reference_type = body[schema::DIMENSION_REFERENCE_TYPE_SLOT]
+    let [reference_type, _] = obj.generated("Ref")?;
+    let reference_type = reference_type
         .as_atom()
-        .ok_or_else(|| anyhow!("missing generated DimensionTable Ref TypeId"))?
-        .to_owned();
+        .ok_or_else(|| anyhow!("missing generated DimensionTable Ref TypeId"))?;
     let member_pattern = container(
         "Type",
         vec![
@@ -759,51 +432,94 @@ pub(super) fn compile_dimension_table(
         ],
     );
     let parent_pattern = container("Type", vec![scalar("TypeId", reference_type)]);
-    body[schema::DIMENSION_MEMBER_FIELD_SLOT] = hidden_dimension_field(
-        context,
-        &member,
-        schema::DIMENSION_MEMBER_BUILTIN_NAME,
-        member_pattern,
-    )?;
-    body[schema::DIMENSION_PARENT_FIELD_SLOT] = hidden_dimension_field(
-        context,
-        &parent,
-        schema::DIMENSION_PARENT_BUILTIN_NAME,
-        parent_pattern,
-    )?;
-    body[schema::DIMENSION_MEMBER_TYPED_REF_SLOT] = brace_list![
-        Brace::num(0),
-        Brace::num(1),
-        super::types::metadata_ref_uuid(&member)
+    let builtins = [
+        (
+            schema::DIMENSION_MEMBER_FIELD_SLOT,
+            hidden_dimension_field(
+                context,
+                &member,
+                schema::DIMENSION_MEMBER_BUILTIN_NAME,
+                member_pattern,
+            )?,
+        ),
+        (
+            schema::DIMENSION_PARENT_FIELD_SLOT,
+            hidden_dimension_field(
+                context,
+                &parent,
+                schema::DIMENSION_PARENT_BUILTIN_NAME,
+                parent_pattern,
+            )?,
+        ),
+        (
+            schema::DIMENSION_MEMBER_TYPED_REF_SLOT,
+            brace_list![
+                Brace::num(0),
+                Brace::num(1),
+                super::types::metadata_ref_uuid(&member)
+            ],
+        ),
+        (
+            schema::DIMENSION_PARENT_FIELD_REF_SLOT,
+            Brace::uuid(&parent),
+        ),
     ];
-    body[schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::uuid(&parent);
     finish_descriptor(
         &obj,
-        schema::DIMENSION_TABLE_KIND,
-        body,
-        owner_collections(&obj, full, schema::DIMENSION_TABLE_KIND)?,
+        ObjectKind::ExternalDataSourceCubeDimensionTable,
         original,
-        false,
         export,
+        &builtins,
     )
 }
 
 fn finish_descriptor(
     obj: &Obj<'_>,
-    kind: &str,
-    body: Vec<Brace>,
-    collections: Vec<Brace>,
+    object_kind: ObjectKind,
     original: &[u8],
-    data_type_normalized: bool,
     export: &ExportContext,
+    builtins: &[(usize, Brace)],
 ) -> Result<Brace> {
-    let mut row = vec![
-        Brace::num(1),
-        Brace::List(body),
-        Brace::atom(collections.len()),
-    ];
-    row.extend(collections);
-    let row = Brace::List(row);
+    let kind = object_kind.xml_name();
+    let full = logical_name(obj.xml, obj.cx)?;
+    validate_members(obj, full, kind)?;
+    for name in [
+        "DefaultObjectForm",
+        "DefaultRecordForm",
+        "DefaultListForm",
+        "DefaultChoiceForm",
+    ] {
+        form_reference(obj.cx, obj.text(name), false)?;
+    }
+    let mut ir = super::decode_metadata_element(obj.xml.element, object_kind, obj.cx)?;
+    let mut data_type_normalized = false;
+    if object_kind == ObjectKind::ExternalDataSourceTable {
+        let data_type = obj.text(schema::TABLE_DATA_TYPE_PROPERTY);
+        let normalized = schema::normalize_table_data_type(
+            data_type,
+            obj.props
+                .child("KeyFields")
+                .map_or(0, |keys| keys.children.len()),
+        );
+        data_type_normalized = data_type != normalized;
+        if data_type_normalized {
+            ir.set(
+                ibcmd_format_schema::external_data_source::F_TABLE_DATA_TYPE,
+                IrValue::Enum(Some(normalized.to_owned())),
+            );
+        }
+    }
+    let spec = db_object_codec::db_wire_spec(object_kind)
+        .ok_or_else(|| anyhow!("no EDS wire spec for {kind}"))?;
+    let mut row = db_object_codec::encode_db_object_row_with_builtins(
+        &ir,
+        spec,
+        super::profile_for_version(&obj.cx.version)?,
+        DbWriteCompat::Modern8_3_27,
+        &super::ContextResolver(obj.cx),
+        builtins,
+    )?;
+    restore_crlf(&mut row);
     validate_identity_graph(obj, kind, &row)?;
 
     let rendered = write_document(&decode_row(kind, &row, export)?, &export.version);

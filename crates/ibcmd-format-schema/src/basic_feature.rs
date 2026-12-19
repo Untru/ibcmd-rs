@@ -122,12 +122,17 @@ pub const ATTRIBUTE_USE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
-/// `TypeReductionMode` on `StandardAttribute` (`TransformValues` 0, `Deny` 2).
+/// `TypeReductionMode` (`TransformValues` 0, `DeleteData` 1, `Deny` 2).
 pub const TYPE_REDUCTION_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
         xml: Some("TransformValues"),
         edt: Some("TransformValues"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DeleteData"),
+        edt: Some("DeleteData"),
     },
     EnumEntry {
         brace: "2",
@@ -385,49 +390,57 @@ const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
     },
 ];
 
-const DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[
-    bool_field(
-        F_FILL_FROM_FILLING_VALUE,
-        "2c8143d5-4248-4c43-8bfb-307c0be2e415",
-        "FillFromFillingValue",
-        "fillFromFillingValue",
-        "false",
-        "false",
-    ),
-    FieldSpec {
-        id: F_FILL_VALUE,
-        property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::TypedValue,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "FillValue",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: None,
-        si: None,
+pub const FILL_FROM_FILLING_VALUE_FIELD: FieldSpec = bool_field(
+    F_FILL_FROM_FILLING_VALUE,
+    "2c8143d5-4248-4c43-8bfb-307c0be2e415",
+    "FillFromFillingValue",
+    "fillFromFillingValue",
+    "false",
+    "false",
+);
+
+pub const FILL_VALUE_FIELD: FieldSpec = FieldSpec {
+    id: F_FILL_VALUE,
+    property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::TypedValue,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "FillValue",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
     },
-    enum_field(
-        F_INDEXING,
-        "a93a67a0-1955-11d6-a3c7-0050bae0a776",
-        &INDEXING_VALUES,
-        "Indexing",
-        "indexing",
-        "DontIndex",
-        "DontIndex",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "DontUse",
-    ),
+    edt: None,
+    si: None,
+};
+
+pub const INDEXING_FIELD: FieldSpec = enum_field(
+    F_INDEXING,
+    "a93a67a0-1955-11d6-a3c7-0050bae0a776",
+    &INDEXING_VALUES,
+    "Indexing",
+    "indexing",
+    "DontIndex",
+    "DontIndex",
+);
+
+pub const FULL_TEXT_SEARCH_FIELD: FieldSpec = enum_field(
+    F_FULL_TEXT_SEARCH,
+    "d4232326-022b-421e-b6d3-88e418f74327",
+    &USE_DONT_USE_VALUES,
+    "FullTextSearch",
+    "fullTextSearch",
+    "Use",
+    "DontUse",
+);
+
+const DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[
+    FILL_FROM_FILLING_VALUE_FIELD,
+    FILL_VALUE_FIELD,
+    INDEXING_FIELD,
+    FULL_TEXT_SEARCH_FIELD,
 ];
 
 const HIERARCHICAL_DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[enum_field(
@@ -442,24 +455,8 @@ const HIERARCHICAL_DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[enum_field(
 
 const TABULAR_SECTION_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
     CHOICE_HISTORY_ON_INPUT_FIELD,
-    enum_field(
-        F_INDEXING,
-        "a93a67a0-1955-11d6-a3c7-0050bae0a776",
-        &INDEXING_VALUES,
-        "Indexing",
-        "indexing",
-        "DontIndex",
-        "DontIndex",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "DontUse",
-    ),
+    INDEXING_FIELD,
+    FULL_TEXT_SEARCH_FIELD,
 ];
 
 const CONCRETE_DB_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[CHOICE_HISTORY_ON_INPUT_FIELD];
@@ -860,12 +857,7 @@ pub fn attribute_wrapper_revision(
     tag: &str,
     arity: usize,
 ) -> Option<&'static RevisionSpec> {
-    let table = match kind {
-        ObjectKind::CatalogAttribute => CATALOG_ATTRIBUTE_REVISIONS,
-        ObjectKind::DocumentAttribute => DOCUMENT_ATTRIBUTE_REVISIONS,
-        ObjectKind::TabularSectionAttribute => TABULAR_SECTION_ATTRIBUTE_REVISIONS,
-        _ => return None,
-    };
+    let table = attribute_revisions(kind)?;
     table
         .iter()
         .find(|spec| spec.revision_tag == tag && spec.arity == arity)
@@ -902,3 +894,57 @@ pub const TABULAR_SECTION_ATTRIBUTE_BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 pub const EMPTY_DELTAS: &[ProfileDelta] = &[];
+
+pub fn attribute_write_revision(kind: ObjectKind, modern: bool) -> Option<&'static RevisionSpec> {
+    let revisions = attribute_revisions(kind)?;
+    if !modern && revisions.len() > 1 {
+        revisions.get(1)
+    } else {
+        revisions.first()
+    }
+}
+
+fn attribute_revisions(kind: ObjectKind) -> Option<&'static [RevisionSpec]> {
+    Some(match kind {
+        ObjectKind::CatalogAttribute => CATALOG_ATTRIBUTE_REVISIONS,
+        ObjectKind::DocumentAttribute => DOCUMENT_ATTRIBUTE_REVISIONS,
+        ObjectKind::TabularSectionAttribute => TABULAR_SECTION_ATTRIBUTE_REVISIONS,
+        ObjectKind::InformationRegisterResource => crate::information_register::RESOURCE_REVISIONS,
+        ObjectKind::InformationRegisterAttribute => {
+            crate::information_register::ATTRIBUTE_REVISIONS
+        }
+        ObjectKind::InformationRegisterDimension => {
+            crate::information_register::DIMENSION_REVISIONS
+        }
+        ObjectKind::AccumulationRegisterResource => {
+            crate::accumulation_register::RESOURCE_REVISIONS
+        }
+        ObjectKind::AccumulationRegisterAttribute => {
+            crate::accumulation_register::ATTRIBUTE_REVISIONS
+        }
+        ObjectKind::AccumulationRegisterDimension => {
+            crate::accumulation_register::DIMENSION_REVISIONS
+        }
+        ObjectKind::AccountingRegisterDimension => crate::accounting_register::DIMENSION_REVISIONS,
+        ObjectKind::AccountingRegisterResource => crate::accounting_register::RESOURCE_REVISIONS,
+        ObjectKind::AccountingRegisterAttribute => crate::accounting_register::ATTRIBUTE_REVISIONS,
+        ObjectKind::CalculationRegisterResource => crate::calculation_register::RESOURCE_REVISIONS,
+        ObjectKind::CalculationRegisterAttribute => {
+            crate::calculation_register::ATTRIBUTE_REVISIONS
+        }
+        ObjectKind::CalculationRegisterDimension => {
+            crate::calculation_register::DIMENSION_REVISIONS
+        }
+        ObjectKind::ExternalDataSourceFunction => {
+            std::slice::from_ref(&crate::external_data_source::FUNCTION_BASE.revision)
+        }
+        ObjectKind::ExternalDataSourceField => crate::external_data_source::FIELD_REVISIONS,
+        ObjectKind::ExternalDataSourceCubeDimension => {
+            crate::external_data_source::CUBE_DIMENSION_REVISIONS
+        }
+        ObjectKind::ExternalDataSourceCubeResource => {
+            crate::external_data_source::CUBE_RESOURCE_REVISIONS
+        }
+        _ => return None,
+    })
+}

@@ -14,13 +14,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounting_register;
+pub mod accumulation_register;
 pub mod basic_db_object;
 pub mod basic_feature;
 pub mod basic_form;
+pub mod basic_register;
 pub mod basic_tabular_section;
 pub mod basic_template;
 pub mod bot;
 pub mod builtin_types;
+pub mod calculation_register;
 pub mod catalog;
 pub mod command_group;
 pub mod command_interface;
@@ -32,12 +36,14 @@ pub mod configuration_root;
 pub mod document;
 pub mod edt;
 pub mod extension_properties;
+pub mod external_data_source;
 pub mod form;
 pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
 pub mod form_xml_order;
 pub mod http_service;
+pub mod information_register;
 pub mod integration_service;
 pub mod language;
 pub mod md_object;
@@ -167,6 +173,46 @@ pub enum ObjectKind {
     DocumentTabularSection,
     DocumentCommand,
     DocumentForm,
+    InformationRegister,
+    InformationRegisterResource,
+    InformationRegisterAttribute,
+    InformationRegisterDimension,
+    AccumulationRegister,
+    AccumulationRegisterResource,
+    AccumulationRegisterAttribute,
+    AccumulationRegisterDimension,
+    AccountingRegister,
+    AccountingRegisterDimension,
+    AccountingRegisterResource,
+    AccountingRegisterAttribute,
+    CalculationRegister,
+    CalculationRegisterResource,
+    CalculationRegisterAttribute,
+    CalculationRegisterDimension,
+    Recalculation,
+    RecalculationDimension,
+    ExternalDataSource,
+    ExternalDataSourceFunction,
+    ExternalDataSourceTable,
+    ExternalDataSourceField,
+    ExternalDataSourceCube,
+    ExternalDataSourceCubeDimension,
+    ExternalDataSourceCubeResource,
+    ExternalDataSourceCubeDimensionTable,
+    InformationRegisterForm,
+    AccumulationRegisterForm,
+    AccountingRegisterForm,
+    CalculationRegisterForm,
+    ExternalDataSourceTableForm,
+    ExternalDataSourceCubeForm,
+    ExternalDataSourceDimensionTableForm,
+    InformationRegisterCommand,
+    AccumulationRegisterCommand,
+    AccountingRegisterCommand,
+    CalculationRegisterCommand,
+    ExternalDataSourceTableCommand,
+    ExternalDataSourceCubeCommand,
+    ExternalDataSourceDimensionTableCommand,
     TabularSectionAttribute,
     Template,
     Form,
@@ -213,6 +259,46 @@ impl ObjectKind {
         ObjectKind::DocumentTabularSection,
         ObjectKind::DocumentCommand,
         ObjectKind::DocumentForm,
+        ObjectKind::InformationRegister,
+        ObjectKind::InformationRegisterResource,
+        ObjectKind::InformationRegisterAttribute,
+        ObjectKind::InformationRegisterDimension,
+        ObjectKind::AccumulationRegister,
+        ObjectKind::AccumulationRegisterResource,
+        ObjectKind::AccumulationRegisterAttribute,
+        ObjectKind::AccumulationRegisterDimension,
+        ObjectKind::AccountingRegister,
+        ObjectKind::AccountingRegisterDimension,
+        ObjectKind::AccountingRegisterResource,
+        ObjectKind::AccountingRegisterAttribute,
+        ObjectKind::CalculationRegister,
+        ObjectKind::CalculationRegisterResource,
+        ObjectKind::CalculationRegisterAttribute,
+        ObjectKind::CalculationRegisterDimension,
+        ObjectKind::Recalculation,
+        ObjectKind::RecalculationDimension,
+        ObjectKind::ExternalDataSource,
+        ObjectKind::ExternalDataSourceFunction,
+        ObjectKind::ExternalDataSourceTable,
+        ObjectKind::ExternalDataSourceField,
+        ObjectKind::ExternalDataSourceCube,
+        ObjectKind::ExternalDataSourceCubeDimension,
+        ObjectKind::ExternalDataSourceCubeResource,
+        ObjectKind::ExternalDataSourceCubeDimensionTable,
+        ObjectKind::InformationRegisterForm,
+        ObjectKind::AccumulationRegisterForm,
+        ObjectKind::AccountingRegisterForm,
+        ObjectKind::CalculationRegisterForm,
+        ObjectKind::ExternalDataSourceTableForm,
+        ObjectKind::ExternalDataSourceCubeForm,
+        ObjectKind::ExternalDataSourceDimensionTableForm,
+        ObjectKind::InformationRegisterCommand,
+        ObjectKind::AccumulationRegisterCommand,
+        ObjectKind::AccountingRegisterCommand,
+        ObjectKind::CalculationRegisterCommand,
+        ObjectKind::ExternalDataSourceTableCommand,
+        ObjectKind::ExternalDataSourceCubeCommand,
+        ObjectKind::ExternalDataSourceDimensionTableCommand,
         ObjectKind::TabularSectionAttribute,
         ObjectKind::Template,
         ObjectKind::Form,
@@ -258,6 +344,46 @@ impl ObjectKind {
             Self::CatalogCommand | Self::DocumentCommand => "Command",
             Self::CatalogForm | Self::DocumentForm | Self::Form => "Form",
             Self::Document => "Document",
+            Self::InformationRegister => "InformationRegister",
+            Self::InformationRegisterResource => "Resource",
+            Self::InformationRegisterAttribute => "Attribute",
+            Self::InformationRegisterDimension => "Dimension",
+            Self::AccumulationRegister => "AccumulationRegister",
+            Self::AccumulationRegisterResource => "Resource",
+            Self::AccumulationRegisterAttribute => "Attribute",
+            Self::AccumulationRegisterDimension => "Dimension",
+            Self::AccountingRegister => "AccountingRegister",
+            Self::AccountingRegisterDimension => "Dimension",
+            Self::AccountingRegisterResource => "Resource",
+            Self::AccountingRegisterAttribute => "Attribute",
+            Self::CalculationRegister => "CalculationRegister",
+            Self::CalculationRegisterResource => "Resource",
+            Self::CalculationRegisterAttribute => "Attribute",
+            Self::CalculationRegisterDimension => "Dimension",
+            Self::Recalculation => "Recalculation",
+            Self::RecalculationDimension => "Dimension",
+            Self::ExternalDataSource => "ExternalDataSource",
+            Self::ExternalDataSourceFunction => "Function",
+            Self::ExternalDataSourceTable => "Table",
+            Self::ExternalDataSourceField => "Field",
+            Self::ExternalDataSourceCube => "Cube",
+            Self::ExternalDataSourceCubeDimension => "Dimension",
+            Self::ExternalDataSourceCubeResource => "Resource",
+            Self::ExternalDataSourceCubeDimensionTable => "DimensionTable",
+            Self::InformationRegisterForm => "Form",
+            Self::AccumulationRegisterForm => "Form",
+            Self::AccountingRegisterForm => "Form",
+            Self::CalculationRegisterForm => "Form",
+            Self::ExternalDataSourceTableForm => "Form",
+            Self::ExternalDataSourceCubeForm => "Form",
+            Self::ExternalDataSourceDimensionTableForm => "Form",
+            Self::InformationRegisterCommand => "Command",
+            Self::AccumulationRegisterCommand => "Command",
+            Self::AccountingRegisterCommand => "Command",
+            Self::CalculationRegisterCommand => "Command",
+            Self::ExternalDataSourceTableCommand => "Command",
+            Self::ExternalDataSourceCubeCommand => "Command",
+            Self::ExternalDataSourceDimensionTableCommand => "Command",
             Self::Template => "Template",
             Self::FormTable => "Table",
             Self::FormInputField => "InputField",
@@ -296,6 +422,46 @@ impl ObjectKind {
             Self::WebSocketClient => Some("mdclass:WebSocketClient"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Document => Some("mdclass:Document"),
+            Self::InformationRegister => Some("mdclass:InformationRegister"),
+            Self::InformationRegisterResource => None,
+            Self::InformationRegisterAttribute => None,
+            Self::InformationRegisterDimension => None,
+            Self::AccumulationRegister => Some("mdclass:AccumulationRegister"),
+            Self::AccumulationRegisterResource => None,
+            Self::AccumulationRegisterAttribute => None,
+            Self::AccumulationRegisterDimension => None,
+            Self::AccountingRegister => Some("mdclass:AccountingRegister"),
+            Self::AccountingRegisterDimension => None,
+            Self::AccountingRegisterResource => None,
+            Self::AccountingRegisterAttribute => None,
+            Self::CalculationRegister => Some("mdclass:CalculationRegister"),
+            Self::CalculationRegisterResource => None,
+            Self::CalculationRegisterAttribute => None,
+            Self::CalculationRegisterDimension => None,
+            Self::Recalculation => None,
+            Self::RecalculationDimension => None,
+            Self::ExternalDataSource => Some("mdclass:ExternalDataSource"),
+            Self::ExternalDataSourceFunction => None,
+            Self::ExternalDataSourceTable => None,
+            Self::ExternalDataSourceField => None,
+            Self::ExternalDataSourceCube => None,
+            Self::ExternalDataSourceCubeDimension => None,
+            Self::ExternalDataSourceCubeResource => None,
+            Self::ExternalDataSourceCubeDimensionTable => None,
+            Self::InformationRegisterForm => None,
+            Self::AccumulationRegisterForm => None,
+            Self::AccountingRegisterForm => None,
+            Self::CalculationRegisterForm => None,
+            Self::ExternalDataSourceTableForm => None,
+            Self::ExternalDataSourceCubeForm => None,
+            Self::ExternalDataSourceDimensionTableForm => None,
+            Self::InformationRegisterCommand => None,
+            Self::AccumulationRegisterCommand => None,
+            Self::AccountingRegisterCommand => None,
+            Self::CalculationRegisterCommand => None,
+            Self::ExternalDataSourceTableCommand => None,
+            Self::ExternalDataSourceCubeCommand => None,
+            Self::ExternalDataSourceDimensionTableCommand => None,
             Self::CatalogAttribute
             | Self::CatalogTabularSection
             | Self::CatalogCommand
@@ -659,55 +825,12 @@ pub struct ResolvedSchema {
     edt_indices: HashMap<&'static str, usize>,
 }
 
-const OBJECT_KIND_COUNT: usize = 42;
+const OBJECT_KIND_COUNT: usize = ObjectKind::ALL.len();
 const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
 fn kind_index(kind: ObjectKind) -> usize {
-    match kind {
-        ObjectKind::Configuration => 0,
-        ObjectKind::Language => 1,
-        ObjectKind::Role => 2,
-        ObjectKind::Style => 3,
-        ObjectKind::CommonModule => 4,
-        ObjectKind::CommonCommand => 5,
-        ObjectKind::CommandGroup => 6,
-        ObjectKind::Subsystem => 7,
-        ObjectKind::XDTOPackage => 8,
-        ObjectKind::WebService => 9,
-        ObjectKind::WebServiceOperation => 10,
-        ObjectKind::WebServiceParameter => 11,
-        ObjectKind::HTTPService => 12,
-        ObjectKind::URLTemplate => 13,
-        ObjectKind::HTTPServiceMethod => 14,
-        ObjectKind::WSReference => 15,
-        ObjectKind::IntegrationService => 16,
-        ObjectKind::IntegrationServiceChannel => 17,
-        ObjectKind::Bot => 18,
-        ObjectKind::WebSocketClient => 19,
-        ObjectKind::Catalog => 20,
-        ObjectKind::CatalogAttribute => 21,
-        ObjectKind::CatalogTabularSection => 22,
-        ObjectKind::CatalogCommand => 23,
-        ObjectKind::CatalogForm => 24,
-        ObjectKind::Document => 25,
-        ObjectKind::DocumentAttribute => 26,
-        ObjectKind::DocumentTabularSection => 27,
-        ObjectKind::DocumentCommand => 28,
-        ObjectKind::DocumentForm => 29,
-        ObjectKind::TabularSectionAttribute => 30,
-        ObjectKind::Template => 31,
-        ObjectKind::Form => 32,
-        ObjectKind::FormTable => 33,
-        ObjectKind::FormInputField => 34,
-        ObjectKind::FormButton => 35,
-        ObjectKind::FormPage => 36,
-        ObjectKind::FormUsualGroup => 37,
-        ObjectKind::FormPictureDecoration => 38,
-        ObjectKind::FormField => 39,
-        ObjectKind::FormCheckBoxField => 40,
-        ObjectKind::FormPictureField => 41,
-    }
+    kind as usize
 }
 
 fn profile_index(profile: ProfileId) -> usize {
@@ -1117,6 +1240,98 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::DocumentTabularSection => Some(md_object::MdClass::DocumentTabularSection),
         ObjectKind::DocumentCommand => Some(md_object::MdClass::DocumentCommand),
         ObjectKind::DocumentForm => Some(md_object::MdClass::DocumentForm),
+        ObjectKind::InformationRegister => Some(md_object::MdClass::InformationRegister),
+        ObjectKind::InformationRegisterResource => {
+            Some(md_object::MdClass::InformationRegisterResource)
+        }
+        ObjectKind::InformationRegisterAttribute => {
+            Some(md_object::MdClass::InformationRegisterAttribute)
+        }
+        ObjectKind::InformationRegisterDimension => {
+            Some(md_object::MdClass::InformationRegisterDimension)
+        }
+        ObjectKind::AccumulationRegister => Some(md_object::MdClass::AccumulationRegister),
+        ObjectKind::AccumulationRegisterResource => {
+            Some(md_object::MdClass::AccumulationRegisterResource)
+        }
+        ObjectKind::AccumulationRegisterAttribute => {
+            Some(md_object::MdClass::AccumulationRegisterAttribute)
+        }
+        ObjectKind::AccumulationRegisterDimension => {
+            Some(md_object::MdClass::AccumulationRegisterDimension)
+        }
+        ObjectKind::AccountingRegister => Some(md_object::MdClass::AccountingRegister),
+        ObjectKind::AccountingRegisterDimension => {
+            Some(md_object::MdClass::AccountingRegisterDimension)
+        }
+        ObjectKind::AccountingRegisterResource => {
+            Some(md_object::MdClass::AccountingRegisterResource)
+        }
+        ObjectKind::AccountingRegisterAttribute => {
+            Some(md_object::MdClass::AccountingRegisterAttribute)
+        }
+        ObjectKind::CalculationRegister => Some(md_object::MdClass::CalculationRegister),
+        ObjectKind::CalculationRegisterResource => {
+            Some(md_object::MdClass::CalculationRegisterResource)
+        }
+        ObjectKind::CalculationRegisterAttribute => {
+            Some(md_object::MdClass::CalculationRegisterAttribute)
+        }
+        ObjectKind::CalculationRegisterDimension => {
+            Some(md_object::MdClass::CalculationRegisterDimension)
+        }
+        ObjectKind::Recalculation => Some(md_object::MdClass::Recalculation),
+        ObjectKind::RecalculationDimension => Some(md_object::MdClass::RecalculationDimension),
+        ObjectKind::ExternalDataSource => Some(md_object::MdClass::ExternalDataSource),
+        ObjectKind::ExternalDataSourceFunction => {
+            Some(md_object::MdClass::ExternalDataSourceFunction)
+        }
+        ObjectKind::ExternalDataSourceTable => Some(md_object::MdClass::ExternalDataSourceTable),
+        ObjectKind::ExternalDataSourceField => Some(md_object::MdClass::ExternalDataSourceField),
+        ObjectKind::ExternalDataSourceCube => Some(md_object::MdClass::ExternalDataSourceCube),
+        ObjectKind::ExternalDataSourceCubeDimension => {
+            Some(md_object::MdClass::ExternalDataSourceCubeDimension)
+        }
+        ObjectKind::ExternalDataSourceCubeResource => {
+            Some(md_object::MdClass::ExternalDataSourceCubeResource)
+        }
+        ObjectKind::ExternalDataSourceCubeDimensionTable => {
+            Some(md_object::MdClass::ExternalDataSourceCubeDimensionTable)
+        }
+        ObjectKind::InformationRegisterForm => Some(md_object::MdClass::InformationRegisterForm),
+        ObjectKind::AccumulationRegisterForm => Some(md_object::MdClass::AccumulationRegisterForm),
+        ObjectKind::AccountingRegisterForm => Some(md_object::MdClass::AccountingRegisterForm),
+        ObjectKind::CalculationRegisterForm => Some(md_object::MdClass::CalculationRegisterForm),
+        ObjectKind::ExternalDataSourceTableForm => {
+            Some(md_object::MdClass::ExternalDataSourceTableForm)
+        }
+        ObjectKind::ExternalDataSourceCubeForm => {
+            Some(md_object::MdClass::ExternalDataSourceCubeForm)
+        }
+        ObjectKind::ExternalDataSourceDimensionTableForm => {
+            Some(md_object::MdClass::ExternalDataSourceDimensionTableForm)
+        }
+        ObjectKind::InformationRegisterCommand => {
+            Some(md_object::MdClass::InformationRegisterCommand)
+        }
+        ObjectKind::AccumulationRegisterCommand => {
+            Some(md_object::MdClass::AccumulationRegisterCommand)
+        }
+        ObjectKind::AccountingRegisterCommand => {
+            Some(md_object::MdClass::AccountingRegisterCommand)
+        }
+        ObjectKind::CalculationRegisterCommand => {
+            Some(md_object::MdClass::CalculationRegisterCommand)
+        }
+        ObjectKind::ExternalDataSourceTableCommand => {
+            Some(md_object::MdClass::ExternalDataSourceTableCommand)
+        }
+        ObjectKind::ExternalDataSourceCubeCommand => {
+            Some(md_object::MdClass::ExternalDataSourceCubeCommand)
+        }
+        ObjectKind::ExternalDataSourceDimensionTableCommand => {
+            Some(md_object::MdClass::ExternalDataSourceDimensionTableCommand)
+        }
         ObjectKind::TabularSectionAttribute => Some(md_object::MdClass::TabularSectionAttribute),
         ObjectKind::Template => Some(md_object::MdClass::Template),
         _ => None,
@@ -1183,6 +1398,159 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
             common_command::DELTAS,
         ),
         ObjectKind::DocumentForm => (&basic_form::DOCUMENT_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::InformationRegister => {
+            (&information_register::BASE, information_register::DELTAS)
+        }
+        ObjectKind::InformationRegisterResource => (
+            &information_register::RESOURCE_BASE,
+            information_register::DELTAS,
+        ),
+        ObjectKind::InformationRegisterAttribute => (
+            &information_register::ATTRIBUTE_BASE,
+            information_register::DELTAS,
+        ),
+        ObjectKind::InformationRegisterDimension => (
+            &information_register::DIMENSION_BASE,
+            information_register::DELTAS,
+        ),
+        ObjectKind::AccumulationRegister => {
+            (&accumulation_register::BASE, accumulation_register::DELTAS)
+        }
+        ObjectKind::AccumulationRegisterResource => (
+            &accumulation_register::RESOURCE_BASE,
+            accumulation_register::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterAttribute => (
+            &accumulation_register::ATTRIBUTE_BASE,
+            accumulation_register::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterDimension => (
+            &accumulation_register::DIMENSION_BASE,
+            accumulation_register::DELTAS,
+        ),
+        ObjectKind::AccountingRegister => (&accounting_register::BASE, accounting_register::DELTAS),
+        ObjectKind::AccountingRegisterDimension => (
+            &accounting_register::DIMENSION_BASE,
+            accounting_register::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterResource => (
+            &accounting_register::RESOURCE_BASE,
+            accounting_register::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterAttribute => (
+            &accounting_register::ATTRIBUTE_BASE,
+            accounting_register::DELTAS,
+        ),
+        ObjectKind::CalculationRegister => {
+            (&calculation_register::BASE, calculation_register::DELTAS)
+        }
+        ObjectKind::CalculationRegisterResource => (
+            &calculation_register::RESOURCE_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterAttribute => (
+            &calculation_register::ATTRIBUTE_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterDimension => (
+            &calculation_register::DIMENSION_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::Recalculation => (
+            &calculation_register::RECALCULATION_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::RecalculationDimension => (
+            &calculation_register::RECALCULATION_DIMENSION_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::ExternalDataSource => {
+            (&external_data_source::BASE, external_data_source::DELTAS)
+        }
+        ObjectKind::ExternalDataSourceFunction => (
+            &external_data_source::FUNCTION_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceTable => (
+            &external_data_source::TABLE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceField => (
+            &external_data_source::FIELD_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCube => (
+            &external_data_source::CUBE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeDimension => (
+            &external_data_source::CUBE_DIMENSION_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeResource => (
+            &external_data_source::CUBE_RESOURCE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeDimensionTable => (
+            &external_data_source::DIMENSION_TABLE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::InformationRegisterForm => (
+            &basic_form::INFORMATION_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterForm => (
+            &basic_form::ACCUMULATION_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterForm => (
+            &basic_form::ACCOUNTING_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterForm => (
+            &basic_form::CALCULATION_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceTableForm => (
+            &basic_form::EXTERNAL_DATA_SOURCE_TABLE_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeForm => (
+            &basic_form::EXTERNAL_DATA_SOURCE_CUBE_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceDimensionTableForm => (
+            &basic_form::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::InformationRegisterCommand => (
+            &common_command::INFORMATION_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterCommand => (
+            &common_command::ACCUMULATION_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterCommand => (
+            &common_command::ACCOUNTING_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterCommand => (
+            &common_command::CALCULATION_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceTableCommand => (
+            &common_command::EXTERNAL_DATA_SOURCE_TABLE_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeCommand => (
+            &common_command::EXTERNAL_DATA_SOURCE_CUBE_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceDimensionTableCommand => (
+            &common_command::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
         ObjectKind::TabularSectionAttribute => (
             &basic_feature::TABULAR_SECTION_ATTRIBUTE_BASE,
             basic_feature::EMPTY_DELTAS,

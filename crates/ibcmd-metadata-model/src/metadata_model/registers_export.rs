@@ -1,49 +1,27 @@
-//! The export direction for the register family: a stored row -> the
-//! object's XML DOM, walking the layouts of `registers.rs` backwards, and
-//! what the row contributes to a name index.
-//!
-//! Every kind reads its owner record by slot and writes `<Properties>` in
-//! the order the reference trees use (the same for every file of a kind on
-//! all four corpora); child collections are written in `<ChildObjects>` by
-//! tag, each in stored order.
+//! Export for the remaining journal, sequence and numerator layouts,
+//! plus register projection checks shared with the staged importer.
 
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
-    ACCOUNTING_ATTRIBUTES, ACCOUNTING_COMMANDS, ACCOUNTING_DIMENSIONS, ACCOUNTING_FORMS,
-    ACCOUNTING_RESOURCES, ACCUM_ATTRIBUTES, ACCUM_COMMANDS, ACCUM_DIMENSIONS, ACCUM_FORMS,
-    ACCUM_RESOURCES, CALC_ATTRIBUTES, CALC_COMMANDS, CALC_DIMENSIONS, CALC_FORMS,
-    CALC_RECALCULATIONS, CALC_RESOURCES, CALCULATION_REGISTER_PERIODICITY, EXT_DIMENSION,
-    EXT_DIMENSION_TYPE, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES,
-    JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS, RECALCULATION_DIMENSIONS,
-    SEQUENCE_DIMENSIONS, TEMPLATES,
-};
-use super::{
-    BINARY_DATA_STORAGE_LOCATION_USE, DATA_HISTORY, DATA_LOCK_CONTROL_MODE, EDIT_TYPE,
-    FULL_TEXT_SEARCH, INDEXING, INFORMATION_REGISTER_PERIODICITY, MOVE_BOUNDARY_ON_POSTING,
-    NUMBER_ALLOWED_LENGTH, NUMBER_PERIODICITY, NUMBER_TYPE, REGISTER_TYPE, TYPE_REDUCTION_MODE,
-    WRITE_MODE,
+    DATA_LOCK_CONTROL_MODE, INDEXING, INFORMATION_REGISTER_PERIODICITY, IR_ATTRIBUTES,
+    IR_DIMENSIONS, IR_RESOURCES, JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS,
+    MOVE_BOUNDARY_ON_POSTING, NUMBER_ALLOWED_LENGTH, NUMBER_PERIODICITY, NUMBER_TYPE,
+    SEQUENCE_DIMENSIONS, TEMPLATES, WRITE_MODE,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
-    Header, Owner, attribute_header, attribute_properties, bool_text, code_text, header,
-    header_elements, localized_element, reference_name, standard_attribute_codes,
-    standard_attribute_elements, type_element,
+    Header, Owner, attribute_header, bool_text, code_text, header, header_elements,
+    localized_element, reference_name, standard_attribute_codes, standard_attribute_elements,
+    type_element,
 };
 use crate::metadata_model::export::{
     Build, ExportContext, GeneratedTypeName, ObjectNames, atom, el, item, leaf, list, number, short,
 };
-use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::xml::Element;
 use ibcmd_schema::information_register_policy as ir_policy;
-
-/// Rows up to compatibility 8.3.24 keep the older child wrappers (see
-/// `registers_parts::Generation`).
-fn modern(compat: Compat) -> bool {
-    compat >= Compat(8, 3, 25)
-}
 
 // ---------------------------------------------------------------------------
 // Row access.
@@ -179,10 +157,6 @@ fn owned(
         .collect()
 }
 
-/// A register's `<StandardAttributes>`: `{0}` -> none. An accounting
-/// register's `ExtDimensionN`/`ExtDimensionTypeN` are stored under
-/// `{N-1,<class>}` markers the shared decoder does not name, so every marker
-/// is mapped to a code of its own first.
 fn standard_attributes(
     node: &Brace,
     owner: Owner<'_>,
@@ -199,145 +173,16 @@ fn standard_attributes(
     let items = list(body)?;
     let count = usize::try_from(number(item(items, 1)?)?)
         .map_err(|_| anyhow!("negative register standard attribute count"))?;
-    // A canonical empty accounting set was already handled by the owner,
-    // where the version, chart and flags are known.
-    if count == 0 && owner.kind == ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND {
-        bail!("noncanonical empty accounting standard attribute set");
-    }
     if count.checked_mul(3).and_then(|n| n.checked_add(2)) != Some(items.len()) {
         bail!("register standard attribute count does not match its payload");
     }
-    let mut remapped = items.to_vec();
-    let mut table: Vec<(&'static str, i64)> = codes.to_vec();
-    for index in 0..count {
-        let marker = list(item(items, 2 + 3 * index)?)?;
-        if let [number_node, class] = marker {
-            let position = number(number_node)?;
-            let (names, class_code): (&[&'static str], i64) = match atom(class)? {
-                EXT_DIMENSION => (&["ExtDimension1", "ExtDimension2", "ExtDimension3"], 1000),
-                EXT_DIMENSION_TYPE => (
-                    &[
-                        "ExtDimensionType1",
-                        "ExtDimensionType2",
-                        "ExtDimensionType3",
-                    ],
-                    2000,
-                ),
-                other => bail!("unknown standard attribute class {other}"),
-            };
-            let name = names
-                .get(position as usize)
-                .ok_or_else(|| anyhow!("unsupported ext dimension {position}"))?;
-            let code = class_code + position;
-            table.push((name, code));
-            remapped[2 + 3 * index] = ibcmd_restructure::brace_list![Brace::num(code)];
-        }
-    }
-    let block = Brace::List(remapped);
     Ok(Some(el("StandardAttributes").children(
-        standard_attribute_elements(&block, &table, owner, context)?,
+        standard_attribute_elements(body, codes, owner, context)?,
     )))
 }
 
 // ---------------------------------------------------------------------------
 // Attribute-like children.
-
-/// One wrapper slot and where the XML writes it.
-enum Tail {
-    Flag(&'static str),
-    Code(&'static str, &'static [(&'static str, i64)]),
-    /// The empty vocabulary value means the property is absent in XML.
-    OptionalCode(&'static str, &'static [(&'static str, i64)]),
-    Reference(&'static str),
-    /// A property the older rows do not store: its XML default.
-    Default(&'static str, &'static str),
-}
-
-/// `{<version>,<body>,<slot>...}` -> `<tag uuid=..><Properties>...`: the
-/// body's properties, then the wrapper slots from position 2 on.
-fn field(
-    tag: &str,
-    record: &[Brace],
-    with_fill: bool,
-    tail: &[Tail],
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<Element> {
-    let body = item(record, 1)?;
-    let head = attribute_header(body)?;
-    let mut elements = Vec::with_capacity(tail.len());
-    let mut position = 2;
-    for slot in tail {
-        let element = match slot {
-            Tail::Default(name, value) => {
-                elements.push(leaf(name, *value));
-                continue;
-            }
-            Tail::Flag(name) => flag(name, item(record, position)?)?,
-            Tail::Code(name, table) => code(name, item(record, position)?, table)?,
-            Tail::OptionalCode(name, table) => {
-                let element = code(name, item(record, position)?, table)?;
-                position += 1;
-                if !element.text.is_empty() {
-                    elements.push(element);
-                }
-                continue;
-            }
-            Tail::Reference(name) => reference(name, item(record, position)?, context)?,
-        };
-        elements.push(element);
-        position += 1;
-    }
-    let properties = attribute_properties(body, with_fill, elements, owner, context)?;
-    Ok(el(tag).attr("uuid", head.uuid).child(properties))
-}
-
-/// The same fields in the order the XML writes them, from the wrapper slots
-/// in the order the row stores them.
-fn field_in_order(
-    tag: &str,
-    record: &[Brace],
-    with_fill: bool,
-    stored: &[Tail],
-    xml_order: &[&str],
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<Element> {
-    let body = item(record, 1)?;
-    let head = attribute_header(body)?;
-    let mut by_name: HashMap<&str, Option<Element>> = HashMap::new();
-    let mut position = 2;
-    for slot in stored {
-        let (name, element) = match slot {
-            Tail::Default(name, value) => {
-                by_name.insert(name, Some(leaf(name, *value)));
-                continue;
-            }
-            Tail::Flag(name) => (*name, Some(flag(name, item(record, position)?)?)),
-            Tail::Code(name, table) => (*name, Some(code(name, item(record, position)?, table)?)),
-            Tail::OptionalCode(name, table) => {
-                let element = code(name, item(record, position)?, table)?;
-                (*name, (!element.text.is_empty()).then_some(element))
-            }
-            Tail::Reference(name) => (
-                *name,
-                Some(reference(name, item(record, position)?, context)?),
-            ),
-        };
-        by_name.insert(name, element);
-        position += 1;
-    }
-    let mut elements = Vec::with_capacity(xml_order.len());
-    for name in xml_order {
-        elements.extend(
-            by_name
-                .remove(name)
-                .ok_or_else(|| anyhow!("{tag} wrapper has no <{name}>"))?,
-        );
-    }
-    let properties = attribute_properties(body, with_fill, elements, owner, context)?;
-    Ok(el(tag).attr("uuid", head.uuid).child(properties))
-}
 
 fn children_of(
     row: &Row<'_>,
@@ -448,11 +293,14 @@ fn commands(row: &Row<'_>, class: &str, context: &ExportContext) -> Result<Vec<E
 
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
     match kind {
-        "InformationRegister" => information_register(row, context),
-        "AccumulationRegister" => accumulation_register(row, context),
-        "AccountingRegister" => accounting_register(row, context),
-        "CalculationRegister" => calculation_register(row, context),
-        "Recalculation" => recalculation(row, context),
+        ibcmd_schema::metadata_kind::RECALCULATION_KIND => super::super::ir_codec::export_element(
+            super::super::ir_codec::IrCodec::Db(ibcmd_format_schema::ObjectKind::Recalculation),
+            row,
+            context,
+        ),
+        _ if ibcmd_ir::register_codec::register_spec(kind).is_some() => {
+            super::super::export::decode_object(kind, row, context)
+        }
         "DocumentJournal" => document_journal(row, context),
         "Sequence" => sequence(row, context),
         "DocumentNumerator" => document_numerator(row),
@@ -535,604 +383,6 @@ pub fn matches_native_information_register_projection(
         }
     }
     Ok(projected == *rebuilt)
-}
-
-fn information_register(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let kind = "InformationRegister";
-    let head = wrapped_header(row.slot(15)?)?;
-    let full_name = format!("{kind}.{}", head.name);
-    let owner = Owner {
-        kind,
-        full_name: &full_name,
-    };
-    let modern = modern(context.compat);
-    let internal = internal_info(
-        |category| format!("{kind}{category}.{}", head.name),
-        row.owner,
-        &[
-            ("Record", 1),
-            ("Manager", 3),
-            ("Selection", 5),
-            ("List", 7),
-            ("RecordSet", 9),
-            ("RecordKey", 11),
-            ("RecordManager", 13),
-        ],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let mut properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(flag("UseStandardCommands", row.slot(21)?)?)
-        .child(code("EditType", row.slot(20)?, EDIT_TYPE)?)
-        .child(reference("DefaultRecordForm", row.slot(16)?, context)?)
-        .child(reference("DefaultListForm", row.slot(17)?, context)?)
-        .child(reference("AuxiliaryRecordForm", row.slot(27)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(28)?, context)?);
-    if let Some(block) = standard_attributes(row.slot(26)?, owner, context)? {
-        properties.children.push(block);
-    }
-    let periodicity = code(
-        "InformationRegisterPeriodicity",
-        row.slot(ir_policy::PERIODICITY_SLOT)?,
-        INFORMATION_REGISTER_PERIODICITY,
-    )?;
-    let write_mode = code(
-        "WriteMode",
-        row.slot(ir_policy::WRITE_MODE_SLOT)?,
-        WRITE_MODE,
-    )?;
-    let effective_filter = effective_main_filter_on_period(row.owner)?;
-    let properties = properties
-        .child(periodicity)
-        .child(write_mode)
-        .child(leaf("MainFilterOnPeriod", effective_filter.to_string()))
-        .child(flag("IncludeHelpInContents", row.slot(22)?)?)
-        .child(code(
-            "DataLockControlMode",
-            row.slot(24)?,
-            DATA_LOCK_CONTROL_MODE,
-        )?)
-        .child(code("FullTextSearch", row.slot(25)?, FULL_TEXT_SEARCH)?)
-        .child(flag("EnableTotalsSliceFirst", row.slot(35)?)?)
-        .child(flag("EnableTotalsSliceLast", row.slot(34)?)?)
-        .child(localized_element("RecordPresentation", row.slot(29)?)?)
-        .child(localized_element(
-            "ExtendedRecordPresentation",
-            row.slot(30)?,
-        )?)
-        .child(localized_element("ListPresentation", row.slot(31)?)?)
-        .child(localized_element(
-            "ExtendedListPresentation",
-            row.slot(32)?,
-        )?)
-        .child(localized_element("Explanation", row.slot(33)?)?)
-        .child(code("DataHistory", row.slot(36)?, DATA_HISTORY)?)
-        .child(flag(
-            "UpdateDataHistoryImmediatelyAfterWrite",
-            row.slot(37)?,
-        )?)
-        .child(flag(
-            "ExecuteAfterWriteDataHistoryVersionProcessing",
-            row.slot(38)?,
-        )?);
-    let mut plain_tail = vec![
-        Tail::Code("Indexing", INDEXING),
-        Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-        Tail::Code("DataHistory", DATA_HISTORY),
-    ];
-    if modern {
-        plain_tail.push(Tail::OptionalCode(
-            "BinaryDataStorageLocationUse",
-            BINARY_DATA_STORAGE_LOCATION_USE,
-        ));
-    }
-    let mut children = Vec::new();
-    children.extend(children_of(&row, IR_RESOURCES, |record| {
-        field("Resource", record, true, &plain_tail, owner, context)
-    })?);
-    children.extend(children_of(&row, IR_ATTRIBUTES, |record| {
-        field("Attribute", record, true, &plain_tail, owner, context)
-    })?);
-    let reduction = if modern {
-        Tail::Code("TypeReductionMode", TYPE_REDUCTION_MODE)
-    } else {
-        Tail::Default("TypeReductionMode", "TransformValues")
-    };
-    let dimension_slots = [
-        Tail::Flag("Master"),
-        Tail::Flag("DenyIncompleteValues"),
-        Tail::Code("Indexing", INDEXING),
-        Tail::Flag("MainFilter"),
-        Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-        Tail::Code("DataHistory", DATA_HISTORY),
-        reduction,
-    ];
-    children.extend(children_of(&row, IR_DIMENSIONS, |record| {
-        field_in_order(
-            "Dimension",
-            record,
-            true,
-            &dimension_slots,
-            &[
-                "Master",
-                "MainFilter",
-                "DenyIncompleteValues",
-                "Indexing",
-                "FullTextSearch",
-                "DataHistory",
-                "TypeReductionMode",
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(owned(&row, IR_FORMS, "Form", owner, context)?);
-    children.extend(owned(&row, TEMPLATES, "Template", owner, context)?);
-    children.extend(commands(&row, IR_COMMANDS, context)?);
-    Ok(object(kind, &head.uuid, internal, properties, children))
-}
-
-fn accumulation_register(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let kind = "AccumulationRegister";
-    let head = wrapped_header(row.slot(13)?)?;
-    let full_name = format!("{kind}.{}", head.name);
-    let owner = Owner {
-        kind,
-        full_name: &full_name,
-    };
-    let internal = internal_info(
-        |category| format!("{kind}{category}.{}", head.name),
-        row.owner,
-        &[
-            ("Record", 1),
-            ("Manager", 3),
-            ("Selection", 5),
-            ("List", 7),
-            ("RecordSet", 9),
-            ("RecordKey", 11),
-        ],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let mut properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(flag("UseStandardCommands", row.slot(16)?)?)
-        .child(reference("DefaultListForm", row.slot(14)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(22)?, context)?)
-        .child(code("RegisterType", row.slot(15)?, REGISTER_TYPE)?)
-        .child(flag("IncludeHelpInContents", row.slot(17)?)?);
-    if let Some(block) = standard_attributes(row.slot(21)?, owner, context)? {
-        properties.children.push(block);
-    }
-    let properties = properties
-        .child(code(
-            "DataLockControlMode",
-            row.slot(18)?,
-            DATA_LOCK_CONTROL_MODE,
-        )?)
-        .child(code("FullTextSearch", row.slot(19)?, FULL_TEXT_SEARCH)?)
-        .child(flag("EnableTotalsSplitting", row.slot(20)?)?)
-        .child(localized_element("ListPresentation", row.slot(23)?)?)
-        .child(localized_element(
-            "ExtendedListPresentation",
-            row.slot(24)?,
-        )?)
-        .child(localized_element("Explanation", row.slot(25)?)?);
-    let mut children = Vec::new();
-    children.extend(children_of(&row, ACCUM_RESOURCES, |record| {
-        field(
-            "Resource",
-            record,
-            false,
-            &[Tail::Code("FullTextSearch", FULL_TEXT_SEARCH)],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(children_of(&row, ACCUM_ATTRIBUTES, |record| {
-        field(
-            "Attribute",
-            record,
-            false,
-            &[
-                Tail::Code("Indexing", INDEXING),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(children_of(&row, ACCUM_DIMENSIONS, |record| {
-        field(
-            "Dimension",
-            record,
-            false,
-            &[
-                Tail::Flag("DenyIncompleteValues"),
-                Tail::Code("Indexing", INDEXING),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-                Tail::Flag("UseInTotals"),
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(owned(&row, ACCUM_FORMS, "Form", owner, context)?);
-    children.extend(owned(&row, TEMPLATES, "Template", owner, context)?);
-    children.extend(commands(&row, ACCUM_COMMANDS, context)?);
-    Ok(object(kind, &head.uuid, internal, properties, children))
-}
-
-fn default_accounting_attributes(owner: &str) -> Element {
-    let attribute = |name: &str, checking: &str, dimension: Option<usize>| {
-        let mut link = el("xr:LinkByType");
-        if let Some(index) = dimension {
-            link = link
-                .child(leaf(
-                    "xr:DataPath",
-                    format!("{owner}.StandardAttribute.Account"),
-                ))
-                .child(leaf("xr:LinkItem", index.to_string()));
-        }
-        el("xr:StandardAttribute")
-            .attr("name", name.to_owned())
-            .child(link)
-            .child(leaf("xr:FillChecking", checking))
-            .child(leaf("xr:MultiLine", "false"))
-            .child(leaf("xr:FillFromFillingValue", "false"))
-            .child(leaf("xr:CreateOnInput", "Auto"))
-            .child(leaf("xr:TypeReductionMode", "TransformValues"))
-            .child(el("xr:MaxValue").attr("xsi:nil", "true"))
-            .child(el("xr:ToolTip"))
-            .child(leaf("xr:ExtendedEdit", "false"))
-            .child(el("xr:Format"))
-            .child(el("xr:ChoiceForm"))
-            .child(leaf("xr:QuickChoice", "Auto"))
-            .child(leaf("xr:ChoiceHistoryOnInput", "Auto"))
-            .child(el("xr:EditFormat"))
-            .child(leaf("xr:PasswordMode", "false"))
-            .child(leaf("xr:DataHistory", "Use"))
-            .child(leaf("xr:MarkNegatives", "false"))
-            .child(el("xr:MinValue").attr("xsi:nil", "true"))
-            .child(el("xr:Synonym"))
-            .child(el("xr:Comment"))
-            .child(leaf("xr:FullTextSearch", "Use"))
-            .child(el("xr:ChoiceParameterLinks"))
-            .child(el("xr:FillValue").attr("xsi:nil", "true"))
-            .child(el("xr:Mask"))
-            .child(el("xr:ChoiceParameters"))
-    };
-    let mut result = el("StandardAttributes");
-    for name in ["Account", "Active", "LineNumber", "Recorder"] {
-        result.children.push(attribute(name, "DontCheck", None));
-    }
-    result.children.push(attribute("Period", "ShowError", None));
-    for index in 1..=3 {
-        result.children.push(attribute(
-            &format!("ExtDimension{index}"),
-            "DontCheck",
-            Some(index),
-        ));
-        result.children.push(attribute(
-            &format!("ExtDimensionType{index}"),
-            "DontCheck",
-            None,
-        ));
-    }
-    result
-}
-
-fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let kind = "AccountingRegister";
-    // A register with a period adjustment stores version 22 and a second
-    // `22` before the generated types.
-    let shift = match atom(row.slot(0)?)? {
-        "21" => 0,
-        "22" => 1,
-        other => bail!("unknown accounting register record version {other}"),
-    };
-    let at = |index: usize| row.slot(index + shift);
-    let head = wrapped_header(at(15)?)?;
-    let full_name = format!("{kind}.{}", head.name);
-    let owner = Owner {
-        kind,
-        full_name: &full_name,
-    };
-    let internal = internal_info(
-        |category| format!("{kind}{category}.{}", head.name),
-        row.owner,
-        &[
-            ("Record", 1 + shift),
-            ("ExtDimensions", 3 + shift),
-            ("RecordSet", 5 + shift),
-            ("RecordKey", 7 + shift),
-            ("Selection", 9 + shift),
-            ("List", 11 + shift),
-            ("Manager", 13 + shift),
-        ],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let chart = at(18)?;
-    let correspondence = at(20)?;
-    let adjustment = at(29)?;
-    let mut properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(flag("UseStandardCommands", at(16)?)?)
-        .child(flag("IncludeHelpInContents", at(17)?)?)
-        .child(reference("ChartOfAccounts", chart, context)?)
-        .child(flag("Correspondence", correspondence)?)
-        .child(leaf("PeriodAdjustmentLength", atom(adjustment)?))
-        .child(reference("DefaultListForm", at(19)?, context)?)
-        .child(reference("AuxiliaryListForm", at(25)?, context)?);
-    // A present, empty set supplies the eleven measured defaults only
-    // on a plain v21 register. A linked chart, correspondence and period
-    // adjustment can each change the set. An absent envelope stays absent.
-    let attributes = at(24)?;
-    if let [present, body] = list(attributes)?
-        && present == &Brace::num(1)
-        && let [tag, count] = list(body)?
-        && ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::empty_standard_attribute_set(
-            tag.as_atom(), count.as_atom()
-        )
-    {
-        if shift != 0 || chart != &Brace::nil_uuid() || correspondence != &Brace::num(0)
-            || adjustment != &Brace::num(0)
-        {
-            bail!("unknown empty standard attribute set for this accounting register");
-        }
-        properties.children.push(default_accounting_attributes(owner.full_name));
-    } else if let Some(block) = standard_attributes(attributes, owner, context)? {
-        properties.children.push(block);
-    }
-    let properties = properties
-        .child(code(
-            "DataLockControlMode",
-            at(21)?,
-            DATA_LOCK_CONTROL_MODE,
-        )?)
-        .child(flag("EnableTotalsSplitting", at(23)?)?)
-        .child(code("FullTextSearch", at(22)?, FULL_TEXT_SEARCH)?)
-        .child(localized_element("ListPresentation", at(26)?)?)
-        .child(localized_element("ExtendedListPresentation", at(27)?)?)
-        .child(localized_element("Explanation", at(28)?)?);
-    let mut children = Vec::new();
-    children.extend(children_of(&row, ACCOUNTING_DIMENSIONS, |record| {
-        field_in_order(
-            "Dimension",
-            record,
-            false,
-            &[
-                Tail::Flag("Balance"),
-                Tail::Reference("AccountingFlag"),
-                Tail::Code("Indexing", INDEXING),
-                Tail::Flag("DenyIncompleteValues"),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-            ],
-            &[
-                "Balance",
-                "AccountingFlag",
-                "DenyIncompleteValues",
-                "Indexing",
-                "FullTextSearch",
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(children_of(&row, ACCOUNTING_RESOURCES, |record| {
-        field(
-            "Resource",
-            record,
-            false,
-            &[
-                Tail::Flag("Balance"),
-                Tail::Reference("AccountingFlag"),
-                Tail::Reference("ExtDimensionAccountingFlag"),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(children_of(&row, ACCOUNTING_ATTRIBUTES, |record| {
-        field(
-            "Attribute",
-            record,
-            false,
-            &[
-                Tail::Code("Indexing", INDEXING),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(owned(&row, ACCOUNTING_FORMS, "Form", owner, context)?);
-    children.extend(owned(&row, TEMPLATES, "Template", owner, context)?);
-    children.extend(commands(&row, ACCOUNTING_COMMANDS, context)?);
-    Ok(object(kind, &head.uuid, internal, properties, children))
-}
-
-fn calculation_register(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let kind = "CalculationRegister";
-    let head = wrapped_header(row.slot(15)?)?;
-    let full_name = format!("{kind}.{}", head.name);
-    let owner = Owner {
-        kind,
-        full_name: &full_name,
-    };
-    let internal = internal_info(
-        |category| match category {
-            "Recalcs" => format!("RecalculationsManager.{}", head.name),
-            _ => format!("{kind}{category}.{}", head.name),
-        },
-        row.owner,
-        &[
-            ("Record", 1),
-            ("Manager", 3),
-            ("Selection", 5),
-            ("List", 7),
-            ("RecordSet", 9),
-            ("RecordKey", 11),
-            ("Recalcs", 13),
-        ],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let mut properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(flag("UseStandardCommands", row.slot(24)?)?)
-        .child(reference("DefaultListForm", row.slot(23)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(29)?, context)?)
-        .child(code(
-            "Periodicity",
-            row.slot(16)?,
-            CALCULATION_REGISTER_PERIODICITY,
-        )?)
-        .child(flag("ActionPeriod", row.slot(17)?)?)
-        .child(flag("BasePeriod", row.slot(18)?)?)
-        .child(reference("Schedule", row.slot(19)?, context)?)
-        .child(reference("ScheduleValue", row.slot(20)?, context)?)
-        .child(reference("ScheduleDate", row.slot(21)?, context)?)
-        .child(reference(
-            "ChartOfCalculationTypes",
-            row.slot(22)?,
-            context,
-        )?)
-        .child(flag("IncludeHelpInContents", row.slot(25)?)?);
-    if let Some(block) = standard_attributes(row.slot(28)?, owner, context)? {
-        properties.children.push(block);
-    }
-    let properties = properties
-        .child(code(
-            "DataLockControlMode",
-            row.slot(26)?,
-            DATA_LOCK_CONTROL_MODE,
-        )?)
-        .child(code("FullTextSearch", row.slot(27)?, FULL_TEXT_SEARCH)?)
-        .child(localized_element("ListPresentation", row.slot(30)?)?)
-        .child(localized_element(
-            "ExtendedListPresentation",
-            row.slot(31)?,
-        )?)
-        .child(localized_element("Explanation", row.slot(32)?)?);
-    let mut children = Vec::new();
-    children.extend(children_of(&row, CALC_RESOURCES, |record| {
-        field(
-            "Resource",
-            record,
-            false,
-            &[Tail::Code("FullTextSearch", FULL_TEXT_SEARCH)],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(children_of(&row, CALC_ATTRIBUTES, |record| {
-        field(
-            "Attribute",
-            record,
-            false,
-            &[
-                Tail::Reference("ScheduleLink"),
-                Tail::Code("Indexing", INDEXING),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(children_of(&row, CALC_DIMENSIONS, |record| {
-        field(
-            "Dimension",
-            record,
-            false,
-            &[
-                Tail::Flag("DenyIncompleteValues"),
-                Tail::Flag("BaseDimension"),
-                Tail::Reference("ScheduleLink"),
-                Tail::Code("Indexing", INDEXING),
-                Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
-            ],
-            owner,
-            context,
-        )
-    })?);
-    children.extend(owned(
-        &row,
-        CALC_RECALCULATIONS,
-        "Recalculation",
-        owner,
-        context,
-    )?);
-    children.extend(owned(&row, CALC_FORMS, "Form", owner, context)?);
-    children.extend(owned(&row, TEMPLATES, "Template", owner, context)?);
-    children.extend(commands(&row, CALC_COMMANDS, context)?);
-    Ok(object(kind, &head.uuid, internal, properties, children))
-}
-
-fn recalculation(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let head = wrapped_header(row.slot(7)?)?;
-    // `RecalculationRecord.<register>.<recalculation>`: the register's name
-    // comes from the full name the index gives the recalculation.
-    let full_name = context
-        .names
-        .name(&head.uuid)
-        .ok_or_else(|| anyhow!("no name for recalculation {}", head.uuid))?
-        .to_string();
-    let register = full_name
-        .strip_prefix("CalculationRegister.")
-        .and_then(|rest| rest.split_once(".Recalculation."))
-        .map(|(register, _)| register.to_string())
-        .ok_or_else(|| anyhow!("{full_name} is not a recalculation"))?;
-    let internal = internal_info(
-        |category| format!("Recalculation{category}.{register}.{}", head.name),
-        row.owner,
-        &[("Record", 1), ("Manager", 3), ("RecordSet", 5)],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(code(
-            "DataLockControlMode",
-            row.slot(8)?,
-            DATA_LOCK_CONTROL_MODE,
-        )?);
-    let children = children_of(&row, RECALCULATION_DIMENSIONS, |record| {
-        let head = header(item(record, 1)?)?;
-        let [name, synonym, comment] = header_elements(&head)?;
-        Ok(el("Dimension").attr("uuid", head.uuid.clone()).child(
-            el("Properties")
-                .child(name)
-                .child(synonym)
-                .child(comment)
-                .child(reference("RegisterDimension", item(record, 2)?, context)?)
-                .child(references(
-                    "LeadingRegisterData",
-                    item(record, 3)?,
-                    context,
-                )?),
-        ))
-    })?;
-    Ok(object(
-        "Recalculation",
-        &head.uuid,
-        internal,
-        properties,
-        children,
-    ))
 }
 
 fn document_journal(row: &Brace, context: &ExportContext) -> Result<Element> {
@@ -1272,31 +522,18 @@ pub(crate) fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
         .strip_prefix("CalculationRegister.")
         .filter(|name| !name.contains('.'))
         .ok_or_else(|| anyhow!("a recalculation's owner is a calculation register, not {owner}"))?;
-    let parsed = Row::new(row)?;
-    let head = wrapped_header(parsed.slot(7)?)?;
-    let full_name = format!("{owner}.Recalculation.{}", head.name);
-    let mut out = ObjectNames {
-        type_definition: None,
-        uuid: head.uuid.clone(),
-        full_name: full_name.clone(),
-        children: Vec::new(),
-        types: Vec::new(),
-        string_types: Vec::new(),
-    };
-    for (category, position) in [("Record", 1), ("Manager", 3), ("RecordSet", 5)] {
-        out.types.push(GeneratedTypeName {
-            name: format!("Recalculation{category}.{register}.{}", head.name),
-            category: category.to_string(),
-            type_id: atom(parsed.slot(position)?)?.to_string(),
-            value_id: atom(parsed.slot(position + 1)?)?.to_string(),
-        });
+    let mut out = super::super::ir_codec::names(
+        super::super::ir_codec::IrCodec::Db(ibcmd_format_schema::ObjectKind::Recalculation),
+        row,
+    )?;
+    out.full_name = format!("{owner}.{}", out.full_name);
+    for (name, _) in &mut out.children {
+        *name = format!("{owner}.{name}");
     }
-    for record in parsed.records(RECALCULATION_DIMENSIONS)? {
-        let dimension = header(item(record, 1)?)?;
-        out.children.push((
-            format!("{full_name}.Dimension.{}", dimension.name),
-            dimension.uuid,
-        ));
+    for typ in &mut out.types {
+        if let Some((prefix, tail)) = typ.name.split_once('.') {
+            typ.name = format!("{prefix}.{register}.{tail}");
+        }
     }
     Ok(out)
 }
@@ -1322,84 +559,9 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         bail!("a recalculation's names start with its register's, which its row does not hold");
     }
     let parsed = Row::new(row)?;
-    let shift = match kind {
-        "AccountingRegister" if atom(parsed.slot(0)?)? == "22" => 1,
-        _ => 0,
-    };
     #[allow(clippy::type_complexity)]
     let (header_slot, generated, children): (usize, &[(&str, usize)], &[(&str, &str)]) = match kind
     {
-        "InformationRegister" => (
-            15,
-            &[
-                ("Record", 1),
-                ("Manager", 3),
-                ("Selection", 5),
-                ("List", 7),
-                ("RecordSet", 9),
-                ("RecordKey", 11),
-                ("RecordManager", 13),
-            ],
-            &[
-                (IR_RESOURCES, "Resource"),
-                (IR_ATTRIBUTES, "Attribute"),
-                (IR_DIMENSIONS, "Dimension"),
-                (IR_COMMANDS, "Command"),
-            ],
-        ),
-        "AccumulationRegister" => (
-            13,
-            &[
-                ("Record", 1),
-                ("Manager", 3),
-                ("Selection", 5),
-                ("List", 7),
-                ("RecordSet", 9),
-                ("RecordKey", 11),
-            ],
-            &[
-                (ACCUM_RESOURCES, "Resource"),
-                (ACCUM_ATTRIBUTES, "Attribute"),
-                (ACCUM_DIMENSIONS, "Dimension"),
-                (ACCUM_COMMANDS, "Command"),
-            ],
-        ),
-        "AccountingRegister" => (
-            15,
-            &[
-                ("Record", 1),
-                ("ExtDimensions", 3),
-                ("RecordSet", 5),
-                ("RecordKey", 7),
-                ("Selection", 9),
-                ("List", 11),
-                ("Manager", 13),
-            ],
-            &[
-                (ACCOUNTING_DIMENSIONS, "Dimension"),
-                (ACCOUNTING_RESOURCES, "Resource"),
-                (ACCOUNTING_ATTRIBUTES, "Attribute"),
-                (ACCOUNTING_COMMANDS, "Command"),
-            ],
-        ),
-        "CalculationRegister" => (
-            15,
-            &[
-                ("Record", 1),
-                ("Manager", 3),
-                ("Selection", 5),
-                ("List", 7),
-                ("RecordSet", 9),
-                ("RecordKey", 11),
-                ("Recalcs", 13),
-            ],
-            &[
-                (CALC_RESOURCES, "Resource"),
-                (CALC_ATTRIBUTES, "Attribute"),
-                (CALC_DIMENSIONS, "Dimension"),
-                (CALC_COMMANDS, "Command"),
-            ],
-        ),
         "DocumentJournal" => (
             3,
             &[("Selection", 10), ("List", 1), ("Manager", 8)],
@@ -1412,7 +574,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         ),
         other => bail!("{other} is not a register kind"),
     };
-    let head = wrapped_header(parsed.slot(header_slot + shift)?)?;
+    let head = wrapped_header(parsed.slot(header_slot)?)?;
     let full_name = format!("{kind}.{}", head.name);
     let mut out = ObjectNames {
         type_definition: None,
@@ -1423,14 +585,9 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         string_types: Vec::new(),
     };
     for (category, position) in generated {
-        let position = position + shift;
+        let position = *position;
         out.types.push(GeneratedTypeName {
-            name: match (kind, *category) {
-                ("CalculationRegister", "Recalcs") => {
-                    format!("RecalculationsManager.{}", head.name)
-                }
-                _ => format!("{kind}{category}.{}", head.name),
-            },
+            name: format!("{kind}{category}.{}", head.name),
             category: category.to_string(),
             type_id: atom(parsed.slot(position)?)?.to_string(),
             value_id: atom(parsed.slot(position + 1)?)?.to_string(),

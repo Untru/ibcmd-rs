@@ -32,6 +32,7 @@ use ibcmd_format_schema::basic_tabular_section::{
 use ibcmd_format_schema::common_command::{
     self, COMMON_COMMAND_CLASS, F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
 };
+use ibcmd_format_schema::external_data_source as eds;
 use ibcmd_format_schema::md_object::{
     F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdHeaderRevision,
 };
@@ -100,7 +101,7 @@ pub fn db_wire_spec(kind: ObjectKind) -> Option<&'static DbObjectWireSpec> {
     match kind {
         ObjectKind::Catalog => Some(&CATALOG_WIRE_SPEC),
         ObjectKind::Document => Some(&DOCUMENT_WIRE_SPEC),
-        _ => None,
+        _ => crate::register_codec::db_wire_spec(kind),
     }
 }
 
@@ -292,7 +293,32 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
                     object.children.push(ts);
                 }
             }
-            DbCollectionKind::Forms(_) | DbCollectionKind::Templates => {}
+            DbCollectionKind::SimpleInline(kind) => {
+                let schema = ResolvedSchema::resolve_cached(kind, ProfileId::V8_3_27);
+                for member in members {
+                    let payload = item(as_list(member, "inline child")?, 0, "inline record")?;
+                    let header_slot = schema
+                        .revision
+                        .slots
+                        .iter()
+                        .position(|slot| {
+                            matches!(slot, SlotAccounting::Header | SlotAccounting::WrappedHeader)
+                        })
+                        .ok_or_else(|| anyhow!("missing inline header"))?;
+                    let head = MdObjectHeader::decode(item(
+                        as_list(payload, "inline record")?,
+                        header_slot,
+                        "inline identity",
+                    )?)?;
+                    let mut child = IrObject::new(kind, &head.uuid);
+                    child.set(F_NAME, IrValue::Str(head.name.clone()));
+                    child.header = Some(head);
+                    object.children.push(child);
+                }
+            }
+            DbCollectionKind::Forms(_)
+            | DbCollectionKind::OwnedRefs { .. }
+            | DbCollectionKind::Templates => {}
         }
     }
 
@@ -333,7 +359,10 @@ pub fn decode_db_object_row(
         .position(|slot| matches!(slot, SlotAccounting::Header | SlotAccounting::WrappedHeader))
         .ok_or_else(|| anyhow!("{kind_name}: revision missing Header slot"))?;
     let header = MdObjectHeader::decode(&owner_items[header_slot])?;
-    let full_name = format!("{kind_name}.{}", header.name);
+    let full_name = resolver
+        .name_of(&header.uuid)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{kind_name}.{}", header.name));
     let owner_ctx = OwnerContext {
         kind: kind_name,
         full_name: &full_name,
@@ -381,6 +410,36 @@ pub fn decode_db_object_row(
                 let field_spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                if spec.kind == ObjectKind::AccountingRegister
+                    && *field_id == ibcmd_format_schema::basic_db_object::F_STANDARD_ATTRIBUTES
+                    && owner_items[index]
+                        == brace_list![Brace::num(1), brace_list![Brace::num(1), Brace::num(0)]]
+                {
+                    use ibcmd_format_schema::accounting_register::{
+                        F_CHART_OF_ACCOUNTS, F_CORRESPONDENCE, F_PERIOD_ADJUSTMENT_LENGTH,
+                    };
+                    let slot = |id| {
+                        revision
+                            .slots
+                            .iter()
+                            .position(|s| matches!(s,SlotAccounting::Field(value) if *value==id))
+                            .and_then(|i| owner_items.get(i))
+                    };
+                    if owner_tag != "21"
+                        || slot(F_CHART_OF_ACCOUNTS) != Some(&Brace::nil_uuid())
+                        || slot(F_CORRESPONDENCE) != Some(&Brace::num(0))
+                        || slot(F_PERIOD_ADJUSTMENT_LENGTH) != Some(&Brace::num(0))
+                    {
+                        bail!("unknown empty standard attribute set for this accounting register")
+                    }
+                    object.set(
+                        *field_id,
+                        IrValue::StandardAttributes(
+                            crate::register_codec::default_accounting_attributes(&full_name),
+                        ),
+                    );
+                    continue;
+                }
                 let val = decode_db_field_value(
                     &owner_items[index],
                     field_spec,
@@ -410,6 +469,27 @@ pub fn decode_db_object_row(
         fill_historical_db_defaults(&mut object, schema)?;
     }
 
+    if spec.kind == ObjectKind::InformationRegister {
+        use ibcmd_format_schema::information_register::{
+            F_MAIN_FILTER_ON_PERIOD, F_PERIODICITY, F_WRITE_MODE,
+        };
+        let filter = ibcmd_schema::information_register_policy::main_filter_on_period(
+            object
+                .get(F_MAIN_FILTER_ON_PERIOD)
+                .and_then(IrValue::as_bool)
+                .ok_or_else(|| anyhow!("missing period filter"))?,
+            object
+                .get(F_PERIODICITY)
+                .and_then(IrValue::as_str)
+                .unwrap_or_default(),
+            object
+                .get(F_WRITE_MODE)
+                .and_then(IrValue::as_str)
+                .unwrap_or_default(),
+        )
+        .ok_or_else(|| anyhow!("unsupported information-register filter policy"))?;
+        object.set(F_MAIN_FILTER_ON_PERIOD, IrValue::Bool(filter));
+    }
     // Decode collections `{<class_uuid>, <count>, <items>...}`.
     let declared_collections = usize::try_from(as_i64(item(root, 2, kind_name)?, kind_name)?)
         .map_err(|_| anyhow!("{kind_name}: negative collection count"))?;
@@ -475,13 +555,33 @@ pub fn decode_db_object_row(
                         )?);
                     }
                 }
-                DbCollectionKind::Forms(form_kind) => {
+                DbCollectionKind::SimpleInline(kind) => {
+                    let schema = ResolvedSchema::resolve_cached(kind, profile);
+                    for member in members {
+                        let [payload, trailer] = as_list(member, "inline child")? else {
+                            bail!("invalid inline child")
+                        };
+                        if trailer != &Brace::num(0) {
+                            bail!("invalid inline trailer")
+                        }
+                        object.children.push(decode_tuple_with_revision(
+                            payload,
+                            schema,
+                            &schema.revision,
+                            resolver,
+                        )?);
+                    }
+                }
+                DbCollectionKind::Forms(form_kind)
+                | DbCollectionKind::OwnedRefs {
+                    kind: form_kind, ..
+                } => {
                     for stored_item in members {
-                        let uuid = as_atom(stored_item, "Form uuid")?.to_ascii_lowercase();
-                        let short_name = owned_short_name("Form", &uuid, &full_name, resolver)?;
+                        let uuid = as_atom(stored_item, xml_tag)?.to_ascii_lowercase();
+                        let short_name = owned_short_name(xml_tag, &uuid, &full_name, resolver)?;
                         object.owned_refs.push(OwnedChildRefIr {
                             kind: form_kind,
-                            xml_tag: "Form".to_owned(),
+                            xml_tag: xml_tag.to_owned(),
                             short_name,
                             uuid,
                         });
@@ -513,18 +613,49 @@ pub fn encode_db_object_row(
     compat: DbWriteCompat,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
+    encode_db_object_row_with_builtins(object, spec, profile, compat, resolver, &[])
+}
+
+/// The cube dimension's implicit fields have physical identities that Designer
+/// XML does not contain. Only their declared non-XML slots accept held values.
+pub fn encode_db_object_row_with_builtins(
+    object: &IrObject,
+    spec: &DbObjectWireSpec,
+    profile: ProfileId,
+    compat: DbWriteCompat,
+    resolver: &dyn RefResolver,
+    builtins: &[(usize, Brace)],
+) -> Result<Brace> {
     let kind_name = spec.kind.xml_name();
     let schema = ResolvedSchema::resolve_cached(spec.kind, profile);
     let adopted = object.is_adopted();
-    let full_name = format!("{kind_name}.{}", object.name());
-    let target_tag = if compat.is_modern() {
+    let full_name = resolver
+        .name_of(&object.uuid)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{kind_name}.{}", object.name()));
+    let target_tag = if object.kind == ObjectKind::AccountingRegister
+        && object
+            .get(ibcmd_format_schema::accounting_register::F_PERIOD_ADJUSTMENT_LENGTH)
+            .and_then(IrValue::as_int)
+            .is_some_and(|v| v > 0)
+    {
+        "22"
+    } else if compat.is_modern() {
         spec.modern_owner_tag
     } else {
         spec.legacy_owner_tag
     };
 
-    let mut owner_items = Vec::with_capacity(schema.revision.arity);
-    for (index, accounting) in schema.revision.slots.iter().enumerate() {
+    let revision = if object.kind == ObjectKind::AccountingRegister {
+        spec.owner_revisions
+            .iter()
+            .find(|rev| rev.revision_tag == target_tag)
+            .ok_or_else(|| anyhow!("unknown {kind_name} revision {target_tag}"))?
+    } else {
+        &schema.revision
+    };
+    let mut owner_items = Vec::with_capacity(revision.arity);
+    for (index, accounting) in revision.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::RevisionTag => {
                 owner_items.push(Brace::atom(target_tag));
@@ -565,7 +696,18 @@ pub fn encode_db_object_row(
                 owner_items.push(val);
             }
             SlotAccounting::ConstDefault(raw) => {
-                owner_items.push(Brace::atom(*raw));
+                owner_items.push(crate::brace_codec::parse_const_default(raw)?);
+            }
+            SlotAccounting::IgnoredWithoutOutput
+                if object.kind == ObjectKind::ExternalDataSourceCubeDimensionTable =>
+            {
+                let (_, value) = builtins
+                    .iter()
+                    .find(|(slot, _)| *slot == index)
+                    .ok_or_else(|| {
+                        anyhow!("{kind_name} requires retained built-in field at slot {index}")
+                    })?;
+                owner_items.push(value.clone());
             }
             SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::DeferredUnmodeled
@@ -600,7 +742,24 @@ pub fn encode_db_object_row(
                 .filter(|c| c.kind == cmd_kind)
                 .map(|c| encode_owned_command_item(c, owner_wrapper, profile, resolver))
                 .collect::<Result<Vec<_>>>()?,
-            DbCollectionKind::Forms(_) => encode_owned_refs(object, "Form", &full_name, resolver)?,
+            DbCollectionKind::SimpleInline(kind) => object
+                .children
+                .iter()
+                .filter(|child| child.kind == kind)
+                .map(|child| {
+                    Ok(brace_list![
+                        encode_tuple(
+                            child,
+                            ResolvedSchema::resolve_cached(kind, profile),
+                            resolver
+                        )?,
+                        Brace::num(0)
+                    ])
+                })
+                .collect::<Result<Vec<_>>>()?,
+            DbCollectionKind::Forms(_) | DbCollectionKind::OwnedRefs { .. } => {
+                encode_owned_refs(object, coll_spec.xml_tag, &full_name, resolver)?
+            }
             DbCollectionKind::Templates => {
                 encode_owned_refs(object, "Template", &full_name, resolver)?
             }
@@ -626,7 +785,16 @@ fn fill_historical_db_defaults(object: &mut IrObject, schema: &ResolvedSchema) -
                 let spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
-                let val = if *field_id == F_DATA_LOCK_FIELDS {
+                let val = if *field_id == F_DATA_HISTORY
+                    && object.kind == ObjectKind::InformationRegister
+                {
+                    IrValue::Enum(Some("DontUse".to_owned()))
+                } else if *field_id
+                    == ibcmd_format_schema::basic_db_object::F_DATA_LOCK_CONTROL_MODE
+                    && object.kind == ObjectKind::Recalculation
+                {
+                    IrValue::Enum(Some("Automatic".to_owned()))
+                } else if *field_id == F_DATA_LOCK_FIELDS {
                     IrValue::FieldRefList(Vec::new())
                 } else if let Some(default_xml) = spec.xml.default_xml {
                     IrValue::parse_text(spec.value_kind, Some(default_xml))?
@@ -674,6 +842,23 @@ fn decode_field_group(
     kind_name: &str,
 ) -> Result<()> {
     let items = as_list(node, kind_name)?;
+    if group == eds::TABLE_SEARCH_MODES_GROUP {
+        let [search, marker, choice] = items else {
+            bail!("invalid table search modes")
+        };
+        if marker != &Brace::num(2) {
+            bail!("invalid table search mode marker")
+        }
+        object.set(
+            F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING,
+            IrValue::Enum(decode_enum_wire(search, &SEARCH_STRING_MODE_VALUES)?),
+        );
+        object.set(
+            F_CHOICE_DATA_GET_MODE_ON_INPUT_BY_STRING,
+            IrValue::Enum(decode_enum_wire(choice, &CHOICE_DATA_GET_MODE_VALUES)?),
+        );
+        return Ok(());
+    }
     if group == INPUT_MODES_GROUP {
         let maps = [
             (
@@ -732,6 +917,9 @@ fn encode_field_group(
             other => bail!("{}: missing or invalid value {other:?}", field_id.0),
         }
     }
+    if group == eds::TABLE_SEARCH_MODES_GROUP {
+        out.insert(1, Brace::num(2));
+    }
     Ok(Brace::List(out))
 }
 
@@ -743,9 +931,57 @@ fn decode_db_field_value(
     resolver: &dyn RefResolver,
 ) -> Result<IrValue> {
     let label = spec.id.0;
+    if matches!(
+        spec.id,
+        eds::F_FUNCTION_EXPRESSION | eds::F_TABLE_EXPRESSION_IN_DATA_SOURCE
+    ) {
+        let [code, expression, _, _] = as_list(node, label)? else {
+            bail!("invalid {label} wrapper")
+        };
+        if code != &Brace::num(0) {
+            bail!("invalid {label} tag")
+        }
+        return Ok(IrValue::Str(
+            as_str(expression, label)?.replace("\r\n", "\n"),
+        ));
+    }
+    if spec.id == eds::F_KEY_FIELDS {
+        let [tag, count, refs @ ..] = as_list(node, label)? else {
+            bail!("missing key field list")
+        };
+        if tag != &Brace::num(0) || as_i64(count, label)? != refs.len() as i64 {
+            bail!("invalid key field count")
+        }
+        let mut names = Vec::new();
+        for reference in refs {
+            let [marker, class, body] = as_list(reference, label)? else {
+                bail!("invalid key field")
+            };
+            let [kind, id] = as_list(body, label)? else {
+                bail!("invalid key field payload")
+            };
+            if marker.as_str() != Some("#")
+                || class.as_atom() != Some(DESIGN_TIME_REFERENCE_CLASS_ID)
+                || kind != &Brace::num(1)
+            {
+                bail!("invalid key field reference")
+            }
+            names.push(
+                resolver
+                    .name_of(as_atom(id, label)?)
+                    .ok_or_else(|| anyhow!("unknown key field"))?
+                    .to_owned(),
+            );
+        }
+        return Ok(IrValue::FieldRefList(names));
+    }
     match spec.value_kind {
         ValueKind::Bool => Ok(IrValue::Bool(decode_bool_wire(node)?)),
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
+        ValueKind::UInt => Ok(IrValue::UInt(as_atom(node, label)?.parse()?)),
+        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_typed_value_brace(
+            node, resolver,
+        )?)),
         ValueKind::Str => Ok(IrValue::Str(as_str(node, label)?.replace("\r\n", "\n"))),
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_brace(node, label)?)),
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
@@ -835,10 +1071,50 @@ fn encode_db_field_value(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     let label = spec.id.0;
+    if matches!(
+        spec.id,
+        eds::F_FUNCTION_EXPRESSION | eds::F_TABLE_EXPRESSION_IN_DATA_SOURCE
+    ) {
+        let expression = Brace::str(
+            value
+                .and_then(IrValue::as_str)
+                .unwrap_or_default()
+                .replace('\n', "\r\n"),
+        );
+        return Ok(brace_list![
+            Brace::num(0),
+            expression.clone(),
+            expression,
+            brace_list![Brace::num(0), Brace::num(0), Brace::num(0)]
+        ]);
+    }
+    if spec.id == eds::F_KEY_FIELDS {
+        let fields = match value {
+            Some(IrValue::FieldRefList(fields)) => fields.as_slice(),
+            None => &[],
+            _ => bail!("invalid KeyFields"),
+        };
+        let mut items = vec![Brace::num(0), Brace::atom(fields.len())];
+        for field in fields {
+            items.push(brace_list![
+                Brace::str("#"),
+                Brace::uuid(DESIGN_TIME_REFERENCE_CLASS_ID),
+                brace_list![
+                    Brace::num(1),
+                    Brace::uuid(&resolve_uuid_or_explicit(field, resolver)?)
+                ]
+            ]);
+        }
+        return Ok(Brace::List(items));
+    }
     match (value, spec.value_kind) {
         (Some(IrValue::Bool(b)), ValueKind::Bool) => Ok(Brace::flag(*b)),
         (None, ValueKind::Bool) if adopted => Ok(Brace::num(0)),
         (Some(IrValue::Int(n)), ValueKind::Int) => Ok(Brace::num(*n)),
+        (Some(IrValue::UInt(n)), ValueKind::UInt) => Ok(Brace::atom(*n)),
+        (Some(IrValue::TypedValue(v)), ValueKind::TypedValue) => {
+            encode_typed_value_brace(v, resolver)
+        }
         (None, ValueKind::Int) if adopted => Ok(Brace::num(0)),
         (Some(IrValue::Str(s)), ValueKind::Str) => Ok(Brace::str(s.replace('\n', "\r\n"))),
         (None, ValueKind::Str) => Ok(Brace::str("")),
@@ -948,6 +1224,12 @@ pub fn decode_attribute_item(
         let SlotAccounting::Field(field_id) = accounting else {
             continue;
         };
+        if kind == ObjectKind::ExternalDataSourceFunction
+            || (kind == ObjectKind::ExternalDataSourceCubeResource
+                && !schema.xml_order.contains(field_id))
+        {
+            continue;
+        }
         if !with_fill && (*field_id == F_FILL_VALUE || *field_id == F_FILL_FROM_FILLING_VALUE) {
             continue;
         }
@@ -978,12 +1260,9 @@ pub fn decode_attribute_item(
                 let field_spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
-                let ValueKind::Enum(map) = field_spec.value_kind else {
-                    bail!("unexpected attribute wrapper value kind for {}", field_id.0);
-                };
                 object.set(
                     *field_id,
-                    IrValue::Enum(decode_enum_wire(&wrapper[index], map)?),
+                    decode_db_field_value(&wrapper[index], field_spec, &[], owner, resolver)?,
                 );
             }
             SlotAccounting::ConstDefault(_) => {
@@ -1095,6 +1374,14 @@ pub fn encode_attribute_item(
         other => bail!("FillValue: expected TypedValue, got {other:?}"),
     };
     let body_enum = |id: FieldId, default_xml: &str| -> Result<Brace> {
+        let schema = if matches!(
+            object.kind,
+            ObjectKind::ExternalDataSourceFunction | ObjectKind::ExternalDataSourceCubeResource
+        ) {
+            ResolvedSchema::resolve_cached(ObjectKind::ExternalDataSourceField, profile)
+        } else {
+            schema
+        };
         let spec = schema
             .field(id)
             .ok_or_else(|| anyhow!("missing FieldSpec {}", id.0))?;
@@ -1225,7 +1512,53 @@ pub fn encode_attribute_item(
                 wrapper_enum(F_DATA_HISTORY)?,
             ]
         }
-        other => bail!("unsupported attribute kind {other:?}"),
+        kind => {
+            let revision = basic_feature::attribute_write_revision(kind, modern)
+                .ok_or_else(|| anyhow!("unsupported attribute kind {kind:?}"))?;
+            let mut fields = Vec::with_capacity(revision.arity);
+            for slot in revision.slots {
+                let field = match slot {
+                    SlotAccounting::RevisionTag => Brace::atom(revision.revision_tag),
+                    SlotAccounting::IgnoredWithoutOutput => body.clone(),
+                    SlotAccounting::ConstDefault(raw) => {
+                        crate::brace_codec::parse_const_default(raw)?
+                    }
+                    SlotAccounting::Field(id) => {
+                        use ibcmd_format_schema::basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE;
+                        use ibcmd_format_schema::information_register::F_TYPE_REDUCTION_MODE;
+
+                        let spec = schema
+                            .field(*id)
+                            .ok_or_else(|| anyhow!("missing field {}", id.0))?;
+                        let default;
+                        let value = match object.get(*id) {
+                            None if matches!(
+                                *id,
+                                F_TYPE_REDUCTION_MODE | F_BINARY_DATA_STORAGE_LOCATION_USE
+                            ) =>
+                            {
+                                default =
+                                    IrValue::parse_text(spec.value_kind, spec.xml.default_xml)?;
+                                Some(&default)
+                            }
+                            value => value,
+                        };
+                        encode_db_field_value(
+                            value,
+                            spec,
+                            &[],
+                            kind.xml_name(),
+                            compat,
+                            adopted,
+                            resolver,
+                        )?
+                    }
+                    _ => bail!("unsupported {kind:?} wrapper field"),
+                };
+                fields.push(field);
+            }
+            Brace::List(fields)
+        }
     };
 
     Ok(brace_list![record, Brace::num(0)])

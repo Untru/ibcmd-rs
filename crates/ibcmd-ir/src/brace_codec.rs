@@ -25,7 +25,7 @@ fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
         .ok_or_else(|| anyhow!("{label}: expected brace list"))
 }
 
-fn parse_const_default(raw: &str) -> Result<Brace> {
+pub(crate) fn parse_const_default(raw: &str) -> Result<Brace> {
     let wrapped = format!("{{{raw}}}");
     let list = ibcmd_restructure::brace::parse_row(wrapped.as_bytes())?;
     let mut items = match list {

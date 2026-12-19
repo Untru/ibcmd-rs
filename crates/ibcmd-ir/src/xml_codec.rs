@@ -758,7 +758,7 @@ fn decode_db_child_objects(
             continue;
         };
         match coll.kind {
-            DbCollectionKind::Attributes(attr_kind) => {
+            DbCollectionKind::Attributes(attr_kind) | DbCollectionKind::SimpleInline(attr_kind) => {
                 object.children.push(decode_xml_object_node(
                     child,
                     attr_kind,
@@ -788,10 +788,13 @@ fn decode_db_child_objects(
                     ancestor_namespaces,
                 )?);
             }
-            DbCollectionKind::Forms(form_kind) => {
+            DbCollectionKind::Forms(form_kind)
+            | DbCollectionKind::OwnedRefs {
+                kind: form_kind, ..
+            } => {
                 object.owned_refs.push(crate::ir::OwnedChildRefIr {
                     kind: form_kind,
-                    xml_tag: "Form".to_owned(),
+                    xml_tag: coll.xml_tag.to_owned(),
                     short_name: child.text.trim().to_owned(),
                     uuid: String::new(),
                 });
@@ -974,7 +977,37 @@ fn encode_metadata_xml_with_schema(
         out.push_str(XML_HEADER_2_20);
     }
 
-    encode_xml_object_node(&mut out, object, profile, schema, resolver, "\t", "")?;
+    let path;
+    let parent = if matches!(
+        object.kind,
+        ObjectKind::ExternalDataSourceTable
+            | ObjectKind::ExternalDataSourceCube
+            | ObjectKind::ExternalDataSourceCubeDimensionTable
+    ) {
+        let full = resolver
+            .name_of(&object.uuid)
+            .ok_or_else(|| anyhow!("missing external source owner"))?;
+        let (owner, _) = full
+            .rsplit_once(&format!(".{}.", object.kind.xml_name()))
+            .ok_or_else(|| anyhow!("invalid external source owner"))?;
+        path = owner
+            .split('.')
+            .skip(1)
+            .step_by(2)
+            .collect::<Vec<_>>()
+            .join(".");
+        path.as_str()
+    } else if object.kind == ObjectKind::Recalculation {
+        resolver
+            .name_of(&object.uuid)
+            .and_then(|name| name.strip_prefix("CalculationRegister."))
+            .and_then(|s| s.split_once(".Recalculation."))
+            .map(|(register, _)| register)
+            .ok_or_else(|| anyhow!("missing calculation register owner for {}", object.uuid))?
+    } else {
+        ""
+    };
+    encode_xml_object_node(&mut out, object, profile, schema, resolver, "\t", parent)?;
     out.push_str("</MetaDataObject>");
     Ok(out)
 }

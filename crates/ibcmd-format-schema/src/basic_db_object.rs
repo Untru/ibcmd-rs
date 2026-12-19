@@ -362,6 +362,64 @@ pub const fn bool_field(
     }
 }
 
+pub const fn uint_field(
+    id: FieldId,
+    property_id: &'static str,
+    xml_tag: &'static str,
+    edt_tag: &'static str,
+    default_xml: &'static str,
+    edt_default: &'static str,
+) -> FieldSpec {
+    FieldSpec {
+        id,
+        property_id: Some(property_id),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::UInt,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: xml_tag,
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some(default_xml),
+        },
+        edt: Some(EdtBinding {
+            tag: edt_tag,
+            implicit_default: Some(edt_default),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    }
+}
+
+pub const fn str_field(
+    id: FieldId,
+    property_id: &'static str,
+    xml_tag: &'static str,
+    edt_tag: &'static str,
+) -> FieldSpec {
+    FieldSpec {
+        id,
+        property_id: Some(property_id),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: xml_tag,
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: edt_tag,
+            implicit_default: Some(""),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    }
+}
+
 pub const fn int_field(
     id: FieldId,
     property_id: &'static str,
@@ -585,186 +643,222 @@ pub const AUXILIARY_CHOICE_FORM_FIELD: FieldSpec = ref_field(
     "auxiliaryChoiceForm",
 );
 
+pub const USE_STANDARD_COMMANDS_FIELD: FieldSpec = bool_field(
+    F_USE_STANDARD_COMMANDS,
+    "d7be18bc-9899-48dd-8100-92dafc4dedea",
+    "UseStandardCommands",
+    "useStandardCommands",
+    "true",
+    "false",
+);
+
+pub const INPUT_BY_STRING_FIELD: FieldSpec = FieldSpec {
+    id: F_INPUT_BY_STRING,
+    property_id: Some("b28cb2f0-9b2a-4784-bd09-2cb60497027f"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::FieldRefList,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "InputByString",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "inputByString",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const SEARCH_STRING_MODE_FIELD: FieldSpec = enum_field(
+    F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING,
+    "5bd5743d-bf9a-43bc-b7a9-c1a0b5984f78",
+    &SEARCH_STRING_MODE_VALUES,
+    "SearchStringModeOnInputByString",
+    "searchStringModeOnInputByString",
+    "Begin",
+    "Begin",
+);
+
+pub const FULL_TEXT_SEARCH_ON_INPUT_FIELD: FieldSpec = enum_field(
+    F_FULL_TEXT_SEARCH_ON_INPUT_BY_STRING,
+    "9221cdfb-8935-49e7-9b1a-0b24d205297c",
+    &FULL_TEXT_SEARCH_ON_INPUT_VALUES,
+    "FullTextSearchOnInputByString",
+    "fullTextSearchOnInputByString",
+    "DontUse",
+    "DontUse",
+);
+
+pub const CHOICE_DATA_GET_MODE_FIELD: FieldSpec = enum_field(
+    F_CHOICE_DATA_GET_MODE_ON_INPUT_BY_STRING,
+    "d80df833-0fcb-49e6-91c9-dda7ea01c2a5",
+    &CHOICE_DATA_GET_MODE_VALUES,
+    "ChoiceDataGetModeOnInputByString",
+    "choiceDataGetModeOnInputByString",
+    "Directly",
+    "Directly",
+);
+
+pub const STANDARD_ATTRIBUTES_FIELD: FieldSpec = FieldSpec {
+    id: F_STANDARD_ATTRIBUTES,
+    property_id: Some("03f171e8-326f-41c6-9fa5-932a0b12cddf"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::StandardAttributes,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "StandardAttributes",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: None,
+    },
+    edt: None,
+    si: None,
+};
+
+pub const CHARACTERISTICS_FIELD: FieldSpec = FieldSpec {
+    id: F_CHARACTERISTICS,
+    property_id: Some("97fc573f-64e4-46df-b464-077a96d76122"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Characteristics,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "Characteristics",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: None,
+    si: None,
+};
+
+pub const BASED_ON_FIELD: FieldSpec = ref_list_field(
+    F_BASED_ON,
+    "a1f564fd-c8e2-4aea-9e6e-2ee5fd5c2ed4",
+    None,
+    "BasedOn",
+    "basedOn",
+);
+
+pub const CREATE_ON_INPUT_FIELD: FieldSpec = enum_field(
+    F_CREATE_ON_INPUT,
+    "33c74a4d-561f-4bc0-9eaa-8d21c893c0a9",
+    &CREATE_ON_INPUT_VALUES,
+    "CreateOnInput",
+    "createOnInput",
+    "Use",
+    "Auto",
+);
+
+pub const INCLUDE_HELP_IN_CONTENTS_FIELD: FieldSpec = bool_field(
+    F_INCLUDE_HELP_IN_CONTENTS,
+    "1f2b167a-25fe-4f47-8710-933567dfa7d9",
+    "IncludeHelpInContents",
+    "includeHelpInContents",
+    "false",
+    "false",
+);
+
+pub const DATA_LOCK_FIELDS_FIELD: FieldSpec = FieldSpec {
+    id: F_DATA_LOCK_FIELDS,
+    property_id: Some("130bff15-88ce-4f99-8610-abb4a300ebb0"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::FieldRefList,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "DataLockFields",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "dataLockFields",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const DATA_LOCK_CONTROL_MODE_FIELD: FieldSpec = enum_field(
+    F_DATA_LOCK_CONTROL_MODE,
+    "09c14dad-bd23-4d30-9c09-20ca3e5cd9f0",
+    &DATA_LOCK_CONTROL_MODE_VALUES,
+    "DataLockControlMode",
+    "dataLockControlMode",
+    "Managed",
+    "Automatic",
+);
+
+pub const FULL_TEXT_SEARCH_FIELD: FieldSpec = enum_field(
+    F_FULL_TEXT_SEARCH,
+    "d4232326-022b-421e-b6d3-88e418f74327",
+    &USE_DONT_USE_VALUES,
+    "FullTextSearch",
+    "fullTextSearch",
+    "Use",
+    "DontUse",
+);
+
+pub const OBJECT_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_OBJECT_PRESENTATION,
+    "d79e10d1-ebb6-46c3-a053-55c3b7248b7e",
+    "ObjectPresentation",
+    "objectPresentation",
+);
+
+pub const EXTENDED_OBJECT_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_EXTENDED_OBJECT_PRESENTATION,
+    "3613fe2b-442b-4723-a0dd-4bad030dcfa5",
+    "ExtendedObjectPresentation",
+    "extendedObjectPresentation",
+);
+
+pub const LIST_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_LIST_PRESENTATION,
+    "b894dce6-9f10-45d6-958f-45993525a044",
+    "ListPresentation",
+    "listPresentation",
+);
+
+pub const EXTENDED_LIST_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_EXTENDED_LIST_PRESENTATION,
+    "97f5ad64-29e4-410f-8ead-ec0dd5c5e58d",
+    "ExtendedListPresentation",
+    "extendedListPresentation",
+);
+
+pub const EXPLANATION_FIELD: FieldSpec = localized_field(
+    F_EXPLANATION,
+    "719346a1-02d5-4311-a141-4d22470a7ac3",
+    "Explanation",
+    "explanation",
+);
+
 const BASIC_DB_OBJECT_FIELDS: &[FieldSpec] = &[
-    bool_field(
-        F_USE_STANDARD_COMMANDS,
-        "d7be18bc-9899-48dd-8100-92dafc4dedea",
-        "UseStandardCommands",
-        "useStandardCommands",
-        "true",
-        "false",
-    ),
-    FieldSpec {
-        id: F_INPUT_BY_STRING,
-        property_id: Some("b28cb2f0-9b2a-4784-bd09-2cb60497027f"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::FieldRefList,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "InputByString",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "inputByString",
-            implicit_default: None,
-            list_mode: EdtListMode::RepeatedSibling,
-        }),
-        si: None,
-    },
-    enum_field(
-        F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING,
-        "5bd5743d-bf9a-43bc-b7a9-c1a0b5984f78",
-        &SEARCH_STRING_MODE_VALUES,
-        "SearchStringModeOnInputByString",
-        "searchStringModeOnInputByString",
-        "Begin",
-        "Begin",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH_ON_INPUT_BY_STRING,
-        "9221cdfb-8935-49e7-9b1a-0b24d205297c",
-        &FULL_TEXT_SEARCH_ON_INPUT_VALUES,
-        "FullTextSearchOnInputByString",
-        "fullTextSearchOnInputByString",
-        "DontUse",
-        "DontUse",
-    ),
-    enum_field(
-        F_CHOICE_DATA_GET_MODE_ON_INPUT_BY_STRING,
-        "d80df833-0fcb-49e6-91c9-dda7ea01c2a5",
-        &CHOICE_DATA_GET_MODE_VALUES,
-        "ChoiceDataGetModeOnInputByString",
-        "choiceDataGetModeOnInputByString",
-        "Directly",
-        "Directly",
-    ),
-    FieldSpec {
-        id: F_STANDARD_ATTRIBUTES,
-        property_id: Some("03f171e8-326f-41c6-9fa5-932a0b12cddf"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::StandardAttributes,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "StandardAttributes",
-            namespace: None,
-            empty_style: XmlEmptyStyle::OmitWhenEmpty,
-            default_xml: None,
-        },
-        edt: None,
-        si: None,
-    },
-    FieldSpec {
-        id: F_CHARACTERISTICS,
-        property_id: Some("97fc573f-64e4-46df-b464-077a96d76122"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::Characteristics,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "Characteristics",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: None,
-        si: None,
-    },
-    ref_list_field(
-        F_BASED_ON,
-        "a1f564fd-c8e2-4aea-9e6e-2ee5fd5c2ed4",
-        None,
-        "BasedOn",
-        "basedOn",
-    ),
-    enum_field(
-        F_CREATE_ON_INPUT,
-        "33c74a4d-561f-4bc0-9eaa-8d21c893c0a9",
-        &CREATE_ON_INPUT_VALUES,
-        "CreateOnInput",
-        "createOnInput",
-        "Use",
-        "Auto",
-    ),
-    bool_field(
-        F_INCLUDE_HELP_IN_CONTENTS,
-        "1f2b167a-25fe-4f47-8710-933567dfa7d9",
-        "IncludeHelpInContents",
-        "includeHelpInContents",
-        "false",
-        "false",
-    ),
-    FieldSpec {
-        id: F_DATA_LOCK_FIELDS,
-        property_id: Some("130bff15-88ce-4f99-8610-abb4a300ebb0"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::FieldRefList,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "DataLockFields",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "dataLockFields",
-            implicit_default: None,
-            list_mode: EdtListMode::RepeatedSibling,
-        }),
-        si: None,
-    },
-    enum_field(
-        F_DATA_LOCK_CONTROL_MODE,
-        "09c14dad-bd23-4d30-9c09-20ca3e5cd9f0",
-        &DATA_LOCK_CONTROL_MODE_VALUES,
-        "DataLockControlMode",
-        "dataLockControlMode",
-        "Managed",
-        "Automatic",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "DontUse",
-    ),
-    localized_field(
-        F_OBJECT_PRESENTATION,
-        "d79e10d1-ebb6-46c3-a053-55c3b7248b7e",
-        "ObjectPresentation",
-        "objectPresentation",
-    ),
-    localized_field(
-        F_EXTENDED_OBJECT_PRESENTATION,
-        "3613fe2b-442b-4723-a0dd-4bad030dcfa5",
-        "ExtendedObjectPresentation",
-        "extendedObjectPresentation",
-    ),
-    localized_field(
-        F_LIST_PRESENTATION,
-        "b894dce6-9f10-45d6-958f-45993525a044",
-        "ListPresentation",
-        "listPresentation",
-    ),
-    localized_field(
-        F_EXTENDED_LIST_PRESENTATION,
-        "97f5ad64-29e4-410f-8ead-ec0dd5c5e58d",
-        "ExtendedListPresentation",
-        "extendedListPresentation",
-    ),
-    localized_field(
-        F_EXPLANATION,
-        "719346a1-02d5-4311-a141-4d22470a7ac3",
-        "Explanation",
-        "explanation",
-    ),
+    USE_STANDARD_COMMANDS_FIELD,
+    INPUT_BY_STRING_FIELD,
+    SEARCH_STRING_MODE_FIELD,
+    FULL_TEXT_SEARCH_ON_INPUT_FIELD,
+    CHOICE_DATA_GET_MODE_FIELD,
+    STANDARD_ATTRIBUTES_FIELD,
+    CHARACTERISTICS_FIELD,
+    BASED_ON_FIELD,
+    CREATE_ON_INPUT_FIELD,
+    INCLUDE_HELP_IN_CONTENTS_FIELD,
+    DATA_LOCK_FIELDS_FIELD,
+    DATA_LOCK_CONTROL_MODE_FIELD,
+    FULL_TEXT_SEARCH_FIELD,
+    OBJECT_PRESENTATION_FIELD,
+    EXTENDED_OBJECT_PRESENTATION_FIELD,
+    LIST_PRESENTATION_FIELD,
+    EXTENDED_LIST_PRESENTATION_FIELD,
+    EXPLANATION_FIELD,
 ];
 
 /// `abstract class BasicDbObject extends MdObject` (`MdClass.xcore`).
@@ -827,6 +921,15 @@ pub enum DbCollectionKind {
     Forms(crate::ObjectKind),
     /// Separately stored owned template descriptors listed by UUID.
     Templates,
+    /// Inline simple child records `{<record>, 0}` (e.g. `RecalculationDimension`,
+    /// `ExternalDataSourceFunction`).
+    SimpleInline(crate::ObjectKind),
+    /// Separately stored owned child descriptors listed by UUID (e.g. `Recalculation`,
+    /// `ExternalDataSourceTable`, `ExternalDataSourceCube`, `ExternalDataSourceCubeDimensionTable`).
+    OwnedRefs {
+        kind: crate::ObjectKind,
+        xml_tag: &'static str,
+    },
 }
 
 /// One collection slot in `{1, <owner>, <N>, <collections>...}` (UUID-sorted).

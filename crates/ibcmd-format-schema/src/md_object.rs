@@ -348,6 +348,50 @@ pub enum MdClass {
     DocumentTabularSection,
     DocumentCommand,
     DocumentForm,
+    BasicRegister,
+    RegisterAttribute,
+    RegisterDimension,
+    RegisterResource,
+    InformationRegister,
+    InformationRegisterResource,
+    InformationRegisterAttribute,
+    InformationRegisterDimension,
+    AccumulationRegister,
+    AccumulationRegisterResource,
+    AccumulationRegisterAttribute,
+    AccumulationRegisterDimension,
+    AccountingRegister,
+    AccountingRegisterDimension,
+    AccountingRegisterResource,
+    AccountingRegisterAttribute,
+    CalculationRegister,
+    CalculationRegisterResource,
+    CalculationRegisterAttribute,
+    CalculationRegisterDimension,
+    Recalculation,
+    RecalculationDimension,
+    ExternalDataSource,
+    ExternalDataSourceFunction,
+    ExternalDataSourceTable,
+    ExternalDataSourceField,
+    ExternalDataSourceCube,
+    ExternalDataSourceCubeDimension,
+    ExternalDataSourceCubeResource,
+    ExternalDataSourceCubeDimensionTable,
+    InformationRegisterForm,
+    AccumulationRegisterForm,
+    AccountingRegisterForm,
+    CalculationRegisterForm,
+    ExternalDataSourceTableForm,
+    ExternalDataSourceCubeForm,
+    ExternalDataSourceDimensionTableForm,
+    InformationRegisterCommand,
+    AccumulationRegisterCommand,
+    AccountingRegisterCommand,
+    CalculationRegisterCommand,
+    ExternalDataSourceTableCommand,
+    ExternalDataSourceCubeCommand,
+    ExternalDataSourceDimensionTableCommand,
     Configuration,
 }
 
@@ -517,6 +561,110 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         }
         MdClass::DocumentCommand => Some(&crate::common_command::DOCUMENT_COMMAND),
         MdClass::DocumentForm => Some(&crate::basic_form::DOCUMENT_FORM),
+        MdClass::BasicRegister => Some(&crate::basic_register::BASIC_REGISTER),
+        MdClass::RegisterAttribute => Some(&crate::basic_register::REGISTER_ATTRIBUTE),
+        MdClass::RegisterDimension => Some(&crate::basic_register::REGISTER_DIMENSION),
+        MdClass::RegisterResource => Some(&crate::basic_register::REGISTER_RESOURCE),
+        MdClass::InformationRegister => Some(&crate::information_register::INFORMATION_REGISTER),
+        MdClass::InformationRegisterResource => {
+            Some(&crate::information_register::INFORMATION_REGISTER_RESOURCE)
+        }
+        MdClass::InformationRegisterAttribute => {
+            Some(&crate::information_register::INFORMATION_REGISTER_ATTRIBUTE)
+        }
+        MdClass::InformationRegisterDimension => {
+            Some(&crate::information_register::INFORMATION_REGISTER_DIMENSION)
+        }
+        MdClass::AccumulationRegister => Some(&crate::accumulation_register::ACCUMULATION_REGISTER),
+        MdClass::AccumulationRegisterResource => {
+            Some(&crate::accumulation_register::ACCUMULATION_REGISTER_RESOURCE)
+        }
+        MdClass::AccumulationRegisterAttribute => {
+            Some(&crate::accumulation_register::ACCUMULATION_REGISTER_ATTRIBUTE)
+        }
+        MdClass::AccumulationRegisterDimension => {
+            Some(&crate::accumulation_register::ACCUMULATION_REGISTER_DIMENSION)
+        }
+        MdClass::AccountingRegister => Some(&crate::accounting_register::ACCOUNTING_REGISTER),
+        MdClass::AccountingRegisterDimension => {
+            Some(&crate::accounting_register::ACCOUNTING_REGISTER_DIMENSION)
+        }
+        MdClass::AccountingRegisterResource => {
+            Some(&crate::accounting_register::ACCOUNTING_REGISTER_RESOURCE)
+        }
+        MdClass::AccountingRegisterAttribute => {
+            Some(&crate::accounting_register::ACCOUNTING_REGISTER_ATTRIBUTE)
+        }
+        MdClass::CalculationRegister => Some(&crate::calculation_register::CALCULATION_REGISTER),
+        MdClass::CalculationRegisterResource => {
+            Some(&crate::calculation_register::CALCULATION_REGISTER_RESOURCE)
+        }
+        MdClass::CalculationRegisterAttribute => {
+            Some(&crate::calculation_register::CALCULATION_REGISTER_ATTRIBUTE)
+        }
+        MdClass::CalculationRegisterDimension => {
+            Some(&crate::calculation_register::CALCULATION_REGISTER_DIMENSION)
+        }
+        MdClass::Recalculation => Some(&crate::calculation_register::RECALCULATION),
+        MdClass::RecalculationDimension => {
+            Some(&crate::calculation_register::RECALCULATION_DIMENSION)
+        }
+        MdClass::ExternalDataSource => Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE),
+        MdClass::ExternalDataSourceFunction => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_FUNCTION)
+        }
+        MdClass::ExternalDataSourceTable => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_TABLE)
+        }
+        MdClass::ExternalDataSourceField => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_FIELD)
+        }
+        MdClass::ExternalDataSourceCube => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_CUBE)
+        }
+        MdClass::ExternalDataSourceCubeDimension => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_CUBE_DIMENSION)
+        }
+        MdClass::ExternalDataSourceCubeResource => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_CUBE_RESOURCE)
+        }
+        MdClass::ExternalDataSourceCubeDimensionTable => {
+            Some(&crate::external_data_source::EXTERNAL_DATA_SOURCE_CUBE_DIMENSION_TABLE)
+        }
+        MdClass::InformationRegisterForm => Some(&crate::basic_form::INFORMATION_REGISTER_FORM),
+        MdClass::AccumulationRegisterForm => Some(&crate::basic_form::ACCUMULATION_REGISTER_FORM),
+        MdClass::AccountingRegisterForm => Some(&crate::basic_form::ACCOUNTING_REGISTER_FORM),
+        MdClass::CalculationRegisterForm => Some(&crate::basic_form::CALCULATION_REGISTER_FORM),
+        MdClass::ExternalDataSourceTableForm => {
+            Some(&crate::basic_form::EXTERNAL_DATA_SOURCE_TABLE_FORM)
+        }
+        MdClass::ExternalDataSourceCubeForm => {
+            Some(&crate::basic_form::EXTERNAL_DATA_SOURCE_CUBE_FORM)
+        }
+        MdClass::ExternalDataSourceDimensionTableForm => {
+            Some(&crate::basic_form::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM)
+        }
+        MdClass::InformationRegisterCommand => {
+            Some(&crate::common_command::INFORMATION_REGISTER_COMMAND)
+        }
+        MdClass::AccumulationRegisterCommand => {
+            Some(&crate::common_command::ACCUMULATION_REGISTER_COMMAND)
+        }
+        MdClass::AccountingRegisterCommand => {
+            Some(&crate::common_command::ACCOUNTING_REGISTER_COMMAND)
+        }
+        MdClass::CalculationRegisterCommand => {
+            Some(&crate::common_command::CALCULATION_REGISTER_COMMAND)
+        }
+        MdClass::ExternalDataSourceTableCommand => {
+            Some(&crate::common_command::EXTERNAL_DATA_SOURCE_TABLE_COMMAND)
+        }
+        MdClass::ExternalDataSourceCubeCommand => {
+            Some(&crate::common_command::EXTERNAL_DATA_SOURCE_CUBE_COMMAND)
+        }
+        MdClass::ExternalDataSourceDimensionTableCommand => {
+            Some(&crate::common_command::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND)
+        }
         _ => None,
     }
 }

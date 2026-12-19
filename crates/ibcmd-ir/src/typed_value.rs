@@ -96,36 +96,10 @@ pub fn standard_attribute_codes(kind: &str) -> Option<&'static [(&'static str, i
         "BusinessProcess" => ibcmd_restructure::descriptor::BUSINESS_PROCESS_STANDARD,
         "Task" => ibcmd_restructure::descriptor::TASK_STANDARD,
         "Enum" => ibcmd_restructure::descriptor::ENUM_STANDARD,
-        "InformationRegister" => ibcmd_restructure::descriptor::INFORMATION_REGISTER_STANDARD,
-        "AccumulationRegister" => &[
-            ("RecordType", -9),
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "AccountingRegister" => &[
-            ("PeriodAdjustment", -30),
-            ("Account", -10),
-            ("RecordType", -9),
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "CalculationRegister" => &[
-            ("RegistrationPeriod", -13),
-            ("ReversingEntry", -11),
-            ("Active", -10),
-            ("EndOfBasePeriod", -9),
-            ("BegOfBasePeriod", -8),
-            ("EndOfActionPeriod", -7),
-            ("BegOfActionPeriod", -6),
-            ("ActionPeriod", -5),
-            ("CalculationType", -4),
-            ("LineNumber", -3),
-            ("Recorder", -2),
-        ],
+        "InformationRegister" => ibcmd_format_schema::information_register::STANDARD_ATTRIBUTES,
+        "AccumulationRegister" => ibcmd_format_schema::accumulation_register::STANDARD_ATTRIBUTES,
+        "AccountingRegister" => ibcmd_format_schema::accounting_register::STANDARD_ATTRIBUTES,
+        "CalculationRegister" => ibcmd_format_schema::calculation_register::STANDARD_ATTRIBUTES,
         "DocumentJournal" => &[
             ("Type", -60003),
             ("Ref", -101),
@@ -367,8 +341,10 @@ pub fn encode_field_ref_list_brace(fields: &[String], resolver: &dyn RefResolver
 }
 
 fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
-    const EXT_DIMENSION: &str = "91162600-3161-4326-89a0-4a7cecd5092a";
-    const EXT_DIMENSION_TYPE: &str = "b3b48b29-d652-47ab-9d21-7e06768c31b5";
+    use ibcmd_format_schema::accounting_register::{
+        EXT_DIMENSION_STANDARD_CLASS as EXT_DIMENSION,
+        EXT_DIMENSION_TYPE_STANDARD_CLASS as EXT_DIMENSION_TYPE,
+    };
     if owner_kind != "AccountingRegister" {
         return None;
     }
@@ -1176,6 +1152,9 @@ pub fn decode_standard_attributes_brace(
     if count == 0 {
         bail!("empty standard attributes block {}", node.format_inline());
     }
+    if count.checked_mul(3).and_then(|n| n.checked_add(2)) != Some(entries.len()) {
+        bail!("standard attribute count does not match its payload");
+    }
     let mut out = Vec::with_capacity(count);
     let mut seen_markers = Vec::with_capacity(count);
     for idx in 0..count {
@@ -1191,10 +1170,29 @@ pub fn decode_standard_attributes_brace(
         {
             bail!("unexpected standard attribute class");
         }
-        let name = codes
-            .iter()
-            .find_map(|(n, v)| (*v == code).then_some(*n))
-            .ok_or_else(|| anyhow!("no standard attribute {code} for {}", owner.kind))?;
+        let ext_name;
+        let name = if owner.kind == "AccountingRegister"
+            && let [_, class] = marker
+        {
+            use ibcmd_format_schema::accounting_register::{
+                EXT_DIMENSION_STANDARD_CLASS, EXT_DIMENSION_TYPE_STANDARD_CLASS,
+            };
+            if !(0..3).contains(&code) {
+                bail!("unsupported ext dimension {code}")
+            }
+            let prefix = match as_atom(class, "ext dimension class")? {
+                EXT_DIMENSION_STANDARD_CLASS => "ExtDimension",
+                EXT_DIMENSION_TYPE_STANDARD_CLASS => "ExtDimensionType",
+                other => bail!("unknown standard attribute class {other}"),
+            };
+            ext_name = format!("{prefix}{}", code + 1);
+            ext_name.as_str()
+        } else {
+            codes
+                .iter()
+                .find_map(|(n, v)| (*v == code).then_some(*n))
+                .ok_or_else(|| anyhow!("no standard attribute {code} for {}", owner.kind))?
+        };
         let bag_node = item(entries, 4 + 3 * idx, "std attr bag")?;
         out.push(decode_standard_attribute_bag(
             name, bag_node, owner, resolver,
@@ -1324,9 +1322,10 @@ pub fn encode_standard_attributes_brace(
     for attr in attrs {
         let marker = codes
             .iter()
-            .find_map(|(n, v)| (*n == attr.name).then_some(*v))
+            .find_map(|(n, v)| (*n == attr.name).then(|| brace_list![Brace::num(*v)]))
+            .or_else(|| ext_dimension_segment(owner_kind, &attr.name))
             .ok_or_else(|| anyhow!("no marker for standard attribute {}", attr.name))?;
-        items.push(brace_list![Brace::num(marker)]);
+        items.push(marker);
         items.push(Brace::uuid(STANDARD_ATTRIBUTE_CLASS_ID));
         items.push(encode_standard_attribute_bag(
             attr, owner_kind, compat, resolver,

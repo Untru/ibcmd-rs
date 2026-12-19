@@ -511,6 +511,11 @@ pub(super) fn metadata_source_for_object_fields(
         );
     }
 
+    if let Some(family) =
+        ibcmd_format_schema::basic_register::owner_kind_and_folder(code, fields.len(), header_index)
+    {
+        return Some(family);
+    }
     match code {
         ibcmd_schema::interface::InterfaceLayout::RECORD_CODE
             if header_index == Some(ibcmd_schema::interface::InterfaceLayout::HEADER) =>

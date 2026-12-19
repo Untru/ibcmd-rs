@@ -10801,8 +10801,15 @@ fn parse_indexed_generated_types_from_text(
     let mut entries = Vec::new();
     let header_index = metadata_header_field_index(&fields, &row.file_name);
 
+    // Historical information register revisions carry exactly the same generated
+    // type pairs. Select their schema without rewriting the stored row.
+    let schema_code = ibcmd_format_schema::basic_register::generated_type_code(
+        object_code,
+        fields.len(),
+        header_index,
+    );
     for schema in raw_generated_type_schemas() {
-        if schema.matches(object_code, header_index, &fields) {
+        if schema.matches(schema_code, header_index, &fields) {
             push_indexed_generated_type_slots(
                 &mut entries,
                 &fields,
