@@ -134,7 +134,28 @@ pub(crate) fn localized_element(qname: &str, node: &Brace) -> Result<Element> {
     Ok(element)
 }
 
-pub use ibcmd_ir::brace_codec::UnsupportedDescriptorValue;
+/// A decoded value outside its schema's domain cannot be converted by a
+/// permissive fallback without losing its meaning. Keep this distinct from
+/// an unimplemented model layout, which may still have a legacy writer.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum UnsupportedDescriptorValue {
+    Boolean(String),
+    Enumeration(i64),
+    NonNumericEnumeration(String),
+}
+impl std::fmt::Display for UnsupportedDescriptorValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Boolean(value) => write!(formatter, "expected 0/1, got {value}"),
+            Self::Enumeration(code) => write!(formatter, "code {code} is not mapped"),
+            Self::NonNumericEnumeration(value) => {
+                write!(formatter, "expected an integer enum code, got {value}")
+            }
+        }
+    }
+}
+impl std::error::Error for UnsupportedDescriptorValue {}
 
 /// `0`/`1` -> `false`/`true`.
 pub(crate) fn bool_text(node: &Brace) -> Result<&'static str> {

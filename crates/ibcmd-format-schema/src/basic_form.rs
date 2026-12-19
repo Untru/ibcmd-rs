@@ -1,0 +1,305 @@
+//! Declarative descriptor-only class hierarchy for `BasicForm`, `CatalogForm`,
+//! and `DocumentForm` (`MdClass.xcore`).
+//!
+//! Managed form bodies (`Ext/Form.xml`) are out of scope here; this module
+//! models only the metadata descriptor record (`{12|13|14|15, <header>, ...}`).
+
+use crate::basic_db_object::{bool_field, enum_field};
+use crate::md_object::{
+    ClassSchema, F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdClass,
+    TransientField,
+};
+use crate::{
+    BaseObjectSchema, BraceSlot, DeltaField, EdtBinding, EdtListMode, EnumEntry, FieldId,
+    FieldSpec, ObjectKind, OrderAnchor, ProfileDelta, ProfileId, RevisionSpec, SchemaRevision,
+    SlotAccounting, ValueKind, ValueMap, XmlBinding, XmlEmptyStyle,
+};
+
+/// Platform class UUID of `CatalogForm` collection.
+pub const CATALOG_FORM_CLASS: &str = "fdf816d2-1ead-11d5-b975-0050bae0a95d";
+
+/// Platform class UUID of `DocumentForm` collection.
+pub const DOCUMENT_FORM_CLASS: &str = "fb880e93-47d7-4127-9357-a20e69c17545";
+
+/// Typed-value class UUID for `ApplicationUsePurpose` entries in `{N,{"#",<class>,<code>}...}`.
+pub const USE_PURPOSE_CLASS: &str = "36a8e346-9aaa-4af9-bdbd-83be3c177977";
+
+/// `FormType` (`Ordinary` 0, `Managed` 1).
+pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Ordinary"),
+        edt: Some("Ordinary"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Managed"),
+        edt: Some("Managed"),
+    },
+]);
+
+/// `ApplicationUsePurpose` (`PlatformApplication` 1, `MobilePlatformApplication` 2).
+pub const USE_PURPOSE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "1",
+        xml: Some("PlatformApplication"),
+        edt: Some("PersonalComputer"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("MobilePlatformApplication"),
+        edt: Some("MobileDevice"),
+    },
+]);
+
+/// `FormPreferableInterface` (`UseInInterfaceCompatibilityMode`, since 8.5.1).
+pub const INTERFACE_COMPATIBILITY_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Any"),
+        edt: Some("Any"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Taxi"),
+        edt: Some("Taxi"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Version85"),
+        edt: Some("Version85"),
+    },
+]);
+
+pub const F_FORM_TYPE: FieldId = FieldId("BasicForm.FormType");
+pub const F_INCLUDE_HELP_IN_CONTENTS: FieldId = FieldId("BasicForm.IncludeHelpInContents");
+pub const F_USE_PURPOSES: FieldId = FieldId("BasicForm.UsePurposes");
+pub const F_USE_IN_INTERFACE_COMPATIBILITY_MODE: FieldId =
+    FieldId("BasicForm.UseInInterfaceCompatibilityMode");
+
+const BASIC_FORM_FIELDS: &[FieldSpec] = &[
+    enum_field(
+        F_FORM_TYPE,
+        "e3331ed0-3854-478d-b6b5-4f14acdd6edb",
+        &FORM_TYPE_VALUES,
+        "FormType",
+        "formType",
+        "Managed",
+        "Managed",
+    ),
+    bool_field(
+        F_INCLUDE_HELP_IN_CONTENTS,
+        "1f2b167a-25fe-4f47-8710-933567dfa7d9",
+        "IncludeHelpInContents",
+        "includeHelpInContents",
+        "false",
+        "false",
+    ),
+    FieldSpec {
+        id: F_USE_PURPOSES,
+        property_id: Some("da648ef9-2f12-418f-8e2f-8956bc10a66f"),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::EnumList(&USE_PURPOSE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "UsePurposes",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "usePurposes",
+            implicit_default: None,
+            list_mode: EdtListMode::RepeatedSibling,
+        }),
+        si: None,
+    },
+];
+
+const V8_5_1_INTERFACE_MODE_FIELD: FieldSpec = FieldSpec {
+    min_profile: ProfileId::V8_5_1,
+    ..enum_field(
+        F_USE_IN_INTERFACE_COMPATIBILITY_MODE,
+        "c137bf33-c377-41a9-a131-f0c6ef763891",
+        &INTERFACE_COMPATIBILITY_MODE_VALUES,
+        "UseInInterfaceCompatibilityMode",
+        "useInInterfaceCompatibilityMode",
+        "Any",
+        "Any",
+    )
+};
+
+const BASIC_FORM_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_FORM_TYPE,
+    F_INCLUDE_HELP_IN_CONTENTS,
+    F_USE_PURPOSES,
+];
+
+/// `abstract class BasicForm extends MdObject` (descriptor only).
+pub const BASIC_FORM: ClassSchema = ClassSchema {
+    class: MdClass::BasicForm,
+    parents: &[MdClass::MdObject],
+    is_abstract: true,
+    header: None,
+    fields: BASIC_FORM_FIELDS,
+    transient: &[
+        TransientField {
+            id: FieldId("BasicForm.Form"),
+            property_id: Some("32e087ab-1491-49b6-aba7-43571b41ac2b"),
+            edt_tag: "form",
+            xml_tag: Some("Form"),
+        },
+        TransientField {
+            id: FieldId("BasicForm.Help"),
+            property_id: Some("038b5c85-fb1c-4082-9c4c-e69f8928bf3a"),
+            edt_tag: "help",
+            xml_tag: Some("Help"),
+        },
+        TransientField {
+            id: FieldId("BasicForm.SuppressObject"),
+            property_id: Some("00146f2b-297f-48f4-a024-3cbe4bf05120"),
+            edt_tag: "suppressObject",
+            xml_tag: None,
+        },
+    ],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(BASIC_FORM_XML_ORDER),
+    edt_order: None,
+};
+
+/// `class CatalogForm extends BasicForm` (descriptor only).
+pub const CATALOG_FORM: ClassSchema = ClassSchema {
+    class: MdClass::CatalogForm,
+    parents: &[MdClass::BasicForm],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: None,
+    edt_order: None,
+};
+
+/// `class DocumentForm extends BasicForm` (descriptor only).
+pub const DOCUMENT_FORM: ClassSchema = ClassSchema {
+    class: MdClass::DocumentForm,
+    parents: &[MdClass::BasicForm],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: None,
+    edt_order: None,
+};
+
+const REV_13_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Header,
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),
+    SlotAccounting::Field(F_FORM_TYPE),
+    SlotAccounting::Field(F_USE_PURPOSES),
+];
+
+const REV_14_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Header,
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),
+    SlotAccounting::Field(F_FORM_TYPE),
+    SlotAccounting::Field(F_USE_PURPOSES),
+    SlotAccounting::Field(F_USE_IN_INTERFACE_COMPATIBILITY_MODE),
+];
+
+const REV_15_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Header,
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),
+    SlotAccounting::Field(F_FORM_TYPE),
+    SlotAccounting::Field(F_USE_PURPOSES),
+    SlotAccounting::Field(F_USE_IN_INTERFACE_COMPATIBILITY_MODE),
+    SlotAccounting::ConstDefault("1"),
+];
+
+pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "15",
+        arity: 7,
+        slots: REV_15_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "14",
+        arity: 6,
+        slots: REV_14_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "13",
+        arity: 5,
+        slots: REV_13_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "12",
+        arity: 5,
+        slots: REV_13_SLOTS,
+    },
+];
+
+pub fn form_descriptor_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
+    FORM_DESCRIPTOR_REVISIONS
+        .iter()
+        .find(|spec| spec.revision_tag == tag && spec.arity == arity)
+}
+
+const V8_5_1_ADDED: &[DeltaField] = &[DeltaField {
+    spec: V8_5_1_INTERFACE_MODE_FIELD,
+    xml_anchor: OrderAnchor::After("UsePurposes"),
+    edt_anchor: Some(OrderAnchor::After("usePurposes")),
+}];
+
+pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
+    profile: ProfileId::V8_5_1,
+    revision_override: Some(RevisionSpec {
+        revision_tag: "14",
+        arity: 6,
+        slots: REV_14_SLOTS,
+    }),
+    added_fields: V8_5_1_ADDED,
+    override_fields: &[],
+    compatibility_rules: &[],
+}];
+
+pub const CATALOG_FORM_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::CatalogForm,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "13",
+        arity: 5,
+        slots: REV_13_SLOTS,
+    },
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const DOCUMENT_FORM_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::DocumentForm,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "13",
+        arity: 5,
+        slots: REV_13_SLOTS,
+    },
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};

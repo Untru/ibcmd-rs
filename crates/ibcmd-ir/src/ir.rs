@@ -2,15 +2,59 @@
 //! cross-profile representability / compatibility validation.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
+use crate::md_header::{ObjectBelonging, PropertyState};
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{
-    BraceSlot, CompatibilityRule, FieldId, ObjectKind, ProfileId, ResolvedSchema, ValueKind,
+    BraceSlot, CompatibilityRule, FieldId, FieldSpec, ObjectKind, ProfileId, ResolvedSchema,
+    ValueKind, extension_properties,
 };
 use ibcmd_restructure::brace::Brace;
 
+/// Typed wire-value domain error emitted when a brace slot carries an out-of-range
+/// boolean or enum code (keeps invalid wire values distinct from structural errors).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InvalidWireValue {
+    Boolean(String),
+    Enumeration(i64),
+    NonNumericEnumeration(String),
+}
+
+impl fmt::Display for InvalidWireValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Boolean(value) => write!(f, "expected 0/1, got {value}"),
+            Self::Enumeration(code) => write!(f, "code {code} is not mapped"),
+            Self::NonNumericEnumeration(value) => {
+                write!(f, "expected an integer enum code, got {value}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidWireValue {}
+
 /// Canonical localized string entries `(language, content)`.
 pub type LocalizedText = Vec<(String, String)>;
+
+/// Target storage compatibility tier for heavy DB metadata objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbWriteCompat {
+    /// Pre-8.3.27 compatibility (`Version8_3_24` and earlier): legacy owner tags,
+    /// rev-5 attributes, rev-1 tabular sections, rev-13 standard-attribute bags.
+    Legacy8_3_24,
+    /// Modern `>= 8.3.27` compatibility (`Version8_3_27`, `Version8_5_1`, ...):
+    /// modern owner tags, rev-6 attributes, rev-2 tabular sections with
+    /// `LineNumberLength`, rev-14 standard-attribute bags with `TypeReductionMode`.
+    Modern8_3_27,
+}
+
+impl DbWriteCompat {
+    pub const fn is_modern(self) -> bool {
+        matches!(self, Self::Modern8_3_27)
+    }
+}
 
 /// Canonical picture reference (empty or standard/common picture ref).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,6 +89,108 @@ pub struct GeneratedTypeIr {
     pub category: String,
     pub type_id: String,
     pub value_id: String,
+}
+
+/// One externally stored owned child reference (`<Form>`, `<Template>`) in `<ChildObjects>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedChildRefIr {
+    pub kind: ObjectKind,
+    pub xml_tag: String,
+    pub short_name: String,
+    pub uuid: String,
+}
+
+/// Canonical typed value (`MinValue`, `MaxValue`, `FillValue`, `TypesFilterValue`,
+/// `ChoiceParameters` item values, `FixedArray` items).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TypedValueIr {
+    #[default]
+    Undefined,
+    String(String),
+    Bool(bool),
+    Decimal(String),
+    DateTime(String),
+    DesignTimeRef(String),
+    MdObjectRef(String),
+    TypeDescription(Brace),
+    AccountType(String),
+    FixedArray(Vec<TypedValueIr>),
+}
+
+impl TypedValueIr {
+    pub fn is_undefined(&self) -> bool {
+        matches!(self, Self::Undefined)
+    }
+}
+
+/// Canonical `<LinkByType>` entry (`xr:DataPath` + `xr:LinkItem`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkByTypeIr {
+    pub data_path: String,
+    pub link_item: String,
+}
+
+/// Canonical `<xr:Link>` entry inside `<ChoiceParameterLinks>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceParameterLinkIr {
+    pub name: String,
+    pub data_path: String,
+    pub value_change: String,
+}
+
+/// Canonical `<app:item>` entry inside `<ChoiceParameters>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceParameterIr {
+    pub name: String,
+    pub value: TypedValueIr,
+}
+
+/// Canonical `<xr:StandardAttribute>` property bag entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardAttributeIr {
+    pub name: String,
+    pub link_by_type: Option<LinkByTypeIr>,
+    pub fill_checking: String,
+    pub multi_line: bool,
+    pub fill_from_filling_value: bool,
+    pub create_on_input: String,
+    pub type_reduction_mode: Option<String>,
+    pub max_value: TypedValueIr,
+    pub tool_tip: LocalizedText,
+    pub extended_edit: bool,
+    pub format: LocalizedText,
+    pub choice_form: String,
+    pub quick_choice: String,
+    pub choice_history_on_input: String,
+    pub edit_format: LocalizedText,
+    pub password_mode: bool,
+    pub data_history: String,
+    pub mark_negatives: bool,
+    pub min_value: TypedValueIr,
+    pub synonym: LocalizedText,
+    pub comment: String,
+    pub full_text_search: String,
+    pub choice_parameter_links: Vec<ChoiceParameterLinkIr>,
+    pub fill_value: TypedValueIr,
+    pub mask: String,
+    pub choice_parameters: Vec<ChoiceParameterIr>,
+}
+
+/// Canonical `<xr:Characteristic>` entry inside `<Characteristics>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharacteristicIr {
+    pub types_from: String,
+    pub key_field: String,
+    pub types_filter_field: String,
+    pub types_filter_value: TypedValueIr,
+    pub data_path_field: String,
+    pub multiple_values_use_field: String,
+    pub values_from: String,
+    pub object_field: String,
+    pub type_field: String,
+    pub value_field: String,
+    pub multiple_values_key_field: String,
+    pub multiple_values_order_field: String,
 }
 
 /// Canonical 1C UI color value across CF brace (`{3,...}` / `{4,...}`),
@@ -125,6 +271,13 @@ pub enum IrValue {
     XdtoPackages(Vec<XdtoPackageRef>),
     /// Ordered `(key, value)` string list (e.g. `WebSocketClient.Headers`).
     KeyValueStrings(Vec<(String, String)>),
+    FieldRefList(Vec<String>),
+    StandardAttributes(Vec<StandardAttributeIr>),
+    Characteristics(Vec<CharacteristicIr>),
+    TypedValue(TypedValueIr),
+    LinkByType(Option<LinkByTypeIr>),
+    ChoiceParameterLinks(Vec<ChoiceParameterLinkIr>),
+    ChoiceParameters(Vec<ChoiceParameterIr>),
     Picture(PictureIr),
     Color(ColorIr),
     StyleValue(StyleValueIr),
@@ -133,6 +286,8 @@ pub enum IrValue {
     /// Canonical XML/EDT enum or version token (e.g. `"Automatic"`, `"Top"`, `"Version8_3_27"`).
     /// `None` represents the omitted platform default for tri-state/optional form enums.
     Enum(Option<String>),
+    /// List of enum tokens (e.g. `BasicForm.UsePurposes`).
+    EnumList(Vec<String>),
 }
 
 impl IrValue {
@@ -174,7 +329,7 @@ impl IrValue {
 
     pub fn as_ref_list(&self) -> Option<&[String]> {
         match self {
-            Self::RefList(v) => Some(v.as_slice()),
+            Self::RefList(v) | Self::FieldRefList(v) => Some(v.as_slice()),
             _ => None,
         }
     }
@@ -239,10 +394,16 @@ impl IrValue {
             (Self::Str(v) | Self::Ref(v), Some(d)) => v == d,
             (Self::Str(v) | Self::Ref(v), None) => v.is_empty(),
             (Self::Localized(v), None) => v.is_empty(),
-            (Self::RefList(v), None) => v.is_empty(),
+            (Self::RefList(v) | Self::FieldRefList(v) | Self::EnumList(v), None) => v.is_empty(),
             (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
             (Self::XdtoPackages(v), None) => v.is_empty(),
             (Self::KeyValueStrings(v), None) => v.is_empty(),
+            (Self::StandardAttributes(v), None) => v.is_empty(),
+            (Self::Characteristics(v), None) => v.is_empty(),
+            (Self::TypedValue(v), None) => v.is_undefined(),
+            (Self::LinkByType(v), None) => v.is_none(),
+            (Self::ChoiceParameterLinks(v), None) => v.is_empty(),
+            (Self::ChoiceParameters(v), None) => v.is_empty(),
             (Self::Picture(p), None) => p.is_empty(),
             (Self::TypePattern(p), None) => crate::type_pattern::is_empty_pattern(p),
             _ => false,
@@ -307,7 +468,15 @@ impl IrValue {
             | ValueKind::XdtoQName { .. }
             | ValueKind::XdtoPackageList
             | ValueKind::KeyValueStringList
+            | ValueKind::FieldRefList
+            | ValueKind::StandardAttributes
+            | ValueKind::Characteristics
+            | ValueKind::TypedValue
+            | ValueKind::LinkByType
+            | ValueKind::ChoiceParameterLinks
+            | ValueKind::ChoiceParameters
             | ValueKind::Picture
+            | ValueKind::EnumList(_)
             | ValueKind::Color
             | ValueKind::StyleValue
             | ValueKind::TypeDescription => {
@@ -329,15 +498,40 @@ pub struct IrObject {
     /// destined for a metadata descriptor row. `None` for form controls and
     /// synthetic objects built only for XML/EDT codecs.
     pub header: Option<crate::md_header::MdObjectHeader>,
+    /// Generated runtime types (`<InternalInfo><xr:GeneratedType>` / `<producedTypes>`).
+    pub generated_types: Vec<GeneratedTypeIr>,
+    /// A raw adopted section used 0 for an inherited line length. Sparse
+    /// XML/EDT lacks this storage detail and writes the platform default 9.
+    pub inherited_line_length_zero: bool,
+    /// Inline nested child objects stored inside the parent row
+    /// (e.g. `Attribute`, `TabularSection`, `Command`, `Operation` -> `Parameter`,
+    /// `URLTemplate` -> `Method`, `IntegrationServiceChannel`).
+    pub children: Vec<IrObject>,
+    /// External owned child references (`Form`, `Template`) in document order.
+    pub owned_refs: Vec<OwnedChildRefIr>,
     /// Direct child object short names (e.g. nested `<Subsystem>` names in `<ChildObjects>`).
     pub child_names: Vec<String>,
     /// Direct child object UUIDs in document order (used by brace encode/decode).
     pub child_uuids: Vec<String>,
-    /// Generated runtime types (`<InternalInfo><xr:GeneratedType>` / `<producedTypes>`).
-    pub generated_types: Vec<GeneratedTypeIr>,
-    /// Inline nested child objects stored inside the parent row
-    /// (e.g. `Operation` -> `Parameter`, `URLTemplate` -> `Method`, `IntegrationServiceChannel`).
-    pub children: Vec<IrObject>,
+}
+
+/// Identity, comments and Document.RegisterRecords are present independently
+/// of the controls in an adopted header (see the CFE writer).
+pub(crate) fn db_control_id(kind: ObjectKind, field: &FieldSpec) -> Option<&'static str> {
+    if matches!(
+        field.brace,
+        BraceSlot::HeaderUuid
+            | BraceSlot::HeaderName
+            | BraceSlot::HeaderComment
+            | BraceSlot::HeaderBelonging
+    ) || extension_properties::always_printed_properties(kind.xml_name())
+        .contains(&field.xml.tag)
+        || extension_properties::adopted_omitted_properties(kind.xml_name())
+            .contains(&field.xml.tag)
+    {
+        return None;
+    }
+    field.property_id
 }
 
 /// Builds the canonical md-header from an object whose XML/EDT fields have
@@ -367,9 +561,7 @@ pub(crate) fn header_from_fields(
         .unwrap_or_default()
         .to_owned();
     let mut header = crate::md_header::MdObjectHeader::native(uuid, name, synonym, comment);
-    if let Some(value) = slot_value(BraceSlot::HeaderBelonging).and_then(IrValue::as_str)
-        && value.eq_ignore_ascii_case("Adopted")
-    {
+    if object.is_adopted() {
         header.belonging = crate::md_header::ObjectBelonging::Adopted;
     }
     if let Some(value) = slot_value(BraceSlot::HeaderExtendedObject).and_then(IrValue::as_str)
@@ -377,6 +569,20 @@ pub(crate) fn header_from_fields(
         && !value.eq_ignore_ascii_case("00000000-0000-0000-0000-000000000000")
     {
         header.extended_configuration_object = Some(value.to_ascii_lowercase());
+    }
+    if object.adopted_db_extension().is_some() {
+        // In Designer XML a checked scalar is the property itself. State 0
+        // and a missing control produce identical XML. Never invent zero
+        // entries for the unlisted fields or infer controls from brace defaults.
+        for field in schema.xml_fields_iter() {
+            if object.get(field.id).is_some()
+                && let Some(guid) = db_control_id(object.kind, field)
+            {
+                header
+                    .property_states
+                    .push((guid.into(), PropertyState::Recorded));
+            }
+        }
     }
     header
 }
@@ -388,10 +594,12 @@ impl IrObject {
             uuid: uuid.into().to_ascii_lowercase(),
             fields: BTreeMap::new(),
             header: None,
-            child_names: Vec::new(),
-            child_uuids: Vec::new(),
             generated_types: Vec::new(),
             children: Vec::new(),
+            owned_refs: Vec::new(),
+            inherited_line_length_zero: false,
+            child_names: Vec::new(),
+            child_uuids: Vec::new(),
         }
     }
 
@@ -441,6 +649,77 @@ impl IrObject {
             .or_else(|| self.header.as_ref().map(|header| header.name.as_str()))
             .unwrap_or("")
     }
+
+    pub fn is_adopted(&self) -> bool {
+        if let Some(value) = self.get(ibcmd_format_schema::md_object::F_OBJECT_BELONGING) {
+            return matches!(value.as_str(), Some("1" | "Adopted" | "adopted"));
+        }
+        self.header
+            .as_ref()
+            .is_some_and(|h| h.belonging == crate::md_header::ObjectBelonging::Adopted)
+    }
+
+    pub(crate) fn adopted_db_extension(&self) -> Option<&'static str> {
+        let class = match self.kind {
+            ObjectKind::Catalog => "CatalogExtension",
+            ObjectKind::Document => "DocumentExtension",
+            ObjectKind::CatalogAttribute
+            | ObjectKind::DocumentAttribute
+            | ObjectKind::TabularSectionAttribute => "BasicFeatureExtension",
+            ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection => {
+                "MdObjectExtension"
+            }
+            _ => return None,
+        };
+        self.is_adopted().then_some(class)
+    }
+
+    /// The direct codecs project ordinary checked fields. The CFE wrappers
+    /// handle modules and widened values after normalizing the row header.
+    pub(crate) fn checked_db_extension(
+        &self,
+        schema: &ResolvedSchema,
+    ) -> Result<Option<&'static str>> {
+        let extension = self.adopted_db_extension();
+        if extension.is_some()
+            && let Some(header) = &self.header
+        {
+            if !header.added_values.is_empty() {
+                bail!("{:?}: added values require the CFE projection", self.kind);
+            }
+            for (guid, state) in &header.property_states {
+                if *state != PropertyState::NotControlled
+                    && (*state != PropertyState::Recorded
+                        || schema.field_by_property_id(guid).is_none())
+                {
+                    bail!(
+                        "{:?}: {state:?} property {guid} requires the CFE projection",
+                        self.kind
+                    );
+                }
+            }
+        }
+        Ok(extension)
+    }
+
+    pub(crate) fn inherited_db_field(&self, field: &FieldSpec) -> bool {
+        if extension_properties::adopted_omitted_properties(self.kind.xml_name())
+            .contains(&field.xml.tag)
+        {
+            return true;
+        }
+        let Some(guid) = db_control_id(self.kind, field) else {
+            return false;
+        };
+        match &self.header {
+            Some(header) if header.belonging == ObjectBelonging::Adopted => {
+                !header.property_states.iter().any(|(id, state)| {
+                    id.eq_ignore_ascii_case(guid) && *state != PropertyState::NotControlled
+                })
+            }
+            _ => self.get(field.id).is_none(),
+        }
+    }
 }
 
 /// Canonical representation of a managed form root plus typed child controls.
@@ -480,9 +759,52 @@ pub trait RefResolver {
     }
 
     /// Whether unresolved design-time references (e.g. `Subsystem.Content`,
-    /// `WebService.XDTOPackages`) may fall back to their raw UUID text on decode.
+    /// `WebService.XDTOPackages`, DB object references) may fall back to their
+    /// raw UUID text on decode.
     fn allow_raw_unresolved_refs(&self) -> bool {
         false
+    }
+
+    /// Database object properties can require resolved names even where
+    /// other lists (for example Subsystem.Content) preserve missing UUIDs.
+    fn allow_raw_unresolved_db_refs(&self) -> bool {
+        self.allow_raw_unresolved_refs()
+    }
+
+    /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
+    fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {
+        false
+    }
+
+    /// Resolves a predefined item name on `kind.name` to its UUID (compile direction).
+    fn predefined_item_id(&self, _kind: &str, _name: &str, _item: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Resolves a predefined item UUID to its short name (export direction).
+    fn predefined_item_name(&self, _uuid: &str) -> Option<&str> {
+        None
+    }
+
+    /// Resolves a base-configuration design-time owner (`Enum.X`, `Catalog.Y`) for an adopted type id.
+    fn base_design_time_owner(&self, _type_id: &str) -> Option<&str> {
+        None
+    }
+
+    /// Resolves a base-configuration enum value UUID for an adopted enum ref type.
+    fn resolve_base_enum_value(
+        &self,
+        _type_id: &str,
+        _owner: &str,
+        _value_uuid: &str,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Returns `Some(true)` when a declared `Type` pattern is known to exclude `xs:string`
+    /// (used to normalize empty-string `FillValue` to `<FillValue xsi:nil="true"/>`).
+    fn type_excludes_string(&self, _pattern: &Brace) -> Option<bool> {
+        None
     }
 }
 
@@ -575,11 +897,6 @@ fn check_palette_representability(object: &IrObject, target_profile: ProfileId) 
 
 /// Fail-closed check: verifies every non-default property stored in `object`
 /// can be losslessly represented in `target_profile`.
-///
-/// If an object carries a `V8_5_1`-only property (such as
-/// `Form.ChildItemsTitleLocation = Top`, `Table.MarkRequiredComplete = false`,
-/// or `Configuration.Caption`) with an explicit non-default value and the
-/// caller targets `V8_3_27`, this returns an error before any bytes are emitted.
 pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
     check_palette_representability(object, target_profile)?;
     let target_schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
@@ -607,18 +924,25 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
             }
             continue;
         }
-        // Field is not present in `target_profile`. Only an omitted/empty
-        // default can be dropped without loss; any explicit value fails closed.
         let is_empty_default = matches!(value, IrValue::Enum(None))
             || matches!(value, IrValue::Localized(v) if v.is_empty())
             || matches!(value, IrValue::Str(s) | IrValue::Ref(s) if s.is_empty())
-            || matches!(value, IrValue::RefList(v) if v.is_empty())
+            || matches!(
+                value,
+                IrValue::RefList(v) | IrValue::FieldRefList(v) | IrValue::EnumList(v) if v.is_empty()
+            )
             || matches!(
                 value,
                 IrValue::XdtoQName { namespace, name } if namespace.is_empty() && name.is_empty()
             )
             || matches!(value, IrValue::XdtoPackages(v) if v.is_empty())
             || matches!(value, IrValue::KeyValueStrings(v) if v.is_empty())
+            || matches!(value, IrValue::StandardAttributes(v) if v.is_empty())
+            || matches!(value, IrValue::Characteristics(v) if v.is_empty())
+            || matches!(value, IrValue::TypedValue(v) if v.is_undefined())
+            || matches!(value, IrValue::LinkByType(None))
+            || matches!(value, IrValue::ChoiceParameterLinks(v) if v.is_empty())
+            || matches!(value, IrValue::ChoiceParameters(v) if v.is_empty())
             || matches!(value, IrValue::Picture(p) if p.is_empty())
             || matches!(value, IrValue::TypePattern(p) if crate::type_pattern::is_empty_pattern(p));
         if !is_empty_default {
@@ -638,10 +962,6 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
 }
 
 /// Fail-closed check against an already-resolved target schema.
-///
-/// Fields absent from `target_schema` are intentionally dropped: a writer
-/// targeting an older schema revision omits newer properties instead of
-/// refusing the downgrade.
 pub fn check_schema_representability(
     object: &IrObject,
     target_schema: &ResolvedSchema,

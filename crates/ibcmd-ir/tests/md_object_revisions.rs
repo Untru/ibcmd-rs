@@ -645,24 +645,24 @@ fn common_module_invalid_xml_and_tuple_fail_closed() {
     let bad_server_call = parse(&format!(
         "{{12,{{3,{{1,0,{U}}},\"Модуль\",{{0}},\"\",0,0,{NIL},0}},0,1,0,1,0,0,0,9}}"
     ));
-    use ibcmd_ir::brace_codec::UnsupportedDescriptorValue;
+    use ibcmd_ir::InvalidWireValue;
     assert!(
         decode_tuple(&bad_server_call, &schema, &resolver)
             .unwrap_err()
-            .is::<UnsupportedDescriptorValue>()
+            .is::<InvalidWireValue>()
     );
     let invalid_reuse = parse(&format!(
         "{{12,{{3,{{1,0,{U}}},\"Модуль\",{{0}},\"\",0,0,{NIL},0}},0,1,0,1,0,0,99,0}}"
     ));
     let error = decode_tuple(&invalid_reuse, &schema, &resolver).unwrap_err();
     assert!(matches!(
-        error.downcast_ref::<UnsupportedDescriptorValue>(),
-        Some(UnsupportedDescriptorValue::Enumeration(99))
+        error.downcast_ref::<InvalidWireValue>(),
+        Some(InvalidWireValue::Enumeration(99))
     ));
     assert!(
         !decode_tuple(&wrong_revision, &schema, &resolver)
             .unwrap_err()
-            .is::<UnsupportedDescriptorValue>()
+            .is::<InvalidWireValue>()
     );
 }
 

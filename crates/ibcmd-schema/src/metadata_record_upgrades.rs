@@ -43,14 +43,6 @@ pub fn enum_owner_upgrade(revision: &str, members: usize) -> Option<OwnerRecordU
 pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerRecordUpgrade> {
     let (target_revision, appended_members) = match (revision, members) {
         ("29", 47) => ("30", ",0,0"),
-        // ЗУП 3.1.18: eight catalogs of revision 55 end where revision 56
-        // appends its last two zero slots, as 54 does (`УслугиСервиса`).
-        ("54" | "55", 59) => ("56", ",0,0"),
-        ("52" | "53", 58) => ("56", ",0,0,0"),
-        ("46" | "47", 53) => ("56", ",2,{1,{0,0}},0,{1,2,0},0,0,0,0"),
-        ("38", 51) => ("40", ",0,0"),
-        ("37", 50) => ("40", ",0,0,0"),
-        ("34", 46) => ("40", ",2,{1,{0,0}},{1,2,0},0,0,0,0"),
         // ChartOfCharacteristicTypes: revision 32 (56 members) ends before
         // revision 34's (59 members) three trailing data-history slots
         // (`DataHistory`, `UpdateDataHistoryImmediatelyAfterWrite`,
@@ -76,36 +68,9 @@ pub struct AttributeWrapperUpgrade {
     pub appended_members: &'static str,
 }
 
-/// Catalog/document/tabular-section wrappers; later variants already contain history.
+/// Wave-2 tabular-section/register/task attribute wrappers; `CatalogAttribute`
+/// and `DocumentAttribute` historical wrappers are decoded declaratively in `ibcmd-ir`.
 pub const ATTRIBUTE_WRAPPER_UPGRADES: &[AttributeWrapperUpgrade] = &[
-    AttributeWrapperUpgrade {
-        collection_id: "cf4abea7-37b2-11d4-940f-008048da11f9",
-        source_revision: "3",
-        source_members: 5,
-        target_revision: "5",
-        appended_members: ",1",
-    },
-    AttributeWrapperUpgrade {
-        collection_id: "cf4abea7-37b2-11d4-940f-008048da11f9",
-        source_revision: "4",
-        source_members: 6,
-        target_revision: "5",
-        appended_members: "",
-    },
-    AttributeWrapperUpgrade {
-        collection_id: "45e46cbc-3e24-4165-8b7b-cc98a6f80211",
-        source_revision: "3",
-        source_members: 4,
-        target_revision: "5",
-        appended_members: ",1",
-    },
-    AttributeWrapperUpgrade {
-        collection_id: "45e46cbc-3e24-4165-8b7b-cc98a6f80211",
-        source_revision: "4",
-        source_members: 5,
-        target_revision: "5",
-        appended_members: "",
-    },
     AttributeWrapperUpgrade {
         collection_id: "888744e1-b616-11d4-9436-004095e12fc7",
         source_revision: "6",
@@ -392,16 +357,17 @@ mod tests {
             "1", 9, "6"
         ));
         assert!(history_owner_upgrade("999", 53).is_none());
-        assert_eq!(
-            history_owner_upgrade("46", 53).unwrap().target_revision,
-            "56"
-        );
-        assert!(!ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{24,x}"));
-        assert!(ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{27,x}"));
+        // Catalog and Document historical owner revisions are decoded declaratively in `ibcmd-ir`.
+        assert!(history_owner_upgrade("46", 53).is_none());
+        assert!(history_owner_upgrade("55", 59).is_none());
+        assert!(history_owner_upgrade("34", 46).is_none());
+        assert!(history_owner_upgrade("38", 51).is_none());
+        assert!(!ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("6", 4, "{24,x}"));
+        assert!(ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("6", 4, "{27,x}"));
         assert!(!LegacyMetadataRecordLayout::common_command_envelope("2", 3));
     }
     #[test]
-    fn older_register_children_and_catalog_owners_have_upgrades() {
+    fn older_register_children_and_wave2_owners_have_upgrades() {
         let wrapper = |collection: &str, revision: &str, members: usize| {
             ATTRIBUTE_WRAPPER_UPGRADES.iter().find(|upgrade| {
                 upgrade.collection_id == collection && upgrade.accepts(revision, members, "{27,x}")
@@ -423,11 +389,6 @@ mod tests {
                 (target, appended)
             );
         }
-        let catalog = history_owner_upgrade("55", 59).unwrap();
-        assert_eq!(
-            (catalog.target_revision, catalog.appended_members),
-            ("56", ",0,0")
-        );
         let cct = history_owner_upgrade("32", 56).unwrap();
         assert_eq!(
             (cct.target_revision, cct.appended_members),

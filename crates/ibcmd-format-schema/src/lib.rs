@@ -14,6 +14,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod basic_db_object;
+pub mod basic_feature;
+pub mod basic_form;
+pub mod basic_tabular_section;
+pub mod basic_template;
 pub mod bot;
 pub mod builtin_types;
 pub mod catalog;
@@ -26,6 +31,7 @@ pub mod common_picture;
 pub mod common_template;
 pub mod configuration;
 pub mod configuration_root;
+pub mod document;
 pub mod edt;
 pub mod extension_properties;
 pub mod form;
@@ -162,6 +168,17 @@ pub enum ObjectKind {
     Bot,
     WebSocketClient,
     Catalog,
+    CatalogAttribute,
+    CatalogTabularSection,
+    CatalogCommand,
+    CatalogForm,
+    Document,
+    DocumentAttribute,
+    DocumentTabularSection,
+    DocumentCommand,
+    DocumentForm,
+    TabularSectionAttribute,
+    Template,
     Form,
     FormTable,
     FormInputField,
@@ -202,6 +219,17 @@ impl ObjectKind {
         ObjectKind::Bot,
         ObjectKind::WebSocketClient,
         ObjectKind::Catalog,
+        ObjectKind::CatalogAttribute,
+        ObjectKind::CatalogTabularSection,
+        ObjectKind::CatalogCommand,
+        ObjectKind::CatalogForm,
+        ObjectKind::Document,
+        ObjectKind::DocumentAttribute,
+        ObjectKind::DocumentTabularSection,
+        ObjectKind::DocumentCommand,
+        ObjectKind::DocumentForm,
+        ObjectKind::TabularSectionAttribute,
+        ObjectKind::Template,
         ObjectKind::Form,
         ObjectKind::FormTable,
         ObjectKind::FormInputField,
@@ -243,7 +271,14 @@ impl ObjectKind {
             Self::Bot => "Bot",
             Self::WebSocketClient => "WebSocketClient",
             Self::Catalog => "Catalog",
-            Self::Form => "Form",
+            Self::CatalogAttribute | Self::DocumentAttribute | Self::TabularSectionAttribute => {
+                "Attribute"
+            }
+            Self::CatalogTabularSection | Self::DocumentTabularSection => "TabularSection",
+            Self::CatalogCommand | Self::DocumentCommand => "Command",
+            Self::CatalogForm | Self::DocumentForm | Self::Form => "Form",
+            Self::Document => "Document",
+            Self::Template => "Template",
             Self::FormTable => "Table",
             Self::FormInputField => "InputField",
             Self::FormButton => "Button",
@@ -285,7 +320,18 @@ impl ObjectKind {
             Self::Bot => Some("mdclass:Bot"),
             Self::WebSocketClient => Some("mdclass:WebSocketClient"),
             Self::Catalog => Some("mdclass:Catalog"),
-            Self::Form
+            Self::Document => Some("mdclass:Document"),
+            Self::CatalogAttribute
+            | Self::CatalogTabularSection
+            | Self::CatalogCommand
+            | Self::CatalogForm
+            | Self::DocumentAttribute
+            | Self::DocumentTabularSection
+            | Self::DocumentCommand
+            | Self::DocumentForm
+            | Self::TabularSectionAttribute
+            | Self::Template
+            | Self::Form
             | Self::FormTable
             | Self::FormInputField
             | Self::FormButton
@@ -365,6 +411,13 @@ pub enum ValueKind {
     XdtoPackageList,
     /// `WebSocketClient.Headers` key/value string pairs stored as a brace `ValueList` of `KeyAndValue`.
     KeyValueStringList,
+    FieldRefList,
+    StandardAttributes,
+    Characteristics,
+    TypedValue,
+    LinkByType,
+    ChoiceParameterLinks,
+    ChoiceParameters,
     Picture,
     Color,
     StyleValue,
@@ -372,6 +425,7 @@ pub enum ValueKind {
     Shortcut,
     TypeDescription,
     Enum(&'static ValueMap),
+    EnumList(&'static ValueMap),
     VersionToken,
 }
 
@@ -535,14 +589,18 @@ pub enum SlotAccounting {
     RevisionTag,
     /// Standard `{3,{1,0,<uuid>},...}` metadata header.
     Header,
+    /// Wrapped `{0, <header>}` metadata header used by DB metadata objects and tabular sections.
+    WrappedHeader,
+    /// Generated type `TypeId` UUID for the named category (`"Object"`, `"Ref"`, `"Manager"`, ...).
+    GeneratedTypeId(&'static str),
+    /// Generated type `ValueId` UUID for the named category.
+    GeneratedValueId(&'static str),
     /// Decoded by the named [`FieldSpec`].
     Field(FieldId),
     /// Secondary coordinate of a [`BraceSlot::TuplePair`] or split field (primary slot holds `Field(id)`).
     FieldPairSecond(FieldId),
-    /// Generated type UUID (`<xr:TypeId>` / `typeId`) for a [`ProducedTypeSpec`] category.
-    GeneratedTypeId(&'static str),
-    /// Generated value type UUID (`<xr:ValueId>` / `valueTypeId`) for a [`ProducedTypeSpec`] category.
-    GeneratedValueId(&'static str),
+    /// Nested tuple holding several fields in positional order (e.g. `InputModes`).
+    FieldGroup(&'static [FieldId]),
     /// Proven constant default verified fail-closed on decode.
     ConstDefault(&'static str),
     /// Field observed to vary without driving `<Properties>` output (explicitly audited).
@@ -628,7 +686,7 @@ pub struct ResolvedSchema {
     edt_indices: HashMap<&'static str, usize>,
 }
 
-const OBJECT_KIND_COUNT: usize = 36;
+const OBJECT_KIND_COUNT: usize = ObjectKind::ALL.len();
 const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
@@ -660,16 +718,27 @@ fn kind_index(kind: ObjectKind) -> usize {
         ObjectKind::Bot => 23,
         ObjectKind::WebSocketClient => 24,
         ObjectKind::Catalog => 25,
-        ObjectKind::Form => 26,
-        ObjectKind::FormTable => 27,
-        ObjectKind::FormInputField => 28,
-        ObjectKind::FormButton => 29,
-        ObjectKind::FormPage => 30,
-        ObjectKind::FormUsualGroup => 31,
-        ObjectKind::FormPictureDecoration => 32,
-        ObjectKind::FormField => 33,
-        ObjectKind::FormCheckBoxField => 34,
-        ObjectKind::FormPictureField => 35,
+        ObjectKind::CatalogAttribute => 26,
+        ObjectKind::CatalogTabularSection => 27,
+        ObjectKind::CatalogCommand => 28,
+        ObjectKind::CatalogForm => 29,
+        ObjectKind::Document => 30,
+        ObjectKind::DocumentAttribute => 31,
+        ObjectKind::DocumentTabularSection => 32,
+        ObjectKind::DocumentCommand => 33,
+        ObjectKind::DocumentForm => 34,
+        ObjectKind::TabularSectionAttribute => 35,
+        ObjectKind::Template => 36,
+        ObjectKind::Form => 37,
+        ObjectKind::FormTable => 38,
+        ObjectKind::FormInputField => 39,
+        ObjectKind::FormButton => 40,
+        ObjectKind::FormPage => 41,
+        ObjectKind::FormUsualGroup => 42,
+        ObjectKind::FormPictureDecoration => 43,
+        ObjectKind::FormField => 44,
+        ObjectKind::FormCheckBoxField => 45,
+        ObjectKind::FormPictureField => 46,
     }
 }
 
@@ -993,6 +1062,16 @@ impl ResolvedSchema {
                         self.kind, self.profile
                     ));
                 }
+                SlotAccounting::FieldGroup(group) => {
+                    for &id in *group {
+                        if self.field(id).is_none() {
+                            return Err(format!(
+                                "{:?}@{:?}: field-group slot {index} references undeclared FieldId {}",
+                                self.kind, self.profile, id.0
+                            ));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1067,6 +1146,18 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         }
         ObjectKind::Bot => Some(md_object::MdClass::Bot),
         ObjectKind::WebSocketClient => Some(md_object::MdClass::WebSocketClient),
+        ObjectKind::Catalog => Some(md_object::MdClass::Catalog),
+        ObjectKind::CatalogAttribute => Some(md_object::MdClass::CatalogAttribute),
+        ObjectKind::CatalogTabularSection => Some(md_object::MdClass::CatalogTabularSection),
+        ObjectKind::CatalogCommand => Some(md_object::MdClass::CatalogCommand),
+        ObjectKind::CatalogForm => Some(md_object::MdClass::CatalogForm),
+        ObjectKind::Document => Some(md_object::MdClass::Document),
+        ObjectKind::DocumentAttribute => Some(md_object::MdClass::DocumentAttribute),
+        ObjectKind::DocumentTabularSection => Some(md_object::MdClass::DocumentTabularSection),
+        ObjectKind::DocumentCommand => Some(md_object::MdClass::DocumentCommand),
+        ObjectKind::DocumentForm => Some(md_object::MdClass::DocumentForm),
+        ObjectKind::TabularSectionAttribute => Some(md_object::MdClass::TabularSectionAttribute),
+        ObjectKind::Template => Some(md_object::MdClass::Template),
         _ => None,
     }
 }
@@ -1109,6 +1200,38 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
         ObjectKind::Bot => (&bot::BASE, bot::DELTAS),
         ObjectKind::WebSocketClient => (&websocket_client::BASE, websocket_client::DELTAS),
         ObjectKind::Catalog => (&catalog::BASE, catalog::DELTAS),
+        ObjectKind::CatalogAttribute => (
+            &basic_feature::CATALOG_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::CatalogTabularSection => (
+            &basic_tabular_section::CATALOG_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::CatalogCommand => (
+            &common_command::CATALOG_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::CatalogForm => (&basic_form::CATALOG_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::Document => (&document::BASE, document::DELTAS),
+        ObjectKind::DocumentAttribute => (
+            &basic_feature::DOCUMENT_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::DocumentTabularSection => (
+            &basic_tabular_section::DOCUMENT_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::DocumentCommand => (
+            &common_command::DOCUMENT_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::DocumentForm => (&basic_form::DOCUMENT_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::TabularSectionAttribute => (
+            &basic_feature::TABULAR_SECTION_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::Template => (&basic_template::BASE, basic_template::DELTAS),
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
         ObjectKind::FormTable => (&form::TABLE_BASE, form::TABLE_DELTAS),
         ObjectKind::FormInputField => (&form::INPUT_FIELD_BASE, form::INPUT_FIELD_DELTAS),
@@ -1238,6 +1361,102 @@ mod tests {
         assert!(
             v3.xml_fields_iter()
                 .any(|field| field.id == command_group::F_CATEGORY)
+        );
+    }
+
+    #[test]
+    fn basic_db_object_hierarchy_and_property_ids_are_inherited() {
+        for (kind, base_fields) in [
+            (ObjectKind::Catalog, catalog::BASE.fields),
+            (ObjectKind::Document, document::BASE.fields),
+            (
+                ObjectKind::CatalogAttribute,
+                basic_feature::CATALOG_ATTRIBUTE_BASE.fields,
+            ),
+            (
+                ObjectKind::DocumentAttribute,
+                basic_feature::DOCUMENT_ATTRIBUTE_BASE.fields,
+            ),
+            (
+                ObjectKind::TabularSectionAttribute,
+                basic_feature::TABULAR_SECTION_ATTRIBUTE_BASE.fields,
+            ),
+            (
+                ObjectKind::CatalogTabularSection,
+                basic_tabular_section::CATALOG_TABULAR_SECTION_BASE.fields,
+            ),
+            (
+                ObjectKind::DocumentTabularSection,
+                basic_tabular_section::DOCUMENT_TABULAR_SECTION_BASE.fields,
+            ),
+            (
+                ObjectKind::CatalogCommand,
+                common_command::CATALOG_COMMAND_BASE.fields,
+            ),
+            (
+                ObjectKind::DocumentCommand,
+                common_command::DOCUMENT_COMMAND_BASE.fields,
+            ),
+            (
+                ObjectKind::CatalogForm,
+                basic_form::CATALOG_FORM_BASE.fields,
+            ),
+            (
+                ObjectKind::DocumentForm,
+                basic_form::DOCUMENT_FORM_BASE.fields,
+            ),
+            (ObjectKind::Template, basic_template::BASE.fields),
+        ] {
+            assert!(
+                base_fields.is_empty(),
+                "{kind:?} must inherit fields via ClassSchema::parents with BASE.fields = &[]"
+            );
+            let schema = ResolvedSchema::resolve(kind, ProfileId::V8_3_27);
+            assert!(schema.field(md_object::F_NAME).is_some());
+            assert!(
+                schema.fields.iter().all(|f| f.property_id.is_some()),
+                "{kind:?} has a field without @MdProperty property_id"
+            );
+        }
+
+        let catalog = ResolvedSchema::resolve(ObjectKind::Catalog, ProfileId::V8_3_27);
+        assert_eq!(
+            catalog
+                .field_by_property_id("b69601f1-4cf6-11d4-9415-008048da11f9")
+                .unwrap()
+                .id,
+            catalog::F_CHECK_UNIQUE
+        );
+        assert_eq!(
+            catalog
+                .field_by_property_id("9288a8ed-b259-46d0-a8e3-70d87956ff2d")
+                .unwrap()
+                .id,
+            basic_db_object::F_DATA_HISTORY
+        );
+
+        let document = ResolvedSchema::resolve(ObjectKind::Document, ProfileId::V8_3_27);
+        assert_eq!(
+            document
+                .field_by_property_id("8336a121-59b3-427d-8e49-1c813662a550")
+                .unwrap()
+                .id,
+            document::F_CHECK_UNIQUE
+        );
+        assert_eq!(
+            document
+                .field_by_property_id("05720713-cc30-4c4e-a417-87b1676d8d85")
+                .unwrap()
+                .id,
+            document::F_AUTONUMBERING
+        );
+
+        let cat_cmd = ResolvedSchema::resolve(ObjectKind::CatalogCommand, ProfileId::V8_3_27);
+        assert!(cat_cmd.field(common_command::F_GROUP).is_some());
+        assert!(
+            cat_cmd
+                .field(common_command::F_INCLUDE_HELP_IN_CONTENTS)
+                .is_none()
         );
     }
 

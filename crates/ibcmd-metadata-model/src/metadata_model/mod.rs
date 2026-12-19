@@ -677,6 +677,10 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
     fn type_id_of(&self, full_name: &str) -> Option<&str> {
         self.0.index.generated_type_id(full_name)
     }
+
+    fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
+        types::predefined_item_id(kind, name, item, self.0).map(Some)
+    }
 }
 
 /// Resolver over the export-time name index.
@@ -698,9 +702,37 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
     fn type_qname_of(&self, type_id: &str) -> Option<&str> {
         self.0.type_override(type_id)
     }
-
     fn allow_raw_unresolved_refs(&self) -> bool {
         true
+    }
+
+    fn allow_raw_unresolved_db_refs(&self) -> bool {
+        self.0.raw_unresolved_refs()
+    }
+
+    fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
+        self.0.inherits_tabular_line_length(ts_uuid)
+    }
+
+    fn predefined_item_name(&self, uuid: &str) -> Option<&str> {
+        self.0.predefined(uuid)
+    }
+
+    fn base_design_time_owner(&self, type_id: &str) -> Option<&str> {
+        self.0.base_design_time_owner(type_id)
+    }
+
+    fn resolve_base_enum_value(
+        &self,
+        type_id: &str,
+        owner: &str,
+        value_uuid: &str,
+    ) -> Result<Option<String>> {
+        self.0.resolve_base_enum_value(type_id, owner, value_uuid)
+    }
+
+    fn type_excludes_string(&self, pattern: &Brace) -> Option<bool> {
+        types::export::pattern_excludes_string(pattern, self.0)
     }
 }
 
@@ -909,7 +941,8 @@ fn compile_descriptor_with_layout(
 ) -> Result<Vec<u8>> {
     validate_orphan_characteristics_source(kind, xml, context)?;
     if let Some(codec) = ir_codec::for_kind(kind) {
-        let tree = ir_codec::compile_row_from_xml(codec, xml, context)?;
+        let tree =
+            ir_codec::compile_row_from_xml(codec, xml, context, matches!(layout, Layout::Writer))?;
         return Ok(serialize_row(&descriptor_for_dialect(
             tree,
             &context.version,

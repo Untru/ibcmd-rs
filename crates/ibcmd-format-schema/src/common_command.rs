@@ -46,6 +46,10 @@ pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
 
 /// The `CommonCommand` class UUID stored in the descriptor identity tuple.
 pub const COMMON_COMMAND_CLASS: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
+/// The `CatalogCommand` class UUID (`MdClass.xcore`).
+pub const CATALOG_COMMAND_CLASS: &str = "4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6";
+/// The `DocumentCommand` class UUID (`MdClass.xcore`).
+pub const DOCUMENT_COMMAND_CLASS: &str = "b544fc6a-2ba3-4885-8fb2-cb289fb6d65e";
 /// Namespace prefix of a `CommandGroup` metadata reference.
 pub const COMMAND_GROUP_REFERENCE_PREFIX: &str = "CommandGroup.";
 /// Explicit stored UUID fallback in the descriptor XML vocabulary.
@@ -548,6 +552,152 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
         slots: DETAILS_REV_9_SLOTS,
     },
     // Fields come from the EDT class hierarchy in `ResolvedSchema::resolve`.
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+/// Designer XML `<Properties>` order for owned commands (`CatalogCommand`,
+/// `DocumentCommand`): inherits `BasicCommand` without `IncludeHelpInContents`.
+/// Owned commands emit parameter fields (`CommandParameterType`, `ParameterUseMode`,
+/// `ModifiesData`) before presentation fields (`Representation`, `ToolTip`,
+/// `Picture`, `Shortcut`).
+const OWNED_COMMAND_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_GROUP,
+    F_COMMAND_PARAMETER_TYPE,
+    F_PARAMETER_USE_MODE,
+    F_MODIFIES_DATA,
+    F_REPRESENTATION,
+    F_TOOLTIP,
+    F_PICTURE,
+    F_SHORTCUT,
+    F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
+];
+
+/// EDT `.mdo` emission order for owned commands.
+const OWNED_COMMAND_EDT_ORDER: &[FieldId] = &[
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_OBJECT_BELONGING,
+    F_EXTENDED_OBJECT,
+    F_GROUP,
+    F_COMMAND_PARAMETER_TYPE,
+    F_PARAMETER_USE_MODE,
+    F_MODIFIES_DATA,
+    F_REPRESENTATION,
+    F_TOOLTIP,
+    F_PICTURE,
+    F_SHORTCUT,
+    F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
+];
+
+/// `CatalogCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
+pub const CATALOG_COMMAND: ClassSchema = ClassSchema {
+    class: MdClass::CatalogCommand,
+    parents: &[MdClass::BasicCommand],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(OWNED_COMMAND_XML_ORDER),
+    edt_order: Some(OWNED_COMMAND_EDT_ORDER),
+};
+
+/// `DocumentCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
+pub const DOCUMENT_COMMAND: ClassSchema = ClassSchema {
+    class: MdClass::DocumentCommand,
+    parents: &[MdClass::BasicCommand],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(OWNED_COMMAND_XML_ORDER),
+    edt_order: Some(OWNED_COMMAND_EDT_ORDER),
+};
+
+/// Owned command details tuple (revisions `7`/`8`, 12 slots): slot 6 is always `0`.
+pub const OWNED_DETAILS_REV_7_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Field(F_PICTURE),
+    SlotAccounting::Field(F_REPRESENTATION),
+    SlotAccounting::Field(F_TOOLTIP),
+    SlotAccounting::ConstDefault("1"),
+    SlotAccounting::Field(F_SHORTCUT),
+    SlotAccounting::ConstDefault("0"),
+    SlotAccounting::Field(F_GROUP),
+    SlotAccounting::Field(F_COMMAND_PARAMETER_TYPE),
+    SlotAccounting::Header,
+    SlotAccounting::Field(F_MODIFIES_DATA),
+    SlotAccounting::Field(F_PARAMETER_USE_MODE),
+];
+
+/// Owned command details tuple (revision `9`, 13 slots): slot 6 is always `0`.
+pub const OWNED_DETAILS_REV_9_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Field(F_PICTURE),
+    SlotAccounting::Field(F_REPRESENTATION),
+    SlotAccounting::Field(F_TOOLTIP),
+    SlotAccounting::ConstDefault("1"),
+    SlotAccounting::Field(F_SHORTCUT),
+    SlotAccounting::ConstDefault("0"),
+    SlotAccounting::Field(F_GROUP),
+    SlotAccounting::Field(F_COMMAND_PARAMETER_TYPE),
+    SlotAccounting::Header,
+    SlotAccounting::Field(F_MODIFIES_DATA),
+    SlotAccounting::Field(F_PARAMETER_USE_MODE),
+    SlotAccounting::Field(F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR),
+];
+
+/// Observed owned command revisions (`7`, `8`, `9`).
+pub const OWNED_RECORD_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: CURRENT_DETAILS_TAG,
+        arity: 13,
+        slots: OWNED_DETAILS_REV_9_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "8",
+        arity: 12,
+        slots: OWNED_DETAILS_REV_7_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "7",
+        arity: 12,
+        slots: OWNED_DETAILS_REV_7_SLOTS,
+    },
+];
+
+pub fn owned_record_revision(details_tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
+    OWNED_RECORD_REVISIONS
+        .iter()
+        .find(|spec| spec.revision_tag == details_tag && spec.arity == arity)
+}
+
+pub const CATALOG_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::CatalogCommand,
+    base_profile: ProfileId::V8_3_27,
+    revision: OWNED_RECORD_REVISIONS[0],
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const DOCUMENT_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::DocumentCommand,
+    base_profile: ProfileId::V8_3_27,
+    revision: OWNED_RECORD_REVISIONS[0],
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
