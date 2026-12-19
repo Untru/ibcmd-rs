@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && matrix.os == 'windows-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,7 +42,7 @@ jobs:
       - name: Test bounded Form field-map observer
         shell: bash
         env:
-          CARGO_BUILD_JOBS: ${{ runner.environment == 'self-hosted' && '12' || '2' }}
+          CARGO_BUILD_JOBS: "2"
           IBCMD_TEST_KEEP_FIXTURES: "1"
         run: |
           cargo test --locked -p ibcmd-dump --lib field_map_observer --no-default-features
@@ -51,7 +51,7 @@ jobs:
       - name: Test explicit chart series-name policy
         shell: bash
         env:
-          CARGO_BUILD_JOBS: ${{ runner.environment == 'self-hosted' && '12' || '2' }}
+          CARGO_BUILD_JOBS: "2"
           IBCMD_TEST_KEEP_FIXTURES: "1"
         run: |
           cargo test --locked -p ibcmd-moxel chart_policy_
@@ -65,7 +65,7 @@ jobs:
       - name: Build read-only Windows Form observer
         if: runner.os == 'Windows'
         env:
-          CARGO_BUILD_JOBS: ${{ runner.environment == 'self-hosted' && '12' || '2' }}
+          CARGO_BUILD_JOBS: "2"
         run: cargo build --locked --no-default-features --example form_field_map_observer
       - name: Verify Windows observer CLI non-disclosure and bounds
         if: runner.os == 'Windows'
