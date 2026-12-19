@@ -47,6 +47,12 @@ pub(super) fn upgrade_metadata_record(kind: &str, text: &str) -> Option<String> 
         "ExchangePlan" => upgrade_exchange_plan(text),
         "CommonPicture" => upgrade_common_picture(text),
         "Subsystem" => retag_owner(text, "20", 8, "21"),
+        LegacyMetadataRecordLayout::DATA_PROCESSOR_KIND => retag_owner(
+            text,
+            LegacyMetadataRecordLayout::DATA_PROCESSOR_V16_REVISION,
+            LegacyMetadataRecordLayout::DATA_PROCESSOR_V16_MEMBERS,
+            LegacyMetadataRecordLayout::DATA_PROCESSOR_TARGET_REVISION,
+        ),
         LegacyMetadataRecordLayout::ENUM_KIND => upgrade_enum(text),
         _ => None,
     }

@@ -302,3 +302,31 @@ with refreshed hashes in `LOCAL-FILES.json`:
 
 Positive and rejection coverage lives in `crates/ibcmd-edt/tests/v009_edt_fixes.rs`,
 `crates/ibcmd-edt/tests/root_bodies.rs`, and `crates/ibcmd-edt/tests/directory.rs`.
+
+## Pure-LF Flowchart/Chart sidecars, empty open/close ListSettings groups, and CheckBoxField extInfo font (#1303, #1320)
+
+Approved scope for #1303 and #1320 on 2026-12-19, extending the pinned upstream
+snapshot. The patch updates six files under `crates/ibcmd-edt/vendor/morph1c/crates/`,
+with refreshed hashes in `LOCAL-FILES.json`:
+
+- `pipeline/src/flowchart_read.rs` and `pipeline/src/graph_template_read.rs`
+  accept pure-LF (`\n`, no `\r`, no BOM) EDT `Flowchart.scheme` and
+  GraphicalSchema `Template.scheme` sidecars (e.g. checked out with
+  `.gitattributes`), canonicalizing structural LF to CRLF while keeping
+  text-node LF intact and re-applying pure-LF framing to the §1.0 read
+  self-check. Mixed CRLF/LF, bare CR, and UTF-8 BOM remain strictly rejected.
+- `formats-xml/src/form/chart/edt.rs` (`read_chart_sidecar`) accepts pure-LF
+  EDT `Chart.chart` and `GanttChart.chart` sidecars alongside pure-CRLF while
+  rejecting mixed CRLF/LF, bare CR, single-line without EOL, and UTF-8 BOM.
+- `formats-xml/src/form/read/dcs_settings.rs` (`read_dcs_settings_group`)
+  claims whitespace-only `#text` nodes inside empty open/close DCS settings
+  group elements (`<filter>`, `<order>`, `<conditionalAppearance>`) in
+  `ListSettings.dcss` / Designer `<ListSettings>`, while keeping non-whitespace
+  text and unknown child elements strictly rejected.
+- `formats-xml/src/form/tables/catalog.rs` (`field_kind_carries_font`) and
+  `formats-xml/src/form/write/edt_controls.rs` (`edt_ext_info_ref`) wire
+  symmetric `font` / `Font` support on `CheckBoxField` (`form:CheckBoxFieldExtInfo`),
+  emitted right before `editFormat` / `EditFormat` in both EDT and Designer XML
+  (matching `native_order.rs`). Non-font field kinds remain rejected.
+
+Positive and rejection coverage lives in `crates/ibcmd-edt/tests/v010_edt_fixes.rs`.

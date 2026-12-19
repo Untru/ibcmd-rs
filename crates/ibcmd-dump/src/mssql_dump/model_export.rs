@@ -91,9 +91,9 @@ fn decode_raw_or_upgraded<T>(
     raw: &[u8],
     file_name: &str,
     kind: Option<&str>,
-    mut op: impl FnMut(&[u8]) -> Result<T>,
+    mut op: impl FnMut(&[u8], bool) -> Result<T>,
 ) -> Result<T> {
-    match op(raw) {
+    match op(raw, false) {
         Ok(value) => Ok(value),
         Err(error)
             if error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
@@ -101,7 +101,7 @@ fn decode_raw_or_upgraded<T>(
             Err(error)
         }
         Err(raw_error) => match upgrade_inflated_row(raw, file_name, kind) {
-            Some(upgraded) => op(&upgraded),
+            Some(upgraded) => op(&upgraded, true),
             None => Err(raw_error),
         },
     }
@@ -467,7 +467,7 @@ impl ModelExport {
                         .ok_or_else(|| anyhow!("no stored row"))
                         .and_then(|raw| raw_row_text(raw))
                         .and_then(|raw| {
-                            decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
+                            decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text, _| {
                                 let tree = parse_row(text)?;
                                 object_names(kind, &tree)
                             })
@@ -532,7 +532,7 @@ impl ModelExport {
                     .ok_or_else(|| anyhow!("no stored row"))
                     .and_then(|raw| raw_row_text(raw))
                     .and_then(|raw| {
-                        decode_raw_or_upgraded(&raw, uuid, Some(kind), |text| {
+                        decode_raw_or_upgraded(&raw, uuid, Some(kind), |text, _| {
                             let tree = parse_row(text)?;
                             owned_object_names(kind, &tree, &owner_name)
                         })
@@ -720,9 +720,9 @@ impl ModelExport {
         };
         let result = (|| {
             let raw = raw_row_bytes(stored)?;
-            decode_raw_or_upgraded(&raw, file_name, Some(kind), |text| {
+            decode_raw_or_upgraded(&raw, file_name, Some(kind), |text, upgraded| {
                 let tree = parse_row(text)?;
-                decode_object(kind, &tree, &self.context)
+                self.decode_object_for_row(kind, file_name, &tree, upgraded)
             })
         })();
         if let Err(error) = result
@@ -739,7 +739,23 @@ impl ModelExport {
         kind: &str,
         file_name: &str,
         tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+        upgraded: bool,
     ) -> Result<ibcmd_metadata_model::metadata_model::xml::Element> {
+        let retry_legacy_upgraded = |error: anyhow::Error| -> Result<_> {
+            if !upgraded
+                || self.plan.root.as_deref() == Some(file_name)
+                || self.context.compat < Compat(8, 3, 27)
+                || error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>()
+            {
+                return Err(error);
+            }
+            let legacy_context = ExportContext {
+                names: self.context.names.clone(),
+                version: self.context.version.clone(),
+                compat: Compat(8, 3, 24),
+            };
+            decode_object(kind, tree, &legacy_context)
+        };
         match decode_object(kind, tree, &self.context) {
             Ok(object) => Ok(object),
             Err(error)
@@ -751,15 +767,23 @@ impl ModelExport {
                 let [major, minor, patch] =
                     ibcmd_platform_spec::platform::of_xml_dialect(&self.context.version).release();
                 let platform_compat = Compat(major, minor, patch);
-                if platform_compat == self.context.compat {
-                    return Err(error);
+                if platform_compat != self.context.compat {
+                    let platform_context = ExportContext {
+                        names: self.context.names.clone(),
+                        version: self.context.version.clone(),
+                        compat: platform_compat,
+                    };
+                    match decode_object(kind, tree, &platform_context) {
+                        Ok(object) => return Ok(object),
+                        Err(platform_error)
+                            if platform_error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
+                        {
+                            return Err(platform_error);
+                        }
+                        Err(platform_error) => return retry_legacy_upgraded(platform_error),
+                    }
                 }
-                let platform_context = ExportContext {
-                    names: self.context.names.clone(),
-                    version: self.context.version.clone(),
-                    compat: platform_compat,
-                };
-                decode_object(kind, tree, &platform_context)
+                retry_legacy_upgraded(error)
             }
             Err(error) => Err(error),
         }
@@ -784,10 +808,11 @@ impl ModelExport {
         let relative_path = self.relative_path(&row.file_name, kind)?;
         Some((|| {
             let raw = raw_row_bytes(stored)?;
-            let object = decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
-                let tree = parse_row(text)?;
-                self.decode_object_for_row(kind, &row.file_name, &tree)
-            })?;
+            let object =
+                decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text, upgraded| {
+                    let tree = parse_row(text)?;
+                    self.decode_object_for_row(kind, &row.file_name, &tree, upgraded)
+                })?;
             if self.extension
                 && kind == ibcmd_schema::common_attribute::SessionParameterLayout::KIND
                 && let Some(ext) = extension::active()
@@ -1013,12 +1038,13 @@ fn configuration_compatibility_from_read(
 pub(super) fn report_fallback(file_name: &str, error: &anyhow::Error) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static REPORTED: AtomicUsize = AtomicUsize::new(0);
+    let text = format!("{error:#}");
+    let line = text.lines().next().unwrap_or_default();
+    if let Some(ext) = extension::active() {
+        ext.note_diagnostic(file_name, line.to_owned());
+    }
     if REPORTED.fetch_add(1, Ordering::Relaxed) < 20 {
-        let text = format!("{error:#}");
-        eprintln!(
-            "model export: {file_name}: {}",
-            text.lines().next().unwrap_or_default()
-        );
+        eprintln!("model export: {file_name}: {line}");
     }
 }
 
