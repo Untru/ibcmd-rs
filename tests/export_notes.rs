@@ -4,15 +4,26 @@
 
 use crate::common;
 
-fn entry_message(input: &str, tag: &str, entry: &str) -> (String, String) {
-    let out = common::temp_dir(tag);
-    let run = common::export(&common::fixture("export_notes").join(input), &out);
-    let report: serde_json::Value = serde_json::from_slice(if run.stdout.is_empty() {
-        &run.stderr
+fn export_report(run: &std::process::Output) -> serde_json::Value {
+    if !run.stdout.is_empty() {
+        return serde_json::from_slice(&run.stdout).unwrap();
+    }
+    // Failed exports write the JSON report to stderr, possibly preceded by
+    // diagnostic `model export:` lines.
+    let stderr = std::str::from_utf8(&run.stderr).unwrap();
+    let json = if stderr.starts_with('{') {
+        stderr
     } else {
-        &run.stdout
-    })
-    .unwrap();
+        let offset = stderr
+            .find("\n{")
+            .unwrap_or_else(|| panic!("expected JSON report on stderr, got:\n{stderr}"))
+            + 1;
+        &stderr[offset..]
+    };
+    serde_json::from_str(json).unwrap()
+}
+
+fn find_entry(report: &serde_json::Value, entry: &str) -> (String, String) {
     let found = report["export"]["storage"]["entries"]
         .as_array()
         .unwrap()
@@ -25,16 +36,38 @@ fn entry_message(input: &str, tag: &str, entry: &str) -> (String, String) {
     )
 }
 
+fn entry_message(input: &str, tag: &str, entry: &str) -> (String, String) {
+    let out = common::temp_dir(tag);
+    let run = common::export(&common::fixture("export_notes").join(input), &out);
+    let report = export_report(&run);
+    find_entry(&report, entry)
+}
+
 #[test]
 fn a_metadata_object_not_written_is_named_with_its_reason() {
     // Before: "no legacy family decoder recognized this storage entry" --
     // true of root/version, misleading for an object that was recognized and
-    // refused (1Cv8_обф.cf: Catalogs/узЗадачи.xml and two more).
-    let (disposition, message) = entry_message(
-        "metadata_miss.cf",
-        "notes-metadata",
-        "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a12",
+    // refused (1Cv8_обф.cf: Catalogs/узЗадачи.xml and two more). Because the
+    // broken CommonForm also withholds Configuration.xml, export exits 2 with
+    // `missing_root_descriptor` while preserving the per-entry reason.
+    let out = common::temp_dir("notes-metadata");
+    let run = common::export(
+        &common::fixture("export_notes").join("metadata_miss.cf"),
+        &out,
     );
+    assert_eq!(run.status.code(), Some(2));
+    assert!(run.stdout.is_empty());
+    let report = export_report(&run);
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["code"] == "missing_root_descriptor"),
+        "{report}"
+    );
+    let (disposition, message) = find_entry(&report, "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a12");
     assert_eq!(disposition, "opaque");
     assert!(
         message.contains("CommonForm 5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a12 not written (header"),
@@ -77,16 +110,30 @@ fn a_withheld_form_body_is_named() {
 fn an_unresolved_default_form_withholds_configuration_xml_and_says_so() {
     // Field 37 names no object of the container: the property used to vanish
     // silently from an otherwise written Configuration.xml. It fails closed,
-    // as the reader always did, and the report names the file.
+    // as the reader always did, exits 2 with `missing_root_descriptor`, and
+    // the stderr report names the file.
     let out = common::temp_dir("notes-search-form");
     let run = common::export(
         &common::fixture("export_notes").join("unresolved_search_form.cf"),
         &out,
     );
-    let report = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert_eq!(run.status.code(), Some(2));
+    assert!(run.stdout.is_empty());
+    let report = export_report(&run);
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["code"] == "missing_root_descriptor"),
+        "{report}"
+    );
     assert!(!out.join("Configuration.xml").exists(), "{report}");
     assert!(
-        report.contains("Configuration.xml not written ("),
+        report
+            .to_string()
+            .contains("Configuration.xml not written ("),
         "{report}"
     );
 }

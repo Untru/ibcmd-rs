@@ -383,6 +383,44 @@ fn clean_room_corpus_stored_row_route_holds_its_baseline() {
     }
 }
 
+fn minimal_configuration_element_for(
+    kind: &str,
+    name: &str,
+    child_uuid: &str,
+) -> ibcmd_v8::writer::Format15Element {
+    use ibcmd_rs::metadata_model::index::{ConfigIndex, ObjectEntry};
+    let uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let full_name = format!("{kind}.{name}");
+    let mut index = ConfigIndex::default();
+    index
+        .objects_by_uuid
+        .insert(child_uuid.to_owned(), full_name.clone());
+    index.objects.insert(
+        full_name.clone(),
+        ObjectEntry {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            uuid: child_uuid.to_owned(),
+            full_name,
+            path: PathBuf::from(format!("{kind}/{name}.xml")),
+        },
+    );
+    let child_xml = format!("<{kind}>{name}</{kind}>");
+    let configuration = crate::cf_ordinary_empty_families::configuration_record(
+        uuid,
+        "MinimalTestRoot",
+        &child_xml,
+        index,
+    );
+    let packed = encode_payload(
+        PayloadEncoding::RawDeflate,
+        &configuration,
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    ibcmd_v8::writer::Format15Element::named(uuid, Some(packed))
+}
+
 fn assert_native_interface_descriptor_parity(
     source: &std::path::Path,
     xml: &std::path::Path,
@@ -432,13 +470,14 @@ fn assert_native_interface_descriptor_parity(
         ResourceLimits::default(),
     )
     .unwrap();
+    let interface_name = names.full_name.strip_prefix("Interface.").unwrap();
     let archive =
         ibcmd_v8::writer::write_format15_to_vec(&ibcmd_v8::writer::Format15Document::new(
             7,
-            vec![ibcmd_v8::writer::Format15Element::named(
-                &names.uuid,
-                Some(packed),
-            )],
+            vec![
+                minimal_configuration_element_for("Interface", interface_name, &names.uuid),
+                ibcmd_v8::writer::Format15Element::named(&names.uuid, Some(packed)),
+            ],
         ))
         .unwrap();
     let cf = work.join("compiled-interface.cf");
@@ -457,8 +496,13 @@ fn assert_native_interface_descriptor_parity(
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let mut exported = tree(&output);
+    assert!(
+        exported.remove("Configuration.xml").is_some(),
+        "minimal configuration root must export Configuration.xml"
+    );
     assert_eq!(
-        tree(&output),
+        exported,
         BTreeMap::from([(
             target.to_owned(),
             fs::read(source.join("native").join(target)).unwrap()
@@ -788,9 +832,15 @@ fn native_empty_html_full_cf_overlay_keeps_the_complete_cdi_row_and_is_supported
     fs::write(&empty_cf, &cf).unwrap();
 
     // Strict positive control is deliberately free of unrelated service rows.
-    // Both descriptor and body payloads are taken verbatim from the full overlay.
+    // Both descriptor and body payloads are taken verbatim from the full overlay,
+    // paired with a minimal supported Configuration root so `cf export` produces
+    // Configuration.xml (#1256).
     let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
-    let mut entries = Vec::new();
+    let mut entries = vec![minimal_configuration_element_for(
+        "CommonTemplate",
+        "CovTemplateType_HTMLDocument",
+        descriptor_key,
+    )];
     for name in [descriptor_key, key] {
         let pos = reader
             .index()
@@ -869,8 +919,13 @@ fn native_empty_html_full_cf_overlay_keeps_the_complete_cdi_row_and_is_supported
         let report = export(&minimal, &strict_out, platform, true);
         assert_eq!(report["export"]["storage"]["opaque"], 0);
         assert_eq!(report["export"]["storage"]["failed"], 0);
+        let mut strict_files = tree(&strict_out);
+        assert!(
+            strict_files.remove("Configuration.xml").is_some(),
+            "{platform}: minimal configuration root must export Configuration.xml"
+        );
         assert_eq!(
-            tree(&strict_out),
+            strict_files,
             BTreeMap::from([(
                 descriptor_path.to_owned(),
                 fs::read(full.join(descriptor_path)).unwrap()
