@@ -2337,6 +2337,7 @@ pub struct FormChildItem {
     pub(super) incomplete_choice_mode: Option<&'static str>,
     pub(super) choice_button_representation: Option<&'static str>,
     pub(super) choice_button_picture_ref: Option<String>,
+    pub(super) choice_button_picture_file_name: Option<String>,
     pub(super) choice_button_picture_load_transparent: bool,
     pub(super) choice_button_picture_transparent_pixel: Option<(i64, i64)>,
     pub(super) drop_list_width: Option<String>,
@@ -5825,7 +5826,7 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
             }) {
                 continue;
             }
-            let Some(old_suffix) = components
+            let old_suffix = components
                 .iter()
                 .map(|component| {
                     form_attribute_use_always_segment_name(
@@ -5837,10 +5838,7 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
                     )
                 })
                 .collect::<Option<Vec<_>>>()
-                .map(|parts| parts.join("."))
-            else {
-                continue;
-            };
+                .map(|parts| parts.join("."));
             let Some((resolved, _)) = walk_form_bound_chain_members(
                 &components,
                 &attribute.id,
@@ -5853,11 +5851,12 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
             ) else {
                 continue;
             };
-            let provisional = format!("{}.{}", attribute.name, old_suffix);
-            if provisional == resolved {
-                continue;
+            if let Some(old_suffix) = old_suffix {
+                let provisional = format!("{}.{}", attribute.name, old_suffix);
+                if provisional != resolved {
+                    attribute.use_always.retain(|path| path != &provisional);
+                }
             }
-            attribute.use_always.retain(|path| path != &provisional);
             if !attribute.use_always.contains(&resolved) {
                 attribute.use_always.push(resolved);
             }
@@ -8167,9 +8166,15 @@ fn form_dynamic_list_star_source_fields(
         .sources
         .iter()
         .find_map(|(reference, source_alias)| {
-            (source_alias.as_deref() == Some(alias))
-                .then(|| reference.clone())
-                .flatten()
+            let matches_alias = source_alias
+                .as_deref()
+                .is_some_and(|candidate| form_data_path_name_eq_ignore_case(candidate, alias))
+                || (source_alias.is_none()
+                    && reference
+                        .as_deref()
+                        .and_then(|table| table.split('.').nth(1))
+                        .is_some_and(|bare| form_data_path_name_eq_ignore_case(bare, alias)));
+            matches_alias.then(|| reference.clone()).flatten()
         })?;
     // `Kind.Name` only: a virtual table's columns are not the base table's.
     if table.matches('.').count() != 1 {
@@ -8193,6 +8198,26 @@ fn form_dynamic_list_star_source_fields(
         FORM_DYNAMIC_LIST_MAIN_TABLE_CHILD_KINDS,
         object_ref_index,
     ));
+    let carried =
+        |name: &&str| form_dynamic_list_table_carries_common_attribute(declarations, &table, name);
+    match FormObjectRefIndex::of(object_ref_index, object_refs) {
+        Some(index) => fields.extend(
+            index
+                .common_attributes()
+                .iter()
+                .copied()
+                .filter(carried)
+                .map(str::to_string),
+        ),
+        None => fields.extend(
+            object_refs
+                .values()
+                .filter_map(|reference| reference.strip_prefix("CommonAttribute."))
+                .filter(|name| !name.is_empty() && !name.contains('.'))
+                .filter(carried)
+                .map(str::to_string),
+        ),
+    }
     Some(fields)
 }
 
@@ -8898,8 +8923,17 @@ pub fn form_dynamic_list_main_table_auto_fields(
         ));
     }
     let main_table_alias = selection.sources.iter().find_map(|(reference, alias)| {
-        (reference.as_deref() == Some(main_table))
-            .then(|| alias.clone())
+        reference
+            .as_deref()
+            .is_some_and(|candidate| form_data_path_name_eq_ignore_case(candidate, main_table))
+            .then(|| {
+                alias.clone().or_else(|| {
+                    reference
+                        .as_deref()
+                        .and_then(|table| table.split('.').nth(1))
+                        .map(str::to_string)
+                })
+            })
             .flatten()
     });
     // A query that selects the main table's reference under another name
@@ -8922,8 +8956,12 @@ pub fn form_dynamic_list_main_table_auto_fields(
     let mut fields = BTreeSet::new();
     for name in candidates {
         if let Some(alias) = &main_table_alias
-            && let Some(selected_as) = selection.paths.get(&(alias.clone(), name.clone()))
-            && selected_as != &name
+            && let Some(selected_as) = selection.paths.iter().find_map(|((src, field), target)| {
+                (form_data_path_name_eq_ignore_case(src, alias)
+                    && form_data_path_name_eq_ignore_case(field, &name))
+                .then_some(target)
+            })
+            && !form_data_path_name_eq_ignore_case(selected_as, &name)
         {
             continue;
         }
@@ -8939,9 +8977,17 @@ fn form_dynamic_list_reference_alias_loses_key(
 ) -> bool {
     selection
         .paths
-        .get(&(source_alias.to_string(), reference_name.to_string()))
-        .is_some_and(|selected_as| selected_as != reference_name)
-        && !selection.aliases.contains(reference_name)
+        .iter()
+        .find_map(|((src, field), target)| {
+            (form_data_path_name_eq_ignore_case(src, source_alias)
+                && form_data_path_name_eq_ignore_case(field, reference_name))
+            .then_some(target)
+        })
+        .is_some_and(|selected_as| !form_data_path_name_eq_ignore_case(selected_as, reference_name))
+        && !selection
+            .aliases
+            .iter()
+            .any(|candidate| form_data_path_name_eq_ignore_case(candidate, reference_name))
 }
 
 /// What the final `SELECT` of a dynamic-list query names, read with the query
@@ -15594,6 +15640,8 @@ fn parse_form_child_item_with_metadata_owners(
             .or_else(|| parse_form_container_enabled(tag, fields)),
         read_only: if let Some(schema) = container_read_only_schema {
             schema.read_only(fields)
+        } else if let Some(schema) = command_bar_schema {
+            schema.read_only(fields)
         } else if tag == "UsualGroup" {
             extended_group_options
                 .as_ref()
@@ -16931,6 +16979,9 @@ fn parse_form_child_item_with_metadata_owners(
         choice_button_picture_ref: choice_button_picture
             .as_ref()
             .and_then(|picture| picture.reference.clone()),
+        choice_button_picture_file_name: choice_button_picture
+            .as_ref()
+            .and_then(|picture| picture.file_name.clone()),
         choice_button_picture_load_transparent: choice_button_picture
             .as_ref()
             .is_some_and(|picture| picture.load_transparent),
@@ -30320,8 +30371,7 @@ const FORM_LIST_MAIN_TABLE_ROW_COMMANDS: [&str; 12] = [
 /// Forms/ФормаПодбораПоПлануПоставкиПоДоговору`, table `ДоговорыКонтрагенты`
 /// over the main-table-less list `ДоговораИКонтрагенты` -- and the platform
 /// names none of the three there.
-const FORM_ROOT_LIST_MAIN_TABLE_ONLY_COMMANDS: [&str; 4] =
-    ["FindByCurrentValue", "HierarchicalList", "List", "Tree"];
+const FORM_ROOT_LIST_MAIN_TABLE_ONLY_COMMANDS: [&str; 3] = ["HierarchicalList", "List", "Tree"];
 
 /// Whether the list a `<Table>` is shown over has the standard command this
 /// name spells.
@@ -34136,6 +34186,9 @@ pub(super) fn format_form_child_item_xml(
                 // `ToolTip`, `ExtendedTooltip` and `ChildItems`.
                 | "ButtonGroup"
         );
+    let read_only_before_title = read_only_before_title
+        || (item.read_only == Some(true)
+            && FormCommandBarSchema::emits_read_only_before_title(item.tag));
     if read_only_before_title {
         xml.push_str(&format!("{tab}\t<ReadOnly>true</ReadOnly>\r\n"));
     }
@@ -35368,11 +35421,11 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(&value.text)
         ));
     }
-    if let Some(reference) = &item.choice_button_picture_ref {
+    if item.choice_button_picture_ref.is_some() || item.choice_button_picture_file_name.is_some() {
         xml.push_str(&format_form_picture_element(
             "ChoiceButtonPicture",
-            Some(reference),
-            None,
+            item.choice_button_picture_ref.as_deref(),
+            item.choice_button_picture_file_name.as_deref(),
             item.choice_button_picture_load_transparent,
             item.choice_button_picture_transparent_pixel,
             indent + 1,

@@ -30,6 +30,10 @@ pub const FORM_VALUE_TABLE_INDEX_BINDING_UUID: &str = "e67e2953-cebe-4d97-bb93-1
 pub const FORM_OBJECT_SETTINGS_COMPOSER_MEMBER_UUID: &str = "b9754f01-29e9-11d6-a3c7-0050bae0a776";
 
 pub const TABLE_ADD_AUTO_SELECTED_FIELD_UUID: &str = "eaab4e19-897e-464c-9674-262fddb1dce9";
+pub const TABLE_ADD_SELECTED_FIELD_UUID: &str = "481fc962-f834-43a5-92c0-c937fb2d33e7";
+pub const TABLE_ADD_SELECTED_FIELD_GROUP_UUID: &str = "29258972-8ac5-4a5a-8586-742fcf406695";
+pub const TABLE_GROUP_SELECTED_FIELDS_UUID: &str = "385b7651-6417-4e04-b035-37815425224b";
+pub const TABLE_UNGROUP_SELECTED_FIELDS_UUID: &str = "b659b014-d383-4dc0-87fa-312d1e4c4697";
 pub const TABLE_SELECT_ALL_UUID: &str = "51c99108-107c-43e1-8918-e48835bf2495";
 pub const TABLE_DESELECT_ALL_UUID: &str = "03022d03-1986-4dc4-93c2-03d995332357";
 
@@ -164,7 +168,8 @@ pub fn form_root_table_excluded_command_name(uuid: &str) -> Option<&'static str>
         "174e58ce-82ad-4787-b956-9367937f7971" => Some("ChangeHistory"),
         "8969c93a-23e5-4bef-941d-aaef315858d2"
         | "daa306cd-a78a-4e74-a14c-739daba624cb"
-        | "d8e20c4d-3519-49aa-80e5-d6d66fee741a" => form_table_standard_command_suffix(uuid),
+        | "d8e20c4d-3519-49aa-80e5-d6d66fee741a"
+        | "714d44cc-63da-4431-b33a-428e398d2a08" => form_table_standard_command_suffix(uuid),
         _ => None,
     }
 }
@@ -503,6 +508,10 @@ pub fn form_standard_excluded_command_uuid(name: &str) -> Option<&'static str> {
 pub fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static str> {
     match uuid {
         TABLE_ADD_AUTO_SELECTED_FIELD_UUID => Some("AddAutoSelectedField"),
+        TABLE_ADD_SELECTED_FIELD_UUID => Some("AddSelectedField"),
+        TABLE_ADD_SELECTED_FIELD_GROUP_UUID => Some("AddSelectedFieldGroup"),
+        TABLE_GROUP_SELECTED_FIELDS_UUID => Some("GroupSelectedFields"),
+        TABLE_UNGROUP_SELECTED_FIELDS_UUID => Some("UngroupSelectedFields"),
         TABLE_DESELECT_ALL_UUID => Some("DeselectAll"),
         "daf40cdf-c477-48c5-9627-57d5450e1f3d" => Some("ClearTableMarksAppearance"),
         "6db04d66-8367-4b9d-a368-16742c09f654" => Some("AddMultiple"),
@@ -597,6 +606,18 @@ pub fn table_item_standard_command_uuid(
         match name {
             "AddAutoSelectedField" if path.ends_with(".Settings.Selection") => {
                 return Some(TABLE_ADD_AUTO_SELECTED_FIELD_UUID);
+            }
+            "AddSelectedField" if path.ends_with(".Settings.Selection") => {
+                return Some(TABLE_ADD_SELECTED_FIELD_UUID);
+            }
+            "AddSelectedFieldGroup" if path.ends_with(".Settings.Selection") => {
+                return Some(TABLE_ADD_SELECTED_FIELD_GROUP_UUID);
+            }
+            "GroupSelectedFields" if path.ends_with(".Settings.Selection") => {
+                return Some(TABLE_GROUP_SELECTED_FIELDS_UUID);
+            }
+            "UngroupSelectedFields" if path.ends_with(".Settings.Selection") => {
+                return Some(TABLE_UNGROUP_SELECTED_FIELDS_UUID);
             }
             "Ungroup" if path.ends_with(".Settings") => {
                 return Some("23802256-7145-47c7-b379-8d60ca1b1262");

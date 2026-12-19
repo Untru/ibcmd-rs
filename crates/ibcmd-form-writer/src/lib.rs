@@ -3846,7 +3846,7 @@ fn native_implicit_dynamic_table_services(
     let payloads = [
         native::format_search_string_addition_payload("0", None, true, "0"),
         native::format_view_status_addition_payload(None, true, None)?,
-        native::format_search_control_addition_payload(true),
+        native::format_search_control_addition_payload("0", true),
     ];
     let additions = ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS
         .iter()
@@ -3985,7 +3985,10 @@ fn native_table_addition(
             item.horizontal_stretch,
         )
         .ok_or_else(|| anyhow!("a view status addition names an unmeasured location"))?,
-        _ => native::format_search_control_addition_payload(auto_max_width),
+        _ => native::format_search_control_addition_payload(
+            item.width.as_deref().unwrap_or("0"),
+            auto_max_width,
+        ),
     };
 
     native::format_table_addition(&native::NativeTableAddition {

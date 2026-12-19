@@ -232,14 +232,15 @@ impl FieldMap {
         id
     }
 
-    pub(crate) fn from_references(references: &[(bool, ListPath)], automatic: bool) -> Self {
+    pub(crate) fn from_references(references: &[(bool, ListPath)], _automatic: bool) -> Self {
         let mut map = Self::default();
         for (_, path) in references {
-            // For an unresolved field of an automatic list the main table
-            // determines resolvability. Inventing a plain field here would
-            // bind two ids to a single missing column.
-            if automatic
-                && path.marker
+            // A sole marked (`~`) field without a plain reference to the same
+            // name stores a single entry on both automatic and manual-query
+            // dynamic lists (measured on native 8.3.27.2214). Inventing a
+            // preceding claim-only plain entry shadows the field's real id and
+            // turns valid manual-query columns into invalid references.
+            if path.marker
                 && path.twin.is_none()
                 && !path.rest.contains('.')
                 && pseudo_id(&path.rest).is_none()
@@ -1860,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_list_one_entry_per_unresolved_auto_field() {
+    fn dynamic_list_one_entry_per_unresolved_field() {
         let paths = [
             "Список.Ref",
             "~Список.Missing",
@@ -1868,11 +1869,20 @@ mod tests {
             "~Список.Other",
         ]
         .map(|path| (false, list_path(path)));
-        let map = FieldMap::from_references(&paths, true);
-        assert_eq!(FieldMap::from_references(&paths, false).entries.len(), 5);
+        for automatic in [true, false] {
+            let map = FieldMap::from_references(&paths, automatic);
+            assert_eq!(map.entries.len(), 3);
+            assert_eq!(map.id_of("Missing", &Some(None)).as_deref(), Some("2"));
+            assert_eq!(map.id_of("Other", &Some(None)).as_deref(), Some("3"));
+        }
+        // When both plain and marked references exist for the same name,
+        // the plain entry precedes the shadowed marked entry.
+        let shadowed =
+            ["Список.Ref", "Список.Dup", "~Список.Dup"].map(|path| (false, list_path(path)));
+        let map = FieldMap::from_references(&shadowed, false);
         assert_eq!(map.entries.len(), 3);
-        assert_eq!(map.id_of("Missing", &Some(None)).as_deref(), Some("2"));
-        assert_eq!(map.id_of("Other", &Some(None)).as_deref(), Some("3"));
+        assert_eq!(map.id_of("Dup", &None).as_deref(), Some("2"));
+        assert_eq!(map.id_of("Dup", &Some(None)).as_deref(), Some("3"));
     }
 
     #[test]

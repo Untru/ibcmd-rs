@@ -5104,7 +5104,9 @@ impl FormFieldSchema {
         let picture = FormPictureValueSchema::from_raw_layout(value)?;
         matches!(
             picture.kind(),
-            FormPictureValueKind::Empty | FormPictureValueKind::Reference
+            FormPictureValueKind::Empty
+                | FormPictureValueKind::Reference
+                | FormPictureValueKind::Embedded
         )
         .then_some(picture)
     }
@@ -5439,16 +5441,16 @@ impl FormSearchStringAdditionSchema {
                 tooltip_representation_slot: Some(Self::TOOLTIP_REPRESENTATION_SLOT),
             }),
             // The search control's own tuple is 11 members like the search
-            // string's but is *not* the same tuple: it spends member 2 on the
-            // first of its three colours where the search string holds
-            // `HorizontalStretch`, and ends with a member the search string
-            // does not have. Only `AutoMaxWidth` is claimed for it, at the
-            // member measured below; its `ToolTipRepresentation` is answered
-            // from the top-level slot by `list_addition_tooltip_representation`,
-            // which covers this kind and its view-status sibling, so it stays
-            // unclaimed here rather than being read a second way.
+            // string's but is *not* the same tuple: slot 1 holds `Width`
+            // (measured on native 8.3.27.2214) and slot 7 holds
+            // `AutoMaxWidth`, while member 2 begins its three colours where
+            // the search string holds `HorizontalStretch`. Its
+            // `ToolTipRepresentation` is answered from the top-level slot by
+            // `list_addition_tooltip_representation`, which covers this kind
+            // and its view-status sibling, so it stays unclaimed here rather
+            // than being read a second way.
             ("SearchControlAddition", 11) => Some(Self {
-                width_option_slot: None,
+                width_option_slot: Some(1),
                 horizontal_stretch_option_slot: None,
                 auto_max_width_option_slot: Some(7),
                 max_width_option_slot: None,
@@ -6188,6 +6190,7 @@ impl FormCommandBarSchema {
     pub const OPTIONS_SLOT: usize = 20;
     const CHILD_COUNT_SLOT: usize = 21;
     const ENABLED_SLOT: usize = 10;
+    const READ_ONLY_SLOT: usize = 11;
     const WIDTH_SLOT: usize = 12;
     const HEIGHT_SLOT: usize = 13;
     const HORIZONTAL_STRETCH_SLOT: usize = 14;
@@ -6224,6 +6227,10 @@ impl FormCommandBarSchema {
         if fields.len() != expected_field_count
             || !matches!(
                 fields.get(Self::ENABLED_SLOT).map(|field| field.trim()),
+                Some("0" | "1")
+            )
+            || !matches!(
+                fields.get(Self::READ_ONLY_SLOT).map(|field| field.trim()),
                 Some("0" | "1")
             )
             || fields.get(Self::WIDTH_SLOT)?.trim().parse::<u32>().is_err()
@@ -6283,6 +6290,16 @@ impl FormCommandBarSchema {
 
     pub fn enabled(self, fields: &[&str]) -> Option<bool> {
         (fields.get(Self::ENABLED_SLOT)?.trim() == "0").then_some(false)
+    }
+
+    pub fn read_only(self, fields: &[&str]) -> Option<bool> {
+        (fields.get(Self::READ_ONLY_SLOT)?.trim() == "1").then_some(true)
+    }
+
+    /// Native 8.3.27.2214 emits `<ReadOnly>true</ReadOnly>` on a `<CommandBar>`
+    /// directly after `<Enabled>` and before `<EnableContentChange>` / `<Title>`.
+    pub fn emits_read_only_before_title(item_tag: &str) -> bool {
+        item_tag == "CommandBar"
     }
 
     pub fn width(self, fields: &[&str]) -> Option<String> {
