@@ -5354,38 +5354,56 @@ fn native_field_payload(
             // only exports byte for byte through it.
             let horizontal = item.horizontal_stretch.unwrap_or(true);
             let vertical = item.vertical_stretch.unwrap_or(true);
-            Ok(native::format_formatted_document_payload(
-                &native::NativeFormattedDocumentPayload {
-                    width: item.width.as_deref().unwrap_or("50"),
-                    height: item.height.as_deref().unwrap_or("10"),
-                    horizontal_stretch: horizontal,
-                    vertical_stretch: vertical,
-                    back_color: &native_scalar_color(item, "BackColor", source)?,
-                    border_color: &native_scalar_color(item, "BorderColor", source)?,
-                    font: &native_item_font(item, source)?,
-                    events: &events,
-                    auto_max_width: item.auto_max_width.unwrap_or(true),
-                    auto_max_height: item.auto_max_height.unwrap_or(true),
-                    text_color: &native_scalar_color(item, "TextColor", source)?,
-                    max_height: item.max_height.as_deref().unwrap_or("0"),
-                },
-            ))
-        }
-        Some(7) => Ok(native::format_text_document_payload(
-            &native::NativeTextDocumentPayload {
+            native::format_formatted_document_payload(&native::NativeFormattedDocumentPayload {
                 width: item.width.as_deref().unwrap_or("50"),
                 height: item.height.as_deref().unwrap_or("10"),
-                horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
-                vertical_stretch: item.vertical_stretch.unwrap_or(true),
+                horizontal_stretch: horizontal,
+                vertical_stretch: vertical,
+                output: item
+                    .scalars
+                    .get(FormFieldSchema::OUTPUT_XML_TAG)
+                    .map(String::as_str),
                 back_color: &native_scalar_color(item, "BackColor", source)?,
+                border_color: &native_scalar_color(item, "BorderColor", source)?,
                 font: &native_item_font(item, source)?,
-                auto_max_width: item.auto_max_width.unwrap_or(true),
-                max_width: item.max_width.as_deref().unwrap_or("0"),
-                auto_max_height: item.auto_max_height.unwrap_or(true),
-                max_height: item.max_height.as_deref().unwrap_or("0"),
                 events: &events,
-            },
-        )),
+                auto_max_width: item.auto_max_width.unwrap_or(true),
+                auto_max_height: item.auto_max_height.unwrap_or(true),
+                text_color: &native_scalar_color(item, "TextColor", source)?,
+                max_height: item.max_height.as_deref().unwrap_or("0"),
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} property <{}> has an unsupported value",
+                    item.tag,
+                    FormFieldSchema::OUTPUT_XML_TAG
+                )
+            })
+        }
+        Some(7) => native::format_text_document_payload(&native::NativeTextDocumentPayload {
+            width: item.width.as_deref().unwrap_or("50"),
+            height: item.height.as_deref().unwrap_or("10"),
+            horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+            vertical_stretch: item.vertical_stretch.unwrap_or(true),
+            output: item
+                .scalars
+                .get(FormFieldSchema::OUTPUT_XML_TAG)
+                .map(String::as_str),
+            back_color: &native_scalar_color(item, "BackColor", source)?,
+            font: &native_item_font(item, source)?,
+            auto_max_width: item.auto_max_width.unwrap_or(true),
+            max_width: item.max_width.as_deref().unwrap_or("0"),
+            auto_max_height: item.auto_max_height.unwrap_or(true),
+            max_height: item.max_height.as_deref().unwrap_or("0"),
+            events: &events,
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "{} property <{}> has an unsupported value",
+                item.tag,
+                FormFieldSchema::OUTPUT_XML_TAG
+            )
+        }),
         Some(18) => {
             if !ibcmd_form_schema::FormPeriodFieldSchema::events_are_measured(&events) {
                 return Err(anyhow!("a PeriodField event is not measured"));
@@ -5495,13 +5513,27 @@ fn native_field_payload(
                     ));
                 }
             };
-            // Member 12 is the `<MaxWidth>` beside `AutoMaxWidth`, as on the
-            // other kinds: 40 on the one 8.5.1.1150 BSP bar that writes it.
+            // Member 4 is `<VerticalStretch>` (default 0 = false), member 7 is
+            // `<Orientation>` (default 0 = Horizontal, 1 = Vertical), and
+            // member 12 is `<MaxWidth>` beside `AutoMaxWidth`.
+            let orientation = ibcmd_form_schema::form_bar_orientation_code(
+                item.scalars
+                    .get(FormFieldSchema::ORIENTATION_XML_TAG)
+                    .map(String::as_str),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} property <{}> has an unsupported value",
+                    item.tag,
+                    FormFieldSchema::ORIENTATION_XML_TAG
+                )
+            })?;
             Ok(format!(
-                "{{4,{width},1,{stretch},0,0,{max},0,{representation},{percent},{{3,4,{{0}}}},{auto_max_width},{max_width},0,{auto_max_height},0}}",
+                "{{4,{width},1,{stretch},{vertical_stretch},0,{max},{orientation},{representation},{percent},{{3,4,{{0}}}},{auto_max_width},{max_width},0,{auto_max_height},0}}",
                 width = item.width.as_deref().unwrap_or("32"),
                 max_width = item.max_width.as_deref().unwrap_or("0"),
                 stretch = u8::from(item.horizontal_stretch.unwrap_or(true)),
+                vertical_stretch = u8::from(item.vertical_stretch.unwrap_or(false)),
                 max = item.scalars.get("MaxValue").map_or("100", String::as_str),
                 percent = u8::from(native_scalar_flag(item, "ShowPercent", false)),
                 auto_max_width = u8::from(item.auto_max_width.unwrap_or(true)),
@@ -5510,9 +5542,10 @@ fn native_field_payload(
         }
         // A calendar's `{6,…}` payload, 24 members over the 13 calendars of
         // both corpora: the size (16 by 9 when absent), the current-date
-        // switch, the font and colour, the events, the months panel, the
-        // months across and down (1 when absent), the border (style 1 when
-        // absent), and the maximum-size switches.
+        // switch, the calendar-navigation switch (slot 7, default 1), the font
+        // and colour, the start-drag and drag switches (slots 12 and 13), the
+        // events, the months panel, the months across and down (1 when absent),
+        // the border (style 1 when absent), and the maximum-size switches.
         Some(8) => {
             let events =
                 native_item_events_where(item, main_attribute_class, |name| name != "OnChange")?;
@@ -5521,13 +5554,25 @@ fn native_field_payload(
             } else {
                 native_item_control_border(item)?
             };
+            let calendar_navigation = ibcmd_form_schema::form_calendar_navigation_code(
+                item.scalars
+                    .get(FormFieldSchema::CALENDAR_NAVIGATION_XML_TAG)
+                    .map(String::as_str),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} property <{}> has an unsupported value",
+                    item.tag,
+                    FormFieldSchema::CALENDAR_NAVIGATION_XML_TAG
+                )
+            })?;
             Ok(format!(
-                "{{6,{width},{height},{hstretch},{vstretch},{selection},{current},1,00010101000000,00010101000000,{font},{color},0,{drag},{events},{months_panel},{across},{down},{border},{auto_max_width},0,0,{auto_max_height},{max_height}}}",
+                "{{6,{width},{height},{hstretch},{vstretch},{selection},{current},{calendar_navigation},00010101000000,00010101000000,{font},{color},{start_drag},{drag},{events},{months_panel},{across},{down},{border},{auto_max_width},0,0,{auto_max_height},{max_height}}}",
                 width = item.width.as_deref().unwrap_or("16"),
                 height = item.height.as_deref().unwrap_or("9"),
-                // Slot 5 is `<SelectionMode>` (Multiple=1, Interval=2) and slot 13
-                // `<EnableDrag>`; the exporter's reader in form_body.rs is the
-                // evidence for both tables.
+                // Slot 5 is `<SelectionMode>` (Multiple=1, Interval=2), slot 7
+                // `<CalendarNavigation>` (default 1), slot 12 `<EnableStartDrag>`
+                // (default 0), and slot 13 `<EnableDrag>` (default 0).
                 // Slots 3/4 are the stretch flags (default 1) and slot 23 is
                 // `<MaxHeight>` (0 when absent), per the document-field
                 // geometry table of the exporter for `CalendarField`.
@@ -5538,6 +5583,7 @@ fn native_field_payload(
                     item.scalars.get("SelectionMode").map(String::as_str),
                 )
                 .ok_or_else(|| anyhow!("a calendar's selection mode is not measured"))?,
+                start_drag = u8::from(item.enable_start_drag.unwrap_or(false)),
                 drag = u8::from(item.enable_drag.unwrap_or(false)),
                 current = u8::from(native_scalar_flag(item, "ShowCurrentDate", true)),
                 font = native_item_font(item, source)?,
@@ -5555,17 +5601,33 @@ fn native_field_payload(
                 auto_max_height = u8::from(item.auto_max_height.unwrap_or(true)),
             ))
         }
-        // A track bar's `{2,…}` payload, 18 members over 13 records.
+        // A track bar's `{2,…}` payload, 18 members over 13 records:
+        // slot 4 `<VerticalStretch>` (default 0 = false), slot 8 `<Orientation>`
+        // (default 0 = Horizontal, 1 = Vertical), and slot 16 `<AutoMaxHeight>`
+        // (default 1 = true).
         Some(10) => {
             let marking = ibcmd_form_schema::form_track_bar_marking_appearance_code(
                 item.scalars.get("MarkingAppearance").map(String::as_str),
             )
             .ok_or_else(|| anyhow!("a track bar's marking appearance is not measured"))?;
+            let orientation = ibcmd_form_schema::form_bar_orientation_code(
+                item.scalars
+                    .get(FormFieldSchema::ORIENTATION_XML_TAG)
+                    .map(String::as_str),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} property <{}> has an unsupported value",
+                    item.tag,
+                    FormFieldSchema::ORIENTATION_XML_TAG
+                )
+            })?;
             Ok(format!(
-                "{{2,{width},{height},{stretch},0,{min},{max},{step},0,{large_step},{marking_step},{marking},{{3,4,{{0}}}},{auto_max_width},{max_width},0,1,0}}",
+                "{{2,{width},{height},{stretch},{vertical_stretch},{min},{max},{step},{orientation},{large_step},{marking_step},{marking},{{3,4,{{0}}}},{auto_max_width},{max_width},0,{auto_max_height},0}}",
                 width = item.width.as_deref().unwrap_or("32"),
                 height = item.height.as_deref().unwrap_or("2"),
                 stretch = u8::from(item.horizontal_stretch.unwrap_or(true)),
+                vertical_stretch = u8::from(item.vertical_stretch.unwrap_or(false)),
                 min = item.scalars.get("MinValue").map_or("0", String::as_str),
                 max = item.scalars.get("MaxValue").map_or("100", String::as_str),
                 step = item.scalars.get("Step").map_or("1", String::as_str),
@@ -5574,6 +5636,7 @@ fn native_field_payload(
                 auto_max_width = u8::from(item.auto_max_width.unwrap_or(true)),
                 // Member 14 is `<MaxWidth>` (form_schema.rs `max_width`).
                 max_width = item.max_width.as_deref().unwrap_or("0"),
+                auto_max_height = u8::from(item.auto_max_height.unwrap_or(true)),
             ))
         }
         Some(4) => {
@@ -6748,6 +6811,10 @@ fn native_input_drop_list_settings(
     let picture_path = column("MultipleValuePictureDataPath")?;
     let present_path = column("MultipleValuePresentDataPath")?;
     let allow_empty = native_scalar_tristate(item, "AllowInputEmptyMultipleValues")?;
+    let allow_duplicates = native_scalar_tristate(
+        item,
+        FormFieldSchema::ALLOW_MULTIPLE_VALUES_DUPLICATES_XML_TAG,
+    )?;
     let hyperlink = native_scalar_flag(item, "MultipleValuesHyperlink", false);
     let font = match item.fonts.get("MultipleValuesFont") {
         Some(attributes) => native_font_of(item, Some(attributes), source)?,
@@ -6759,6 +6826,7 @@ fn native_input_drop_list_settings(
         && picture_path.is_none()
         && present_path.is_none()
         && allow_empty.is_none()
+        && allow_duplicates != Some(true)
         && !hyperlink
         && !item.fonts.contains_key("MultipleValuesFont")
         && !item.scalars.contains_key("MultipleValuesBackColor")
@@ -6767,6 +6835,7 @@ fn native_input_drop_list_settings(
     }
     Ok(ibcmd_form_native::format_input_drop_list_settings(
         allow_empty.unwrap_or(false),
+        allow_duplicates.unwrap_or(false),
         check,
         value_path.as_deref().unwrap_or("{0}"),
         picture_path.as_deref().unwrap_or("{0}"),
@@ -8961,6 +9030,15 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     owner.tag
                 );
             }
+            if let Some(owner) = owner
+                && let Ok(Event::Empty(_)) = &event
+                && FormFieldSchema::rejects_empty_measured_scalar_property(&owner.tag, local)
+            {
+                anyhow::bail!(
+                    "{} property <{local}> has an empty or unsupported value",
+                    owner.tag
+                );
+            }
         }
         match event {
             Ok(Event::Start(event)) => {
@@ -10997,6 +11075,21 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
             }
             Ok(Event::End(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if writing
+                    && let Some(owner) = current_child_items.last()
+                    && path.len() >= 2
+                    && path[path.len() - 2] == owner.tag
+                    && FormFieldSchema::validate_measured_scalar_property_value(
+                        &owner.tag,
+                        &local,
+                        &child_text,
+                    ) == Some(false)
+                {
+                    anyhow::bail!(
+                        "{} property <{local}> has an empty or unsupported value",
+                        owner.tag
+                    );
+                }
                 // A scalar child of a child item collects into `child_text`,
                 // because the text event only fills `text_value` for a named
                 // allow-list. An arm that reads such a property still reads

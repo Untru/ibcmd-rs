@@ -1043,17 +1043,19 @@ pub fn format_label_payload(payload: &NativeLabelPayload<'_>) -> String {
     )
 }
 
-/// Slot 62 of an input payload once the item names any of its four
-/// properties: member 2 is `<AllowInputEmptyMultipleValues>` (absent 0,
-/// `true` 1), member 4 is `<ShowCheckBoxesInDropList>` (absent 2, `false` 0,
-/// `true` 1), member 9 `<MultipleValueDataPath>` and member 15
-/// `<MultipleValuePresentDataPath>`, each `{1,{<column id>}}` or `{0}`. The
-/// rest is constant over the 5 such fields of both corpora. Member 1 is
-/// `<MultipleValuesHyperlink>` (`true` 1, else 2), member 5 `<MultipleValuesFont>`
-/// and member 7 `<MultipleValuesBackColor>` (exporter reads in form_body.rs).
+/// Slot 62 of an input payload once the item names any of its multiple-value
+/// properties: member 1 is `<MultipleValuesHyperlink>` (`true` 1, else 2),
+/// member 2 is `<AllowInputEmptyMultipleValues>` (absent 0, `true` 1),
+/// member 3 is `<AllowMultipleValuesDuplicates>` (absent/false 0, `true` 1,
+/// measured on native 8.3.27.2214 and 8.5.1.1150), member 4 is
+/// `<ShowCheckBoxesInDropList>` (absent 2, `false` 0, `true` 1), member 5 is
+/// `<MultipleValuesFont>`, member 7 `<MultipleValuesBackColor>`, member 9
+/// `<MultipleValueDataPath>`, member 12 `<MultipleValuePictureDataPath>`, and
+/// member 15 `<MultipleValuePresentDataPath>`.
 #[allow(clippy::too_many_arguments)]
 pub fn format_input_drop_list_settings(
     allow_empty_multiple_values: bool,
+    allow_multiple_values_duplicates: bool,
     show_check_boxes: Option<bool>,
     value_path: &str,
     picture_path: &str,
@@ -1068,10 +1070,11 @@ pub fn format_input_drop_list_settings(
         None => "2",
     };
     format!(
-        "{{1,{hyperlink},{allow_empty},0,{check},{font},{{3,4,{{0}}}},{back_color},\
+        "{{1,{hyperlink},{allow_empty},{allow_duplicates},{check},{font},{{3,4,{{0}}}},{back_color},\
          {{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{value_path},\"\",{{\"Pattern\"}},{picture_path},\"\",\
          {{\"Pattern\"}},{present_path},\"\",{{\"Pattern\"}},0,0}}",
         allow_empty = u8::from(allow_empty_multiple_values),
+        allow_duplicates = u8::from(allow_multiple_values_duplicates),
         hyperlink = if hyperlink { 1 } else { 2 },
     )
 }
@@ -4353,6 +4356,7 @@ pub struct NativeFormattedDocumentPayload<'a> {
     pub height: &'a str,
     pub horizontal_stretch: bool,
     pub vertical_stretch: bool,
+    pub output: Option<&'a str>,
     pub back_color: &'a str,
     pub border_color: &'a str,
     pub font: &'a str,
@@ -4365,9 +4369,16 @@ pub struct NativeFormattedDocumentPayload<'a> {
     pub max_height: &'a str,
 }
 
-pub fn format_formatted_document_payload(payload: &NativeFormattedDocumentPayload<'_>) -> String {
-    format!(
-        "{{1,{width},{height},{horizontal},{vertical},0,{text_color},{back_color},\
+pub fn format_formatted_document_payload(
+    payload: &NativeFormattedDocumentPayload<'_>,
+) -> Option<String> {
+    let output = root_code(
+        payload.output,
+        &[("Auto", "0"), ("Enable", "1"), ("Disable", "2")],
+        "0",
+    )?;
+    Some(format!(
+        "{{1,{width},{height},{horizontal},{vertical},{output},{text_color},{back_color},\
          {border_color},{font},{events},{auto_width},0,0,{auto_height},{max_height}}}",
         width = payload.width,
         height = payload.height,
@@ -4381,16 +4392,15 @@ pub fn format_formatted_document_payload(payload: &NativeFormattedDocumentPayloa
         events = payload.events,
         auto_width = u8::from(payload.auto_max_width),
         auto_height = u8::from(payload.auto_max_height),
-    )
+    ))
 }
 
 /// The `{5,…}` payload of a `<TextDocumentField>`, sixteen members.
 ///
 /// Member 15 is **not** where `OnChange` goes: all 20 items that spell it
 /// store the empty block here, because the field record keeps `OnChange` in
-/// its own member. Member 3 is constant 1 over all 159 records because no
-/// field of either corpus spells `<HorizontalStretch>`, so the caller refuses
-/// one that does rather than guess which of the two readings it takes.
+/// its own member. Member 5 carries `<Output>` (`Auto` 0, `Enable` 1,
+/// `Disable` 2), measured on native 8.3.27.2214 and 8.5.1.1150.
 pub struct NativeTextDocumentPayload<'a> {
     pub width: &'a str,
     pub height: &'a str,
@@ -4398,6 +4408,7 @@ pub struct NativeTextDocumentPayload<'a> {
     /// `<HorizontalStretch>false` (`Catalogs/_ДемоБанковскиеСчета`).
     pub horizontal_stretch: bool,
     pub vertical_stretch: bool,
+    pub output: Option<&'a str>,
     pub back_color: &'a str,
     pub font: &'a str,
     pub auto_max_width: bool,
@@ -4407,9 +4418,14 @@ pub struct NativeTextDocumentPayload<'a> {
     pub events: &'a str,
 }
 
-pub fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> String {
-    format!(
-        "{{5,{width},{height},{horizontal},{vertical},0,{{3,4,{{0}}}},{back_color},{{3,4,{{0}}}},{font},\
+pub fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> Option<String> {
+    let output = root_code(
+        payload.output,
+        &[("Auto", "0"), ("Enable", "1"), ("Disable", "2")],
+        "0",
+    )?;
+    Some(format!(
+        "{{5,{width},{height},{horizontal},{vertical},{output},{{3,4,{{0}}}},{back_color},{{3,4,{{0}}}},{font},\
          {auto_width},{max_width},0,{auto_height},{max_height},{events}}}",
         width = payload.width,
         height = payload.height,
@@ -4422,7 +4438,7 @@ pub fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> 
         auto_height = u8::from(payload.auto_max_height),
         max_height = payload.max_height,
         events = payload.events,
-    )
+    ))
 }
 
 pub fn format_popup_payload(payload: &NativePopupPayload<'_>) -> Option<String> {

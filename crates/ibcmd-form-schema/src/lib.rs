@@ -4050,7 +4050,8 @@ pub struct FormFieldSchema {
     top_level_offset: usize,
     input_field_options: bool,
     spreadsheet_document_options: bool,
-    html_document_options: bool,
+    calendar_field_options: bool,
+    document_output_option_slot: Option<usize>,
     picture_field_options: bool,
     title_slot: usize,
     footer_text_slot: usize,
@@ -4276,6 +4277,50 @@ pub fn form_output_code(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Encodes an XML `<Output>` (`UseOutput`) value into its native option code:
+/// absent or `Auto` -> `"0"`, `Enable` -> `"1"`, `Disable` -> `"2"`.
+/// Measured identically on native 8.3.27.2214 and 8.5.1.1150 for
+/// `FormattedDocumentField` and `TextDocumentField` (option slot 5).
+pub fn form_output_write_code(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        None | Some("Auto") => Some("0"),
+        Some("Enable") => Some("1"),
+        Some("Disable") => Some("2"),
+        _ => None,
+    }
+}
+
+/// Encodes an XML `<Orientation>` (`FormItemOrientation`) value for
+/// `ProgressBarField` (option slot 7) and `TrackBarField` (option slot 8):
+/// absent or `Horizontal` -> `"0"`, `Vertical` -> `"1"`.
+/// Measured identically on native 8.3.27.2214 and 8.5.1.1150.
+pub fn form_bar_orientation_code(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        None | Some("Horizontal") => Some("0"),
+        Some("Vertical") => Some("1"),
+        _ => None,
+    }
+}
+
+/// Encodes `<CalendarNavigation>` for `CalendarField` (option slot 7):
+/// absent or `true` -> `"1"` (default), `false` -> `"0"`.
+/// Measured identically on native 8.3.27.2214 and 8.5.1.1150.
+pub fn form_calendar_navigation_code(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        None | Some("true") => Some("1"),
+        Some("false") => Some("0"),
+        _ => None,
+    }
+}
+
+/// Formats one indented scalar XML element line (`\t*<Tag>value</Tag>\r\n`).
+/// Lives in `ibcmd-form-schema` so physical adapters emit schema-owned tags
+/// without inline XML literals.
+pub fn format_form_scalar_xml_line(indent: usize, tag: &str, value: &str) -> String {
+    let tab = "\t".repeat(indent);
+    format!("{tab}<{tag}>{value}</{tag}>\r\n")
+}
+
 /// The unchanged period-field property bag of the public native form corpus.
 /// Both saved editions use revision 2 and fourteen members. Native controls
 /// on 8.3.27.2214 and 8.5.1.1529 vary the geometry independently of the
@@ -4316,7 +4361,8 @@ impl FormPeriodFieldSchema {
     pub fn supports_xml_property(name: &str) -> bool {
         matches!(
             name,
-            "Width"
+            "DataPath"
+                | "Width"
                 | "Height"
                 | "HorizontalStretch"
                 | "VerticalStretch"
@@ -4342,13 +4388,20 @@ impl FormPeriodFieldSchema {
     }
 
     pub fn xml_scalar_is_measured(name: &str, value: &str) -> bool {
-        let value = value.trim();
+        let trimmed = value.trim();
         match name {
-            "Width" | "Height" | "MaxWidth" | "MaxHeight" => value
+            "DataPath" => {
+                trimmed == value
+                    && !trimmed.is_empty()
+                    && trimmed.split('.').all(|segment| {
+                        !segment.is_empty() && !segment.chars().any(char::is_whitespace)
+                    })
+            }
+            "Width" | "Height" | "MaxWidth" | "MaxHeight" => trimmed
                 .parse::<u32>()
-                .is_ok_and(|number| number.to_string() == value),
+                .is_ok_and(|number| number.to_string() == trimmed),
             "HorizontalStretch" | "VerticalStretch" | "AutoMaxWidth" | "AutoMaxHeight" => {
-                matches!(value, "true" | "false")
+                matches!(trimmed, "true" | "false")
             }
             _ => false,
         }
@@ -4451,33 +4504,87 @@ impl FormPeriodFieldSchema {
 
 impl FormFieldSchema {
     /// Known XML declarations without a measured storage mapping for this
-    /// field kind. A property can be writable on another field, for example
-    /// Output on HTMLDocumentField. Other properties still require the
-    /// normal validation for their record and profile.
-    pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
-        matches!(
-            (field, property),
+    /// field kind. All ten properties tracked in #1078 are now measured on
+    /// native 8.3.27.2214 and 8.5.1.1150 and mapped directly by the writer.
+    pub fn has_unmapped_xml_property(_field: &str, _property: &str) -> bool {
+        false
+    }
+
+    /// Validates a scalar property value for the ten measured field properties
+    /// during write parsing. Returns `Some(true)` for a valid spelling,
+    /// `Some(false)` for an empty or unmeasured spelling, or `None` for other
+    /// `(field, property)` pairs.
+    pub fn validate_measured_scalar_property_value(
+        field: &str,
+        property: &str,
+        value: &str,
+    ) -> Option<bool> {
+        let value = value.trim();
+        match (field, property) {
             ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
-                | ("FormattedDocumentField" | "TextDocumentField", "Output")
-                | ("InputField", "AllowMultipleValuesDuplicates")
-                | (
-                    "ProgressBarField" | "TrackBarField",
-                    "Orientation" | "VerticalStretch"
-                )
-                | ("TrackBarField", "AutoMaxHeight")
-        )
+            | ("InputField", "AllowMultipleValuesDuplicates")
+            | ("ProgressBarField", "VerticalStretch")
+            | ("TrackBarField", "AutoMaxHeight" | "VerticalStretch") => {
+                Some(matches!(value, "true" | "false"))
+            }
+            ("FormattedDocumentField" | "TextDocumentField", "Output") => {
+                Some(matches!(value, "Auto" | "Enable" | "Disable"))
+            }
+            ("ProgressBarField" | "TrackBarField", "Orientation") => {
+                Some(matches!(value, "Horizontal" | "Vertical"))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn rejects_empty_measured_scalar_property(field: &str, property: &str) -> bool {
+        Self::validate_measured_scalar_property_value(field, property, "") == Some(false)
     }
 
     pub const OPTIONS_BASE_SLOT: usize = 39;
+    pub const CALENDAR_NAVIGATION_XML_TAG: &'static str = "CalendarNavigation";
+    pub const ENABLE_START_DRAG_XML_TAG: &'static str = "EnableStartDrag";
+    pub const OUTPUT_XML_TAG: &'static str = "Output";
+    pub const ORIENTATION_XML_TAG: &'static str = "Orientation";
+    pub const ALLOW_MULTIPLE_VALUES_DUPLICATES_XML_TAG: &'static str =
+        "AllowMultipleValuesDuplicates";
 
-    /// The `<Output>` of an `HTMLDocumentField`, option member 4 of its own
-    /// 13-member tuple.  The member has no meaning in any other field kind's
-    /// tuple, which is why the schema gates it on the kind rather than reading
-    /// the same index everywhere.
+    /// The `<Output>` of an `HTMLDocumentField` (option slot 4),
+    /// `FormattedDocumentField` (option slot 5), or `TextDocumentField`
+    /// (option slot 5). Measured identically on native 8.3.27.2214 and
+    /// 8.5.1.1150 (`0` = default `Auto`, `1` = `Enable`, `2` = `Disable`).
     pub fn document_field_output(self, options: &[&str]) -> Option<&'static str> {
-        self.html_document_options
-            .then(|| form_output_code(options.get(4).copied()))
-            .flatten()
+        form_output_code(options.get(self.document_output_option_slot?).copied())
+    }
+
+    /// Whether this field tag emits `<Output>` immediately after the stretch
+    /// pair and ahead of its colour properties (measured on native 8.3.27.2214
+    /// and 8.5.1.1150 for `FormattedDocumentField` and `TextDocumentField`).
+    pub fn emits_document_output_after_stretch(item_tag: &str) -> bool {
+        matches!(item_tag, "FormattedDocumentField" | "TextDocumentField")
+    }
+
+    /// `CalendarField` option member 7 is `<CalendarNavigation>` (`1` = default
+    /// `true`, `0` = `false`). Measured identically on native 8.3.27.2214 and
+    /// 8.5.1.1150.
+    pub fn calendar_navigation(self, options: &[&str]) -> Option<bool> {
+        (self.calendar_field_options && options.get(7).map(|field| field.trim()) == Some("0"))
+            .then_some(false)
+    }
+
+    /// `CalendarField` option member 12 is `<EnableStartDrag>` (`0` = default
+    /// `false`, `1` = `true`). Measured identically on native 8.3.27.2214 and
+    /// 8.5.1.1150.
+    pub fn calendar_enable_start_drag(self, options: &[&str]) -> Option<bool> {
+        (self.calendar_field_options && options.get(12).map(|field| field.trim()) == Some("1"))
+            .then_some(true)
+    }
+
+    /// Member 3 of the 20-member `InputField` multiple-values sub-bag (option
+    /// slot 62) is `<AllowMultipleValuesDuplicates>` (`0` = default `false`,
+    /// `1` = `true`). Measured identically on native 8.3.27.2214 and 8.5.1.1150.
+    pub fn allow_multiple_values_duplicates_from_bag(members: &[&str]) -> Option<bool> {
+        (members.get(3).map(|field| field.trim()) == Some("1")).then_some(true)
     }
 
     pub const fn options_slot(self) -> usize {
@@ -4709,7 +4816,12 @@ impl FormFieldSchema {
             top_level_offset,
             input_field_options: item_tag == "InputField",
             spreadsheet_document_options: item_tag == "SpreadSheetDocumentField",
-            html_document_options: item_tag == "HTMLDocumentField",
+            calendar_field_options: item_tag == "CalendarField",
+            document_output_option_slot: match item_tag {
+                "HTMLDocumentField" => Some(4),
+                "FormattedDocumentField" | "TextDocumentField" => Some(5),
+                _ => None,
+            },
             picture_field_options: item_tag == "PictureField",
             title_slot: 9 + top_level_offset,
             // The footer's own caption sits ten slots past the title's, in the
@@ -7797,16 +7909,15 @@ impl FormSpecialFieldSchema {
         (options.get(slot).map(|field| field.trim()) == Some("0")).then_some(false)
     }
 
-    /// Progress-bar option member 14 is its `AutoMaxHeight` flag. Controlled
-    /// seeds that differ only by `<AutoMaxHeight>false</AutoMaxHeight>` move
-    /// this member from the default `1` to `0`; every other option member is
-    /// byte-identical. The full corpus agrees: the sole native `false` has `0`
-    /// here and all 148 omitted properties have `1`.
+    /// Progress-bar option member 14 and track-bar option member 16 carry
+    /// `AutoMaxHeight` (`1` = default `true`, `0` = `false`). Measured
+    /// identically on native 8.3.27.2214 and 8.5.1.1150.
     /// The revision-3 Gantt bag uses member 9: Src stores `0` where native
     /// XML publishes false, while the existing default bags store `1`.
     pub fn auto_max_height(self, options: &[&str]) -> Option<bool> {
         let slot = match self.kind {
             FormSpecialFieldKind::ProgressBar => 14,
+            FormSpecialFieldKind::TrackBar => 16,
             FormSpecialFieldKind::GanttChart if !self.gantt_short_option_revision => 9,
             _ => return None,
         };
@@ -7846,10 +7957,30 @@ impl FormSpecialFieldSchema {
         .then_some(false)
     }
 
+    /// Option member 4 carries `VerticalStretch` on `ProgressBarField` and
+    /// `TrackBarField` (`0` = default `false`, `1` = `true`), measured
+    /// identically on native 8.3.27.2214 and 8.5.1.1150, and on `GanttChartField`
+    /// (`1` = default `true`, `0` = `false`).
     pub fn vertical_stretch(self, options: &[&str]) -> Option<bool> {
-        (self.kind == FormSpecialFieldKind::GanttChart)
-            .then(|| self.gantt_stretch(options, 4))
-            .flatten()
+        match self.kind {
+            FormSpecialFieldKind::ProgressBar | FormSpecialFieldKind::TrackBar => {
+                (options.get(4).map(|field| field.trim()) == Some("1")).then_some(true)
+            }
+            FormSpecialFieldKind::GanttChart => self.gantt_stretch(options, 4),
+            FormSpecialFieldKind::Chart => None,
+        }
+    }
+
+    /// `ProgressBarField` option member 7 and `TrackBarField` option member 8
+    /// carry `<Orientation>` (`0` = default `Horizontal`, `1` = `Vertical`).
+    /// Measured identically on native 8.3.27.2214 and 8.5.1.1150.
+    pub fn orientation(self, options: &[&str]) -> Option<&'static str> {
+        let slot = match self.kind {
+            FormSpecialFieldKind::ProgressBar => 7,
+            FormSpecialFieldKind::TrackBar => 8,
+            FormSpecialFieldKind::Chart | FormSpecialFieldKind::GanttChart => return None,
+        };
+        (options.get(slot).map(|field| field.trim()) == Some("1")).then_some("Vertical")
     }
 
     /// Slot 53 belongs to the shared wrapper-`37` field layout, not to any
@@ -8315,6 +8446,7 @@ pub enum FormInputFieldTailXmlProperty {
     MultipleValuePictureDataPath,
     MultipleValuePresentDataPath,
     AllowInputEmptyMultipleValues,
+    AllowMultipleValuesDuplicates,
     ListChoiceMode,
     ShowCheckBoxesInDropList,
     ExtendedEditMultipleValues,
@@ -8327,6 +8459,10 @@ pub const FORM_INPUT_FIELD_TAIL_XML_ORDER: &[FormInputFieldTailXmlProperty] = &[
     // `HorizontalStretch` and ahead of `ExtendedEditMultipleValues`,
     // `ChoiceFoldersAndItems`, `ContextMenu` and `ExtendedTooltip`.
     FormInputFieldTailXmlProperty::AllowInputEmptyMultipleValues,
+    // `AllowMultipleValuesDuplicates` trails `AllowInputEmptyMultipleValues`
+    // and leads `ExtendedEditMultipleValues`, `ShowCheckBoxesInDropList`, and
+    // `MultipleValuesHyperlink` (measured on native 8.3.27.2214 and 8.5.1.1150).
+    FormInputFieldTailXmlProperty::AllowMultipleValuesDuplicates,
     FormInputFieldTailXmlProperty::ListChoiceMode,
     // The multiple-value editor's own look leads its `ExtendedEdit` switch.
     // Документооборот КОРП 3.0.21.3 is the only stand corpus that writes any
