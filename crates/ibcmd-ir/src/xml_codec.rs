@@ -296,7 +296,10 @@ fn is_uuid(text: &str) -> bool {
 }
 
 fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
-    node.attr("xsi:type").or_else(|| node.attr("type"))
+    node.attrs.iter().find_map(|(k, v)| {
+        (k == "type" || k.rsplit_once(':').is_some_and(|(_, local)| local == "type"))
+            .then_some(v.as_str())
+    })
 }
 
 fn normalize_lf(text: &str) -> String {
@@ -418,13 +421,13 @@ fn decode_xml_object_node(
 
     let mut prop_namespaces = obj_namespaces.clone();
     prop_namespaces.push(&props.namespaces);
+    let declared_style_type = props.child_text("Type").map(str::trim);
 
     let mut seen_props = if is_strict_ws_client {
         Some(std::collections::HashSet::new())
     } else {
         None
     };
-
     for child in &props.children {
         let Some(spec) = schema.field_by_xml(&child.local) else {
             if strict_unknown {
@@ -443,7 +446,14 @@ fn decode_xml_object_node(
         if is_strict_ws_client {
             validate_websocket_client_property(child, spec.value_kind)?;
         }
-        let value = decode_xml_field(child, spec.value_kind, resolver, &prop_namespaces)?;
+        let value = decode_xml_field(
+            child,
+            spec.value_kind,
+            declared_style_type,
+            kind == ObjectKind::Interface,
+            resolver,
+            &prop_namespaces,
+        )?;
         object.set(spec.id, value);
     }
 
@@ -834,6 +844,8 @@ pub(crate) fn decode_localized_xml(node: &XmlNode) -> Result<LocalizedText> {
 fn decode_xml_field(
     node: &XmlNode,
     kind: ValueKind,
+    declared_style_type: Option<&str>,
+    preserve_raw_crlf: bool,
     resolver: &dyn RefResolver,
     ancestor_namespaces: &[&[(String, String)]],
 ) -> Result<IrValue> {
@@ -906,6 +918,18 @@ fn decode_xml_field(
         ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_designer_xml(
             node,
         )?)),
+        ValueKind::Color => Ok(IrValue::Color(crate::style_codec::decode_color_designer(
+            &node.text,
+            &node.local,
+        )?)),
+        ValueKind::StyleValue => Ok(IrValue::StyleValue(
+            crate::style_codec::decode_style_value_designer(
+                node,
+                ancestor_namespaces,
+                declared_style_type,
+                &node.local,
+            )?,
+        )),
         ValueKind::CommandGroup => {
             let reference = node.text.trim();
             Ok(IrValue::Ref(reference.to_owned()))
@@ -914,7 +938,11 @@ fn decode_xml_field(
         ValueKind::TypeDescription => Ok(IrValue::TypePattern(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
-        ValueKind::Str | ValueKind::WrappedStr { .. } => Ok(IrValue::Str(normalize_lf(&node.text))),
+        ValueKind::Str | ValueKind::WrappedStr { .. } => Ok(IrValue::Str(if preserve_raw_crlf {
+            node.text.clone()
+        } else {
+            normalize_lf(&node.text)
+        })),
         other => IrValue::parse_text(other, Some(&node.text)),
     }
 }
@@ -1092,6 +1120,8 @@ fn encode_xml_object_node(
                         ValueKind::Bool
                         | ValueKind::Int
                         | ValueKind::UInt
+                        | ValueKind::Color
+                        | ValueKind::StyleValue
                         | ValueKind::Enum(_)
                         | ValueKind::VersionToken
                         | ValueKind::StandardAttributes => {
@@ -1284,6 +1314,8 @@ pub fn decode_form_element_properties_xml(
         let value = decode_xml_field(
             child,
             spec.value_kind,
+            None,
+            kind == ObjectKind::Interface,
             &MapResolver::default(),
             &[&doc.namespaces],
         )?;
@@ -1538,6 +1570,17 @@ fn write_xml_field(
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
         }
+        IrValue::Color(color) => {
+            let spelled = crate::style_codec::encode_color_designer(color);
+            out.push_str(&format!(
+                "{indent}<{tag}>{}</{tag}>\r\n",
+                escape_xml(&spelled)
+            ));
+        }
+        IrValue::StyleValue(value) => {
+            let node = crate::style_codec::encode_style_value_designer(value, tag);
+            write_xml_node(out, &node, indent)?;
+        }
         IrValue::TypePattern(pattern) => {
             if crate::type_pattern::is_empty_pattern(pattern) {
                 if empty_style == XmlEmptyStyle::SelfClosing {
@@ -1562,7 +1605,7 @@ fn write_xml_node(out: &mut String, node: &XmlNode, indent: &str) -> Result<()> 
     };
     let mut attrs = String::new();
     for (key, value) in &node.attrs {
-        attrs.push_str(&format!(" {key}=\"{}\"", escape_xml(value)));
+        attrs.push_str(&format!(" {key}=\"{}\"", escape_xml_attr(value)));
     }
     if node.children.is_empty() {
         if node.text.is_empty() {
@@ -1673,6 +1716,20 @@ pub(crate) fn escape_xml(input: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '\r' => out.push_str("&#xD;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_xml_attr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
             _ => out.push(ch),
         }
     }

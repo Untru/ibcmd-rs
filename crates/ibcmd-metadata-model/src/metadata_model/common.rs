@@ -15,16 +15,15 @@ pub(crate) mod export;
 #[path = "forms_export.rs"]
 pub(crate) mod forms_export;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::brace::{Brace, parse_row};
+use super::brace::Brace;
 use super::xml::{Element, MetadataXml};
 use super::{DescriptorContext, ObjectXml, native_text, not_yet, parse_bool};
-use ibcmd_form_native::{format_native_color, format_native_control_border, format_native_font};
 use ibcmd_restructure::brace_list;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
@@ -44,18 +43,18 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
         return Err(not_yet(object));
     };
     Ok(match kind {
-        K::Interface => super::interface::Interface::from_xml(object)?.to_brace(),
-        K::CommonPicture => CommonPicture::from_xml(object)?.to_brace(),
-        K::CommonTemplate => Template::from_xml(object)?.to_common_brace(),
         K::Template => Template::from_xml(object)?.to_owned_brace(),
-        K::Role => Role::from_xml(object)?.to_brace(),
         K::Style => Style::from_xml(object)?.to_brace(),
-        K::PaletteColor => PaletteColor::from_xml(object, context)?.to_brace(),
-        K::StyleItem => StyleItem::from_xml(object, context)?.to_brace(),
         K::ExternalDataSource => super::external_data_source::compile(object, context)?,
         K::Form => Form::from_xml(object, context)?.to_brace(),
         K::CommonForm => CommonForm::from_xml(object, context)?.to_brace(),
-        K::XdtoPackage
+        K::Interface
+        | K::CommonPicture
+        | K::CommonTemplate
+        | K::Role
+        | K::PaletteColor
+        | K::StyleItem
+        | K::XdtoPackage
         | K::CommandGroup
         | K::CommonCommand
         | K::WsReference
@@ -208,11 +207,6 @@ fn code(value: &str, table: &[(&str, i64)], what: &str) -> Result<i64> {
 
 fn enum_prop(properties: &Element, name: &str, table: &[(&str, i64)]) -> Result<i64> {
     code(text(properties, name), table, name)
-}
-
-/// A brace literal written as text (`{3,0,{255}}`).
-fn literal(text: &str) -> Result<Brace> {
-    parse_row(text.as_bytes()).with_context(|| format!("bad brace literal {text:?}"))
 }
 
 /// `{"#",157fa490-...,{1,<uuid>}}`: a design-time reference to a metadata
@@ -378,43 +372,7 @@ fn configuration_uses_current_layout(root: &std::path::Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// CommonPicture
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommonPicture {
-    pub header: Header,
-    pub availability_for_choice: bool,
-    pub availability_for_appearance: bool,
-}
-
-impl CommonPicture {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            header: Header::of(object)?,
-            availability_for_choice: flag(p, "AvailabilityForChoice")?,
-            availability_for_appearance: flag(p, "AvailabilityForAppearance")?,
-        })
-    }
-
-    /// `{1,{4,<header>,choice,appearance},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(4),
-                self.header.to_brace(),
-                Brace::flag(self.availability_for_choice),
-                Brace::flag(self.availability_for_appearance),
-            ],
-            Brace::num(0),
-        ]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Templates
+// Owned Template
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,19 +414,6 @@ impl Template {
         })
     }
 
-    /// A common template: `{1,{4,<header>,type},0}`.
-    pub fn to_common_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(4),
-                self.header.to_brace(),
-                Brace::num(self.template_type)
-            ],
-            Brace::num(0),
-        ]
-    }
-
     /// An object's template: `{1,{2,type,<header>},0}`.
     pub fn to_owned_brace(&self) -> Brace {
         brace_list![
@@ -484,43 +429,8 @@ impl Template {
 }
 
 // ---------------------------------------------------------------------------
-// Role, XDTOPackage, Style
+// XDTOPackage, Style
 // ---------------------------------------------------------------------------
-
-/// A role's descriptor carries only its header; the rights live in the
-/// `<uuid>.0` row.
-///
-/// The three members after the header are `1,0,0` in every role of the four
-/// corpora but one: ERP УХ `ИспользованиеПлатежногоКалендаряУХ` stores
-/// `1,0,1`, and neither its XML nor its `Rights.xml` (whose three flags do not
-/// correlate with these members) says so.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Role {
-    pub header: Header,
-}
-
-impl Role {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        Ok(Self {
-            header: Header::of(object)?,
-        })
-    }
-
-    /// `{1,{6,<header>,1,0,0},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(6),
-                self.header.to_brace(),
-                Brace::num(1),
-                Brace::num(0),
-                Brace::num(0),
-            ],
-            Brace::num(0),
-        ]
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Style {
@@ -544,72 +454,6 @@ impl Style {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PaletteColor (8.5)
-// ---------------------------------------------------------------------------
-
-/// An 8.5 palette colour: `{1,{0,<header>,<colour>},0}`, the colour in the
-/// 8.5 record (`#FFEC9D` is `{4,0,{10349823},0}`, blue first). Only an 8.5
-/// configuration has palette colours, so the record is always the 8.5 one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaletteColor {
-    pub header: Header,
-    pub color: Brace,
-}
-
-impl PaletteColor {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        let spelled = text(p, "Color").trim();
-        let native = format_native_color(Some(spelled), |name| {
-            context
-                .index
-                .uuid_of(&format!("StyleItem.{name}"))
-                .map(str::to_string)
-        })
-        .ok_or_else(|| anyhow!("unsupported palette colour {spelled:?}"))?;
-        let mut color = literal(&native)?;
-        up_convert_primitives_8_5_1(&mut color);
-        Ok(Self {
-            header: Header::of(object)?,
-            color,
-        })
-    }
-
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![Brace::num(0), self.header.to_brace(), self.color.clone()],
-            Brace::num(0),
-        ]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// StyleItem
-// ---------------------------------------------------------------------------
-
-const COLOR_TYPE: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
-const FONT_TYPE: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
-const BORDER_TYPE: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StyleItemValue {
-    /// `{3,...}` as a form body stores a colour.
-    Color(Brace),
-    /// `{7,...}` as a form body stores a font.
-    Font(Brace),
-    /// `{3,0,{0},style,width,0,<appearance>}` as a form body stores a border.
-    Border(Brace),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StyleItem {
-    pub header: Header,
-    pub kind: u8,
-    pub value: StyleItemValue,
-}
-
 /// A canonical StyleItem descriptor value using the measured 8.5 palette
 /// vocabulary. This fact is used by first publication's shape admission;
 /// source compilation and export behavior remain unchanged.
@@ -617,158 +461,6 @@ pub fn style_item_uses_modern_palette(properties: &Element) -> bool {
     properties.child("Value").is_some_and(|value| {
         ibcmd_1c_vocab::palette::index_of_spelling(value.text.trim()).is_some()
     })
-}
-
-impl StyleItem {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        let value = p
-            .child("Value")
-            .ok_or_else(|| anyhow!("StyleItem {} has no <Value>", object.name))?;
-        let style_item = |name: &str| {
-            context
-                .index
-                .uuid_of(&format!("StyleItem.{name}"))
-                .map(str::to_string)
-        };
-        const STYLE_ITEM_TYPES: [(&str, &str, u8); 3] = [
-            ("Color", "v8ui:Color", 0),
-            ("Font", "v8ui:Font", 1),
-            ("Border", "v8ui:Border", 2),
-        ];
-        let declared_type = text(p, "Type").trim();
-        let kind = STYLE_ITEM_TYPES
-            .iter()
-            .find_map(|(name, _, code)| (*name == declared_type).then_some(*code))
-            .ok_or_else(|| anyhow!("unsupported StyleItem type {declared_type:?}"))?;
-        // Native 1C stores the `<Value>` payload according to its own `xsi:type`
-        // even when `<Type>` disagrees (e.g. `<Type>Font</Type>` carrying
-        // `<Value xsi:type="v8ui:Color">#000000</Value>`).
-        let value_kind = if let Some(xsi) = value.attr("type").map(str::trim) {
-            let (prefix, local) = xsi.split_once(':').unwrap_or(("", xsi));
-            let mut ns = BTreeMap::new();
-            for element in [object.element, p, value] {
-                ns.extend(
-                    element
-                        .namespaces
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str())),
-                );
-            }
-            let namespace = ns
-                .get(prefix)
-                .copied()
-                .or_else(|| ibcmd_ir::xml_codec::standard_namespace(prefix));
-            STYLE_ITEM_TYPES
-                .iter()
-                .find_map(|(name, _, _)| {
-                    (namespace == ibcmd_ir::xml_codec::standard_namespace("v8ui") && *name == local)
-                        .then_some(*name)
-                })
-                .ok_or_else(|| anyhow!("unsupported StyleItem value type {xsi:?}"))?
-        } else {
-            declared_type
-        };
-        let value = match value_kind {
-            "Color" => {
-                let spelled = value.text.trim();
-                let native = format_native_color(Some(spelled), style_item)
-                    .ok_or_else(|| anyhow!("unsupported colour {spelled:?}"))?;
-                StyleItemValue::Color(primitive_8_5_1(literal(&native)?, context))
-            }
-            "Font" => {
-                let attributes = value
-                    .attrs
-                    .iter()
-                    .filter(|(key, _)| key != "type")
-                    .cloned()
-                    .collect::<BTreeMap<_, _>>();
-                let native = format_native_font(&attributes, style_item)
-                    .ok_or_else(|| anyhow!("unsupported font {attributes:?}"))?;
-                StyleItemValue::Font(primitive_8_5_1(literal(&native)?, context))
-            }
-            "Border" => {
-                let style = value.child_text("style").map(str::trim);
-                let width = value.attr("width").unwrap_or("1").trim();
-                let native = format_native_control_border(style, width)
-                    .ok_or_else(|| anyhow!("unsupported border {style:?} {width:?}"))?;
-                StyleItemValue::Border(literal(&native)?)
-            }
-            other => bail!("unsupported StyleItem value type {other:?}"),
-        };
-        Ok(Self {
-            header: Header::of(object)?,
-            kind,
-            value,
-        })
-    }
-
-    /// Colour: `{1,{3,0,{"#",<colour type>,2,<colour>},<header>},0}`;
-    /// font: `{1,{3,1,{"#",<font type>,1,<font>,0},<header>},0}`;
-    /// border: `{1,{3,2,{"#",<border type>,1,<border>,0},<header>},0}`.
-    pub fn to_brace(&self) -> Brace {
-        let value = match &self.value {
-            StyleItemValue::Color(color) => brace_list![
-                Brace::str("#"),
-                Brace::atom(COLOR_TYPE),
-                Brace::num(2),
-                color.clone()
-            ],
-            StyleItemValue::Font(font) => brace_list![
-                Brace::str("#"),
-                Brace::atom(FONT_TYPE),
-                Brace::num(1),
-                font.clone(),
-                Brace::num(0)
-            ],
-            StyleItemValue::Border(border) => brace_list![
-                Brace::str("#"),
-                Brace::atom(BORDER_TYPE),
-                Brace::num(1),
-                border.clone(),
-                Brace::num(0)
-            ],
-        };
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(3),
-                Brace::num(i64::from(self.kind)),
-                value,
-                self.header.to_brace()
-            ],
-            Brace::num(0),
-        ]
-    }
-}
-
-/// A colour or font as 8.5 stores it, from the 8.3.27 spelling the form
-/// writer produces: a colour `{3,<space>,{..}}` becomes `{4,<space>,{..},<space>}`,
-/// a font `{7,...}` becomes `{8,...}`, and the nineteen-member absolute font
-/// also appends `0` (the rule of `load_8_5_1::up_convert_primitives`).
-fn primitive_8_5_1(mut value: Brace, context: &DescriptorContext) -> Brace {
-    if !stores_layout_8_5_1(context) {
-        return value;
-    }
-    let Some(members) = value.as_list_mut() else {
-        return value;
-    };
-    match members.first().and_then(Brace::as_atom) {
-        Some("3") if members.len() == 3 => {
-            let space = members[1].clone();
-            members[0] = Brace::num(4);
-            members.push(space);
-        }
-        Some("7") => {
-            let absolute = members.len() == 19 && members[1].as_atom() == Some("0");
-            members[0] = Brace::num(8);
-            if absolute {
-                members.push(Brace::num(0));
-            }
-        }
-        _ => {}
-    }
-    value
 }
 
 /// Every colour and font tuple of a tree respelled the 8.5 way, members
@@ -1251,7 +943,7 @@ mod tests {
             "kind must stay Font (1): {text}"
         );
         assert!(
-            text.contains(COLOR_TYPE),
+            text.contains(ibcmd_format_schema::style_item::COLOR_TYPE_UUID),
             "value must encode Color type: {text}"
         );
         assert!(

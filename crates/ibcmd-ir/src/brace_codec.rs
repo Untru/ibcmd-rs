@@ -70,7 +70,7 @@ fn as_u64(node: &Brace, label: &str) -> Result<u64> {
         .map_err(|_| anyhow!("{label}: expected unsigned integer"))
 }
 
-pub(crate) fn to_crlf(text: &str) -> String {
+fn to_crlf(text: &str) -> String {
     if text.contains('\n') {
         text.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
@@ -504,6 +504,12 @@ fn decode_field_value(
         ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_brace(
             node, resolver, label,
         )?)),
+        ValueKind::Color => Ok(IrValue::Color(crate::style_codec::decode_color_brace(
+            node, resolver, label,
+        )?)),
+        ValueKind::StyleValue => Ok(IrValue::StyleValue(
+            crate::style_codec::decode_style_value_brace(node, resolver, label)?,
+        )),
         ValueKind::CommandGroup => decode_command_group(node, resolver, label),
         ValueKind::Shortcut => decode_shortcut(node, label),
         ValueKind::TypeDescription => decode_type_pattern(node, label),
@@ -527,6 +533,7 @@ fn decode_field_value(
 fn encode_field_value(
     value: &IrValue,
     kind: ValueKind,
+    profile: ProfileId,
     resolver: &dyn RefResolver,
     label: &str,
 ) -> Result<Brace> {
@@ -574,6 +581,12 @@ fn encode_field_value(
         }
         (IrValue::Picture(p), ValueKind::Picture) => {
             crate::picture_codec::encode_brace(p, resolver, label)
+        }
+        (IrValue::Color(c), ValueKind::Color) => {
+            crate::style_codec::encode_color_brace(c, profile, resolver, label)
+        }
+        (IrValue::StyleValue(v), ValueKind::StyleValue) => {
+            crate::style_codec::encode_style_value_brace(v, profile, resolver, label)
         }
         (value, ValueKind::CommandGroup) => encode_command_group(value, resolver, label),
         (value, ValueKind::Shortcut) => encode_shortcut(value, label),
@@ -691,7 +704,7 @@ pub fn decode_tuple_with_revision(
                             object.set(spec.id, IrValue::Localized(header.synonym.clone()));
                         }
                         BraceSlot::HeaderComment => {
-                            object.set(spec.id, IrValue::Str(to_lf(&header.comment)));
+                            object.set(spec.id, IrValue::Str(header.comment.clone()));
                         }
                         BraceSlot::HeaderBelonging
                             if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
@@ -962,6 +975,7 @@ pub fn encode_tuple_to(
                 tuple_items.push(encode_field_value(
                     value,
                     spec.value_kind,
+                    schema.profile,
                     resolver,
                     &label,
                 )?);
@@ -1176,6 +1190,208 @@ pub fn encode_style_row(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete `Language` descriptor row `{1, {0, <header>, "<code>"}, 0}`.
+pub fn decode_language_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::Language, row, profile, resolver)
+}
+
+/// Encodes an `IrObject` as a `Language` descriptor row `{1, {0, <header>, "<code>"}, 0}`.
+pub fn encode_language_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete `Role` descriptor row `{1, {6, <header>, 1, 0, 0|1}, 0}`.
+pub fn decode_role_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let label = "Role row";
+    let root = as_list(row, label)?;
+    if root.len() != 3 || as_i64(&root[0], label)? != 1 {
+        bail!("{label} must be a 3-member list opening with 1");
+    }
+    if as_i64(&root[2], label)? != 0 {
+        bail!("{label} must close with 0");
+    }
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Role, profile);
+    let payload = as_list(&root[1], "Role payload")?;
+    let rev = if payload.get(4).and_then(Brace::as_atom) == Some("1") {
+        &ibcmd_format_schema::role::REV_6_ALT_SPEC
+    } else {
+        &ibcmd_format_schema::role::REV_6_SPEC
+    };
+    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+}
+
+/// Encodes an `IrObject` as the canonical `Role` descriptor row `{1, {6, <header>, 1, 0, 0}, 0}`.
+pub fn encode_role_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a historical rev `3` or current rev `4` `CommonPicture` descriptor row
+/// declaratively via [`decode_tuple_with_revision`].
+pub fn decode_common_picture_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let label = "CommonPicture row";
+    let root = as_list(row, label)?;
+    if root.len() != 3 || as_i64(&root[0], label)? != 1 {
+        bail!("{label} must be a 3-member list opening with 1");
+    }
+    if as_i64(&root[2], label)? != 0 {
+        bail!("{label} must close with 0");
+    }
+    let payload = as_list(&root[1], "CommonPicture payload")?;
+    let tag = as_atom(
+        item(payload, 0, "CommonPicture revision")?,
+        "CommonPicture revision",
+    )?;
+    let rev = ibcmd_format_schema::common_picture::record_revision(tag)
+        .ok_or_else(|| anyhow!("unsupported CommonPicture record revision `{tag}`"))?;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonPicture, profile);
+    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+}
+
+/// Encodes an `IrObject` as the canonical rev `4` `CommonPicture` descriptor row.
+pub fn encode_common_picture_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a rev `4` (8.3.27/8.5.1) or rev `5` (8.5.4) `CommonTemplate` descriptor row.
+pub fn decode_common_template_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let label = "CommonTemplate row";
+    let root = as_list(row, label)?;
+    if root.len() != 3 || as_i64(&root[0], label)? != 1 {
+        bail!("{label} must be a 3-member list opening with 1");
+    }
+    if as_i64(&root[2], label)? != 0 {
+        bail!("{label} must close with 0");
+    }
+    let payload = as_list(&root[1], "CommonTemplate payload")?;
+    let tag = as_atom(
+        item(payload, 0, "CommonTemplate revision")?,
+        "CommonTemplate revision",
+    )?;
+    let rev = ibcmd_format_schema::common_template::record_revision(tag)
+        .ok_or_else(|| anyhow!("unsupported CommonTemplate record revision `{tag}`"))?;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonTemplate, profile);
+    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+}
+
+/// Encodes an `IrObject` as the canonical rev `4` `CommonTemplate` descriptor row.
+pub fn encode_common_template_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete `StyleItem` descriptor row `{1, {3, <Type>, <Value>, <header>}, 0}`.
+pub fn decode_style_item_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::StyleItem, row, profile, resolver)
+}
+
+/// Encodes an `IrObject` as a `StyleItem` descriptor row for `profile`.
+pub fn encode_style_item_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete `PaletteColor` (8.5.1+) descriptor row `{1, {0, <header>, <color>}, 0}`.
+pub fn decode_palette_color_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::PaletteColor, row, profile, resolver)
+}
+
+/// Encodes an `IrObject` as a `PaletteColor` descriptor row `{1, {0, <header>, <color>}, 0}`.
+pub fn encode_palette_color_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    if profile < ProfileId::V8_5_1 {
+        bail!("PaletteColor requires profile V8_5_1+, cannot encode for {profile:?}");
+    }
+    encode_standard_row(object, profile, resolver)
+}
+
+fn validate_interface_identity(object: &IrObject) -> Result<()> {
+    if object.uuid.eq_ignore_ascii_case(NIL_UUID) {
+        bail!("Interface nil identity");
+    }
+    let name = object.name();
+    if name.is_empty() || name.contains('.') {
+        bail!("Interface invalid metadata name `{name}`");
+    }
+    if let Some(synonym) = object
+        .get(ibcmd_format_schema::md_object::F_SYNONYM)
+        .and_then(IrValue::as_localized)
+    {
+        let mut langs = std::collections::BTreeSet::new();
+        for (lang, _) in synonym {
+            if lang.is_empty() || !langs.insert(lang.as_str()) {
+                bail!("Interface duplicate or empty synonym language");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a complete legacy `Interface` descriptor row `{1, {7, <switchable>, <header>, 1}, 0}`.
+pub fn decode_interface_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let object = decode_standard_row(ObjectKind::Interface, row, profile, resolver)?;
+    validate_interface_identity(&object)?;
+    Ok(object)
+}
+
+/// Encodes an `IrObject` as a legacy `Interface` descriptor row.
+pub fn encode_interface_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    validate_interface_identity(object)?;
     encode_standard_row(object, profile, resolver)
 }
 
@@ -1408,7 +1624,7 @@ pub fn decode_subsystem_header_only(row: &Brace, profile: ProfileId) -> Result<I
                 object.set(spec.id, IrValue::Localized(header.synonym.clone()));
             }
             BraceSlot::HeaderComment => {
-                object.set(spec.id, IrValue::Str(to_lf(&header.comment)));
+                object.set(spec.id, IrValue::Str(header.comment.clone()));
             }
             _ => {}
         }
@@ -1814,7 +2030,8 @@ pub fn patch_tuple_fields(
         let label = format!("{:?}.{}", object.kind, spec.id.0);
         match (spec.brace, spec.value_kind) {
             (BraceSlot::Tuple(slot), _) => {
-                items[slot] = encode_field_value(value, spec.value_kind, resolver, &label)?;
+                items[slot] =
+                    encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
             }
             (BraceSlot::RecordField, _) => {
                 let slot = schema
@@ -1823,7 +2040,8 @@ pub fn patch_tuple_fields(
                     .iter()
                     .position(|s| *s == SlotAccounting::Field(spec.id))
                     .ok_or_else(|| anyhow!("{label}: field has no slot in revision"))?;
-                items[slot] = encode_field_value(value, spec.value_kind, resolver, &label)?;
+                items[slot] =
+                    encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
             }
             (BraceSlot::TuplePair(first, second), ValueKind::Enum(map)) => {
                 let IrValue::Enum(enum_val) = value else {
@@ -1993,7 +2211,8 @@ pub fn encode_form_root_trailer(
             && let Some(value) = object.get(spec.id)
         {
             let label = format!("Form.{}", spec.id.0);
-            raw[positions[slot]] = encode_field_value(value, spec.value_kind, resolver, &label)?;
+            raw[positions[slot]] =
+                encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
         }
     }
     Ok(raw)
@@ -2095,7 +2314,7 @@ pub fn encode_form_item_tail(
             && let Some(value) = object.get(spec.id)
         {
             let label = format!("{:?}.{}", object.kind, spec.id.0);
-            tail[slot] = encode_field_value(value, spec.value_kind, resolver, &label)?;
+            tail[slot] = encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
         }
     }
     Ok(tail)

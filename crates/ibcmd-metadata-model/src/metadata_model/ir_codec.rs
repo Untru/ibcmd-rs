@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use ibcmd_format_schema::{ObjectKind, ProfileId};
 use ibcmd_ir::ir::{DbWriteCompat, InvalidWireValue, IrObject, RefResolver};
 
@@ -14,14 +14,21 @@ use super::brace::Brace;
 use super::export::values::UnsupportedDescriptorValue;
 use super::export::{self, ModelNames};
 use super::objects::parts::{Compat, compatibility, restore_crlf};
-use super::xml::{Element, MetadataXml};
-use super::{ContextResolver, DescriptorContext, decode_metadata_element};
+use super::xml::Element;
+use super::{ContextResolver, DescriptorContext, decode_metadata_element_with_profile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IrCodec {
     CommonModule,
     CommonCommand,
     CommandGroup,
+    Language,
+    Role,
+    CommonPicture,
+    CommonTemplate,
+    StyleItem,
+    PaletteColor,
+    Interface,
     Subsystem,
     XDTOPackage,
     WebService,
@@ -40,6 +47,13 @@ impl IrCodec {
             Self::CommonModule => ObjectKind::CommonModule,
             Self::CommonCommand => ObjectKind::CommonCommand,
             Self::CommandGroup => ObjectKind::CommandGroup,
+            Self::Language => ObjectKind::Language,
+            Self::Role => ObjectKind::Role,
+            Self::CommonPicture => ObjectKind::CommonPicture,
+            Self::CommonTemplate => ObjectKind::CommonTemplate,
+            Self::StyleItem => ObjectKind::StyleItem,
+            Self::PaletteColor => ObjectKind::PaletteColor,
+            Self::Interface => ObjectKind::Interface,
             Self::Subsystem => ObjectKind::Subsystem,
             Self::XDTOPackage => ObjectKind::XDTOPackage,
             Self::WebService => ObjectKind::WebService,
@@ -55,10 +69,18 @@ impl IrCodec {
 }
 
 pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
+    use ibcmd_schema::metadata_kind as mk;
     match kind {
-        ibcmd_schema::metadata_kind::COMMON_MODULE_KIND => Some(IrCodec::CommonModule),
-        ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND => Some(IrCodec::CommonCommand),
-        ibcmd_schema::metadata_kind::COMMAND_GROUP_KIND => Some(IrCodec::CommandGroup),
+        mk::COMMON_MODULE_KIND => Some(IrCodec::CommonModule),
+        mk::COMMON_COMMAND_KIND => Some(IrCodec::CommonCommand),
+        mk::COMMAND_GROUP_KIND => Some(IrCodec::CommandGroup),
+        mk::LANGUAGE_KIND => Some(IrCodec::Language),
+        mk::ROLE_KIND => Some(IrCodec::Role),
+        mk::COMMON_PICTURE_KIND => Some(IrCodec::CommonPicture),
+        mk::COMMON_TEMPLATE_KIND => Some(IrCodec::CommonTemplate),
+        mk::STYLE_ITEM_KIND => Some(IrCodec::StyleItem),
+        mk::PALETTE_COLOR_KIND => Some(IrCodec::PaletteColor),
+        mk::INTERFACE_KIND => Some(IrCodec::Interface),
         ibcmd_format_schema::subsystem::KIND => Some(IrCodec::Subsystem),
         ibcmd_format_schema::xdto_package::KIND => Some(IrCodec::XDTOPackage),
         ibcmd_format_schema::web_service::KIND => Some(IrCodec::WebService),
@@ -81,12 +103,29 @@ pub(crate) fn supports_decoder(kind: &str) -> bool {
     for_kind(kind).is_some()
 }
 
+/// Resolves the target storage profile for `codec` under `context`.
+///
+/// `StyleItem` color/font primitive revisions follow the configuration's stored
+/// 8.5.1 layout (`stores_layout_8_5_1`), not the XML dialect alone: an 8.3.27
+/// configuration carried into 8.5 (`2.21` XML with `V68` root) keeps `{3,...}`
+/// colors and `{7,...}` fonts.
+fn profile_for_codec(codec: IrCodec, context: &DescriptorContext) -> Result<ProfileId> {
+    let base = super::profile_for_version(&context.version)?;
+    match codec {
+        IrCodec::StyleItem if !super::common::stores_layout_8_5_1(context) => {
+            Ok(ProfileId::V8_3_27)
+        }
+        _ => Ok(base),
+    }
+}
+
 pub(crate) fn decode_element(
     codec: IrCodec,
     element: &Element,
     context: &DescriptorContext,
 ) -> Result<IrObject> {
-    decode_metadata_element(element, codec.object_kind(), context)
+    let profile = profile_for_codec(codec, context)?;
+    decode_metadata_element_with_profile(element, codec.object_kind(), profile, context)
 }
 
 fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool) -> DbWriteCompat {
@@ -125,7 +164,10 @@ pub(crate) fn compile_row_from_xml(
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
     }
-    let profile = super::profile_for_version(&context.version)?;
+    if codec == IrCodec::Interface {
+        super::interface::validate_source(xml, &context.version)?;
+    }
+    let profile = profile_for_codec(codec, context)?;
     let resolver = ContextResolver(context);
     let kind = codec.object_kind();
     let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
@@ -151,7 +193,10 @@ pub(crate) fn compile_row_from_object(
     object: &super::ObjectXml<'_>,
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    let profile = super::profile_for_version(&context.version)?;
+    if codec == IrCodec::Interface {
+        super::interface::validate_object_xml(object)?;
+    }
+    let profile = profile_for_codec(codec, context)?;
     let resolver = ContextResolver(context);
     let ir = decode_element(codec, object.element, context)?;
     let mut row = match codec {
@@ -225,40 +270,30 @@ pub(crate) fn decode_row_ir(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
+    use ibcmd_ir::brace_codec as bc;
     let normalized = normalize_854_headers(row);
     let row = normalized.as_ref();
     let result = match codec {
-        IrCodec::CommonModule => {
-            ibcmd_ir::brace_codec::decode_common_module_row(row, profile, resolver)
-        }
-        IrCodec::CommonCommand => {
-            ibcmd_ir::brace_codec::decode_common_command_row(row, profile, resolver)
-        }
-        IrCodec::CommandGroup => {
-            ibcmd_ir::brace_codec::decode_command_group_row(row, profile, resolver)
-        }
-        IrCodec::Subsystem => ibcmd_ir::brace_codec::decode_subsystem_row(row, profile, resolver),
-        IrCodec::XDTOPackage => {
-            ibcmd_ir::brace_codec::decode_xdto_package_row(row, profile, resolver)
-        }
-        IrCodec::WebService => {
-            ibcmd_ir::brace_codec::decode_web_service_row(row, profile, resolver)
-        }
-        IrCodec::HTTPService => {
-            ibcmd_ir::brace_codec::decode_http_service_row(row, profile, resolver)
-        }
-        IrCodec::WSReference => {
-            ibcmd_ir::brace_codec::decode_ws_reference_row(row, profile, resolver)
-        }
-        IrCodec::IntegrationService => {
-            ibcmd_ir::brace_codec::decode_integration_service_row(row, profile, resolver)
-        }
-        IrCodec::Bot => ibcmd_ir::brace_codec::decode_bot_row(row, profile, resolver),
-        IrCodec::WebSocketClient => {
-            ibcmd_ir::brace_codec::decode_websocket_client_row(row, profile, resolver)
-        }
-        IrCodec::Catalog => ibcmd_ir::brace_codec::decode_catalog_row(row, profile, resolver),
-        IrCodec::Document => ibcmd_ir::brace_codec::decode_document_row(row, profile, resolver),
+        IrCodec::CommonModule => bc::decode_common_module_row(row, profile, resolver),
+        IrCodec::CommonCommand => bc::decode_common_command_row(row, profile, resolver),
+        IrCodec::CommandGroup => bc::decode_command_group_row(row, profile, resolver),
+        IrCodec::Language => bc::decode_language_row(row, profile, resolver),
+        IrCodec::Role => bc::decode_role_row(row, profile, resolver),
+        IrCodec::CommonPicture => bc::decode_common_picture_row(row, profile, resolver),
+        IrCodec::CommonTemplate => bc::decode_common_template_row(row, profile, resolver),
+        IrCodec::StyleItem => bc::decode_style_item_row(row, profile, resolver),
+        IrCodec::PaletteColor => bc::decode_palette_color_row(row, profile, resolver),
+        IrCodec::Interface => bc::decode_interface_row(row, profile, resolver),
+        IrCodec::Subsystem => bc::decode_subsystem_row(row, profile, resolver),
+        IrCodec::XDTOPackage => bc::decode_xdto_package_row(row, profile, resolver),
+        IrCodec::WebService => bc::decode_web_service_row(row, profile, resolver),
+        IrCodec::HTTPService => bc::decode_http_service_row(row, profile, resolver),
+        IrCodec::WSReference => bc::decode_ws_reference_row(row, profile, resolver),
+        IrCodec::IntegrationService => bc::decode_integration_service_row(row, profile, resolver),
+        IrCodec::Bot => bc::decode_bot_row(row, profile, resolver),
+        IrCodec::WebSocketClient => bc::decode_websocket_client_row(row, profile, resolver),
+        IrCodec::Catalog => bc::decode_catalog_row(row, profile, resolver),
+        IrCodec::Document => bc::decode_document_row(row, profile, resolver),
     };
     result.map_err(map_wire_error)
 }
@@ -269,37 +304,25 @@ pub(crate) fn encode_row_ir(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
+    use ibcmd_ir::brace_codec as bc;
     match codec {
-        IrCodec::CommonModule => {
-            ibcmd_ir::brace_codec::encode_common_module_row(object, profile, resolver)
-        }
-        IrCodec::CommonCommand => {
-            ibcmd_ir::brace_codec::encode_common_command_row(object, profile, resolver)
-        }
-        IrCodec::CommandGroup => {
-            ibcmd_ir::brace_codec::encode_command_group_row(object, profile, resolver)
-        }
-        IrCodec::Subsystem => {
-            ibcmd_ir::brace_codec::encode_subsystem_row(object, profile, resolver)
-        }
-        IrCodec::XDTOPackage => {
-            ibcmd_ir::brace_codec::encode_xdto_package_row(object, profile, resolver)
-        }
-        IrCodec::WebService => {
-            ibcmd_ir::brace_codec::encode_web_service_row(object, profile, resolver)
-        }
-        IrCodec::HTTPService => {
-            ibcmd_ir::brace_codec::encode_http_service_row(object, profile, resolver)
-        }
-        IrCodec::WSReference => {
-            ibcmd_ir::brace_codec::encode_ws_reference_row(object, profile, resolver)
-        }
+        IrCodec::CommonModule => bc::encode_common_module_row(object, profile, resolver),
+        IrCodec::CommonCommand => bc::encode_common_command_row(object, profile, resolver),
+        IrCodec::CommandGroup => bc::encode_command_group_row(object, profile, resolver),
+        IrCodec::Language => bc::encode_language_row(object, profile, resolver),
+        IrCodec::Role => bc::encode_role_row(object, profile, resolver),
+        IrCodec::CommonPicture => bc::encode_common_picture_row(object, profile, resolver),
+        IrCodec::CommonTemplate => bc::encode_common_template_row(object, profile, resolver),
+        IrCodec::StyleItem => bc::encode_style_item_row(object, profile, resolver),
+        IrCodec::PaletteColor => bc::encode_palette_color_row(object, profile, resolver),
+        IrCodec::Interface => bc::encode_interface_row(object, profile, resolver),
+        IrCodec::Subsystem => bc::encode_subsystem_row(object, profile, resolver),
+        IrCodec::XDTOPackage => bc::encode_xdto_package_row(object, profile, resolver),
+        IrCodec::WebService => bc::encode_web_service_row(object, profile, resolver),
+        IrCodec::HTTPService => bc::encode_http_service_row(object, profile, resolver),
+        IrCodec::WSReference => bc::encode_ws_reference_row(object, profile, resolver),
         IrCodec::IntegrationService => {
-            ibcmd_ir::brace_codec::encode_integration_service_row(object, profile, resolver)
-        }
-        IrCodec::Bot => ibcmd_ir::brace_codec::encode_bot_row(object, profile, resolver),
-        IrCodec::WebSocketClient => {
-            ibcmd_ir::brace_codec::encode_websocket_client_row(object, profile, resolver)
+            bc::encode_integration_service_row(object, profile, resolver)
         }
         IrCodec::Catalog => ibcmd_ir::brace_codec::encode_catalog_row(
             object,
@@ -313,6 +336,8 @@ pub(crate) fn encode_row_ir(
             DbWriteCompat::Modern8_3_27,
             resolver,
         ),
+        IrCodec::Bot => bc::encode_bot_row(object, profile, resolver),
+        IrCodec::WebSocketClient => bc::encode_websocket_client_row(object, profile, resolver),
     }
 }
 
@@ -332,10 +357,37 @@ pub(crate) fn export_element(
     row: &Brace,
     context: &export::ExportContext,
 ) -> Result<Element> {
-    let profile = super::profile_for_version(&context.version)?;
+    let profile = match codec {
+        // Stored StyleItem / PaletteColor rows may carry 8.5.1+ `pal:` tuples
+        // even when inspected under a 2.20 ExportContext (e.g. bootstrap shape
+        // admission); their XML property schema is identical across dialects.
+        IrCodec::StyleItem | IrCodec::PaletteColor => {
+            super::profile_for_version(&context.version)?.max(ProfileId::V8_5_1)
+        }
+        _ => super::profile_for_version(&context.version)?,
+    };
     let xml = encode_xml(codec, row, profile, &context.names)?;
-    let doc = MetadataXml::parse(xml.as_bytes())?;
-    Ok(doc.object()?.clone())
+    let root = ibcmd_metadata_blob::xml::parse_element_tree_raw_line_breaks(xml.as_bytes())?;
+    root.children
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("encoded metadata XML missing root object element"))
+}
+
+/// Placeholder resolver used exclusively during the first-pass `object_names`
+/// scan, before the cross-object `NameIndex` exists. It satisfies custom
+/// `StyleItem` UUID references structurally while full export uses
+/// `ExportResolver(&context.names)` and fails closed on dangling UUIDs.
+struct NamesPassStyleResolver;
+
+impl RefResolver for NamesPassStyleResolver {
+    fn uuid_of(&self, _full_name: &str) -> Option<&str> {
+        None
+    }
+
+    fn name_of(&self, _uuid: &str) -> Option<&str> {
+        Some("StyleItem.__pending__")
+    }
 }
 
 struct RawUnresolvedResolver;
@@ -365,6 +417,9 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
         }
         IrCodec::Catalog => ibcmd_ir::brace_codec::decode_catalog_names(row)?,
         IrCodec::Document => ibcmd_ir::brace_codec::decode_document_names(row)?,
+        IrCodec::StyleItem | IrCodec::PaletteColor => {
+            decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver)?
+        }
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()

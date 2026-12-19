@@ -73,6 +73,8 @@ pub const TEMPLATE_TYPE_VALUES: ValueMap = ValueMap::new(&[
 
 pub const F_TEMPLATE_TYPE: FieldId = FieldId("BasicTemplate.TemplateType");
 
+pub const F_TEMPLATE: FieldId = FieldId("BasicTemplate.template");
+pub const F_SUPPRESS_OBJECT: FieldId = FieldId("BasicTemplate.suppressObject");
 const BASIC_TEMPLATE_FIELDS: &[FieldSpec] = &[enum_field(
     F_TEMPLATE_TYPE,
     "84bb2ea5-9bcf-47e8-9d48-1b72249944a9",
@@ -101,13 +103,13 @@ pub const BASIC_TEMPLATE: ClassSchema = ClassSchema {
     fields: BASIC_TEMPLATE_FIELDS,
     transient: &[
         TransientField {
-            id: FieldId("BasicTemplate.Template"),
+            id: F_TEMPLATE,
             property_id: Some("8eb4fad1-1fa6-403e-970f-2c12dbb43e23"),
             edt_tag: "template",
             xml_tag: Some("Template"),
         },
         TransientField {
-            id: FieldId("BasicTemplate.SuppressObject"),
+            id: F_SUPPRESS_OBJECT,
             property_id: Some("07aa73ed-9e65-49c1-a6ca-f852cbb72b3f"),
             edt_tag: "suppressObject",
             xml_tag: None,

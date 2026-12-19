@@ -90,8 +90,13 @@ impl MdObjectHeader {
         Self {
             uuid: uuid.into().to_ascii_lowercase(),
             name: name.into(),
-            synonym,
-            comment: comment.into(),
+            // Callers of native() supply plain text. Decoded IR may instead
+            // contain a literal CR before LF, which must survive re-encoding.
+            synonym: synonym
+                .into_iter()
+                .map(|(lang, text)| (lang, text.replace("\r\n", "\n")))
+                .collect(),
+            comment: comment.into().replace("\r\n", "\n"),
             belonging: ObjectBelonging::Native,
             extended_configuration_object: None,
             property_states: Vec::new(),
@@ -127,27 +132,21 @@ impl MdObjectHeader {
             .first()
             .and_then(Brace::as_atom)
             .ok_or_else(|| anyhow!("md header: missing revision tag"))?;
-        // Measured 8.5.4 revision-4 header (`{4, ... (9 members), 0, 3}`): strip
-        // the verified default suffix and decode through canonical V3.
-        let v4_projected: Option<Vec<Brace>> = {
+        // Measured 8.5.4 revision-4 header (`{4, <9 V3 members>, 0, 3}`): verify
+        // the exact default suffix and project through canonical V3 decoding.
+        let file_854_v4 = {
             use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
-            if tag == "4"
+            tag == layout::NEW_HEADER_REVISION.to_string()
                 && items.len() == layout::HEADER_MEMBERS + layout::HEADER_SUFFIX.len()
                 && items.get(layout::HEADER_MEMBERS..)
                     == Some(layout::HEADER_SUFFIX.map(Brace::num).as_slice())
-            {
-                let mut v3 = items[..layout::HEADER_MEMBERS].to_vec();
-                v3[0] = Brace::num(layout::HEADER_REVISION);
-                Some(v3)
-            } else {
-                None
-            }
         };
-        let items = v4_projected.as_deref().unwrap_or(items);
-        let tag = items
-            .first()
-            .and_then(Brace::as_atom)
-            .ok_or_else(|| anyhow!("md header: missing revision tag"))?;
+        let (items, tag) = if file_854_v4 {
+            use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+            (&items[..layout::HEADER_MEMBERS], "3")
+        } else {
+            (items, tag)
+        };
         let revision = MdHeaderRevision::from_tag(tag)
             .ok_or_else(|| anyhow!("md header: unsupported revision {tag:?}"))?;
         let spec = revision
@@ -250,7 +249,7 @@ impl MdObjectHeader {
             ]),
             Brace::str(&self.name),
             encode_localized(&self.synonym),
-            Brace::str(crate::brace_codec::to_crlf(&self.comment)),
+            Brace::str(self.comment.replace('\n', "\r\n")),
         ];
 
         for &section in spec.tail {
@@ -402,7 +401,7 @@ fn encode_localized(pairs: &[(String, String)]) -> Brace {
     items.push(Brace::num(pairs.len() as i64));
     for (language, text) in pairs {
         items.push(Brace::str(language));
-        items.push(Brace::str(crate::brace_codec::to_crlf(text)));
+        items.push(Brace::str(text.replace('\n', "\r\n")));
     }
     Brace::List(items)
 }

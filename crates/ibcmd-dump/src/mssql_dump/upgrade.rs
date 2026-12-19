@@ -45,7 +45,6 @@ pub(super) fn upgrade_metadata_text_rows(rows: &mut [MetadataTextRow]) {
 pub(super) fn upgrade_metadata_record(kind: &str, text: &str) -> Option<String> {
     match kind {
         "ExchangePlan" => upgrade_exchange_plan(text),
-        "CommonPicture" => upgrade_common_picture(text),
         "Subsystem" => retag_owner(text, "20", 8, "21"),
         LegacyMetadataRecordLayout::DATA_PROCESSOR_KIND => retag_owner(
             text,
@@ -173,14 +172,7 @@ fn retag_owner(text: &str, from: &str, count: usize, to: &str) -> Option<String>
 
 /// Every rule that reads a record by its shape alone (no kind needed), in the
 /// order they apply; `None` when none does.
-///
-/// A code-3 record of one `{2,…}` header block is a common picture (the
-/// older of its two layouts, see `metadata_source_for_text`): it is upgraded
-/// whole, before its shape could make it read as a Style's.
 pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
-    if is_code3_picture_with_two_header(text) {
-        return upgrade_common_picture(text);
-    }
     let upgraded = upgrade_root_section_identities(text, uuid);
     let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_legacy_history_owner(text_now).or(upgraded);
@@ -354,54 +346,6 @@ fn is_metadata_header_text(text: &str) -> bool {
     ibcmd_restructure::brace::parse_row(text.as_bytes())
         .ok()
         .is_some_and(|node| ibcmd_ir::md_header::MdObjectHeader::decode(&node).is_ok())
-}
-
-fn is_code3_picture_with_two_header(text: &str) -> bool {
-    (|| {
-        let root_open = text.find('{')?;
-        let (root, _) = members(text, root_open)?;
-        let owner_open = list_open(text, root.get(1)?)?;
-        let (owner, _) = members(text, owner_open)?;
-        let header = member(text, owner.get(1)?);
-        Some(
-            root.len() == 3
-                && member(text, &root[0]) == "1"
-                && owner.len() == 2
-                && member(text, &owner[0]) == "3"
-                && header.starts_with("{2,"),
-        )
-    })()
-    .unwrap_or(false)
-}
-
-/// Common picture `{3,<header>}` -> `{4,<header>,0,0}`: the two availability
-/// flags the older record has no member for read as unset.
-///
-/// Evidence: every such picture of three real configurations prints
-/// `AvailabilityForChoice`/`AvailabilityForAppearance` false in the platform's
-/// dump (901 + 673 + 12); re-serialized by 8.3.27 the 12 came back as
-/// `{4,<header>,0,0}`. Once the header is upgraded (`{3,{2,…}}` or
-/// `{3,{1,{0,0,…}}}` stored) the record reads as a Style's by its code, so
-/// the rule is keyed by the kind the configuration root states.
-fn upgrade_common_picture(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if root.len() != 3 || member(text, &root[0]) != "1" || member(text, &root[2]) != "0" {
-        return None;
-    }
-    let owner_open = list_open(text, &root[1])?;
-    let (owner, owner_close) = members(text, owner_open)?;
-    if owner.len() != 2 || member(text, &owner[0]) != "3" || list_open(text, &owner[1]).is_none() {
-        return None;
-    }
-    let tag = trimmed(text, &owner[0]);
-    let mut out = String::with_capacity(text.len() + 8);
-    out.push_str(&text[..tag.start]);
-    out.push('4');
-    out.push_str(&text[tag.end..owner_close]);
-    out.push_str(",0,0");
-    out.push_str(&text[owner_close..]);
-    Some(out)
 }
 
 /// Exchange plan `{35,…}` (49 members) -> `{36,…}`
@@ -614,22 +558,6 @@ mod tests {
 
     const U: &str = "0133535f-082a-4e61-a891-4b939fd004a0";
     const P: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
-
-    #[test]
-    fn a_3_common_picture_gains_its_two_flags() {
-        let old = format!(
-            "{{1,\r\n{{3,\r\n{{3,{{1,0,{U}}},\"К\",{{0}},\"\",0,0,{NIL_UUID},0}}\r\n}},0}}"
-        );
-        let new = format!(
-            "{{1,\r\n{{4,\r\n{{3,{{1,0,{U}}},\"К\",{{0}},\"\",0,0,{NIL_UUID},0}}\r\n,0,0}},0}}"
-        );
-        assert_eq!(upgrade_metadata_record("CommonPicture", &old).unwrap(), new);
-        // A current picture, and a style of the same shape, are left alone.
-        let current =
-            format!("{{1,{{4,{{3,{{1,0,{U}}},\"К\",{{0}},\"\",0,0,{NIL_UUID},0}},1,0}},0}}");
-        assert_eq!(upgrade_metadata_record("CommonPicture", &current), None);
-        assert_eq!(upgrade_metadata_record("Style", &old), None);
-    }
 
     #[test]
     fn a_12_form_record_reads_as_13() {

@@ -1,32 +1,18 @@
-//! The export direction for the common objects and services: a stored row
-//! -> the object's XML DOM, and what the row contributes to a name index.
-//!
-//! CommonModule, CommonPicture, CommonTemplate, CommonCommand, CommandGroup,
-//! Role, XDTOPackage, StyleItem, Style, PaletteColor (8.5), WebService,
-//! HTTPService, WSReference, IntegrationService, Bot. Each decoder walks the
-//! layout of `common.rs` backwards and reads its code tables (a child module
-//! sees the private ones); colours and fonts invert the form body encoder's
-//! tables (`form_native`), which the load direction writes them with.
+//! The export direction for the remaining non-IR common objects (`Style`,
+//! `ExternalDataSource`); all other common/service kinds route through
+//! `ir_codec`.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 
-use super::{BORDER_TYPE, COLOR_TYPE, FONT_TYPE, TEMPLATE_TYPES};
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{
-    Header, bool_text, code_text, header, header_elements,
-};
+use crate::metadata_model::export::values::{Header, header, header_elements};
 use crate::metadata_model::export::{
-    Build, ExportContext, NameIndex, ObjectNames, atom, el, item, leaf, list, number, short,
-    string, xml_text,
+    Build, ExportContext, ObjectNames, atom, el, item, list, short,
 };
 use crate::metadata_model::xml::Element;
-use ibcmd_1c_vocab::{border, palette, spellings};
 
 /// Decodes one stored row of a common kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
-    if kind == "Interface" {
-        return crate::metadata_model::interface::Interface::from_brace(row)?.to_xml();
-    }
     if kind == "ExternalDataSource" {
         return crate::metadata_model::external_data_source::decode(row, &context.names);
     }
@@ -38,14 +24,8 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         bail!("not a descriptor row: {}", short(row));
     }
     let payload = item(root, 1)?;
-    let names = &context.names;
     match kind {
-        "CommonPicture" => common_picture(payload),
-        "CommonTemplate" => common_template(payload),
-        "Role" => header_only("Role", payload, "6"),
         "Style" => header_only("Style", payload, "3"),
-        "PaletteColor" => palette_color(payload, names),
-        "StyleItem" => style_item(payload, names),
         other => bail!("{other} is not a common kind"),
     }
 }
@@ -69,298 +49,15 @@ fn object(kind: &str, uuid: &str) -> Element {
     el(kind).attr("uuid", uuid)
 }
 
-fn flag(name: &str, node: &Brace) -> Result<Element> {
-    Ok(leaf(name, bool_text(node)?))
-}
-
-fn coded(name: &str, node: &Brace, table: &[(&'static str, i64)]) -> Result<Element> {
-    Ok(leaf(name, code_text(node, table)?))
-}
-
-// ---------------------------------------------------------------------------
-// Simple records.
-
-/// `{4,<header>,choice,appearance}`
-fn common_picture(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "4", "CommonPicture")?;
-    let head = header(item(fields, 1)?)?;
-    let properties = header_properties(&head)?
-        .child(flag("AvailabilityForChoice", item(fields, 2)?)?)
-        .child(flag("AvailabilityForAppearance", item(fields, 3)?)?);
-    Ok(object("CommonPicture", &head.uuid).child(properties))
-}
-
-/// `{4,<header>,type}`
-fn common_template(payload: &Brace) -> Result<Element> {
-    let fields = match list(payload)? {
-        fields @ [tag, _, _, suffix]
-            if *tag == Brace::num(ibcmd_schema::metadata_record_upgrades::file_854::TEMPLATE.2)
-                && *suffix
-                    == Brace::num(
-                        ibcmd_schema::metadata_record_upgrades::file_854::WRAPPER_SUFFIX,
-                    ) =>
-        {
-            fields
-        }
-        _ => record(payload, "4", "CommonTemplate")?,
-    };
-    let head = header(item(fields, 1)?)?;
-    let properties =
-        header_properties(&head)?.child(coded("TemplateType", item(fields, 2)?, TEMPLATE_TYPES)?);
-    Ok(object("CommonTemplate", &head.uuid).child(properties))
-}
-
-/// A role `{6,<header>,1,0,0}`, a style `{3,<header>}`: the header alone.
+/// A style `{3,<header>}`: the header alone.
 fn header_only(kind: &str, payload: &Brace, version: &str) -> Result<Element> {
     let fields = record(payload, version, kind)?;
     let head = header(item(fields, 1)?)?;
     Ok(object(kind, &head.uuid).child(header_properties(&head)?))
 }
 
-// ---------------------------------------------------------------------------
-// Colours, fonts, borders.
-
-/// A colour tuple (`{3,<space>,{..}}`, 8.5 `{4,<space>,{..},<kind>}`) -> its
-/// XML spelling: the inverse of `form_native::format_native_color`.
-fn color_text(node: &Brace, names: &NameIndex) -> Result<String> {
-    let fields = list(node)?;
-    let space = atom(item(fields, 1)?)?;
-    let value = list(item(fields, 2)?)?;
-    let (version, kind) = (
-        atom(item(fields, 0)?)?,
-        fields.get(3).map(atom).transpose()?,
-    );
-    let named = |name: Option<String>| -> Result<String> {
-        name.ok_or_else(|| anyhow!("unknown colour {}", short(node)))
-    };
-    let numeric = |node: &Brace| -> Result<i32> {
-        atom(node)?
-            .parse()
-            .map_err(|_| anyhow!("unknown colour {}", short(node)))
-    };
-    if version == "4" && kind == Some("5") {
-        let index = u8::try_from(number(item(value, 0)?)?).ok();
-        let name = index
-            .and_then(palette::by_index)
-            .ok_or_else(|| anyhow!("unknown palette colour {}", short(node)))?;
-        return Ok(format!("pal:{name}"));
-    }
-    if !(version == "3" || (version == "4" && kind == Some(space))) {
-        bail!("unsupported colour {}", short(node));
-    }
-    Ok(match (space, value) {
-        ("4", [code]) if atom(code)? == "-1" => "auto".to_string(),
-        ("0", [code]) => {
-            let bgr = number(code)?;
-            format!(
-                "#{:02X}{:02X}{:02X}",
-                bgr & 0xff,
-                (bgr >> 8) & 0xff,
-                (bgr >> 16) & 0xff
-            )
-        }
-        ("1", [_]) => named(spellings::win(numeric(item(value, 0)?)?))?,
-        ("2", [_]) => named(spellings::web(numeric(item(value, 0)?)?))?,
-        ("3", [_]) => named(spellings::style_color(numeric(item(value, 0)?)?))?,
-        ("3", [zero, uuid]) if atom(zero)? == "0" => {
-            format!("style:{}", style_item_name(atom(uuid)?, names)?)
-        }
-        _ => bail!("unsupported colour {}", short(node)),
-    })
-}
-
-/// A style item's name by uuid (`StyleItem.X` -> `X`).
-fn style_item_name(uuid: &str, names: &NameIndex) -> Result<String> {
-    let full = names
-        .name(uuid)
-        .ok_or_else(|| anyhow!("no name for style item {uuid}"))?;
-    full.strip_prefix("StyleItem.")
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("{full} is not a style item"))
-}
-
-/// A font tuple (`{7,...}`, 8.5 `{8,...}`) -> the `<Value>` attributes in the
-/// order the platform writes them: the inverse of
-/// `form_native::format_native_font`.
-fn font_attributes(node: &Brace, names: &NameIndex) -> Result<Vec<(&'static str, String)>> {
-    let fields = list(node)?;
-    if !matches!(atom(item(fields, 0)?)?, "7" | "8") {
-        bail!("not a font: {}", short(node));
-    }
-    let kind = atom(item(fields, 1)?)?;
-    let flag = |node: &Brace| -> Result<String> { Ok(bool_text(node)?.to_string()) };
-    let height = |node: &Brace| -> Result<String> {
-        let tenths = number(node)?;
-        if tenths % 10 != 0 {
-            bail!("font height {tenths} is not whole points");
-        }
-        Ok((tenths / 10).to_string())
-    };
-    let bold = |node: &Brace| -> Result<String> {
-        Ok(match atom(node)? {
-            "700" => "true",
-            "400" => "false",
-            other => bail!("unknown font weight {other}"),
-        }
-        .to_string())
-    };
-    if kind == "0" {
-        // `{7,0,575,height,0,0,0,weight,italic,underline,strikeout,0,0,0,0,0,
-        // "face",1,scale}`, 8.5 appending `0`.
-        if atom(item(fields, 2)?)? != "575" {
-            bail!("unsupported absolute font {}", short(node));
-        }
-        return Ok(vec![
-            ("faceName", xml_text(string(item(fields, 16)?)?)),
-            ("height", height(item(fields, 3)?)?),
-            ("bold", bold(item(fields, 7)?)?),
-            ("italic", flag(item(fields, 8)?)?),
-            ("underline", flag(item(fields, 9)?)?),
-            ("strikeout", flag(item(fields, 10)?)?),
-            ("kind", "Absolute".to_string()),
-            ("scale", atom(item(fields, 18)?)?.to_string()),
-        ]);
-    }
-    let mask = number(item(fields, 2)?)?;
-    let mut position = 3;
-    let mut out = Vec::new();
-    let kind_text = match kind {
-        "1" | "2" => {
-            let slot = list(item(fields, position)?)?;
-            position += 1;
-            let reference = match (kind, slot) {
-                ("1", [code]) => match atom(code)? {
-                    "0" => "sys:DefaultGUIFont".to_string(),
-                    "2" => "sys:ANSIFixedFont".to_string(),
-                    other => bail!("unknown Windows font {other}"),
-                },
-                ("2", [code]) => {
-                    let code: i32 = atom(code)?
-                        .parse()
-                        .map_err(|_| anyhow!("unknown style font {}", short(node)))?;
-                    spellings::style_font(code)
-                        .ok_or_else(|| anyhow!("unknown style font {code}"))?
-                }
-                ("2", [zero, uuid]) if atom(zero)? == "0" => {
-                    format!("style:{}", style_item_name(atom(uuid)?, names)?)
-                }
-                _ => bail!("unsupported font reference {}", short(node)),
-            };
-            out.push(("ref", reference));
-            if kind == "1" {
-                "WindowsFont"
-            } else {
-                "StyleItem"
-            }
-        }
-        "3" => "AutoFont",
-        other => bail!("unknown font kind {other}"),
-    };
-    // The values follow the mask: height, weight, italic, underline,
-    // strikeout, face name; the XML spells the face name first.
-    let mut take = |bit: i64| -> Option<&Brace> {
-        if mask & (1 << bit) == 0 {
-            return None;
-        }
-        let value = fields.get(position);
-        position += 1;
-        value
-    };
-    let mut values: Vec<(&'static str, String)> = Vec::new();
-    if let Some(value) = take(1) {
-        values.push(("height", height(value)?));
-    }
-    if let Some(value) = take(2) {
-        values.push(("bold", bold(value)?));
-    }
-    for (bit, name) in [(3, "italic"), (4, "underline"), (5, "strikeout")] {
-        if let Some(value) = take(bit) {
-            values.push((name, flag(value)?));
-        }
-    }
-    if let Some(value) = take(0) {
-        out.push(("faceName", xml_text(string(value)?)));
-    }
-    out.extend(values);
-    out.push(("kind", kind_text.to_string()));
-    if atom(item(fields, position)?)? != "1" {
-        bail!("unexpected font tail {}", short(node));
-    }
-    if mask & (1 << 9) != 0 {
-        out.push(("scale", atom(item(fields, position + 1)?)?.to_string()));
-    }
-    Ok(out)
-}
-
-/// `{"#",<type>,<n>,<value>[,0]}` -> the value member.
-fn typed_payload<'a>(node: &'a Brace, type_id: &str) -> Result<&'a Brace> {
-    let fields = list(node)?;
-    if fields.first().and_then(Brace::as_str) != Some("#") || atom(item(fields, 1)?)? != type_id {
-        bail!("expected a {type_id} value: {}", short(node));
-    }
-    item(fields, 3)
-}
-
-/// `{3,<kind>,<value>,<header>}`
-fn style_item(payload: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = record(payload, "3", "StyleItem")?;
-    let head = header(item(fields, 3)?)?;
-    let value = item(fields, 2)?;
-    let kind_raw = atom(item(fields, 1)?)?;
-    const STYLE_ITEM_TYPES: [&str; 3] = ["Color", "Font", "Border"];
-    let type_name = kind_raw
-        .parse::<usize>()
-        .ok()
-        .and_then(|idx| STYLE_ITEM_TYPES.get(idx).copied())
-        .ok_or_else(|| anyhow!("unknown style item kind {kind_raw}"))?;
-    let value_fields = list(value)?;
-    let value_type = atom(item(value_fields, 1)?)?;
-    let element = match value_type {
-        COLOR_TYPE => leaf(
-            "Value",
-            color_text(typed_payload(value, COLOR_TYPE)?, names)?,
-        )
-        .attr("type", "v8ui:Color"),
-        FONT_TYPE => {
-            let mut element = el("Value").attr("type", "v8ui:Font");
-            for (key, text) in font_attributes(typed_payload(value, FONT_TYPE)?, names)? {
-                element = element.attr(key, text);
-            }
-            element
-        }
-        BORDER_TYPE => {
-            let border = list(typed_payload(value, BORDER_TYPE)?)?;
-            let style = code_text(item(border, 3)?, border::CONTROL_BORDER_STYLES)?;
-            el("Value")
-                .attr("type", "v8ui:Border")
-                .attr("width", atom(item(border, 4)?)?)
-                .child(leaf("v8ui:style", style).attr("type", "v8ui:ControlBorderType"))
-        }
-        other => bail!("unknown style item value type {other}"),
-    };
-    let properties = header_properties(&head)?
-        .child(leaf("Type", type_name))
-        .child(element);
-    Ok(object("StyleItem", &head.uuid).child(properties))
-}
-
-/// `{0,<header>,<colour>}` (8.5)
-fn palette_color(payload: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = record(payload, "0", "PaletteColor")?;
-    let head = header(item(fields, 1)?)?;
-    let properties =
-        header_properties(&head)?.child(leaf("Color", color_text(item(fields, 2)?, names)?));
-    Ok(object("PaletteColor", &head.uuid).child(properties))
-}
-
-// ---------------------------------------------------------------------------
-// Names.
-
 /// What a common object's row contributes to a name index.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
-    if kind == "Interface" {
-        return Ok(crate::metadata_model::interface::Interface::from_brace(row)?.names());
-    }
     if kind == "ExternalDataSource" {
         return crate::metadata_model::external_data_source::names(row);
     }
@@ -371,10 +68,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let fields = list(item(root, 1)?)?;
     use ibcmd_format_schema::metadata_kind::{CommonObjectKind as K, common_object_kind};
     let head = match common_object_kind(kind) {
-        Some(K::CommonPicture | K::CommonTemplate | K::Role | K::Style | K::PaletteColor) => {
-            header(item(fields, 1)?)?
-        }
-        Some(K::StyleItem) => header(item(fields, 3)?)?,
+        Some(K::Style) => header(item(fields, 1)?)?,
         _ => bail!("{kind} is not a common kind"),
     };
     Ok(ObjectNames {
@@ -393,7 +87,7 @@ mod tests {
 
     use super::*;
     use crate::metadata_model::ObjectXml;
-    use crate::metadata_model::export::write_document;
+    use crate::metadata_model::export::{NameIndex, write_document};
     use crate::metadata_model::objects::parts::Compat;
     use crate::metadata_model::types::tests::{context, element};
 
