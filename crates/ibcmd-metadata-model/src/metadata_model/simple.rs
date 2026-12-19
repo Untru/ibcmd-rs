@@ -24,8 +24,10 @@ use ibcmd_restructure::brace_list;
 use ibcmd_schema::descriptor_values::{DATA_HISTORY, DATA_LOCK_CONTROL_MODE};
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
+    if let Some(codec) = super::ir_codec::for_kind(object.kind) {
+        return super::ir_codec::compile_row_from_object(codec, object, context);
+    }
     match object.kind {
-        "Language" => language(object),
         "Constant" => constant(object, context),
         "DefinedType" => defined_type(object, context),
         "SessionParameter" => session_parameter(object, context),
@@ -91,16 +93,6 @@ fn enumerated(value: Option<&str>, name: &str, table: &[(&str, i64)]) -> Result<
         .find(|(candidate, _)| *candidate == value)
         .map(|(_, code)| Brace::num(*code))
         .ok_or_else(|| anyhow!("unknown {name} {value:?}"))
-}
-
-/// `{1,{0,<md base>,"<LanguageCode>"},0}`
-fn language(object: &ObjectXml<'_>) -> Result<Brace> {
-    let properties = object.properties()?;
-    Ok(row(brace_list![
-        Brace::num(0),
-        md_base(&object.uuid, properties),
-        Brace::str(object.prop_text("LanguageCode")?),
-    ]))
 }
 
 /// `{1,{16,<attribute body>,<Manager ids>,<ValueManager ids>,

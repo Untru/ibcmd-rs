@@ -30,13 +30,15 @@ use crate::metadata_model::xml::Element;
 
 /// Decodes one stored row of a simple kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
+    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
+        return crate::metadata_model::ir_codec::export_element(codec, row, context);
+    }
     let root = list(row)?;
     if atom(item(root, 0)?)? != "1" {
         bail!("not a descriptor row: {}", short(row));
     }
     let payload = item(root, 1)?;
     match kind {
-        "Language" => language(payload),
         "Constant" => constant(payload, context),
         "DefinedType" => defined_type(payload, context),
         "SessionParameter" => session_parameter(payload, context),
@@ -111,22 +113,6 @@ fn owned_name(uuid: &str, tag: &str, owner: &str, context: &ExportContext) -> Re
 /// for the nil uuid).
 fn named(node: &Brace, context: &ExportContext) -> Result<String> {
     reference_name(atom(node)?, &context.names)
-}
-
-/// `{1,{0,<md base>,"<code>"},0}`
-fn language(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "0", "Language")?;
-    let head = header(item(fields, 1)?)?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    Ok(object(
-        "Language",
-        &head.uuid,
-        [el("Properties")
-            .child(name)
-            .child(synonym)
-            .child(comment)
-            .child(leaf("LanguageCode", string(item(fields, 2)?)?))],
-    ))
 }
 
 /// The properties a constant writes, in order.
@@ -785,12 +771,14 @@ fn generated(
 
 /// What a simple object's row contributes to a name index.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
+    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
+        return crate::metadata_model::ir_codec::names(codec, row);
+    }
     let root = list(row)?;
     let fields = list(item(root, 1)?)?;
     let mut string_types = Vec::new();
     let (head, types, children) = match kind {
-        "Language"
-        | "FunctionalOption"
+        "FunctionalOption"
         | "FunctionalOptionsParameter"
         | "EventSubscription"
         | "ScheduledJob" => (header(item(fields, 1)?)?, Vec::new(), Vec::new()),

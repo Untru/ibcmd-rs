@@ -235,6 +235,8 @@ fn ibcmd_rs(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(args)
         .env("PATH", "")
+        .env("IBCMD_RS_REPORT_ISSUE", "0")
+        .env("IBCMD_RS_TELEMETRY", "0")
         .output()
         .expect("run ibcmd-rs")
 }
@@ -279,7 +281,13 @@ fn refused_files(output: &Output) -> BTreeMap<String, String> {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let report = [text(&output.stdout), text(&output.stderr)]
         .into_iter()
-        .find_map(|text| serde_json::from_str::<Value>(&text[text.find('{')?..]).ok());
+        .find_map(|text| {
+            let start = text.find('{')?;
+            serde_json::Deserializer::from_str(&text[start..])
+                .into_iter::<Value>()
+                .next()
+                .and_then(Result::ok)
+        });
     let message = match report
         .as_ref()
         .and_then(|report| report["errors"].get(0))
@@ -1584,6 +1592,8 @@ fn strict_model_trials(selection: &[&str]) {
         .arg(scratch.0.join("trials.jsonl"))
         .args(["--strict", "--routes", "cf", "file", "cfe"])
         .args(selection)
+        .env("IBCMD_RS_REPORT_ISSUE", "0")
+        .env("IBCMD_RS_TELEMETRY", "0")
         .output()
         .unwrap();
     assert!(
@@ -1794,6 +1804,8 @@ fn check_combined_update(owners: &str) {
             ])
             .arg(scratch.0.join("upgrade"))
             .arg(owners)
+            .env("IBCMD_RS_REPORT_ISSUE", "0")
+            .env("IBCMD_RS_TELEMETRY", "0")
             .output()
             .unwrap();
         assert!(

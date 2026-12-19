@@ -22,6 +22,8 @@ pub mod command_interface;
 pub mod commands;
 pub mod common_command;
 pub mod common_module;
+pub mod common_picture;
+pub mod common_template;
 pub mod configuration;
 pub mod configuration_root;
 pub mod edt;
@@ -33,16 +35,19 @@ pub mod form_v85_rules;
 pub mod form_xml_order;
 pub mod http_service;
 pub mod integration_service;
+pub mod interface;
 pub mod language;
 pub mod md_object;
 pub mod metadata_kind;
 pub mod mxl;
+pub mod palette_color;
 pub mod picture;
 pub mod pictures;
 pub mod profiles;
 pub mod role;
 pub mod role_rights;
 pub mod standard_attribute_bag;
+pub mod style_item;
 pub mod subsystem;
 pub mod web_service;
 pub mod websocket_client;
@@ -136,6 +141,11 @@ pub enum ObjectKind {
     Role,
     Style,
     CommonModule,
+    CommonPicture,
+    CommonTemplate,
+    StyleItem,
+    PaletteColor,
+    Interface,
     CommonCommand,
     CommandGroup,
     Subsystem,
@@ -171,6 +181,11 @@ impl ObjectKind {
         ObjectKind::Role,
         ObjectKind::Style,
         ObjectKind::CommonModule,
+        ObjectKind::CommonPicture,
+        ObjectKind::CommonTemplate,
+        ObjectKind::StyleItem,
+        ObjectKind::PaletteColor,
+        ObjectKind::Interface,
         ObjectKind::CommonCommand,
         ObjectKind::CommandGroup,
         ObjectKind::Subsystem,
@@ -207,6 +222,11 @@ impl ObjectKind {
             Self::Role => "Role",
             Self::Style => "Style",
             Self::CommonModule => "CommonModule",
+            Self::CommonPicture => "CommonPicture",
+            Self::CommonTemplate => "CommonTemplate",
+            Self::StyleItem => "StyleItem",
+            Self::PaletteColor => "PaletteColor",
+            Self::Interface => "Interface",
             Self::CommonCommand => "CommonCommand",
             Self::CommandGroup => "CommandGroup",
             Self::Subsystem => "Subsystem",
@@ -244,6 +264,11 @@ impl ObjectKind {
             Self::Role => Some("mdclass:Role"),
             Self::Style => Some("mdclass:Style"),
             Self::CommonModule => Some("mdclass:CommonModule"),
+            Self::CommonPicture => Some("mdclass:CommonPicture"),
+            Self::CommonTemplate => Some("mdclass:CommonTemplate"),
+            Self::StyleItem => Some("mdclass:StyleItem"),
+            Self::PaletteColor => Some("mdclass:PaletteColor"),
+            Self::Interface => Some("mdclass:Interface"),
             Self::CommonCommand => Some("mdclass:CommonCommand"),
             Self::CommandGroup => Some("mdclass:CommandGroup"),
             Self::Subsystem => Some("mdclass:Subsystem"),
@@ -341,6 +366,8 @@ pub enum ValueKind {
     /// `WebSocketClient.Headers` key/value string pairs stored as a brace `ValueList` of `KeyAndValue`.
     KeyValueStringList,
     Picture,
+    Color,
+    StyleValue,
     CommandGroup,
     Shortcut,
     TypeDescription,
@@ -601,7 +628,7 @@ pub struct ResolvedSchema {
     edt_indices: HashMap<&'static str, usize>,
 }
 
-const OBJECT_KIND_COUNT: usize = 31;
+const OBJECT_KIND_COUNT: usize = 36;
 const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
@@ -612,32 +639,37 @@ fn kind_index(kind: ObjectKind) -> usize {
         ObjectKind::Role => 2,
         ObjectKind::Style => 3,
         ObjectKind::CommonModule => 4,
-        ObjectKind::CommonCommand => 5,
-        ObjectKind::CommandGroup => 6,
-        ObjectKind::Subsystem => 7,
-        ObjectKind::XDTOPackage => 8,
-        ObjectKind::WebService => 9,
-        ObjectKind::WebServiceOperation => 10,
-        ObjectKind::WebServiceParameter => 11,
-        ObjectKind::HTTPService => 12,
-        ObjectKind::URLTemplate => 13,
-        ObjectKind::HTTPServiceMethod => 14,
-        ObjectKind::WSReference => 15,
-        ObjectKind::IntegrationService => 16,
-        ObjectKind::IntegrationServiceChannel => 17,
-        ObjectKind::Bot => 18,
-        ObjectKind::WebSocketClient => 19,
-        ObjectKind::Catalog => 20,
-        ObjectKind::Form => 21,
-        ObjectKind::FormTable => 22,
-        ObjectKind::FormInputField => 23,
-        ObjectKind::FormButton => 24,
-        ObjectKind::FormPage => 25,
-        ObjectKind::FormUsualGroup => 26,
-        ObjectKind::FormPictureDecoration => 27,
-        ObjectKind::FormField => 28,
-        ObjectKind::FormCheckBoxField => 29,
-        ObjectKind::FormPictureField => 30,
+        ObjectKind::CommonPicture => 5,
+        ObjectKind::CommonTemplate => 6,
+        ObjectKind::StyleItem => 7,
+        ObjectKind::PaletteColor => 8,
+        ObjectKind::Interface => 9,
+        ObjectKind::CommonCommand => 10,
+        ObjectKind::CommandGroup => 11,
+        ObjectKind::Subsystem => 12,
+        ObjectKind::XDTOPackage => 13,
+        ObjectKind::WebService => 14,
+        ObjectKind::WebServiceOperation => 15,
+        ObjectKind::WebServiceParameter => 16,
+        ObjectKind::HTTPService => 17,
+        ObjectKind::URLTemplate => 18,
+        ObjectKind::HTTPServiceMethod => 19,
+        ObjectKind::WSReference => 20,
+        ObjectKind::IntegrationService => 21,
+        ObjectKind::IntegrationServiceChannel => 22,
+        ObjectKind::Bot => 23,
+        ObjectKind::WebSocketClient => 24,
+        ObjectKind::Catalog => 25,
+        ObjectKind::Form => 26,
+        ObjectKind::FormTable => 27,
+        ObjectKind::FormInputField => 28,
+        ObjectKind::FormButton => 29,
+        ObjectKind::FormPage => 30,
+        ObjectKind::FormUsualGroup => 31,
+        ObjectKind::FormPictureDecoration => 32,
+        ObjectKind::FormField => 33,
+        ObjectKind::FormCheckBoxField => 34,
+        ObjectKind::FormPictureField => 35,
     }
 }
 
@@ -1009,8 +1041,15 @@ fn insert_at_anchor(
 
 fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
     match kind {
+        ObjectKind::Language => Some(md_object::MdClass::Language),
+        ObjectKind::Role => Some(md_object::MdClass::Role),
         ObjectKind::Style => Some(md_object::MdClass::Style),
         ObjectKind::CommonModule => Some(md_object::MdClass::CommonModule),
+        ObjectKind::CommonPicture => Some(md_object::MdClass::CommonPicture),
+        ObjectKind::CommonTemplate => Some(md_object::MdClass::CommonTemplate),
+        ObjectKind::StyleItem => Some(md_object::MdClass::StyleItem),
+        ObjectKind::PaletteColor => Some(md_object::MdClass::PaletteColor),
+        ObjectKind::Interface => Some(md_object::MdClass::Interface),
         ObjectKind::CommonCommand => Some(md_object::MdClass::CommonCommand),
         ObjectKind::CommandGroup => Some(md_object::MdClass::CommandGroup),
         ObjectKind::Subsystem => Some(md_object::MdClass::Subsystem),
@@ -1039,6 +1078,11 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
         ObjectKind::Role => (&role::BASE, role::DELTAS),
         ObjectKind::Style => (&md_object::STYLE_BASE, md_object::STYLE_DELTAS),
         ObjectKind::CommonModule => (&common_module::BASE, common_module::DELTAS),
+        ObjectKind::CommonPicture => (&common_picture::BASE, common_picture::DELTAS),
+        ObjectKind::CommonTemplate => (&common_template::BASE, common_template::DELTAS),
+        ObjectKind::StyleItem => (&style_item::BASE, style_item::DELTAS),
+        ObjectKind::PaletteColor => (&palette_color::BASE, palette_color::DELTAS),
+        ObjectKind::Interface => (&interface::BASE, interface::DELTAS),
         ObjectKind::CommonCommand => (&common_command::BASE, common_command::DELTAS),
         ObjectKind::CommandGroup => (&command_group::BASE, command_group::DELTAS),
         ObjectKind::Subsystem => (&subsystem::BASE, subsystem::DELTAS),

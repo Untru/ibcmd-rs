@@ -12,14 +12,14 @@ use ibcmd_compiler_families::compiler::families::{
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
-    ObjectXml,
+    DescriptorContext, ObjectXml,
     bodies_flowchart::{
         GraphicalLayout, is_graphical_schema_template, validate_graphical_template,
     },
     bodies_rows::body_row_suffix,
     brace::{NIL_UUID, parse_row_strict},
-    common::{CommonPicture, Header, Template, validate_registry_identity},
-    descriptor_for_dialect,
+    common::{Header, Template, validate_registry_identity},
+    compile_object, descriptor_for_dialect,
     export::{ExportContext, decode_object, write_document},
     xml::MetadataXml,
 };
@@ -75,19 +75,21 @@ pub(super) fn decode(
             .to_owned(),
         path: Path::new(""),
     };
+    let standalone = DescriptorContext::standalone(&context.version);
     let (header, body) = match kind {
         COMMON_PICTURE_KIND => {
-            let picture = CommonPicture::from_xml(&object)?;
+            let recompiled = compile_object(&object, &standalone)?;
             ensure!(
-                descriptor_for_dialect(picture.to_brace(), &context.version) == tree,
+                descriptor_for_dialect(recompiled, &context.version) == tree,
                 "common picture has an unrepresented descriptor field"
             );
-            (picture.header, Body::Picture)
+            (Header::of(&object)?, Body::Picture)
         }
         COMMON_TEMPLATE_KIND => {
             let template = Template::from_xml(&object)?;
+            let recompiled = compile_object(&object, &standalone)?;
             ensure!(
-                descriptor_for_dialect(template.to_common_brace(), &context.version) == tree,
+                descriptor_for_dialect(recompiled, &context.version) == tree,
                 "common template has an unrepresented descriptor field"
             );
             let body = if mxl::SpreadsheetTemplate::matches_native_code(template.template_type) {
