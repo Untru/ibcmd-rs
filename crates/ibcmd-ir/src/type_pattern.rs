@@ -473,13 +473,7 @@ fn encoded_items<'a>(
 }
 
 fn designer_name(name: &str) -> Option<String> {
-    if let Some(rest) = name.strip_prefix("cfg:") {
-        return Some(format!("cfg:{rest}"));
-    }
-    if let Some(rest) = name.strip_prefix("v8:") {
-        return Some(format!("v8:{rest}"));
-    }
-    None
+    name.contains(':').then(|| name.to_owned())
 }
 
 fn qualifier_children_designer(fields: Option<&[Brace]>, tag: &str) -> Result<Option<TypeNode>> {
@@ -496,11 +490,11 @@ fn qualifier_children_designer(fields: Option<&[Brace]>, tag: &str) -> Result<Op
     };
     let node = match tag {
         "S" | "R" => {
-            if fields.len() < 3 {
-                return Ok(None);
-            }
-            let length = atom(1)?;
-            let fixed = atom(2)? == 0;
+            let (length, fixed) = if fields.len() >= 3 {
+                (atom(1)?, atom(2)? == 0)
+            } else {
+                (0, false)
+            };
             Some(TypeNode::branch(
                 "v8",
                 if tag == "S" {
@@ -519,19 +513,21 @@ fn qualifier_children_designer(fields: Option<&[Brace]>, tag: &str) -> Result<Op
             ))
         }
         "N" => {
-            if fields.len() < 4 {
-                return Ok(None);
-            }
+            let (digits, fraction, nonnegative) = if fields.len() >= 4 {
+                (atom(1)?, atom(2)?, atom(3)? == 1)
+            } else {
+                (0, 0, false)
+            };
             Some(TypeNode::branch(
                 "v8",
                 "NumberQualifiers",
                 vec![
-                    TypeNode::leaf("v8", "Digits", atom(1)?.to_string()),
-                    TypeNode::leaf("v8", "FractionDigits", atom(2)?.to_string()),
+                    TypeNode::leaf("v8", "Digits", digits.to_string()),
+                    TypeNode::leaf("v8", "FractionDigits", fraction.to_string()),
                     TypeNode::leaf(
                         "v8",
                         "AllowedSign",
-                        if atom(3)? == 1 { "Nonnegative" } else { "Any" },
+                        if nonnegative { "Nonnegative" } else { "Any" },
                     ),
                 ],
             ))
@@ -714,4 +710,105 @@ pub fn encode_edt(pattern: &Brace, resolver: &dyn RefResolver) -> Result<Vec<Typ
     out.extend(date_q);
     out.extend(binary_q);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::MapResolver;
+    use ibcmd_restructure::brace::parse_row;
+
+    fn xml_from_type_nodes(nodes: &[TypeNode]) -> XmlNode {
+        fn convert(node: &TypeNode) -> XmlNode {
+            XmlNode {
+                local: node.tag.to_owned(),
+                prefix: node.prefix.to_owned(),
+                attrs: Vec::new(),
+                text: node.text.clone(),
+                children: node.children.iter().map(convert).collect(),
+                namespaces: Vec::new(),
+                type_name_namespace: None,
+            }
+        }
+        XmlNode {
+            local: "Type".to_owned(),
+            prefix: String::new(),
+            attrs: Vec::new(),
+            text: String::new(),
+            children: nodes.iter().map(convert).collect(),
+            namespaces: Vec::new(),
+            type_name_namespace: None,
+        }
+    }
+
+    #[test]
+    fn unqualified_primitives_emit_default_designer_qualifiers_and_roundtrip() {
+        let resolver = MapResolver::default();
+        let pattern = parse_row(br#"{"Pattern",{"R"},{"S"},{"N"}}"#).unwrap();
+        let nodes = encode_designer(&pattern, &resolver).unwrap();
+
+        let number_q = nodes
+            .iter()
+            .find(|n| n.tag == "NumberQualifiers")
+            .expect("NumberQualifiers must be emitted for unqualified Number");
+        assert_eq!(number_q.children[0].text, "0");
+        assert_eq!(number_q.children[1].text, "0");
+        assert_eq!(number_q.children[2].text, "Any");
+
+        let string_q = nodes
+            .iter()
+            .find(|n| n.tag == "StringQualifiers")
+            .expect("StringQualifiers must be emitted for unqualified String");
+        assert_eq!(string_q.children[0].text, "0");
+        assert_eq!(string_q.children[1].text, "Variable");
+
+        let binary_q = nodes
+            .iter()
+            .find(|n| n.tag == "BinaryDataQualifiers")
+            .expect("BinaryDataQualifiers must be emitted for unqualified BinaryData");
+        assert_eq!(binary_q.children[0].text, "0");
+        assert_eq!(binary_q.children[1].text, "Variable");
+
+        let decoded = decode_designer(&xml_from_type_nodes(&nodes), &resolver).unwrap();
+        assert_eq!(decoded, pattern);
+    }
+
+    #[test]
+    fn non_cfg_builtin_qnames_emit_type_not_type_id_and_roundtrip() {
+        let resolver = MapResolver::default();
+        let color_id = builtin_type_id("v8ui:Color").expect("v8ui:Color id");
+        let account_type_id = builtin_type_id("ent:AccountType").expect("ent:AccountType id");
+        let raw = format!(r##"{{"Pattern",{{"#",{color_id}}},{{"#",{account_type_id}}}}}"##);
+        let pattern = parse_row(raw.as_bytes()).unwrap();
+        let nodes = encode_designer(&pattern, &resolver).unwrap();
+
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.tag == "Type" && n.text == "v8ui:Color"),
+            "v8ui:Color must emit <v8:Type>, got {nodes:?}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.tag == "Type" && n.text == "ent:AccountType"),
+            "ent:AccountType must emit <v8:Type>, got {nodes:?}"
+        );
+        assert!(
+            nodes.iter().all(|n| n.tag != "TypeId"),
+            "known builtin QNames must not emit <v8:TypeId>: {nodes:?}"
+        );
+
+        let decoded = decode_designer(&xml_from_type_nodes(&nodes), &resolver).unwrap();
+        let expected = parse_row(
+            format!(
+                r##"{{"Pattern",{{"#",{}}},{{"#",{}}}}}"##,
+                color_id.min(account_type_id),
+                color_id.max(account_type_id)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(decoded, expected);
+    }
 }
