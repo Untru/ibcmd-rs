@@ -668,7 +668,7 @@ fn rewrite_token(
             return Ok((word != value).then(|| value.clone()));
         }
         if syntax.is(index + 1, '.') {
-            if let Some(i) = common_module(lookup, common, &folded) {
+            if let Some(i) = common_module_target(lookup, common, &folded) {
                 let common = modules[i]
                     .common_module
                     .as_ref()
@@ -679,7 +679,8 @@ fn rewrite_token(
                         "common module {word:?} would be shadowed by variable {target:?}"
                     )));
                 }
-                if let Some(other) = common_module(lookup, common_targets, &target.to_lowercase())
+                if let Some(other) =
+                    common_module_target(lookup, common_targets, &target.to_lowercase())
                     && other != i
                 {
                     return Err(failure(format!(
@@ -700,7 +701,8 @@ fn rewrite_token(
                     "metadata manager {word:?} would be shadowed by variable {alias:?}"
                 )));
             }
-            if let Some(other) = common_module(lookup, common_targets, &alias.to_lowercase()) {
+            if let Some(other) = common_module_target(lookup, common_targets, &alias.to_lowercase())
+            {
                 return Err(failure(format!(
                     "metadata manager {word:?} would resolve to {} as {alias:?}",
                     modules[other].resource
@@ -712,7 +714,7 @@ fn rewrite_token(
         let receiver_fold = receiver.to_lowercase();
         let receiver_at = index - 2;
         if !syntax.prefixed(receiver_at, '.') && local(&receiver_fold).is_none() {
-            if let Some(i) = common_module(lookup, common, &receiver_fold) {
+            if let Some(i) = common_module_target(lookup, common, &receiver_fold) {
                 if !call {
                     return Ok(None);
                 }
@@ -745,7 +747,7 @@ fn rewrite_token(
             if let Some(root) = syntax.word(root_at).map(str::to_lowercase)
                 && !syntax.prefixed(root_at, '.')
                 && local(&root).is_none()
-                && common_module(lookup, common, &root).is_none()
+                && common_module_target(lookup, common, &root).is_none()
                 && manager_alias(&root).is_some()
                 && call
                 && folded == "пустаяссылка"
@@ -781,7 +783,7 @@ fn renames_identifiers(names: &Names) -> bool {
         .any(|(source, target)| source != &target.to_lowercase())
 }
 
-fn common_module(
+fn common_module_target(
     lookup: &ModelLookup<'_, '_>,
     common: &BTreeMap<(&str, String), usize>,
     folded: &str,

@@ -51,20 +51,6 @@ pub const TYPE_DESCRIPTION_TYPE: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
 /// `{"#",<this>,<0 active | 1 passive | 2 active-passive>}`: `ent:AccountType`.
 pub const ACCOUNT_TYPE_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
 
-/// Where the platform sorts its primitive pattern items among the uuid-typed
-/// ones. A pattern is ordered by type id and the primitives sort as if their
-/// ids were these. Every one of the 15 132 multi-item patterns stored in the
-/// four corpora (every Config row, forms included) agrees, and bounds each
-/// primitive to a narrow window: `B` in (5d12bac6, 5ddff675), `S` in
-/// (9b601b75, 9c5f90e5), `D` in (a8154859, abb75494), `N` in (ac606d60,
-/// b165a6f6), `L` above aec47505.
-const BOOLEAN_KEY: &str = "5d800000-0000-0000-0000-000000000000";
-const STRING_KEY: &str = "9c000000-0000-0000-0000-000000000000";
-const DATE_KEY: &str = "aa000000-0000-0000-0000-000000000000";
-const NUMBER_KEY: &str = "af000000-0000-0000-0000-000000000000";
-const NULL_KEY: &str = "f0000000-0000-0000-0000-000000000000";
-const BINARY_KEY: &str = "40000000-0000-0000-0000-000000000000";
-
 /// A type the configuration generates (`CatalogRef.X`, `DefinedType.Y`,
 /// `Characteristic.Z`, `CatalogObject.X`, ...) -> its TypeId.
 pub fn generated_type_id(name: &str, context: &DescriptorContext) -> Option<String> {
@@ -87,160 +73,12 @@ pub fn named_type_id(name: &str, context: &DescriptorContext) -> Result<String> 
 /// `<Type>` -> `{"Pattern",<item>...}`. `None` (no type description at all)
 /// is the empty pattern `{"Pattern"}`.
 pub fn type_pattern(type_el: Option<&Element>, context: &DescriptorContext) -> Result<Brace> {
-    let mut items = type_pattern_items(type_el, context)?;
-    let mut out = Vec::with_capacity(items.len() + 1);
-    out.push(Brace::str("Pattern"));
-    out.append(&mut items);
-    Ok(Brace::List(out))
-}
-
-/// The pattern's items without the `"Pattern"` head, in stored order.
-pub fn type_pattern_items(
-    type_el: Option<&Element>,
-    context: &DescriptorContext,
-) -> Result<Vec<Brace>> {
     let Some(type_el) = type_el else {
-        return Ok(Vec::new());
+        return Ok(Brace::List(vec![Brace::str("Pattern")]));
     };
-    let string_q = type_el.child("StringQualifiers");
-    let number_q = type_el.child("NumberQualifiers");
-    let date_q = type_el.child("DateQualifiers");
-    let binary_q = type_el.child("BinaryDataQualifiers");
-    let mut keyed: Vec<(String, Brace)> = Vec::new();
-    for child in &type_el.children {
-        let raw = child.text.trim();
-        let canonical =
-            if ibcmd_schema::metadata_storage_facts::type_description_name_member(&child.name) {
-                canonical_type_name(child, type_el)?
-            } else {
-                None
-            };
-        let name = canonical.as_deref().unwrap_or(raw);
-        match child.name.as_str() {
-            "Type" => keyed.push(match name {
-                "xs:boolean" => (BOOLEAN_KEY.to_string(), brace_list![Brace::str("B")]),
-                "xs:string" => (STRING_KEY.to_string(), string_item(string_q)?),
-                "xs:decimal" => (NUMBER_KEY.to_string(), number_item(number_q)?),
-                "xs:dateTime" => (DATE_KEY.to_string(), date_item(date_q)),
-                "v8:Null" => (NULL_KEY.to_string(), brace_list![Brace::str("L")]),
-                "xs:base64Binary" | "v8:BinaryData" => {
-                    (BINARY_KEY.to_string(), binary_item(binary_q)?)
-                }
-                other => type_id_item(named_type_id(other, context)?),
-            }),
-            "TypeSet" => keyed.push(type_id_item(named_type_id(name, context)?)),
-            "TypeId" => keyed.push(type_id_item(name.to_ascii_lowercase())),
-            _ => {}
-        }
-    }
-    keyed.sort_by(|left, right| left.0.cmp(&right.0));
-    keyed.dedup();
-    Ok(keyed.into_iter().map(|(_, item)| item).collect())
-}
-
-/// The lexical prefix is not part of a QName's identity. The source parser
-/// retains its in-scope URI, including inherited declarations. Existing
-/// compiler-generated Elements and standalone test fragments without a
-/// declaration may still use the canonical spellings directly.
-fn canonical_type_name(child: &Element, parent: &Element) -> Result<Option<String>> {
-    let raw = child.text.trim();
-    let Some((prefix, _)) = raw.split_once(':') else {
-        return Ok(None);
-    };
-    let namespace = child.type_name_namespace.as_deref().or_else(|| {
-        child
-            .namespaces
-            .iter()
-            .chain(parent.namespaces.iter())
-            .find(|(name, _)| name == prefix)
-            .map(|(_, uri)| uri.as_str())
-    });
-    let Some(namespace) = namespace else {
-        return Ok(None);
-    };
-    ibcmd_schema::metadata_storage_facts::canonical_type_name_in_namespace(raw, namespace)
-        .map(Some)
-        .ok_or_else(|| anyhow!("unknown type namespace {namespace} for {raw}"))
-}
-
-fn type_id_item(id: String) -> (String, Brace) {
-    let item = brace_list![Brace::str("#"), Brace::uuid(&id)];
-    (id, item)
-}
-
-fn qualifier_number(qualifiers: &Element, name: &str) -> Result<i64> {
-    let text = qualifiers.child_text(name).unwrap_or("0").trim();
-    text.parse::<i64>()
-        .map_err(|_| anyhow!("bad <{name}> qualifier {text:?}"))
-}
-
-fn allowed_length_flag(qualifiers: &Element) -> i64 {
-    match qualifiers.child_text("AllowedLength") {
-        Some("Fixed") => 0,
-        _ => 1,
-    }
-}
-
-/// `{"S"}` (unlimited) or `{"S",<length>,<1 variable | 0 fixed>}`.
-fn string_item(qualifiers: Option<&Element>) -> Result<Brace> {
-    let Some(qualifiers) = qualifiers else {
-        return Ok(brace_list![Brace::str("S")]);
-    };
-    let length = qualifier_number(qualifiers, "Length")?;
-    if length == 0 {
-        return Ok(brace_list![Brace::str("S")]);
-    }
-    Ok(brace_list![
-        Brace::str("S"),
-        Brace::num(length),
-        Brace::num(allowed_length_flag(qualifiers)),
-    ])
-}
-
-/// `{"N",<digits>,<fraction digits>,<1 nonnegative | 0 any>}`; `{"N"}` for
-/// the unqualified number (`0,0,Any` or no qualifiers at all, as a form's
-/// `ВыгрузкаЗагрузкаДанныхXML` attribute stores it).
-fn number_item(qualifiers: Option<&Element>) -> Result<Brace> {
-    let Some(qualifiers) = qualifiers else {
-        return Ok(brace_list![Brace::str("N")]);
-    };
-    let digits = qualifier_number(qualifiers, "Digits")?;
-    let fraction = qualifier_number(qualifiers, "FractionDigits")?;
-    let nonnegative = qualifiers.child_text("AllowedSign") == Some("Nonnegative");
-    if digits == 0 && fraction == 0 && !nonnegative {
-        return Ok(brace_list![Brace::str("N")]);
-    }
-    Ok(brace_list![
-        Brace::str("N"),
-        Brace::num(digits),
-        Brace::num(fraction),
-        Brace::flag(nonnegative),
-    ])
-}
-
-/// `{"D"}` (date and time), `{"D","D"}` (date), `{"D","T"}` (time).
-fn date_item(qualifiers: Option<&Element>) -> Brace {
-    match qualifiers.and_then(|qualifiers| qualifiers.child_text("DateFractions")) {
-        Some("Date") => brace_list![Brace::str("D"), Brace::str("D")],
-        Some("Time") => brace_list![Brace::str("D"), Brace::str("T")],
-        _ => brace_list![Brace::str("D")],
-    }
-}
-
-/// `{"R"}` or `{"R",<length>,<1 variable | 0 fixed>}` (binary data).
-fn binary_item(qualifiers: Option<&Element>) -> Result<Brace> {
-    let Some(qualifiers) = qualifiers else {
-        return Ok(brace_list![Brace::str("R")]);
-    };
-    let length = qualifier_number(qualifiers, "Length")?;
-    if length == 0 {
-        return Ok(brace_list![Brace::str("R")]);
-    }
-    Ok(brace_list![
-        Brace::str("R"),
-        Brace::num(length),
-        Brace::num(allowed_length_flag(qualifiers)),
-    ])
+    let node = super::xml_node_from_element(type_el);
+    let resolver = super::ContextResolver(context);
+    ibcmd_ir::type_pattern::decode_designer(&node, &resolver)
 }
 
 /// A value element (`<FillValue xsi:type="xs:decimal">5</FillValue>`,

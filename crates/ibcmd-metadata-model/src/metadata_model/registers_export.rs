@@ -36,7 +36,6 @@ use crate::metadata_model::export::{
     Build, ExportContext, GeneratedTypeName, ObjectNames, atom, el, item, leaf, list, number, short,
 };
 use crate::metadata_model::objects::parts::Compat;
-use crate::metadata_model::standard_pictures::standard_picture_name;
 use crate::metadata_model::xml::Element;
 use ibcmd_schema::information_register_policy as ir_policy;
 
@@ -357,57 +356,11 @@ fn builtin_command_group(uuid: &str) -> Option<&'static str> {
         .find_map(|(id, name)| (*id == uuid).then_some(*name))
 }
 
-/// The coded standard pictures (`registers_parts::STANDARD_PICTURE_CODES`).
-fn std_picture_by_code(code: i64) -> Option<&'static str> {
-    super::parts::STANDARD_PICTURE_CODES
-        .iter()
-        .find_map(|(name, value)| (*value == code).then_some(*name))
-}
-
-/// `{4,<present>,<value>,"",<x>,<y>,<load transparent>,0,""}` -> `<Picture>`.
+/// `{4,<present>,<value>,"",<x>,<y>,<load transparent>,0,""}` -> `<Picture>`
+/// through the shared picture codec.
 fn picture(node: &Brace, context: &ExportContext) -> Result<Element> {
-    let fields = list(node)?;
-    if atom(item(fields, 1)?)? == "0" {
-        return Ok(el("Picture"));
-    }
-    let value = list(item(fields, 2)?)?;
-    let reference = match value {
-        [code] => {
-            let code = number(code)?;
-            if code == 0 {
-                "0".to_string()
-            } else {
-                format!(
-                    "StdPicture.{}",
-                    std_picture_by_code(code)
-                        .ok_or_else(|| anyhow!("unknown picture code {code}"))?
-                )
-            }
-        }
-        [_, uuid] => {
-            let uuid = atom(uuid)?;
-            match standard_picture_name(uuid) {
-                Some(name) => name.to_string(),
-                None => context
-                    .names
-                    .name(uuid)
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow!("no name for picture {uuid}"))?,
-            }
-        }
-        _ => bail!("unsupported picture {}", short(node)),
-    };
-    let mut element = el("Picture")
-        .child(leaf("xr:Ref", reference))
-        .child(leaf("xr:LoadTransparent", bool_text(item(fields, 6)?)?));
-    let x = atom(item(fields, 4)?)?;
-    let y = atom(item(fields, 5)?)?;
-    if x != "-1" || y != "-1" {
-        element
-            .children
-            .push(el("xr:TransparentPixel").attr("x", x).attr("y", y));
-    }
-    Ok(element)
+    let picture = crate::metadata_model::projection::picture_from_brace(node, &context.names)?;
+    Ok(crate::metadata_model::projection::picture_to_xml(&picture))
 }
 
 /// `{0,<key>,<modifiers>}` -> `Ctrl+Alt+Shift+Key`; empty for `{0,0,0}`.

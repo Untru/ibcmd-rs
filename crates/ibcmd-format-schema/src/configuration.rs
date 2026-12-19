@@ -354,6 +354,8 @@ const SLOTS_V76: &[SlotAccounting] = &[
 const FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_NAME,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderName,
@@ -372,6 +374,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SYNONYM,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderSynonym,
@@ -390,6 +394,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COMMENT,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderComment,
@@ -408,6 +414,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_NAME_PREFIX,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(2),
@@ -426,6 +434,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_CONFIG_EXT_COMPAT_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::VersionToken,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(43),
@@ -444,6 +454,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DEFAULT_RUN_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&DEFAULT_RUN_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(21),
@@ -462,6 +474,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SCRIPT_VARIANT,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&SCRIPT_VARIANT_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(3),
@@ -480,6 +494,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DEFAULT_ROLES,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRefList {
             expected_kind: Some("Role"),
         },
@@ -500,6 +516,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_VENDOR,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(14),
@@ -518,6 +536,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_VERSION,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(15),
@@ -536,6 +556,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_UPDATE_CATALOG_ADDRESS,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(16),
@@ -554,6 +576,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_INCLUDE_HELP_IN_CONTENTS,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(13),
@@ -572,6 +596,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USE_MANAGED_IN_ORDINARY,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(28),
@@ -590,6 +616,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USE_ORDINARY_IN_MANAGED,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(29),
@@ -608,6 +636,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_CONTENT,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRefList {
             expected_kind: None,
         },
@@ -628,6 +658,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DEFAULT_STYLE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRef {
             expected_kind: Some("Style"),
         },
@@ -648,6 +680,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DEFAULT_LANGUAGE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRef {
             expected_kind: Some("Language"),
         },
@@ -668,6 +702,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_BRIEF_INFORMATION,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(5),
@@ -686,6 +722,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DETAILED_INFORMATION,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(4),
@@ -704,6 +742,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COPYRIGHT,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(6),
@@ -722,6 +762,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_VENDOR_INFO_ADDRESS,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(7),
@@ -740,6 +782,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_CONFIG_INFO_ADDRESS,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(8),
@@ -758,6 +802,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DATA_LOCK_CONTROL_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&DATA_LOCK_CONTROL_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(17),
@@ -776,6 +822,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_OBJECT_AUTONUMERATION_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&OBJECT_AUTONUMERATION_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(19),
@@ -794,6 +842,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_MODALITY_USE_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&MODALITY_USE_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(36),
@@ -812,6 +862,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SYNC_CALL_USE_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&SYNC_CALL_USE_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(41),
@@ -830,6 +882,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_INTERFACE_COMPAT_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&INTERFACE_COMPAT_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(38),
@@ -848,6 +902,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COMPATIBILITY_MODE,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::VersionToken,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(26),
@@ -884,6 +940,8 @@ const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_CAPTION,
+            property_id: None,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Localized,
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::Tuple(64),
@@ -906,6 +964,8 @@ const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_SHORT_CAPTION,
+            property_id: None,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Localized,
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::Tuple(65),
@@ -929,6 +989,8 @@ const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
 
 const DELTA_V8_5_1_OVERRIDES: &[FieldSpec] = &[FieldSpec {
     id: F_INTERFACE_COMPAT_MODE,
+    property_id: None,
+    since: crate::SchemaRevision::V3,
     value_kind: ValueKind::Enum(&INTERFACE_COMPAT_MODE_VALUES_V8_5_1),
     min_profile: ProfileId::V8_3_27,
     brace: BraceSlot::TuplePair(38, 62),

@@ -52,6 +52,7 @@ ibcmd-form-schema = { path = "../ibcmd-form-schema" }
 ibcmd-form-writer = { path = "../ibcmd-form-writer" }
 # Declarative versioned format schemas and shared platform registries.
 ibcmd-format-schema = { path = "../ibcmd-format-schema" }
+ibcmd-ir = { path = "../ibcmd-ir" }
 # The stored bodies' packers and the form body blob reader.
 ibcmd-metadata-blob = { path = "../ibcmd-metadata-blob" }
 # The metadata descriptor model and its export.

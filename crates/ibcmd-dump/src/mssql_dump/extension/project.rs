@@ -654,10 +654,10 @@ mod tests {
             "\t\t\t<ReturnValuesReuse>DontUse</ReturnValuesReuse>\r\n\t\t</Properties>",
         );
         let parse = |guid, state| {
-            super::super::parse_adopted_tail(
+            super::super::adopted_header_from_fields(
                 id,
                 &["1", "2", EXTENDED_OBJECT.0, "2", guid, state, base, "0"],
-                super::super::HeaderSpelling::Current,
+                ibcmd_format_schema::md_object::MdHeaderRevision::V3,
             )
         };
         let project = |guid, state| project_object_xml(&xml, &context(parse(guid, state)?));
@@ -674,7 +674,11 @@ mod tests {
         assert!(project("00000000-1111-2222-3333-444444444444", "0").is_err());
         assert!(project("d5963243-262e-4398-b4d7-fb16d06484f6", "0").is_err());
         let conflict = |fields: &[&str]| {
-            super::super::parse_adopted_tail(id, fields, super::super::HeaderSpelling::Current)
+            super::super::adopted_header_from_fields(
+                id,
+                fields,
+                ibcmd_format_schema::md_object::MdHeaderRevision::V3,
+            )
         };
         assert!(conflict(&["1", "2", REUSE, "0", REUSE, "2", base, "0"]).is_err());
         assert!(conflict(&["1", "1", REUSE, "0", base, "1", REUSE, "3", "1"]).is_err());
@@ -720,10 +724,10 @@ mod tests {
         let template = include_str!(
             "../../../../../tests/fixtures/1c-fixtures/tools/coverage/trial_inputs/reports/1115-template.txt"
         ).trim();
-        let adopted = super::super::parse_adopted_tail(
+        let adopted = super::super::adopted_header_from_fields(
             id,
             &["1", "2", EXTENDED_OBJECT.0, "2", template, "3", base, "0"],
-            super::super::HeaderSpelling::Current,
+            ibcmd_format_schema::md_object::MdHeaderRevision::V3,
         )
         .unwrap();
         let xml = format!(
@@ -1007,9 +1011,12 @@ mod tests {
         const ID: &str = "81390000-0000-4000-8000-000000000003";
         const SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
         let fields = ["1", "1", SOURCE, "4", super::super::NIL_UUID, "0"];
-        let header =
-            super::super::parse_adopted_tail(ID, &fields, super::super::HeaderSpelling::Current)
-                .unwrap();
+        let header = super::super::adopted_header_from_fields(
+            ID,
+            &fields,
+            ibcmd_format_schema::md_object::MdHeaderRevision::V3,
+        )
+        .unwrap();
         let xml = |kind| {
             format!(
                 "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>OnWrite</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Source/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"

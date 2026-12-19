@@ -1,0 +1,566 @@
+//! Declarative metadata class model and `MdObject` header revisions.
+//!
+//! The class hierarchy follows the EDT `MdClass.xcore` model: `MdObject` is the
+//! abstract base carrying the metadata header fields, and concrete kinds such
+//! as `Style` inherit them without restating a flat property list.
+//!
+//! Header revisions are data, not code branches. A writer targets one revision
+//! from [`MD_HEADER_REVISIONS`]; sections absent from that revision's `tail`
+//! are omitted automatically, so a newer schema revision downgrades to an
+//! older one by dropping properties.
+
+use crate::{
+    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, FieldId, FieldSpec, ObjectKind,
+    ProfileDelta, ProfileId, RevisionSpec, SchemaRevision, SlotAccounting, ValueKind, XmlBinding,
+    XmlEmptyStyle,
+};
+
+/// Wire revision of an `MdObject` metadata header (`{N,...}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MdHeaderRevision(&'static str);
+
+impl MdHeaderRevision {
+    /// `{0,{0,0,<uuid>},Name,Synonym,Comment}` — first legacy revision.
+    pub const V0: Self = Self("0");
+    /// `{1,{0,0|1,0,<uuid>},Name,Synonym,Comment,belonging,N,(guid,state)*N}`.
+    pub const V1: Self = Self("1");
+    /// `{2,{1,0,<uuid>},Name,Synonym,Comment,belonging,N,(guid,state)*N,extended}`.
+    pub const V2: Self = Self("2");
+    /// `{3,{1,0,<uuid>},Name,Synonym,Comment,belonging,N,(guid,state)*N,extended,M,(guid,state,value)*M}`.
+    pub const V3: Self = Self("3");
+
+    /// Every known header revision in ascending order.
+    pub const ALL: &'static [MdHeaderRevision] = &[Self::V0, Self::V1, Self::V2, Self::V3];
+
+    /// Wire tag stored at header slot 0.
+    pub const fn tag(self) -> &'static str {
+        self.0
+    }
+
+    /// Looks up a known revision by its wire tag. Unknown tags fail closed.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        MD_HEADER_REVISIONS
+            .iter()
+            .find(|spec| spec.revision.tag() == tag)
+            .map(|spec| spec.revision)
+    }
+
+    /// Declarative layout for this revision.
+    pub fn spec(self) -> Option<&'static MdHeaderRevisionSpec> {
+        MD_HEADER_REVISIONS
+            .iter()
+            .find(|spec| spec.revision == self)
+    }
+}
+
+/// Allowed header identity tuple `{<tag>,0,<uuid>}` for a revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderIdentityPolicy {
+    /// Only the legacy identity `{0,0,<uuid>}`.
+    LegacyOnly,
+    /// Either legacy `{0,0,<uuid>}` or current `{1,0,<uuid>}`.
+    LegacyOrCurrent,
+    /// Only the current identity `{1,0,<uuid>}`.
+    CurrentOnly,
+}
+
+impl HeaderIdentityPolicy {
+    pub const fn allows(self, tag: &str) -> bool {
+        match self {
+            Self::LegacyOnly => matches!(tag.as_bytes(), b"0"),
+            Self::LegacyOrCurrent => matches!(tag.as_bytes(), b"0" | b"1"),
+            Self::CurrentOnly => matches!(tag.as_bytes(), b"1"),
+        }
+    }
+}
+
+/// Ordered sections of the header tail following `name`, `synonym`, `comment`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderSection {
+    /// Literal atom verified on read.
+    Const(&'static str),
+    /// `belonging`: `0` native, `1` adopted; absent means native.
+    ObjectBelonging,
+    /// `N,(property guid,state)*N`. Kept for adopted objects; native
+    /// objects validate and drop legacy pairs.
+    PropertyStates,
+    /// Extended object UUID (`NIL_UUID` means identity mapping).
+    ExtendedObject,
+    /// `M,(property guid,state,value)*M`.
+    AddedValues,
+}
+
+/// Declarative description of one md-header wire revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MdHeaderRevisionSpec {
+    pub revision: MdHeaderRevision,
+    pub identity: HeaderIdentityPolicy,
+    pub tail: &'static [HeaderSection],
+    /// Whether writers may emit this revision. Legacy revisions V0/V1 are
+    /// decode-only; canonical output is V2 or V3.
+    pub writable: bool,
+}
+
+pub const MD_HEADER_REVISIONS: &[MdHeaderRevisionSpec] = &[
+    MdHeaderRevisionSpec {
+        revision: MdHeaderRevision::V0,
+        identity: HeaderIdentityPolicy::LegacyOnly,
+        tail: &[],
+        writable: false,
+    },
+    MdHeaderRevisionSpec {
+        revision: MdHeaderRevision::V1,
+        identity: HeaderIdentityPolicy::LegacyOrCurrent,
+        tail: &[
+            HeaderSection::ObjectBelonging,
+            HeaderSection::PropertyStates,
+        ],
+        writable: false,
+    },
+    MdHeaderRevisionSpec {
+        revision: MdHeaderRevision::V2,
+        identity: HeaderIdentityPolicy::CurrentOnly,
+        tail: &[
+            HeaderSection::ObjectBelonging,
+            HeaderSection::PropertyStates,
+            HeaderSection::ExtendedObject,
+        ],
+        writable: true,
+    },
+    MdHeaderRevisionSpec {
+        revision: MdHeaderRevision::V3,
+        identity: HeaderIdentityPolicy::CurrentOnly,
+        tail: &[
+            HeaderSection::ObjectBelonging,
+            HeaderSection::PropertyStates,
+            HeaderSection::ExtendedObject,
+            HeaderSection::AddedValues,
+        ],
+        writable: true,
+    },
+];
+
+/// Fields inherited by every metadata class from EDT `MdObject`.
+pub const F_UUID: FieldId = FieldId("MdObject.uuid");
+pub const F_NAME: FieldId = FieldId("MdObject.name");
+pub const F_SYNONYM: FieldId = FieldId("MdObject.synonym");
+pub const F_COMMENT: FieldId = FieldId("MdObject.comment");
+pub const F_OBJECT_BELONGING: FieldId = FieldId("MdObject.objectBelonging");
+pub const F_EXTENDED_OBJECT: FieldId = FieldId("MdObject.extendedConfigurationObject");
+
+pub const UUID_FIELD: FieldSpec = FieldSpec {
+    id: F_UUID,
+    property_id: None,
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Uuid,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::HeaderUuid,
+    xml: XmlBinding {
+        tag: "uuid",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "uuid",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+pub const NAME_FIELD: FieldSpec = FieldSpec {
+    id: F_NAME,
+    property_id: Some("cf4abea2-37b2-11d4-940f-008048da11f9"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Str,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::HeaderName,
+    xml: XmlBinding {
+        tag: "Name",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "name",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+pub const SYNONYM_FIELD: FieldSpec = FieldSpec {
+    id: F_SYNONYM,
+    property_id: Some("cf4abea3-37b2-11d4-940f-008048da11f9"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Localized,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::HeaderSynonym,
+    xml: XmlBinding {
+        tag: "Synonym",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "synonym",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+pub const COMMENT_FIELD: FieldSpec = FieldSpec {
+    id: F_COMMENT,
+    property_id: Some("cf4abea4-37b2-11d4-940f-008048da11f9"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Str,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::HeaderComment,
+    xml: XmlBinding {
+        tag: "Comment",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "comment",
+        implicit_default: Some(""),
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+pub const OBJECT_BELONGING_FIELD: FieldSpec = FieldSpec {
+    id: F_OBJECT_BELONGING,
+    property_id: Some("19744814-daec-423b-8269-995b53ebe0ec"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Str,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::HeaderBelonging,
+    xml: XmlBinding {
+        tag: "ObjectBelonging",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: Some("Native"),
+    },
+    edt: Some(EdtBinding {
+        tag: "objectBelonging",
+        implicit_default: Some("Native"),
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+pub const EXTENDED_OBJECT_FIELD: FieldSpec = FieldSpec {
+    id: F_EXTENDED_OBJECT,
+    property_id: Some("9595ddd6-e72c-47ad-a156-672db811628c"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Uuid,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::HeaderExtendedObject,
+    xml: XmlBinding {
+        tag: "ExtendedConfigurationObject",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "extendedConfigurationObject",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+const MD_OBJECT_FIELDS: &[FieldSpec] = &[
+    UUID_FIELD,
+    NAME_FIELD,
+    SYNONYM_FIELD,
+    COMMENT_FIELD,
+    OBJECT_BELONGING_FIELD,
+    EXTENDED_OBJECT_FIELD,
+];
+
+/// Header binding of a metadata class.
+#[derive(Clone, Copy, Debug)]
+pub struct MdHeaderLayout {
+    pub fields: &'static [FieldId],
+    pub revisions: &'static [MdHeaderRevisionSpec],
+}
+
+/// EDT-visible `@ExternalProperty` or transient field: never persisted to CF
+/// brace or Designer XML `<Properties>`.
+#[derive(Clone, Copy, Debug)]
+pub struct TransientField {
+    pub id: FieldId,
+    /// Stable `@MdProperty(^id = "...")` UUID from EDT `MdClass.xcore` when known.
+    pub property_id: Option<&'static str>,
+    pub edt_tag: &'static str,
+    pub xml_tag: Option<&'static str>,
+}
+
+/// Class in the metadata metaclass hierarchy (EDT xcore model).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MdClass {
+    MdObject,
+    Style,
+    Role,
+    Language,
+    CommonModule,
+    BasicCommand,
+    CommonCommand,
+    CommandGroup,
+    Subsystem,
+    Catalog,
+    Configuration,
+}
+
+/// Declarative class schema mirroring EDT xcore inheritance.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassSchema {
+    pub class: MdClass,
+    pub parents: &'static [MdClass],
+    pub is_abstract: bool,
+    /// `None` means the header is inherited from a parent class.
+    pub header: Option<MdHeaderLayout>,
+    pub fields: &'static [FieldSpec],
+    pub transient: &'static [TransientField],
+    /// Optional explicit Designer XML property order across the inheritance
+    /// chain; `None` follows the declarative field order.
+    pub xml_order: Option<&'static [FieldId]>,
+    /// Optional explicit EDT `.mdo` property order; `None` follows the
+    /// declarative field order.
+    pub edt_order: Option<&'static [FieldId]>,
+}
+
+/// Designer XML `<Properties>` header order: `<ObjectBelonging>` precedes
+/// `<Name>`, while `<ExtendedConfigurationObject>` follows `<Comment>`.
+const MD_OBJECT_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+];
+
+pub const MD_OBJECT: ClassSchema = ClassSchema {
+    class: MdClass::MdObject,
+    parents: &[],
+    is_abstract: true,
+    header: Some(MdHeaderLayout {
+        fields: &[
+            F_UUID,
+            F_NAME,
+            F_SYNONYM,
+            F_COMMENT,
+            F_OBJECT_BELONGING,
+            F_EXTENDED_OBJECT,
+        ],
+        revisions: MD_HEADER_REVISIONS,
+    }),
+    fields: MD_OBJECT_FIELDS,
+    transient: &[],
+    xml_order: Some(MD_OBJECT_XML_ORDER),
+    edt_order: None,
+};
+
+pub const F_STYLE_STYLE: FieldId = FieldId("Style.style");
+pub const F_STYLE_SUPPRESS_OBJECT: FieldId = FieldId("Style.suppressObject");
+
+/// `Style extends MdObject`: all persisted fields are inherited from
+/// `MdObject`; `style` and `suppressObject` are transient `@ExternalProperty`
+/// fields and are never serialized to CF brace or Designer XML.
+pub const STYLE: ClassSchema = ClassSchema {
+    class: MdClass::Style,
+    parents: &[MdClass::MdObject],
+    is_abstract: false,
+    header: None,
+    fields: &[],
+    transient: &[
+        TransientField {
+            id: F_STYLE_STYLE,
+            property_id: Some("78205e58-fa2b-4ba4-a423-2f91348e2c52"),
+            edt_tag: "style",
+            xml_tag: None,
+        },
+        TransientField {
+            id: F_STYLE_SUPPRESS_OBJECT,
+            property_id: Some("a6c2efd9-276c-43b4-b0bf-51f4c857f533"),
+            edt_tag: "suppressObject",
+            xml_tag: None,
+        },
+    ],
+    xml_order: None,
+    edt_order: None,
+};
+
+const STYLE_SLOTS: &[SlotAccounting] = &[SlotAccounting::RevisionTag, SlotAccounting::Header];
+
+/// CF/XML/EDT wire schema for the `Style` pilot object.
+pub const STYLE_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::Style,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "3",
+        arity: 2,
+        slots: STYLE_SLOTS,
+    },
+    // Fields come from the EDT class hierarchy in `ResolvedSchema::resolve`.
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const STYLE_DELTAS: &[ProfileDelta] = &[];
+
+/// Lookup of a class schema by its `MdClass` identifier.
+pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
+    match class {
+        MdClass::MdObject => Some(&MD_OBJECT),
+        MdClass::Style => Some(&STYLE),
+        MdClass::CommonModule => Some(&crate::common_module::COMMON_MODULE),
+        MdClass::BasicCommand => Some(&crate::common_command::BASIC_COMMAND),
+        MdClass::CommonCommand => Some(&crate::common_command::COMMON_COMMAND),
+        MdClass::CommandGroup => Some(&crate::command_group::COMMAND_GROUP),
+        _ => None,
+    }
+}
+
+/// All persisted fields of `class`, inherited fields first in parent order.
+/// The `MdObject` UUID field is header identity, not an XML property, and is
+/// omitted from the property field list.
+pub fn class_fields(class: MdClass) -> Vec<FieldSpec> {
+    fn walk(class: MdClass, out: &mut Vec<FieldSpec>) {
+        let Some(schema) = class_schema(class) else {
+            return;
+        };
+        for parent in schema.parents {
+            walk(*parent, out);
+        }
+        for field in schema.fields {
+            if field.id == F_UUID || out.iter().any(|existing| existing.id == field.id) {
+                continue;
+            }
+            out.push(*field);
+        }
+    }
+    let mut out = Vec::new();
+    walk(class, &mut out);
+    out
+}
+
+/// Designer XML property emission order for `class`.
+///
+/// If `class` defines an explicit `xml_order`, that slice is used verbatim.
+/// Otherwise inherited parent `xml_order` prefixes (such as `MdObject` putting
+/// `ObjectBelonging` before `Name`) are preserved and followed by own fields.
+pub fn class_xml_order(class: MdClass) -> Vec<FieldId> {
+    fn walk(class: MdClass, out: &mut Vec<FieldId>) {
+        let Some(schema) = class_schema(class) else {
+            return;
+        };
+        if let Some(explicit) = schema.xml_order {
+            for &id in explicit {
+                if id != F_UUID && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            return;
+        }
+        for parent in schema.parents {
+            walk(*parent, out);
+        }
+        for field in schema.fields {
+            if field.id != F_UUID && !out.contains(&field.id) {
+                out.push(field.id);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(class, &mut out);
+    out
+}
+
+/// Target metadata schema revision and header wire revision for writers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteTarget {
+    pub schema: SchemaRevision,
+    pub header: MdHeaderRevision,
+}
+
+impl WriteTarget {
+    /// Current baseline: schema revision 3, header wire revision 3.
+    pub const V3: Self = Self {
+        schema: SchemaRevision::V3,
+        header: MdHeaderRevision::V3,
+    };
+
+    /// Next metadata schema revision. The header wire layout remains V3 until
+    /// a distinct V4 header revision is added to the revision table.
+    pub const V4: Self = Self {
+        schema: SchemaRevision::V4,
+        header: MdHeaderRevision::V3,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_table_covers_v0_through_v3_without_duplicate_tags() {
+        assert_eq!(MdHeaderRevision::ALL.len(), 4);
+        for revision in MdHeaderRevision::ALL {
+            assert!(revision.spec().is_some(), "missing spec for {revision:?}");
+            assert_eq!(MdHeaderRevision::from_tag(revision.tag()), Some(*revision));
+        }
+        assert_eq!(MdHeaderRevision::from_tag("4"), None);
+    }
+
+    #[test]
+    fn style_inherits_md_object_and_marks_edt_fields_transient() {
+        assert_eq!(STYLE.parents, &[MdClass::MdObject]);
+        assert!(STYLE.fields.is_empty());
+        assert!(STYLE.header.is_none());
+        let transient: Vec<&str> = STYLE.transient.iter().map(|f| f.edt_tag).collect();
+        assert_eq!(transient, vec!["style", "suppressObject"]);
+        assert!(STYLE.transient.iter().all(|f| f.xml_tag.is_none()));
+        assert_eq!(MD_OBJECT.header.unwrap().revisions.len(), 4);
+    }
+
+    #[test]
+    fn schema_projection_drops_fields_newer_than_target() {
+        let base = crate::ResolvedSchema::resolve(crate::ObjectKind::Language, ProfileId::V8_3_27);
+        let mut v4 = base.clone();
+        let mut future = v4
+            .fields
+            .iter()
+            .find(|f| f.id == crate::language::F_LANGUAGE_CODE)
+            .copied()
+            .expect("LanguageCode field");
+        future.id = FieldId("Language.FutureV4Field");
+        future.since = SchemaRevision::V4;
+        future.xml.tag = "FutureV4Field";
+        future.edt = Some(EdtBinding {
+            tag: "futureV4Field",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        });
+        v4.fields.push(future);
+        v4.xml_order.push(future.id);
+        v4.edt_order.push(future.id);
+
+        let projected_v3 = v4.for_target(SchemaRevision::V3);
+        assert!(projected_v3.field(future.id).is_none());
+        assert!(!projected_v3.xml_order.contains(&future.id));
+        assert!(!projected_v3.edt_order.contains(&future.id));
+
+        let projected_v4 = v4.for_target(SchemaRevision::V4);
+        assert!(projected_v4.field(future.id).is_some());
+        assert!(projected_v4.xml_order.contains(&future.id));
+        assert!(projected_v4.edt_order.contains(&future.id));
+    }
+}

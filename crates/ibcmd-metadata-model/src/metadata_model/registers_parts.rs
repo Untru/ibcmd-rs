@@ -508,53 +508,11 @@ fn command_group(name: &str, context: &DescriptorContext) -> Result<Brace> {
 #[doc(hidden)]
 pub const STANDARD_PICTURE_CODES: &[(&str, i64)] = ibcmd_1c_vocab::PICTURE_CODES;
 
-/// `{4,0,{0},"",-1,-1,1,0,""}` for no picture, `{4,1,{0,<uuid>},...}` for a
-/// common or uuid-stored standard picture, `{4,1,{<code>},...}` for a coded
-/// standard picture; slot 6 is LoadTransparent.
+/// `{4,<present>,<value>,"",<x>,<y>,<load transparent>,0,""}` -> `<Picture>`
+/// through the shared picture codec.
 fn picture(element: Option<&Element>, context: &DescriptorContext) -> Result<Brace> {
-    let reference_text = element
-        .and_then(|element| element.child_text("Ref"))
-        .unwrap_or_default()
-        .trim();
-    let tail = |present: bool, value: Brace, transparent: bool| {
-        brace_list![
-            Brace::num(4),
-            Brace::flag(present),
-            value,
-            Brace::str(""),
-            Brace::num(-1),
-            Brace::num(-1),
-            Brace::flag(transparent),
-            Brace::num(0),
-            Brace::str(""),
-        ]
-    };
-    if reference_text.is_empty() {
-        return Ok(tail(false, brace_list![Brace::num(0)], true));
-    }
-    let transparent = match element.and_then(|element| element.child_text("LoadTransparent")) {
-        Some(value) => parse_bool(value.trim())?,
-        None => false,
-    };
-    const ZERO_PICTURE_REFERENCE: &str = "0";
-    let value = if reference_text == ZERO_PICTURE_REFERENCE {
-        // A present picture can carry the platform's zero picture code.
-        brace_list![Brace::num(0)]
-    } else if let Some(name) = reference_text.strip_prefix("StdPicture.") {
-        if let Some((_, code)) = STANDARD_PICTURE_CODES
-            .iter()
-            .find(|(candidate, _)| *candidate == name)
-        {
-            brace_list![Brace::num(*code)]
-        } else {
-            let uuid = ibcmd_1c_vocab::standard_picture_uuid(reference_text)
-                .ok_or_else(|| anyhow!("unknown standard picture {reference_text}"))?;
-            brace_list![Brace::num(0), Brace::uuid(uuid)]
-        }
-    } else {
-        brace_list![Brace::num(0), reference(context, Some(reference_text))?]
-    };
-    Ok(tail(true, value, transparent))
+    let picture = super::super::projection::picture_from_xml(element)?;
+    super::super::projection::picture_brace_for_context(&picture, context)
 }
 
 /// `{0,<virtual-key code>,<modifiers>}` with Shift 4, Ctrl 8 and Alt 16

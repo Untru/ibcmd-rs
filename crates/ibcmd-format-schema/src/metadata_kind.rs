@@ -14,6 +14,66 @@ pub enum MetadataDecoderGroup {
     ExternalDataSourceChild,
 }
 
+/// Concrete kind inside the common-object compiler family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommonObjectKind {
+    Interface,
+    CommonPicture,
+    CommonTemplate,
+    Template,
+    Role,
+    XdtoPackage,
+    Style,
+    PaletteColor,
+    StyleItem,
+    CommandGroup,
+    CommonCommand,
+    WsReference,
+    Bot,
+    IntegrationService,
+    HttpService,
+    WebSocketClient,
+    WebService,
+    ExternalDataSource,
+    Subsystem,
+    Form,
+    CommonForm,
+}
+
+/// Resolves a metadata kind to its concrete common-object compiler kind.
+pub fn common_object_kind(kind: &str) -> Option<CommonObjectKind> {
+    use CommonObjectKind::{
+        Bot, CommandGroup, CommonCommand, CommonForm, CommonPicture, CommonTemplate,
+        ExternalDataSource, Form, HttpService, IntegrationService, Interface, PaletteColor, Role,
+        Style, StyleItem, Subsystem, Template, WebService, WebSocketClient, WsReference,
+        XdtoPackage,
+    };
+    Some(match kind {
+        "Interface" => Interface,
+        "CommonPicture" => CommonPicture,
+        "CommonTemplate" => CommonTemplate,
+        "Template" => Template,
+        "Role" => Role,
+        "XDTOPackage" => XdtoPackage,
+        "Style" => Style,
+        "PaletteColor" => PaletteColor,
+        "StyleItem" => StyleItem,
+        "CommandGroup" => CommandGroup,
+        "CommonCommand" => CommonCommand,
+        "WSReference" => WsReference,
+        "Bot" => Bot,
+        "IntegrationService" => IntegrationService,
+        "HTTPService" => HttpService,
+        "WebSocketClient" => WebSocketClient,
+        "WebService" => WebService,
+        "ExternalDataSource" => ExternalDataSource,
+        "Subsystem" => Subsystem,
+        "Form" => Form,
+        "CommonForm" => CommonForm,
+        _ => return None,
+    })
+}
+
 /// Stored wrapper around an object's `Form` descriptor record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerFormWrapper {

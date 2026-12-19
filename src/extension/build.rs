@@ -583,8 +583,10 @@ fn collect_headers(
                     || (e.name == "Document" && prop.name == "RegisterRecords")
                     || (matches!(e.name.as_str(), "Template" | "CommonTemplate")
                         && prop.name == "TemplateType")
-                    || (e.name == "Catalog" && prop.name == "FoldersOnTop")
-                    || (e.name == "CommonModule" && prop.name == "Privileged")
+                    || ibcmd_format_schema::extension_properties::adopted_omitted_properties(
+                        &e.name,
+                    )
+                    .contains(&prop.name.as_str())
                     || (e.name == "Configuration" && fixed_root.contains(&prop.name.as_str()))
                 {
                     continue;
@@ -876,12 +878,10 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
                     ("DescriptionLength", "25"),
                     ("CodeAllowedLength", "Variable"),
                 ],
-                "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
                 // Both fields are mandatory in the WebService row even if the
                 // extension inherits them. Use the encoder pair documented in
                 // docs/evidence/service-web-service-8.3.27.md for missing slots.
                 "WebService" => &[("ReuseSessions", "DontUse"), ("SessionMaxAge", "20")],
-                "CommandGroup" => &[("Representation", "Auto")],
                 "CommonAttribute" => &[
                     ("FullTextSearch", "Use"),
                     ("DataSeparation", "DontUse"),
@@ -891,17 +891,11 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
                     ("SeparatedDataUse", "Independently"),
                     ("ConfigurationExtensionsSeparation", "DontUse"),
                 ],
-                "CommonCommand" | "Command" => &[
-                    ("Group", "0:00000000-0000-0000-0000-000000000000"),
-                    ("Representation", "Auto"),
-                    ("ParameterUseMode", "Single"),
-                    ("OnMainServerUnavalableBehavior", "Auto"),
-                    ("ModifiesData", "false"),
-                    ("IncludeHelpInContents", "false"),
-                ],
                 _ => &[],
             };
-            for &(name, value) in defaults {
+            let adopted_defaults =
+                ibcmd_format_schema::extension_properties::adopted_default_properties(&e.name);
+            for &(name, value) in defaults.iter().chain(adopted_defaults.iter()) {
                 if p.child(name).is_none() {
                     p.children.push(Element {
                         name: name.into(),

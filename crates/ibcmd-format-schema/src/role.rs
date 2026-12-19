@@ -12,6 +12,8 @@ pub const F_COMMENT: FieldId = FieldId("Role.Comment");
 const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         id: F_NAME,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderName,
@@ -30,6 +32,8 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SYNONYM,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderSynonym,
@@ -48,6 +52,8 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COMMENT,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderComment,

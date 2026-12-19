@@ -1621,7 +1621,7 @@ fn plan_with(
             subsystems::content_cache(&all_subsystems)?,
         );
     }
-    let subsystem_help = subsystems::help_entries(&all_subsystems);
+    let subsystem_help = subsystems::help_entries(&all_subsystems)?;
     let subsystem_explanations = subsystems::explanations(&all_subsystems);
     if !functional_options.is_empty() {
         let mut registered = BTreeMap::new();

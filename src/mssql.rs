@@ -60,7 +60,7 @@ use crate::metadata_model::descriptor_patch::{
     compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
 };
 use crate::module_blob::{
-    CommonModuleXmlProperties, InterfaceAssetSource, MetadataSource, MetadataSourceContext,
+    CommonModuleProperties, InterfaceAssetSource, MetadataSource, MetadataSourceContext,
     PredefinedPatch, SimpleMetadataXmlProperties, VersionReplacement,
     business_process_flowchart_base_free_blockers, command_interface_base_free_blockers,
     command_interface_xml_can_pack_without_base, common_module_metadata_base_free_blockers,
@@ -72,7 +72,7 @@ use crate::module_blob::{
     pack_form_body_blob_from_form_xml_with_source_and_assets, pack_help_blob_from_parts,
     pack_interface_asset_blob, pack_module_blob_container_bytes, pack_role_rights_blob_base_free,
     pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
-    pack_style_body_blob_from_xml, parse_common_module_xml_properties,
+    pack_style_body_blob_from_xml, parse_common_module_properties,
     parse_ext_picture_file_name_from_xml, parse_help_pages_from_xml,
     parse_simple_metadata_xml_properties, parse_template_type_from_xml,
     patch_predefined_data_blob_from_xml, patch_versions_blob_bytes,
@@ -467,7 +467,7 @@ pub struct StageCommonModuleMetadataReport {
     pub database: String,
     pub module_id: String,
     pub xml: PathBuf,
-    pub properties: CommonModuleXmlProperties,
+    pub properties: CommonModuleProperties,
     pub script: PathBuf,
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
@@ -484,7 +484,7 @@ pub struct StageCommonModuleObjectReport {
     pub module_body_id: String,
     pub xml: PathBuf,
     pub text: PathBuf,
-    pub properties: CommonModuleXmlProperties,
+    pub properties: CommonModuleProperties,
     pub script: PathBuf,
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
@@ -513,7 +513,7 @@ pub struct StagedCommonModuleObjectReport {
     pub module_body_id: String,
     pub xml: PathBuf,
     pub text: PathBuf,
-    pub properties: CommonModuleXmlProperties,
+    pub properties: CommonModuleProperties,
     pub metadata_plain_bytes: usize,
     pub metadata_blob: GeneratedBlobReport,
     pub text_bytes: usize,
@@ -667,7 +667,7 @@ struct PreparedCommonModuleObjectStage {
     has_module_body: bool,
     xml: PathBuf,
     text: PathBuf,
-    properties: CommonModuleXmlProperties,
+    properties: CommonModuleProperties,
     metadata_plain_bytes: usize,
     metadata_blob: Vec<u8>,
     metadata_blob_sha256: String,
@@ -2144,7 +2144,7 @@ fn source_bootstrap_readiness_report(
     for xml_path in common_module_xmls {
         let xml = fs::read(xml_path)
             .with_context(|| format!("failed to read common module XML {}", xml_path.display()))?;
-        let properties = parse_common_module_xml_properties(&xml)
+        let properties = parse_common_module_properties(&xml)
             .with_context(|| format!("failed to parse common module XML {}", xml_path.display()))?;
         let object_path = source_relative_path(source_root, xml_path);
         let object_start = rows.len();
@@ -8180,7 +8180,7 @@ fn prepare_common_module_object_stage_with_source(
     let xml = read_stage_source(source, &xml_path)
         .with_context(|| format!("failed to read XML {}", xml_path.display()))?;
     let axes = mssql_compile_axes_from_metadata_xml(&xml)?;
-    let properties = parse_common_module_xml_properties(&xml)?;
+    let properties = parse_common_module_properties(&xml)?;
     let module_id = properties.uuid.clone();
     let (text_path, has_module_body) = match text_path {
         Some(path) => (path, true),
@@ -11334,7 +11334,7 @@ mod tests {
     #[cfg(feature = "mssql-live-tests")]
     use crate::module_blob::parse_simple_metadata_xml_properties;
     use crate::module_blob::{
-        CommonModuleXmlProperties, MetadataSourceContext, ReturnValuesReuse,
+        CommonModuleProperties, MetadataSourceContext, ReturnValuesReuse,
         SimpleMetadataXmlProperties, hex_sha256, module_blob_text_sha256,
         pack_help_blob_from_parts, pack_moxel_spreadsheet_blob_from_xml_with_source,
         pack_raw_deflated_blob_from_bytes, pack_style_body_blob_from_xml,
@@ -11467,8 +11467,8 @@ mod tests {
         }
     }
 
-    fn test_common_module_properties(uuid: &str, name: &str) -> CommonModuleXmlProperties {
-        CommonModuleXmlProperties {
+    fn test_common_module_properties(uuid: &str, name: &str) -> CommonModuleProperties {
+        CommonModuleProperties {
             uuid: uuid.to_string(),
             name: name.to_string(),
             synonyms: Vec::new(),
@@ -18585,7 +18585,7 @@ mod tests {
             has_module_body: true,
             xml: PathBuf::from("CommonModules/TestModule.xml"),
             text: PathBuf::from("CommonModules/TestModule/Ext/Module.bsl"),
-            properties: CommonModuleXmlProperties {
+            properties: CommonModuleProperties {
                 uuid: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb".to_string(),
                 name: "TestModule".to_string(),
                 synonyms: Vec::new(),
@@ -18628,7 +18628,7 @@ mod tests {
                 has_module_body: true,
                 xml: PathBuf::from("CommonModules/TestModule.xml"),
                 text: PathBuf::from("CommonModules/TestModule/Ext/Module.bsl"),
-                properties: CommonModuleXmlProperties {
+                properties: CommonModuleProperties {
                     uuid: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb".to_string(),
                     name: "TestModule".to_string(),
                     synonyms: Vec::new(),
@@ -18655,7 +18655,7 @@ mod tests {
                 has_module_body: true,
                 xml: PathBuf::from("CommonModules/Batch.xml"),
                 text: PathBuf::from("CommonModules/Batch/Ext/Module.bsl"),
-                properties: CommonModuleXmlProperties {
+                properties: CommonModuleProperties {
                     uuid: "cccccccc-cccc-4ccc-cccc-cccccccccccc".to_string(),
                     name: "Batch".to_string(),
                     synonyms: Vec::new(),

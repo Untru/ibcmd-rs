@@ -14,8 +14,8 @@
 use anyhow::{Result, anyhow, bail};
 
 use super::{
-    FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, STD_PICTURE_CODES, SUBSYSTEM_CHILDREN,
-    TEMPLATE_TYPES, USE_PURPOSE_CLASS, USE_PURPOSES,
+    FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, SUBSYSTEM_CHILDREN, TEMPLATE_TYPES,
+    USE_PURPOSE_CLASS, USE_PURPOSES,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
@@ -174,53 +174,10 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
 }
 
 /// The nine-member `{4,present,<ref>,"",x,y,load transparent,0,""}` picture
-/// reference -> `<Picture>`: the inverse of `common::Picture::to_brace`.
+/// reference -> `<Picture>` through the shared picture codec.
 fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = list(node)?;
-    if atom(item(fields, 0)?)? != "4" {
-        bail!("not a picture: {}", short(node));
-    }
-    let present = number(item(fields, 1)?)?;
-    if present == 0 {
-        return Ok(el("Picture"));
-    }
-    let reference = match list(item(fields, 2)?)? {
-        [code] => {
-            let code = number(code)?;
-            // PictureSource::Code(0) and PictureSource::None share the {0} payload.
-            if present == 1 && code == 0 {
-                code.to_string()
-            } else {
-                let name = STD_PICTURE_CODES
-                    .iter()
-                    .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
-                    .ok_or_else(|| anyhow!("unknown picture code {code}"))?;
-                format!("StdPicture.{name}")
-            }
-        }
-        [zero, uuid] if atom(zero)? == "0" => {
-            let uuid = atom(uuid)?;
-            match ibcmd_1c_vocab::standard_picture_name(uuid) {
-                Some(name) => name.to_string(),
-                None => match names.name(uuid) {
-                    Some(name) => name.to_string(),
-                    // A common picture that no longer exists.
-                    None => format!("0:{uuid}"),
-                },
-            }
-        }
-        _ => bail!("unsupported picture {}", short(node)),
-    };
-    let mut element = el("Picture")
-        .child(leaf("xr:Ref", reference))
-        .child(leaf("xr:LoadTransparent", bool_text(item(fields, 6)?)?));
-    let (x, y) = (atom(item(fields, 4)?)?, atom(item(fields, 5)?)?);
-    if x != "-1" || y != "-1" {
-        element
-            .children
-            .push(el("xr:TransparentPixel").attr("x", x).attr("y", y));
-    }
-    Ok(element)
+    let picture = crate::metadata_model::projection::picture_from_brace(node, names)?;
+    Ok(crate::metadata_model::projection::picture_to_xml(&picture))
 }
 
 // ---------------------------------------------------------------------------
@@ -411,7 +368,7 @@ mod tests {
     #[test]
     fn subsystem_picture_distinguishes_absence_from_a_zero_reference() {
         use crate::metadata_model::brace::parse_row;
-        use crate::metadata_model::common::Picture;
+        use crate::metadata_model::projection;
 
         let context = context();
         let empty = element("<Picture/>");
@@ -425,7 +382,11 @@ mod tests {
             (Some(&empty), r#"{4,0,{0},"",-1,-1,1,0,""}"#),
             (Some(&zero), r#"{4,1,{0},"",-1,-1,0,0,""}"#),
         ] {
-            let stored = Picture::from_xml(xml, &context).unwrap().to_brace();
+            let stored = projection::picture_brace_for_context(
+                &projection::picture_from_xml(xml).unwrap(),
+                &context,
+            )
+            .unwrap();
             assert_eq!(stored, parse_row(raw.as_bytes()).unwrap());
             let decoded = picture(&stored, &NameIndex::default()).unwrap();
             assert_eq!(
@@ -437,13 +398,13 @@ mod tests {
 
     #[test]
     fn subsystem_picture_rejects_unknown_codes() {
-        for raw in [
-            r#"{4,1,{98765},"",-1,-1,0,0,""}"#,
-            r#"{4,2,{0},"",-1,-1,0,0,""}"#,
+        for (raw, expected) in [
+            (r#"{4,1,{98765},"",-1,-1,0,0,""}"#, "unknown picture code"),
+            (r#"{4,2,{0},"",-1,-1,0,0,""}"#, "present flag"),
         ] {
             let row = crate::metadata_model::brace::parse_row(raw.as_bytes()).unwrap();
             let err = picture(&row, &NameIndex::default()).unwrap_err();
-            assert!(err.to_string().contains("unknown picture code"));
+            assert!(err.to_string().contains(expected), "{raw}: {err}");
         }
     }
 
