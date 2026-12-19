@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PREDECESSOR;
 
-use super::properties::{Meaning, allows_uncontrolled, meaning};
+use super::properties::{Meaning, allows_uncontrolled, meaning, suppresses_empty_extended_state};
 use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
@@ -279,18 +279,15 @@ impl Projector<'_> {
                         // An empty controlled default form is written without
                         // an Extended state by the platform, even when its
                         // stored adoption header has state 3.
-                        let empty_controlled_default = matches!(
-                            (element.as_str(), name),
-                            ("Constant", "DefaultForm")
-                                | ("InformationRegister", "DefaultListForm")
-                        ) && self.lines
-                            [properties.1 + 1..properties.2]
-                            .iter()
-                            .any(|line| {
-                                indent_of(line) == indent + 2
-                                    && classify(line) == LineKind::SelfClosing
-                                    && tag_name(line) == name
-                            });
+                        let empty_controlled_default =
+                            suppresses_empty_extended_state(&element, name)
+                                && self.lines[properties.1 + 1..properties.2]
+                                    .iter()
+                                    .any(|line| {
+                                        indent_of(line) == indent + 2
+                                            && classify(line) == LineKind::SelfClosing
+                                            && tag_name(line) == name
+                                    });
                         if !empty_controlled_default {
                             states.push((name, "Extended"));
                         }
@@ -565,7 +562,7 @@ fn always_printed(element: &str) -> &'static [&'static str] {
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 21] = [
+const BLOCK_STATE_ORDER: [&str; 23] = [
     "Synonym",
     "Predefined",
     "Module",
@@ -575,9 +572,11 @@ const BLOCK_STATE_ORDER: [&str; 21] = [
     "ValueManagerModule",
     "ManagerModule",
     "DefaultObjectForm",
+    "DefaultFolderForm",
     "DefaultRecordForm",
     "DefaultListForm",
     "DefaultChoiceForm",
+    "DefaultFolderChoiceForm",
     "Form",
     "Template",
     "Picture",

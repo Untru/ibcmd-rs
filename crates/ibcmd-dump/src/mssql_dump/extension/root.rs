@@ -129,7 +129,6 @@ pub(crate) fn extension_root_xml(
     // What the header lists.
     let mut adopted_names = Vec::<&'static str>::new();
     let mut states = Vec::<(&'static str, &'static str)>::new();
-    let mut asset_members = 0usize;
     let mut unknown = Vec::new();
     for (guid, state) in &adopted.properties {
         let Some(meaning) = meaning("Configuration", guid) else {
@@ -150,19 +149,6 @@ pub(crate) fn extension_root_xml(
                 }
             }
             Meaning::Hidden(_) => {}
-            Meaning::Group("RootExtAssets") => {
-                // Each of the three is a changed block (state 3).
-                if *state != STATE_EXTENDED {
-                    return Err(ExtensionRootRejection::new(
-                        uuid,
-                        "extension_root_invalid_asset_group_state",
-                        format!(
-                            "RootExtAssets property {guid} has state {state}, expected {STATE_EXTENDED}"
-                        ),
-                    ));
-                }
-                asset_members += 1;
-            }
             Meaning::Group(_)
             | Meaning::Multi(_)
             | Meaning::PropertyWithState(_)
@@ -176,25 +162,8 @@ pub(crate) fn extension_root_xml(
         }
     }
     // Whatever the order of the header list, the platform writes the states of
-    // the root's modules and command interfaces in one order.
+    // the root's modules, command interfaces and root asset blocks in one order.
     sort_root_states(&mut states);
-    // The three ids of the asset group appear whole or not at all; whole, the
-    // platform prints their states after the module's, in this order.
-    match asset_members {
-        0 => {}
-        3 => states.extend([
-            ("HomePageWorkArea", "Extended"),
-            ("Logo", "Extended"),
-            ("Splash", "Extended"),
-        ]),
-        other => {
-            return Err(ExtensionRootRejection::new(
-                uuid,
-                "extension_root_incomplete_asset_group",
-                format!("incomplete RootExtAssets group ({other} of 3 members)"),
-            ));
-        }
-    }
 
     let controlled = |name: &str| adopted_names.contains(&name);
     let mut insert = String::new();
@@ -565,7 +534,7 @@ fn assemble_extension_root_xml(
 
 /// The order the platform writes the states of the root's blocks in, whatever
 /// the order of the header list (fixtures `external/extension_roots/modules`).
-const ROOT_STATE_ORDER: [&str; 7] = [
+const ROOT_STATE_ORDER: [&str; 10] = [
     "ManagedApplicationModule",
     "SessionModule",
     "ExternalConnectionModule",
@@ -573,6 +542,9 @@ const ROOT_STATE_ORDER: [&str; 7] = [
     "CommandInterface",
     "MainSectionCommandInterface",
     "ClientApplicationInterface",
+    "HomePageWorkArea",
+    "Logo",
+    "Splash",
 ];
 
 fn sort_root_states(states: &mut [(&'static str, &'static str)]) {
@@ -656,9 +628,12 @@ mod tests {
     #[test]
     fn the_states_of_the_root_blocks_come_out_in_the_platforms_order() {
         let mut states = vec![
+            ("Splash", "Extended"),
             ("ClientApplicationInterface", "Extended"),
+            ("Logo", "Extended"),
             ("CommandInterface", "Extended"),
             ("ExternalConnectionModule", "Extended"),
+            ("HomePageWorkArea", "Extended"),
             ("MainSectionCommandInterface", "Extended"),
             ("ManagedApplicationModule", "Extended"),
             ("OrdinaryApplicationModule", "Extended"),
@@ -675,6 +650,9 @@ mod tests {
                 "CommandInterface",
                 "MainSectionCommandInterface",
                 "ClientApplicationInterface",
+                "HomePageWorkArea",
+                "Logo",
+                "Splash",
             ]
         );
     }

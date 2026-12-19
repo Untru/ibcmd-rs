@@ -55,7 +55,9 @@ pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerReco
         // revision 34's (59 members) three trailing data-history slots
         // (`DataHistory`, `UpdateDataHistoryImmediatelyAfterWrite`,
         // `ExecuteAfterWriteDataHistoryVersionProcessing`), all zero (`DontUse`,
-        // `false`, `false`).
+        // `false`, `false`). Revision 33 (57 members) already stores
+        // `DataHistory` and lacks only the two trailing boolean flags.
+        ("33", 57) => ("34", ",0,0"),
         ("32", 56) => ("34", ",0,0,0"),
         _ => return None,
     };
@@ -206,6 +208,28 @@ impl LegacyMetadataRecordLayout {
     }
 
     pub const ENUM_KIND: &'static str = "Enum";
+    pub const DATA_PROCESSOR_KIND: &'static str = "DataProcessor";
+    pub const DATA_PROCESSOR_V16_REVISION: &'static str = "16";
+    pub const DATA_PROCESSOR_V16_MEMBERS: usize = 12;
+    pub const DATA_PROCESSOR_TARGET_REVISION: &'static str = "17";
+
+    /// Returns the owner UUID of a predefined-data storage row (`.1c` Catalog,
+    /// `.7` ChartOfCharacteristicTypes, `.9` ChartOfAccounts, `.2` / `.8`
+    /// ChartOfCalculationTypes).
+    pub fn predefined_row_owner(logical_name: &str) -> Option<&str> {
+        let (owner, suffix) = logical_name.rsplit_once('.')?;
+        matches!(suffix, "1c" | "7" | "9" | "2" | "8").then_some(owner)
+    }
+
+    /// Storage rows whose raw packed bytes must be retained for post-export
+    /// extension adjustments (forms `.0` and predefined-data bodies).
+    pub fn is_extension_cached_body_row(logical_name: &str) -> bool {
+        logical_name.ends_with(".0") || Self::predefined_row_owner(logical_name).is_some()
+    }
+
+    pub fn is_predefined_output_path(output: &str) -> bool {
+        output.replace('\\', "/").ends_with("/Ext/Predefined.xml")
+    }
     /// The resource collection class every information register root holds.
     pub const INFORMATION_REGISTER_RESOURCES: &'static str = "13134202-f60b-11d5-a3c7-0050bae0a776";
     /// An information register root: `{1,<owner>,6,<six collections>}`.
@@ -416,6 +440,13 @@ mod tests {
             (cct.target_revision, cct.appended_members),
             ("34", ",0,0,0")
         );
+        let cct33 = history_owner_upgrade("33", 57).unwrap();
+        assert_eq!(
+            (cct33.target_revision, cct33.appended_members),
+            ("34", ",0,0")
+        );
+        assert!(history_owner_upgrade("33", 56).is_none());
+        assert!(history_owner_upgrade("33", 58).is_none());
         assert!(history_owner_upgrade("32", 57).is_none());
         assert!(history_owner_upgrade("32", 55).is_none());
         let addressing = "e97c0570-251c-4566-b0f1-10686820f143";

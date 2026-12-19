@@ -167,6 +167,15 @@ const CONSTANT_PROPERTIES: &[&str] = &[
 /// <UseStandardCommands>,<ExtendedPresentation>,<Explanation>,<DefaultForm>,
 /// <flag>,<DataHistory>,<ValueKey ids>,<Update...>,<Execute...>}`
 fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
+    let raw_fields = list(payload)?;
+    if ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::constant_without_value_key(
+        atom(item(raw_fields, 0)?)?,
+        raw_fields.len(),
+    ) {
+        bail!(
+            "Constant record version 14 (12 fields) omits ConstantValueKey required by 8.3.27 (expected version 16, 17 fields)"
+        );
+    }
     let fields = record(payload, "16", "Constant")?;
     if fields.len() != 17 {
         bail!("a constant record has 17 values, not {}", fields.len());

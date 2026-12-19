@@ -50,6 +50,21 @@ pub fn allows_uncontrolled(meaning: Meaning) -> bool {
     )
 }
 
+/// Whether an adopted default-form property written empty (`<Prop/>`) omits
+/// `<xr:PropertyState>Extended</xr:PropertyState>` even when its stored
+/// adoption header has state 3.
+pub fn suppresses_empty_extended_state(element: &str, name: &str) -> bool {
+    matches!(
+        (element, name),
+        ("Constant" | "DataProcessor", "DefaultForm")
+            | ("InformationRegister", "DefaultListForm")
+            | (
+                "Catalog" | "ChartOfCharacteristicTypes",
+                "DefaultFolderForm" | "DefaultFolderChoiceForm"
+            )
+    )
+}
+
 struct PropertyRule {
     elements: &'static [&'static str],
     guid: &'static str,
@@ -69,7 +84,7 @@ const fn rule(
 }
 
 const ELEMENT_RULES: &[PropertyRule] = {
-    use Meaning::{Block, Group, Multi, Property, PropertyWithState};
+    use Meaning::{Block, Multi, Property, PropertyWithState};
     &[
         rule(
             &["Configuration"],
@@ -122,7 +137,12 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("HierarchyType"),
         ),
         rule(
-            &["Catalog", "ChartOfCharacteristicTypes"],
+            &[
+                "Catalog",
+                "ChartOfCharacteristicTypes",
+                "ChartOfAccounts",
+                "ChartOfCalculationTypes",
+            ],
             "f440939a-f130-413b-9c9a-2b18c4af69c6",
             Block("Predefined"),
         ),
@@ -150,6 +170,9 @@ const ELEMENT_RULES: &[PropertyRule] = {
                 "ExchangePlan",
                 "BusinessProcess",
                 "Task",
+                "ChartOfCharacteristicTypes",
+                "ChartOfAccounts",
+                "ChartOfCalculationTypes",
             ],
             "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
             Block("ObjectModule"),
@@ -185,6 +208,11 @@ const ELEMENT_RULES: &[PropertyRule] = {
             PropertyWithState("DefaultObjectForm"),
         ),
         rule(
+            &["Catalog", "ChartOfCharacteristicTypes"],
+            "b69601f4-4cf6-11d4-9415-008048da11f9",
+            PropertyWithState("DefaultFolderForm"),
+        ),
+        rule(
             &[
                 "Catalog",
                 "Document",
@@ -201,12 +229,17 @@ const ELEMENT_RULES: &[PropertyRule] = {
             PropertyWithState("DefaultChoiceForm"),
         ),
         rule(
+            &["Catalog", "ChartOfCharacteristicTypes"],
+            "2b191b80-4ada-11d6-a3c9-0050bae0a776",
+            PropertyWithState("DefaultFolderChoiceForm"),
+        ),
+        rule(
             &["InformationRegister"],
             "353c5ce0-0b3c-11d6-a3c7-0050bae0a776",
             PropertyWithState("DefaultRecordForm"),
         ),
         rule(
-            &["Constant"],
+            &["Constant", "DataProcessor"],
             CONSTANT_DEFAULT_FORM_PROPERTY,
             PropertyWithState("DefaultForm"),
         ),
@@ -251,7 +284,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("NumberType"),
         ),
         rule(
-            &["Document"],
+            &["Document", "Task", "BusinessProcess", "DocumentNumerator"],
             "490eb6bd-24c4-4943-82aa-d0c4b666861b",
             Property("NumberLength"),
         ),
@@ -515,19 +548,24 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("CompatibilityMode"),
         ),
         rule(
+            &["Table"],
+            "e17188af-805e-4eb5-8a77-b5b296a79007",
+            Property("ExpressionInDataSource"),
+        ),
+        rule(
             &["Configuration"],
             "d98a8e01-7219-41ce-9f23-dada0860b9bf",
-            Group("RootExtAssets"),
+            Block("Splash"),
         ),
         rule(
             &["Configuration"],
             "740eb5f6-e214-4e30-aefa-f15bab91c688",
-            Group("RootExtAssets"),
+            Block("HomePageWorkArea"),
         ),
         rule(
             &["Configuration"],
             "3035a9db-d6b2-450e-8b22-4430577f8dab",
-            Group("RootExtAssets"),
+            Block("Logo"),
         ),
         rule(
             &["Configuration"],
