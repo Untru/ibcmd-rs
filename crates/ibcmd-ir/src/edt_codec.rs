@@ -112,6 +112,10 @@ fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
     })
 }
 
+fn object_needs_extension_ns(object: &IrObject) -> bool {
+    object.adopted_db_extension().is_some() || object.children.iter().any(object_needs_extension_ns)
+}
+
 fn encode_edt_mdo_with_schema(
     object: &IrObject,
     schema: &ResolvedSchema,
@@ -132,11 +136,7 @@ fn encode_edt_mdo_with_schema(
 
     let mut out = String::with_capacity(1024);
     out.push_str(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{eol}"));
-    let needs_extension = object.adopted_db_extension().is_some()
-        || object
-            .children
-            .iter()
-            .any(|child| child.adopted_db_extension().is_some());
+    let needs_extension = object_needs_extension_ns(object);
     out.push_str(&format!("<{root_tag}"));
     if needs_core_ns || needs_extension {
         out.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"");
@@ -1309,17 +1309,28 @@ fn decode_edt_node(
     }
     // Restore EDT implicit defaults for omitted fields declared in the schema.
     for spec in schema.edt_fields_iter() {
-        if object.get(spec.id).is_some() {
-            continue;
-        }
         let Some(edt) = spec.edt else {
             continue;
         };
+        let control = if spec.id == F_TYPE {
+            "typeExtension"
+        } else {
+            edt.tag
+        };
+        let checked = extension.is_some_and(|controls| controls.child(control).is_some());
+        // EDT may carry a value inherited from the base. Only the controls
+        // declare checked fields. MdObjectExtension has no line-length control,
+        // so the explicit value itself distinguishes an override from omission.
         if adopted.is_some()
-            && object.inherited_db_field(spec)
-            && extension
-                .and_then(|controls| controls.child(edt.tag))
-                .is_none()
+            && !checked
+            && spec.id != F_LINE_NUMBER_LENGTH
+            && db_control_id(kind, spec).is_some()
+        {
+            object.fields.remove(&spec.id);
+            continue;
+        }
+        if object.get(spec.id).is_some()
+            || (adopted.is_some() && !checked && object.inherited_db_field(spec))
         {
             continue;
         }
@@ -1365,7 +1376,7 @@ fn decode_edt_node(
                 }
             }
             ValueKind::StandardAttributes => {
-                if !attrs.is_empty() {
+                if checked || !attrs.is_empty() {
                     object.set(
                         spec.id,
                         IrValue::StandardAttributes(std::mem::take(&mut attrs)),

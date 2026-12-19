@@ -1831,6 +1831,21 @@ fn fail_closed_on_invalid_wire_values_and_unknown_revisions() {
         .is_err()
     );
 
+    // Both passes must reject a duplicate collection rather than dropping
+    // the first set of children from the index and the final export.
+    let mut duplicate = row.clone();
+    let root = duplicate.as_list_mut().unwrap();
+    root.push(root[3].clone());
+    root[2] = Brace::num((root.len() - 3) as i64);
+    assert!(
+        ibcmd_ir::db_object_codec::decode_db_object_names(
+            &duplicate,
+            &ibcmd_ir::db_object_codec::CATALOG_WIRE_SPEC
+        )
+        .is_err()
+    );
+    assert!(decode_catalog_row(&duplicate, ProfileId::V8_3_27, &resolver).is_err());
+
     // Corrupt a boolean wire slot (Hierarchical at slot 37) to an invalid value `9`.
     let mut bad_bool_root = row.as_list().expect("root").to_vec();
     let mut bad_owner = bad_bool_root[1].as_list().expect("owner").to_vec();
@@ -1997,4 +2012,55 @@ fn unresolved_owned_descriptors_cannot_be_used_as_short_names() {
         err.contains("no name for Form") || err.contains("no name for Template"),
         "{err}"
     );
+}
+
+#[test]
+fn unset_owned_command_group_round_trips_as_empty() {
+    let resolver = demo_resolver();
+    let profile = ProfileId::V8_3_27;
+    let mut object = decode_metadata_xml_with_resolver(
+        make_catalog_xml("2.20").as_bytes(),
+        ObjectKind::Catalog,
+        profile,
+        true,
+        &resolver,
+    )
+    .unwrap();
+    let command = object
+        .children
+        .iter_mut()
+        .find(|item| item.kind == ObjectKind::CatalogCommand)
+        .unwrap();
+    command.set(F_GROUP, IrValue::Ref(String::new()));
+    let row = encode_catalog_row(&object, profile, DbWriteCompat::Modern8_3_27, &resolver).unwrap();
+    let restored = decode_catalog_row(&row, profile, &resolver).unwrap();
+    let command = restored
+        .children
+        .iter()
+        .find(|item| item.kind == ObjectKind::CatalogCommand)
+        .unwrap();
+    assert_eq!(command.get(F_GROUP).and_then(IrValue::as_str), Some(""));
+}
+
+#[test]
+fn invalid_line_length_fails_even_when_legacy_omits_the_slot() {
+    let resolver = demo_resolver();
+    let profile = ProfileId::V8_3_27;
+    let mut object = decode_metadata_xml_with_resolver(
+        make_catalog_xml("2.20").as_bytes(),
+        ObjectKind::Catalog,
+        profile,
+        true,
+        &resolver,
+    )
+    .unwrap();
+    let section = object
+        .children
+        .iter_mut()
+        .find(|item| item.kind == ObjectKind::CatalogTabularSection)
+        .unwrap();
+    section.set(F_LINE_NUMBER_LENGTH, IrValue::Int(4));
+    for compat in [DbWriteCompat::Legacy8_3_24, DbWriteCompat::Modern8_3_27] {
+        assert!(encode_catalog_row(&object, profile, compat, &resolver).is_err());
+    }
 }

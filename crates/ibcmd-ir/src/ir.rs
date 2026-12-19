@@ -603,9 +603,7 @@ pub(crate) fn header_from_fields(
         .unwrap_or_default()
         .to_owned();
     let mut header = crate::md_header::MdObjectHeader::native(uuid, name, synonym, comment);
-    if let Some(value) = slot_value(BraceSlot::HeaderBelonging).and_then(IrValue::as_str)
-        && value.eq_ignore_ascii_case("Adopted")
-    {
+    if object.is_adopted() {
         header.belonging = crate::md_header::ObjectBelonging::Adopted;
     }
     if let Some(value) = slot_value(BraceSlot::HeaderExtendedObject).and_then(IrValue::as_str)
@@ -703,9 +701,7 @@ impl IrObject {
 
     pub fn is_adopted(&self) -> bool {
         if let Some(value) = self.get(ibcmd_format_schema::md_object::F_OBJECT_BELONGING) {
-            return value
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("Adopted"));
+            return matches!(value.as_str(), Some("1" | "Adopted" | "adopted"));
         }
         self.header
             .as_ref()
