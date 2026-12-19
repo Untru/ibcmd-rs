@@ -43,11 +43,30 @@ pub fn read_chart_sidecar(bytes: &[u8]) -> Result<ChartSettings, FormError> {
     if d.bytes_env.bom {
         return Err(FormError::Envelope("chart sidecar: unexpected BOM".into()));
     }
-    if d.bytes_env.eol != EolStyle::Crlf {
-        return Err(FormError::Envelope(format!(
-            "chart sidecar: must be CRLF, found {:?}",
-            d.bytes_env.eol
-        )));
+    match d.bytes_env.eol {
+        EolStyle::Crlf => {
+            let mixed = bytes.iter().enumerate().any(|(i, &b)| {
+                (b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+                    || (b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+            });
+            if mixed {
+                return Err(FormError::Envelope(
+                    "chart sidecar: mixed line endings".into(),
+                ));
+            }
+        }
+        EolStyle::Lf => {
+            if bytes.contains(&b'\r') {
+                return Err(FormError::Envelope(
+                    "chart sidecar: mixed line endings".into(),
+                ));
+            }
+        }
+        EolStyle::None => {
+            return Err(FormError::Envelope(
+                "chart sidecar: must be CRLF or LF, found None".into(),
+            ));
+        }
     }
     match d.decl.as_deref() {
         Some(dd) if dd == FORM_DECL => {}

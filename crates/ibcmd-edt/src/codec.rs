@@ -1805,6 +1805,47 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
         };
         return Ok(normalized(a)? == normalized(b)?);
     }
+    let graphical_scheme_path =
+        (parts.len() == 3 && parts[0] == "BusinessProcesses" && parts[2] == "Flowchart.scheme")
+            || (parts.len() == 3 && parts[0] == "CommonTemplates" && parts[2] == "Template.scheme")
+            || (parts.len() == 5 && parts[2] == "Templates" && parts[4] == "Template.scheme");
+    if graphical_scheme_path
+        && body_root(a).is_ok_and(|root| {
+            root == (
+                "GraphicalSchema".into(),
+                "http://v8.1c.ru/8.3/xcf/scheme".into(),
+            )
+        })
+        && body_root(b).is_ok_and(|root| {
+            root == (
+                "GraphicalSchema".into(),
+                "http://v8.1c.ru/8.3/xcf/scheme".into(),
+            )
+        })
+    {
+        let normalize_edt_scheme = |bytes: &[u8]| -> Option<Vec<u8>> {
+            if bytes.starts_with(b"\xef\xbb\xbf") {
+                return None;
+            }
+            if !bytes.contains(&b'\r') {
+                return Some(bytes.to_vec());
+            }
+            for (i, &ch) in bytes.iter().enumerate() {
+                if ch == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                    return None;
+                }
+                if ch == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+                    return None;
+                }
+            }
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(text.replace("\r\n", "\n").into_bytes())
+        };
+        return Ok(matches!(
+            (normalize_edt_scheme(a), normalize_edt_scheme(b)),
+            (Some(left), Some(right)) if left == right
+        ));
+    }
     if relative == format!("Ext/{}", formats_xml::md_picture::RESOURCE) {
         return Ok(formats_xml::md_picture::same_resource(a, b));
     }

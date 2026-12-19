@@ -632,6 +632,7 @@ pub(crate) fn edt_ext_info_ref(
     // Якорь выбирается по xsi ⇒ чужие таблицы с тем же id-полем не задеваются.
     let font_before: Option<FieldId> = match xsi {
         "form:LabelFieldExtInfo" => Some(ff::F_EXT_USE_COPY),
+        "form:CheckBoxFieldExtInfo" => Some(ff::F_EXT_EDIT_FORMAT),
         _ => None,
     };
     let font_after: Option<FieldId> = match xsi {
