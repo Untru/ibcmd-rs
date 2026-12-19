@@ -55,7 +55,7 @@ impl StructuralGate for ApplyCheckGate<'_> {
 /// name a row the caller consumes without moving it (the `deleted` list, when
 /// the caller has read it and it asks for nothing) are dropped first: the
 /// check does not know that row and calls it `unknown`.
-pub(super) fn gate_verdict(mut verdict: Verdict, consumed: &HashSet<String>) -> GateVerdict {
+pub fn gate_verdict(mut verdict: Verdict, consumed: &HashSet<String>) -> GateVerdict {
     if !consumed.is_empty() {
         let before = verdict.reasons.len();
         verdict
