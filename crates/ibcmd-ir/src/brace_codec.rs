@@ -3,7 +3,7 @@
 //! Reads and writes revision slots directly from [`ResolvedSchema`] with no
 //! intermediate `2.21 -> 2.20` down-conversion.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_format_schema::{
     BraceSlot, DESIGN_TIME_REFERENCE_CLASS_ID, ObjectKind, ProfileId, ResolvedSchema,
     SlotAccounting, ValueKind, form as form_schema,
@@ -457,7 +457,9 @@ fn decode_field_value(
     label: &str,
 ) -> Result<IrValue> {
     match kind {
-        ValueKind::Bool => Ok(IrValue::Bool(crate::typed_value::decode_bool_wire(node)?)),
+        ValueKind::Bool => Ok(IrValue::Bool(
+            crate::typed_value::decode_bool_wire(node).with_context(|| label.to_owned())?,
+        )),
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
         ValueKind::UInt => Ok(IrValue::UInt(as_u64(node, label)?)),
         ValueKind::Str => Ok(IrValue::Str(to_lf(as_str(node, label)?))),
