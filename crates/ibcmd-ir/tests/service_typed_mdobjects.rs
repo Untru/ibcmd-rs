@@ -699,6 +699,19 @@ fn common_attribute_data_separation_and_content_round_trip() {
         decode_common_attribute_row,
     );
 
+    let xml = encode_metadata_xml_with_resolver(&obj, ProfileId::V8_3_27, &resolver).unwrap();
+    assert_eq!(
+        xml.lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<xr:ConditionalSeparation"))
+            .collect::<Vec<_>>(),
+        [
+            "<xr:ConditionalSeparation>Constant.TenantFlag</xr:ConditionalSeparation>",
+            "<xr:ConditionalSeparation/>",
+            "<xr:ConditionalSeparation/>",
+        ]
+    );
+
     // Separator identity reader tolerates unclassified Indexing (73) while verifying DataSeparation.
     let mut row = encode_common_attribute_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
     row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[3] = Brace::num(73);

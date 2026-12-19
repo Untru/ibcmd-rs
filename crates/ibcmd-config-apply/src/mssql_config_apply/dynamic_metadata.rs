@@ -887,17 +887,11 @@ mod tests {
     }
 
     fn header(id: &str) -> Brace {
-        crate::brace_list![
-            Brace::num(3),
-            crate::brace_list![Brace::num(1), Brace::num(0), Brace::atom(id)],
-            Brace::str("fixture"),
-            Brace::num(0),
-            Brace::str(""),
-            Brace::num(0),
-            Brace::num(0),
-            Brace::num(0),
-            Brace::num(0)
-        ]
+        let properties = crate::metadata_model::xml::parse_element_tree(
+            b"<Properties><Name>fixture</Name></Properties>",
+        )
+        .unwrap();
+        crate::metadata_model::md_base(id, &properties)
     }
     fn collection(class: &str, count: &str, ids: &[&str]) -> Brace {
         let mut items = vec![Brace::atom(class), Brace::atom(count)];

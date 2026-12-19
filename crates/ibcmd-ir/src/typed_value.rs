@@ -2135,14 +2135,12 @@ pub fn write_common_attribute_content_xml(
         out.push_str(&format!("{item_indent}<xr:Item>\r\n"));
         write_leaf(out, &field_indent, "xr:Metadata", &entry.metadata);
         write_leaf(out, &field_indent, "xr:Use", &entry.use_mode);
-        if !entry.conditional_separation.is_empty() {
-            write_leaf(
-                out,
-                &field_indent,
-                "xr:ConditionalSeparation",
-                &entry.conditional_separation,
-            );
-        }
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:ConditionalSeparation",
+            &entry.conditional_separation,
+        );
         out.push_str(&format!("{item_indent}</xr:Item>\r\n"));
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));

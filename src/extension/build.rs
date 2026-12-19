@@ -1701,7 +1701,8 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            error.contains("UnmappedProperty") && error.contains("no evidenced extension property"),
+            error.contains("Languages/Русский.xml")
+                && error.contains("unrecognized XML property <UnmappedProperty>"),
             "{error}"
         );
     }

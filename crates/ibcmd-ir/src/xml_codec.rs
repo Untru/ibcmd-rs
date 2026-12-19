@@ -323,14 +323,15 @@ fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
     })
 }
 
-// Normalize physical line endings in localized XML before character
-// references are appended. An explicit &#xD; followed by LF is data.
-// Other values (notably typed strings) have their own wire conventions.
+// CommonCommand expands logical newlines on write. Normalize its physical
+// XML line endings before appending character references: &#xD; is data.
+// Register caches and typed values preserve literal CRLF separately.
 fn push_xml_text(stack: &mut [XmlNode], text: &str) {
     if let Some((node, parents)) = stack.split_last_mut() {
-        if node.local == "content"
+        if text.contains('\r')
+            && node.local == "content"
             && parents.last().is_some_and(|parent| parent.local == "item")
-            && text.contains('\r')
+            && parents.iter().any(|parent| parent.local == "CommonCommand")
         {
             node.text.push_str(&normalize_lf(text));
         } else {
@@ -1136,7 +1137,8 @@ fn decode_xml_field(
                 normalize_lf(&node.text)
             }))
         }
-        other => IrValue::parse_text(other, Some(&node.text)),
+        other => IrValue::parse_text(other, Some(&node.text))
+            .map_err(|error| anyhow!("{owner_kind:?}.{}: {error:#}", node.local)),
     }
 }
 

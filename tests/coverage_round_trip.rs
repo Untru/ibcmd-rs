@@ -1773,11 +1773,10 @@ fn dimension_type_reduction_domain_round_trips() {
             let output = temp.0.join(format!("{mode}.cf"));
             let result = through_cf(&input, &output, false, build, None);
             if mode == "Unrecognized" {
+                let errors = result.unwrap_err();
                 assert!(
-                    result
-                        .unwrap_err()
-                        .values()
-                        .any(|v| v.contains("TypeReductionMode"))
+                    errors.values().any(|v| v.contains("TypeReductionMode")),
+                    "{build}: {errors:?}"
                 );
                 assert!(!output.exists());
             } else {
