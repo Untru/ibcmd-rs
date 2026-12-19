@@ -467,9 +467,11 @@ pub(crate) fn compile_descriptor_with_reference(
         name,
         path,
     };
-    let mut row = crate::metadata_model::compile_object(&object, context)?;
+    // Validate the original extension state before the general XML codec
+    // can mask a missing controlled-property identifier.
     let mut headers = BTreeMap::new();
     collect_headers(original, context, &implicit_bases, &mut headers)?;
+    let mut row = crate::metadata_model::compile_object(&object, context)?;
     if kind == "Configuration" {
         let module = original
             .child("InternalInfo")
