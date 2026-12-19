@@ -12,8 +12,8 @@ use ibcmd_restructure::brace::{Brace, NIL_UUID};
 use ibcmd_restructure::brace_list;
 
 use crate::ir::{
-    IrObject, IrValue, LocalizedText, PictureIr, RefResolver, check_profile_representability,
-    validate_profile_compatibility,
+    IrObject, IrValue, LocalizedText, RefResolver, check_profile_representability,
+    check_schema_representability, validate_profile_compatibility,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,7 +79,7 @@ fn decode_localized(node: &Brace, label: &str) -> Result<LocalizedText> {
         );
     }
     let mut out = Vec::with_capacity(count);
-    for pair in items[1..].chunks_exact(2) {
+    for pair in items[1..].as_chunks::<2>().0 {
         let lang = as_str(&pair[0], label)?.to_owned();
         let text = as_str(&pair[1], label)?.replace("\r\n", "\n");
         out.push((lang, text));
@@ -177,51 +177,112 @@ fn encode_design_time_ref_list(
     Ok(Brace::list(items))
 }
 
-fn decode_picture(node: &Brace, label: &str) -> Result<PictureIr> {
-    let items = as_list(node, label)?;
-    if items.len() != 9 || as_i64(&items[0], label)? != 4 {
-        bail!("{label}: expected 9-field picture record opening with 4");
-    }
-    let present = as_i64(&items[1], label)?;
-    if present == 0 {
-        return Ok(PictureIr::Empty);
-    }
-    let reference = as_str(&items[3], label)?;
-    let load_transparent = as_i64(&items[6], label)? != 0;
-    Ok(PictureIr::Ref {
-        reference: reference.to_owned(),
-        load_transparent,
-    })
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
-fn encode_picture(picture: &PictureIr) -> Brace {
-    match picture {
-        PictureIr::Empty => brace_list![
-            Brace::num(4),
-            Brace::num(0),
-            brace_list![Brace::num(0)],
-            Brace::str(""),
-            Brace::num(-1),
-            Brace::num(-1),
-            Brace::num(1),
-            Brace::num(0),
-            Brace::str(""),
-        ],
-        PictureIr::Ref {
-            reference,
-            load_transparent,
-        } => brace_list![
-            Brace::num(4),
-            Brace::num(1),
-            brace_list![Brace::num(0)],
-            Brace::str(reference),
-            Brace::num(-1),
-            Brace::num(-1),
-            Brace::flag(*load_transparent),
-            Brace::num(0),
-            Brace::str(""),
-        ],
+fn decode_command_group(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Result<IrValue> {
+    let items = as_list(node, label)?;
+    if items.len() != 2 || as_i64(&items[0], label)? != 1 {
+        bail!("{label}: command group must be a 1,uuid pair");
     }
+    let uuid = as_atom(&items[1], label)?.to_ascii_lowercase();
+    if !is_uuid(&uuid) {
+        bail!("{label}: bad command group uuid {uuid:?}");
+    }
+    let reference = ibcmd_format_schema::form_commands::COMMON_COMMAND_GROUPS
+        .iter()
+        .find_map(|(candidate, name)| (*candidate == uuid).then_some(*name))
+        .map(str::to_owned)
+        .or_else(|| resolver.name_of(&uuid).map(str::to_owned))
+        .unwrap_or_else(|| {
+            format!(
+                "{}{uuid}",
+                ibcmd_format_schema::common_command::EXPLICIT_UUID_REFERENCE_PREFIX
+            )
+        });
+    Ok(IrValue::Ref(reference))
+}
+
+fn encode_command_group(value: &IrValue, resolver: &dyn RefResolver, label: &str) -> Result<Brace> {
+    let IrValue::Ref(reference) = value else {
+        bail!("{label}: command group expects a reference");
+    };
+    let reference = reference.trim();
+    let uuid = if let Some((uuid, _)) = ibcmd_format_schema::form_commands::COMMON_COMMAND_GROUPS
+        .iter()
+        .find(|(_, name)| *name == reference)
+    {
+        (*uuid).to_owned()
+    } else if reference.starts_with("CommandGroup.") {
+        resolver
+            .uuid_of(reference)
+            .ok_or_else(|| anyhow!("{label}: unknown command group `{reference}`"))?
+            .to_ascii_lowercase()
+    } else if let Some(uuid) =
+        reference.strip_prefix(ibcmd_format_schema::common_command::EXPLICIT_UUID_REFERENCE_PREFIX)
+    {
+        uuid.to_ascii_lowercase()
+    } else {
+        bail!("{label}: unsupported command group `{reference}`");
+    };
+    if !is_uuid(&uuid) {
+        bail!("{label}: bad command group uuid {uuid:?}");
+    }
+    Ok(brace_list![Brace::num(1), Brace::uuid(&uuid)])
+}
+
+fn decode_shortcut(node: &Brace, label: &str) -> Result<IrValue> {
+    let items = as_list(node, label)?;
+    if items.len() != 3 || as_i64(&items[0], label)? != 0 {
+        bail!("{label}: shortcut must be a 0,key,modifiers tuple");
+    }
+    let key = as_i64(&items[1], label)?;
+    let mask = as_i64(&items[2], label)?;
+    if key == 0 {
+        return Ok(IrValue::Str(String::new()));
+    }
+    let key = u16::try_from(key).map_err(|_| anyhow!("{label}: unknown shortcut key {key}"))?;
+    let mask = u16::try_from(mask).unwrap_or(0);
+    let text = ibcmd_format_schema::form::format_shortcut_tuple(
+        key,
+        mask,
+        ibcmd_format_schema::form::ShortcutKeySet::Extended,
+    )
+    .ok_or_else(|| anyhow!("{label}: unknown shortcut key {key}"))?;
+    Ok(IrValue::Str(text))
+}
+
+fn encode_shortcut(value: &IrValue, label: &str) -> Result<Brace> {
+    let IrValue::Str(text) = value else {
+        bail!("{label}: shortcut expects text");
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(brace_list![Brace::num(0), Brace::num(0), Brace::num(0)]);
+    }
+    let raw = ibcmd_format_schema::form::format_shortcut_value(text)
+        .ok_or_else(|| anyhow!("{label}: unsupported shortcut `{text}`"))?;
+    ibcmd_restructure::brace::parse_row(raw.as_bytes())
+}
+
+fn decode_type_pattern(node: &Brace, label: &str) -> Result<IrValue> {
+    let items = as_list(node, label)?;
+    if items.first().and_then(Brace::as_str) != Some("Pattern") {
+        bail!("{label}: type description must start with Pattern");
+    }
+    Ok(IrValue::TypePattern(Brace::List(items.to_vec())))
+}
+
+fn encode_type_pattern(value: &IrValue, label: &str) -> Result<Brace> {
+    let IrValue::TypePattern(pattern) = value else {
+        bail!("{label}: type description expects a Pattern value");
+    };
+    Ok(pattern.clone())
 }
 
 fn decode_version_token(node: &Brace, label: &str) -> Result<String> {
@@ -296,7 +357,12 @@ fn decode_field_value(
         ValueKind::DesignTimeRefList { expected_kind } => Ok(IrValue::RefList(
             decode_design_time_ref_list(node, expected_kind, resolver, label)?,
         )),
-        ValueKind::Picture => Ok(IrValue::Picture(decode_picture(node, label)?)),
+        ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_brace(
+            node, resolver, label,
+        )?)),
+        ValueKind::CommandGroup => decode_command_group(node, resolver, label),
+        ValueKind::Shortcut => decode_shortcut(node, label),
+        ValueKind::TypeDescription => decode_type_pattern(node, label),
         ValueKind::Enum(map) => {
             let atom = as_atom(node, label)?;
             let entry = map
@@ -337,7 +403,12 @@ fn encode_field_value(
         (IrValue::RefList(refs), ValueKind::DesignTimeRefList { expected_kind }) => {
             encode_design_time_ref_list(refs, expected_kind, resolver, label)
         }
-        (IrValue::Picture(p), ValueKind::Picture) => Ok(encode_picture(p)),
+        (IrValue::Picture(p), ValueKind::Picture) => {
+            crate::picture_codec::encode_brace(p, resolver, label)
+        }
+        (value, ValueKind::CommandGroup) => encode_command_group(value, resolver, label),
+        (value, ValueKind::Shortcut) => encode_shortcut(value, label),
+        (value, ValueKind::TypeDescription) => encode_type_pattern(value, label),
         (IrValue::Enum(opt), ValueKind::Enum(map)) => {
             let entry = map
                 .from_xml(opt.as_deref())
@@ -353,39 +424,6 @@ fn encode_field_value(
 // Generic header decoder/encoder (`{3,{1,0,<uuid>},"Name",<syn>,"Comment",0,0,<nil>,0}`)
 // ---------------------------------------------------------------------------
 
-fn decode_header(node: &Brace, label: &str) -> Result<(String, String, LocalizedText, String)> {
-    let items = as_list(node, label)?;
-    let inner = if as_atom(item(items, 0, label)?, label)? == "0" {
-        // Configuration wraps the header in `{0,{3,...}}`.
-        as_list(item(items, 1, label)?, label)?
-    } else {
-        items
-    };
-    if as_atom(item(inner, 0, label)?, label)? != "3" {
-        bail!("{label}: metadata header does not open with 3");
-    }
-    let id_tuple = as_list(item(inner, 1, label)?, label)?;
-    let uuid = as_atom(item(id_tuple, 2, label)?, label)?.to_ascii_lowercase();
-    let name = as_str(item(inner, 2, label)?, label)?.to_owned();
-    let synonym = decode_localized(item(inner, 3, label)?, label)?;
-    let comment = as_str(item(inner, 4, label)?, label)?.to_owned();
-    Ok((uuid, name, synonym, comment))
-}
-
-fn encode_header(uuid: &str, name: &str, synonym: &[(String, String)], comment: &str) -> Brace {
-    brace_list![
-        Brace::num(3),
-        brace_list![Brace::num(1), Brace::num(0), Brace::uuid(uuid)],
-        Brace::str(name),
-        encode_localized(synonym),
-        Brace::str(comment),
-        Brace::num(0),
-        Brace::num(0),
-        Brace::nil_uuid(),
-        Brace::num(0),
-    ]
-}
-
 // ---------------------------------------------------------------------------
 // Generic Tuple Codec (drives Subsystem, Configuration, etc. directly from schema)
 // ---------------------------------------------------------------------------
@@ -394,7 +432,8 @@ fn encode_header(uuid: &str, name: &str, synonym: &[(String, String)], comment: 
 ///
 /// Every slot in `schema.revision.slots` is checked:
 /// - `RevisionTag` must equal `schema.revision.revision_tag`
-/// - `Header` populates `uuid`, `Name`, `Synonym`, `Comment`
+/// - `Header` populates `uuid`, `Name`, `Synonym`, `Comment`, `ObjectBelonging`,
+///   and `ExtendedConfigurationObject`
 /// - `Field(id)` decodes into `IrObject.fields`
 /// - `ConstDefault(expected)` is verified fail-closed
 pub fn decode_tuple(
@@ -402,52 +441,78 @@ pub fn decode_tuple(
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
+    decode_tuple_with_revision(tuple, schema, &schema.revision, resolver)
+}
+
+/// Decodes a properties tuple using an explicit historical or current
+/// [`ibcmd_format_schema::RevisionSpec`] against `schema.fields`.
+///
+/// Any field present in `schema.revision.slots` that is omitted from an older
+/// `revision.slots` is populated declaratively from `spec.xml.default_xml`,
+/// avoiding raw brace mutation when projecting older wire revisions to the
+/// canonical `IrObject`.
+pub fn decode_tuple_with_revision(
+    tuple: &Brace,
+    schema: &ResolvedSchema,
+    revision: &ibcmd_format_schema::RevisionSpec,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
     let items = as_list(tuple, schema.kind.xml_name())?;
-    if items.len() != schema.revision.arity {
+    if items.len() != revision.arity {
         bail!(
             "{:?}@{:?}: expected {} tuple fields for rev {}, got {}",
             schema.kind,
             schema.profile,
-            schema.revision.arity,
-            schema.revision.revision_tag,
+            revision.arity,
+            revision.revision_tag,
             items.len()
         );
     }
-    if as_atom(&items[0], "revision")? != schema.revision.revision_tag {
+    if as_atom(&items[0], "revision")? != revision.revision_tag {
         bail!(
             "{:?}@{:?}: expected revision {}, got {}",
             schema.kind,
             schema.profile,
-            schema.revision.revision_tag,
+            revision.revision_tag,
             as_atom(&items[0], "revision")?
         );
     }
 
     let mut object = IrObject::new(schema.kind, "");
-    for (index, accounting) in schema.revision.slots.iter().enumerate() {
+    for (index, accounting) in revision.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::RevisionTag
             | SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::FieldPairSecond(_) => {}
             SlotAccounting::Header => {
-                let (uuid, name, synonym, comment) =
-                    decode_header(&items[index], schema.kind.xml_name())?;
-                object.uuid = uuid;
+                let header = crate::md_header::MdObjectHeader::decode(&items[index])?;
+                object.uuid = header.uuid.clone();
                 for spec in &schema.fields {
                     match spec.brace {
                         BraceSlot::HeaderName => {
-                            object.set(spec.id, IrValue::Str(name.clone()));
+                            object.set(spec.id, IrValue::Str(header.name.clone()));
                         }
                         BraceSlot::HeaderSynonym => {
-                            object.set(spec.id, IrValue::Localized(synonym.clone()));
+                            object.set(spec.id, IrValue::Localized(header.synonym.clone()));
                         }
                         BraceSlot::HeaderComment => {
-                            object.set(spec.id, IrValue::Str(comment.clone()));
+                            object.set(spec.id, IrValue::Str(header.comment.clone()));
+                        }
+                        BraceSlot::HeaderBelonging
+                            if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
+                        {
+                            object.set(spec.id, IrValue::Str("Adopted".to_owned()));
+                        }
+                        BraceSlot::HeaderExtendedObject => {
+                            if let Some(base) = &header.extended_configuration_object {
+                                object.set(spec.id, IrValue::Uuid(base.clone()));
+                            }
                         }
                         _ => {}
                     }
                 }
+                object.header = Some(header);
             }
             SlotAccounting::ConstDefault(expected_raw) => {
                 let actual = items[index].format_inline();
@@ -482,16 +547,96 @@ pub fn decode_tuple(
             }
         }
     }
+
+    if revision.revision_tag != schema.revision.revision_tag
+        || revision.arity != schema.revision.arity
+    {
+        for accounting in schema.revision.slots {
+            let SlotAccounting::Field(field_id) = accounting else {
+                continue;
+            };
+            if object.get(*field_id).is_some() {
+                continue;
+            }
+            let spec = schema
+                .field(*field_id)
+                .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+            let default_xml = spec.xml.default_xml.ok_or_else(|| {
+                anyhow!(
+                    "{:?} rev {}: omitted field {} has no declarative default",
+                    schema.kind,
+                    revision.revision_tag,
+                    field_id.0
+                )
+            })?;
+            let value = default_ir_value(spec.value_kind, default_xml, field_id.0)?;
+            object.set(*field_id, value);
+        }
+    }
+
     Ok(object)
 }
 
-/// Encodes one metadata inner tuple directly from [`IrObject`] + [`ResolvedSchema`].
+fn default_ir_value(kind: ValueKind, default_xml: &str, label: &str) -> Result<IrValue> {
+    match kind {
+        ValueKind::Bool => match default_xml {
+            "true" => Ok(IrValue::Bool(true)),
+            "false" => Ok(IrValue::Bool(false)),
+            other => bail!("{label}: invalid boolean default `{other}`"),
+        },
+        ValueKind::Int => {
+            Ok(IrValue::Int(default_xml.parse::<i64>().map_err(|_| {
+                anyhow!("{label}: invalid integer default `{default_xml}`")
+            })?))
+        }
+        ValueKind::Str => Ok(IrValue::Str(default_xml.to_owned())),
+        ValueKind::Enum(map) => {
+            let entry = map
+                .from_xml(Some(default_xml))
+                .ok_or_else(|| anyhow!("{label}: invalid enum default `{default_xml}`"))?;
+            Ok(IrValue::Enum(entry.xml.map(str::to_owned)))
+        }
+        _ => bail!("{label}: unsupported default value kind {kind:?}"),
+    }
+}
+
+/// Encodes one metadata inner tuple for `schema.profile` using canonical V3.
 pub fn encode_tuple(
     object: &IrObject,
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    check_profile_representability(object, schema.profile)?;
+    encode_tuple_to(
+        object,
+        schema,
+        resolver,
+        ibcmd_format_schema::md_object::WriteTarget::V3,
+    )
+}
+
+/// Encodes one metadata inner tuple into the requested target revision.
+///
+/// Properties introduced after `target.schema` are dropped by projecting the
+/// schema onto the target revision. The header is emitted in `target.header`
+/// revision, with sections absent from that revision dropped.
+pub fn encode_tuple_to(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    target: ibcmd_format_schema::md_object::WriteTarget,
+) -> Result<Brace> {
+    let projected;
+    let schema = if schema
+        .fields
+        .iter()
+        .any(|field| field.since > target.schema)
+    {
+        projected = schema.for_target(target.schema);
+        &projected
+    } else {
+        schema
+    };
+    check_schema_representability(object, schema)?;
     validate_profile_compatibility(object, schema.profile)?;
 
     let mut tuple_items = Vec::with_capacity(schema.revision.arity);
@@ -522,7 +667,46 @@ pub fn encode_tuple(
                     .and_then(|f| object.get(f.id))
                     .and_then(IrValue::as_str)
                     .unwrap_or("");
-                tuple_items.push(encode_header(&object.uuid, name, syn, comment));
+                let mut header = object.header.clone().unwrap_or_else(|| {
+                    crate::md_header::MdObjectHeader::native(
+                        &object.uuid,
+                        name,
+                        syn.to_vec(),
+                        comment,
+                    )
+                });
+                header.uuid = object.uuid.clone();
+                header.name = name.to_owned();
+                header.synonym = syn.to_vec();
+                header.comment = comment.to_owned();
+                for spec in &schema.fields {
+                    match spec.brace {
+                        BraceSlot::HeaderBelonging => {
+                            if let Some(value) = object.get(spec.id).and_then(IrValue::as_str) {
+                                header.belonging = match value {
+                                    "0" | "Native" | "native" => {
+                                        crate::md_header::ObjectBelonging::Native
+                                    }
+                                    "1" | "Adopted" | "adopted" => {
+                                        crate::md_header::ObjectBelonging::Adopted
+                                    }
+                                    other => {
+                                        anyhow::bail!("unknown ObjectBelonging {other:?}")
+                                    }
+                                };
+                            }
+                        }
+                        BraceSlot::HeaderExtendedObject => {
+                            if let Some(value) = object.get(spec.id).and_then(IrValue::as_str)
+                                && !value.is_empty()
+                            {
+                                header.extended_configuration_object = Some(value.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                tuple_items.push(header.encode_to(target.header)?);
             }
             SlotAccounting::ConstDefault(raw) => {
                 tuple_items.push(parse_const_default(raw)?);
@@ -560,18 +744,216 @@ pub fn encode_tuple(
     Ok(Brace::List(tuple_items))
 }
 
+struct CommonCommandEnvelope<'a> {
+    details: &'a Brace,
+    identity_uuid: String,
+    revision: &'static ibcmd_format_schema::common_command::RecordRevision,
+}
+
+fn parse_common_command_envelope(row: &Brace) -> Result<CommonCommandEnvelope<'_>> {
+    use ibcmd_format_schema::common_command;
+    let root = as_list(row, "CommonCommand row")?;
+    if root.len() != 3 || as_i64(&root[0], "CommonCommand row")? != 1 {
+        bail!("CommonCommand row must be a 3-member list opening with 1");
+    }
+    let payload = as_list(&root[1], "CommonCommand payload")?;
+    if payload.len() != 2 || as_i64(&payload[0], "CommonCommand payload")? != 2 {
+        bail!("CommonCommand payload must be a 2-member list opening with 2");
+    }
+    let body = as_list(&payload[1], "CommonCommand body")?;
+    if body.len() != 3 {
+        bail!("CommonCommand body must have 3 members");
+    }
+    let wrapper_tag = as_atom(&body[0], "CommonCommand wrapper")?;
+    let identity = as_list(&body[1], "CommonCommand identity")?;
+    if identity.len() != 3 || as_i64(&identity[0], "CommonCommand identity")? != 2 {
+        bail!("CommonCommand identity must be a 2,uuid,class tuple");
+    }
+    let identity_uuid = as_atom(&identity[1], "CommonCommand identity uuid")?.to_ascii_lowercase();
+    if !is_uuid(&identity_uuid) {
+        bail!("CommonCommand identity uuid is malformed");
+    }
+    let details = as_list(&body[2], "CommonCommand details")?;
+    let details_tag = as_atom(
+        item(details, 0, "CommonCommand details revision")?,
+        "CommonCommand details revision",
+    )?;
+    let revision = common_command::record_revision(wrapper_tag, details_tag).ok_or_else(|| {
+        anyhow!(
+            "unsupported CommonCommand record revision wrapper {wrapper_tag}, details {details_tag}"
+        )
+    })?;
+    if details.len() != revision.details_members {
+        bail!(
+            "CommonCommand revision wrapper {wrapper_tag}, details {details_tag} expects {} members, got {}",
+            revision.details_members,
+            details.len()
+        );
+    }
+    Ok(CommonCommandEnvelope {
+        details: &body[2],
+        identity_uuid,
+        revision,
+    })
+}
+
+/// Decodes a complete historical or current `CommonCommand` descriptor row.
+///
+/// The wrapper flag (`0`/`1`) and details revision (`7`/`8`/`9`) are matched
+/// against the declarative `RECORD_REVISIONS` table and decoded directly via
+/// [`decode_tuple_with_revision`], projecting the inherited `BasicCommand` /
+/// `MdObject` fields into `IrObject`. Picture revision `3`/`4` and header
+/// revisions V0–V3 are handled by the shared field codecs.
+pub fn decode_common_command_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonCommand, profile);
+    let envelope = parse_common_command_envelope(row)?;
+    let object = decode_tuple_with_revision(
+        envelope.details,
+        schema,
+        &envelope.revision.details_spec,
+        resolver,
+    )?;
+    if !object.uuid.eq_ignore_ascii_case(&envelope.identity_uuid) {
+        bail!("CommonCommand header uuid and identity uuid disagree");
+    }
+    Ok(object)
+}
+
+/// Encodes an `IrObject` as the current canonical `CommonCommand` descriptor row.
+pub fn encode_common_command_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    use ibcmd_format_schema::common_command;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonCommand, profile);
+    let details = encode_tuple(object, schema, resolver)?;
+    Ok(brace_list![
+        Brace::num(1),
+        brace_list![
+            Brace::num(2),
+            brace_list![
+                Brace::atom(common_command::CURRENT_WRAPPER_TAG),
+                brace_list![
+                    Brace::num(2),
+                    Brace::uuid(&object.uuid),
+                    Brace::atom(common_command::COMMON_COMMAND_CLASS),
+                ],
+                details,
+            ],
+        ],
+        Brace::num(0),
+    ])
+}
+
+/// Decodes a standard `{1, <record tuple>, 0}` metadata descriptor row for
+/// `kind` (e.g. `Style`, `CommonModule`, `CommandGroup`).
+pub fn decode_standard_row(
+    kind: ObjectKind,
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let label = format!("{} row", kind.xml_name());
+    let root = as_list(row, &label)?;
+    if root.len() != 3 || as_i64(&root[0], &label)? != 1 {
+        bail!("{label} must be a 3-member list opening with 1");
+    }
+    if as_i64(&root[2], &label)? != 0 {
+        bail!("{label} must close with 0");
+    }
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
+    decode_tuple(&root[1], schema, resolver)
+}
+
+/// Encodes an `IrObject` into a standard `{1, <record tuple>, 0}` metadata
+/// descriptor row.
+pub fn encode_standard_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
+    let tuple = encode_tuple(object, schema, resolver)?;
+    Ok(brace_list![Brace::num(1), tuple, Brace::num(0)])
+}
+
+/// Decodes a complete `Style` descriptor row `{1, {3, <header>}, 0}`.
+pub fn decode_style_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::Style, row, profile, resolver)
+}
+
+/// Encodes an `IrObject` as a `Style` descriptor row `{1, {3, <header>}, 0}`.
+pub fn encode_style_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete `CommonModule` descriptor row `{1, <record 12>, 0}`.
+pub fn decode_common_module_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::CommonModule, row, profile, resolver)
+}
+
+/// Encodes an `IrObject` as the current canonical `CommonModule` descriptor
+/// row `{1, <record 12>, 0}`.
+pub fn encode_common_module_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete `CommandGroup` descriptor row `{1, <record 3>, 0}`.
+///
+/// The record revision stays `3`; the nested picture accepts the historical
+/// revision `3` and the current revision `4`, and the header accepts V0–V3.
+/// The schema tuple codec normalizes them into the canonical IR object.
+pub fn decode_command_group_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::CommandGroup, row, profile, resolver)
+}
+
+/// Encodes an `IrObject` as the current canonical `CommandGroup` descriptor
+/// row `{1, {3, <picture 4>, ...}, 0}`.
+pub fn encode_command_group_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
 /// Decodes a complete `Subsystem` Config row `{1, <v22 tuple>, 1, {<class>, K, <uuids>}}`.
 pub fn decode_subsystem_row(
     row: &Brace,
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve(ObjectKind::Subsystem, profile);
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Subsystem, profile);
     let root = as_list(row, "Subsystem row")?;
     if root.len() != 4 || as_i64(&root[0], "Subsystem row")? != 1 {
         bail!("Subsystem row must be 4-member list opening with 1");
     }
-    let mut object = decode_tuple(&root[1], &schema, resolver)?;
+    let mut object = decode_tuple(&root[1], schema, resolver)?;
     if as_i64(&root[2], "Subsystem collections")? != 1 {
         bail!("Subsystem row must declare 1 child collection");
     }
@@ -616,8 +998,8 @@ pub fn encode_subsystem_row(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    let schema = ResolvedSchema::resolve(ObjectKind::Subsystem, profile);
-    let tuple = encode_tuple(object, &schema, resolver)?;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Subsystem, profile);
+    let tuple = encode_tuple(object, schema, resolver)?;
     let Brace::List(tuple_items) = tuple else {
         unreachable!("encode_tuple always returns Brace::List");
     };
@@ -674,7 +1056,7 @@ pub fn patch_tuple_fields(
 ) -> Result<Brace> {
     check_profile_representability(object, profile)?;
     validate_profile_compatibility(object, profile)?;
-    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut items = as_list(base_tuple, schema.kind.xml_name())?.to_vec();
     if items.len() != schema.revision.arity {
         bail!(
@@ -692,6 +1074,15 @@ pub fn patch_tuple_fields(
         let label = format!("{:?}.{}", object.kind, spec.id.0);
         match (spec.brace, spec.value_kind) {
             (BraceSlot::Tuple(slot), _) => {
+                items[slot] = encode_field_value(value, spec.value_kind, resolver, &label)?;
+            }
+            (BraceSlot::RecordField, _) => {
+                let slot = schema
+                    .revision
+                    .slots
+                    .iter()
+                    .position(|s| *s == SlotAccounting::Field(spec.id))
+                    .ok_or_else(|| anyhow!("{label}: field has no slot in revision"))?;
                 items[slot] = encode_field_value(value, spec.value_kind, resolver, &label)?;
             }
             (BraceSlot::TuplePair(first, second), ValueKind::Enum(map)) => {
@@ -728,7 +1119,15 @@ pub fn patch_tuple_fields(
         for rule in &schema.compatibility_rules {
             let ibcmd_format_schema::CompatibilityRule::ForbidFieldValue { field, .. } = rule;
             if let Some(spec) = schema.field(*field)
-                && let BraceSlot::Tuple(slot) = spec.brace
+                && let Some(slot) = match spec.brace {
+                    BraceSlot::Tuple(slot) => Some(slot),
+                    BraceSlot::RecordField => schema
+                        .revision
+                        .slots
+                        .iter()
+                        .position(|s| *s == SlotAccounting::Field(spec.id)),
+                    _ => None,
+                }
             {
                 let label = format!("{:?}.{}", object.kind, spec.id.0);
                 let val =
@@ -750,7 +1149,9 @@ fn patch_header_field(
     let outer = header_node
         .as_list_mut()
         .ok_or_else(|| anyhow!("{label}: header slot is not a list"))?;
-    let is_wrapped = matches!(outer.first(), Some(Brace::Atom(a)) if a == "0");
+    let is_wrapped = outer.len() == 2
+        && matches!(outer.first(), Some(Brace::Atom(a)) if a == "0")
+        && outer.get(1).and_then(Brace::as_list).is_some();
     let inner = if is_wrapped {
         outer
             .get_mut(1)
@@ -759,7 +1160,11 @@ fn patch_header_field(
     } else {
         outer
     };
-    if !matches!(inner.first(), Some(Brace::Atom(a)) if a == "3") || inner.len() < 5 {
+    if !matches!(
+        inner.first(),
+        Some(Brace::Atom(a)) if matches!(a.as_str(), "0" | "1" | "2" | "3")
+    ) || inner.len() < 5
+    {
         bail!("{label}: malformed metadata header");
     }
     match (slot, value) {
@@ -782,7 +1187,7 @@ pub fn decode_form_root_trailer(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve(ObjectKind::Form, profile);
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Form, profile);
     let mut object = IrObject::new(ObjectKind::Form, "");
     if profile == ProfileId::V8_3_27 {
         if !raw_trailer.is_empty() {
@@ -832,7 +1237,7 @@ pub fn encode_form_root_trailer(
     if profile == ProfileId::V8_3_27 {
         return Ok(Vec::new());
     }
-    let schema = ResolvedSchema::resolve(ObjectKind::Form, profile);
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Form, profile);
     let mut raw = if base_raw_trailer.is_empty() {
         vec![Brace::num(0); form_schema::FORM_V59_TRAILER_LEN]
     } else {
@@ -859,7 +1264,7 @@ pub fn decode_form_item_tail(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve(kind, profile);
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
     let mut object = IrObject::new(kind, "");
     if profile == ProfileId::V8_3_27 {
         if !tail.is_empty() {
@@ -923,9 +1328,9 @@ pub fn encode_form_item_tail(
     if profile == ProfileId::V8_3_27 {
         return Ok(Vec::new());
     }
-    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut tail = if base_tail.is_empty() {
-        default_item_tail(object.kind, &schema)
+        default_item_tail(object.kind, schema)
     } else {
         if base_tail.len() != schema.revision.arity {
             bail!(

@@ -20,6 +20,9 @@ use super::{ExportContext, NameIndex, atom, decode_object, item, list, object_na
 /// Whether `object_names` reads rows of `kind` (probed once per kind: a kind
 /// without a reader answers "not yet").
 pub fn has_names(kind: &str) -> bool {
+    if crate::metadata_model::ir_codec::supports_names(kind) {
+        return true;
+    }
     static KNOWN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
     if let Some(answer) = known.lock().ok().and_then(|map| map.get(kind).copied()) {
@@ -54,6 +57,9 @@ pub fn has_owned_names(kind: &str) -> bool {
 
 /// Whether `decode_object` decodes rows of `kind`.
 pub fn has_decoder(kind: &str) -> bool {
+    if crate::metadata_model::ir_codec::supports_decoder(kind) {
+        return true;
+    }
     static KNOWN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
     if let Some(answer) = known.lock().ok().and_then(|map| map.get(kind).copied()) {

@@ -24,7 +24,7 @@ use crate::cli::{ModuleBlobPackArgs, VersionsBlobPatchArgs};
 // and the rest for the root's own code (their crate makes them `pub` for it).
 pub(crate) use ibcmd_metadata_blob::*;
 pub use ibcmd_metadata_blob::{
-    CommonModuleXmlProperties, LocalizedString, MetadataSourceContext, ModuleBlobPackReport,
+    CommonModuleProperties, LocalizedString, MetadataSourceContext, ModuleBlobPackReport,
     PackedCommonModuleMetadataBlob, PackedExtPictureBlob, PackedHelpBlob, PackedScheduleBlob,
     PackedSimpleMetadataBlob, PackedStyleBodyBlob, PredefinedPatch, ReturnValuesReuse,
     SimpleMetadataXmlProperties, SpreadsheetNumberFormatHint, VersionsBlobPatchReport,
@@ -39,7 +39,7 @@ pub use ibcmd_metadata_blob::{
     pack_help_blob_from_parts, pack_predefined_data_blob_from_xml, pack_role_rights_blob_from_xml,
     pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
     pack_style_body_blob_from_xml, pack_style_body_blob_from_xml_with_base,
-    parse_common_module_xml_properties, parse_ext_picture_file_name_from_xml, parse_form_body_blob,
+    parse_common_module_properties, parse_ext_picture_file_name_from_xml, parse_form_body_blob,
     parse_help_pages_from_xml, parse_simple_metadata_xml_properties, parse_template_type_from_xml,
     patch_metadata_header_blob, patch_predefined_data_blob_from_xml,
     predefined_data_base_free_blockers, raw_deflated_help_content_sha256,

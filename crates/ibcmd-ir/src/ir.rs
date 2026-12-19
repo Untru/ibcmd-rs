@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{
-    CompatibilityRule, FieldId, ObjectKind, ProfileId, ResolvedSchema, ValueKind,
+    BraceSlot, CompatibilityRule, FieldId, ObjectKind, ProfileId, ResolvedSchema, ValueKind,
 };
+use ibcmd_restructure::brace::Brace;
 
 /// Canonical localized string entries `(language, content)`.
 pub type LocalizedText = Vec<(String, String)>;
@@ -20,6 +21,7 @@ pub enum PictureIr {
     Ref {
         reference: String,
         load_transparent: bool,
+        pixel: Option<(i64, i64)>,
     },
 }
 
@@ -41,6 +43,8 @@ pub enum IrValue {
     Ref(String),
     RefList(Vec<String>),
     Picture(PictureIr),
+    /// Canonical `{"Pattern",...}` type description (e.g. `CommandParameterType`).
+    TypePattern(Brace),
     /// Canonical XML/EDT enum or version token (e.g. `"Automatic"`, `"Top"`, `"Version8_3_27"`).
     /// `None` represents the omitted platform default for tri-state/optional form enums.
     Enum(Option<String>),
@@ -90,6 +94,13 @@ impl IrValue {
         }
     }
 
+    pub fn as_type_pattern(&self) -> Option<&Brace> {
+        match self {
+            Self::TypePattern(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// Returns whether this value matches an explicit XML/EDT default string.
     pub fn matches_default(&self, default_text: Option<&str>) -> bool {
         match (self, default_text) {
@@ -102,6 +113,7 @@ impl IrValue {
             (Self::Localized(v), None) => v.is_empty(),
             (Self::RefList(v), None) => v.is_empty(),
             (Self::Picture(p), None) => p.is_empty(),
+            (Self::TypePattern(p), None) => crate::type_pattern::is_empty_pattern(p),
             _ => false,
         }
     }
@@ -150,9 +162,14 @@ impl IrValue {
                     })?;
                 Ok(Self::Enum(entry.xml.map(str::to_owned)))
             }
-            ValueKind::Localized | ValueKind::DesignTimeRefList { .. } | ValueKind::Picture => {
+            ValueKind::Localized
+            | ValueKind::DesignTimeRefList { .. }
+            | ValueKind::Picture
+            | ValueKind::TypeDescription => {
                 bail!("structured value kind {kind:?} cannot be parsed from plain text")
             }
+            ValueKind::Shortcut => Ok(Self::Str(text.unwrap_or("").trim().to_owned())),
+            ValueKind::CommandGroup => Ok(Self::Ref(text.unwrap_or("").trim().to_owned())),
         }
     }
 }
@@ -163,10 +180,55 @@ pub struct IrObject {
     pub kind: ObjectKind,
     pub uuid: String,
     pub fields: BTreeMap<FieldId, IrValue>,
+    /// Canonical metadata header state when the object was decoded from or is
+    /// destined for a metadata descriptor row. `None` for form controls and
+    /// synthetic objects built only for XML/EDT codecs.
+    pub header: Option<crate::md_header::MdObjectHeader>,
     /// Direct child object short names (e.g. nested `<Subsystem>` names in `<ChildObjects>`).
     pub child_names: Vec<String>,
     /// Direct child object UUIDs in document order (used by brace encode/decode).
     pub child_uuids: Vec<String>,
+}
+
+/// Builds the canonical md-header from an object whose XML/EDT fields have
+/// already been decoded (or from a synthetic object in tests).
+pub(crate) fn header_from_fields(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    uuid: &str,
+) -> crate::md_header::MdObjectHeader {
+    let slot_value = |slot: BraceSlot| {
+        schema
+            .fields
+            .iter()
+            .find(|field| field.brace == slot)
+            .and_then(|field| object.get(field.id))
+    };
+    let name = slot_value(BraceSlot::HeaderName)
+        .and_then(IrValue::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let synonym = slot_value(BraceSlot::HeaderSynonym)
+        .and_then(IrValue::as_localized)
+        .map(|pairs| pairs.to_vec())
+        .unwrap_or_default();
+    let comment = slot_value(BraceSlot::HeaderComment)
+        .and_then(IrValue::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut header = crate::md_header::MdObjectHeader::native(uuid, name, synonym, comment);
+    if let Some(value) = slot_value(BraceSlot::HeaderBelonging).and_then(IrValue::as_str)
+        && value.eq_ignore_ascii_case("Adopted")
+    {
+        header.belonging = crate::md_header::ObjectBelonging::Adopted;
+    }
+    if let Some(value) = slot_value(BraceSlot::HeaderExtendedObject).and_then(IrValue::as_str)
+        && !value.is_empty()
+        && !value.eq_ignore_ascii_case("00000000-0000-0000-0000-000000000000")
+    {
+        header.extended_configuration_object = Some(value.to_ascii_lowercase());
+    }
+    header
 }
 
 impl IrObject {
@@ -175,6 +237,7 @@ impl IrObject {
             kind,
             uuid: uuid.into().to_ascii_lowercase(),
             fields: BTreeMap::new(),
+            header: None,
             child_names: Vec::new(),
             child_uuids: Vec::new(),
         }
@@ -190,8 +253,10 @@ impl IrObject {
     }
 
     pub fn name(&self) -> &str {
-        self.get(FieldId("Name"))
+        self.get(FieldId("MdObject.name"))
+            .or_else(|| self.get(FieldId("Name")))
             .and_then(IrValue::as_str)
+            .or_else(|| self.header.as_ref().map(|header| header.name.as_str()))
             .unwrap_or("")
     }
 }
@@ -216,6 +281,21 @@ impl FormIr {
 pub trait RefResolver {
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
+
+    /// Generated type id for `CatalogRef.X`, `DefinedType.Y`, etc.
+    fn type_id_of(&self, _full_name: &str) -> Option<&str> {
+        None
+    }
+
+    /// Generated type name for a type id.
+    fn type_name_of(&self, _type_id: &str) -> Option<&str> {
+        None
+    }
+
+    /// Explicit QName override for a type id (e.g. `cfg:AnyRef`).
+    fn type_qname_of(&self, _type_id: &str) -> Option<&str> {
+        None
+    }
 }
 
 /// Simple in-memory [`RefResolver`] for tests and standalone conversions.
@@ -223,9 +303,24 @@ pub trait RefResolver {
 pub struct MapResolver {
     name_to_uuid: HashMap<String, String>,
     uuid_to_name: HashMap<String, String>,
+    type_name_to_id: HashMap<String, String>,
+    type_id_to_name: HashMap<String, String>,
 }
 
 impl MapResolver {
+    pub fn insert_type(&mut self, full_name: impl Into<String>, type_id: impl Into<String>) {
+        let full_name = full_name.into();
+        let type_id = type_id.into().to_ascii_lowercase();
+        if let Some(old_id) = self
+            .type_name_to_id
+            .insert(full_name.clone(), type_id.clone())
+            && old_id != type_id
+        {
+            self.type_id_to_name.remove(&old_id);
+        }
+        self.type_id_to_name.insert(type_id, full_name);
+    }
+
     pub fn insert(&mut self, full_name: impl Into<String>, uuid: impl Into<String>) {
         let full_name = full_name.into();
         let uuid = uuid.into().to_ascii_lowercase();
@@ -252,6 +347,16 @@ impl RefResolver for MapResolver {
             .get(&uuid.to_ascii_lowercase())
             .map(String::as_str)
     }
+
+    fn type_id_of(&self, full_name: &str) -> Option<&str> {
+        self.type_name_to_id.get(full_name).map(String::as_str)
+    }
+
+    fn type_name_of(&self, type_id: &str) -> Option<&str> {
+        self.type_id_to_name
+            .get(&type_id.to_ascii_lowercase())
+            .map(String::as_str)
+    }
 }
 
 /// Fail-closed check: verifies every non-default property stored in `object`
@@ -262,7 +367,7 @@ impl RefResolver for MapResolver {
 /// or `Configuration.Caption`) with an explicit non-default value and the
 /// caller targets `V8_3_27`, this returns an error before any bytes are emitted.
 pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
-    let target_schema = ResolvedSchema::resolve(object.kind, target_profile);
+    let target_schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
     for (&field_id, value) in &object.fields {
         if let Some(target_spec) = target_schema.field(field_id) {
             if let (ValueKind::Enum(map), IrValue::Enum(enum_val)) = (target_spec.value_kind, value)
@@ -284,7 +389,8 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
             || matches!(value, IrValue::Localized(v) if v.is_empty())
             || matches!(value, IrValue::Str(s) | IrValue::Ref(s) if s.is_empty())
             || matches!(value, IrValue::RefList(v) if v.is_empty())
-            || matches!(value, IrValue::Picture(p) if p.is_empty());
+            || matches!(value, IrValue::Picture(p) if p.is_empty())
+            || matches!(value, IrValue::TypePattern(p) if crate::type_pattern::is_empty_pattern(p));
         if !is_empty_default {
             bail!(
                 "{:?}.{}: value {:?} cannot be represented in target profile {:?} (loss_policy=error)",
@@ -298,10 +404,38 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
     Ok(())
 }
 
+/// Fail-closed check against an already-resolved target schema.
+///
+/// Fields absent from `target_schema` are intentionally dropped: a writer
+/// targeting an older schema revision omits newer properties instead of
+/// refusing the downgrade.
+pub fn check_schema_representability(
+    object: &IrObject,
+    target_schema: &ResolvedSchema,
+) -> Result<()> {
+    for (&field_id, value) in &object.fields {
+        let Some(target_spec) = target_schema.field(field_id) else {
+            continue;
+        };
+        if let (ValueKind::Enum(map), IrValue::Enum(enum_val)) = (target_spec.value_kind, value)
+            && map.from_xml(enum_val.as_deref()).is_none()
+        {
+            bail!(
+                "{:?}.{}: enum value {:?} cannot be represented in target schema {:?} (loss_policy=error)",
+                object.kind,
+                field_id.0,
+                enum_val,
+                target_schema.profile
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Validates profile-specific compatibility rules (e.g. `V8_5_4` forbidding
 /// `Configuration.CompatibilityMode = Version8_1`).
 pub fn validate_profile_compatibility(object: &IrObject, target_profile: ProfileId) -> Result<()> {
-    let schema = ResolvedSchema::resolve(object.kind, target_profile);
+    let schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
     for rule in &schema.compatibility_rules {
         match rule {
             CompatibilityRule::ForbidFieldValue {

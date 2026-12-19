@@ -66,16 +66,38 @@ pub(crate) fn header_layout(items: &[Brace]) -> bool {
 }
 
 pub(crate) fn header(node: &Brace) -> Result<Header> {
-    let items = list(node)?;
-    if !header_layout(items) {
-        bail!("not an md header: {}", short(node));
-    }
-    let identity = list(item(items, 1)?)?;
+    let raw = list(node)?;
+    let items = if raw.len() == 2 && raw[0].as_atom() == Some("0") && raw[1].as_list().is_some() {
+        list(&raw[1])?
+    } else {
+        raw
+    };
+    let decoded = if header_layout(items)
+        && items.first()
+            == Some(&Brace::num(
+                ibcmd_schema::metadata_record_upgrades::file_854::NEW_HEADER_REVISION,
+            )) {
+        // Measured 8.5.4 revision-4 header (`{4, ..., [0, 3]}`): strip the verified
+        // default suffix and project through the canonical V3 header codec.
+        let mut v3 =
+            items[..ibcmd_schema::metadata_record_upgrades::file_854::HEADER_MEMBERS].to_vec();
+        v3[0] = Brace::num(ibcmd_schema::metadata_record_upgrades::file_854::HEADER_REVISION);
+        ibcmd_ir::md_header::MdObjectHeader::decode(&Brace::List(v3))?
+    } else {
+        ibcmd_ir::md_header::MdObjectHeader::decode(node)?
+    };
+    // The legacy exporter preserves the stored synonym bytes verbatim: a
+    // multiline string may hold a stored CRLF (`\r\r\n` in the row), while the
+    // canonical IR header value is LF-normalized.
+    let synonym = items
+        .get(3)
+        .cloned()
+        .unwrap_or_else(|| crate::metadata_model::common::localized_brace(&decoded.synonym));
     Ok(Header {
-        uuid: atom(item(identity, 2)?)?.to_string(),
-        name: string(item(items, 2)?)?.to_string(),
-        synonym: item(items, 3)?.clone(),
-        comment: string(item(items, 4)?)?.to_string(),
+        uuid: decoded.uuid,
+        name: decoded.name,
+        synonym,
+        comment: decoded.comment,
     })
 }
 

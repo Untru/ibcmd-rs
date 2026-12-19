@@ -131,6 +131,40 @@ pub(super) fn metadata_text_row_from_text(
     }
 }
 
+fn common_module_record_code() -> Option<u32> {
+    ibcmd_format_schema::common_module::RECORD_REVISION_TAG
+        .parse::<u32>()
+        .ok()
+}
+
+fn common_module_header_index() -> Option<usize> {
+    ibcmd_format_schema::ResolvedSchema::resolve_cached(
+        ibcmd_format_schema::ObjectKind::CommonModule,
+        ibcmd_format_schema::ProfileId::V8_3_27,
+    )
+    .revision
+    .slots
+    .iter()
+    .position(|slot| matches!(slot, ibcmd_format_schema::SlotAccounting::Header))
+}
+
+fn command_group_record_code() -> Option<u32> {
+    ibcmd_format_schema::command_group::RECORD_REVISION_TAG
+        .parse::<u32>()
+        .ok()
+}
+
+fn command_group_header_index() -> Option<usize> {
+    ibcmd_format_schema::ResolvedSchema::resolve_cached(
+        ibcmd_format_schema::ObjectKind::CommandGroup,
+        ibcmd_format_schema::ProfileId::V8_3_27,
+    )
+    .revision
+    .slots
+    .iter()
+    .position(|slot| matches!(slot, ibcmd_format_schema::SlotAccounting::Header))
+}
+
 pub(super) fn metadata_text_row_audit_from_text(
     file_name: &str,
     text: String,
@@ -150,16 +184,23 @@ pub(super) fn metadata_text_row_audit_from_text(
         std::borrow::Cow::Owned(rewritten) => rewritten,
     };
     // Header blocks in an older platform's spelling read in the current one
-    // (see `upgrade_header_blocks` for the evidence).
+    // (decoded by the shared `MdObjectHeader` codec; older revisions stay stored).
     let text = super::upgrade::upgrade_record_by_shape(&text, file_name).unwrap_or(text);
     let object_code = parse_metadata_object_code(&text);
     let fields_missing = metadata_object_fields(&text).is_none();
     let header = parse_metadata_header_from_text(&text, file_name);
+    let common_module_code = common_module_record_code();
     let (kind, folder) = match object_code {
-        Some(12) if is_direct_code14_form_metadata_text(&text, file_name) => {
+        Some(code)
+            if Some(code) == common_module_code
+                && is_direct_code14_form_metadata_text(&text, file_name) =>
+        {
             (Some("Form".to_string()), None)
         }
-        Some(12) => (Some("CommonModule".to_string()), Some("CommonModules")),
+        Some(code) if Some(code) == common_module_code => (
+            Some(ibcmd_format_schema::common_module::KIND.to_string()),
+            Some(ibcmd_format_schema::common_module::SOURCE_FOLDER),
+        ),
         // A form descriptor (`{0,{13,<header>,0,1,…}}`) shares an integration
         // service's code and header slot but names nothing behind the
         // header; read as a service, an orphan one (its owner not read) wrote
@@ -543,7 +584,14 @@ pub(super) fn metadata_source_for_object_fields(
         2 if header_index == Some(1) && field_starts_with(fields.get(1), "{0,") => {
             Some(("SettingsStorage", "SettingsStorages"))
         }
-        3 if header_index == Some(6) => Some(("CommandGroup", "CommandGroups")),
+        code if header_index == command_group_header_index()
+            && Some(code) == command_group_record_code() =>
+        {
+            Some((
+                ibcmd_format_schema::command_group::KIND,
+                ibcmd_format_schema::command_group::SOURCE_FOLDER,
+            ))
+        }
         3 if header_index == Some(3) => Some(("StyleItem", "StyleItems")),
         // Code 3 with a lone header field is shared between `Style` and a
         // `CommonPicture` written in the older of the two layouts the platform
@@ -585,7 +633,14 @@ pub(super) fn metadata_source_for_object_fields(
         6 if header_index == Some(1) => Some(("Role", "Roles")),
         6 => Some(("Sequence", "Sequences")),
         9 => Some(("CommonCommand", "CommonCommands")),
-        12 if header_index == Some(1) => Some(("CommonModule", "CommonModules")),
+        code if header_index == common_module_header_index()
+            && Some(code) == common_module_record_code() =>
+        {
+            Some((
+                ibcmd_format_schema::common_module::KIND,
+                ibcmd_format_schema::common_module::SOURCE_FOLDER,
+            ))
+        }
         14 => Some(("FilterCriterion", "FilterCriteria")),
         DataProcessorRevision16Layout::OBJECT_CODE
             if DataProcessorRevision16Layout::recognizes(code, header_index, fields.len()) =>

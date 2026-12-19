@@ -293,6 +293,11 @@ pub const STANDARD_PICTURES: &[(&str, &str)] = &[
 static STANDARD_PICTURE_NAMES: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| STANDARD_PICTURES.iter().copied().collect());
 
+/// Prefix of a reference to a `CommonPicture` metadata object.
+pub const COMMON_PICTURE_PREFIX: &str = "CommonPicture.";
+/// Reference spelling for a picture value that names nothing (`0`).
+pub const EMPTY_PICTURE_REFERENCE: &str = "0";
+
 /// The `StdPicture.<Name>` the platform writes for a picture identifier.
 pub fn standard_picture_name(uuid: &str) -> Option<&'static str> {
     STANDARD_PICTURE_NAMES

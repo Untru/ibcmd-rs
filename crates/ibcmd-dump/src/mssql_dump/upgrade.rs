@@ -149,34 +149,6 @@ fn upgrade_document_journal(text: &str) -> Option<String> {
     retag_owner(text, "25", 17, "26")
 }
 
-/// A command group `{1,{3,{3,…8 members},…},…}` -> its picture `{4,…,""}`.
-///
-/// Evidence: one 8.3.27 corpus stores 13 of its 31 command groups with the
-/// older picture record; 8.3.27.2214 dumps them like the current ones (the
-/// header block is left to `upgrade_header_blocks`).
-fn upgrade_command_group(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if !LegacyMetadataRecordLayout::ordinary_root(member(text, root.first()?)) {
-        return None;
-    }
-    let (owner, _) = members(text, list_open(text, root.get(1)?)?)?;
-    if !LegacyMetadataRecordLayout::command_group_owner(member(text, owner.first()?), owner.len()) {
-        return None;
-    }
-    let (picture, picture_close) = members(text, list_open(text, &owner[1])?)?;
-    if !LegacyMetadataRecordLayout::command_picture(member(text, picture.first()?), picture.len()) {
-        return None;
-    }
-    let tag = trimmed(text, &picture[0]);
-    Some(format!(
-        "{}4{},\"\"{}",
-        &text[..tag.start],
-        &text[tag.end..picture_close],
-        &text[picture_close..]
-    ))
-}
-
 /// The owner record `{<from>,…}` of `members` members retagged `<to>`, all
 /// members kept.
 ///
@@ -235,21 +207,14 @@ pub(super) fn upgrade_subsystem_to_v22(text: &str) -> Option<String> {
 ///
 /// A code-3 record of one `{2,…}` header block is a common picture (the
 /// older of its two layouts, see `metadata_source_for_text`): it is upgraded
-/// whole, before the header rule would make it read as a Style's.
+/// whole, before its shape could make it read as a Style's.
 pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
     if is_code3_picture_with_two_header(text) {
-        let text = upgrade_header_blocks(text)?;
-        return upgrade_common_picture(&text);
+        return upgrade_common_picture(text);
     }
-    let grouped = upgrade_command_group(text);
-    let text = grouped.as_deref().unwrap_or(text);
-    let upgraded = upgrade_header_blocks(text).or(grouped.clone());
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_root_section_identities(text_now, uuid).or(upgraded);
+    let upgraded = upgrade_root_section_identities(text, uuid);
     let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_legacy_history_owner(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_common_command(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_old_attribute_wrappers(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
@@ -385,78 +350,6 @@ fn unquoted_list_offsets(text: &str, marker: &str) -> Vec<usize> {
     found
 }
 
-/// A common command `{1,{2,{0,<ids>,{7,{3,…8 members},…12 members}},…}}` ->
-/// `{1,{2,{1,<ids>,{8,{4,…,""},…}},…}}`: the outer flag `0` -> `1`, the
-/// record `7` -> `8` and its first member `{3,…}` -> `{4,…,""}`.
-///
-/// Evidence: one 8.3.27 corpus stores 436 common commands this way next to
-/// current ones; 8.3.27.2214 dumps both alike, the old ones with the
-/// defaults the current ones state (`_onecdec` exact compare, agp).
-fn upgrade_common_command(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if !LegacyMetadataRecordLayout::common_command_root(member(text, root.first()?), root.len()) {
-        return None;
-    }
-    let (wrapper, _) = members(text, list_open(text, &root[1])?)?;
-    if !LegacyMetadataRecordLayout::common_command_wrapper(
-        member(text, wrapper.first()?),
-        wrapper.len(),
-    ) {
-        return None;
-    }
-    let (command, _) = members(text, list_open(text, &wrapper[1])?)?;
-    if !LegacyMetadataRecordLayout::common_command_envelope(
-        member(text, command.first()?),
-        command.len(),
-    ) {
-        return None;
-    }
-    let (ids, _) = members(text, list_open(text, &command[1])?)?;
-    if !LegacyMetadataRecordLayout::common_command_identity(member(text, ids.first()?), ids.len()) {
-        return None;
-    }
-    let (record, record_close) = members(text, list_open(text, &command[2])?)?;
-    if !LegacyMetadataRecordLayout::common_command_record(
-        member(text, record.first()?),
-        record.len(),
-    ) {
-        return None;
-    }
-    let (first, first_close) = members(text, list_open(text, &record[1])?)?;
-    // A later variant (166 commands of the same corpus) already stores the
-    // flag `1` and `{4,…,""}`; only its record tag is old.
-    let old_first = match (member(text, &first[0]), first.len()) {
-        ("3", 8) => true,
-        ("4", 9) => false,
-        _ => return None,
-    };
-    let mut edits = vec![
-        (trimmed(text, &command[0]), "1"),
-        (
-            trimmed(text, &record[0]),
-            LegacyMetadataRecordLayout::COMMON_COMMAND_TARGET_REVISION,
-        ),
-    ];
-    if old_first {
-        edits.push((trimmed(text, &first[0]), "4"));
-        edits.push((first_close..first_close, ",\"\""));
-    }
-    edits.push((
-        record_close..record_close,
-        LegacyMetadataRecordLayout::COMMON_COMMAND_DEFAULT_BEHAVIOR,
-    ));
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut copied = 0;
-    for (range, replacement) in edits {
-        out.push_str(&text[copied..range.start]);
-        out.push_str(replacement);
-        copied = range.end;
-    }
-    out.push_str(&text[copied..]);
-    Some(out)
-}
-
 /// The two history processing flags were appended to these owner layouts.
 /// Native 8.3.27 XML of R6 publishes false for both absent flags; the old
 /// members occupy the same slots as the current readers, including DataHistory.
@@ -518,14 +411,20 @@ fn upgrade_form_record(text: &str) -> Option<String> {
     let form_open = list_open(text, wrapper.get(1)?)?;
     let (form, _) = members(text, form_open)?;
     if form.len() != 5
-        || member(text, &form[0]) != "12"
-        || !member(text, &form[1]).starts_with("{3,")
+        || member(text, &form[0]).trim().parse::<u32>().ok() != Some(12)
+        || !is_metadata_header_text(member(text, &form[1]))
         || list_open(text, &form[4]).is_none()
     {
         return None;
     }
     let tag = trimmed(text, &form[0]);
     Some(format!("{}13{}", &text[..tag.start], &text[tag.end..]))
+}
+
+fn is_metadata_header_text(text: &str) -> bool {
+    ibcmd_restructure::brace::parse_row(text.as_bytes())
+        .ok()
+        .is_some_and(|node| ibcmd_ir::md_header::MdObjectHeader::decode(&node).is_ok())
 }
 
 fn is_code3_picture_with_two_header(text: &str) -> bool {
@@ -607,59 +506,16 @@ fn upgrade_exchange_plan(text: &str) -> Option<String> {
     Some(out)
 }
 
-const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-
-/// Every metadata header block in the older spelling rewritten into the
-/// current one, or `None` when the text holds none.
-///
-/// Older spellings, after `<Name>,<Synonym>,<Comment>`:
-/// - `{1,{0,0,<uuid>},…,0,<k>,<k (uuid, state) pairs>}` and the same with
-///   `{1,0,<uuid>}`;
-/// - `{2,{1,0,<uuid>},…,0,<k>,<pairs>,<nil>}`;
-/// - `{0,{0,0,<uuid>},…}` (nothing after the comment).
-///
-/// Current: `{3,{1,0,<uuid>},<Name>,<Synonym>,<Comment>,0,0,<nil>,0}` -- the
-/// only spelling 8.3.27 writes (seven configurations it re-serialized hold
-/// no other).
-///
-/// Evidence: real configurations as stored and re-serialized by 8.3.27
-/// (their native XML loaded back and saved): the old shapes, 23 000 blocks
-/// in three of them, all came back in the current spelling with name,
-/// synonym and comment unchanged and no pairs (property states the XML does
-/// not carry -- the platform dumps nothing of them).
-pub(super) fn upgrade_header_blocks(text: &str) -> Option<String> {
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    let mut from = 0;
-    while let Some(found) = text[from..].find(",0,") {
-        // An identity `{0,0,` or `{1,0,`: the digit before the found `,0,`.
-        let at = from + found;
-        from = at + 1;
-        if at < 2 || !matches!(&text.as_bytes()[at - 2..at], b"{0" | b"{1") {
-            continue;
-        }
-        let at = at - 2;
-        if let Some(edit) = header_block_at(text, at)
-            && edits
-                .last()
-                .is_none_or(|(last, _)| last.end <= edit.0.start)
-        {
-            from = edit.0.end;
-            edits.push(edit);
-        }
-    }
-    if edits.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len() + edits.len() * 48);
-    let mut done = 0;
-    for (range, replacement) in edits {
-        out.push_str(&text[done..range.start]);
-        out.push_str(&replacement);
-        done = range.end;
-    }
-    out.push_str(&text[done..]);
-    Some(out)
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
+
+#[cfg(test)]
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// The configuration root record `uuid` with its sections' object identities
 /// `{0,0,<id>}` in the current spelling `{1,0,<id>}`, or `None`.
@@ -667,8 +523,7 @@ pub(super) fn upgrade_header_blocks(text: &str) -> Option<String> {
 /// A root saved by an older platform (compatibility 8.3.9, container
 /// version 216) spells them `{0,0,…}`; the platform's own dump of it names
 /// the same ids as `<xr:ObjectId>` (and every root 8.3.27 writes spells them
-/// `{1,0,…}`). Run after [`upgrade_header_blocks`], so the only `{0,0,<uuid>}`
-/// left in a root are these identities.
+/// `{1,0,…}`).
 pub(super) fn upgrade_root_section_identities(text: &str, uuid: &str) -> Option<String> {
     let body = text.trim_start_matches('\u{feff}').trim_start();
     let rest = body.strip_prefix("{2,")?.trim_start();
@@ -696,91 +551,6 @@ pub(super) fn upgrade_root_section_identities(text: &str, uuid: &str) -> Option<
     }
     out.push_str(&text[done..]);
     Some(out)
-}
-
-/// The header block whose identity member `{0,0,<uuid>}` opens at `at`: its
-/// range and its current spelling.
-fn header_block_at(text: &str, at: usize) -> Option<(Range<usize>, String)> {
-    let bytes = text.as_bytes();
-    // Back over `<tag>,` and whitespace to the block's own opening brace.
-    let mut index = at;
-    let skip_ws = |mut index: usize| {
-        while index > 0 && bytes[index - 1].is_ascii_whitespace() {
-            index -= 1;
-        }
-        index
-    };
-    index = skip_ws(index);
-    if index == 0 || bytes[index - 1] != b',' {
-        return None;
-    }
-    index = skip_ws(index - 1);
-    let tag_end = index;
-    while index > 0 && bytes[index - 1].is_ascii_digit() {
-        index -= 1;
-    }
-    let tag = &text[index..tag_end];
-    index = skip_ws(index);
-    if index == 0 || bytes[index - 1] != b'{' || !matches!(tag, "0" | "1" | "2") {
-        return None;
-    }
-    let open = index - 1;
-    let (fields, close) = members(text, open)?;
-    let identity_open = list_open(text, fields.get(1)?)?;
-    if identity_open != at {
-        return None;
-    }
-    let (identity, _) = members(text, identity_open)?;
-    let uuid = member(text, identity.get(2)?);
-    if identity.len() != 3 || member(text, &identity[1]) != "0" || !is_uuid(uuid) {
-        return None;
-    }
-    let old_identity = member(text, &identity[0]) == "0";
-    if matches!(tag, "0" | "2") && old_identity == (tag == "2") {
-        // `{0,{0,0,…}` and `{2,{1,0,…}` only.
-        return None;
-    }
-    let name = member(text, fields.get(2)?);
-    let synonym = member(text, fields.get(3)?);
-    let comment = member(text, fields.get(4)?);
-    if !is_quoted(name) || !synonym.starts_with('{') || !is_quoted(comment) {
-        return None;
-    }
-    // `{2,…}` closes its pairs with the nil uuid.
-    let trailing = usize::from(tag == "2");
-    let well_formed = match (tag, fields.len()) {
-        ("0", 5) => true,
-        ("1" | "2", len) if len >= 7 + trailing && member(text, &fields[5]) == "0" => {
-            let pairs = member(text, &fields[6]).parse::<usize>().ok()?;
-            len == pairs.checked_mul(2)?.checked_add(7 + trailing)?
-                && (trailing == 0 || member(text, &fields[len - 1]) == NIL_UUID)
-                && (0..pairs).all(|pair| {
-                    is_uuid(member(text, &fields[7 + 2 * pair]))
-                        && member(text, &fields[8 + 2 * pair])
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit())
-                })
-        }
-        _ => false,
-    };
-    well_formed.then(|| {
-        (
-            open..close + 1,
-            format!("{{3,{{1,0,{uuid}}},{name},{synonym},{comment},0,0,{NIL_UUID},0}}"),
-        )
-    })
-}
-
-fn is_uuid(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-fn is_quoted(value: &str) -> bool {
-    value.len() >= 2 && value.starts_with('"') && value.ends_with('"')
 }
 
 /// The byte ranges of the members of the brace list opening at `open`
@@ -900,15 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_old_command_group() {
-        let old = "{1,{3,{3,0,{0},\"\",-1,-1,1,0},4,3,{0},{0},{h}},0}";
-        assert_eq!(
-            upgrade_command_group(old).unwrap(),
-            "{1,{3,{4,0,{0},\"\",-1,-1,1,0,\"\"},4,3,{0},{0},{h}},0}"
-        );
-    }
-
-    #[test]
     fn upgrades_old_enums() {
         let tail = "a,b,c,d,{h},1,e,f,n,n,2,1,n,n,{0},{0},{0},{0}";
         assert_eq!(
@@ -919,15 +680,6 @@ mod tests {
             upgrade_metadata_record("Enum", &format!("{{1,{{18,{tail}}},x}}")).unwrap(),
             format!("{{1,{{20,{tail},{{0,{{0}}}},0}},x}}")
         );
-    }
-
-    #[test]
-    fn upgrades_old_common_command() {
-        let old7 = "{1,{2,{0,{2,a,b},{7,{3,0,{0},\"\",-1,-1,1,0},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0}}},0}";
-        let expected = "{1,{2,{1,{2,a,b},{9,{4,0,{0},\"\",-1,-1,1,0,\"\"},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0,0}}},0}";
-        assert_eq!(upgrade_common_command(old7).unwrap(), expected);
-        let old8 = "{1,{2,{1,{2,a,b},{8,{4,0,{0},\"\",-1,-1,1,0,\"\"},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0}}},0}";
-        assert_eq!(upgrade_common_command(old8).unwrap(), expected);
     }
 
     #[test]
@@ -965,61 +717,6 @@ mod tests {
     const P: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
 
     #[test]
-    fn an_older_header_block_reads_in_the_current_spelling() {
-        let old = format!(
-            "{{1,\r\n{{1,\r\n{{2,\r\n{{1,\r\n{{0,0,{U}}},\"Имя\",\r\n{{1,\"ru\",\"Имя, \"\"да\"\"\"}},\"\",0,0}},\r\n{{\"Pattern\"}}}}}},0}}"
-        );
-        let new = format!(
-            "{{1,\r\n{{1,\r\n{{2,\r\n{{3,{{1,0,{U}}},\"Имя\",{{1,\"ru\",\"Имя, \"\"да\"\"\"}},\"\",0,0,{NIL_UUID},0}},\r\n{{\"Pattern\"}}}}}},0}}"
-        );
-        assert_eq!(upgrade_header_blocks(&old).unwrap(), new);
-        // Property states are not carried: the platform prints nothing of them.
-        let with_states = format!("{{12,{{1,{{0,0,{U}}},\"М\",{{0}},\"к\",0,1,{P},3}},1,0}}");
-        assert_eq!(
-            upgrade_header_blocks(&with_states).unwrap(),
-            format!("{{12,{{3,{{1,0,{U}}},\"М\",{{0}},\"к\",0,0,{NIL_UUID},0}},1,0}}")
-        );
-        let two = format!("{{2,{{1,0,{U}}},\"Ф\",{{0}},\"\",0,1,{P},3,{NIL_UUID}}}");
-        assert_eq!(
-            upgrade_header_blocks(&two).unwrap(),
-            format!("{{3,{{1,0,{U}}},\"Ф\",{{0}},\"\",0,0,{NIL_UUID},0}}")
-        );
-        let one_new = format!("{{1,{{1,0,{U}}},\"Ф\",{{0}},\"\",0,0}}");
-        assert_eq!(
-            upgrade_header_blocks(&one_new).unwrap(),
-            format!("{{3,{{1,0,{U}}},\"Ф\",{{0}},\"\",0,0,{NIL_UUID},0}}")
-        );
-        let short = format!("{{0,{{0,0,{U}}},\"У\",{{1,\"ru\",\"У\"}},\"\"}}");
-        assert_eq!(
-            upgrade_header_blocks(&short).unwrap(),
-            format!("{{3,{{1,0,{U}}},\"У\",{{1,\"ru\",\"У\"}},\"\",0,0,{NIL_UUID},0}}")
-        );
-    }
-
-    #[test]
-    fn a_current_or_unrecognized_header_is_left_as_stored() {
-        let current = format!("{{3,{{1,0,{U}}},\"И\",{{0}},\"\",0,0,{NIL_UUID},0}}");
-        assert_eq!(upgrade_header_blocks(&current), None);
-        // Pair count disagreeing with the members, a state that is no number,
-        // an identity that is no header's.
-        for text in [
-            format!("{{1,{{0,0,{U}}},\"И\",{{0}},\"\",0,2,{P},3}}"),
-            format!("{{1,{{0,0,{U}}},\"И\",{{0}},\"\",0,1,{P},x}}"),
-            format!("{{1,{{0,0,{U}}},И,{{0}},\"\",0,0}}"),
-            format!("{{5,{{0,0,{U}}},\"И\",{{0}},\"\",0,0}}"),
-            // `{2,…}` without its closing nil, with the old identity.
-            format!("{{2,{{1,0,{U}}},\"И\",{{0}},\"\",0,0}}"),
-            format!("{{2,{{0,0,{U}}},\"И\",{{0}},\"\",0,0,{NIL_UUID}}}"),
-            format!("{{0,{{1,0,{U}}},\"И\",{{0}},\"\"}}"),
-            "{0,0,0}".to_string(),
-            // A multi-byte character right before `,0,` (a panic once).
-            "{€,0,0}".to_string(),
-        ] {
-            assert_eq!(upgrade_header_blocks(&text), None, "{text}");
-        }
-    }
-
-    #[test]
     fn a_3_common_picture_gains_its_two_flags() {
         let old = format!(
             "{{1,\r\n{{3,\r\n{{3,{{1,0,{U}}},\"К\",{{0}},\"\",0,0,{NIL_UUID},0}}\r\n}},0}}"
@@ -1041,7 +738,7 @@ mod tests {
             "{{1,\r\n{{0,\r\n{{12,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
         );
         let new = format!(
-            "{{1,\r\n{{0,\r\n{{13,\r\n{{3,{{1,0,{U}}},\"Ф\",{{0}},\"\",0,0,{NIL_UUID},0}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
+            "{{1,\r\n{{0,\r\n{{13,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
         );
         assert_eq!(upgrade_record_by_shape(&old, U).unwrap(), new);
         let common = old.replace("{1,\r\n{0,\r\n{12,", "{1,\r\n{4,\r\n{12,");
@@ -1050,9 +747,10 @@ mod tests {
                 .unwrap()
                 .starts_with("{1,\r\n{4,\r\n{13,")
         );
-        // Another wrapper, or a count that is no form's, keeps its tag.
+        // Another wrapper, or a count that is no form's, has no rule.
         let other = old.replace("{1,\r\n{0,\r\n{12,", "{1,\r\n{7,\r\n{12,");
-        assert!(upgrade_record_by_shape(&other, U).unwrap().contains("{12,"));
+        assert!(other.contains("{12,"));
+        assert_eq!(upgrade_record_by_shape(&other, U), None);
     }
 
     /// Evidence: 1C:Документооборот stores one form record one level deeper,

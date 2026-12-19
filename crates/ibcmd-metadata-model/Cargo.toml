@@ -20,6 +20,7 @@ ibcmd-core = { path = "../ibcmd-core" }
 ibcmd-form-native = { path = "../ibcmd-form-native" }
 # Declarative versioned format schemas and metadata-family registries.
 ibcmd-format-schema = { path = "../ibcmd-format-schema" }
+ibcmd-ir = { path = "../ibcmd-ir" }
 # The metadata XML element tree and the source context.
 ibcmd-metadata-blob = { path = "../ibcmd-metadata-blob" }
 # The stored rows' raw deflate (`audit`).

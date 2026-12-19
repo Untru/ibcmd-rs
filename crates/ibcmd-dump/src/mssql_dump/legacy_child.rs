@@ -5,7 +5,7 @@
 //! registers of one 8.3.27 corpus still store `{25, …}` of 21 members: the
 //! same slots without the trailing create-on-input and choice-history-on-input
 //! codes, which 8.3.27.2214 dumps as `Auto` (`0`) for each such child. The
-//! header block is left to `upgrade::upgrade_header_blocks`, which runs first.
+//! header block is left to the shared `MdObjectHeader` codec.
 //! Rewriting the old record once lets every parser keep its one layout.
 
 use super::split_1c_braced_fields;

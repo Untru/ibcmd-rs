@@ -738,9 +738,12 @@ fn compare(
         let Some(owner) = input.parent(properties).filter(|p| p.parent == Some(0)) else {
             continue;
         };
-        let is_uncontrolled_adopted_prop = (owner.is(MD, b"Catalog")
-            && node.is(MD, b"FoldersOnTop"))
-            || (owner.is(MD, b"CommonModule") && node.is(MD, b"Privileged"));
+        let is_uncontrolled_adopted_prop =
+            std::str::from_utf8(&owner.name).ok().is_some_and(|kind| {
+                ibcmd_format_schema::extension_properties::adopted_omitted_properties(kind)
+                    .iter()
+                    .any(|name| node.name.as_slice() == name.as_bytes())
+            });
         if !is_uncontrolled_adopted_prop || !node.children.is_empty() {
             continue;
         }

@@ -692,6 +692,27 @@ pub fn always_printed_states(element: &str) -> &'static [(&'static str, &'static
     }
 }
 
+/// Uncontrolled properties the platform omits from an adopted object's XML
+/// projection even when the source declared them.
+pub fn adopted_omitted_properties(element: &str) -> &'static [&'static str] {
+    match element {
+        "Catalog" => &["FoldersOnTop"],
+        "CommonModule" => crate::common_module::ADOPTED_OMITTED_PROPERTIES,
+        _ => &[],
+    }
+}
+
+/// Uncontrolled property defaults the adopted-object encoder still writes
+/// when the source XML omitted them.
+pub fn adopted_default_properties(element: &str) -> &'static [(&'static str, &'static str)] {
+    match element {
+        "CommonModule" => crate::common_module::ADOPTED_DEFAULT_PROPERTIES,
+        "Command" | "CommonCommand" => crate::common_command::ADOPTED_DEFAULT_PROPERTIES,
+        "CommandGroup" => crate::command_group::ADOPTED_DEFAULT_PROPERTIES,
+        _ => &[],
+    }
+}
+
 /// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
 pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     if name == "ExtendedConfigurationObject" {
@@ -774,6 +795,12 @@ mod tests {
             &[("CommandInterface", "Extended")]
         );
         assert!(always_printed_states("Catalog").is_empty());
+        assert_eq!(adopted_omitted_properties("Catalog"), &["FoldersOnTop"]);
+        assert_eq!(adopted_omitted_properties("CommonModule"), &["Privileged"]);
+        assert_eq!(
+            adopted_default_properties("CommonModule"),
+            &[("ReturnValuesReuse", "DontUse")]
+        );
     }
 
     #[test]

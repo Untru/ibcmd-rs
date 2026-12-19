@@ -1,5 +1,5 @@
-//! Common objects and services: CommonModule, CommonPicture, CommonTemplate,
-//! CommonCommand, CommandGroup, Role, XDTOPackage, StyleItem, Style,
+//! Common objects and services: CommonPicture, CommonTemplate,
+//! Role, XDTOPackage, StyleItem, Style,
 //! WebService, HTTPService, WSReference, IntegrationService, Bot, Subsystem,
 //! owned Form and Template, CommonForm.
 //!
@@ -24,10 +24,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::brace::{Brace, parse_row};
 use super::xml::{Element, MetadataXml};
 use super::{DescriptorContext, ObjectXml, native_text, not_yet, parse_bool};
-use ibcmd_form_native::{
-    format_native_color, format_native_control_border, format_native_font, format_native_shortcut,
-};
+use ibcmd_form_native::{format_native_color, format_native_control_border, format_native_font};
+use ibcmd_ir::ir::{MapResolver, PictureIr};
 use ibcmd_restructure::brace_list;
+
+fn picture_to_brace(picture: &PictureIr) -> Result<Brace> {
+    ibcmd_ir::picture_codec::encode_brace(picture, &MapResolver::default(), "picture")
+}
+
+fn picture_from_xml(element: Option<&Element>, context: &DescriptorContext) -> Result<PictureIr> {
+    let picture = super::projection::picture_from_xml(element)?;
+    super::projection::resolve_picture_for_storage(&picture, context)
+}
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let mut tree = compile_tree(object, context)?;
@@ -36,30 +44,36 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
 }
 
 fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    Ok(match object.kind {
-        "Interface" => super::interface::Interface::from_xml(object)?.to_brace(),
-        "CommonModule" => CommonModule::from_xml(object)?.to_brace(),
-        "CommonPicture" => CommonPicture::from_xml(object)?.to_brace(),
-        "CommonTemplate" => Template::from_xml(object)?.to_common_brace(),
-        "Template" => Template::from_xml(object)?.to_owned_brace(),
-        "Role" => Role::from_xml(object)?.to_brace(),
-        "XDTOPackage" => XdtoPackage::from_xml(object)?.to_brace(),
-        "Style" => Style::from_xml(object)?.to_brace(),
-        "PaletteColor" => PaletteColor::from_xml(object, context)?.to_brace(),
-        "StyleItem" => StyleItem::from_xml(object, context)?.to_brace(),
-        "CommandGroup" => CommandGroup::from_xml(object, context)?.to_brace(),
-        "CommonCommand" => CommonCommand::from_xml(object, context)?.to_brace(),
-        "WSReference" => WsReference::from_xml(object)?.to_brace(),
-        "Bot" => Bot::from_xml(object, context)?.to_brace(),
-        "IntegrationService" => IntegrationService::from_xml(object)?.to_brace(),
-        "HTTPService" => HttpService::from_xml(object)?.to_brace(),
-        "WebSocketClient" => super::websocket_client::WebSocketClient::from_xml(object)?.to_brace(),
-        "WebService" => WebService::from_xml(object, context)?.to_brace(),
-        "ExternalDataSource" => super::external_data_source::compile(object, context)?,
-        "Subsystem" => Subsystem::from_xml(object, context)?.to_brace(),
-        "Form" => Form::from_xml(object, context)?.to_brace(),
-        "CommonForm" => CommonForm::from_xml(object, context)?.to_brace(),
-        _ => return Err(not_yet(object)),
+    use ibcmd_format_schema::metadata_kind::CommonObjectKind as K;
+    use ibcmd_format_schema::metadata_kind::common_object_kind;
+
+    let Some(kind) = common_object_kind(object.kind) else {
+        return Err(not_yet(object));
+    };
+    Ok(match kind {
+        K::Interface => super::interface::Interface::from_xml(object)?.to_brace(),
+        K::CommonPicture => CommonPicture::from_xml(object)?.to_brace(),
+        K::CommonTemplate => Template::from_xml(object)?.to_common_brace(),
+        K::Template => Template::from_xml(object)?.to_owned_brace(),
+        K::Role => Role::from_xml(object)?.to_brace(),
+        K::XdtoPackage => XdtoPackage::from_xml(object)?.to_brace(),
+        K::Style => Style::from_xml(object)?.to_brace(),
+        K::PaletteColor => PaletteColor::from_xml(object, context)?.to_brace(),
+        K::StyleItem => StyleItem::from_xml(object, context)?.to_brace(),
+        K::CommandGroup => super::compile_command_group_from_object(object, context)?,
+        K::CommonCommand => super::compile_common_command_from_object(object, context)?,
+        K::WsReference => WsReference::from_xml(object)?.to_brace(),
+        K::Bot => Bot::from_xml(object, context)?.to_brace()?,
+        K::IntegrationService => IntegrationService::from_xml(object)?.to_brace(),
+        K::HttpService => HttpService::from_xml(object)?.to_brace(),
+        K::WebSocketClient => {
+            super::websocket_client::WebSocketClient::from_xml(object)?.to_brace()
+        }
+        K::WebService => WebService::from_xml(object, context)?.to_brace(),
+        K::ExternalDataSource => super::external_data_source::compile(object, context)?,
+        K::Subsystem => Subsystem::from_xml(object, context)?.to_brace()?,
+        K::Form => Form::from_xml(object, context)?.to_brace(),
+        K::CommonForm => CommonForm::from_xml(object, context)?.to_brace(),
     })
 }
 
@@ -146,17 +160,14 @@ impl Header {
     }
 
     pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(3),
-            brace_list![Brace::num(1), Brace::num(0), Brace::uuid(&self.uuid)],
-            Brace::str(self.name.clone()),
-            localized_brace(&self.synonym),
-            Brace::str(self.comment.clone()),
-            Brace::num(0),
-            Brace::num(0),
-            Brace::nil_uuid(),
-            Brace::num(0),
-        ]
+        ibcmd_ir::md_header::MdObjectHeader::native(
+            &self.uuid,
+            &self.name,
+            self.synonym.clone(),
+            &self.comment,
+        )
+        .encode()
+        .expect("native V3 md header always encodes")
     }
 }
 
@@ -452,206 +463,6 @@ fn configuration_uses_current_layout(root: &std::path::Path) -> bool {
         parts.first().copied().unwrap_or(0),
         parts.get(1).copied().unwrap_or(0),
     ) >= (8, 5)
-}
-
-// ---------------------------------------------------------------------------
-// Pictures
-// ---------------------------------------------------------------------------
-
-/// What a picture reference stores in member 2.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PictureSource {
-    /// No picture: `{0}`.
-    None,
-    /// A platform picture stored by code: `{-13}`.
-    Code(i64),
-    /// A common picture or a platform picture stored by uuid: `{0,<uuid>}`.
-    Uuid(String),
-}
-
-/// The nine-member `{4,...}` picture reference of commands, groups,
-/// subsystems and bots.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Picture {
-    pub source: PictureSource,
-    pub load_transparent: bool,
-    pub pixel: Option<(i64, i64)>,
-}
-
-impl Picture {
-    pub fn from_xml(element: Option<&Element>, context: &DescriptorContext) -> Result<Self> {
-        Self::from_xml_with_codes(element, context, STD_PICTURE_CODES)
-    }
-
-    fn from_xml_with_codes(
-        element: Option<&Element>,
-        context: &DescriptorContext,
-        codes: &[(&str, i64)],
-    ) -> Result<Self> {
-        let none = Picture {
-            source: PictureSource::None,
-            load_transparent: true,
-            pixel: None,
-        };
-        let Some(element) = element else {
-            return Ok(none);
-        };
-        if element.child("Abs").is_some() {
-            bail!("an inline <Picture><Abs> is not supported");
-        }
-        let reference = element.child_text("Ref").unwrap_or_default().trim();
-        if reference.is_empty() {
-            return Ok(none);
-        }
-        let load_transparent = match element.child_text("LoadTransparent") {
-            Some(value) => parse_bool(value.trim()).context("<LoadTransparent>")?,
-            None => false,
-        };
-        let pixel = match element.child("TransparentPixel") {
-            Some(pixel) => Some((
-                pixel.attr("x").unwrap_or("-1").trim().parse::<i64>()?,
-                pixel.attr("y").unwrap_or("-1").trim().parse::<i64>()?,
-            )),
-            None => None,
-        };
-        let source = picture_source(reference, context, codes)?;
-        Ok(Picture {
-            source,
-            load_transparent,
-            pixel,
-        })
-    }
-
-    pub fn to_brace(&self) -> Brace {
-        let (present, reference) = match &self.source {
-            PictureSource::None => (0, brace_list![Brace::num(0)]),
-            PictureSource::Code(code) => (1, brace_list![Brace::num(*code)]),
-            PictureSource::Uuid(uuid) => (1, brace_list![Brace::num(0), Brace::uuid(uuid)]),
-        };
-        let (x, y) = self.pixel.unwrap_or((-1, -1));
-        brace_list![
-            Brace::num(4),
-            Brace::num(present),
-            reference,
-            Brace::str(""),
-            Brace::num(x),
-            Brace::num(y),
-            Brace::flag(self.load_transparent),
-            Brace::num(0),
-            Brace::str(""),
-        ]
-    }
-}
-
-/// Platform pictures a reference stores by a negative code rather than a
-/// uuid.
-const STD_PICTURE_CODES: &[(&str, i64)] = &[
-    ("CheckAll", -10),
-    ("Clear", -200),
-    ("InputFieldCalculator", -6),
-    ("InputFieldCalendar", -5),
-    ("InputFieldChooseType", -14),
-    ("InputFieldClear", -2),
-    ("InputFieldOpen", -7),
-    ("InputFieldSelect", -1),
-    ("MoveDown", -4),
-    ("MoveLeft", -8),
-    ("MoveRight", -9),
-    ("MoveUp", -3),
-    ("Print", -13),
-    ("Select", -100),
-    ("UncheckAll", -11),
-    ("ZoomIn", -16),
-    ("ZoomOut", -15),
-];
-
-fn picture_source(
-    reference: &str,
-    context: &DescriptorContext,
-    codes: &[(&str, i64)],
-) -> Result<PictureSource> {
-    if let Some(name) = reference.strip_prefix("StdPicture.") {
-        if let Some(code) = codes
-            .iter()
-            .find_map(|(candidate, code)| (*candidate == name).then_some(*code))
-        {
-            return Ok(PictureSource::Code(code));
-        }
-        let uuid = ibcmd_1c_vocab::standard_picture_uuid(reference)
-            .ok_or_else(|| anyhow!("no uuid for {reference}"))?;
-        return Ok(PictureSource::Uuid(uuid.to_string()));
-    }
-    if reference.starts_with("CommonPicture.") {
-        return Ok(PictureSource::Uuid(resolve(context, reference)?));
-    }
-    // `0:<uuid>`: a common picture that no longer exists, spelled by uuid.
-    if let Some(uuid) = reference.strip_prefix("0:") {
-        return Ok(PictureSource::Uuid(uuid.to_ascii_lowercase()));
-    }
-    // `0`: a reference naming nothing, stored `{0}` behind the present flag.
-    if reference == "0" {
-        return Ok(PictureSource::Code(0));
-    }
-    bail!("unsupported picture reference {reference}")
-}
-
-// ---------------------------------------------------------------------------
-// CommonModule
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommonModule {
-    pub header: Header,
-    pub global: bool,
-    pub client_managed_application: bool,
-    pub server: bool,
-    pub external_connection: bool,
-    pub client_ordinary_application: bool,
-    pub server_call: bool,
-    pub privileged: bool,
-    /// `DontUse` 0, `DuringRequest` 1, `DuringSession` 2.
-    pub return_values_reuse: i64,
-}
-
-const RETURN_VALUES_REUSE: &[(&str, i64)] =
-    &[("DontUse", 0), ("DuringRequest", 1), ("DuringSession", 2)];
-
-impl CommonModule {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            header: Header::of(object)?,
-            global: flag(p, "Global")?,
-            client_managed_application: flag(p, "ClientManagedApplication")?,
-            server: flag(p, "Server")?,
-            external_connection: flag(p, "ExternalConnection")?,
-            client_ordinary_application: flag(p, "ClientOrdinaryApplication")?,
-            server_call: flag(p, "ServerCall")?,
-            privileged: flag(p, "Privileged")?,
-            return_values_reuse: enum_prop(p, "ReturnValuesReuse", RETURN_VALUES_REUSE)?,
-        })
-    }
-
-    /// `{1,{12,<header>,ordinary,server,external,privileged,global,managed,
-    /// reuse,server call},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(12),
-                self.header.to_brace(),
-                Brace::flag(self.client_ordinary_application),
-                Brace::flag(self.server),
-                Brace::flag(self.external_connection),
-                Brace::flag(self.privileged),
-                Brace::flag(self.global),
-                Brace::flag(self.client_managed_application),
-                Brace::num(self.return_values_reuse),
-                Brace::flag(self.server_call),
-            ],
-            Brace::num(0),
-        ]
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,63 +946,8 @@ pub fn up_convert_primitives_8_5_1(node: &mut Brace) {
 }
 
 // ---------------------------------------------------------------------------
-// Commands and command groups
+// Commands
 // ---------------------------------------------------------------------------
-
-/// `ButtonRepresentation`.
-#[doc(hidden)]
-pub const REPRESENTATIONS: &[(&str, i64)] = &[
-    ("Text", 0),
-    ("Picture", 1),
-    ("PictureAndText", 2),
-    ("Auto", 3),
-];
-
-const COMMAND_GROUP_CATEGORIES: &[(&str, i64)] = &[
-    ("NavigationPanel", 1),
-    ("FormNavigationPanel", 2),
-    ("ActionsPanel", 4),
-    ("FormCommandBar", 8),
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandGroup {
-    pub header: Header,
-    pub picture: Picture,
-    pub category: i64,
-    pub representation: i64,
-    pub tooltip: Localized,
-}
-
-impl CommandGroup {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            header: Header::of(object)?,
-            picture: Picture::from_xml(p.child("Picture"), context)?,
-            category: enum_prop(p, "Category", COMMAND_GROUP_CATEGORIES)?,
-            representation: enum_prop(p, "Representation", REPRESENTATIONS)?,
-            tooltip: localized_of(p, "ToolTip"),
-        })
-    }
-
-    /// `{1,{3,<picture>,category,representation,<tooltip>,{0},<header>},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(3),
-                self.picture.to_brace(),
-                Brace::num(self.category),
-                Brace::num(self.representation),
-                localized_brace(&self.tooltip),
-                brace_list![Brace::num(0)],
-                self.header.to_brace(),
-            ],
-            Brace::num(0),
-        ]
-    }
-}
 
 #[doc(hidden)]
 pub const PARAMETER_USE_MODES: &[(&str, i64)] = &[("Single", 0), ("Multiple", 1)];
@@ -1202,132 +958,6 @@ pub const PARAMETER_USE_MODES: &[(&str, i64)] = &[("Single", 0), ("Multiple", 1)
 #[doc(hidden)]
 pub const MAIN_SERVER_UNAVAILABLE_BEHAVIORS: &[(&str, i64)] =
     &[("Auto", 0), ("MakeDisable", 1), ("DontChangeBehavior", 2)];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommonCommand {
-    pub header: Header,
-    /// The command group's uuid (a platform group or a `CommandGroup`).
-    pub group: String,
-    pub representation: i64,
-    pub tooltip: Localized,
-    pub picture: Picture,
-    /// `{0,<key>,<modifiers>}`, `{0,0,0}` when none.
-    pub shortcut: Brace,
-    pub include_help_in_contents: bool,
-    /// `{"Pattern",...}`.
-    pub parameter_type: Brace,
-    pub parameter_use_mode: i64,
-    pub modifies_data: bool,
-    pub on_main_server_unavailable_behavior: i64,
-}
-
-impl CommonCommand {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        // Inline commands use the same picture vocabulary as the register
-        // descriptor codec. Root commands keep their existing wire profile.
-        let picture_codes = if object.kind == ibcmd_schema::metadata_kind::COMMAND_KIND {
-            ibcmd_1c_vocab::PICTURE_CODES
-        } else {
-            STD_PICTURE_CODES
-        };
-        let shortcut = match text(p, "Shortcut").trim() {
-            "" => brace_list![Brace::num(0), Brace::num(0), Brace::num(0)],
-            spelled => literal(
-                &format_native_shortcut(spelled)
-                    .ok_or_else(|| anyhow!("unsupported shortcut {spelled:?}"))?,
-            )?,
-        };
-        Ok(Self {
-            header: Header::of(object)?,
-            group: command_group_uuid(text(p, "Group"), context)?,
-            representation: enum_prop(p, "Representation", REPRESENTATIONS)?,
-            tooltip: localized_of(p, "ToolTip"),
-            picture: Picture::from_xml_with_codes(p.child("Picture"), context, picture_codes)?,
-            shortcut,
-            include_help_in_contents: flag(p, "IncludeHelpInContents")?,
-            parameter_type: type_pattern(p.child("CommandParameterType"), context)?,
-            parameter_use_mode: enum_prop(p, "ParameterUseMode", PARAMETER_USE_MODES)?,
-            modifies_data: flag(p, "ModifiesData")?,
-            on_main_server_unavailable_behavior: enum_prop(
-                p,
-                "OnMainServerUnavalableBehavior",
-                MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
-            )?,
-        })
-    }
-
-    /// `{1,{2,{1,{2,<uuid>,<class>},{9,<picture>,representation,<tooltip>,1,
-    /// <shortcut>,help,{1,<group>},<parameter type>,<header>,modifies data,
-    /// use mode,main server behaviour}}},0}`
-    pub fn to_brace(&self) -> Brace {
-        let details = brace_list![
-            Brace::num(9),
-            self.picture.to_brace(),
-            Brace::num(self.representation),
-            localized_brace(&self.tooltip),
-            Brace::num(1),
-            self.shortcut.clone(),
-            Brace::flag(self.include_help_in_contents),
-            brace_list![Brace::num(1), Brace::uuid(&self.group)],
-            self.parameter_type.clone(),
-            self.header.to_brace(),
-            Brace::flag(self.modifies_data),
-            Brace::num(self.parameter_use_mode),
-            Brace::num(self.on_main_server_unavailable_behavior),
-        ];
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(2),
-                brace_list![
-                    Brace::num(1),
-                    brace_list![
-                        Brace::num(2),
-                        Brace::uuid(&self.header.uuid),
-                        Brace::atom(ibcmd_schema::command_service_cache::COMMON_COMMAND_CLASS)
-                    ],
-                    details,
-                ],
-            ],
-            Brace::num(0),
-        ]
-    }
-}
-
-/// Native command group identities are reserved even in a closed configuration.
-pub fn is_native_command_group_identity(id: &str) -> bool {
-    ibcmd_1c_vocab::COMMON_COMMAND_GROUPS
-        .iter()
-        .any(|(uuid, _)| *uuid == id)
-}
-
-/// A `<Group>` reference: a platform group by name or `CommandGroup.<name>`.
-fn command_group_uuid(reference: &str, context: &DescriptorContext) -> Result<String> {
-    let reference = reference.trim();
-    if let Some((uuid, _)) = ibcmd_1c_vocab::COMMON_COMMAND_GROUPS
-        .iter()
-        .find(|(_, name)| *name == reference)
-    {
-        return Ok(uuid.to_string());
-    }
-    if reference.starts_with("CommandGroup.") {
-        return resolve(context, reference);
-    }
-    // `0:<uuid>`: a group spelled by its uuid.
-    if let Some(uuid) =
-        reference.strip_prefix(ibcmd_schema::command_service_cache::EXPLICIT_UUID_REFERENCE_PREFIX)
-    {
-        return Ok(uuid.to_ascii_lowercase());
-    }
-    bail!("unsupported command group {reference:?}")
-}
-
-/// A `<Type>`-like element (`<CommandParameterType>`) as `{"Pattern",...}`:
-/// the simple-objects track's type description encoder.
-fn type_pattern(element: Option<&Element>, context: &DescriptorContext) -> Result<Brace> {
-    super::types::type_pattern(element, context)
-}
 
 // ---------------------------------------------------------------------------
 // Services
@@ -1373,7 +1003,7 @@ impl WsReference {
 pub struct Bot {
     pub header: Header,
     pub predefined: bool,
-    pub picture: Picture,
+    pub picture: PictureIr,
 }
 
 impl Bot {
@@ -1382,22 +1012,22 @@ impl Bot {
         Ok(Self {
             header: Header::of(object)?,
             predefined: flag(p, "Predefined")?,
-            picture: Picture::from_xml(p.child("Picture"), context)?,
+            picture: picture_from_xml(p.child("Picture"), context)?,
         })
     }
 
     /// `{1,{1,<header>,predefined,<picture>},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
+    pub fn to_brace(&self) -> Result<Brace> {
+        Ok(brace_list![
             Brace::num(1),
             brace_list![
                 Brace::num(1),
                 self.header.to_brace(),
                 Brace::flag(self.predefined),
-                self.picture.to_brace(),
+                picture_to_brace(&self.picture)?,
             ],
             Brace::num(0),
-        ]
+        ])
     }
 }
 
@@ -1854,7 +1484,7 @@ pub struct Subsystem {
     pub include_in_command_interface: bool,
     pub use_one_command: bool,
     pub explanation: Localized,
-    pub picture: Picture,
+    pub picture: PictureIr,
     /// Content object uuids, in source order.
     pub content: Vec<String>,
     /// Nested subsystem uuids, in source order.
@@ -1882,7 +1512,7 @@ impl Subsystem {
             include_in_command_interface: flag(p, "IncludeInCommandInterface")?,
             use_one_command: flag(p, "UseOneCommand")?,
             explanation: localized_of(p, "Explanation"),
-            picture: Picture::from_xml(p.child("Picture"), context)?,
+            picture: picture_from_xml(p.child("Picture"), context)?,
             content,
             children,
         })
@@ -1890,7 +1520,7 @@ impl Subsystem {
 
     /// `{1,{22,<header>,help,{0,0},in interface,<picture>,<explanation>,
     /// {0,N,<content refs>},one command},1,{<children>,K,<uuids>}}`
-    pub fn to_brace(&self) -> Brace {
+    pub fn to_brace(&self) -> Result<Brace> {
         let mut content = vec![Brace::num(0), Brace::num(self.content.len() as i64)];
         content.extend(self.content.iter().map(|uuid| design_time_reference(uuid)));
         let mut children = vec![
@@ -1898,7 +1528,7 @@ impl Subsystem {
             Brace::num(self.children.len() as i64),
         ];
         children.extend(self.children.iter().map(|uuid| Brace::uuid(uuid)));
-        brace_list![
+        Ok(brace_list![
             Brace::num(1),
             brace_list![
                 Brace::num(22),
@@ -1906,14 +1536,14 @@ impl Subsystem {
                 Brace::flag(self.include_help_in_contents),
                 brace_list![Brace::num(0), Brace::num(0)],
                 Brace::flag(self.include_in_command_interface),
-                self.picture.to_brace(),
+                picture_to_brace(&self.picture)?,
                 localized_brace(&self.explanation),
                 Brace::List(content),
                 Brace::flag(self.use_one_command),
             ],
             Brace::num(1),
             Brace::List(children),
-        ]
+        ])
     }
 }
 
@@ -2142,7 +1772,6 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::metadata_model::brace::serialize_row;
     use crate::metadata_model::compile_descriptor;
     use crate::metadata_model::xml::parse_element_tree;
 
@@ -2172,35 +1801,6 @@ mod tests {
         let whole = form("");
         let cut = whole.find("\t<AutoCommandBar").unwrap();
         assert!(!form_needs_layout_8_5_1(&whole[..cut]));
-    }
-
-    #[test]
-    fn writes_a_common_module_as_bsp_stores_it() {
-        let module = CommonModule {
-            header: Header {
-                uuid: "ac847dc9-e222-45cf-af4a-6fa863c919a8".into(),
-                name: "GoogleПереводчик".into(),
-                synonym: vec![("ru".into(), "Google переводчик".into())],
-                comment: String::new(),
-            },
-            global: false,
-            client_managed_application: false,
-            server: true,
-            external_connection: true,
-            client_ordinary_application: true,
-            server_call: false,
-            privileged: false,
-            return_values_reuse: 0,
-        };
-        let expected = format!(
-            "\u{feff}{{1,\r\n{{12,\r\n{{3,\r\n{{1,0,ac847dc9-e222-45cf-af4a-6fa863c919a8}},\
-             \"GoogleПереводчик\",\r\n{{1,\"ru\",\"Google переводчик\"}},\"\",0,0,{NIL},0}},\
-             1,1,1,0,0,0,0,0}},0}}"
-        );
-        assert_eq!(
-            String::from_utf8(serialize_row(&module.to_brace())).unwrap(),
-            expected
-        );
     }
 
     #[test]

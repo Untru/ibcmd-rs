@@ -26,9 +26,7 @@ use crate::infobase::{
     import_config, prepare_output_dir, read_settings, resolve_connection, settings_string_at,
     settings_value,
 };
-use crate::module_blob::{
-    parse_common_module_xml_properties, parse_simple_metadata_xml_properties,
-};
+use crate::module_blob::{parse_common_module_properties, parse_simple_metadata_xml_properties};
 use crate::source::scan_sources_with_prefixes;
 
 #[derive(Debug, Serialize)]
@@ -826,7 +824,7 @@ fn selected_dump_file_names_for_path(
         let bytes = fs::read(source_root.join(relative))
             .with_context(|| format!("failed to read {}", source_root.join(relative).display()))?;
         if path.starts_with("CommonModules/") {
-            let properties = parse_common_module_xml_properties(&bytes)?;
+            let properties = parse_common_module_properties(&bytes)?;
             return Ok(vec![properties.uuid]);
         }
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
@@ -949,7 +947,7 @@ fn load_selected_source_owner(
         .replace('\\', "/")
         .starts_with("CommonModules/")
     {
-        let properties = parse_common_module_xml_properties(&bytes)?;
+        let properties = parse_common_module_properties(&bytes)?;
         Some(SelectedSourceOwner {
             kind: "CommonModule".to_string(),
             uuid: properties.uuid,

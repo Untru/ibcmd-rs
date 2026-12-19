@@ -2076,7 +2076,7 @@ mod tests {
         assert!(!source_files_equal(&active, &proposed).unwrap());
     }
 
-    fn common_module(value: &str) -> SourceInventory {
+    fn module_inventory(value: &str) -> SourceInventory {
         inventory(&[
             (
                 "Configuration.xml",
@@ -2484,8 +2484,8 @@ mod tests {
     #[test]
     fn classifies_existing_module_for_online_main_activation() {
         let plan = classify_source_change(
-            &common_module("old"),
-            &common_module("new"),
+            &module_inventory("old"),
+            &module_inventory("new"),
             "CommonModules/Work/Ext/Module.bsl",
             ActivationTarget::Main,
             ActivationMode::Online,
@@ -2571,8 +2571,8 @@ mod tests {
     #[test]
     fn unchanged_payload_is_a_successful_no_op() {
         let plan = classify_source_change(
-            &common_module("same"),
-            &common_module("same"),
+            &module_inventory("same"),
+            &module_inventory("same"),
             "CommonModules/Work/Ext/Module.bsl",
             ActivationTarget::Main,
             ActivationMode::Online,
@@ -2652,7 +2652,7 @@ mod tests {
 
     #[test]
     fn rejects_changes_outside_selected_module_closure() {
-        let active = common_module("old");
+        let active = module_inventory("old");
         let proposed = inventory(&[
             (
                 "Configuration.xml",
@@ -2856,7 +2856,7 @@ mod tests {
 
     #[test]
     fn activation_input_rejects_digest_only_proposed_source() {
-        let active = common_module("old");
+        let active = module_inventory("old");
         let digest: [u8; SHA256_BYTES] = Sha256::digest(b"new").into();
         let proposed = SourceInventory::from_files(vec![
             file(
@@ -2888,7 +2888,7 @@ mod tests {
             ]),
             Err(SourceChangeError::WindowsPathCollision { .. })
         ));
-        let active = common_module("old");
+        let active = module_inventory("old");
         let proposed = inventory(&[
             ("Configuration.xml", "root"),
             ("CommonModules/Work.xml", "metadata"),

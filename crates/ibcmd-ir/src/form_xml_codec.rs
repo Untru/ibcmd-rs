@@ -77,7 +77,7 @@ pub fn decode_form_xml_element(
     kind: ObjectKind,
     profile: ProfileId,
 ) -> Result<(IrObject, BTreeMap<FieldId, usize>)> {
-    let schema = ResolvedSchema::resolve(kind, profile);
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
     let mut object = IrObject::new(kind, "");
     let mut child_indices = BTreeMap::new();
     for spec in &schema.fields {
@@ -122,7 +122,7 @@ fn apply_ir_diff_to_xml(
     child_indices: &BTreeMap<FieldId, usize>,
     profile: ProfileId,
 ) -> Result<()> {
-    let schema = ResolvedSchema::resolve(after.kind, profile);
+    let schema = ResolvedSchema::resolve_cached(after.kind, profile);
 
     // Removals and modifications of fields present before migration.
     for (field_id, before_val) in &before.fields {
