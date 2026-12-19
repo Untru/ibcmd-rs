@@ -926,6 +926,7 @@ pub(crate) fn read_designer_tooltip_body(el: &Element) -> Result<TooltipBody, Fo
             "VerticalAlign",
             "Title",
             "ToolTip",
+            "OnMainServerUnavalableBehavior",
             "Events",
         ],
     )?;

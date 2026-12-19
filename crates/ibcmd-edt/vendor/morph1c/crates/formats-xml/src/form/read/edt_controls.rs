@@ -1286,6 +1286,7 @@ pub(crate) fn read_edt_extended_tooltip(el: &Element) -> Result<DecoratorRef, Fo
             "groupVerticalAlign",
             "textColor",
             "font",
+            "onMainServerUnavalableBehavior",
             "extInfo",
         ],
     )?;

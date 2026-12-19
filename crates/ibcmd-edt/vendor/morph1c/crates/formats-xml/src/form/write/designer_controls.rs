@@ -518,6 +518,11 @@ pub(crate) fn push_designer_tooltip_body(
             t.as_str().to_string(),
         ));
     }
+    emit_field_designer(
+        el,
+        tt_field(tables::F_TOOLTIP_SERVER_UNAVAILABLE),
+        &body.properties,
+    )?;
     if !body.events.is_empty() {
         let mut events = OutElement::branch("", "Events");
         for ev in &body.events {

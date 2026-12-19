@@ -89,6 +89,11 @@ pub(crate) fn push_tooltip_body(el: &mut OutElement, body: &TooltipBody) -> Resu
     if let Some(f) = &body.font {
         el.push(edt_font(f));
     }
+    emit_field_edt(
+        el,
+        tt_field(tables::F_TOOLTIP_SERVER_UNAVAILABLE),
+        &body.properties,
+    )?;
     let mut ext = OutElement::branch("", "extInfo").attr("xsi:type", "form:LabelDecorationExtInfo");
     for ev in &body.events {
         ext.push(edt_handlers_ctrl(ev));

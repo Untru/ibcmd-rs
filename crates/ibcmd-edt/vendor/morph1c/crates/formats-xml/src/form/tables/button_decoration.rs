@@ -878,6 +878,14 @@ pub(crate) static TOOLTIP_BODY: &[FieldProj] = &[
         Codec::Color,
         Policy::Symmetric,
     ),
+    fp(
+        super::F_TOOLTIP_SERVER_UNAVAILABLE,
+        "onMainServerUnavalableBehavior",
+        "OnMainServerUnavalableBehavior",
+        Region::Body,
+        Codec::EnumMap(&[("MakeDisable", "MakeDisable")]),
+        Policy::Symmetric,
+    ),
 ];
 
 // ============================ FormCommand: плоское тело (standalone) ============================

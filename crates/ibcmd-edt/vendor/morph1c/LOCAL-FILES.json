@@ -1808,7 +1808,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/read/designer_controls.rs",
-      "sha256": "b319fb63988fcc1f00fd08304d3fe71fe765510671ffe8069511adf37d23b07c"
+      "sha256": "0e71a6e763363fb34ed4f3537394808e804c9fcbe5c54fe2df716713acd35ae1"
     },
     {
       "path": "crates/formats-xml/src/form/read/designer_dcs.rs",
@@ -1820,7 +1820,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/read/edt_controls.rs",
-      "sha256": "9f3461ebbee0a34700f55ef3de79116e47e1505ec132eb04f499b06b629b531a"
+      "sha256": "1a01b382aa964e6f1c1befa55debcdb523dffd11552732027644144456f87a96"
     },
     {
       "path": "crates/formats-xml/src/form/read/edt_dcs.rs",
@@ -1856,7 +1856,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/tables/button_decoration.rs",
-      "sha256": "de3f7f622e802cc208c6556ac99717d76680e7bf41b6254471872d922a196f7d"
+      "sha256": "376299a7961a5536da6d6219e6c84a6725e48b71b0756ddef2a1201636f76301"
     },
     {
       "path": "crates/formats-xml/src/form/tables/catalog.rs",
@@ -1884,7 +1884,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/tables/mod.rs",
-      "sha256": "0367318fb5f0834e6193a6718f9d45697c52946dd813e02eeea55675dff5a1b1"
+      "sha256": "273d8a0a54ec41e1e51674ebe28692e40730d326a69807cd2da677ccc11eea09"
     },
     {
       "path": "crates/formats-xml/src/form/tables/table.rs",
@@ -1908,7 +1908,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/write/designer_controls.rs",
-      "sha256": "558e7d5263f44c4dccf9bd99ae0ccb9755861545845ea25ac78937ce124f2428"
+      "sha256": "c787aaff2896d05ebe6500e9d877aded38ddb28d2331c744fd172e920cceb922"
     },
     {
       "path": "crates/formats-xml/src/form/write/designer_dcs.rs",
@@ -1948,7 +1948,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/write/tooltip.rs",
-      "sha256": "f874c9f7615657f4910cfb56ffda4eeefa958324042b4113886d5d4008113380"
+      "sha256": "db41db07280c7e2c68d62ed2bce35b086e48a6d2f3adc4b6680696d1e032d8b2"
     },
     {
       "path": "crates/formats-xml/src/form_tree.rs",
