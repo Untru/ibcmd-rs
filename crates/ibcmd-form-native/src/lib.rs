@@ -2745,10 +2745,11 @@ pub fn format_search_string_addition_payload(
     )
 }
 
-/// Member 13 of a `<SearchControlAddition>` -- eleven slots, one of them read.
-pub fn format_search_control_addition_payload(auto_max_width: bool) -> String {
+/// Member 13 of a `<SearchControlAddition>` -- eleven slots, `Width` at slot 1
+/// and `AutoMaxWidth` at slot 7 (measured on native 8.3.27.2214).
+pub fn format_search_control_addition_payload(width: &str, auto_max_width: bool) -> String {
     format!(
-        "{{1,0,{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,1,0}},\
+        "{{1,{width},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,1,0}},\
          {auto_max_width},0,0,2}}",
         auto_max_width = u8::from(auto_max_width),
     )

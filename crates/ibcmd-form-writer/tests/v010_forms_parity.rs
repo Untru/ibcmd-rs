@@ -1,0 +1,1095 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow};
+use ibcmd_form_body::form_body::{
+    FormParseContext, extract_form_body_xml_from_body_timed, extract_form_item_assets_from_text,
+};
+use ibcmd_form_body::parse_form_body_plain;
+use ibcmd_form_body::{MetadataCommonAttributeContent, MetadataFieldDeclarationIndex};
+use ibcmd_form_native::{ConfigurationField, ConfigurationObject};
+use ibcmd_form_writer::compile_native_form_body_through;
+use ibcmd_format_schema::form_commands::{
+    TABLE_ADD_SELECTED_FIELD_GROUP_UUID, TABLE_ADD_SELECTED_FIELD_UUID,
+    TABLE_GROUP_SELECTED_FIELDS_UUID, TABLE_UNGROUP_SELECTED_FIELDS_UUID,
+    form_root_table_excluded_command_name,
+};
+use ibcmd_metadata_source::{HelpReference, InterfaceResolutionMemo, MetadataSource, SourceBytes};
+
+const FORM_HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:dcscor="http://v8.1c.ru/8.1/data/composition-system/core" xmlns:dcssch="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#;
+
+fn table_additions(table: &str, base_id: u32) -> String {
+    format!(
+        r#"			<SearchStringAddition name="{table}SearchString" id="{i0}">
+				<AdditionSource>
+					<Item>{table}</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="{table}SearchStringContextMenu" id="{i1}"/>
+				<ExtendedTooltip name="{table}SearchStringExtendedTooltip" id="{i2}"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="{table}ViewStatus" id="{i3}">
+				<AdditionSource>
+					<Item>{table}</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="{table}ViewStatusContextMenu" id="{i4}"/>
+				<ExtendedTooltip name="{table}ViewStatusExtendedTooltip" id="{i5}"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="{table}SearchControl" id="{i6}">
+				<AdditionSource>
+					<Item>{table}</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<ContextMenu name="{table}SearchControlContextMenu" id="{i7}"/>
+				<ExtendedTooltip name="{table}SearchControlExtendedTooltip" id="{i8}"/>
+			</SearchControlAddition>"#,
+        i0 = base_id,
+        i1 = base_id + 1,
+        i2 = base_id + 2,
+        i3 = base_id + 3,
+        i4 = base_id + 4,
+        i5 = base_id + 5,
+        i6 = base_id + 6,
+        i7 = base_id + 7,
+        i8 = base_id + 8,
+    )
+}
+
+#[derive(Debug, Default)]
+struct StubMetadataSource {
+    root: PathBuf,
+    objects: BTreeMap<String, Arc<ConfigurationObject>>,
+    type_ids: BTreeMap<String, String>,
+    ref_uuids: BTreeMap<String, String>,
+    empty_styles: BTreeMap<String, String>,
+    memo: Mutex<InterfaceResolutionMemo>,
+}
+
+impl MetadataSource for StubMetadataSource {
+    fn source_root(&self) -> &Path {
+        &self.root
+    }
+
+    fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("stub source has no file {}", path.display()),
+        ))
+    }
+
+    fn configuration_uuid(&self) -> Option<String> {
+        Some("10000000-0000-4000-8000-000000000001".to_string())
+    }
+
+    fn configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
+        self.objects.get(key).cloned()
+    }
+
+    fn resolve_metadata_type_id(&self, reference: &str) -> Result<String> {
+        self.type_ids
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown stub type id {reference}"))
+    }
+
+    fn resolve_metadata_reference_uuid(&self, reference: &str) -> Result<String> {
+        self.ref_uuids
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown stub metadata ref {reference}"))
+    }
+
+    fn resolve_style_item_uuid(&self, reference: &str) -> Result<String> {
+        Err(anyhow!("unknown style item {reference}"))
+    }
+
+    fn resolve_common_picture_uuid(&self, reference: &str) -> Result<String> {
+        Err(anyhow!("unknown common picture {reference}"))
+    }
+
+    fn resolve_command_group_uuid(&self, reference: &str) -> Result<String> {
+        Err(anyhow!("unknown command group {reference}"))
+    }
+
+    fn resolve_command_reference_uuid(&self, reference: &str) -> Result<String> {
+        Err(anyhow!("unknown command ref {reference}"))
+    }
+
+    fn resolve_form_uuid(&self, reference: &str) -> Result<String> {
+        Err(anyhow!("unknown form {reference}"))
+    }
+
+    fn resolve_metadata_child_uuid(
+        &self,
+        owner_reference: &str,
+        child_kind: &str,
+        child_name: &str,
+    ) -> Result<String> {
+        Err(anyhow!(
+            "unknown child {owner_reference}.{child_kind}.{child_name}"
+        ))
+    }
+
+    fn resolve_predefined_item_id(&self, owner_reference: &str, item_name: &str) -> Result<String> {
+        Err(anyhow!("unknown predefined {owner_reference}.{item_name}"))
+    }
+
+    fn information_register_master_dimensions(&self, _register: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn resolve_simple_metadata_uuid(
+        &self,
+        reference: &str,
+        _expected_kind: &str,
+        _folder: &str,
+        _prefix: &str,
+    ) -> Result<String> {
+        Err(anyhow!("unknown simple ref {reference}"))
+    }
+
+    fn dcs_generated_type_id(&self, name: &str) -> Option<String> {
+        self.type_ids.get(&format!("cfg:{name}")).cloned()
+    }
+
+    fn dcs_style_items(&self) -> &BTreeMap<String, String> {
+        &self.empty_styles
+    }
+
+    fn moxel_object_refs(&self) -> Result<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
+
+    fn help_reference(&self, _reference: &str) -> Result<HelpReference> {
+        Ok(HelpReference::Absent)
+    }
+
+    fn interface_memo(&self) -> &Mutex<InterfaceResolutionMemo> {
+        &self.memo
+    }
+}
+
+fn export_form(
+    compiled: &str,
+    type_index: &BTreeMap<String, String>,
+    object_refs: &BTreeMap<String, String>,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> Result<String> {
+    let parsed = parse_form_body_plain(compiled)?;
+    let empty_collisions = BTreeSet::new();
+    let empty_dcs = Default::default();
+    let empty_field_types = Default::default();
+    let empty_ir_refs = Default::default();
+    let empty_ir_masters = Default::default();
+    let mut ctx = FormParseContext::new(
+        type_index,
+        &empty_collisions,
+        &empty_dcs,
+        object_refs,
+        &empty_field_types,
+        &empty_ir_refs,
+        &empty_ir_masters,
+        None,
+        None,
+    );
+    if let Some(declarations) = declarations {
+        ctx = ctx.with_metadata_field_declarations(declarations);
+    }
+    extract_form_body_xml_from_body_timed(&parsed, &ctx, None)
+        .ok_or_else(|| anyhow!("expected compiled form body to export cleanly"))
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1307: embedded ChoiceButtonPicture.bmp round-trip & missing-asset refusal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn embedded_choice_button_picture_exports_xml_and_round_trips() -> Result<()> {
+    let items_root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v010-forms-parity/Items");
+    let expected_bmp = fs::read(items_root.join("InputWithPic/ChoiceButtonPicture.bmp"))?;
+
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<InputField name="InputWithPic" id="40">
+			<DataPath>StrField</DataPath>
+			<ChoiceButtonPicture>
+				<xr:Abs>ChoiceButtonPicture.bmp</xr:Abs>
+				<xr:LoadTransparent>true</xr:LoadTransparent>
+			</ChoiceButtonPicture>
+			<ContextMenu name="InputWithPicContextMenu" id="41"/>
+			<ExtendedTooltip name="InputWithPicExtendedTooltip" id="42"/>
+		</InputField>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="StrField" id="1">
+			<Type>
+				<v8:Type>xs:string</v8:Type>
+				<v8:StringQualifiers>
+					<v8:Length>10</v8:Length>
+					<v8:AllowedLength>Variable</v8:AllowedLength>
+				</v8:StringQualifiers>
+			</Type>
+		</Attribute>
+	</Attributes>
+</Form>"#
+    );
+
+    let compiled =
+        compile_native_form_body_through(form_xml.as_bytes(), None, None, Some(&items_root))?;
+    let exported_xml = export_form(&compiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert!(
+        exported_xml.contains("<ChoiceButtonPicture>"),
+        "expected <ChoiceButtonPicture> in exported XML:\n{exported_xml}"
+    );
+    assert!(
+        exported_xml.contains("<xr:Abs>ChoiceButtonPicture.bmp</xr:Abs>"),
+        "expected <xr:Abs>ChoiceButtonPicture.bmp</xr:Abs> in exported XML:\n{exported_xml}"
+    );
+    assert!(
+        exported_xml.contains("<xr:LoadTransparent>true</xr:LoadTransparent>"),
+        "expected <xr:LoadTransparent>true</xr:LoadTransparent> in exported XML:\n{exported_xml}"
+    );
+
+    let assets = extract_form_item_assets_from_text(&compiled);
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].item_name, "InputWithPic");
+    assert_eq!(assets[0].file_name, "ChoiceButtonPicture.bmp");
+    assert_eq!(assets[0].content, expected_bmp);
+
+    // Round-trip: compile from a fresh directory containing ONLY exported XML + extracted BMP.
+    let rt_dir = std::env::temp_dir().join(format!(
+        "ibcmd-rs-v010-choicebtn-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let rt_items = rt_dir.join("Items");
+    let bmp_out = rt_items
+        .join(&assets[0].item_name)
+        .join(&assets[0].file_name);
+    fs::create_dir_all(bmp_out.parent().expect("bmp parent"))?;
+    fs::write(&bmp_out, &assets[0].content)?;
+
+    let recompiled =
+        compile_native_form_body_through(exported_xml.as_bytes(), None, None, Some(&rt_items))?;
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let reexported = export_form(&recompiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert_eq!(reexported, exported_xml);
+    let rt_assets = extract_form_item_assets_from_text(&recompiled);
+    assert_eq!(rt_assets.len(), 1);
+    assert_eq!(rt_assets[0].content, expected_bmp);
+    Ok(())
+}
+
+#[test]
+fn choice_button_picture_missing_asset_file_is_refused() {
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<InputField name="InputWithPic" id="40">
+			<DataPath>StrField</DataPath>
+			<ChoiceButtonPicture>
+				<xr:Abs>ChoiceButtonPicture.bmp</xr:Abs>
+				<xr:LoadTransparent>true</xr:LoadTransparent>
+			</ChoiceButtonPicture>
+			<ContextMenu name="InputWithPicContextMenu" id="41"/>
+			<ExtendedTooltip name="InputWithPicExtendedTooltip" id="42"/>
+		</InputField>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="StrField" id="1">
+			<Type><v8:Type>xs:string</v8:Type></Type>
+		</Attribute>
+	</Attributes>
+</Form>"#
+    );
+    let empty_dir = std::env::temp_dir().join(format!(
+        "ibcmd-rs-v010-missing-bmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&empty_dir).expect("create empty dir");
+    let err = compile_native_form_body_through(form_xml.as_bytes(), None, None, Some(&empty_dir))
+        .expect_err("missing ChoiceButtonPicture.bmp must fail instead of silently dropping");
+    let _ = fs::remove_dir_all(&empty_dir);
+    assert!(
+        err.to_string().contains("ChoiceButtonPicture"),
+        "unexpected error: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1324: SettingsComposer.Settings.Selection 4 table standard commands
+// ---------------------------------------------------------------------------
+
+#[test]
+fn settings_composer_selection_four_standard_commands_round_trip() -> Result<()> {
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<CommandBar name="MainCmdBar" id="20">
+			<ExtendedTooltip name="MainCmdBarExtendedTooltip" id="21"/>
+			<ChildItems>
+				<Button name="BtnAddSelectedField" id="22">
+					<Type>CommandBarButton</Type>
+					<CommandName>Form.Item.SelectionPlain.StandardCommand.AddSelectedField</CommandName>
+					<ExtendedTooltip name="BtnAddSelectedFieldExtendedTooltip" id="23"/>
+				</Button>
+				<Button name="BtnAddSelectedFieldGroup" id="24">
+					<Type>CommandBarButton</Type>
+					<CommandName>Form.Item.SelectionPlain.StandardCommand.AddSelectedFieldGroup</CommandName>
+					<ExtendedTooltip name="BtnAddSelectedFieldGroupExtendedTooltip" id="25"/>
+				</Button>
+				<Button name="BtnGroupSelectedFields" id="26">
+					<Type>CommandBarButton</Type>
+					<CommandName>Form.Item.SelectionPlain.StandardCommand.GroupSelectedFields</CommandName>
+					<ExtendedTooltip name="BtnGroupSelectedFieldsExtendedTooltip" id="27"/>
+				</Button>
+				<Button name="BtnUngroupSelectedFields" id="28">
+					<Type>CommandBarButton</Type>
+					<CommandName>Form.Item.SelectionPlain.StandardCommand.UngroupSelectedFields</CommandName>
+					<ExtendedTooltip name="BtnUngroupSelectedFieldsExtendedTooltip" id="29"/>
+				</Button>
+			</ChildItems>
+		</CommandBar>
+		<Table name="SelectionPlain" id="1">
+			<Representation>Tree</Representation>
+			<Autofill>true</Autofill>
+			<DataPath>Composer.Settings.Selection</DataPath>
+			<ContextMenu name="SelectionPlainContextMenu" id="2"/>
+			<AutoCommandBar name="SelectionPlainCommandBar" id="3"/>
+			<ExtendedTooltip name="SelectionPlainExtendedTooltip" id="4"/>
+{plain_additions}
+		</Table>
+		<Table name="SelectionExcluded" id="50">
+			<Representation>Tree</Representation>
+			<Autofill>true</Autofill>
+			<DataPath>Composer.Settings.Selection</DataPath>
+			<CommandSet>
+				<ExcludedCommand>AddAutoSelectedField</ExcludedCommand>
+				<ExcludedCommand>AddSelectedField</ExcludedCommand>
+				<ExcludedCommand>AddSelectedFieldGroup</ExcludedCommand>
+				<ExcludedCommand>GroupSelectedFields</ExcludedCommand>
+				<ExcludedCommand>UngroupSelectedFields</ExcludedCommand>
+			</CommandSet>
+			<ContextMenu name="SelectionExcludedContextMenu" id="51"/>
+			<AutoCommandBar name="SelectionExcludedCommandBar" id="52"/>
+			<ExtendedTooltip name="SelectionExcludedExtendedTooltip" id="53"/>
+{excluded_additions}
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="Composer" id="1">
+			<Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type>
+		</Attribute>
+	</Attributes>
+</Form>"#,
+        plain_additions = table_additions("SelectionPlain", 5),
+        excluded_additions = table_additions("SelectionExcluded", 54),
+    );
+
+    let compiled = compile_native_form_body_through(form_xml.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&compiled)?;
+    for uuid in [
+        TABLE_ADD_SELECTED_FIELD_UUID,
+        TABLE_ADD_SELECTED_FIELD_GROUP_UUID,
+        TABLE_GROUP_SELECTED_FIELDS_UUID,
+        TABLE_UNGROUP_SELECTED_FIELDS_UUID,
+    ] {
+        assert!(
+            parsed.layout.contains(uuid),
+            "expected measured UUID {uuid} in compiled layout"
+        );
+    }
+
+    let exported = export_form(&compiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    for expected in [
+        "<CommandName>Form.Item.SelectionPlain.StandardCommand.AddSelectedField</CommandName>",
+        "<CommandName>Form.Item.SelectionPlain.StandardCommand.AddSelectedFieldGroup</CommandName>",
+        "<CommandName>Form.Item.SelectionPlain.StandardCommand.GroupSelectedFields</CommandName>",
+        "<CommandName>Form.Item.SelectionPlain.StandardCommand.UngroupSelectedFields</CommandName>",
+        "<ExcludedCommand>AddAutoSelectedField</ExcludedCommand>",
+        "<ExcludedCommand>AddSelectedField</ExcludedCommand>",
+        "<ExcludedCommand>AddSelectedFieldGroup</ExcludedCommand>",
+        "<ExcludedCommand>GroupSelectedFields</ExcludedCommand>",
+        "<ExcludedCommand>UngroupSelectedFields</ExcludedCommand>",
+    ] {
+        assert!(
+            exported.contains(expected),
+            "expected {expected} in exported XML:\n{exported}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_composer_selection_command_rejected_on_unrelated_table() {
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Button name="BadBtn" id="10">
+			<Type>UsualButton</Type>
+			<CommandName>Form.Item.PlainTable.StandardCommand.AddSelectedField</CommandName>
+			<ExtendedTooltip name="BadBtnTip" id="11"/>
+		</Button>
+		<Table name="PlainTable" id="1">
+			<DataPath>Rows</DataPath>
+			<ContextMenu name="PlainTableContextMenu" id="2"/>
+			<AutoCommandBar name="PlainTableCommandBar" id="3"/>
+			<ExtendedTooltip name="PlainTableExtendedTooltip" id="4"/>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="Rows" id="1">
+			<Type><v8:Type>v8:ValueTable</v8:Type></Type>
+		</Attribute>
+	</Attributes>
+</Form>"#
+    );
+
+    let err = compile_native_form_body_through(form_xml.as_bytes(), None, None, None)
+        .expect_err("AddSelectedField must be rejected on an ordinary ValueTable");
+    assert!(
+        err.to_string().contains("AddSelectedField"),
+        "unexpected error: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1330(a): CommandBar <ReadOnly>true</ReadOnly>
+// ---------------------------------------------------------------------------
+
+#[test]
+fn command_bar_read_only_round_trips_in_native_order_and_omits_default() -> Result<()> {
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<CommandBar name="ReadOnlyBar" id="20">
+			<Visible>false</Visible>
+			<Enabled>false</Enabled>
+			<ReadOnly>true</ReadOnly>
+			<EnableContentChange>true</EnableContentChange>
+			<Title>
+				<v8:item>
+					<v8:lang>en</v8:lang>
+					<v8:content>BarTitle</v8:content>
+				</v8:item>
+			</Title>
+			<HorizontalLocation>Right</HorizontalLocation>
+			<ExtendedTooltip name="ReadOnlyBarExtendedTooltip" id="21"/>
+		</CommandBar>
+		<CommandBar name="DefaultBar" id="30">
+			<ExtendedTooltip name="DefaultBarExtendedTooltip" id="31"/>
+		</CommandBar>
+	</ChildItems>
+	<Attributes/>
+</Form>"#
+    );
+
+    let compiled = compile_native_form_body_through(form_xml.as_bytes(), None, None, None)?;
+    let exported = export_form(&compiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+
+    assert_eq!(
+        exported.matches("<ReadOnly>true</ReadOnly>").count(),
+        1,
+        "ReadOnly must be emitted exactly once (for ReadOnlyBar only):\n{exported}"
+    );
+    let enabled_pos = exported.find("<Enabled>false</Enabled>").expect("Enabled");
+    let read_only_pos = exported
+        .find("<ReadOnly>true</ReadOnly>")
+        .expect("ReadOnly");
+    let content_pos = exported
+        .find("<EnableContentChange>true</EnableContentChange>")
+        .expect("EnableContentChange");
+    assert!(
+        enabled_pos < read_only_pos && read_only_pos < content_pos,
+        "ReadOnly must sit between Enabled and EnableContentChange:\n{exported}"
+    );
+
+    // Second round-trip stays byte-identical.
+    let recompiled = compile_native_form_body_through(exported.as_bytes(), None, None, None)?;
+    let reexported = export_form(&recompiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert_eq!(reexported, exported);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1330(b): AdditionalColumns <UseAlways>
+// ---------------------------------------------------------------------------
+
+#[test]
+fn additional_column_use_always_round_trips() -> Result<()> {
+    let dp_type_id = "20000000-0000-4000-8000-000000000002";
+    let ts_uuid = "20000000-0000-4000-8000-000000000010";
+    let col_a_uuid = "20000000-0000-4000-8000-000000000015";
+
+    let mut source = StubMetadataSource::default();
+    source.type_ids.insert(
+        "cfg:DataProcessorObject.ProbeDP".to_string(),
+        dp_type_id.to_string(),
+    );
+    source.ref_uuids.insert(
+        "DataProcessor.ProbeDP".to_string(),
+        "20000000-0000-4000-8000-000000000001".to_string(),
+    );
+    source.objects.insert(
+        "DataProcessor.ProbeDP".to_string(),
+        Arc::new(ConfigurationObject {
+            uuid: "20000000-0000-4000-8000-000000000001".to_string(),
+            class: "DataProcessor".to_string(),
+            fields: BTreeMap::from([(
+                "Items".to_string(),
+                vec![ConfigurationField {
+                    uuid: ts_uuid.to_string(),
+                    tag: "TabularSection".to_string(),
+                    types: Vec::new(),
+                }],
+            )]),
+            sections: BTreeMap::from([(
+                "Items".to_string(),
+                BTreeMap::from([(
+                    "ColA".to_string(),
+                    vec![ConfigurationField {
+                        uuid: col_a_uuid.to_string(),
+                        tag: "Attribute".to_string(),
+                        types: vec!["xs:string".to_string()],
+                    }],
+                )]),
+            )]),
+            ..ConfigurationObject::default()
+        }),
+    );
+
+    let type_index = BTreeMap::from([(
+        dp_type_id.to_string(),
+        "cfg:DataProcessorObject.ProbeDP".to_string(),
+    )]);
+    let object_refs = BTreeMap::from([
+        (
+            "20000000-0000-4000-8000-000000000001".to_string(),
+            "DataProcessor.ProbeDP".to_string(),
+        ),
+        (
+            ts_uuid.to_string(),
+            "DataProcessor.ProbeDP.TabularSection.Items".to_string(),
+        ),
+        (
+            col_a_uuid.to_string(),
+            "DataProcessor.ProbeDP.TabularSection.Items.Attribute.ColA".to_string(),
+        ),
+    ]);
+
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems/>
+	<Attributes>
+		<Attribute name="Object" id="1">
+			<Type><v8:Type>cfg:DataProcessorObject.ProbeDP</v8:Type></Type>
+			<MainAttribute>true</MainAttribute>
+			<UseAlways>
+				<Field>Object.Items.ExtraCol</Field>
+			</UseAlways>
+			<Columns>
+				<AdditionalColumns table="Object.Items">
+					<Column name="ExtraCol" id="35">
+						<Title>
+							<v8:item>
+								<v8:lang>en</v8:lang>
+								<v8:content>Extra</v8:content>
+							</v8:item>
+						</Title>
+						<Type>
+							<v8:Type>xs:string</v8:Type>
+							<v8:StringQualifiers>
+								<v8:Length>10</v8:Length>
+								<v8:AllowedLength>Variable</v8:AllowedLength>
+							</v8:StringQualifiers>
+						</Type>
+					</Column>
+				</AdditionalColumns>
+			</Columns>
+		</Attribute>
+		<Attribute name="PlainAttr" id="2">
+			<Type><v8:Type>xs:string</v8:Type></Type>
+		</Attribute>
+	</Attributes>
+</Form>"#
+    );
+
+    let compiled =
+        compile_native_form_body_through(form_xml.as_bytes(), None, Some(&source), None)?;
+    assert!(
+        compiled.contains("{35,5bdad865-f2c5-434b-8041-ba4aad3b6687}"),
+        "expected additional-column UseAlways binding token in compiled body"
+    );
+
+    let exported = export_form(&compiled, &type_index, &object_refs, None)?;
+    assert!(
+        exported.contains(
+            "<UseAlways>\r\n\t\t\t\t<Field>Object.Items.ExtraCol</Field>\r\n\t\t\t</UseAlways>"
+        ),
+        "expected <UseAlways><Field>Object.Items.ExtraCol</Field></UseAlways> in exported XML:\n{exported}"
+    );
+    assert_eq!(
+        exported.matches("<UseAlways>").count(),
+        1,
+        "attribute without UseAlways must not emit one:\n{exported}"
+    );
+
+    // Round-trip re-compilation preserves it identically.
+    let recompiled =
+        compile_native_form_body_through(exported.as_bytes(), None, Some(&source), None)?;
+    let reexported = export_form(&recompiled, &type_index, &object_refs, None)?;
+    assert_eq!(reexported, exported);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1330(c): SearchControlAddition <Width>
+// ---------------------------------------------------------------------------
+
+#[test]
+fn search_control_addition_width_round_trips_and_omits_zero_default() -> Result<()> {
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="ItemsTable" id="1">
+			<DataPath>Rows</DataPath>
+			<ContextMenu name="ItemsTableContextMenu" id="2"/>
+			<AutoCommandBar name="ItemsTableCommandBar" id="3"/>
+			<ExtendedTooltip name="ItemsTableExtendedTooltip" id="4"/>
+			<SearchStringAddition name="ItemsTableSearchString" id="5">
+				<AdditionSource>
+					<Item>ItemsTable</Item>
+					<Type>SearchStringRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="ItemsTableSearchStringContextMenu" id="6"/>
+				<ExtendedTooltip name="ItemsTableSearchStringExtendedTooltip" id="7"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="ItemsTableViewStatus" id="8">
+				<AdditionSource>
+					<Item>ItemsTable</Item>
+					<Type>ViewStatusRepresentation</Type>
+				</AdditionSource>
+				<ContextMenu name="ItemsTableViewStatusContextMenu" id="9"/>
+				<ExtendedTooltip name="ItemsTableViewStatusExtendedTooltip" id="10"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="ItemsTableSearchControl" id="11">
+				<ToolTipRepresentation>Button</ToolTipRepresentation>
+				<AdditionSource>
+					<Item>ItemsTable</Item>
+					<Type>SearchControl</Type>
+				</AdditionSource>
+				<Width>8</Width>
+				<AutoMaxWidth>false</AutoMaxWidth>
+				<ContextMenu name="ItemsTableSearchControlContextMenu" id="12"/>
+				<ExtendedTooltip name="ItemsTableSearchControlExtendedTooltip" id="13"/>
+			</SearchControlAddition>
+		</Table>
+		<Table name="DefaultTable" id="20">
+			<DataPath>Rows</DataPath>
+			<ContextMenu name="DefaultTableContextMenu" id="21"/>
+			<AutoCommandBar name="DefaultTableCommandBar" id="22"/>
+			<ExtendedTooltip name="DefaultTableExtendedTooltip" id="23"/>
+{default_additions}
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="Rows" id="1">
+			<Type><v8:Type>v8:ValueTable</v8:Type></Type>
+		</Attribute>
+	</Attributes>
+</Form>"#,
+        default_additions = table_additions("DefaultTable", 24),
+    );
+
+    let compiled = compile_native_form_body_through(form_xml.as_bytes(), None, None, None)?;
+    assert!(
+        compiled.contains("{1,8,{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,1,0},0,0,0,2}"),
+        "expected SearchControlAddition payload slot 1 = 8 and slot 7 = 0"
+    );
+
+    let exported = export_form(&compiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert_eq!(
+        exported.matches("<Width>8</Width>").count(),
+        1,
+        "Width must be emitted only for ItemsTableSearchControl:\n{exported}"
+    );
+    let width_pos = exported.find("<Width>8</Width>").expect("Width");
+    let auto_max_pos = exported
+        .find("<AutoMaxWidth>false</AutoMaxWidth>")
+        .expect("AutoMaxWidth");
+    assert!(
+        width_pos < auto_max_pos,
+        "<Width> must precede <AutoMaxWidth> on SearchControlAddition:\n{exported}"
+    );
+
+    let recompiled = compile_native_form_body_through(exported.as_bytes(), None, None, None)?;
+    let reexported = export_form(&recompiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert_eq!(reexported, exported);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1330(d): InformationRegister list form root CommandSet FindByCurrentValue
+// ---------------------------------------------------------------------------
+
+#[test]
+fn main_table_less_dynamic_list_root_command_set_preserves_find_by_current_value() -> Result<()> {
+    // Also verify the table-scoped FindByCurrentValue UUID is recognized at root.
+    assert_eq!(
+        form_root_table_excluded_command_name("714d44cc-63da-4431-b33a-428e398d2a08"),
+        Some("FindByCurrentValue")
+    );
+
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<CommandSet>
+		<ExcludedCommand>CancelSearch</ExcludedCommand>
+		<ExcludedCommand>Find</ExcludedCommand>
+		<ExcludedCommand>FindByCurrentValue</ExcludedCommand>
+		<ExcludedCommand>ListSettings</ExcludedCommand>
+		<ExcludedCommand>LoadDynamicListSettings</ExcludedCommand>
+		<ExcludedCommand>OutputList</ExcludedCommand>
+		<ExcludedCommand>Refresh</ExcludedCommand>
+		<ExcludedCommand>SaveDynamicListSettings</ExcludedCommand>
+	</CommandSet>
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="List" id="1">
+			<Representation>List</Representation>
+			<DefaultItem>true</DefaultItem>
+			<DataPath>List</DataPath>
+			<ContextMenu name="ListContextMenu" id="2"/>
+			<AutoCommandBar name="ListCommandBar" id="3"/>
+			<ExtendedTooltip name="ListExtendedTooltip" id="4"/>
+{additions}
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="List" id="1">
+			<Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+			<MainAttribute>true</MainAttribute>
+			<Settings xsi:type="DynamicList">
+				<ManualQuery>true</ManualQuery>
+				<DynamicDataRead>true</DynamicDataRead>
+				<QueryText>SELECT ProbeReg.Dim1 AS Dim1 FROM InformationRegister.ProbeReg AS ProbeReg</QueryText>
+				<ListSettings/>
+			</Settings>
+		</Attribute>
+	</Attributes>
+</Form>"#,
+        additions = table_additions("List", 5),
+    );
+
+    let compiled = compile_native_form_body_through(form_xml.as_bytes(), None, None, None)?;
+    assert!(
+        compiled.contains("b520ca45-d8db-4982-b128-bb42a6afd911"),
+        "expected root FindByCurrentValue UUID in compiled layout"
+    );
+
+    let exported = export_form(&compiled, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert!(
+        exported.contains("<ExcludedCommand>FindByCurrentValue</ExcludedCommand>"),
+        "FindByCurrentValue must not be dropped from main-table-less DynamicList root CommandSet:\n{exported}"
+    );
+    // Negative check: hierarchy view commands remain withheld when a dynamic list
+    // declares no MainTable (injecting HierarchicalList UUID directly in the binary).
+    let with_hierarchy = compiled.replace("{8,", "{9,05d5e1de-c534-4209-9d0a-1a92a2576b4b,");
+    let exported_with_hierarchy =
+        export_form(&with_hierarchy, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    assert!(
+        !exported_with_hierarchy.contains("<ExcludedCommand>HierarchicalList</ExcludedCommand>"),
+        "HierarchicalList must still be withheld on a main-table-less DynamicList:\n{exported_with_hierarchy}"
+    );
+    assert!(
+        exported_with_hierarchy.contains("<ExcludedCommand>FindByCurrentValue</ExcludedCommand>"),
+        "FindByCurrentValue must stay present alongside withheld hierarchy commands"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1331: ManualQuery=true DynamicList ~ DataPath must not emit shadowing entry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn manual_query_dynamic_list_marked_path_does_not_emit_shadowing_claim_only_entry() -> Result<()> {
+    let cat_uuid = "40000000-0000-4000-8000-000000000001";
+    let field1_uuid = "40000000-0000-4000-8000-000000000010";
+    let field2_uuid = "40000000-0000-4000-8000-000000000011";
+
+    let mut source = StubMetadataSource::default();
+    source
+        .ref_uuids
+        .insert("Catalog.ProbeCat".to_string(), cat_uuid.to_string());
+
+    let object_refs = BTreeMap::from([
+        (cat_uuid.to_string(), "Catalog.ProbeCat".to_string()),
+        (
+            field1_uuid.to_string(),
+            "Catalog.ProbeCat.Attribute.Field1".to_string(),
+        ),
+        (
+            field2_uuid.to_string(),
+            "Catalog.ProbeCat.Attribute.Field2".to_string(),
+        ),
+    ]);
+
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="List" id="1">
+			<Representation>List</Representation>
+			<DefaultItem>true</DefaultItem>
+			<DataPath>List</DataPath>
+			<ContextMenu name="ListContextMenu" id="2"/>
+			<AutoCommandBar name="ListCommandBar" id="3"/>
+			<ExtendedTooltip name="ListExtendedTooltip" id="4"/>
+{additions}
+			<ChildItems>
+				<InputField name="F1" id="14">
+					<DataPath>List.Field1</DataPath>
+					<ContextMenu name="F1ContextMenu" id="15"/>
+					<ExtendedTooltip name="F1ExtendedTooltip" id="16"/>
+				</InputField>
+				<InputField name="F2" id="17">
+					<DataPath>~List.Field2</DataPath>
+					<ContextMenu name="F2ContextMenu" id="18"/>
+					<ExtendedTooltip name="F2ExtendedTooltip" id="19"/>
+				</InputField>
+				<InputField name="FMissing" id="20">
+					<DataPath>~List.NoSuchField</DataPath>
+					<ContextMenu name="FMissingContextMenu" id="21"/>
+					<ExtendedTooltip name="FMissingExtendedTooltip" id="22"/>
+				</InputField>
+			</ChildItems>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="List" id="1">
+			<Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+			<MainAttribute>true</MainAttribute>
+			<Settings xsi:type="DynamicList">
+				<ManualQuery>true</ManualQuery>
+				<DynamicDataRead>true</DynamicDataRead>
+				<QueryText>SELECT
+	ProbeCat.Ref AS Ref,
+	ProbeCat.Field1 AS Field1,
+	ProbeCat.Field2 AS Field2
+FROM
+	Catalog.ProbeCat AS ProbeCat</QueryText>
+				<MainTable>Catalog.ProbeCat</MainTable>
+				<ListSettings/>
+			</Settings>
+		</Attribute>
+	</Attributes>
+</Form>"#,
+        additions = table_additions("List", 5),
+    );
+
+    let compiled =
+        compile_native_form_body_through(form_xml.as_bytes(), None, Some(&source), None)?;
+
+    // Must emit exactly ONE FieldsMapItemName for Field2 and ONE for NoSuchField
+    // (no shadowing claim-only duplicate entry!).
+    assert_eq!(
+        compiled.matches(r#"{"S","Field2"}"#).count(),
+        2, // once in FieldsMapItemName, once in FiledsMapItemName
+        "Field2 must have a single map entry (no claim-only shadow):\n{compiled}"
+    );
+    assert_eq!(
+        compiled.matches(r#"{"S","NoSuchField"}"#).count(),
+        2,
+        "NoSuchField must have a single map entry:\n{compiled}"
+    );
+
+    let exported = export_form(&compiled, &BTreeMap::new(), &object_refs, None)?;
+    assert!(
+        exported.contains("<DataPath>List.Field1</DataPath>"),
+        "expected plain List.Field1:\n{exported}"
+    );
+    assert!(
+        exported.contains("<DataPath>List.Field2</DataPath>"),
+        "valid manual-query field must resolve as List.Field2 without ~:\n{exported}"
+    );
+    assert!(
+        exported.contains("<DataPath>~List.NoSuchField</DataPath>"),
+        "genuinely missing manual-query field must keep ~List.NoSuchField:\n{exported}"
+    );
+    Ok(())
+}
+
+#[test]
+fn manual_query_star_select_resolves_case_insensitive_alias_and_common_attribute() -> Result<()> {
+    let cat_uuid = "40000000-0000-4000-8000-000000000001";
+    let field1_uuid = "40000000-0000-4000-8000-000000000010";
+    let common_uuid = "40000000-0000-4000-8000-000000000099";
+
+    let mut source = StubMetadataSource::default();
+    source
+        .ref_uuids
+        .insert("Catalog.ProbeCat".to_string(), cat_uuid.to_string());
+
+    let object_refs = BTreeMap::from([
+        (cat_uuid.to_string(), "Catalog.ProbeCat".to_string()),
+        (
+            field1_uuid.to_string(),
+            "Catalog.ProbeCat.Attribute.Field1".to_string(),
+        ),
+        (
+            common_uuid.to_string(),
+            "CommonAttribute.SharedTag".to_string(),
+        ),
+    ]);
+    let mut declarations = MetadataFieldDeclarationIndex::default();
+    declarations.common_attributes.insert(
+        "SharedTag".to_string(),
+        MetadataCommonAttributeContent {
+            auto_use: true,
+            content: BTreeMap::new(),
+        },
+    );
+
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="List" id="1">
+			<Representation>List</Representation>
+			<DefaultItem>true</DefaultItem>
+			<DataPath>List</DataPath>
+			<ContextMenu name="ListContextMenu" id="2"/>
+			<AutoCommandBar name="ListCommandBar" id="3"/>
+			<ExtendedTooltip name="ListExtendedTooltip" id="4"/>
+{additions}
+			<ChildItems>
+				<InputField name="F1" id="14">
+					<DataPath>List.Field1</DataPath>
+					<ContextMenu name="F1ContextMenu" id="15"/>
+					<ExtendedTooltip name="F1ExtendedTooltip" id="16"/>
+				</InputField>
+				<InputField name="FTag" id="17">
+					<DataPath>List.SharedTag</DataPath>
+					<ContextMenu name="FTagContextMenu" id="18"/>
+					<ExtendedTooltip name="FTagExtendedTooltip" id="19"/>
+				</InputField>
+			</ChildItems>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="List" id="1">
+			<Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+			<MainAttribute>true</MainAttribute>
+			<Settings xsi:type="DynamicList">
+				<ManualQuery>true</ManualQuery>
+				<DynamicDataRead>true</DynamicDataRead>
+				<QueryText>SELECT
+	probecat.*
+FROM
+	Catalog.ProbeCat AS ProbeCat</QueryText>
+				<MainTable>Catalog.ProbeCat</MainTable>
+				<ListSettings/>
+			</Settings>
+		</Attribute>
+	</Attributes>
+</Form>"#,
+        additions = table_additions("List", 5),
+    );
+
+    let compiled =
+        compile_native_form_body_through(form_xml.as_bytes(), None, Some(&source), None)?;
+    let exported = export_form(
+        &compiled,
+        &BTreeMap::new(),
+        &object_refs,
+        Some(&declarations),
+    )?;
+    assert!(
+        exported.contains("<DataPath>List.Field1</DataPath>"),
+        "star-selected attribute with case-different alias must not get ~:\n{exported}"
+    );
+    assert!(
+        exported.contains("<DataPath>List.SharedTag</DataPath>"),
+        "star-selected common attribute must not get ~:\n{exported}"
+    );
+    Ok(())
+}
+
+#[test]
+fn manual_query_dynamic_list_preserves_explicitly_shadowed_duplicate_path() -> Result<()> {
+    let cat_uuid = "40000000-0000-4000-8000-000000000001";
+    let mut source = StubMetadataSource::default();
+    source
+        .ref_uuids
+        .insert("Catalog.ProbeCat".to_string(), cat_uuid.to_string());
+    let object_refs = BTreeMap::from([(cat_uuid.to_string(), "Catalog.ProbeCat".to_string())]);
+
+    let form_xml = format!(
+        r#"{FORM_HEADER}
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="List" id="1">
+			<Representation>List</Representation>
+			<DefaultItem>true</DefaultItem>
+			<DataPath>List</DataPath>
+			<ContextMenu name="ListContextMenu" id="2"/>
+			<AutoCommandBar name="ListCommandBar" id="3"/>
+			<ExtendedTooltip name="ListExtendedTooltip" id="4"/>
+{additions}
+			<ChildItems>
+				<InputField name="F1" id="14">
+					<DataPath>List.Field1</DataPath>
+					<ContextMenu name="F1ContextMenu" id="15"/>
+					<ExtendedTooltip name="F1ExtendedTooltip" id="16"/>
+				</InputField>
+				<InputField name="F1Shadow" id="17">
+					<DataPath>~List.Field1</DataPath>
+					<ContextMenu name="F1ShadowContextMenu" id="18"/>
+					<ExtendedTooltip name="F1ShadowExtendedTooltip" id="19"/>
+				</InputField>
+			</ChildItems>
+		</Table>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="List" id="1">
+			<Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+			<MainAttribute>true</MainAttribute>
+			<Settings xsi:type="DynamicList">
+				<ManualQuery>true</ManualQuery>
+				<DynamicDataRead>true</DynamicDataRead>
+				<QueryText>SELECT ProbeCat.Field1 AS Field1 FROM Catalog.ProbeCat AS ProbeCat</QueryText>
+				<MainTable>Catalog.ProbeCat</MainTable>
+				<ListSettings/>
+			</Settings>
+		</Attribute>
+	</Attributes>
+</Form>"#,
+        additions = table_additions("List", 5),
+    );
+
+    let compiled =
+        compile_native_form_body_through(form_xml.as_bytes(), None, Some(&source), None)?;
+    let exported = export_form(&compiled, &BTreeMap::new(), &object_refs, None)?;
+    assert!(
+        exported.contains("<DataPath>List.Field1</DataPath>"),
+        "plain Field1 must stay plain:\n{exported}"
+    );
+    assert!(
+        exported.contains("<DataPath>~List.Field1</DataPath>"),
+        "explicitly duplicated ~List.Field1 beside List.Field1 must stay shadowed:\n{exported}"
+    );
+    Ok(())
+}
