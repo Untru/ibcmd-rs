@@ -18,6 +18,7 @@ use ibcmd_metadata_model::metadata_model::export::names::{
     IndexComparison, compare, has_decoder, has_names, has_owned_names, may_own_objects,
     owned_objects, predefined_items, predefined_suffix, root_kinds,
 };
+use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
     ExportContext, NameIndex, ObjectNames, decode_object, has_ir_codec, is_independent_leaf,
     object_names, owned_object_names, prepare_independent_xml, try_decode_descriptor_ir,
@@ -103,11 +104,7 @@ fn decode_raw_or_upgraded_used<T>(
 ) -> Result<(T, bool)> {
     match op(raw, false) {
         Ok(value) => Ok((value, false)),
-        Err(error)
-            if error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
-        {
-            Err(error)
-        }
+        Err(error) if error.is::<UnsupportedDescriptorValue>() => Err(error),
         Err(raw_error) => match upgrade_inflated_row(raw, file_name, kind) {
             Some(upgraded) => op(&upgraded, true).map(|value| (value, true)),
             None => Err(raw_error),
@@ -411,6 +408,7 @@ struct PreparedRow {
 }
 
 enum PreparedDescriptor {
+    Invalid(UnsupportedDescriptorValue),
     Tree(Brace),
     Xml(String),
 }
@@ -562,14 +560,14 @@ impl ModelExport {
                         };
                         Ok((names, prepared))
                     })();
-                    Some((kind, result))
+                    Some((kind, row.file_name.as_str(), result))
                 })
                 .collect::<Vec<_>>()
         });
         drop(independent);
         let mut index = NameIndex::default();
         let mut prepared_rows = HashMap::new();
-        for (kind, result) in named {
+        for (kind, file_name, result) in named {
             match result {
                 Ok((names, prepared)) => {
                     *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
@@ -579,6 +577,19 @@ impl ModelExport {
                     }
                 }
                 Err(error) => {
+                    // The name pass can reject a present value before a relative
+                    // path exists. Keep that refusal with the affected row only.
+                    if let Some(invalid) = error.downcast_ref::<UnsupportedDescriptorValue>()
+                        && let Some(row) = raw_by_name.get(file_name)
+                    {
+                        prepared_rows.insert(
+                            file_name.to_owned(),
+                            PreparedRow {
+                                stored: row.binary_bytes()?.into_owned(),
+                                descriptor: PreparedDescriptor::Invalid(invalid.clone()),
+                            },
+                        );
+                    }
                     let line = format!("{error:#}");
                     let line = line.lines().next().unwrap_or_default();
                     *report
@@ -819,6 +830,7 @@ impl ModelExport {
             .filter(|prepared| prepared.stored.as_slice() == stored)
         {
             return match &prepared.descriptor {
+                PreparedDescriptor::Invalid(value) => Err(anyhow!(value.clone())),
                 PreparedDescriptor::Xml(xml) => Ok(ready(xml)),
                 PreparedDescriptor::Tree(tree) => op(tree, false),
             };
@@ -883,7 +895,7 @@ impl ModelExport {
         );
         if let Err(error) = result
             && (kind == ibcmd_schema::interface::InterfaceLayout::KIND
-                || error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>())
+                || error.is::<UnsupportedDescriptorValue>())
         {
             return Err(error).context("stored descriptor has an unsupported value");
         }
@@ -901,7 +913,7 @@ impl ModelExport {
             if !upgraded
                 || self.plan.root.as_deref() == Some(file_name)
                 || self.context.compat < Compat(8, 3, 27)
-                || error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>()
+                || error.is::<UnsupportedDescriptorValue>()
             {
                 return Err(error);
             }
@@ -914,11 +926,7 @@ impl ModelExport {
         };
         match decode_object(kind, tree, &self.context) {
             Ok(object) => Ok(object),
-            Err(error)
-                if error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
-            {
-                Err(error)
-            }
+            Err(error) if error.is::<UnsupportedDescriptorValue>() => Err(error),
             Err(error) if self.plan.root.as_deref() != Some(file_name) => {
                 let [major, minor, patch] =
                     ibcmd_platform_spec::platform::of_xml_dialect(&self.context.version).release();
@@ -932,7 +940,7 @@ impl ModelExport {
                     match decode_object(kind, tree, &platform_context) {
                         Ok(object) => return Ok(object),
                         Err(platform_error)
-                            if platform_error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
+                            if platform_error.is::<UnsupportedDescriptorValue>() =>
                         {
                             return Err(platform_error);
                         }
@@ -960,6 +968,12 @@ impl ModelExport {
         // (controlled properties, `NamePrefix`, `ConfigurationExtensionPurpose`).
         if self.extension && self.plan.root.as_deref() == Some(row.file_name.as_str()) {
             return None;
+        }
+        if let Some(prepared) = self.prepared_rows.get(&row.file_name)
+            && let PreparedDescriptor::Invalid(value) = &prepared.descriptor
+            && prepared.stored.as_slice() == stored
+        {
+            return Some(Err(anyhow!(value.clone())));
         }
         let relative_path = self.relative_path(&row.file_name, kind)?;
         Some((|| {

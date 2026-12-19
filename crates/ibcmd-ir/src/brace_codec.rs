@@ -19,7 +19,7 @@ use crate::ir::{
 /// A decoded value outside its schema's domain cannot be converted by a
 /// permissive fallback without losing its meaning. Keep this distinct from
 /// an unimplemented model layout, which may still have a legacy writer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[doc(hidden)]
 pub enum UnsupportedDescriptorValue {
     Boolean(String),
