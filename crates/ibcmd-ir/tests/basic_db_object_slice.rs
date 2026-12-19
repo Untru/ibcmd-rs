@@ -1149,6 +1149,152 @@ fn adopted_extension_catalog_and_document_preserve_property_states_and_uncontrol
 }
 
 #[test]
+fn adopted_db_properties_project_only_controlled_values_to_xml_and_edt() {
+    use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
+    let resolver = demo_resolver();
+    let profile = ProfileId::V8_3_27;
+    for (kind, source, length) in [
+        (
+            ObjectKind::Catalog,
+            make_catalog_xml("2.20"),
+            catalog::F_CODE_LENGTH,
+        ),
+        (
+            ObjectKind::Document,
+            make_document_xml("2.20"),
+            document::F_NUMBER_LENGTH,
+        ),
+    ] {
+        let schema = ResolvedSchema::resolve_cached(kind, profile);
+        let property = |id| schema.field(id).unwrap().property_id.unwrap().to_owned();
+        let mut object =
+            decode_metadata_xml_with_resolver(source.as_bytes(), kind, profile, true, &resolver)
+                .unwrap();
+        let base = "99990000-0000-4000-8000-000000000001";
+        object.set(F_OBJECT_BELONGING, IrValue::Str("Adopted".into()));
+        object.set(F_EXTENDED_OBJECT, IrValue::Uuid(base.into()));
+        let header = object.header.as_mut().unwrap();
+        header.belonging = ObjectBelonging::Adopted;
+        header.extended_configuration_object = Some(base.into());
+        header.property_states = vec![
+            (property(F_EXTENDED_OBJECT), PropertyState::Recorded),
+            (property(length), PropertyState::Recorded),
+            (property(F_DATA_HISTORY), PropertyState::NotControlled),
+        ];
+        let round_trip = |object: &IrObject| {
+            let encode = if kind == ObjectKind::Catalog {
+                encode_catalog_row
+            } else {
+                encode_document_row
+            };
+            let decode = if kind == ObjectKind::Catalog {
+                decode_catalog_row
+            } else {
+                decode_document_row
+            };
+            let row = encode(object, profile, DbWriteCompat::Modern8_3_27, &resolver).unwrap();
+            decode(&row, profile, &resolver).unwrap()
+        };
+        let mut decoded = round_trip(&object);
+        assert_eq!(
+            decoded.header.as_ref().unwrap().property_states,
+            object.header.as_ref().unwrap().property_states
+        );
+        let xml = encode_metadata_xml_with_resolver(&decoded, profile, &resolver).unwrap();
+        let edt = encode_edt_mdo_with_resolver(&decoded, profile, &resolver).unwrap();
+        let properties = xml.split_once("</Properties>").unwrap().0;
+        assert!(!properties.contains("<DataHistory>"));
+        assert_eq!(
+            properties.contains("<RegisterRecords>"),
+            kind == ObjectKind::Document
+        );
+        assert!(edt.contains(&format!("extendedConfigurationObject=\"{base}\"")));
+        assert!(edt.contains(&format!(
+            "<{}>Checked</",
+            schema.field(length).unwrap().edt.unwrap().tag
+        )));
+        for actual in [
+            decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &resolver)
+                .unwrap(),
+            decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &resolver).unwrap(),
+        ] {
+            assert!(actual.is_adopted());
+            assert_eq!(actual.get(length), object.get(length));
+            assert_eq!(actual.get(F_EXTENDED_OBJECT), object.get(F_EXTENDED_OBJECT));
+            assert_eq!(actual.get(F_DATA_HISTORY), None);
+            assert_eq!(
+                actual.header.as_ref().unwrap().property_states,
+                decoded.header.as_ref().unwrap().property_states[..2]
+            );
+            let restored =
+                encode_metadata_xml_with_resolver(&round_trip(&actual), profile, &resolver)
+                    .unwrap();
+            assert_eq!(restored.split_once("</Properties>").unwrap().0, properties);
+        }
+        // An unsupported override must never silently become a checked field.
+        decoded.header.as_mut().unwrap().property_states[1].1 = PropertyState::Extended;
+        assert!(encode_edt_mdo_with_resolver(&decoded, profile, &resolver).is_err());
+        assert!(encode_metadata_xml_with_resolver(&decoded, profile, &resolver).is_err());
+    }
+}
+
+#[test]
+fn adopted_db_edt_keeps_inherited_line_length_distinct_from_explicit_five() {
+    use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
+    let resolver = demo_resolver();
+    let profile = ProfileId::V8_3_27;
+    for (kind, source) in [
+        (ObjectKind::Catalog, make_catalog_xml("2.20")),
+        (ObjectKind::Document, make_document_xml("2.20")),
+    ] {
+        let mut object =
+            decode_metadata_xml_with_resolver(source.as_bytes(), kind, profile, true, &resolver)
+                .unwrap();
+        let index = object
+            .children
+            .iter()
+            .position(|c| c.get(F_LINE_NUMBER_LENGTH).is_some())
+            .unwrap();
+        let section = &mut object.children[index];
+        section
+            .fields
+            .retain(|id, _| [F_NAME, F_COMMENT].contains(id));
+        section.header = None;
+        section.set(F_OBJECT_BELONGING, IrValue::Str("Adopted".into()));
+        let base = "99990000-0000-4000-8000-000000000002";
+        section.set(F_EXTENDED_OBJECT, IrValue::Uuid(base.into()));
+        for length in [None, Some(5), Some(9)] {
+            let section = &mut object.children[index];
+            section.fields.remove(&F_LINE_NUMBER_LENGTH);
+            if let Some(n) = length {
+                section.set(F_LINE_NUMBER_LENGTH, IrValue::Int(n));
+            }
+            let xml = encode_metadata_xml_with_resolver(&object, profile, &resolver).unwrap();
+            let from_xml =
+                decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &resolver)
+                    .unwrap();
+            let edt = encode_edt_mdo_with_resolver(&from_xml, profile, &resolver).unwrap();
+            assert!(edt.contains("mdclassExtension:MdObjectExtension"));
+            let actual =
+                decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &resolver).unwrap();
+            assert!(actual.children[index].is_adopted());
+            assert_eq!(
+                actual.children[index]
+                    .get(F_EXTENDED_OBJECT)
+                    .and_then(IrValue::as_str),
+                Some(base)
+            );
+            assert_eq!(
+                actual.children[index]
+                    .get(F_LINE_NUMBER_LENGTH)
+                    .and_then(IrValue::as_int),
+                length
+            );
+        }
+    }
+}
+
+#[test]
 fn historical_catalog_revisions_decode_declaratively_without_string_upgrades() {
     let resolver = demo_resolver();
     let cat_xml = make_catalog_xml("2.20");

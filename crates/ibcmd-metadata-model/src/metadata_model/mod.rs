@@ -706,6 +706,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         true
     }
 
+    fn allow_raw_unresolved_db_refs(&self) -> bool {
+        self.0.raw_unresolved_refs()
+    }
+
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
         self.0.inherits_tabular_line_length(ts_uuid)
     }

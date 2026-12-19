@@ -424,3 +424,51 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
     };
     object.names()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_format_schema::{ResolvedSchema, basic_db_object, catalog, document};
+    use ibcmd_ir::{IrValue, MapResolver};
+
+    #[test]
+    fn db_references_use_the_export_indexes_raw_uuid_policy() {
+        let profile = ProfileId::V8_3_27;
+        let uuid = "11111111-0000-4000-8000-000000000001";
+        let missing = "22222222-0000-4000-8000-000000000002";
+        for (codec, field, value) in [
+            (
+                IrCodec::Catalog,
+                catalog::F_OWNERS,
+                IrValue::RefList(vec![missing.into()]),
+            ),
+            (
+                IrCodec::Document,
+                document::F_REGISTER_RECORDS,
+                IrValue::RefList(vec![missing.into()]),
+            ),
+            (
+                IrCodec::Catalog,
+                basic_db_object::F_DEFAULT_OBJECT_FORM,
+                IrValue::Ref(missing.into()),
+            ),
+        ] {
+            let kind = codec.object_kind();
+            let mdo = format!("<Object uuid=\"{uuid}\"><name>Example</name></Object>");
+            let mut object =
+                ibcmd_ir::edt_codec::decode_edt_mdo(mdo.as_bytes(), kind, profile).unwrap();
+            for kind in ResolvedSchema::resolve_cached(kind, profile).produced_types {
+                object.set_generated_type(kind.category, uuid, uuid);
+            }
+            object.set(field, value);
+            let row = encode_row_ir(codec, &object, profile, &MapResolver::default()).unwrap();
+            let mut names = export::NameIndex::default();
+            let err = encode_xml(codec, &row, profile, &names)
+                .expect_err("ordinary export must resolve references");
+            assert!(err.to_string().contains(missing), "{err}");
+            names.set_raw_unresolved_refs(true);
+            let xml = encode_xml(codec, &row, profile, &names).unwrap();
+            assert!(xml.contains(missing));
+        }
+    }
+}

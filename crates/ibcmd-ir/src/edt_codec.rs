@@ -7,12 +7,14 @@
 //! flat sibling lists (`<content>`, `<subsystems>`).
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_format_schema::md_object::WriteTarget;
+use ibcmd_format_schema::basic_tabular_section::F_LINE_NUMBER_LENGTH;
+use ibcmd_format_schema::md_object::{F_EXTENDED_OBJECT, F_OBJECT_BELONGING, WriteTarget};
 use ibcmd_format_schema::{EdtListMode, ObjectKind, ProfileId, ResolvedSchema, ValueKind};
 
 use crate::ir::{
     IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver, XdtoPackageRef,
-    check_profile_representability, check_schema_representability, validate_profile_compatibility,
+    check_profile_representability, check_schema_representability, db_control_id,
+    validate_profile_compatibility,
 };
 mod properties;
 use crate::xml_codec::{XmlNode, escape_xml, parse_xml_root};
@@ -118,17 +120,29 @@ fn encode_edt_mdo_with_schema(
 
     let mut out = String::with_capacity(1024);
     out.push_str(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{eol}"));
-    if needs_core_ns {
-        out.push_str(&format!(
-            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
-            object.uuid
-        ));
-    } else {
-        out.push_str(&format!(
-            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
-            object.uuid
-        ));
+    let needs_extension = object.adopted_db_extension().is_some()
+        || object
+            .children
+            .iter()
+            .any(|child| child.adopted_db_extension().is_some());
+    out.push_str(&format!("<{root_tag}"));
+    if needs_core_ns || needs_extension {
+        out.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"");
     }
+    if needs_core_ns {
+        out.push_str(" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\"");
+    }
+    out.push_str(" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\"");
+    if needs_extension {
+        out.push_str(
+            " xmlns:mdclassExtension=\"http://g5.1c.ru/v8/dt/metadata/mdclass/extension\"",
+        );
+    }
+    out.push_str(&format!(
+        " uuid=\"{}\"{}>{eol}",
+        object.uuid,
+        db_binding(object, schema)
+    ));
 
     write_edt_object_body(&mut out, object, schema, "  ", eol, resolver)?;
 
@@ -140,6 +154,17 @@ fn encode_edt_mdo_with_schema(
     }
     out.push_str(&format!("</{root_tag}>{eol}"));
     Ok(out)
+}
+
+fn db_binding(object: &IrObject, schema: &ResolvedSchema) -> String {
+    if object.adopted_db_extension().is_some()
+        && let Some(field) = schema.field(F_EXTENDED_OBJECT)
+        && !object.inherited_db_field(field)
+        && let Some(uuid) = object.get(field.id).and_then(IrValue::as_str)
+    {
+        return format!(" extendedConfigurationObject=\"{}\"", escape_xml(uuid));
+    }
+    String::new()
 }
 
 fn write_edt_object_body(
@@ -167,14 +192,22 @@ fn write_edt_object_body(
         out.push_str(&format!("{field_indent}</producedTypes>{eol}"));
     }
 
+    let extension = object.checked_db_extension(schema)?;
     for spec in schema.edt_fields_iter() {
+        if extension.is_some() && (spec.id == F_EXTENDED_OBJECT || object.inherited_db_field(spec))
+        {
+            continue;
+        }
         let Some(edt) = spec.edt else {
             continue;
         };
         let Some(value) = object.get(spec.id) else {
             continue;
         };
-        if edt.implicit_default.is_some() && value.matches_default(edt.implicit_default) {
+        if edt.implicit_default.is_some()
+            && value.matches_default(edt.implicit_default)
+            && !(extension.is_some() && spec.id == F_LINE_NUMBER_LENGTH)
+        {
             continue;
         }
         match (value, edt.list_mode) {
@@ -362,6 +395,28 @@ fn write_edt_object_body(
                 out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
             }
         }
+        if spec.id == F_OBJECT_BELONGING
+            && let Some(class) = extension
+        {
+            out.push_str(&format!(
+                "{field_indent}<extension xsi:type=\"mdclassExtension:{class}\">{eol}"
+            ));
+            for field in schema.edt_fields_iter() {
+                // A tabular section uses MdObjectExtension, which only
+                // carries the binding. It has no line length control.
+                if (class == "MdObjectExtension" && field.id != F_EXTENDED_OBJECT)
+                    || db_control_id(object.kind, field).is_none()
+                    || object.inherited_db_field(field)
+                {
+                    continue;
+                }
+                if let Some(binding) = field.edt {
+                    let tag = binding.tag;
+                    out.push_str(&format!("{nested_indent}<{tag}>Checked</{tag}>{eol}"));
+                }
+            }
+            out.push_str(&format!("{field_indent}</extension>{eol}"));
+        }
     }
 
     if let Some(child_tag) = schema.child_edt_tag {
@@ -378,8 +433,9 @@ fn write_edt_object_body(
         {
             let child_schema = ResolvedSchema::resolve_cached(child.kind, schema.profile);
             out.push_str(&format!(
-                "{field_indent}<{tag} uuid=\"{}\">{eol}",
-                escape_xml(&child.uuid)
+                "{field_indent}<{tag} uuid=\"{}\"{}>{eol}",
+                escape_xml(&child.uuid),
+                db_binding(child, child_schema)
             ));
             write_edt_object_body(out, child, child_schema, &nested_indent, eol, resolver)?;
             out.push_str(&format!("{field_indent}</{tag}>{eol}"));
@@ -666,7 +722,11 @@ fn decode_edt_node(
 
     let mut attrs = Vec::new();
     let mut chars = Vec::new();
+    let extension = doc.child("extension");
     for child in &doc.children {
+        if child.local == "extension" {
+            continue;
+        }
         if child.local == "producedTypes" && !schema.produced_types.is_empty() {
             for entry in &child.children {
                 let Some(spec) = schema
@@ -868,6 +928,38 @@ fn decode_edt_node(
         object.set(id, IrValue::ChoiceParameters(params));
     }
 
+    let adopted = object.adopted_db_extension();
+    if let Some(controls) = extension {
+        let class = adopted.ok_or_else(|| anyhow!("{kind:?}: unexpected EDT extension"))?;
+        if controls
+            .attr("xsi:type")
+            .or_else(|| controls.attr("type"))
+            .and_then(|t| t.rsplit(':').next())
+            != Some(class)
+        {
+            bail!("{kind:?}: expected EDT {class}");
+        }
+        for control in &controls.children {
+            if control.text.trim() != "Checked"
+                || schema
+                    .field_by_edt(&control.local)
+                    .and_then(|field| db_control_id(kind, field))
+                    .is_none()
+            {
+                bail!(
+                    "{kind:?}: unsupported EDT extension control {}",
+                    control.local
+                );
+            }
+        }
+        let base = doc.attr("extendedConfigurationObject");
+        if controls.child("extendedConfigurationObject").is_some() != base.is_some() {
+            bail!("{kind:?}: EDT extension binding and control disagree");
+        }
+        if let Some(uuid) = base {
+            object.set(F_EXTENDED_OBJECT, IrValue::Uuid(uuid.to_ascii_lowercase()));
+        }
+    }
     // Restore EDT implicit defaults for omitted fields declared in the schema.
     for spec in schema.edt_fields_iter() {
         if object.get(spec.id).is_some() {
@@ -876,6 +968,14 @@ fn decode_edt_node(
         let Some(edt) = spec.edt else {
             continue;
         };
+        if adopted.is_some()
+            && object.inherited_db_field(spec)
+            && extension
+                .and_then(|controls| controls.child(edt.tag))
+                .is_none()
+        {
+            continue;
+        }
         match spec.value_kind {
             ValueKind::Localized => {
                 object.set(spec.id, IrValue::Localized(Vec::new()));

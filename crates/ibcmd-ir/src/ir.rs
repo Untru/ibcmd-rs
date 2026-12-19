@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use crate::md_header::{ObjectBelonging, PropertyState};
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{
-    BraceSlot, CompatibilityRule, FieldId, ObjectKind, ProfileId, ResolvedSchema, ValueKind,
+    BraceSlot, CompatibilityRule, FieldId, FieldSpec, ObjectKind, ProfileId, ResolvedSchema,
+    ValueKind, extension_properties,
 };
 use ibcmd_restructure::brace::Brace;
 
@@ -510,6 +512,25 @@ pub struct IrObject {
     pub child_uuids: Vec<String>,
 }
 
+/// Identity, comments and Document.RegisterRecords are present independently
+/// of the controls in an adopted header (see the CFE writer).
+pub(crate) fn db_control_id(kind: ObjectKind, field: &FieldSpec) -> Option<&'static str> {
+    if matches!(
+        field.brace,
+        BraceSlot::HeaderUuid
+            | BraceSlot::HeaderName
+            | BraceSlot::HeaderComment
+            | BraceSlot::HeaderBelonging
+    ) || extension_properties::always_printed_properties(kind.xml_name())
+        .contains(&field.xml.tag)
+        || extension_properties::adopted_omitted_properties(kind.xml_name())
+            .contains(&field.xml.tag)
+    {
+        return None;
+    }
+    field.property_id
+}
+
 /// Builds the canonical md-header from an object whose XML/EDT fields have
 /// already been decoded (or from a synthetic object in tests).
 pub(crate) fn header_from_fields(
@@ -547,6 +568,20 @@ pub(crate) fn header_from_fields(
         && !value.eq_ignore_ascii_case("00000000-0000-0000-0000-000000000000")
     {
         header.extended_configuration_object = Some(value.to_ascii_lowercase());
+    }
+    if object.adopted_db_extension().is_some() {
+        // In Designer XML a checked scalar is the property itself. State 0
+        // and a missing control produce identical XML. Never invent zero
+        // entries for the unlisted fields or infer controls from brace defaults.
+        for field in schema.xml_fields_iter() {
+            if object.get(field.id).is_some()
+                && let Some(guid) = db_control_id(object.kind, field)
+            {
+                header
+                    .property_states
+                    .push((guid.into(), PropertyState::Recorded));
+            }
+        }
     }
     header
 }
@@ -623,6 +658,65 @@ impl IrObject {
             .as_ref()
             .is_some_and(|h| h.belonging == crate::md_header::ObjectBelonging::Adopted)
     }
+
+    pub(crate) fn adopted_db_extension(&self) -> Option<&'static str> {
+        let class = match self.kind {
+            ObjectKind::Catalog => "CatalogExtension",
+            ObjectKind::Document => "DocumentExtension",
+            ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection => {
+                "MdObjectExtension"
+            }
+            _ => return None,
+        };
+        self.is_adopted().then_some(class)
+    }
+
+    /// The direct codecs project ordinary checked fields. The CFE wrappers
+    /// handle modules and widened values after normalizing the row header.
+    pub(crate) fn checked_db_extension(
+        &self,
+        schema: &ResolvedSchema,
+    ) -> Result<Option<&'static str>> {
+        let extension = self.adopted_db_extension();
+        if extension.is_some()
+            && let Some(header) = &self.header
+        {
+            if !header.added_values.is_empty() {
+                bail!("{:?}: added values require the CFE projection", self.kind);
+            }
+            for (guid, state) in &header.property_states {
+                if *state != PropertyState::NotControlled
+                    && (*state != PropertyState::Recorded
+                        || schema.field_by_property_id(guid).is_none())
+                {
+                    bail!(
+                        "{:?}: {state:?} property {guid} requires the CFE projection",
+                        self.kind
+                    );
+                }
+            }
+        }
+        Ok(extension)
+    }
+
+    pub(crate) fn inherited_db_field(&self, field: &FieldSpec) -> bool {
+        if extension_properties::adopted_omitted_properties(self.kind.xml_name())
+            .contains(&field.xml.tag)
+        {
+            return true;
+        }
+        let Some(guid) = db_control_id(self.kind, field) else {
+            return false;
+        };
+        match &self.header {
+            Some(header) if header.belonging == ObjectBelonging::Adopted => {
+                !header.property_states.iter().any(|(id, state)| {
+                    id.eq_ignore_ascii_case(guid) && *state != PropertyState::NotControlled
+                })
+            }
+            _ => self.get(field.id).is_none(),
+        }
+    }
 }
 
 /// Canonical representation of a managed form root plus typed child controls.
@@ -666,6 +760,12 @@ pub trait RefResolver {
     /// raw UUID text on decode.
     fn allow_raw_unresolved_refs(&self) -> bool {
         false
+    }
+
+    /// Database object properties can require resolved names even where
+    /// other lists (for example Subsystem.Content) preserve missing UUIDs.
+    fn allow_raw_unresolved_db_refs(&self) -> bool {
+        self.allow_raw_unresolved_refs()
     }
 
     /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.

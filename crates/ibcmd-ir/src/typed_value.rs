@@ -278,7 +278,7 @@ pub(crate) fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Res
     if let Some(name) = resolver.name_of(&uuid) {
         return Ok(name.to_owned());
     }
-    if resolver.allow_raw_unresolved_refs() {
+    if resolver.allow_raw_unresolved_db_refs() {
         return Ok(uuid);
     }
     Err(anyhow!("no name for uuid {uuid}"))

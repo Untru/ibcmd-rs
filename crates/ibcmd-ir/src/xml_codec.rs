@@ -1069,8 +1069,12 @@ fn encode_xml_object_node(
         }
     }
 
+    let adopted_db = object.checked_db_extension(schema)?.is_some();
     out.push_str(&format!("{inner_indent}<Properties>\r\n"));
     for spec in schema.xml_fields_iter() {
+        if adopted_db && object.inherited_db_field(spec) {
+            continue;
+        }
         let Some(value) = object.get(spec.id) else {
             if spec.xml.empty_style == XmlEmptyStyle::SelfClosing {
                 if let Some(default_xml) = spec.xml.default_xml {
