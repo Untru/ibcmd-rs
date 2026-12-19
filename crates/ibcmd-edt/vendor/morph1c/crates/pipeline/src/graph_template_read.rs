@@ -138,6 +138,7 @@ fn attach_one(
     // ИСТОЧНИКА; версия — свойство файла, §1.6) — как у flowchart_read.
     let back = match (format, src_version) {
         (Format::Designer, Some(v)) => crate::flowchart_read::serialize_designer(&canon, v),
+        (Format::Edt, _) => crate::flowchart_read::serialize_edt_matching_source(&canon, &bytes),
         _ => crate::flowchart_read::serialize(format, &canon),
     };
     if back != bytes {

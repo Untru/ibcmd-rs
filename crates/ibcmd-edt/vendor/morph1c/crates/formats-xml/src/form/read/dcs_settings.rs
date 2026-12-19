@@ -242,6 +242,9 @@ pub(crate) fn read_dcs_settings_group(
         None => return Ok(None),
     };
     g.claim();
+    if g.children.is_empty() && !g.text.is_empty() && g.text.trim().is_empty() {
+        g.text_claimed.set(true);
+    }
     let mut items = Vec::new();
     for it in g.children.iter().filter(|c| {
         (c.local == "item" || c.local == "items") && c.prefix == "dcsset"
