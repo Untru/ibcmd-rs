@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 
 use super::{
     ACCOUNT_TYPE_TYPE, DESIGN_TIME_REF_TYPE, FIXED_ARRAY_TYPE, METADATA_OBJECT_REF_TYPE,
-    TYPE_DESCRIPTION_TYPE, builtin_type_qname, ref_family, standard_attribute_codes,
+    TYPE_DESCRIPTION_TYPE, ref_family, standard_attribute_codes,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{Owner, bool_text};
@@ -65,10 +65,12 @@ fn declared_type_excludes_string(
                     found = true;
                     excludes = false;
                 }
-                "Type" | "TypeSet" if is_builtin_reference_set(text) => {
+                "Type" | "TypeSet"
+                    if ibcmd_ir::type_pattern::is_builtin_reference_set_name(text) =>
+                {
                     found = true;
                 }
-                "Type" | "TypeSet" if is_type_set(text) => {
+                "Type" | "TypeSet" if ibcmd_ir::type_pattern::is_type_set_name(text) => {
                     found = true;
                     let name = text.strip_prefix("cfg:")?;
                     let nested = if let Some(result) = resolved.get(name) {
@@ -103,202 +105,21 @@ fn declared_type_excludes_string(
     )
 }
 
-/// Snapshot XML can retain compatibility aliases such as cfg:AnyRef;
-/// compiled rows use the vocabulary's canonical name for the same type id.
-fn is_builtin_reference_set(name: &str) -> bool {
-    ibcmd_1c_vocab::builtin_type_id(name)
-        .and_then(builtin_type_qname)
-        .is_some_and(|name| {
-            FAMILY_TYPE_SET_ORDER.contains(&name)
-                && (name == "cfg:AnyIBRef" || name.ends_with("Ref"))
-        })
+/// The type elements a type description writes, in stored canonical order.
+fn type_node_to_element(node: &ibcmd_ir::type_pattern::TypeNode) -> Element {
+    Element {
+        name: node.tag.to_owned(),
+        prefix: node.prefix.to_owned(),
+        text: node.text.clone(),
+        children: node.children.iter().map(type_node_to_element).collect(),
+        ..Element::default()
+    }
 }
 
-/// A named type is a type set when it stands for many types: a defined
-/// type, a characteristic, any reference, or every object of one family.
-fn is_type_set(name: &str) -> bool {
-    let Some(local) = name.strip_prefix("cfg:") else {
-        return false;
-    };
-    // Every object of one family (`cfg:CatalogRef`, `cfg:DocumentObject`,
-    // `cfg:InformationRegisterRecordSet`, `cfg:ConstantValueManager`) is a
-    // set; the unnamed managers (`cfg:CatalogManager`) and the four unnamed
-    // platform types are types.
-    local.starts_with("DefinedType.")
-        || local.starts_with("Characteristic.")
-        || local == "AnyIBRef"
-        || local == "ConstantValueManager"
-        || (!local.contains('.')
-            && (local.ends_with("Ref")
-                || local.ends_with("Object")
-                || local.ends_with("RecordSet"))
-            && local != "ReportObject")
-}
-
-/// The order the XML writes family type sets in. References follow their
-/// type ids; objects and record sets follow the platform's own order, which
-/// is not their type ids' (every event subscription source of the four
-/// reference trees agrees; `ConstantValueManager` and `ExchangePlanObject`
-/// never meet, nor does `CalculationRegisterRecordSet` meet another set).
-/// Defined types and characteristics keep their stored order, ahead.
-const FAMILY_TYPE_SET_ORDER: &[&str] = &[
-    "cfg:AnyIBRef",
-    "cfg:ExchangePlanRef",
-    "cfg:BusinessProcessRoutePointRef",
-    "cfg:BusinessProcessRef",
-    "cfg:DocumentRef",
-    "cfg:EnumRef",
-    "cfg:ChartOfCalculationTypesRef",
-    "cfg:TaskRef",
-    "cfg:ChartOfCharacteristicTypesRef",
-    "cfg:ChartOfAccountsRef",
-    "cfg:CatalogRef",
-    "cfg:BusinessProcessObject",
-    "cfg:ChartOfCalculationTypesObject",
-    "cfg:ChartOfAccountsObject",
-    "cfg:ChartOfCharacteristicTypesObject",
-    "cfg:ConstantValueManager",
-    "cfg:ExchangePlanObject",
-    "cfg:CatalogObject",
-    "cfg:TaskObject",
-    "cfg:DocumentObject",
-    "cfg:InformationRegisterRecordSet",
-    "cfg:AccountingRegisterRecordSet",
-    "cfg:AccumulationRegisterRecordSet",
-    "cfg:CalculationRegisterRecordSet",
-    "cfg:SequenceRecordSet",
-    "cfg:RecalculationRecordSet",
-];
-
-fn type_set_rank(name: &str) -> usize {
-    FAMILY_TYPE_SET_ORDER
-        .iter()
-        .position(|candidate| *candidate == name)
-        .map_or(0, |position| position + 1)
-}
-
-/// The children a type description writes: `v8:Type` items in stored
-/// order, type sets behind them, then the qualifiers (number, string, date,
-/// binary).
 pub(crate) fn type_children(pattern: &Brace, names: &NameIndex) -> Result<Vec<Element>> {
-    let items = list(pattern)?;
-    if items.first().and_then(Brace::as_str) != Some("Pattern") {
-        bail!("not a type pattern: {}", short(pattern));
-    }
-    let mut types = Vec::new();
-    let mut sets = Vec::new();
-    // Type ids the configuration names nothing by follow the named ones.
-    let mut unnamed = Vec::new();
-    let mut number_q = None;
-    let mut string_q = None;
-    let mut date_q = None;
-    let mut binary_q = None;
-    for entry in &items[1..] {
-        let fields = list(entry)?;
-        let tag = fields.first().and_then(Brace::as_str).unwrap_or_default();
-        match tag {
-            "B" => types.push(leaf("v8:Type", "xs:boolean")),
-            "S" => {
-                types.push(leaf("v8:Type", "xs:string"));
-                let (length, allowed) = if fields.len() >= 3 {
-                    (
-                        atom(&fields[1])?.to_string(),
-                        if atom(&fields[2])? == "0" {
-                            "Fixed"
-                        } else {
-                            "Variable"
-                        },
-                    )
-                } else {
-                    ("0".to_string(), "Variable")
-                };
-                string_q = Some(
-                    el("v8:StringQualifiers")
-                        .child(leaf("v8:Length", length))
-                        .child(leaf("v8:AllowedLength", allowed)),
-                );
-            }
-            "N" => {
-                types.push(leaf("v8:Type", "xs:decimal"));
-                let (digits, fraction, sign) = if fields.len() >= 4 {
-                    (
-                        atom(&fields[1])?.to_string(),
-                        atom(&fields[2])?.to_string(),
-                        if atom(&fields[3])? == "1" {
-                            "Nonnegative"
-                        } else {
-                            "Any"
-                        },
-                    )
-                } else {
-                    ("0".to_string(), "0".to_string(), "Any")
-                };
-                number_q = Some(
-                    el("v8:NumberQualifiers")
-                        .child(leaf("v8:Digits", digits))
-                        .child(leaf("v8:FractionDigits", fraction))
-                        .child(leaf("v8:AllowedSign", sign)),
-                );
-            }
-            "D" => {
-                types.push(leaf("v8:Type", "xs:dateTime"));
-                let fractions = match fields.get(1).and_then(Brace::as_str) {
-                    Some("D") => "Date",
-                    Some("T") => "Time",
-                    _ => "DateTime",
-                };
-                date_q = Some(el("v8:DateQualifiers").child(leaf("v8:DateFractions", fractions)));
-            }
-            "L" => types.push(leaf("v8:Type", "v8:Null")),
-            "R" => {
-                types.push(leaf("v8:Type", "xs:base64Binary"));
-                let (length, allowed) = if fields.len() >= 3 {
-                    (
-                        atom(&fields[1])?.to_string(),
-                        if atom(&fields[2])? == "0" {
-                            "Fixed"
-                        } else {
-                            "Variable"
-                        },
-                    )
-                } else {
-                    ("0".to_string(), "Variable")
-                };
-                binary_q = Some(
-                    el("v8:BinaryDataQualifiers")
-                        .child(leaf("v8:Length", length))
-                        .child(leaf("v8:AllowedLength", allowed)),
-                );
-            }
-            "#" => {
-                let type_id = atom(item(fields, 1)?)?;
-                let name = if let Some(override_qname) = names.type_override(type_id) {
-                    override_qname.to_string()
-                } else if let Some(name) = builtin_type_qname(type_id) {
-                    name.to_string()
-                } else if let Some(name) = names.type_name(type_id) {
-                    format!("cfg:{name}")
-                } else {
-                    unnamed.push(leaf("v8:TypeId", type_id));
-                    continue;
-                };
-                if is_type_set(&name) {
-                    sets.push(leaf("v8:TypeSet", name));
-                } else {
-                    types.push(leaf("v8:Type", name));
-                }
-            }
-            other => bail!("unknown type pattern item {other:?}"),
-        }
-    }
-    sets.sort_by_key(|set| type_set_rank(&set.text));
-    types.extend(sets);
-    types.extend(unnamed);
-    types.extend(number_q);
-    types.extend(string_q);
-    types.extend(date_q);
-    types.extend(binary_q);
-    Ok(types)
+    let resolver = crate::metadata_model::ExportResolver(names);
+    let nodes = ibcmd_ir::type_pattern::encode_designer(pattern, &resolver)?;
+    Ok(nodes.iter().map(type_node_to_element).collect())
 }
 
 /// A type description property (`<Type>`, `<CommandParameterType>`).

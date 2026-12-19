@@ -38,6 +38,7 @@ const SLOTS_V22: &[SlotAccounting] = &[
 const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         id: F_NAME,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderName,
@@ -56,6 +57,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SYNONYM,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderSynonym,
@@ -74,6 +76,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COMMENT,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderComment,
@@ -92,6 +95,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_INCLUDE_HELP_IN_CONTENTS,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(2),
@@ -110,6 +114,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_INCLUDE_IN_COMMAND_INTERFACE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(4),
@@ -128,6 +133,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USE_ONE_COMMAND,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(8),
@@ -146,6 +152,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_EXPLANATION,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(6),
@@ -164,6 +171,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_PICTURE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Picture,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(5),
@@ -185,6 +193,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_CONTENT,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRefList {
             expected_kind: None,
         },

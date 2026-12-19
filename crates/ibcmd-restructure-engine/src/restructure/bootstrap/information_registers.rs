@@ -28,7 +28,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
-    common::{CommonCommand, Header, Localized, validate_registry_identity},
+    common::{Header, Localized, validate_registry_identity},
     export::ObjectNames,
     types::{builtin_type_qname, type_pattern},
     xml::MetadataXml,
@@ -54,7 +54,7 @@ pub(super) struct Member {
 pub(super) struct InformationRegister {
     pub header: Header,
     pub members: Vec<Member>,
-    pub commands: Vec<CommonCommand>,
+    pub commands: Vec<super::common_commands::CommandFacts>,
     slots: Vec<TypeSlot>,
     periodic: bool,
     subordinate: bool,

@@ -839,59 +839,11 @@ impl<'a> Obj<'a> {
         ])
     }
 
-    /// `{4,<present>,<value>,"",<x>,<y>,<load transparent>,0,""}`.
+    /// `{4,<present>,<value>,"",<x>,<y>,<load transparent>,0,""}` -> `<Picture>`
+    /// through the shared picture codec.
     pub fn picture(&self, element: Option<&Element>) -> Result<Brace> {
-        let reference = element
-            .and_then(|picture| picture.child_text("Ref"))
-            .map(str::trim)
-            .unwrap_or_default();
-        let pixel = element.and_then(|picture| picture.child("TransparentPixel"));
-        let coordinate = |name: &str| -> Brace {
-            Brace::atom(pixel.and_then(|pixel| pixel.attr(name)).unwrap_or("-1"))
-        };
-        if reference.is_empty() {
-            return Ok(brace_list![
-                num(4),
-                num(0),
-                brace_list![num(0)],
-                Brace::str(""),
-                coordinate("x"),
-                coordinate("y"),
-                num(1),
-                num(0),
-                Brace::str(""),
-            ]);
-        }
-        let load_transparent = element
-            .and_then(|picture| picture.child_text("LoadTransparent"))
-            .map(str::trim)
-            == Some("true");
-        let value = if let Some(name) = reference.strip_prefix("StdPicture.") {
-            if let Some(code) = std_picture_code(name) {
-                brace_list![num(code)]
-            } else if let Some(uuid) = ibcmd_1c_vocab::standard_picture_uuid(reference) {
-                brace_list![num(0), Brace::uuid(uuid)]
-            } else {
-                bail!("no stored value for {reference}");
-            }
-        } else if reference == "0" {
-            brace_list![num(0)]
-        } else if reference.starts_with("CommonPicture.") {
-            brace_list![num(0), Brace::uuid(&self.resolve(reference)?)]
-        } else {
-            bail!("unsupported picture reference {reference}");
-        };
-        Ok(brace_list![
-            num(4),
-            num(1),
-            value,
-            Brace::str(""),
-            coordinate("x"),
-            coordinate("y"),
-            Brace::flag(load_transparent),
-            num(0),
-            Brace::str(""),
-        ])
+        let picture = crate::metadata_model::projection::picture_from_xml(element)?;
+        crate::metadata_model::projection::picture_brace_for_context(&picture, self.cx)
     }
 
     /// `{{0,<header>},0}`, from compatibility 8.5.1 `{{1,<header>,<colour>},0}`.
@@ -1237,10 +1189,6 @@ fn builtin_command_group(name: &str) -> Option<&'static str> {
 }
 
 /// The platform pictures a reference stores as a bare negative code.
-fn std_picture_code(name: &str) -> Option<i64> {
-    ibcmd_format_schema::pictures::picture_code(name)
-}
-
 /// `{0,<virtual-key code>,<modifiers>}` of a `<Shortcut>`, Shift 4, Ctrl 8,
 /// Alt 16; `{0,0,0}` when empty.
 fn shortcut(text: &str) -> Result<Brace> {

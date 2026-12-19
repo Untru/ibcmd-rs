@@ -12,13 +12,16 @@
 //! extended-configuration references.
 
 use super::*;
+use std::sync::Arc;
+
 use ibcmd_metadata_model::metadata_model::brace::parse_row;
 use ibcmd_metadata_model::metadata_model::export::names::{
     IndexComparison, compare, has_decoder, has_names, has_owned_names, may_own_objects,
     owned_objects, predefined_items, predefined_suffix, root_kinds,
 };
 use ibcmd_metadata_model::metadata_model::export::{
-    ExportContext, NameIndex, decode_object, object_names, owned_object_names, write_document,
+    ExportContext, NameIndex, ObjectNames, decode_object, has_ir_codec, object_names,
+    owned_object_names, try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -91,17 +94,26 @@ fn decode_raw_or_upgraded<T>(
     raw: &[u8],
     file_name: &str,
     kind: Option<&str>,
-    mut op: impl FnMut(&[u8]) -> Result<T>,
+    op: impl FnMut(&[u8]) -> Result<T>,
 ) -> Result<T> {
+    decode_raw_or_upgraded_used(raw, file_name, kind, op).map(|(value, _)| value)
+}
+
+fn decode_raw_or_upgraded_used<T>(
+    raw: &[u8],
+    file_name: &str,
+    kind: Option<&str>,
+    mut op: impl FnMut(&[u8]) -> Result<T>,
+) -> Result<(T, bool)> {
     match op(raw) {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok((value, false)),
         Err(error)
             if error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
         {
             Err(error)
         }
         Err(raw_error) => match upgrade_inflated_row(raw, file_name, kind) {
-            Some(upgraded) => op(&upgraded),
+            Some(upgraded) => op(&upgraded).map(|value| (value, true)),
             None => Err(raw_error),
         },
     }
@@ -361,12 +373,25 @@ pub(super) struct ModelIndexReport {
     pub(super) used_legacy_indexes: bool,
 }
 
+/// One parsed descriptor row for an IR-backed kind, retaining the stored
+/// compressed bytes so a matching export/validation call can reuse the tree.
+struct PreparedRow {
+    stored: Vec<u8>,
+    tree: Arc<ibcmd_metadata_model::metadata_model::brace::Brace>,
+}
+
+enum RenderedRow {
+    Xml(String),
+    Element(ibcmd_metadata_model::metadata_model::xml::Element),
+}
+
 pub(super) struct ModelExport {
     context: ExportContext,
     plan: ModelPlan,
     source_directories: HashMap<String, PathBuf>,
     extension: bool,
     pub(super) report: ModelIndexReport,
+    prepared_rows: HashMap<String, PreparedRow>,
 }
 
 /// The metadata root and owner graph already establish every path boundary.
@@ -462,26 +487,46 @@ impl ModelExport {
                     if !has_names(kind) {
                         return None;
                     }
-                    let result = raw_by_name
-                        .get(row.file_name.as_str())
-                        .ok_or_else(|| anyhow!("no stored row"))
-                        .and_then(|raw| raw_row_text(raw))
-                        .and_then(|raw| {
-                            decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
+                    let retain_row = has_ir_codec(kind);
+                    let result = (|| -> Result<(ObjectNames, Option<(String, PreparedRow)>)> {
+                        let stored = raw_by_name
+                            .get(row.file_name.as_str())
+                            .ok_or_else(|| anyhow!("no stored row"))?
+                            .binary_bytes()?
+                            .into_owned();
+                        let raw = raw_row_bytes(&stored)?;
+                        let ((names, tree), upgraded) = decode_raw_or_upgraded_used(
+                            &raw,
+                            &row.file_name,
+                            Some(kind),
+                            |text| {
                                 let tree = parse_row(text)?;
-                                object_names(kind, &tree)
-                            })
-                        });
+                                let names = object_names(kind, &tree)?;
+                                let retained = retain_row.then(|| Arc::new(tree));
+                                Ok((names, retained))
+                            },
+                        )?;
+                        let prepared = if upgraded {
+                            None
+                        } else {
+                            tree.map(|tree| (row.file_name.clone(), PreparedRow { stored, tree }))
+                        };
+                        Ok((names, prepared))
+                    })();
                     Some((kind, result))
                 })
                 .collect::<Vec<_>>()
         });
         let mut index = NameIndex::default();
+        let mut prepared_rows = HashMap::new();
         for (kind, result) in named {
             match result {
-                Ok(names) => {
+                Ok((names, prepared)) => {
                     *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
                     index.add(&names);
+                    if let Some((file_name, row)) = prepared {
+                        prepared_rows.insert(file_name, row);
+                    }
                 }
                 Err(error) => {
                     let line = format!("{error:#}");
@@ -700,11 +745,60 @@ impl ModelExport {
             source_directories,
             extension: extension_context.is_some(),
             report,
+            prepared_rows,
         })
     }
 
     pub(super) fn names(&self) -> &NameIndex {
         &self.context.names
+    }
+
+    /// Parses a stored descriptor row, reusing the tree retained by the name
+    /// pass when the compressed bytes are the same.
+    fn parse_stored_row<T>(
+        &self,
+        file_name: &str,
+        stored: &[u8],
+        kind: &str,
+        mut op: impl FnMut(&ibcmd_metadata_model::metadata_model::brace::Brace) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(prepared) = self
+            .prepared_rows
+            .get(file_name)
+            .filter(|prepared| prepared.stored.as_slice() == stored)
+        {
+            return op(&prepared.tree);
+        }
+        let raw = raw_row_bytes(stored)?;
+        decode_raw_or_upgraded(&raw, file_name, Some(kind), |text| {
+            let tree = parse_row(text)?;
+            op(&tree)
+        })
+    }
+
+    fn validate_parsed_row(
+        &self,
+        kind: &str,
+        tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+    ) -> Result<()> {
+        if try_decode_descriptor_ir(kind, tree, &self.context)?.is_some() {
+            return Ok(());
+        }
+        decode_object(kind, tree, &self.context).map(|_| ())
+    }
+
+    fn render_parsed_row(
+        &self,
+        kind: &str,
+        file_name: &str,
+        tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+    ) -> Result<RenderedRow> {
+        if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
+            return Ok(RenderedRow::Xml(xml));
+        }
+        Ok(RenderedRow::Element(
+            self.decode_object_for_row(kind, file_name, tree)?,
+        ))
     }
 
     /// Validate known scalar domains without requiring a model output path.
@@ -718,13 +812,9 @@ impl ModelExport {
         else {
             return Ok(());
         };
-        let result = (|| {
-            let raw = raw_row_bytes(stored)?;
-            decode_raw_or_upgraded(&raw, file_name, Some(kind), |text| {
-                let tree = parse_row(text)?;
-                decode_object(kind, &tree, &self.context)
-            })
-        })();
+        let result = self.parse_stored_row(file_name, stored, kind, |tree| {
+            self.validate_parsed_row(kind, tree)
+        });
         if let Err(error) = result
             && (kind == ibcmd_schema::interface::InterfaceLayout::KIND
                 || error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>())
@@ -783,28 +873,31 @@ impl ModelExport {
         }
         let relative_path = self.relative_path(&row.file_name, kind)?;
         Some((|| {
-            let raw = raw_row_bytes(stored)?;
-            let object = decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
-                let tree = parse_row(text)?;
-                self.decode_object_for_row(kind, &row.file_name, &tree)
+            let decoded = self.parse_stored_row(&row.file_name, stored, kind, |tree| {
+                self.render_parsed_row(kind, &row.file_name, tree)
             })?;
-            if self.extension
-                && kind == ibcmd_schema::common_attribute::SessionParameterLayout::KIND
-                && let Some(ext) = extension::active()
-                && let Some(header) = ext.adopted(&row.file_name)
-                && object
-                    .children
-                    .first()
-                    .and_then(|props| props.children.get(3))
-                    .is_some_and(|t| t.children.is_empty() && t.text.is_empty())
-                && header
-                    .properties
-                    .iter()
-                    .any(|(guid, _)| extension::properties::is_type_property(guid))
-            {
-                bail!("adopted SessionParameter controls Type with an empty pattern");
-            }
-            let xml = write_document(&object, &self.context.version);
+            let xml = match decoded {
+                RenderedRow::Xml(xml) => xml,
+                RenderedRow::Element(object) => {
+                    if self.extension
+                        && kind == ibcmd_schema::common_attribute::SessionParameterLayout::KIND
+                        && let Some(ext) = extension::active()
+                        && let Some(header) = ext.adopted(&row.file_name)
+                        && object
+                            .children
+                            .first()
+                            .and_then(|props| props.children.get(3))
+                            .is_some_and(|t| t.children.is_empty() && t.text.is_empty())
+                        && header
+                            .properties
+                            .iter()
+                            .any(|(guid, _)| extension::properties::is_type_property(guid))
+                    {
+                        bail!("adopted SessionParameter controls Type with an empty pattern");
+                    }
+                    write_document(&object, &self.context.version)
+                }
+            };
             Ok(ExtractedMetadataSourceXml {
                 relative_path,
                 xml: xml.into_bytes(),
@@ -830,8 +923,10 @@ impl ModelExport {
         let relative_path = self.relative_path(&row.file_name, kind)?;
         Some((|| {
             let tree = parse_row(row.text.as_bytes())?;
-            let object = decode_object(kind, &tree, &self.context)?;
-            let xml = write_document(&object, &self.context.version);
+            let xml = match self.render_parsed_row(kind, &row.file_name, &tree)? {
+                RenderedRow::Xml(xml) => xml,
+                RenderedRow::Element(object) => write_document(&object, &self.context.version),
+            };
             Ok(ExtractedMetadataSourceXml {
                 relative_path,
                 xml: xml.into_bytes(),
@@ -1315,6 +1410,7 @@ mod tests {
             source_directories,
             extension: false,
             report: ModelIndexReport::default(),
+            prepared_rows: HashMap::new(),
         };
         assert_eq!(
             export.relative_path(attribute, "CommonAttribute"),

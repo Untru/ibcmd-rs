@@ -11,15 +11,13 @@
 use anyhow::{Result, anyhow, bail};
 
 use super::{
-    BORDER_TYPE, COLOR_TYPE, COMMAND_GROUP_CATEGORIES, DATA_LOCK_CONTROL_MODES, FONT_TYPE,
-    HTTP_METHOD_CODES, HTTP_METHODS, HTTP_URL_TEMPLATES, INTEGRATION_CHANNELS,
-    MAIN_SERVER_UNAVAILABLE_BEHAVIORS, MESSAGE_DIRECTIONS, PARAMETER_USE_MODES, REPRESENTATIONS,
-    RETURN_VALUES_REUSE, REUSE_SESSIONS, STD_PICTURE_CODES, TEMPLATE_TYPES, TRANSFER_DIRECTIONS,
-    WEB_OPERATIONS, WEB_PARAMETERS, standard_namespace,
+    BORDER_TYPE, COLOR_TYPE, DATA_LOCK_CONTROL_MODES, FONT_TYPE, HTTP_METHOD_CODES, HTTP_METHODS,
+    HTTP_URL_TEMPLATES, INTEGRATION_CHANNELS, MESSAGE_DIRECTIONS, REUSE_SESSIONS, TEMPLATE_TYPES,
+    TRANSFER_DIRECTIONS, WEB_OPERATIONS, WEB_PARAMETERS, standard_namespace,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
-    Header, bool_text, code_text, header, header_elements, localized_element, type_element,
+    Header, bool_text, code_text, header, header_elements,
 };
 use crate::metadata_model::export::{
     Build, ExportContext, GeneratedTypeName, NameIndex, ObjectNames, atom, el, item, leaf, list,
@@ -36,6 +34,9 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     if kind == "ExternalDataSource" {
         return crate::metadata_model::external_data_source::decode(row, &context.names);
     }
+    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
+        return crate::metadata_model::ir_codec::export_element(codec, row, context);
+    }
     let root = list(row)?;
     if atom(item(root, 0)?)? != "1" {
         bail!("not a descriptor row: {}", short(row));
@@ -43,7 +44,6 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     let payload = item(root, 1)?;
     let names = &context.names;
     match kind {
-        "CommonModule" => common_module(payload),
         "CommonPicture" => common_picture(payload),
         "CommonTemplate" => common_template(payload),
         "Role" => header_only("Role", payload, "6"),
@@ -51,8 +51,6 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         "XDTOPackage" => xdto_package(payload),
         "PaletteColor" => palette_color(payload, names),
         "StyleItem" => style_item(payload, names),
-        "CommandGroup" => command_group(payload, names),
-        "CommonCommand" => common_command(payload, context),
         "Bot" => bot(payload, names),
         "WSReference" => ws_reference(payload),
         "IntegrationService" => integration_service(root),
@@ -127,27 +125,6 @@ fn only_collection<'a>(root: &'a [Brace], class: &str) -> Result<&'a [Brace]> {
 
 // ---------------------------------------------------------------------------
 // Simple records.
-
-/// `{12,<header>,ordinary,server,external,privileged,global,managed,reuse,
-/// server call}`
-fn common_module(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "12", "CommonModule")?;
-    let head = header(item(fields, 1)?)?;
-    let properties = header_properties(&head)?
-        .child(flag("Global", item(fields, 6)?)?)
-        .child(flag("ClientManagedApplication", item(fields, 7)?)?)
-        .child(flag("Server", item(fields, 3)?)?)
-        .child(flag("ExternalConnection", item(fields, 4)?)?)
-        .child(flag("ClientOrdinaryApplication", item(fields, 2)?)?)
-        .child(flag("ServerCall", item(fields, 9)?)?)
-        .child(flag("Privileged", item(fields, 5)?)?)
-        .child(coded(
-            "ReturnValuesReuse",
-            item(fields, 8)?,
-            RETURN_VALUES_REUSE,
-        )?);
-    Ok(object("CommonModule", &head.uuid).child(properties))
-}
 
 /// `{4,<header>,choice,appearance}`
 fn common_picture(payload: &Brace) -> Result<Element> {
@@ -438,118 +415,11 @@ fn palette_color(payload: &Brace, names: &NameIndex) -> Result<Element> {
 // ---------------------------------------------------------------------------
 // Pictures, commands, groups, bots.
 
-/// `{4,<present>,{0}|{<code>}|{0,<uuid>},"",<x>,<y>,<load transparent>,0,""}`
-/// -> `<Picture>`: the inverse of `common::Picture::to_brace`.
+/// `{4|3,<present>,{0}|{<code>}|{0,<uuid>},"",<x>,<y>,<load transparent>,0[,""]}`
+/// -> `<Picture>`: the shared picture codec rendered for the legacy XML DOM.
 fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = list(node)?;
-    if atom(item(fields, 0)?)? != "4" {
-        bail!("not a picture: {}", short(node));
-    }
-    if atom(item(fields, 1)?)? == "0" {
-        return Ok(el("Picture"));
-    }
-    let reference = match list(item(fields, 2)?)? {
-        [code] => {
-            let code = number(code)?;
-            let name = STD_PICTURE_CODES
-                .iter()
-                .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
-                .ok_or_else(|| anyhow!("unknown picture code {code}"))?;
-            format!("StdPicture.{name}")
-        }
-        [zero, uuid] if atom(zero)? == "0" => {
-            let uuid = atom(uuid)?;
-            match ibcmd_1c_vocab::standard_picture_name(uuid) {
-                Some(name) => name.to_string(),
-                None => match names.name(uuid) {
-                    Some(name) => name.to_string(),
-                    // A common picture that no longer exists.
-                    None => format!("0:{uuid}"),
-                },
-            }
-        }
-        _ => bail!("unsupported picture {}", short(node)),
-    };
-    let mut element = el("Picture")
-        .child(leaf("xr:Ref", reference))
-        .child(leaf("xr:LoadTransparent", bool_text(item(fields, 6)?)?));
-    let (x, y) = (atom(item(fields, 4)?)?, atom(item(fields, 5)?)?);
-    if x != "-1" || y != "-1" {
-        element
-            .children
-            .push(el("xr:TransparentPixel").attr("x", x).attr("y", y));
-    }
-    Ok(element)
-}
-
-/// `{3,<picture>,category,representation,<tooltip>,{0},<header>}`
-fn command_group(payload: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = record(payload, "3", "CommandGroup")?;
-    let head = header(item(fields, 6)?)?;
-    let properties = header_properties(&head)?
-        .child(coded("Representation", item(fields, 3)?, REPRESENTATIONS)?)
-        .child(localized_element("ToolTip", item(fields, 4)?)?)
-        .child(picture(item(fields, 1)?, names)?)
-        .child(coded(
-            "Category",
-            item(fields, 2)?,
-            COMMAND_GROUP_CATEGORIES,
-        )?);
-    Ok(object("CommandGroup", &head.uuid).child(properties))
-}
-
-/// A command's `{1,<group>}` -> a platform group's name, `CommandGroup.X`,
-/// or `0:<uuid>`: the inverse of `common::command_group_uuid`.
-fn command_group_text(node: &Brace, names: &NameIndex) -> Result<String> {
-    let uuid = atom(item(list(node)?, 1)?)?;
-    if let Some((_, name)) = ibcmd_1c_vocab::COMMON_COMMAND_GROUPS
-        .iter()
-        .find(|(candidate, _)| *candidate == uuid)
-    {
-        return Ok(name.to_string());
-    }
-    Ok(match names.name(uuid) {
-        Some(name) => name.to_string(),
-        None => format!("0:{uuid}"),
-    })
-}
-
-/// `{2,{1,{2,<uuid>,<class>},{9,<picture>,representation,<tooltip>,1,
-/// <shortcut>,help,{1,<group>},<parameter type>,<header>,modifies data,use
-/// mode,behaviour}}}`
-fn common_command(payload: &Brace, context: &ExportContext) -> Result<Element> {
-    let names = &context.names;
-    let fields = record(payload, "2", "CommonCommand")?;
-    let body = list(item(fields, 1)?)?;
-    let details = record(item(body, 2)?, "9", "CommonCommand")?;
-    let head = header(item(details, 9)?)?;
-    let properties = header_properties(&head)?
-        .child(leaf("Group", command_group_text(item(details, 7)?, names)?))
-        .child(coded("Representation", item(details, 2)?, REPRESENTATIONS)?)
-        .child(localized_element("ToolTip", item(details, 3)?)?)
-        .child(picture(item(details, 1)?, names)?)
-        .child(leaf(
-            "Shortcut",
-            crate::metadata_model::objects::export::shortcut(item(details, 5)?)?,
-        ))
-        .child(flag("IncludeHelpInContents", item(details, 6)?)?)
-        .child(type_element(
-            "CommandParameterType",
-            item(details, 8)?,
-            names,
-        )?)
-        .child(coded(
-            "ParameterUseMode",
-            item(details, 11)?,
-            PARAMETER_USE_MODES,
-        )?)
-        .child(flag("ModifiesData", item(details, 10)?)?)
-        .child(coded(
-            "OnMainServerUnavalableBehavior",
-            item(details, 12)?,
-            MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
-        )?);
-    Ok(object("CommonCommand", &head.uuid).child(properties))
+    let picture = crate::metadata_model::projection::picture_from_brace(node, names)?;
+    Ok(crate::metadata_model::projection::picture_to_xml(&picture))
 }
 
 /// `{1,<header>,predefined,<picture>}`
@@ -799,22 +669,31 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     if kind == "ExternalDataSource" {
         return crate::metadata_model::external_data_source::names(row);
     }
+    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
+        return crate::metadata_model::ir_codec::names(codec, row);
+    }
     let root = list(row)?;
     let fields = list(item(root, 1)?)?;
     let mut children = Vec::new();
     let mut types = Vec::new();
-    let head = match kind {
-        "CommonModule" | "CommonPicture" | "CommonTemplate" | "Role" | "Style" | "XDTOPackage"
-        | "PaletteColor" | "Bot" => header(item(fields, 1)?)?,
-        "WebSocketClient" => {
+    use ibcmd_format_schema::metadata_kind::{CommonObjectKind as K, common_object_kind};
+    let head = match common_object_kind(kind) {
+        Some(
+            K::CommonPicture
+            | K::CommonTemplate
+            | K::Role
+            | K::Style
+            | K::XdtoPackage
+            | K::PaletteColor
+            | K::Bot,
+        ) => header(item(fields, 1)?)?,
+        Some(K::WebSocketClient) => {
             return Ok(
                 crate::metadata_model::websocket_client::WebSocketClient::from_brace(row)?.names(),
             );
         }
-        "StyleItem" => header(item(fields, 3)?)?,
-        "CommandGroup" => header(item(fields, 6)?)?,
-        "CommonCommand" => header(item(list(item(list(item(fields, 1)?)?, 2)?)?, 9)?)?,
-        "WSReference" => {
+        Some(K::StyleItem) => header(item(fields, 3)?)?,
+        Some(K::WsReference) => {
             let head = header(item(fields, 2)?)?;
             types.push(manager_name(
                 format!("WSReferenceManager.{}", head.name),
@@ -823,7 +702,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             )?);
             head
         }
-        "IntegrationService" => {
+        Some(K::IntegrationService) => {
             let head = header(item(fields, 1)?)?;
             types.push(manager_name(
                 format!("IntegrationServiceManager.{}", head.name),
@@ -851,7 +730,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             }
             head
         }
-        "HTTPService" => {
+        Some(K::HttpService) => {
             let head = header(item(fields, 2)?)?;
             for stored in only_collection(root, HTTP_URL_TEMPLATES)? {
                 let template = list(stored)?;
@@ -872,7 +751,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             }
             head
         }
-        "WebService" => {
+        Some(K::WebService) => {
             let head = header(item(fields, 2)?)?;
             for stored in only_collection(root, WEB_OPERATIONS)? {
                 let operation = list(stored)?;
@@ -891,7 +770,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             }
             head
         }
-        other => bail!("{other} is not a common kind"),
+        _ => bail!("{kind} is not a common kind"),
     };
     Ok(ObjectNames {
         type_definition: None,

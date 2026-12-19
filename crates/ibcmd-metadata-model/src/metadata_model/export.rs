@@ -439,8 +439,36 @@ pub struct ObjectNames {
     pub type_definition: Option<Brace>,
 }
 
+/// Names a canonical model contributes to a [`NameIndex`].
+pub trait ModelNames {
+    fn names(&self) -> Result<ObjectNames>;
+}
+
+impl ModelNames for ibcmd_ir::ir::IrObject {
+    fn names(&self) -> Result<ObjectNames> {
+        let kind = self.kind.xml_name();
+        let mut children = Vec::new();
+        if self.child_names.len() == self.child_uuids.len() {
+            for (name, uuid) in self.child_names.iter().zip(&self.child_uuids) {
+                children.push((format!("{kind}.{}.{}", self.name(), name), uuid.clone()));
+            }
+        }
+        Ok(ObjectNames {
+            uuid: self.uuid.clone(),
+            full_name: format!("{kind}.{}", self.name()),
+            children,
+            types: Vec::new(),
+            string_types: Vec::new(),
+            type_definition: None,
+        })
+    }
+}
+
 /// Decodes one stored row into the object's model (its XML element).
 pub fn decode_object(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
+    if let Some(codec) = super::ir_codec::for_kind(kind) {
+        return super::ir_codec::export_element(codec, row, context);
+    }
     use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
     match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
         Some(Group::Objects) => super::objects::export::decode(kind, row, context),
@@ -483,6 +511,9 @@ pub fn export_standalone_form_descriptor(
 
 /// What one stored row contributes to a name index.
 pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
+    if let Some(codec) = super::ir_codec::for_kind(kind) {
+        return super::ir_codec::names(codec, row);
+    }
     use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
     match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
         Some(Group::Objects) => super::objects::export::names(kind, row),
@@ -585,9 +616,53 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
     }
 }
 
+/// Whether a kind exports through the schema-driven IR codec rather than the
+/// legacy DOM model path.
+pub fn has_ir_codec(kind: &str) -> bool {
+    super::ir_codec::for_kind(kind).is_some()
+}
+
+/// Decodes a parsed descriptor row directly into canonical IR for kinds with
+/// a schema-driven IR codec. Non-IR kinds return `None`.
+pub fn try_decode_descriptor_ir(
+    kind: &str,
+    tree: &Brace,
+    context: &ExportContext,
+) -> Result<Option<ibcmd_ir::IrObject>> {
+    let Some(codec) = super::ir_codec::for_kind(kind) else {
+        return Ok(None);
+    };
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = super::ExportResolver(&context.names);
+    Ok(Some(super::ir_codec::decode_row_ir(
+        codec, tree, profile, &resolver,
+    )?))
+}
+
+/// Exports a parsed descriptor row of an IR-backed kind directly to Designer
+/// XML, without building or re-parsing a DOM.
+pub fn try_export_descriptor_xml(
+    kind: &str,
+    tree: &Brace,
+    context: &ExportContext,
+) -> Result<Option<String>> {
+    let Some(codec) = super::ir_codec::for_kind(kind) else {
+        return Ok(None);
+    };
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = super::ExportResolver(&context.names);
+    let object = super::ir_codec::decode_row_ir(codec, tree, profile, &resolver)?;
+    Ok(Some(
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(&object, profile, &resolver)?,
+    ))
+}
+
 /// A stored row (inflated, BOM optional) -> the XML file text.
 pub fn export_descriptor(kind: &str, row: &[u8], context: &ExportContext) -> Result<String> {
     let tree = parse_row(row)?;
+    if let Some(xml) = try_export_descriptor_xml(kind, &tree, context)? {
+        return Ok(xml);
+    }
     let object = decode_object(kind, &tree, context)?;
     Ok(write_document(&object, &context.version))
 }

@@ -1929,6 +1929,7 @@ const FORM_SLOTS_V50: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_FORM_GROUP,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -1947,6 +1948,7 @@ const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_FORM_WINDOW_OPENING_MODE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&WINDOW_OPENING_MODE_ALL_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -1965,6 +1967,7 @@ const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_FORM_COMMAND_BAR_LOCATION,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&COMMAND_BAR_LOCATION_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -1983,6 +1986,7 @@ const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_FORM_CHILD_ITEMS_WIDTH,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&CHILD_ITEMS_WIDTH_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2001,6 +2005,7 @@ const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_FORM_AUTO_FILL_CHECK,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2052,6 +2057,7 @@ const FORM_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_FORM_CHILD_ITEMS_TITLE_LOCATION,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&CHILD_ITEMS_TITLE_LOCATION_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormRootTrailer {
@@ -2078,6 +2084,7 @@ const FORM_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_FORM_SHOW_COMMAND_BAR,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::Absent,
@@ -2166,6 +2173,7 @@ const TABLE_SLOTS_V55: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_TABLE_DATA_PATH,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2184,6 +2192,7 @@ const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_TABLE_USE_ALTERNATION_ROW_COLOR,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2202,6 +2211,7 @@ const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_TABLE_HORIZONTAL_LINES,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2220,6 +2230,7 @@ const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_TABLE_VERTICAL_LINES,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2238,6 +2249,7 @@ const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_TABLE_AUTO_MARK_INCOMPLETE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2256,6 +2268,7 @@ const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_TABLE_SEARCH_ON_INPUT,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&SEARCH_ON_INPUT_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2323,6 +2336,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_HORIZONTAL_LINES_BWA,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2349,6 +2363,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_VERTICAL_LINES_BWA,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2375,6 +2390,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_USE_ALTERNATION_ROW_COLOR_BWA,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2401,6 +2417,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_ROW_SELECTION_MODE,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&ROW_SELECTION_MODE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2427,6 +2444,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_COMPLEX_SETTINGS_VIEW_MODE,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&COMPLEX_SETTINGS_VIEW_MODE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::Absent,
@@ -2449,6 +2467,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_MARK_REQUIRED_COMPLETE,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2475,6 +2494,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_HIERARCHY_PANEL_LOCATION,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&HIERARCHY_PANEL_LOCATION_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2501,6 +2521,7 @@ const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_CELL_HYPERLINKS_REPRESENTATION,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&CELL_HYPERLINKS_REPRESENTATION_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2562,6 +2583,7 @@ const INPUT_SLOTS_V37: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 const INPUT_FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_INPUT_AUTO_MARK_INCOMPLETE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2580,6 +2602,7 @@ const INPUT_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_FIELD_EDIT_MODE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&FIELD_EDIT_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2598,6 +2621,7 @@ const INPUT_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_FIELD_CELL_HYPERLINK,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2652,6 +2676,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_MARK_REQUIRED_COMPLETE,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2678,6 +2703,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_AUTO_EDIT_MODE,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&AUTO_EDIT_MODE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2704,6 +2730,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_SHOW_TITLE_IN_CARD,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2730,6 +2757,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_WIDTH_IN_CARD,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&WIDTH_IN_CARD_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2756,6 +2784,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_AUTO_WIDTH_IN_TABLE,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&AUTO_WIDTH_IN_TABLE_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2782,6 +2811,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_CELL_HYPERLINK_REPRESENTATION,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&CELL_HYPERLINK_REPRESENTATION_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2808,6 +2838,7 @@ const INPUT_DELTA_V8_5_1: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_INPUT_CELL_HYPERLINK_DISPLAY_VARIANT,
+            since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Enum(&CELL_HYPERLINK_DISPLAY_VARIANT_VALUES),
             min_profile: ProfileId::V8_5_1,
             brace: BraceSlot::FormItemTail {
@@ -2871,6 +2902,7 @@ const CHECK_BOX_FIELDS_V8_3_27: &[FieldSpec] = &[
     INPUT_FIELDS_V8_3_27[2],
     FieldSpec {
         id: F_FIELD_CHECK_BOX_TYPE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&CHECK_BOX_TYPE_ALL_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2911,6 +2943,7 @@ const PICTURE_FIELD_FIELDS_V8_3_27: &[FieldSpec] = &[
     INPUT_FIELDS_V8_3_27[2],
     FieldSpec {
         id: F_ITEM_TEXT_COLOR,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -2932,6 +2965,7 @@ const PICTURE_FIELD_FIELDS_V8_3_27: &[FieldSpec] = &[
 const PICTURE_FIELD_EXTRA_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
     spec: FieldSpec {
         id: F_ITEM_PICTURE_COLOR,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_5_1,
         brace: BraceSlot::Absent,
@@ -2990,6 +3024,7 @@ const BUTTON_SLOTS_V31: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 const BUTTON_FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_BUTTON_DEFAULT_BUTTON,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -3008,6 +3043,7 @@ const BUTTON_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_BUTTON_SHAPE_REPRESENTATION,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -3026,6 +3062,7 @@ const BUTTON_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_ITEM_BACK_COLOR,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -3100,6 +3137,7 @@ const BUTTON_SLOTS_V34_TAIL: &[SlotAccounting] = &[
 const BUTTON_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
     spec: FieldSpec {
         id: F_BUTTON_IMPORTANCE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&BUTTON_IMPORTANCE_VALUES),
         min_profile: ProfileId::V8_5_1,
         brace: BraceSlot::FormItemTail {
@@ -3150,6 +3188,7 @@ const GROUP_SLOTS_V22: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
 const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
     id: F_PAGE_GROUP,
+    since: crate::SchemaRevision::V3,
     value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
     min_profile: ProfileId::V8_3_27,
     brace: BraceSlot::Absent,
@@ -3170,6 +3209,7 @@ const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
 const PAGE_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
     spec: FieldSpec {
         id: F_PAGE_SCROLL_ON_COMPRESS,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
         min_profile: ProfileId::V8_5_1,
         brace: BraceSlot::Absent,
@@ -3215,6 +3255,7 @@ pub const PAGE_DELTAS: &[ProfileDelta] = &[ProfileDelta {
 const USUAL_GROUP_FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_USUAL_GROUP_GROUP,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -3233,6 +3274,7 @@ const USUAL_GROUP_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USUAL_GROUP_REPRESENTATION,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&USUAL_GROUP_REPRESENTATION_2_21_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -3251,6 +3293,7 @@ const USUAL_GROUP_FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USUAL_GROUP_CONTROL_REPRESENTATION,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&CONTROL_REPRESENTATION_ALL_VALUES),
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Absent,
@@ -3289,6 +3332,7 @@ const DECORATION_SLOTS_V12: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
 const PICTURE_DECORATION_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
     id: F_ITEM_TEXT_COLOR,
+    since: crate::SchemaRevision::V3,
     value_kind: ValueKind::Str,
     min_profile: ProfileId::V8_3_27,
     brace: BraceSlot::Absent,

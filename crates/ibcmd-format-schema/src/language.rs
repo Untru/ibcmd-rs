@@ -23,6 +23,7 @@ const SLOTS_V1: &[SlotAccounting] = &[
 const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         id: F_NAME,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderName,
@@ -41,6 +42,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SYNONYM,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderSynonym,
@@ -59,6 +61,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COMMENT,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::HeaderComment,
@@ -77,6 +80,7 @@ const FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_LANGUAGE_CODE,
+        since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::Tuple(2),

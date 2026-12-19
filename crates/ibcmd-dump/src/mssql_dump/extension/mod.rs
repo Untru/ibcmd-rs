@@ -74,7 +74,6 @@ const STATE_NOT_CONTROLLED: u8 = 0;
 const STATE_RECORDED: u8 = 2;
 const STATE_EXTENDED: u8 = 3;
 const STATE_NOTIFY: u8 = 4;
-const EVENT_SUBSCRIPTION_SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
 
 /// Property id every adopted object lists when the platform prints
 /// `ExtendedConfigurationObject` for it.
@@ -113,73 +112,11 @@ pub(crate) struct NormalizedDescriptor {
     pub adopted: Vec<AdoptedHeader>,
 }
 
-/// The identity tuple and tail fields of an md header depend on its marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeaderSpelling {
-    /// `{3,{1,0,<uuid>},name,synonym,comment,<tail of 4>}`.
-    Current,
-    /// `{2,{1,0,<uuid>},name,synonym,comment,<tail of 3>}` ends at the base UUID.
-    WithoutAddedValues,
-    /// `{1,{0,0,<uuid>},name,synonym,comment,<tail of 2>}`.
-    Older,
-}
-
-impl HeaderSpelling {
-    fn ordinary_tail(self) -> String {
-        match self {
-            Self::Current => format!("0,0,{NIL_UUID},0"),
-            Self::WithoutAddedValues => format!("0,0,{NIL_UUID}"),
-            Self::Older => "0,0".to_owned(),
-        }
-    }
-
-    fn opening(self) -> &'static str {
-        match self {
-            Self::Current => "{3,",
-            Self::WithoutAddedValues => "{2,",
-            Self::Older => "{1,",
-        }
-    }
-}
-
-/// The next `{1,0,<uuid>}` (preceded by `{3,` or `{2,`) or `{0,0,<uuid>}` (preceded by
-/// `{1,`) at or after `from`: the index of its `{`, the spelling.
-fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
-    let mut from = from;
-    loop {
-        let current = text[from..].find("{1,0,").map(|found| from + found);
-        let older = text[from..].find("{0,0,").map(|found| from + found);
-        let (start, spelling) = match (current, older) {
-            (None, None) => return None,
-            (Some(current), None) => (current, HeaderSpelling::Current),
-            (None, Some(older)) => (older, HeaderSpelling::Older),
-            (Some(current), Some(older)) if current <= older => (current, HeaderSpelling::Current),
-            (Some(_), Some(older)) => (older, HeaderSpelling::Older),
-        };
-        let uuid_start = start + 5;
-        let bytes = text.as_bytes();
-        let before = text[..start].trim_end_matches(WHITESPACE);
-        let spelling = if spelling == HeaderSpelling::Current
-            && before.ends_with(HeaderSpelling::WithoutAddedValues.opening())
-        {
-            HeaderSpelling::WithoutAddedValues
-        } else {
-            spelling
-        };
-        let shaped = bytes.get(uuid_start + 36) == Some(&b'}')
-            && is_uuid(&text[uuid_start..uuid_start + 36])
-            && before.ends_with(spelling.opening());
-        if shaped {
-            return Some((start, spelling));
-        }
-        from = start + 5;
-    }
-}
-
 /// Every adopted header of `text` rewritten to the ordinary tail of its
-/// spelling. Text without an adopted header comes back unchanged.
+/// revision using the parsed brace tree and the shared `MdObjectHeader` codec.
+/// Text without an adopted header comes back unchanged.
 pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
-    normalize_headers(text, HeaderTarget::Original)
+    normalize_adopted_headers(text, HeaderTarget::Original)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,188 +125,204 @@ enum HeaderTarget {
     ReferenceDecoder,
 }
 
-fn normalize_headers(text: &str, target: HeaderTarget) -> Result<NormalizedDescriptor> {
+fn normalize_adopted_headers(text: &str, target: HeaderTarget) -> Result<NormalizedDescriptor> {
+    use ibcmd_restructure::brace::{parse_row, serialize};
+
+    let had_bom = text.starts_with('\u{feff}');
+    let root = parse_row(text.as_bytes()).context("descriptor row is not a brace record")?;
     let mut adopted = Vec::new();
-    let mut output = String::with_capacity(text.len());
-    let mut copied = 0usize;
-    let mut search = 0usize;
-    while let Some((identity_start, spelling)) = next_identity(text, search) {
-        search = identity_start + 5;
-        let uuid = &text[identity_start + 5..identity_start + 41];
-        let before = text[..identity_start].trim_end_matches(WHITESPACE);
-        let open = before.len() - spelling.opening().len();
-        let Some(header_end) = scan_braced_end(text, open) else {
-            continue;
-        };
-        let Some(tail_start) = header_tail_start(text, open, header_end) else {
-            continue;
-        };
-        if tail_start < copied {
-            continue;
-        }
-        let tail = &text[tail_start..header_end - 1];
-        let fields = split_top_level_fields(tail)?;
-        if fields.first().map(|field| field.trim()) == Some("0") {
-            // An ordinary header; nothing to remember.
-            search = header_end.max(search);
-            continue;
-        }
-        let header = parse_adopted_tail(uuid, &fields, spelling)?;
-        // The reference name index and ordinary metadata decoder both require
-        // the current header. A validated compact adoption has no added values,
-        // so its ordinary projection can supply the empty count losslessly.
-        let projection = if target == HeaderTarget::ReferenceDecoder
-            && spelling == HeaderSpelling::WithoutAddedValues
-        {
-            HeaderSpelling::Current
-        } else {
-            spelling
-        };
-        output.push_str(&text[copied..open]);
-        output.push_str(projection.opening());
-        output.push_str(&text[before.len()..tail_start]);
-        output.push_str(&projection.ordinary_tail());
-        copied = header_end - 1;
-        adopted.push(header);
-        search = search.max(header_end);
-    }
+    let normalized = normalize_brace_node(root, target, &mut adopted)?;
     if adopted.is_empty() {
         return Ok(NormalizedDescriptor {
             text: text.to_owned(),
             adopted,
         });
     }
-    output.push_str(&text[copied..]);
+    let mut output = serialize(&normalized);
+    if had_bom {
+        output.insert(0, '\u{feff}');
+    }
     Ok(NormalizedDescriptor {
         text: output,
         adopted,
     })
 }
 
-fn parse_adopted_tail(
-    uuid: &str,
-    fields: &[&str],
-    spelling: HeaderSpelling,
-) -> Result<AdoptedHeader> {
-    let field = |index: usize| -> Result<&str> {
-        fields
-            .get(index)
-            .map(|field| field.trim())
-            .ok_or_else(|| anyhow!("adopted header {uuid} ends before field {index}"))
+fn normalize_brace_node(
+    node: ibcmd_restructure::brace::Brace,
+    target: HeaderTarget,
+    adopted: &mut Vec<AdoptedHeader>,
+) -> Result<ibcmd_restructure::brace::Brace> {
+    use ibcmd_restructure::brace::Brace;
+
+    let Brace::List(items) = node else {
+        return Ok(node);
     };
-    if field(0)? != "1" {
-        bail!(
-            "header {uuid} has object belonging {:?}; only 0 and 1 are known",
-            field(0)?
-        );
-    }
-    let count: usize = field(1)?.parse().map_err(|_| {
-        anyhow!(
-            "adopted header {uuid} has a bad property count {:?}",
-            field(1)
-        )
-    })?;
-    if count > fields.len().saturating_sub(2) / 2 {
-        bail!("adopted header {uuid} ends inside its property list");
-    }
-    let mut properties = Vec::with_capacity(count);
-    let mut index = 2usize;
-    for _ in 0..count {
-        let guid = field(index)?;
-        let state: u8 = field(index + 1)?.parse().map_err(|_| {
-            anyhow!(
-                "adopted header {uuid} has a bad state {:?} for {guid}",
-                field(index + 1)
-            )
-        })?;
-        let supported_state = matches!(
-            state,
-            STATE_NOT_CONTROLLED | STATE_RECORDED | STATE_EXTENDED
-        ) || (state == STATE_NOTIFY
-            && (guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
-                || guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)));
-        if !is_uuid(guid) || !supported_state {
-            bail!("adopted header {uuid} has an unknown property entry {guid},{state}");
+    if is_brace_header(&items) {
+        let original = Brace::List(items);
+        let (revision, header) =
+            ibcmd_ir::md_header::MdObjectHeader::decode_with_revision(&original)
+                .context("invalid md header in descriptor row")?;
+        if header.belonging != ibcmd_ir::md_header::ObjectBelonging::Adopted {
+            return Ok(original);
         }
-        properties.push((guid.to_ascii_lowercase(), state));
-        index += 2;
+        adopted.push(adopted_header_from_codec(&header)?);
+        return Ok(normalized_ordinary_header(&original, revision, target));
     }
-    // Root and object projection use different UUIDs and can run separately.
-    // Reject contradictory states before either path can use the header.
-    let uncontrolled: std::collections::BTreeSet<&str> = properties
-        .iter()
-        .filter(|(_, state)| *state == STATE_NOT_CONTROLLED)
-        .map(|(id, _)| id.as_str())
-        .collect();
-    if let Some((guid, _)) = properties
-        .iter()
-        .find(|(id, state)| *state != STATE_NOT_CONTROLLED && uncontrolled.contains(id.as_str()))
-    {
-        bail!("adopted header {uuid} has conflicting states for property {guid}");
+    let mut normalized = Vec::with_capacity(items.len());
+    for item in items {
+        normalized.push(normalize_brace_node(item, target, adopted)?);
     }
-    if spelling == HeaderSpelling::Older && index == fields.len() {
-        return Ok(AdoptedHeader {
-            uuid: uuid.to_ascii_lowercase(),
-            properties,
-            extended_object: None,
-            added_values: Vec::new(),
-        });
+    Ok(Brace::List(normalized))
+}
+
+fn is_brace_header(items: &[ibcmd_restructure::brace::Brace]) -> bool {
+    use ibcmd_restructure::brace::Brace;
+
+    if items.len() < 5 {
+        return false;
     }
-    let extended = field(index)?;
-    if !is_uuid(extended) {
-        bail!("adopted header {uuid} has a bad extended object {extended:?}");
+    let Some(tag) = items[0].as_atom() else {
+        return false;
+    };
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+    if !MdHeaderRevision::from_tag(tag).is_some_and(|revision| revision != MdHeaderRevision::V0) {
+        return false;
     }
-    index += 1;
-    let extended_object = (extended != NIL_UUID).then(|| extended.to_ascii_lowercase());
-    let added: usize = if spelling == HeaderSpelling::WithoutAddedValues {
-        0
+    matches!(items[1], Brace::List(ref identity) if identity.len() == 3)
+        && matches!(items[2], Brace::Str(_))
+        && matches!(items[3], Brace::List(_))
+        && matches!(items[4], Brace::Str(_))
+}
+
+fn normalized_ordinary_header(
+    original: &ibcmd_restructure::brace::Brace,
+    revision: ibcmd_format_schema::md_object::MdHeaderRevision,
+    target: HeaderTarget,
+) -> ibcmd_restructure::brace::Brace {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+    use ibcmd_restructure::brace::Brace;
+
+    let items = original.as_list().expect("header list");
+    let upgrade_v2 = target == HeaderTarget::ReferenceDecoder && revision == MdHeaderRevision::V2;
+    let tag = if upgrade_v2 {
+        MdHeaderRevision::V3.tag()
     } else {
-        let count = field(index)?
-            .parse()
-            .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value count"))?;
-        index += 1;
-        count
+        revision.tag()
     };
-    if added > (fields.len() - index) / 3 {
-        bail!("adopted header {uuid} ends inside an added value");
+    let mut out = vec![
+        Brace::atom(tag),
+        items[1].clone(),
+        items[2].clone(),
+        items[3].clone(),
+        items[4].clone(),
+    ];
+    if upgrade_v2 || revision == MdHeaderRevision::V3 {
+        out.extend([
+            Brace::num(0),
+            Brace::num(0),
+            Brace::nil_uuid(),
+            Brace::num(0),
+        ]);
+    } else if revision == MdHeaderRevision::V2 {
+        out.extend([Brace::num(0), Brace::num(0), Brace::nil_uuid()]);
+    } else {
+        // V1 ordinary layout: leading native belonging and zero legacy states.
+        out.extend([Brace::num(0), Brace::num(0)]);
     }
-    let mut added_values = Vec::with_capacity(added);
-    for _ in 0..added {
-        let guid = field(index)?.to_ascii_lowercase();
-        if uncontrolled.contains(guid.as_str()) {
-            bail!("adopted header {uuid} adds a value for uncontrolled property {guid}");
-        }
-        let state: u8 = field(index + 1)?
-            .parse()
-            .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value state"))?;
-        let value = fields
-            .get(index + 2)
-            .ok_or_else(|| anyhow!("adopted header {uuid} ends inside an added value"))?
-            .trim();
-        added_values.push((guid, state, value.to_owned()));
-        index += 3;
-    }
-    if index != fields.len() {
-        bail!(
-            "adopted header {uuid} has {} trailing fields",
-            fields.len() - index
-        );
-    }
+    Brace::List(out)
+}
+
+fn adopted_header_from_codec(
+    header: &ibcmd_ir::md_header::MdObjectHeader,
+) -> Result<AdoptedHeader> {
+    let state_code = |state: ibcmd_ir::md_header::PropertyState| -> Result<u8> {
+        state
+            .brace_code()
+            .parse::<u8>()
+            .map_err(|_| anyhow!("unsupported property state code"))
+    };
+    let properties = header
+        .property_states
+        .iter()
+        .map(|(guid, state)| Ok((guid.clone(), state_code(*state)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let added_values = header
+        .added_values
+        .iter()
+        .map(|(guid, state, value)| {
+            Ok((guid.clone(), state_code(*state)?, brace_text_compact(value)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(AdoptedHeader {
-        uuid: uuid.to_ascii_lowercase(),
+        uuid: header.uuid.clone(),
         properties,
-        extended_object,
+        extended_object: header.extended_configuration_object.clone(),
         added_values,
     })
 }
 
-fn is_uuid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
+fn brace_text_compact(node: &ibcmd_restructure::brace::Brace) -> String {
+    use ibcmd_restructure::brace::Brace;
+
+    fn write(out: &mut String, node: &Brace) {
+        match node {
+            Brace::Atom(value) => out.push_str(value),
+            Brace::Str(value) => {
+                out.push('"');
+                for ch in value.chars() {
+                    if ch == '"' {
+                        out.push('"');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            }
+            Brace::List(items) => {
+                out.push('{');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write(out, item);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    let mut out = String::new();
+    write(&mut out, node);
+    out
+}
+
+#[cfg(test)]
+pub(super) fn adopted_header_from_fields(
+    uuid: &str,
+    fields: &[&str],
+    revision: ibcmd_format_schema::md_object::MdHeaderRevision,
+) -> Result<AdoptedHeader> {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let (tag, identity) = match revision {
+        MdHeaderRevision::V1 => ("1", "0"),
+        MdHeaderRevision::V2 => ("2", "1"),
+        MdHeaderRevision::V3 => ("3", "1"),
+        other => bail!("unsupported adopted header revision {}", other.tag()),
+    };
+    let text = format!(
+        "{{{tag},{{{identity},0,{uuid}}},\"\",{{0}},\"\",{}}}",
+        fields.join(",")
+    );
+    let node = ibcmd_restructure::brace::parse_row(text.as_bytes())?;
+    let (decoded, header) = ibcmd_ir::md_header::MdObjectHeader::decode_with_revision(&node)?;
+    if decoded != revision {
+        bail!("adopted header revision mismatch");
+    }
+    if header.belonging != ibcmd_ir::md_header::ObjectBelonging::Adopted {
+        bail!("header is not adopted");
+    }
+    adopted_header_from_codec(&header)
 }
 
 /// The index just past the `}` that closes the braced value opened at `open`.
@@ -411,68 +364,6 @@ fn skip_string(bytes: &[u8], mut from: usize) -> Option<usize> {
             return Some(quote + 1);
         }
     }
-}
-
-/// Where the tail of the md header at `open..end` starts: after the comment
-/// and its comma, i.e. after the fifth top-level field.
-fn header_tail_start(text: &str, open: usize, end: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut index = open + 1;
-    for _ in 0..5 {
-        while index < end && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        match *bytes.get(index)? {
-            b'{' => index = scan_braced_end(text, index)?,
-            b'"' => index = skip_string(bytes, index + 1)?,
-            _ => {
-                while index < end && !matches!(bytes[index], b',' | b'}') {
-                    index += 1;
-                }
-            }
-        }
-        while index < end && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b',') {
-            return None;
-        }
-        index += 1;
-    }
-    (index < end).then_some(index)
-}
-
-/// The top-level, comma separated fields of `tail` (no surrounding braces),
-/// untrimmed.
-fn split_top_level_fields(tail: &str) -> Result<Vec<&str>> {
-    let bytes = tail.as_bytes();
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                index = skip_string(bytes, index + 1)
-                    .ok_or_else(|| anyhow!("unterminated string in an md header tail"))?;
-                continue;
-            }
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| anyhow!("unbalanced braces in an md header tail"))?
-            }
-            b',' if depth == 0 => {
-                fields.push(&tail[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    fields.push(&tail[start..]);
-    Ok(fields)
 }
 
 /// Reads the references of the configuration an extension extends, on the
@@ -1928,7 +1819,7 @@ struct NormalizedRow {
 #[doc(hidden)]
 pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    Ok(normalize_headers(body, HeaderTarget::ReferenceDecoder)?.text)
+    Ok(normalize_adopted_headers(body, HeaderTarget::ReferenceDecoder)?.text)
 }
 
 /// Decode a reference row once, retaining the base identities that have
@@ -1936,7 +1827,7 @@ pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
 #[doc(hidden)]
 pub fn normalize_reference_descriptor(text: &str) -> Result<(String, BTreeMap<String, String>)> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = normalize_headers(body, HeaderTarget::ReferenceDecoder)?;
+    let normalized = normalize_adopted_headers(body, HeaderTarget::ReferenceDecoder)?;
     let mut implicit = BTreeMap::new();
     for header in normalized.adopted {
         let Some(base) = header.extended_object else {
@@ -2239,7 +2130,13 @@ mod tests {
     #[test]
     fn conflicting_uncontrolled_properties_are_rejected_before_root_projection() {
         let guid = properties::guid_for("Configuration", "DefaultRunMode").unwrap();
-        let parse = |fields: &[&str]| parse_adopted_tail(NIL_UUID, fields, HeaderSpelling::Current);
+        let parse = |fields: &[&str]| {
+            adopted_header_from_fields(
+                NIL_UUID,
+                fields,
+                ibcmd_format_schema::md_object::MdHeaderRevision::V3,
+            )
+        };
         assert!(parse(&["1", "1", guid, "0", NIL_UUID, "0"]).is_ok());
         assert!(parse(&["1", "1", guid, "2", NIL_UUID, "0"]).is_ok());
         for (first, second) in [("0", "2"), ("3", "0")] {
@@ -2247,10 +2144,10 @@ mod tests {
         }
         assert!(parse(&["1", "1", guid, "0", NIL_UUID, "1", guid, "3", "1"]).is_err());
         assert!(
-            parse_adopted_tail(
+            adopted_header_from_fields(
                 NIL_UUID,
                 &["1", "2", guid, "0", guid, "2"],
-                HeaderSpelling::Older
+                ibcmd_format_schema::md_object::MdHeaderRevision::V1
             )
             .is_err()
         );

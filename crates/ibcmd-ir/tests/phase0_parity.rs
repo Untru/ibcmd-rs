@@ -1019,6 +1019,7 @@ fn review_regressions_entities_pictures_headers_defaults_and_fail_closed_checks(
         IrValue::Picture(PictureIr::Ref {
             reference: "CommonPicture.Logo".into(),
             load_transparent: false,
+            pixel: None,
         }),
     );
     sub.set(subsystem::F_CONTENT, IrValue::RefList(vec![]));
@@ -1054,6 +1055,7 @@ fn review_regressions_entities_pictures_headers_defaults_and_fail_closed_checks(
         Some(&IrValue::Picture(PictureIr::Ref {
             reference: "CommonPicture.Logo".into(),
             load_transparent: false,
+            pixel: None,
         }))
     );
 
@@ -1063,6 +1065,7 @@ fn review_regressions_entities_pictures_headers_defaults_and_fail_closed_checks(
         IrValue::Picture(PictureIr::Ref {
             reference: "CommonPicture.Logo".into(),
             load_transparent: true,
+            pixel: None,
         }),
     );
     assert!(encode_edt_mdo(&bad_pic, ProfileId::V8_5_1).is_err());

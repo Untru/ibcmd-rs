@@ -143,7 +143,7 @@ pub struct VersionsBlobPatchReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CommonModuleXmlProperties {
+pub struct CommonModuleProperties {
     pub uuid: String,
     pub name: String,
     pub synonyms: Vec<LocalizedString>,
@@ -182,7 +182,7 @@ pub enum ReturnValuesReuse {
 
 #[derive(Debug, Clone)]
 pub struct PackedCommonModuleMetadataBlob {
-    pub properties: CommonModuleXmlProperties,
+    pub properties: CommonModuleProperties,
     pub blob: Vec<u8>,
     pub plain_bytes: usize,
     pub output_sha256: String,
@@ -1572,7 +1572,7 @@ pub fn metadata_xml_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
 }
 
 pub fn common_module_metadata_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
-    let properties = parse_common_module_xml_properties(xml)?;
+    let properties = parse_common_module_properties(xml)?;
     Ok(vec![
         format!(
             "CommonModule metadata XML {} ({}) is an editable source projection, but not a complete native Config metadata row",
@@ -6153,167 +6153,92 @@ fn metadata_xml_base_free_shape(xml: &[u8], object_kind: &str) -> Result<Metadat
     Ok(shape)
 }
 
-pub fn parse_common_module_xml_properties(xml: &[u8]) -> Result<CommonModuleXmlProperties> {
-    let mut reader = Reader::from_reader(xml);
-    let mut buffer = Vec::new();
-    let mut path = Vec::<String>::new();
+pub fn parse_common_module_properties(xml: &[u8]) -> Result<CommonModuleProperties> {
+    let version = xml::MetadataXml::parse(xml)
+        .ok()
+        .and_then(|doc| doc.root.attr("version").map(str::to_owned))
+        .unwrap_or_else(|| "2.20".to_owned());
+    let profile = ibcmd_format_schema::ProfileId::from_xml_version(&version)
+        .unwrap_or(ibcmd_format_schema::ProfileId::V8_3_27);
+    let object = ibcmd_ir::xml_codec::decode_metadata_xml(
+        xml,
+        ibcmd_format_schema::ObjectKind::CommonModule,
+        profile,
+        true,
+    )?;
+    common_module_properties_from_ir(&object)
+}
 
-    let mut uuid = None::<String>;
-    let mut name = None::<String>;
-    let mut comment = None::<String>;
-    let mut synonyms = Vec::<LocalizedString>::new();
-    let mut pending_synonym_lang = None::<String>;
-    let mut pending_synonym_content = None::<String>;
-    let mut global = None::<String>;
-    let mut client_managed_application = None::<String>;
-    let mut server = None::<String>;
-    let mut external_connection = None::<String>;
-    let mut client_ordinary_application = None::<String>;
-    let mut server_call = None::<String>;
-    let mut privileged = None::<String>;
-    let mut return_values_reuse = None::<String>;
-
-    loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if local == "CommonModule"
-                    && let Some(value) = xml_attr_value(&event, "uuid")
-                {
-                    uuid = Some(normalize_uuid_text(&value)?);
-                }
-                if path_ends_with(&path, &["CommonModule", "Properties"]) {
-                    if local == "Name" {
-                        name = Some(String::new());
-                    } else if local == "Comment" {
-                        comment = Some(String::new());
-                    }
-                }
-                if path_ends_with(&path, &["CommonModule", "Properties", "Synonym"])
-                    && local == "item"
-                {
-                    pending_synonym_lang = None;
-                    pending_synonym_content = None;
-                }
-                path.push(local);
-            }
-            Ok(Event::Empty(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if local == "CommonModule" {
-                    if let Some(value) = xml_attr_value(&event, "uuid") {
-                        uuid = Some(normalize_uuid_text(&value)?);
-                    }
-                } else if path_ends_with(&path, &["CommonModule", "Properties"])
-                    && local == "Comment"
-                {
-                    comment = Some(String::new());
-                }
-            }
-            Ok(Event::Text(text)) => {
-                let value = text.xml_content()?;
-                let value = unescape(value.as_ref())?;
-                append_common_module_xml_text(
-                    &path,
-                    value.as_ref(),
-                    &mut name,
-                    &mut comment,
-                    &mut pending_synonym_lang,
-                    &mut pending_synonym_content,
-                    &mut global,
-                    &mut client_managed_application,
-                    &mut server,
-                    &mut external_connection,
-                    &mut client_ordinary_application,
-                    &mut server_call,
-                    &mut privileged,
-                    &mut return_values_reuse,
-                );
-            }
-            Ok(Event::CData(text)) => {
-                append_common_module_xml_text(
-                    &path,
-                    text.xml_content()?.as_ref(),
-                    &mut name,
-                    &mut comment,
-                    &mut pending_synonym_lang,
-                    &mut pending_synonym_content,
-                    &mut global,
-                    &mut client_managed_application,
-                    &mut server,
-                    &mut external_connection,
-                    &mut client_ordinary_application,
-                    &mut server_call,
-                    &mut privileged,
-                    &mut return_values_reuse,
-                );
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                let value = if let Some(ch) = reference.resolve_char_ref()? {
-                    ch.to_string()
-                } else {
-                    let entity = reference.decode()?;
-                    resolve_xml_entity(entity.as_ref())
-                        .ok_or_else(|| anyhow!("unrecognized XML entity: {entity}"))?
-                        .to_string()
-                };
-                append_common_module_xml_text(
-                    &path,
-                    &value,
-                    &mut name,
-                    &mut comment,
-                    &mut pending_synonym_lang,
-                    &mut pending_synonym_content,
-                    &mut global,
-                    &mut client_managed_application,
-                    &mut server,
-                    &mut external_connection,
-                    &mut client_ordinary_application,
-                    &mut server_call,
-                    &mut privileged,
-                    &mut return_values_reuse,
-                );
-            }
-            Ok(Event::End(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if local == "item"
-                    && path_ends_with(&path, &["CommonModule", "Properties", "Synonym", "item"])
-                {
-                    if let Some(lang) = pending_synonym_lang.take() {
-                        synonyms.push(LocalizedString {
-                            lang,
-                            content: pending_synonym_content.take().unwrap_or_default(),
-                        });
-                    }
-                    pending_synonym_content = None;
-                }
-                let _ = path.pop();
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
+/// Projects already decoded `CommonModule` IR into the staging properties view.
+pub fn common_module_properties_from_ir(
+    object: &ibcmd_ir::ir::IrObject,
+) -> Result<CommonModuleProperties> {
+    use ibcmd_format_schema::common_module as cm;
+    use ibcmd_format_schema::md_object;
+    use ibcmd_ir::ir::IrValue;
+    let string = |id: ibcmd_format_schema::FieldId| -> Result<String> {
+        object
+            .get(id)
+            .and_then(IrValue::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("CommonModule missing property {id:?}"))
+    };
+    let flag = |id: ibcmd_format_schema::FieldId| -> Result<bool> {
+        object
+            .get(id)
+            .and_then(IrValue::as_bool)
+            .ok_or_else(|| anyhow!("CommonModule missing property {id:?}"))
+    };
+    let synonyms = object
+        .get(md_object::F_SYNONYM)
+        .and_then(IrValue::as_localized)
+        .unwrap_or(&[])
+        .iter()
+        .map(|(lang, content)| LocalizedString {
+            lang: lang.clone(),
+            content: content.clone(),
+        })
+        .collect();
+    let reuse_code = object
+        .get(cm::F_RETURN_VALUES_REUSE)
+        .and_then(IrValue::as_str)
+        .and_then(|value| cm::RETURN_VALUES_REUSE.from_xml(Some(value)))
+        .ok_or_else(|| {
+            anyhow!(
+                "CommonModule missing or unsupported property {:?}",
+                cm::F_RETURN_VALUES_REUSE
+            )
+        })?;
+    let return_values_reuse = match reuse_code.brace.parse::<u8>() {
+        Ok(0) => ReturnValuesReuse::DontUse,
+        Ok(1) => ReturnValuesReuse::DuringRequest,
+        Ok(2) => ReturnValuesReuse::DuringSession,
+        _ => {
+            return Err(anyhow!(
+                "unsupported ReturnValuesReuse code: {}",
+                reuse_code.brace
+            ));
         }
-        buffer.clear();
-    }
-
-    Ok(CommonModuleXmlProperties {
-        uuid: uuid.ok_or_else(|| anyhow!("CommonModule uuid not found in XML"))?,
-        name: name.ok_or_else(|| anyhow!("CommonModule Properties/Name not found in XML"))?,
+    };
+    let name = string(md_object::F_NAME)?;
+    let comment = object
+        .get(md_object::F_COMMENT)
+        .and_then(IrValue::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok(CommonModuleProperties {
+        uuid: object.uuid.clone(),
+        name,
         synonyms,
-        comment: comment.unwrap_or_default(),
-        global: parse_required_xml_bool("Global", global)?,
-        client_managed_application: parse_required_xml_bool(
-            "ClientManagedApplication",
-            client_managed_application,
-        )?,
-        server: parse_required_xml_bool("Server", server)?,
-        external_connection: parse_required_xml_bool("ExternalConnection", external_connection)?,
-        client_ordinary_application: parse_required_xml_bool(
-            "ClientOrdinaryApplication",
-            client_ordinary_application,
-        )?,
-        server_call: parse_required_xml_bool("ServerCall", server_call)?,
-        privileged: parse_required_xml_bool("Privileged", privileged)?,
-        return_values_reuse: parse_return_values_reuse(return_values_reuse)?,
+        comment,
+        global: flag(cm::F_GLOBAL)?,
+        client_managed_application: flag(cm::F_CLIENT_MANAGED_APPLICATION)?,
+        server: flag(cm::F_SERVER)?,
+        external_connection: flag(cm::F_EXTERNAL_CONNECTION)?,
+        client_ordinary_application: flag(cm::F_CLIENT_ORDINARY_APPLICATION)?,
+        server_call: flag(cm::F_SERVER_CALL)?,
+        privileged: flag(cm::F_PRIVILEGED)?,
+        return_values_reuse,
     })
 }
 
@@ -6469,101 +6394,6 @@ fn patch_configuration_metadata_text(
 pub fn replace_1c_value_if_different(text: &mut String, range: Range<usize>, replacement: &str) {
     if !one_c_values_equal_ignoring_ws(&text[range.clone()], replacement) {
         text.replace_range(range, replacement);
-    }
-}
-
-fn parse_required_xml_bool(name: &str, value: Option<String>) -> Result<bool> {
-    parse_required_metadata_bool("CommonModule", name, value)
-}
-
-fn parse_required_metadata_bool(kind: &str, name: &str, value: Option<String>) -> Result<bool> {
-    let value = value.ok_or_else(|| anyhow!("{kind} Properties/{name} not found in XML"))?;
-    match value.trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(anyhow!("invalid {kind} boolean {name}: {other}")),
-    }
-}
-
-fn parse_return_values_reuse(value: Option<String>) -> Result<ReturnValuesReuse> {
-    let value = value
-        .ok_or_else(|| anyhow!("CommonModule Properties/ReturnValuesReuse not found in XML"))?;
-    match value.trim() {
-        "DontUse" => Ok(ReturnValuesReuse::DontUse),
-        "DuringRequest" => Ok(ReturnValuesReuse::DuringRequest),
-        "DuringSession" => Ok(ReturnValuesReuse::DuringSession),
-        other => Err(anyhow!("unsupported ReturnValuesReuse value: {other}")),
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
-)]
-fn append_common_module_xml_text(
-    path: &[String],
-    value: &str,
-    name: &mut Option<String>,
-    comment: &mut Option<String>,
-    pending_synonym_lang: &mut Option<String>,
-    pending_synonym_content: &mut Option<String>,
-    global: &mut Option<String>,
-    client_managed_application: &mut Option<String>,
-    server: &mut Option<String>,
-    external_connection: &mut Option<String>,
-    client_ordinary_application: &mut Option<String>,
-    server_call: &mut Option<String>,
-    privileged: &mut Option<String>,
-    return_values_reuse: &mut Option<String>,
-) {
-    if path_ends_with(path, &["CommonModule", "Properties", "Name"]) {
-        name.get_or_insert_with(String::new).push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "Comment"]) {
-        comment.get_or_insert_with(String::new).push_str(value);
-    } else if path_ends_with(
-        path,
-        &["CommonModule", "Properties", "Synonym", "item", "lang"],
-    ) {
-        pending_synonym_lang
-            .get_or_insert_with(String::new)
-            .push_str(value);
-    } else if path_ends_with(
-        path,
-        &["CommonModule", "Properties", "Synonym", "item", "content"],
-    ) {
-        pending_synonym_content
-            .get_or_insert_with(String::new)
-            .push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "Global"]) {
-        global.get_or_insert_with(String::new).push_str(value);
-    } else if path_ends_with(
-        path,
-        &["CommonModule", "Properties", "ClientManagedApplication"],
-    ) {
-        client_managed_application
-            .get_or_insert_with(String::new)
-            .push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "Server"]) {
-        server.get_or_insert_with(String::new).push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "ExternalConnection"]) {
-        external_connection
-            .get_or_insert_with(String::new)
-            .push_str(value);
-    } else if path_ends_with(
-        path,
-        &["CommonModule", "Properties", "ClientOrdinaryApplication"],
-    ) {
-        client_ordinary_application
-            .get_or_insert_with(String::new)
-            .push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "ServerCall"]) {
-        server_call.get_or_insert_with(String::new).push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "Privileged"]) {
-        privileged.get_or_insert_with(String::new).push_str(value);
-    } else if path_ends_with(path, &["CommonModule", "Properties", "ReturnValuesReuse"]) {
-        return_values_reuse
-            .get_or_insert_with(String::new)
-            .push_str(value);
     }
 }
 
@@ -7358,7 +7188,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_common_module_xml_properties() {
+    fn parses_common_module_properties() {
         let xml = br#"
 <MetaDataObject xmlns:v8="urn:v8">
   <CommonModule uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
@@ -7388,7 +7218,7 @@ mod tests {
 </MetaDataObject>
 "#;
 
-        let properties = super::parse_common_module_xml_properties(xml).unwrap();
+        let properties = super::parse_common_module_properties(xml).unwrap();
 
         assert_eq!(properties.uuid, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa");
         assert_eq!(properties.name, "BankServer");

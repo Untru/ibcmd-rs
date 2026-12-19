@@ -53,16 +53,27 @@ pub(crate) struct Header {
 }
 
 pub(crate) fn header(node: &Brace) -> Result<Header> {
-    let items = list(node)?;
-    if atom(item(items, 0)?)? != "3" || items.len() != 9 {
-        bail!("not an md header: {}", short(node));
-    }
-    let identity = list(item(items, 1)?)?;
+    let decoded = ibcmd_ir::md_header::MdObjectHeader::decode(node)?;
+    // The legacy exporter preserves the stored synonym bytes verbatim: a
+    // multiline string may hold a stored CRLF (`\r\r\n` in the row), while the
+    // canonical IR header value is LF-normalized.
+    let raw = node.as_list().ok_or_else(|| anyhow!("not a brace list"))?;
+    let items = if raw.len() == 2 && raw[0].as_atom() == Some("0") && raw[1].as_list().is_some() {
+        raw[1]
+            .as_list()
+            .ok_or_else(|| anyhow!("bad wrapped header"))?
+    } else {
+        raw
+    };
+    let synonym = items
+        .get(3)
+        .cloned()
+        .unwrap_or_else(|| crate::metadata_model::common::localized_brace(&decoded.synonym));
     Ok(Header {
-        uuid: atom(item(identity, 2)?)?.to_string(),
-        name: string(item(items, 2)?)?.to_string(),
-        synonym: item(items, 3)?.clone(),
-        comment: string(item(items, 4)?)?.to_string(),
+        uuid: decoded.uuid,
+        name: decoded.name,
+        synonym,
+        comment: decoded.comment,
     })
 }
 

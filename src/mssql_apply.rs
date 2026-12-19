@@ -1357,7 +1357,7 @@ fn selected_storage_file_names_with_originals(
         };
         let owner_relative_slashes = owner_relative.to_string_lossy().replace('\\', "/");
         let (family, owner_uuid) = if owner_relative_slashes.starts_with("CommonModules/") {
-            let properties = crate::module_blob::parse_common_module_xml_properties(&owner_xml)?;
+            let properties = crate::module_blob::parse_common_module_properties(&owner_xml)?;
             ("CommonModule".to_owned(), properties.uuid)
         } else {
             let properties = crate::module_blob::parse_simple_metadata_xml_properties(&owner_xml)?;

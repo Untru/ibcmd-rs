@@ -8,6 +8,7 @@ use ibcmd_metadata_model::metadata_model::{
     brace::{Brace as ModelBrace, parse_row_strict, serialize_row},
     common::Subsystem,
     export::{NameIndex, names::owned_objects_strict, owned_object_names},
+    projection::validate_picture_identity,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -22,10 +23,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::{
-    command_groups::{typed, validate_picture_identity},
-    registry_only::VerifiedDescriptor,
-};
+use super::{command_groups::typed, registry_only::VerifiedDescriptor};
 use crate::{
     restructure::caches::{
         help_props::Entry as HelpEntry,
@@ -221,15 +219,19 @@ pub(super) fn collect_tree(
 /// Build `c4629235` (`HELP_PROPS`) entries for all subsystems in recursive
 /// pre-order. Every subsystem carries property `12` (`Picture`), even when the
 /// picture is empty.
-pub(super) fn help_entries(subsystems: &[Subsystem]) -> Vec<HelpEntry> {
+pub(super) fn help_entries(subsystems: &[Subsystem]) -> Result<Vec<HelpEntry>> {
     subsystems
         .iter()
-        .map(|subsystem| HelpEntry {
-            key: subsystem.header.uuid.clone(),
-            props: vec![typed(
-                layout::SUBSYSTEM_PICTURE,
-                subsystem.picture.to_brace(),
-            )],
+        .map(|subsystem| {
+            let picture = ibcmd_ir::picture_codec::encode_brace(
+                &subsystem.picture,
+                &ibcmd_ir::ir::MapResolver::default(),
+                "subsystem picture",
+            )?;
+            Ok(HelpEntry {
+                key: subsystem.header.uuid.clone(),
+                props: vec![typed(layout::SUBSYSTEM_PICTURE, picture)],
+            })
         })
         .collect()
 }

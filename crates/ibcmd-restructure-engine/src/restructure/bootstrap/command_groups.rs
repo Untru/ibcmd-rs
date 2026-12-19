@@ -1,14 +1,16 @@
 //! Shared native command property map and typed initial command-group facts.
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_format_schema::command_group as cg;
+use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_ir::ir::{IrObject, PictureIr};
+use ibcmd_ir::si_project::project_command_group_si;
 use ibcmd_metadata_model::metadata_model::{
-    DescriptorContext, ObjectXml,
-    common::{
-        CommandGroup, CommonCommand, Picture, PictureSource, crlf_strings, localized_brace,
-        validate_registry_identity,
-    },
-    compile_descriptor,
+    ContextResolver, DescriptorContext,
+    common::{Header, Localized, crlf_strings, localized_brace, validate_registry_identity},
+    compile_descriptor, decode_metadata_element,
     export::object_names,
+    projection,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -42,7 +44,7 @@ pub(super) fn physical_owner(kind: &str) -> bool {
 struct OwnerCommandProof {
     class: &'static str,
     stored: Vec<Brace>,
-    commands: Vec<CommonCommand>,
+    commands: Vec<super::common_commands::CommandFacts>,
 }
 
 /// Complete, owner-scoped inline command proof. A physical planner may
@@ -129,7 +131,7 @@ impl PhysicalCommands {
         Ok(())
     }
 
-    pub fn commands(&self, owner: &str) -> &[CommonCommand] {
+    pub fn commands(&self, owner: &str) -> &[super::common_commands::CommandFacts] {
         self.owners
             .get(owner)
             .map_or(&[], |proof| proof.commands.as_slice())
@@ -203,48 +205,53 @@ impl PhysicalCommands {
     }
 }
 
-/// Called only after the complete descriptor was recompiled and matched in
-/// the closed staged source context.
-pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Result<CommandGroup> {
-    let doc = MetadataXml::parse(xml)?;
-    let element = doc.object()?;
-    let props = element
-        .child("Properties")
-        .context("command group properties")?;
-    let group = CommandGroup::from_xml(
-        &ObjectXml {
-            element,
-            kind: layout::COMMAND_GROUP_KIND,
-            uuid: element
-                .attr("uuid")
-                .context("command group identity")?
-                .to_owned(),
-            name: props
-                .child_text("Name")
-                .context("command group name")?
-                .to_owned(),
-            path,
-        },
-        context,
-    )?;
-    ensure!(
-        !ibcmd_metadata_model::metadata_model::common::is_native_command_group_identity(
-            &group.header.uuid
-        ),
-        "command group aliases a native command group"
-    );
-    validate_picture_identity(&group.picture)?;
-    Ok(group)
+/// Command-group facts used by the service-cache bootstrap. They are
+/// projected from the shared schema-driven IR object, not re-parsed here.
+pub(super) struct CommandGroupFacts {
+    pub header: Header,
+    pub picture: PictureIr,
+    pub category: i64,
+    pub representation: i64,
+    pub tooltip: Localized,
 }
 
-/// Native stores an explicit missing-picture UUID without a metadata owner;
-/// independently measured opaque picture controls retain that typed wire
-/// value. Validate identity spelling rather than refusing a legitimate loss.
-pub(super) fn validate_picture_identity(picture: &Picture) -> Result<()> {
-    if let PictureSource::Uuid(id) = &picture.source {
-        super::wire_uuid(id).context("invalid picture UUID")?;
-    }
-    Ok(())
+/// Called only after the complete descriptor was recompiled and matched in
+/// the closed staged source context.
+pub(super) fn decode(
+    xml: &[u8],
+    _path: &Path,
+    context: &DescriptorContext,
+) -> Result<CommandGroupFacts> {
+    let doc = MetadataXml::parse(xml)?;
+    let element = doc.object()?;
+    ensure!(
+        element.name == cg::KIND,
+        "command group descriptor kind mismatch"
+    );
+    let object = decode_metadata_element(element, ObjectKind::CommandGroup, context)?;
+    command_group_facts(&object, context)
+}
+
+fn command_group_facts(
+    object: &IrObject,
+    context: &DescriptorContext,
+) -> Result<CommandGroupFacts> {
+    ensure!(
+        !cg::is_native_command_group_identity(&object.uuid),
+        "command group aliases a native command group"
+    );
+    let profile = ProfileId::from_xml_version(&context.version)
+        .context("unsupported metadata XML version for command group projection")?;
+    let resolver = ContextResolver(context);
+    let si = project_command_group_si(object, profile, &resolver)?;
+    let picture = projection::resolve_picture_for_storage(&si.picture, context)?;
+    Ok(CommandGroupFacts {
+        header: projection::header(object),
+        picture,
+        category: si.category,
+        representation: si.representation,
+        tooltip: si.tooltip,
+    })
 }
 
 pub(super) fn typed(property: layout::TypedProperty, value: Brace) -> (String, Brace) {
@@ -256,9 +263,9 @@ pub(super) fn typed(property: layout::TypedProperty, value: Brace) -> (String, B
 
 pub(super) fn add(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
-    groups: &[CommandGroup],
-    commands: &[CommonCommand],
-    owned_commands: &[&CommonCommand],
+    groups: &[CommandGroupFacts],
+    commands: &[super::common_commands::CommandFacts],
+    owned_commands: &[&super::common_commands::CommandFacts],
 ) -> Result<Vec<Entry>> {
     if groups.is_empty() && commands.is_empty() && owned_commands.is_empty() {
         return Ok(Vec::new());
@@ -279,11 +286,16 @@ pub(super) fn add(
     }
     for group in groups {
         let key = &group.header.uuid;
+        let picture = ibcmd_ir::picture_codec::encode_brace(
+            &group.picture,
+            &ibcmd_ir::ir::MapResolver::default(),
+            "command group picture",
+        )?;
         group_help.push(Entry {
             key: key.clone(),
             props: vec![
                 typed(layout::CATEGORY, Brace::num(group.category)),
-                typed(layout::PICTURE, group.picture.to_brace()),
+                typed(layout::PICTURE, picture),
                 typed(layout::REPRESENTATION, Brace::num(group.representation)),
             ],
         });

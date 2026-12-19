@@ -16,8 +16,10 @@
 
 pub mod builtin_types;
 pub mod catalog;
+pub mod command_group;
 pub mod command_interface;
 pub mod commands;
+pub mod common_command;
 pub mod common_module;
 pub mod configuration;
 pub mod configuration_root;
@@ -29,8 +31,10 @@ pub mod form_events;
 pub mod form_v85_rules;
 pub mod form_xml_order;
 pub mod language;
+pub mod md_object;
 pub mod metadata_kind;
 pub mod mxl;
+pub mod picture;
 pub mod pictures;
 pub mod profiles;
 pub mod role;
@@ -38,7 +42,8 @@ pub mod role_rights;
 pub mod standard_attribute_bag;
 pub mod subsystem;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 /// Supported platform format profiles.
 ///
@@ -77,6 +82,14 @@ impl ProfileId {
         }
     }
 
+    /// Maps a Designer XML `version="..."` attribute to its profile.
+    pub fn from_xml_version(version: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|profile| profile.xml_version() == version)
+    }
+
     /// Whether Designer XML `<MetaDataObject>` declares `xmlns:pal`.
     pub const fn has_palette_namespace(self) -> bool {
         matches!(self, Self::V8_5_1 | Self::V8_5_4)
@@ -95,13 +108,29 @@ impl ProfileId {
     }
 }
 
+/// Revision of the metadata class/property schema.
+///
+/// Revisions are ordered: writing to an older schema revision simply omits
+/// every property declared with a newer [`FieldSpec::since`] value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SchemaRevision {
+    /// Baseline metadata schema revision.
+    V3,
+    /// Next schema revision; properties introduced here are dropped when
+    /// targeting [`SchemaRevision::V3`].
+    V4,
+}
+
 /// Canonical object or form-element kinds modeled by this schema crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjectKind {
     Configuration,
     Language,
     Role,
+    Style,
     CommonModule,
+    CommonCommand,
+    CommandGroup,
     Subsystem,
     Catalog,
     Form,
@@ -121,7 +150,10 @@ impl ObjectKind {
         ObjectKind::Configuration,
         ObjectKind::Language,
         ObjectKind::Role,
+        ObjectKind::Style,
         ObjectKind::CommonModule,
+        ObjectKind::CommonCommand,
+        ObjectKind::CommandGroup,
         ObjectKind::Subsystem,
         ObjectKind::Catalog,
         ObjectKind::Form,
@@ -142,7 +174,10 @@ impl ObjectKind {
             Self::Configuration => "Configuration",
             Self::Language => "Language",
             Self::Role => "Role",
+            Self::Style => "Style",
             Self::CommonModule => "CommonModule",
+            Self::CommonCommand => "CommonCommand",
+            Self::CommandGroup => "CommandGroup",
             Self::Subsystem => "Subsystem",
             Self::Catalog => "Catalog",
             Self::Form => "Form",
@@ -164,7 +199,10 @@ impl ObjectKind {
             Self::Configuration => Some("mdclass:Configuration"),
             Self::Language => None,
             Self::Role => Some("mdclass:Role"),
+            Self::Style => Some("mdclass:Style"),
             Self::CommonModule => Some("mdclass:CommonModule"),
+            Self::CommonCommand => Some("mdclass:CommonCommand"),
+            Self::CommandGroup => Some("mdclass:CommandGroup"),
             Self::Subsystem => Some("mdclass:Subsystem"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Form
@@ -231,6 +269,9 @@ pub enum ValueKind {
     DesignTimeRef { expected_kind: Option<&'static str> },
     DesignTimeRefList { expected_kind: Option<&'static str> },
     Picture,
+    CommandGroup,
+    Shortcut,
+    TypeDescription,
     Enum(&'static ValueMap),
     VersionToken,
 }
@@ -244,9 +285,12 @@ pub enum BraceSlot {
     /// `InterfaceCompatibilityMode` stored across `(38, 62)`).
     TuplePair(usize, usize),
     /// Inside the standard `{3,{1,0,<uuid>},"Name",<synonym>,"Comment",...}` header at slot 1.
+    HeaderUuid,
     HeaderName,
     HeaderSynonym,
     HeaderComment,
+    HeaderBelonging,
+    HeaderExtendedObject,
     /// Logical slot in a rev-59 Form 12-member root trailer (skipping optional panel slots).
     FormRootTrailer {
         slot: usize,
@@ -316,12 +360,34 @@ pub enum SiProjection {
     SubsystemUseOneCommand,
     /// Section 7 localized explanation in `facbfffe-feb2-4d30-8930-a557b185e5c4.si`.
     SynonymsExplanation,
+    /// Resolved command-group UUID for `BasicCommand.Group`.
+    CommandGroupReference,
+    /// Wire enum code of a button representation (`BasicCommand`/`CommandGroup`).
+    Representation,
+    /// Localized tooltip (`BasicCommand`/`CommandGroup`).
+    ToolTip,
+    /// Picture reference (`BasicCommand`/`CommandGroup`).
+    Picture,
+    /// Shortcut text of a `BasicCommand`.
+    Shortcut,
+    /// Wire enum code of `BasicCommand.ParameterUseMode`.
+    ParameterUseMode,
+    /// `BasicCommand.ModifiesData` flag.
+    ModifiesData,
+    /// `CommonCommand.IncludeHelpInContents` flag.
+    IncludeHelpInContents,
+    /// Canonical `CommonCommand.CommandParameterType` pattern.
+    ParameterType,
+    /// Wire enum code of `CommandGroup.Category`.
+    Category,
 }
 
 /// Complete single-source-of-truth specification of one property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldSpec {
     pub id: FieldId,
+    /// Schema revision in which this property first exists.
+    pub since: SchemaRevision,
     pub value_kind: ValueKind,
     pub min_profile: ProfileId,
     pub brace: BraceSlot,
@@ -422,21 +488,121 @@ pub struct ResolvedSchema {
     pub child_collection_class: Option<&'static str>,
     pub child_xml_tag: Option<&'static str>,
     pub child_edt_tag: Option<&'static str>,
+    field_indices: HashMap<FieldId, usize>,
+    xml_indices: HashMap<&'static str, usize>,
+    edt_indices: HashMap<&'static str, usize>,
 }
 
+const OBJECT_KIND_COUNT: usize = 19;
+const PROFILE_COUNT: usize = 3;
+const SCHEMA_REVISION_COUNT: usize = 2;
+
+fn kind_index(kind: ObjectKind) -> usize {
+    match kind {
+        ObjectKind::Configuration => 0,
+        ObjectKind::Language => 1,
+        ObjectKind::Role => 2,
+        ObjectKind::Style => 3,
+        ObjectKind::CommonModule => 4,
+        ObjectKind::CommonCommand => 5,
+        ObjectKind::CommandGroup => 6,
+        ObjectKind::Subsystem => 7,
+        ObjectKind::Catalog => 8,
+        ObjectKind::Form => 9,
+        ObjectKind::FormTable => 10,
+        ObjectKind::FormInputField => 11,
+        ObjectKind::FormButton => 12,
+        ObjectKind::FormPage => 13,
+        ObjectKind::FormUsualGroup => 14,
+        ObjectKind::FormPictureDecoration => 15,
+        ObjectKind::FormField => 16,
+        ObjectKind::FormCheckBoxField => 17,
+        ObjectKind::FormPictureField => 18,
+    }
+}
+
+fn profile_index(profile: ProfileId) -> usize {
+    match profile {
+        ProfileId::V8_3_27 => 0,
+        ProfileId::V8_5_1 => 1,
+        ProfileId::V8_5_4 => 2,
+    }
+}
+
+fn revision_index(revision: SchemaRevision) -> usize {
+    match revision {
+        SchemaRevision::V3 => 0,
+        SchemaRevision::V4 => 1,
+    }
+}
+
+static RESOLVED_SCHEMAS: [OnceLock<ResolvedSchema>; OBJECT_KIND_COUNT * PROFILE_COUNT] =
+    [const { OnceLock::new() }; OBJECT_KIND_COUNT * PROFILE_COUNT];
+static TARGET_SCHEMAS: [OnceLock<ResolvedSchema>;
+    OBJECT_KIND_COUNT * PROFILE_COUNT * SCHEMA_REVISION_COUNT] =
+    [const { OnceLock::new() }; OBJECT_KIND_COUNT * PROFILE_COUNT * SCHEMA_REVISION_COUNT];
+
 impl ResolvedSchema {
+    /// Resolves `kind` for `profile` once per process and returns the shared
+    /// immutable schema. Hot codec paths use this instead of rebuilding the
+    /// field/order vectors on every call.
+    pub fn resolve_cached(kind: ObjectKind, profile: ProfileId) -> &'static ResolvedSchema {
+        let slot = kind_index(kind) * PROFILE_COUNT + profile_index(profile);
+        RESOLVED_SCHEMAS[slot].get_or_init(|| Self::resolve(kind, profile))
+    }
+
+    /// Resolves `kind` for `profile` projected to `target`, cached per
+    /// `(kind, profile, revision)`.
+    pub fn resolve_for_target_cached(
+        kind: ObjectKind,
+        profile: ProfileId,
+        target: SchemaRevision,
+    ) -> &'static ResolvedSchema {
+        let slot = (kind_index(kind) * PROFILE_COUNT + profile_index(profile))
+            * SCHEMA_REVISION_COUNT
+            + revision_index(target);
+        TARGET_SCHEMAS[slot].get_or_init(|| Self::resolve_cached(kind, profile).for_target(target))
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.field_indices.clear();
+        self.xml_indices.clear();
+        self.edt_indices.clear();
+        self.field_indices.reserve(self.fields.len());
+        self.xml_indices.reserve(self.fields.len());
+        self.edt_indices.reserve(self.fields.len());
+        for (index, field) in self.fields.iter().enumerate() {
+            self.field_indices.entry(field.id).or_insert(index);
+            self.xml_indices.entry(field.xml.tag).or_insert(index);
+            if let Some(edt) = field.edt {
+                self.edt_indices.entry(edt.tag).or_insert(index);
+            }
+        }
+    }
+
     /// Resolves `kind` for `profile` by applying all deltas along `profile.lineage()`.
     pub fn resolve(kind: ObjectKind, profile: ProfileId) -> Self {
         let (base, deltas) = schema_definition(kind);
+        let class = class_for_kind(kind).and_then(md_object::class_schema);
         let mut revision = base.revision;
-        let mut fields: Vec<FieldSpec> = base.fields.to_vec();
-        let mut xml_order: Vec<FieldId> = base.fields.iter().map(|f| f.id).collect();
-        let mut edt_order: Vec<FieldId> = base
-            .fields
-            .iter()
-            .filter(|f| f.edt.is_some())
-            .map(|f| f.id)
-            .collect();
+        let mut fields: Vec<FieldSpec> = match class {
+            Some(_) => md_object::class_fields(class_for_kind(kind).expect("class")),
+            None => base.fields.to_vec(),
+        };
+        let mut xml_order: Vec<FieldId> = class
+            .and_then(|schema| schema.xml_order)
+            .map(|order| order.to_vec())
+            .unwrap_or_else(|| fields.iter().map(|f| f.id).collect());
+        let mut edt_order: Vec<FieldId> = class
+            .and_then(|schema| schema.edt_order)
+            .map(|order| order.to_vec())
+            .unwrap_or_else(|| {
+                fields
+                    .iter()
+                    .filter(|f| f.edt.is_some())
+                    .map(|f| f.id)
+                    .collect()
+            });
         let mut compatibility_rules = Vec::new();
 
         for step in profile.lineage() {
@@ -472,7 +638,7 @@ impl ResolvedSchema {
             }
         }
 
-        Self {
+        let mut schema = Self {
             kind,
             profile,
             revision,
@@ -483,35 +649,91 @@ impl ResolvedSchema {
             child_collection_class: base.child_collection_class,
             child_xml_tag: base.child_xml_tag,
             child_edt_tag: base.child_edt_tag,
-        }
+            field_indices: HashMap::new(),
+            xml_indices: HashMap::new(),
+            edt_indices: HashMap::new(),
+        };
+        schema.rebuild_indices();
+        schema
     }
 
     pub fn field(&self, id: FieldId) -> Option<&FieldSpec> {
+        if let Some(&index) = self.field_indices.get(&id)
+            && let Some(spec) = self.fields.get(index)
+            && spec.id == id
+        {
+            return Some(spec);
+        }
         self.fields.iter().find(|f| f.id == id)
     }
 
+    /// Returns the schema projected to `target`: properties introduced in a
+    /// newer schema revision are omitted from the field list and from the
+    /// XML/EDT output orders. This is the single downgrade mechanism used by
+    /// CF, Designer XML, and EDT writers: older targets simply drop the
+    /// newer properties.
+    pub fn for_target(&self, target: SchemaRevision) -> ResolvedSchema {
+        let mut projected = self.clone();
+        projected.fields.retain(|field| field.since <= target);
+        projected
+            .xml_order
+            .retain(|id| projected.fields.iter().any(|field| field.id == *id));
+        if projected.xml_order.is_empty() && !projected.fields.is_empty() {
+            projected.xml_order = projected.fields.iter().map(|field| field.id).collect();
+        }
+        projected
+            .edt_order
+            .retain(|id| projected.fields.iter().any(|field| field.id == *id));
+        if projected.edt_order.is_empty() && !projected.fields.is_empty() {
+            projected.edt_order = projected
+                .fields
+                .iter()
+                .filter(|field| field.edt.is_some())
+                .map(|field| field.id)
+                .collect();
+        }
+        projected.rebuild_indices();
+        projected
+    }
+
     pub fn field_by_xml(&self, tag: &str) -> Option<&FieldSpec> {
+        if let Some(&index) = self.xml_indices.get(tag)
+            && let Some(spec) = self.fields.get(index)
+            && spec.xml.tag == tag
+        {
+            return Some(spec);
+        }
         self.fields.iter().find(|f| f.xml.tag == tag)
     }
 
     pub fn field_by_edt(&self, tag: &str) -> Option<&FieldSpec> {
+        if let Some(&index) = self.edt_indices.get(tag)
+            && let Some(spec) = self.fields.get(index)
+            && spec.edt.is_some_and(|e| e.tag == tag)
+        {
+            return Some(spec);
+        }
         self.fields
             .iter()
             .find(|f| f.edt.is_some_and(|e| e.tag == tag))
     }
 
     pub fn xml_fields_in_order(&self) -> Vec<&FieldSpec> {
-        self.xml_order
-            .iter()
-            .filter_map(|id| self.field(*id))
-            .collect()
+        self.xml_fields_iter().collect()
     }
 
     pub fn edt_fields_in_order(&self) -> Vec<&FieldSpec> {
-        self.edt_order
-            .iter()
-            .filter_map(|id| self.field(*id))
-            .collect()
+        self.edt_fields_iter().collect()
+    }
+
+    /// Borrowed XML-order iterator; avoids the temporary `Vec` in hot codecs.
+    pub fn xml_fields_iter(&self) -> impl Iterator<Item = &FieldSpec> {
+        self.xml_order.iter().filter_map(|id| self.field(*id))
+    }
+
+    /// Borrowed EDT-order iterator; avoids the temporary `Vec` in hot codecs.
+    pub fn edt_fields_iter(&self) -> impl Iterator<Item = &FieldSpec> {
+        self.edt_order.iter().filter_map(|id| self.field(*id))
     }
 
     /// Structural self-check: verifies slot arity, uniqueness of IDs/XML/EDT tags,
@@ -642,12 +864,25 @@ fn insert_at_anchor(
     }
 }
 
+fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
+    match kind {
+        ObjectKind::Style => Some(md_object::MdClass::Style),
+        ObjectKind::CommonModule => Some(md_object::MdClass::CommonModule),
+        ObjectKind::CommonCommand => Some(md_object::MdClass::CommonCommand),
+        ObjectKind::CommandGroup => Some(md_object::MdClass::CommandGroup),
+        _ => None,
+    }
+}
+
 fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [ProfileDelta]) {
     match kind {
         ObjectKind::Configuration => (&configuration::BASE, configuration::DELTAS),
         ObjectKind::Language => (&language::BASE, language::DELTAS),
         ObjectKind::Role => (&role::BASE, role::DELTAS),
+        ObjectKind::Style => (&md_object::STYLE_BASE, md_object::STYLE_DELTAS),
         ObjectKind::CommonModule => (&common_module::BASE, common_module::DELTAS),
+        ObjectKind::CommonCommand => (&common_command::BASE, common_command::DELTAS),
+        ObjectKind::CommandGroup => (&command_group::BASE, command_group::DELTAS),
         ObjectKind::Subsystem => (&subsystem::BASE, subsystem::DELTAS),
         ObjectKind::Catalog => (&catalog::BASE, catalog::DELTAS),
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
@@ -744,6 +979,42 @@ mod tests {
         let search = ttags.iter().position(|&t| t == "SearchOnInput").unwrap();
         assert_eq!(mark_req, auto_mark + 1);
         assert!(mark_req < search);
+    }
+
+    #[test]
+    fn cached_schemas_share_storage_and_index_fields() {
+        let a = ResolvedSchema::resolve_cached(ObjectKind::CommandGroup, ProfileId::V8_3_27);
+        let b = ResolvedSchema::resolve_cached(ObjectKind::CommandGroup, ProfileId::V8_3_27);
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(
+            a.field(command_group::F_CATEGORY).unwrap().xml.tag,
+            "Category"
+        );
+        assert_eq!(
+            a.field_by_xml("Category").unwrap().id,
+            command_group::F_CATEGORY
+        );
+        assert_eq!(
+            a.field_by_edt("category").unwrap().id,
+            command_group::F_CATEGORY
+        );
+
+        let v3 = ResolvedSchema::resolve_for_target_cached(
+            ObjectKind::CommandGroup,
+            ProfileId::V8_3_27,
+            SchemaRevision::V3,
+        );
+        let v3_again = ResolvedSchema::resolve_for_target_cached(
+            ObjectKind::CommandGroup,
+            ProfileId::V8_3_27,
+            SchemaRevision::V3,
+        );
+        assert!(std::ptr::eq(v3, v3_again));
+        assert!(v3.field(command_group::F_CATEGORY).is_some());
+        assert!(
+            v3.xml_fields_iter()
+                .any(|field| field.id == command_group::F_CATEGORY)
+        );
     }
 
     #[test]

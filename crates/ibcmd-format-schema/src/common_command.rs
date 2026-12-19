@@ -1,0 +1,504 @@
+//! Versioned wire layout and EDT class model for `CommonCommand`.
+//!
+//! EDT class hierarchy (`MdClass.xcore`):
+//! `CommonCommand extends BasicCommand extends MdObject`.
+//! `BasicCommand` is abstract and owns the shared command properties; the
+//! concrete `CommonCommand` adds `IncludeHelpInContents` and the external
+//! `Help` marker. The resolved schema inherits the header fields from
+//! `MdObject` and the command fields from `BasicCommand`.
+//!
+//! The reader accepts every historical record revision and projects it into
+//! the canonical current revision. Two coordinates of the descriptor wrapper
+//! are versioned together here; neither is a separate metadata class:
+//!
+//! * wrapper flag `0` (8.2) or `1` (8.3.12+);
+//! * details record revision `7` (8.2, no server behaviour slot), `8`
+//!   (8.3.12–8.3.15, same member count), `9` (current 8.3.17+, appends
+//!   `OnMainServerUnavailableBehavior`).
+//!
+//! The `MdObject` header revisions V0–V3 are handled by `ibcmd-ir`, and the
+//! nested `Picture` record has its own versioned codec
+//! (`ibcmd_format_schema::picture`).
+
+use crate::md_object::{
+    ClassSchema, F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdClass,
+    TransientField,
+};
+use crate::{
+    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, EnumEntry, FieldId, FieldSpec,
+    ObjectKind, ProfileDelta, ProfileId, RevisionSpec, SchemaRevision, SlotAccounting, ValueKind,
+    ValueMap, XmlBinding, XmlEmptyStyle,
+};
+
+pub const KIND: &str = "CommonCommand";
+pub const SOURCE_FOLDER: &str = "CommonCommands";
+
+/// Defaults the adopted-object encoder writes for commands when the source XML
+/// omitted these uncontrolled properties.
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
+    ("Group", "0:00000000-0000-0000-0000-000000000000"),
+    ("Representation", "Auto"),
+    ("ParameterUseMode", "Single"),
+    ("OnMainServerUnavalableBehavior", "Auto"),
+    ("ModifiesData", "false"),
+    ("IncludeHelpInContents", "false"),
+];
+
+/// The `CommonCommand` class UUID stored in the descriptor identity tuple.
+pub const COMMON_COMMAND_CLASS: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
+/// Namespace prefix of a `CommandGroup` metadata reference.
+pub const COMMAND_GROUP_REFERENCE_PREFIX: &str = "CommandGroup.";
+/// Explicit stored UUID fallback in the descriptor XML vocabulary.
+pub const EXPLICIT_UUID_REFERENCE_PREFIX: &str = "0:";
+
+/// Current wrapper flag in `{2,{flag,{2,uuid,class},details}}`.
+pub const CURRENT_WRAPPER_TAG: &str = "1";
+/// Current details record revision.
+pub const CURRENT_DETAILS_TAG: &str = "9";
+
+/// One observed `CommonCommand` record revision: wrapper coordinates and the
+/// details tuple shape they carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordRevision {
+    pub wrapper_tag: &'static str,
+    pub details_tag: &'static str,
+    pub details_members: usize,
+    pub has_server_behavior: bool,
+}
+
+/// Observed revisions in ascending order. Oldest: 8.2 wrapper `0`, details
+/// `7`; 8.3.12: wrapper `1`, details `7`; 8.3.15: wrapper `1`, details `8`;
+/// 8.3.17+: wrapper `1`, details `9`.
+pub const RECORD_REVISIONS: &[RecordRevision] = &[
+    RecordRevision {
+        wrapper_tag: "0",
+        details_tag: "7",
+        details_members: 12,
+        has_server_behavior: false,
+    },
+    RecordRevision {
+        wrapper_tag: "1",
+        details_tag: "7",
+        details_members: 12,
+        has_server_behavior: false,
+    },
+    RecordRevision {
+        wrapper_tag: "1",
+        details_tag: "8",
+        details_members: 12,
+        has_server_behavior: false,
+    },
+    RecordRevision {
+        wrapper_tag: "1",
+        details_tag: "9",
+        details_members: 13,
+        has_server_behavior: true,
+    },
+];
+
+pub fn record_revision(wrapper_tag: &str, details_tag: &str) -> Option<&'static RecordRevision> {
+    RECORD_REVISIONS
+        .iter()
+        .find(|revision| revision.wrapper_tag == wrapper_tag && revision.details_tag == details_tag)
+}
+
+// Details tuple slots, shared by the reader and writer.
+pub const DETAILS_REVISION_SLOT: usize = 0;
+pub const DETAILS_PICTURE_SLOT: usize = 1;
+pub const DETAILS_REPRESENTATION_SLOT: usize = 2;
+pub const DETAILS_TOOLTIP_SLOT: usize = 3;
+pub const DETAILS_FLAG_SLOT: usize = 4;
+pub const DETAILS_SHORTCUT_SLOT: usize = 5;
+pub const DETAILS_HELP_SLOT: usize = 6;
+pub const DETAILS_GROUP_SLOT: usize = 7;
+pub const DETAILS_PARAMETER_TYPE_SLOT: usize = 8;
+pub const DETAILS_HEADER_SLOT: usize = 9;
+pub const DETAILS_MODIFIES_DATA_SLOT: usize = 10;
+pub const DETAILS_USE_MODE_SLOT: usize = 11;
+pub const DETAILS_SERVER_BEHAVIOR_SLOT: usize = 12;
+
+// ---------------------------------------------------------------------------
+// Schema enums
+// ---------------------------------------------------------------------------
+
+/// `ButtonRepresentation` (`BasicCommand.representation`).
+pub const REPRESENTATION_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Text"),
+        edt: Some("Text"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Picture"),
+        edt: Some("Picture"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("PictureAndText"),
+        edt: Some("PictureAndText"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("Auto"),
+        edt: Some("Auto"),
+    },
+]);
+
+/// `CommandParameterUseMode` (`BasicCommand.parameterUseMode`).
+pub const PARAMETER_USE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Single"),
+        edt: Some("Single"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Multiple"),
+        edt: Some("Multiple"),
+    },
+]);
+
+/// `OnMainServerUnavalableBehavior` (`BasicCommand.onMainServerUnavalableBehavior`,
+/// since 8.3.16). The attribute name and tag keep the platform misspelling.
+pub const ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Auto"),
+        edt: Some("Auto"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("MakeDisable"),
+        edt: Some("MakeDisable"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("DontChangeBehavior"),
+        edt: Some("DontChangeBehavior"),
+    },
+]);
+
+// ---------------------------------------------------------------------------
+// Field ids
+// ---------------------------------------------------------------------------
+
+pub const F_GROUP: FieldId = FieldId("BasicCommand.Group");
+pub const F_REPRESENTATION: FieldId = FieldId("BasicCommand.Representation");
+pub const F_TOOLTIP: FieldId = FieldId("BasicCommand.ToolTip");
+pub const F_PICTURE: FieldId = FieldId("BasicCommand.Picture");
+pub const F_SHORTCUT: FieldId = FieldId("BasicCommand.Shortcut");
+pub const F_PARAMETER_USE_MODE: FieldId = FieldId("BasicCommand.ParameterUseMode");
+pub const F_MODIFIES_DATA: FieldId = FieldId("BasicCommand.ModifiesData");
+pub const F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR: FieldId =
+    FieldId("BasicCommand.OnMainServerUnavalableBehavior");
+
+pub const F_INCLUDE_HELP_IN_CONTENTS: FieldId = FieldId("CommonCommand.IncludeHelpInContents");
+pub const F_COMMAND_PARAMETER_TYPE: FieldId = FieldId("CommonCommand.CommandParameterType");
+
+const BASIC_COMMAND_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_GROUP,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::CommandGroup,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_GROUP_SLOT),
+        xml: XmlBinding {
+            tag: "Group",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "group",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::CommandGroupReference),
+    },
+    FieldSpec {
+        id: F_REPRESENTATION,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&REPRESENTATION_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_REPRESENTATION_SLOT),
+        xml: XmlBinding {
+            tag: "Representation",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some("Text"),
+        },
+        edt: Some(EdtBinding {
+            tag: "representation",
+            implicit_default: Some("Text"),
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::Representation),
+    },
+    FieldSpec {
+        id: F_TOOLTIP,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Localized,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_TOOLTIP_SLOT),
+        xml: XmlBinding {
+            tag: "ToolTip",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "toolTip",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::ToolTip),
+    },
+    FieldSpec {
+        id: F_PICTURE,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Picture,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_PICTURE_SLOT),
+        xml: XmlBinding {
+            tag: "Picture",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "picture",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::Picture),
+    },
+    FieldSpec {
+        id: F_SHORTCUT,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Shortcut,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_SHORTCUT_SLOT),
+        xml: XmlBinding {
+            tag: "Shortcut",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "shortcut",
+            implicit_default: Some(""),
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::Shortcut),
+    },
+    FieldSpec {
+        id: F_PARAMETER_USE_MODE,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&PARAMETER_USE_MODE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_USE_MODE_SLOT),
+        xml: XmlBinding {
+            tag: "ParameterUseMode",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some("Single"),
+        },
+        edt: Some(EdtBinding {
+            tag: "parameterUseMode",
+            implicit_default: Some("Single"),
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::ParameterUseMode),
+    },
+    FieldSpec {
+        id: F_MODIFIES_DATA,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_MODIFIES_DATA_SLOT),
+        xml: XmlBinding {
+            tag: "ModifiesData",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some("false"),
+        },
+        edt: Some(EdtBinding {
+            tag: "modifiesData",
+            implicit_default: Some("false"),
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::ModifiesData),
+    },
+    FieldSpec {
+        id: F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_SERVER_BEHAVIOR_SLOT),
+        xml: XmlBinding {
+            tag: "OnMainServerUnavalableBehavior",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some("Auto"),
+        },
+        edt: Some(EdtBinding {
+            tag: "onMainServerUnavalableBehavior",
+            implicit_default: Some("Auto"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+];
+
+const COMMON_COMMAND_OWN_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_INCLUDE_HELP_IN_CONTENTS,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_HELP_SLOT),
+        xml: XmlBinding {
+            tag: "IncludeHelpInContents",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some("false"),
+        },
+        edt: Some(EdtBinding {
+            tag: "includeHelpInContents",
+            implicit_default: Some("false"),
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::IncludeHelpInContents),
+    },
+    FieldSpec {
+        id: F_COMMAND_PARAMETER_TYPE,
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::TypeDescription,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Tuple(DETAILS_PARAMETER_TYPE_SLOT),
+        xml: XmlBinding {
+            tag: "CommandParameterType",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "commandParameterType",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: Some(crate::SiProjection::ParameterType),
+    },
+];
+
+const COMMON_COMMAND_XML_ORDER: &[FieldId] = &[
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_OBJECT_BELONGING,
+    F_EXTENDED_OBJECT,
+    F_GROUP,
+    F_REPRESENTATION,
+    F_TOOLTIP,
+    F_PICTURE,
+    F_SHORTCUT,
+    F_INCLUDE_HELP_IN_CONTENTS,
+    F_COMMAND_PARAMETER_TYPE,
+    F_PARAMETER_USE_MODE,
+    F_MODIFIES_DATA,
+    F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
+];
+
+/// EDT physical emission order (`CommonCommand` EDT projection; differs from
+/// the dense Designer XML order).
+const COMMON_COMMAND_EDT_ORDER: &[FieldId] = &[
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_OBJECT_BELONGING,
+    F_EXTENDED_OBJECT,
+    F_GROUP,
+    F_COMMAND_PARAMETER_TYPE,
+    F_PARAMETER_USE_MODE,
+    F_MODIFIES_DATA,
+    F_REPRESENTATION,
+    F_TOOLTIP,
+    F_PICTURE,
+    F_SHORTCUT,
+    F_INCLUDE_HELP_IN_CONTENTS,
+    F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
+];
+
+/// `BasicCommand extends MdObject` (abstract).
+pub const BASIC_COMMAND: ClassSchema = ClassSchema {
+    class: MdClass::BasicCommand,
+    parents: &[MdClass::MdObject],
+    is_abstract: true,
+    header: None,
+    fields: BASIC_COMMAND_FIELDS,
+    transient: &[TransientField {
+        id: FieldId("BasicCommand.CommandModule"),
+        edt_tag: "commandModule",
+        xml_tag: Some("CommandModule"),
+    }],
+    xml_order: None,
+    edt_order: None,
+};
+
+/// `CommonCommand extends BasicCommand`.
+pub const COMMON_COMMAND: ClassSchema = ClassSchema {
+    class: MdClass::CommonCommand,
+    parents: &[MdClass::BasicCommand],
+    is_abstract: false,
+    header: None,
+    fields: COMMON_COMMAND_OWN_FIELDS,
+    transient: &[
+        TransientField {
+            id: FieldId("CommonCommand.Help"),
+            edt_tag: "help",
+            xml_tag: Some("Help"),
+        },
+        TransientField {
+            id: FieldId("CommonCommand.SuppressObject"),
+            edt_tag: "suppressObject",
+            xml_tag: None,
+        },
+    ],
+    xml_order: Some(COMMON_COMMAND_XML_ORDER),
+    edt_order: Some(COMMON_COMMAND_EDT_ORDER),
+};
+
+/// Details tuple layout of the current record: revision `9`, 13 members.
+const DETAILS_REV_9_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::Field(F_PICTURE),
+    SlotAccounting::Field(F_REPRESENTATION),
+    SlotAccounting::Field(F_TOOLTIP),
+    SlotAccounting::ConstDefault("1"),
+    SlotAccounting::Field(F_SHORTCUT),
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),
+    SlotAccounting::Field(F_GROUP),
+    SlotAccounting::Field(F_COMMAND_PARAMETER_TYPE),
+    SlotAccounting::Header,
+    SlotAccounting::Field(F_MODIFIES_DATA),
+    SlotAccounting::Field(F_PARAMETER_USE_MODE),
+    SlotAccounting::Field(F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR),
+];
+
+pub const BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::CommonCommand,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: CURRENT_DETAILS_TAG,
+        arity: 13,
+        slots: DETAILS_REV_9_SLOTS,
+    },
+    // Fields come from the EDT class hierarchy in `ResolvedSchema::resolve`.
+    fields: &[],
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const DELTAS: &[ProfileDelta] = &[];
