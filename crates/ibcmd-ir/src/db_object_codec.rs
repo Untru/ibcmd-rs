@@ -196,9 +196,15 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
 
     let declared_collections = usize::try_from(as_i64(item(root, 2, kind_name)?, kind_name)?)
         .map_err(|_| anyhow!("{kind_name}: negative collection count"))?;
+    if declared_collections.checked_add(3) != Some(root.len()) {
+        bail!(
+            "{kind_name}: declared {declared_collections} collections, got {}",
+            root.len().saturating_sub(3)
+        );
+    }
     let mut stored_collections: HashMap<&str, &[Brace]> =
         HashMap::with_capacity(declared_collections);
-    for coll in root.iter().skip(3).take(declared_collections) {
+    for coll in &root[3..] {
         let (class_uuid, members) = collection_members(coll)?;
         stored_collections.insert(class_uuid, members);
     }
@@ -1661,8 +1667,11 @@ pub fn decode_form_descriptor_row(
                 let list = as_list(&items[index], field_id.0)?;
                 let count = usize::try_from(as_i64(item(list, 0, field_id.0)?, field_id.0)?)
                     .map_err(|_| anyhow!("negative UsePurposes count"))?;
+                if count != list.len() - 1 {
+                    bail!("UsePurposes count mismatch");
+                }
                 let mut out = Vec::with_capacity(count);
-                for entry in list.iter().skip(1).take(count) {
+                for entry in &list[1..] {
                     let parts = as_list(entry, field_id.0)?;
                     let code = item(parts, 2, field_id.0)?;
                     if let Some(xml) = decode_enum_wire(code, map)? {
@@ -1898,9 +1907,6 @@ fn owned_short_name(
     resolver: &dyn RefResolver,
 ) -> Result<String> {
     let Some(full) = resolver.name_of(uuid) else {
-        if resolver.allow_raw_unresolved_refs() {
-            return Ok(uuid.to_owned());
-        }
         bail!("no name for {tag} {uuid}");
     };
     let prefix = format!("{owner_full_name}.{tag}.");

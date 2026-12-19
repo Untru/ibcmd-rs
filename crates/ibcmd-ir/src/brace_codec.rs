@@ -70,7 +70,7 @@ fn as_u64(node: &Brace, label: &str) -> Result<u64> {
         .map_err(|_| anyhow!("{label}: expected unsigned integer"))
 }
 
-fn to_crlf(text: &str) -> String {
+pub(crate) fn to_crlf(text: &str) -> String {
     if text.contains('\n') {
         text.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {

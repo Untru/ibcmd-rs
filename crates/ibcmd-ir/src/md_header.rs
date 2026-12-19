@@ -250,7 +250,7 @@ impl MdObjectHeader {
             ]),
             Brace::str(&self.name),
             encode_localized(&self.synonym),
-            Brace::str(self.comment.replace('\n', "\r\n")),
+            Brace::str(crate::brace_codec::to_crlf(&self.comment)),
         ];
 
         for &section in spec.tail {
@@ -402,7 +402,7 @@ fn encode_localized(pairs: &[(String, String)]) -> Brace {
     items.push(Brace::num(pairs.len() as i64));
     for (language, text) in pairs {
         items.push(Brace::str(language));
-        items.push(Brace::str(text.replace('\n', "\r\n")));
+        items.push(Brace::str(crate::brace_codec::to_crlf(text)));
     }
     Brace::List(items)
 }

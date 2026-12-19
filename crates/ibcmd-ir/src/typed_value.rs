@@ -344,8 +344,11 @@ pub fn decode_field_ref_list_brace(
     let body = as_list(item(outer, 1, label)?, label)?;
     let count = usize::try_from(as_i64(item(body, 1, label)?, label)?)
         .map_err(|_| anyhow!("{label}: negative field count"))?;
+    if count != body.len() - 2 {
+        bail!("{label}: field count mismatch");
+    }
     let mut out = Vec::with_capacity(count);
-    for entry in body.iter().skip(2).take(count) {
+    for entry in &body[2..] {
         let segment = item(as_list(entry, label)?, 2, label)?;
         out.push(decode_field_ref(segment, base, resolver)?);
     }
@@ -654,10 +657,11 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
                         item(reference, 1, "md object ref uuid")?,
                         "md object ref uuid",
                     )?;
-                    let name = resolver
-                        .name_of(uuid)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| uuid.to_owned());
+                    let name = if uuid == NIL_UUID {
+                        String::new()
+                    } else {
+                        resolver.name_of(uuid).unwrap_or(uuid).to_owned()
+                    };
                     TypedValueIr::MdObjectRef(name)
                 }
                 TYPE_DESCRIPTION_TYPE => TypedValueIr::TypeDescription(payload.clone()),
@@ -677,8 +681,11 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
                         "fixed array count",
                     )?)
                     .map_err(|_| anyhow!("negative fixed array count"))?;
+                    if count != members.len() - 1 {
+                        bail!("fixed array count mismatch");
+                    }
                     let mut out = Vec::with_capacity(count);
-                    for member in members.iter().skip(1).take(count) {
+                    for member in &members[1..] {
                         out.push(decode_typed_value_brace(member, resolver)?);
                     }
                     TypedValueIr::FixedArray(out)
@@ -710,7 +717,11 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
             ]
         }
         TypedValueIr::MdObjectRef(full_name) => {
-            let uuid = resolve_uuid_or_explicit(full_name, resolver)?;
+            let uuid = if full_name.is_empty() {
+                NIL_UUID.to_owned()
+            } else {
+                resolve_uuid_or_explicit(full_name, resolver)?
+            };
             brace_list![
                 Brace::str("#"),
                 Brace::uuid(DESIGN_TIME_REFERENCE_CLASS_ID),
@@ -969,6 +980,9 @@ pub fn decode_choice_parameter_links_brace(
         "ChoiceParameterLinks",
     )?)
     .map_err(|_| anyhow!("negative ChoiceParameterLinks count"))?;
+    if count > (fields.len() - 2) / 3 {
+        bail!("ChoiceParameterLinks count mismatch");
+    }
     let mut out = Vec::with_capacity(count);
     let mut pos = 2;
     for _ in 0..count {
@@ -979,7 +993,8 @@ pub fn decode_choice_parameter_links_brace(
         )?)
         .map_err(|_| anyhow!("negative link segment count"))?;
         let segments = fields
-            .get(pos + 2..pos + 2 + seg_count)
+            .get(pos + 2..)
+            .and_then(|s| s.get(..seg_count))
             .ok_or_else(|| anyhow!("short ChoiceParameterLink"))?;
         let change = match as_atom(
             item(fields, pos + 2 + seg_count, "ValueChange")?,
@@ -995,6 +1010,9 @@ pub fn decode_choice_parameter_links_brace(
             value_change: change.to_owned(),
         });
         pos += 3 + seg_count;
+    }
+    if pos != fields.len() {
+        bail!("unexpected trailing ChoiceParameterLinks fields");
     }
     Ok(out)
 }
@@ -1077,6 +1095,9 @@ pub fn decode_choice_parameters_brace(
         "ChoiceParameters",
     )?)
     .map_err(|_| anyhow!("negative ChoiceParameters count"))?;
+    if count.checked_mul(2) != Some(fields.len() - 2) {
+        bail!("ChoiceParameters count mismatch");
+    }
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let name = as_str(item(fields, 2 + 2 * idx, "param name")?, "param name")?.to_owned();
@@ -1176,6 +1197,9 @@ pub fn decode_standard_attributes_brace(
     if count == 0 {
         bail!("empty standard attributes block {}", node.format_inline());
     }
+    if count.checked_mul(3) != Some(entries.len() - 2) {
+        bail!("StandardAttributes count mismatch");
+    }
     let mut out = Vec::with_capacity(count);
     let mut seen_markers = Vec::with_capacity(count);
     for idx in 0..count {
@@ -1223,7 +1247,7 @@ fn decode_standard_attribute_bag(
     let fields = as_list(bag_node, "standard attribute bag")?;
     let declared = usize::try_from(as_i64(item(fields, 1, "bag count")?, "bag count")?)
         .map_err(|_| anyhow!("negative bag count"))?;
-    if fields.len() != 2 + 2 * declared {
+    if declared.checked_mul(2) != Some(fields.len() - 2) {
         bail!("bad standard attribute bag");
     }
     let mut values: HashMap<&str, &Brace> = HashMap::with_capacity(declared);
@@ -1584,7 +1608,7 @@ pub fn write_standard_attributes_xml(
     for attr in attrs {
         out.push_str(&format!(
             "{item_indent}<xr:StandardAttribute name=\"{}\">\r\n",
-            escape_xml(&attr.name)
+            escape_xml(&attr.name).replace('"', "&quot;")
         ));
         write_link_by_type_xml(
             out,
@@ -1677,8 +1701,11 @@ pub fn decode_characteristics_brace(
         "Characteristics",
     )?)
     .map_err(|_| anyhow!("negative Characteristics count"))?;
+    if count != body.len() - 1 {
+        bail!("Characteristics count mismatch");
+    }
     let mut out = Vec::with_capacity(count);
-    for typed in body.iter().skip(1).take(count) {
+    for typed in &body[1..] {
         let fields = as_list(
             item(as_list(typed, "Characteristic")?, 2, "Characteristic body")?,
             "Characteristic body",
@@ -1892,7 +1919,7 @@ pub fn write_characteristics_xml(
         out.push_str(&format!("{char_indent}<xr:Characteristic>\r\n"));
         out.push_str(&format!(
             "{group_indent}<xr:CharacteristicTypes from=\"{}\">\r\n",
-            escape_xml(&item.types_from)
+            escape_xml(&item.types_from).replace('"', "&quot;")
         ));
         write_leaf(out, &field_indent, "xr:KeyField", &item.key_field);
         write_leaf(
@@ -1923,7 +1950,7 @@ pub fn write_characteristics_xml(
         out.push_str(&format!("{group_indent}</xr:CharacteristicTypes>\r\n"));
         out.push_str(&format!(
             "{group_indent}<xr:CharacteristicValues from=\"{}\">\r\n",
-            escape_xml(&item.values_from)
+            escape_xml(&item.values_from).replace('"', "&quot;")
         ));
         write_leaf(out, &field_indent, "xr:ObjectField", &item.object_field);
         write_leaf(out, &field_indent, "xr:TypeField", &item.type_field);
@@ -1989,4 +2016,116 @@ fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(Stri
         out.push_str(&format!("{indent}\t</v8:item>\r\n"));
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));
+}
+
+pub fn decode_typed_value_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    let xsi_type = node
+        .attrs
+        .iter()
+        .find(|(k, _)| k == "xsi:type" || k == "type")
+        .map(|(_, v)| v.as_str());
+    match xsi_type {
+        None | Some("core:UndefinedValue") => Ok(TypedValueIr::Undefined),
+        Some("core:StringValue") => Ok(TypedValueIr::String(
+            node.child_text("value").unwrap_or_default().to_owned(),
+        )),
+        Some("core:BooleanValue") => Ok(TypedValueIr::Bool(
+            node.child_text("value").map(str::trim) == Some("true"),
+        )),
+        Some("core:NumberValue") => Ok(TypedValueIr::Decimal(
+            node.child_text("value")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("0")
+                .to_owned(),
+        )),
+        Some("core:DateValue") => Ok(TypedValueIr::DateTime(
+            node.child_text("value")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        )),
+        Some("core:ReferenceValue") => Ok(TypedValueIr::DesignTimeRef(
+            node.child_text("value")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        )),
+        Some("core:MDObjectRefValue") => Ok(TypedValueIr::MdObjectRef(
+            node.child_text("value")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        )),
+        Some("core:TypeDescriptionValue") => {
+            let inner = node.child("value").unwrap_or(node);
+            Ok(TypedValueIr::TypeDescription(
+                crate::type_pattern::decode_edt(inner, resolver)?,
+            ))
+        }
+        Some("form:AccountTypeValue") => Ok(TypedValueIr::AccountType(
+            node.child_text("value")
+                .map(str::trim)
+                .unwrap_or("Active")
+                .to_owned(),
+        )),
+        Some("core:FixedArrayValue") => {
+            let mut items = Vec::new();
+            for child in &node.children {
+                if child.local == "values" {
+                    items.push(decode_typed_value_edt(child, resolver)?);
+                }
+            }
+            Ok(TypedValueIr::FixedArray(items))
+        }
+        Some(other) => bail!("unsupported EDT value xsi:type `{other}`"),
+    }
+}
+
+pub fn decode_choice_parameter_link_edt(node: &XmlNode) -> Result<ChoiceParameterLinkIr> {
+    let name = node.child_text("name").unwrap_or_default().to_owned();
+    let data_path = node
+        .child_text("field")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let value_change = node
+        .child_text("changeMode")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Clear")
+        .to_owned();
+    Ok(ChoiceParameterLinkIr {
+        name,
+        data_path,
+        value_change,
+    })
+}
+
+pub fn decode_choice_parameter_edt(
+    node: &XmlNode,
+    resolver: &dyn RefResolver,
+) -> Result<ChoiceParameterIr> {
+    let name = node.child_text("name").unwrap_or_default().to_owned();
+    let value = match node.child("value") {
+        Some(v) => decode_typed_value_edt(v, resolver)?,
+        None => TypedValueIr::Undefined,
+    };
+    Ok(ChoiceParameterIr { name, value })
+}
+
+pub fn decode_link_by_type_edt(node: &XmlNode) -> Result<Option<LinkByTypeIr>> {
+    let Some(field) = node.child_text("field") else {
+        return Ok(None);
+    };
+    let link_item = node
+        .child_text("linkItem")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0")
+        .to_owned();
+    Ok(Some(LinkByTypeIr {
+        data_path: field.trim().to_owned(),
+        link_item,
+    }))
 }

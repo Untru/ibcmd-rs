@@ -654,7 +654,11 @@ const BASIC_DB_OBJECT_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::OmitWhenEmpty,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(crate::EdtBinding {
+            tag: "standardAttributes",
+            implicit_default: None,
+            list_mode: crate::EdtListMode::RepeatedSibling,
+        }),
         si: None,
     },
     FieldSpec {
@@ -670,7 +674,11 @@ const BASIC_DB_OBJECT_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::SelfClosing,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(crate::EdtBinding {
+            tag: "characteristics",
+            implicit_default: None,
+            list_mode: crate::EdtListMode::RepeatedSibling,
+        }),
         si: None,
     },
     ref_list_field(
@@ -858,9 +866,23 @@ pub const LOCALIZED_STRING_CLASS_ID: &str = "87024738-fc2a-4436-ada1-df79d395c42
 /// Classifies a DB metadata owner record by its numeric revision code and
 /// slot count (`(kind_name, source_folder)`), covering both current and
 /// historical revisions (e.g. `Catalog` 46/47/52/53/54/55/56/57, `Document` 34/37/38/40).
-pub fn owner_kind_and_folder(code: u32, arity: usize) -> Option<(&'static str, &'static str)> {
+pub fn owner_kind_and_folder(
+    code: u32,
+    arity: usize,
+    header_index: Option<usize>,
+) -> Option<(&'static str, &'static str)> {
     let tag = code.to_string();
-    if crate::document::is_known_owner_revision(&tag, arity) {
+    // ExchangePlan and Document both use revision 37 with 50 slots.
+    if let Some(revision) = crate::document::owner_revision(&tag, arity)
+        && header_index
+            .and_then(|i| revision.slots.get(i))
+            .is_some_and(|slot| {
+                matches!(
+                    slot,
+                    crate::SlotAccounting::WrappedHeader | crate::SlotAccounting::Header
+                )
+            })
+    {
         return Some(("Document", "Documents"));
     }
     if crate::catalog::is_known_owner_revision(&tag, arity) {

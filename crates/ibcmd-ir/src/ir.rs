@@ -539,13 +539,14 @@ impl IrObject {
     }
 
     pub fn is_adopted(&self) -> bool {
+        if let Some(value) = self.get(ibcmd_format_schema::md_object::F_OBJECT_BELONGING) {
+            return value
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Adopted"));
+        }
         self.header
             .as_ref()
             .is_some_and(|h| h.belonging == crate::md_header::ObjectBelonging::Adopted)
-            || self
-                .get(FieldId("MdObject.objectBelonging"))
-                .and_then(IrValue::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("Adopted"))
     }
 }
 

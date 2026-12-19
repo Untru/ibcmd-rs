@@ -14,7 +14,9 @@ use crate::ir::{
     IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver, XdtoPackageRef,
     check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
+mod properties;
 use crate::xml_codec::{XmlNode, escape_xml, parse_xml_root};
+use properties::{read_characteristic, read_standard, write_characteristic, write_standard};
 
 /// Encodes [`IrObject`] into canonical EDT `.mdo` XML using `ResolvedSchema`
 /// (LF line endings).
@@ -79,6 +81,15 @@ fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
             .get(spec.id)
             .and_then(IrValue::as_picture)
             .is_some_and(|p| !p.is_empty()),
+        ValueKind::TypedValue => matches!(
+            object.get(spec.id),
+            Some(IrValue::TypedValue(v)) if !v.is_undefined()
+        ),
+        ValueKind::ChoiceParameters => matches!(
+            object.get(spec.id),
+            Some(IrValue::ChoiceParameters(v)) if !v.is_empty()
+        ),
+        ValueKind::StandardAttributes | ValueKind::Characteristics => object.get(spec.id).is_some(),
         ValueKind::XdtoPackageList => object
             .get(spec.id)
             .and_then(IrValue::as_xdto_packages)
@@ -120,6 +131,12 @@ fn encode_edt_mdo_with_schema(
 
     write_edt_object_body(&mut out, object, schema, "  ", eol, resolver)?;
 
+    if out.contains("xsi:type=\"form:AccountTypeValue\"") {
+        let index = out
+            .find(" xmlns:mdclass=")
+            .ok_or_else(|| anyhow!("no EDT namespace in root"))?;
+        out.insert_str(index, " xmlns:form=\"http://g5.1c.ru/v8/dt/form\"");
+    }
     out.push_str(&format!("</{root_tag}>{eol}"));
     Ok(out)
 }
@@ -218,6 +235,13 @@ fn write_edt_object_body(
                 EdtListMode::RepeatedSibling,
             ) => {
                 for r in refs {
+                    let r = if let ValueKind::EnumList(map) = spec.value_kind {
+                        map.from_xml(Some(r))
+                            .and_then(|entry| entry.edt)
+                            .ok_or_else(|| anyhow!("{}: no EDT mapping for {r}", spec.id.0))?
+                    } else {
+                        r.as_str()
+                    };
                     out.push_str(&format!(
                         "{field_indent}<{}>{}</{}>{eol}",
                         edt.tag,
@@ -250,15 +274,31 @@ fn write_edt_object_body(
                     out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
                 }
             }
-            (
-                IrValue::StandardAttributes(_)
-                | IrValue::Characteristics(_)
-                | IrValue::TypedValue(_)
-                | IrValue::LinkByType(_)
-                | IrValue::ChoiceParameterLinks(_)
-                | IrValue::ChoiceParameters(_),
-                _,
-            ) => {}
+            (IrValue::StandardAttributes(values), _) => {
+                for v in values {
+                    write_standard(out, field_indent, v, eol, resolver)?;
+                }
+            }
+            (IrValue::Characteristics(values), _) => {
+                for v in values {
+                    write_characteristic(out, field_indent, v, eol, resolver)?;
+                }
+            }
+            (IrValue::TypedValue(tv), _) => {
+                if tv.is_undefined() {
+                    continue;
+                }
+                write_edt_typed_value(out, field_indent, edt.tag, tv, eol, resolver)?;
+            }
+            (IrValue::ChoiceParameterLinks(v), _) => {
+                properties::write_links(out, field_indent, v, eol)
+            }
+            (IrValue::ChoiceParameters(v), _) => {
+                properties::write_params(out, field_indent, v, eol, resolver)?
+            }
+            (IrValue::LinkByType(v), _) => {
+                properties::write_link(out, field_indent, v.as_ref(), eol)
+            }
             (IrValue::XdtoPackages(items), _) => {
                 for item in items {
                     let (xsi_type, text) = match item {
@@ -316,6 +356,27 @@ fn write_edt_object_body(
         }
     }
 
+    for child in &object.children {
+        if let Some((tag, _, _)) = db_children(object.kind).find(|(_, kind, _)| *kind == child.kind)
+        {
+            let child_schema = ResolvedSchema::resolve_cached(child.kind, schema.profile);
+            out.push_str(&format!(
+                "{field_indent}<{tag} uuid=\"{}\">{eol}",
+                escape_xml(&child.uuid)
+            ));
+            write_edt_object_body(out, child, child_schema, &nested_indent, eol, resolver)?;
+            out.push_str(&format!("{field_indent}</{tag}>{eol}"));
+        }
+    }
+    for child in &object.owned_refs {
+        if let Some((tag, _, _)) = db_children(object.kind).find(|(_, kind, _)| *kind == child.kind)
+        {
+            out.push_str(&format!(
+                "{field_indent}<{tag}>{}</{tag}>{eol}",
+                escape_xml(&child.short_name)
+            ));
+        }
+    }
     for spec in schema.inline_children {
         let child_schema = ResolvedSchema::resolve_cached(spec.kind, schema.profile);
         for child in object
@@ -329,6 +390,103 @@ fn write_edt_object_body(
             ));
             write_edt_object_body(out, child, child_schema, &nested_indent, eol, resolver)?;
             out.push_str(&format!("{field_indent}</{}>{eol}", spec.edt_tag));
+        }
+    }
+    Ok(())
+}
+
+fn write_edt_typed_value(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    value: &crate::ir::TypedValueIr,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    use crate::ir::TypedValueIr;
+    let nested = format!("{indent}  ");
+    match value {
+        TypedValueIr::Undefined => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:UndefinedValue\"/>{eol}"
+            ));
+        }
+        TypedValueIr::String(s) => {
+            if s.is_empty() {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"core:StringValue\"/>{eol}"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"core:StringValue\">{eol}"
+                ));
+                out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(s)));
+                out.push_str(&format!("{indent}</{tag}>{eol}"));
+            }
+        }
+        TypedValueIr::Bool(b) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:BooleanValue\">{eol}"
+            ));
+            out.push_str(&format!(
+                "{nested}<value>{}</value>{eol}",
+                if *b { "true" } else { "false" }
+            ));
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::Decimal(n) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:NumberValue\">{eol}"
+            ));
+            out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(n)));
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::DateTime(d) => {
+            out.push_str(&format!("{indent}<{tag} xsi:type=\"core:DateValue\">{eol}"));
+            out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(d)));
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::DesignTimeRef(r) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:ReferenceValue\">{eol}"
+            ));
+            if !r.is_empty() {
+                out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(r)));
+            }
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::MdObjectRef(r) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:MDObjectRefValue\">{eol}"
+            ));
+            if !r.is_empty() {
+                out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(r)));
+            }
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::TypeDescription(pattern) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:TypeDescriptionValue\">{eol}"
+            ));
+            let nodes = crate::type_pattern::encode_edt(pattern, resolver)?;
+            write_edt_type_nodes(out, &nodes, &nested, eol);
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::AccountType(a) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"form:AccountTypeValue\">{eol}"
+            ));
+            out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(a)));
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::FixedArray(items) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"core:FixedArrayValue\">{eol}"
+            ));
+            for item in items {
+                write_edt_typed_value(out, &nested, "values", item, eol, resolver)?;
+            }
+            out.push_str(&format!("{indent}</{tag}>{eol}"));
         }
     }
     Ok(())
@@ -432,6 +590,28 @@ pub fn decode_edt_mdo_with_resolver(
     Ok(object)
 }
 
+fn db_children(kind: ObjectKind) -> impl Iterator<Item = (&'static str, ObjectKind, bool)> {
+    use ibcmd_format_schema::basic_db_object::DbCollectionKind;
+    let collections = crate::db_object_codec::db_wire_spec(kind)
+        .into_iter()
+        .flat_map(|db| db.collections);
+    collections
+        .map(|coll| match coll.kind {
+            DbCollectionKind::Attributes(k) => ("attributes", k, false),
+            DbCollectionKind::TabularSections(k) => ("tabularSections", k, false),
+            DbCollectionKind::Commands { kind, .. } => ("commands", kind, false),
+            DbCollectionKind::Forms(k) => ("forms", k, true),
+            DbCollectionKind::Templates => ("templates", ObjectKind::Template, true),
+        })
+        .chain(
+            matches!(
+                kind,
+                ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection
+            )
+            .then_some(("attributes", ObjectKind::TabularSectionAttribute, false)),
+        )
+}
+
 fn decode_edt_node(
     doc: &XmlNode,
     kind: ObjectKind,
@@ -458,6 +638,17 @@ fn decode_edt_node(
         Vec<(String, String)>,
     > = std::collections::BTreeMap::new();
 
+    let mut links_acc: std::collections::BTreeMap<
+        ibcmd_format_schema::FieldId,
+        Vec<crate::ir::ChoiceParameterLinkIr>,
+    > = std::collections::BTreeMap::new();
+    let mut params_acc: std::collections::BTreeMap<
+        ibcmd_format_schema::FieldId,
+        Vec<crate::ir::ChoiceParameterIr>,
+    > = std::collections::BTreeMap::new();
+
+    let mut attrs = Vec::new();
+    let mut chars = Vec::new();
     for child in &doc.children {
         if child.local == "producedTypes" && !schema.produced_types.is_empty() {
             for entry in &child.children {
@@ -475,6 +666,23 @@ fn decode_edt_node(
                     .attr("valueTypeId")
                     .ok_or_else(|| anyhow!("EDT <{}> missing valueTypeId", entry.local))?;
                 object.set_generated_type(spec.category, type_id, value_id);
+            }
+            continue;
+        }
+        if let Some((_, child_kind, owned)) =
+            db_children(kind).find(|(tag, _, _)| *tag == child.local.as_str())
+        {
+            if owned {
+                object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                    kind: child_kind,
+                    xml_tag: child_kind.xml_name().to_owned(),
+                    short_name: child.text.trim().to_owned(),
+                    uuid: String::new(),
+                });
+            } else {
+                object
+                    .children
+                    .push(decode_edt_node(child, child_kind, profile, resolver)?);
             }
             continue;
         }
@@ -573,6 +781,29 @@ fn decode_edt_node(
                 let pattern = crate::type_pattern::decode_edt(child, resolver)?;
                 object.set(spec.id, IrValue::TypePattern(pattern));
             }
+            ValueKind::TypedValue => {
+                let value = crate::typed_value::decode_typed_value_edt(child, resolver)?;
+                object.set(spec.id, IrValue::TypedValue(value));
+            }
+            ValueKind::ChoiceParameterLinks => {
+                links_acc
+                    .entry(spec.id)
+                    .or_default()
+                    .push(crate::typed_value::decode_choice_parameter_link_edt(child)?);
+            }
+            ValueKind::ChoiceParameters => {
+                params_acc.entry(spec.id).or_default().push(
+                    crate::typed_value::decode_choice_parameter_edt(child, resolver)?,
+                );
+            }
+            ValueKind::LinkByType => {
+                object.set(
+                    spec.id,
+                    IrValue::LinkByType(crate::typed_value::decode_link_by_type_edt(child)?),
+                );
+            }
+            ValueKind::StandardAttributes => attrs.push(read_standard(child, resolver)?),
+            ValueKind::Characteristics => chars.push(read_characteristic(child, resolver)?),
             other => {
                 let value = IrValue::parse_text(other, Some(&child.text))?;
                 object.set(spec.id, value);
@@ -596,6 +827,13 @@ fn decode_edt_node(
     }
     for (id, pairs) in kv_acc {
         object.set(id, IrValue::KeyValueStrings(pairs));
+    }
+
+    for (id, links) in links_acc {
+        object.set(id, IrValue::ChoiceParameterLinks(links));
+    }
+    for (id, params) in params_acc {
+        object.set(id, IrValue::ChoiceParameters(params));
     }
 
     // Restore EDT implicit defaults for omitted fields declared in the schema.
@@ -634,12 +872,35 @@ fn decode_edt_node(
             ValueKind::EnumList(_) => {
                 object.set(spec.id, IrValue::EnumList(Vec::new()));
             }
-            ValueKind::StandardAttributes
-            | ValueKind::Characteristics
-            | ValueKind::TypedValue
-            | ValueKind::LinkByType
-            | ValueKind::ChoiceParameterLinks
-            | ValueKind::ChoiceParameters => {}
+            ValueKind::StandardAttributes => {
+                if !attrs.is_empty() {
+                    object.set(
+                        spec.id,
+                        IrValue::StandardAttributes(std::mem::take(&mut attrs)),
+                    );
+                }
+            }
+            ValueKind::Characteristics => {
+                object.set(
+                    spec.id,
+                    IrValue::Characteristics(std::mem::take(&mut chars)),
+                );
+            }
+            ValueKind::TypedValue => {
+                object.set(
+                    spec.id,
+                    IrValue::TypedValue(crate::ir::TypedValueIr::Undefined),
+                );
+            }
+            ValueKind::ChoiceParameterLinks => {
+                object.set(spec.id, IrValue::ChoiceParameterLinks(Vec::new()));
+            }
+            ValueKind::ChoiceParameters => {
+                object.set(spec.id, IrValue::ChoiceParameters(Vec::new()));
+            }
+            ValueKind::LinkByType => {
+                object.set(spec.id, IrValue::LinkByType(None));
+            }
             ValueKind::Picture => {
                 object.set(spec.id, IrValue::Picture(PictureIr::Empty));
             }

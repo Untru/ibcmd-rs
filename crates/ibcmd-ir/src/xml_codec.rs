@@ -173,7 +173,9 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
                 if let Some(top) = stack.last_mut() {
                     let s = e.decode()?.into_owned();
                     let unescaped = quick_xml::escape::unescape(&s)?.into_owned();
-                    top.text.push_str(&unescaped.replace("\r\n", "\n"));
+                    // Typed strings preserve a literal CR before the stored line break.
+                    // Scalar fields normalize their own text when required.
+                    top.text.push_str(&unescaped);
                 }
             }
             Event::CData(e) => {

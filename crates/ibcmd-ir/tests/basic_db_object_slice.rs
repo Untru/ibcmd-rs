@@ -965,6 +965,7 @@ fn catalog_and_document_native_xml_brace_roundtrip_both_profiles() {
             &resolver,
         )
         .expect("decode Catalog XML");
+        check_db_edt(&cat_ir, profile, &resolver);
         let cat_xml_direct = encode_metadata_xml_with_resolver(&cat_ir, profile, &resolver)
             .expect("encode Catalog XML");
         assert_eq!(cat_xml_direct, cat_xml, "Catalog XML Diff=0 ({profile:?})");
@@ -1030,6 +1031,7 @@ fn catalog_and_document_native_xml_brace_roundtrip_both_profiles() {
             &resolver,
         )
         .expect("decode Document XML");
+        check_db_edt(&doc_ir, profile, &resolver);
         let doc_xml_direct = encode_metadata_xml_with_resolver(&doc_ir, profile, &resolver)
             .expect("encode Document XML");
         assert_eq!(doc_xml_direct, doc_xml, "Document XML Diff=0 ({profile:?})");
@@ -1354,6 +1356,22 @@ fn attribute_characteristics_and_legacy_write_compat_roundtrip() {
         }]),
     );
 
+    let mut edt_input = cat_ir.clone();
+    let child = edt_input
+        .children
+        .iter_mut()
+        .find(|c| c.kind == ObjectKind::CatalogAttribute)
+        .unwrap();
+    child.set(
+        F_FILL_VALUE,
+        IrValue::TypedValue(TypedValueIr::String("A&B".into())),
+    );
+    child.set(
+        ibcmd_format_schema::basic_feature::F_MIN_VALUE,
+        IrValue::TypedValue(TypedValueIr::Decimal("12".into())),
+    );
+    check_db_edt(&edt_input, ProfileId::V8_3_27, &resolver);
+
     // Encode with Legacy8_3_24 (rev-56 Catalog, rev-13 StandardAttributes, rev-1 TS)
     // and verify decode still succeeds cleanly.
     let legacy_row = encode_catalog_row(
@@ -1424,6 +1442,14 @@ fn form_and_template_descriptors_roundtrip_both_profiles() {
                     IrValue::Enum(Some("Version85".to_owned())),
                 );
             }
+            let mdo =
+                ibcmd_ir::edt_codec::encode_edt_inline_entity(&form, profile, "forms", "").unwrap();
+            assert!(mdo.contains(">PersonalComputer<"), "{mdo}");
+            assert!(!mdo.contains(">PlatformApplication<"));
+            let reread =
+                ibcmd_ir::edt_codec::decode_edt_inline_entity(mdo.as_bytes(), kind, profile)
+                    .unwrap();
+            assert_eq!(reread.get(F_USE_PURPOSES), form.get(F_USE_PURPOSES));
             let row = encode_form_descriptor_row(&form, profile).expect("encode form descriptor");
             let expected_tag = if profile >= ProfileId::V8_5_1 {
                 "14"
@@ -1496,6 +1522,16 @@ fn fail_closed_on_invalid_wire_values_and_unknown_revisions() {
     )
     .expect("encode Catalog");
 
+    let mut incomplete = row.as_list().unwrap().to_vec();
+    incomplete[2] = Brace::num(999);
+    assert!(
+        ibcmd_ir::db_object_codec::decode_db_object_names(
+            &Brace::List(incomplete),
+            &ibcmd_ir::db_object_codec::CATALOG_WIRE_SPEC
+        )
+        .is_err()
+    );
+
     // Corrupt a boolean wire slot (Hierarchical at slot 37) to an invalid value `9`.
     let mut bad_bool_root = row.as_list().expect("root").to_vec();
     let mut bad_owner = bad_bool_root[1].as_list().expect("owner").to_vec();
@@ -1516,4 +1552,150 @@ fn fail_closed_on_invalid_wire_values_and_unknown_revisions() {
     let rev_err = decode_catalog_row(&Brace::List(bad_rev_root), ProfileId::V8_3_27, &resolver)
         .expect_err("unknown revision tag must fail closed");
     assert!(rev_err.to_string().contains("unsupported owner revision"));
+}
+
+#[test]
+fn db_review_counted_values_reject_short_payloads() {
+    use ibcmd_ir::typed_value::*;
+    let resolver = demo_resolver();
+    let mut array = encode_typed_value_brace(
+        &TypedValueIr::FixedArray(vec![TypedValueIr::Bool(true)]),
+        &resolver,
+    )
+    .unwrap();
+    let Brace::List(fields) = &mut array else {
+        unreachable!()
+    };
+    let Brace::List(payload) = &mut fields[2] else {
+        unreachable!()
+    };
+    payload[0] = Brace::num(2);
+    assert!(decode_typed_value_brace(&array, &resolver).is_err());
+    let fields = Brace::List(vec![
+        Brace::num(0),
+        Brace::List(vec![Brace::num(0), Brace::num(1)]),
+    ]);
+    assert!(decode_field_ref_list_brace(&fields, "", &resolver, "InputByString").is_err());
+}
+
+#[test]
+fn db_review_nil_reference_roundtrips() {
+    use ibcmd_ir::typed_value::*;
+    let resolver = demo_resolver();
+    let empty = TypedValueIr::MdObjectRef(String::new());
+    let row = encode_typed_value_brace(&empty, &resolver).unwrap();
+    assert_eq!(decode_typed_value_brace(&row, &resolver).unwrap(), empty);
+}
+
+#[test]
+fn db_review_header_uses_current_belonging_and_preserves_crlf() {
+    let mut h = MdObjectHeader::native(
+        "40000000-0000-4000-8000-000000000001",
+        "Demo",
+        vec![("en".into(), "A\r\nB".into())],
+        "A\nB\r\nC",
+    );
+    let decoded = MdObjectHeader::decode(&h.encode().unwrap()).unwrap();
+    assert_eq!(decoded.synonym[0].1, "A\nB");
+    assert_eq!(decoded.comment, "A\nB\nC");
+    let mut obj = IrObject::new(ObjectKind::CatalogTabularSection, &h.uuid);
+    h.belonging = ObjectBelonging::Adopted;
+    obj.header = Some(h);
+    assert!(obj.is_adopted());
+    obj.set(F_OBJECT_BELONGING, IrValue::Enum(Some("Native".into())));
+    assert!(!obj.is_adopted());
+}
+
+fn check_db_edt(expected: &IrObject, profile: ProfileId, resolver: &MapResolver) {
+    use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
+    let mdo = encode_edt_mdo_with_resolver(expected, profile, resolver).unwrap();
+    assert!(mdo.contains("<standardAttributes>"));
+    let actual =
+        decode_edt_mdo_with_resolver(mdo.as_bytes(), expected.kind, profile, resolver).unwrap();
+    fn compare(a: &IrObject, b: &IrObject) {
+        assert_eq!((&a.uuid, a.kind, a.name()), (&b.uuid, b.kind, b.name()));
+        for (id, value) in &a.fields {
+            if matches!(
+                value,
+                IrValue::StandardAttributes(_)
+                    | IrValue::Characteristics(_)
+                    | IrValue::TypedValue(_)
+                    | IrValue::ChoiceParameterLinks(_)
+                    | IrValue::ChoiceParameters(_)
+                    | IrValue::LinkByType(_)
+            ) {
+                assert_eq!(b.get(*id), Some(value), "{}", id.0);
+            }
+        }
+        assert_eq!(a.owned_refs, b.owned_refs);
+        assert_eq!(a.children.len(), b.children.len());
+        for (left, right) in a.children.iter().zip(&b.children) {
+            compare(left, right);
+        }
+    }
+    compare(expected, &actual);
+}
+
+#[test]
+fn catalog_fill_value_keeps_literal_crlf_distinct_from_lf() {
+    fn contains(node: &Brace, value: &str) -> bool {
+        node.as_str() == Some(value)
+            || node
+                .as_list()
+                .is_some_and(|list| list.iter().any(|v| contains(v, value)))
+    }
+    let resolver = demo_resolver();
+    for (input, stored) in [("A\nB", "A\r\nB"), ("A\r\nB", "A\r\r\nB")] {
+        let xml = make_catalog_xml("2.20").replace("SKU-000", input);
+        let ir = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Catalog,
+            ProfileId::V8_3_27,
+            true,
+            &resolver,
+        )
+        .unwrap();
+        let row = encode_catalog_row(
+            &ir,
+            ProfileId::V8_3_27,
+            DbWriteCompat::Modern8_3_27,
+            &resolver,
+        )
+        .unwrap();
+        assert!(contains(&row, stored), "expected {stored:?}");
+    }
+}
+
+#[test]
+fn unresolved_owned_descriptors_cannot_be_used_as_short_names() {
+    struct PartialIndex;
+    impl ibcmd_ir::RefResolver for PartialIndex {
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn name_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn allow_raw_unresolved_refs(&self) -> bool {
+            true
+        }
+    }
+    let r = demo_resolver();
+    let profile = ProfileId::V8_3_27;
+    let ir = decode_metadata_xml_with_resolver(
+        make_catalog_xml("2.20").as_bytes(),
+        ObjectKind::Catalog,
+        profile,
+        true,
+        &r,
+    )
+    .unwrap();
+    let row = encode_catalog_row(&ir, profile, DbWriteCompat::Modern8_3_27, &r).unwrap();
+    let err = decode_catalog_row(&row, profile, &PartialIndex)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("no name for Form") || err.contains("no name for Template"),
+        "{err}"
+    );
 }

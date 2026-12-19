@@ -61,7 +61,11 @@ const BASIC_TABULAR_SECTION_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::OmitWhenEmpty,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(crate::EdtBinding {
+            tag: "standardAttributes",
+            implicit_default: None,
+            list_mode: crate::EdtListMode::RepeatedSibling,
+        }),
         si: None,
     },
 ];
