@@ -489,6 +489,8 @@ pub const BASIC_COMMAND: ClassSchema = ClassSchema {
         edt_tag: "commandModule",
         xml_tag: Some("CommandModule"),
     }],
+    produced_types: &[],
+    inline_children: &[],
     xml_order: None,
     edt_order: None,
 };
@@ -514,6 +516,8 @@ pub const COMMON_COMMAND: ClassSchema = ClassSchema {
             xml_tag: None,
         },
     ],
+    produced_types: &[],
+    inline_children: &[],
     xml_order: Some(COMMON_COMMAND_XML_ORDER),
     edt_order: Some(COMMON_COMMAND_EDT_ORDER),
 };

@@ -444,20 +444,71 @@ pub trait ModelNames {
     fn names(&self) -> Result<ObjectNames>;
 }
 
+fn collect_inline_names(
+    parent_full_name: &str,
+    parent_type_path: &str,
+    child: &ibcmd_ir::ir::IrObject,
+    children: &mut Vec<(String, String)>,
+    types: &mut Vec<GeneratedTypeName>,
+) {
+    let child_kind = child.kind.xml_name();
+    let child_full = format!("{parent_full_name}.{child_kind}.{}", child.name());
+    let child_type_path = format!("{parent_type_path}.{}", child.name());
+    let schema = ibcmd_format_schema::ResolvedSchema::resolve_cached(
+        child.kind,
+        ibcmd_format_schema::ProfileId::V8_3_27,
+    );
+    for produced in schema.produced_types {
+        if let Some(gt) = child.generated_type(produced.category) {
+            types.push(GeneratedTypeName {
+                name: format!("{}.{child_type_path}", produced.designer_type_prefix),
+                category: produced.category.to_owned(),
+                type_id: gt.type_id.clone(),
+                value_id: gt.value_id.clone(),
+            });
+        }
+    }
+    for grandchild in &child.children {
+        collect_inline_names(&child_full, &child_type_path, grandchild, children, types);
+    }
+    children.push((child_full, child.uuid.clone()));
+}
+
 impl ModelNames for ibcmd_ir::ir::IrObject {
     fn names(&self) -> Result<ObjectNames> {
         let kind = self.kind.xml_name();
+        let full_name = format!("{kind}.{}", self.name());
         let mut children = Vec::new();
-        if self.child_names.len() == self.child_uuids.len() {
+        let mut types = Vec::new();
+        let schema = ibcmd_format_schema::ResolvedSchema::resolve_cached(
+            self.kind,
+            ibcmd_format_schema::ProfileId::V8_3_27,
+        );
+        for produced in schema.produced_types {
+            if let Some(gt) = self.generated_type(produced.category) {
+                types.push(GeneratedTypeName {
+                    name: format!("{}.{}", produced.designer_type_prefix, self.name()),
+                    category: produced.category.to_owned(),
+                    type_id: gt.type_id.clone(),
+                    value_id: gt.value_id.clone(),
+                });
+            }
+        }
+        for child in &self.children {
+            collect_inline_names(&full_name, self.name(), child, &mut children, &mut types);
+        }
+        if self.kind != ibcmd_format_schema::ObjectKind::Subsystem
+            && self.child_names.len() == self.child_uuids.len()
+        {
             for (name, uuid) in self.child_names.iter().zip(&self.child_uuids) {
                 children.push((format!("{kind}.{}.{}", self.name(), name), uuid.clone()));
             }
         }
         Ok(ObjectNames {
             uuid: self.uuid.clone(),
-            full_name: format!("{kind}.{}", self.name()),
+            full_name,
             children,
-            types: Vec::new(),
+            types,
             string_types: Vec::new(),
             type_definition: None,
         })
@@ -590,7 +641,7 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
         // A nested subsystem names itself like a top-level one; the owner
         // goes in front.
         "Subsystem" => {
-            let mut names = super::common::forms_export::names(kind, row)?;
+            let mut names = super::ir_codec::names(super::ir_codec::IrCodec::Subsystem, row)?;
             let short = names
                 .full_name
                 .strip_prefix("Subsystem.")

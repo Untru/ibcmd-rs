@@ -10,9 +10,9 @@
 //! older one by dropping properties.
 
 use crate::{
-    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, FieldId, FieldSpec, ObjectKind,
-    ProfileDelta, ProfileId, RevisionSpec, SchemaRevision, SlotAccounting, ValueKind, XmlBinding,
-    XmlEmptyStyle,
+    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, FieldId, FieldSpec,
+    InlineChildCollectionSpec, ObjectKind, ProducedTypeSpec, ProfileDelta, ProfileId, RevisionSpec,
+    SchemaRevision, SlotAccounting, ValueKind, XmlBinding, XmlEmptyStyle,
 };
 
 /// Wire revision of an `MdObject` metadata header (`{N,...}`).
@@ -242,7 +242,7 @@ pub const OBJECT_BELONGING_FIELD: FieldSpec = FieldSpec {
     xml: XmlBinding {
         tag: "ObjectBelonging",
         namespace: None,
-        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        empty_style: XmlEmptyStyle::OmitWhenDefault,
         default_xml: Some("Native"),
     },
     edt: Some(EdtBinding {
@@ -313,6 +313,18 @@ pub enum MdClass {
     CommonCommand,
     CommandGroup,
     Subsystem,
+    XDTOPackage,
+    WebService,
+    WebServiceOperation,
+    WebServiceParameter,
+    HTTPService,
+    URLTemplate,
+    HTTPServiceMethod,
+    WSReference,
+    IntegrationService,
+    IntegrationServiceChannel,
+    Bot,
+    WebSocketClient,
     Catalog,
     Configuration,
 }
@@ -327,6 +339,10 @@ pub struct ClassSchema {
     pub header: Option<MdHeaderLayout>,
     pub fields: &'static [FieldSpec],
     pub transient: &'static [TransientField],
+    /// Platform-generated types (`<InternalInfo>` / `<producedTypes>`).
+    pub produced_types: &'static [ProducedTypeSpec],
+    /// Inline nested child collections owned by this class.
+    pub inline_children: &'static [InlineChildCollectionSpec],
     /// Optional explicit Designer XML property order across the inheritance
     /// chain; `None` follows the declarative field order.
     pub xml_order: Option<&'static [FieldId]>,
@@ -362,6 +378,8 @@ pub const MD_OBJECT: ClassSchema = ClassSchema {
     }),
     fields: MD_OBJECT_FIELDS,
     transient: &[],
+    produced_types: &[],
+    inline_children: &[],
     xml_order: Some(MD_OBJECT_XML_ORDER),
     edt_order: None,
 };
@@ -392,6 +410,8 @@ pub const STYLE: ClassSchema = ClassSchema {
             xml_tag: None,
         },
     ],
+    produced_types: &[],
+    inline_children: &[],
     xml_order: None,
     edt_order: None,
 };
@@ -425,6 +445,21 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         MdClass::BasicCommand => Some(&crate::common_command::BASIC_COMMAND),
         MdClass::CommonCommand => Some(&crate::common_command::COMMON_COMMAND),
         MdClass::CommandGroup => Some(&crate::command_group::COMMAND_GROUP),
+        MdClass::Subsystem => Some(&crate::subsystem::SUBSYSTEM),
+        MdClass::XDTOPackage => Some(&crate::xdto_package::XDTO_PACKAGE),
+        MdClass::WebService => Some(&crate::web_service::WEB_SERVICE),
+        MdClass::WebServiceOperation => Some(&crate::web_service::OPERATION),
+        MdClass::WebServiceParameter => Some(&crate::web_service::PARAMETER),
+        MdClass::HTTPService => Some(&crate::http_service::HTTP_SERVICE),
+        MdClass::URLTemplate => Some(&crate::http_service::URL_TEMPLATE),
+        MdClass::HTTPServiceMethod => Some(&crate::http_service::METHOD),
+        MdClass::WSReference => Some(&crate::ws_reference::WS_REFERENCE),
+        MdClass::IntegrationService => Some(&crate::integration_service::INTEGRATION_SERVICE),
+        MdClass::IntegrationServiceChannel => {
+            Some(&crate::integration_service::INTEGRATION_SERVICE_CHANNEL)
+        }
+        MdClass::Bot => Some(&crate::bot::BOT),
+        MdClass::WebSocketClient => Some(&crate::websocket_client::WEB_SOCKET_CLIENT),
         _ => None,
     }
 }

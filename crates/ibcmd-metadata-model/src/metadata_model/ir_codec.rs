@@ -4,20 +4,30 @@
 //! compilation, export and name extraction through one table instead of
 //! scattered `if kind == ...` branches in the metadata-model dispatchers.
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use ibcmd_format_schema::{ObjectKind, ProfileId};
-use ibcmd_ir::ir::{IrObject, MapResolver, RefResolver};
+use ibcmd_ir::ir::{IrObject, RefResolver};
 
 use super::brace::Brace;
 use super::export::{self, ModelNames};
 use super::xml::{Element, MetadataXml};
-use super::{DescriptorContext, decode_metadata_element};
+use super::{ContextResolver, DescriptorContext, decode_metadata_element};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IrCodec {
     CommonModule,
     CommonCommand,
     CommandGroup,
+    Subsystem,
+    XDTOPackage,
+    WebService,
+    HTTPService,
+    WSReference,
+    IntegrationService,
+    Bot,
+    WebSocketClient,
 }
 
 impl IrCodec {
@@ -26,6 +36,14 @@ impl IrCodec {
             Self::CommonModule => ObjectKind::CommonModule,
             Self::CommonCommand => ObjectKind::CommonCommand,
             Self::CommandGroup => ObjectKind::CommandGroup,
+            Self::Subsystem => ObjectKind::Subsystem,
+            Self::XDTOPackage => ObjectKind::XDTOPackage,
+            Self::WebService => ObjectKind::WebService,
+            Self::HTTPService => ObjectKind::HTTPService,
+            Self::WSReference => ObjectKind::WSReference,
+            Self::IntegrationService => ObjectKind::IntegrationService,
+            Self::Bot => ObjectKind::Bot,
+            Self::WebSocketClient => ObjectKind::WebSocketClient,
         }
     }
 }
@@ -35,6 +53,14 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         ibcmd_schema::metadata_kind::COMMON_MODULE_KIND => Some(IrCodec::CommonModule),
         ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND => Some(IrCodec::CommonCommand),
         ibcmd_schema::metadata_kind::COMMAND_GROUP_KIND => Some(IrCodec::CommandGroup),
+        ibcmd_format_schema::subsystem::KIND => Some(IrCodec::Subsystem),
+        ibcmd_format_schema::xdto_package::KIND => Some(IrCodec::XDTOPackage),
+        ibcmd_format_schema::web_service::KIND => Some(IrCodec::WebService),
+        ibcmd_format_schema::http_service::KIND => Some(IrCodec::HTTPService),
+        ibcmd_format_schema::ws_reference::KIND => Some(IrCodec::WSReference),
+        ibcmd_format_schema::integration_service::KIND => Some(IrCodec::IntegrationService),
+        ibcmd_format_schema::bot::KIND => Some(IrCodec::Bot),
+        ibcmd_format_schema::websocket_client::KIND => Some(IrCodec::WebSocketClient),
         _ => None,
     }
 }
@@ -60,14 +86,22 @@ pub(crate) fn compile_row_from_xml(
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    match codec {
-        IrCodec::CommonModule => {
-            let profile = super::profile_for_version(&context.version)?;
-            super::compile_common_module_row(xml, profile)
-        }
-        IrCodec::CommonCommand => super::compile_common_command_row(xml, context),
-        IrCodec::CommandGroup => super::compile_command_group_row(xml, context),
+    if codec == IrCodec::WebSocketClient {
+        let document = ibcmd_xml::XmlReader::from_slice(xml)?;
+        ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
     }
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = ContextResolver(context);
+    let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
+        xml,
+        codec.object_kind(),
+        profile,
+        true,
+        &resolver,
+    )?;
+    let mut row = encode_row_ir(codec, &object, profile, &resolver)?;
+    super::common::crlf_strings(&mut row);
+    Ok(row)
 }
 
 pub(crate) fn compile_row_from_object(
@@ -75,15 +109,43 @@ pub(crate) fn compile_row_from_object(
     object: &super::ObjectXml<'_>,
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    match codec {
-        IrCodec::CommonModule => {
-            let profile = super::profile_for_version(&context.version)?;
-            let ir =
-                super::decode_common_module_element(object.element, &context.version, profile)?;
-            super::encode_common_module_row_from_ir(&ir, profile)
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = ContextResolver(context);
+    let ir = decode_element(codec, object.element, context)?;
+    let mut row = encode_row_ir(codec, &ir, profile, &resolver)?;
+    super::common::crlf_strings(&mut row);
+    Ok(row)
+}
+
+/// Projects measured 8.5.4 rev-4 md headers (`{4, ..., 0, 3}`) inside a row
+/// down to canonical V3 (`{3, ...}`) before decoding through `ibcmd-ir`.
+fn normalize_854_headers(node: &Brace) -> Cow<'_, Brace> {
+    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+    let Brace::List(items) = node else {
+        return Cow::Borrowed(node);
+    };
+    if items.first() == Some(&Brace::num(layout::NEW_HEADER_REVISION))
+        && export::values::header_layout(items)
+    {
+        let mut v3 = items[..layout::HEADER_MEMBERS].to_vec();
+        v3[0] = Brace::num(layout::HEADER_REVISION);
+        return Cow::Owned(Brace::List(v3));
+    }
+    let mut changed = false;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match normalize_854_headers(item) {
+            Cow::Borrowed(same) => out.push(same.clone()),
+            Cow::Owned(updated) => {
+                changed = true;
+                out.push(updated);
+            }
         }
-        IrCodec::CommonCommand => super::compile_common_command_from_object(object, context),
-        IrCodec::CommandGroup => super::compile_command_group_from_object(object, context),
+    }
+    if changed {
+        Cow::Owned(Brace::List(out))
+    } else {
+        Cow::Borrowed(node)
     }
 }
 
@@ -93,6 +155,8 @@ pub(crate) fn decode_row_ir(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
+    let normalized = normalize_854_headers(row);
+    let row = normalized.as_ref();
     match codec {
         IrCodec::CommonModule => {
             ibcmd_ir::brace_codec::decode_common_module_row(row, profile, resolver)
@@ -102,6 +166,26 @@ pub(crate) fn decode_row_ir(
         }
         IrCodec::CommandGroup => {
             ibcmd_ir::brace_codec::decode_command_group_row(row, profile, resolver)
+        }
+        IrCodec::Subsystem => ibcmd_ir::brace_codec::decode_subsystem_row(row, profile, resolver),
+        IrCodec::XDTOPackage => {
+            ibcmd_ir::brace_codec::decode_xdto_package_row(row, profile, resolver)
+        }
+        IrCodec::WebService => {
+            ibcmd_ir::brace_codec::decode_web_service_row(row, profile, resolver)
+        }
+        IrCodec::HTTPService => {
+            ibcmd_ir::brace_codec::decode_http_service_row(row, profile, resolver)
+        }
+        IrCodec::WSReference => {
+            ibcmd_ir::brace_codec::decode_ws_reference_row(row, profile, resolver)
+        }
+        IrCodec::IntegrationService => {
+            ibcmd_ir::brace_codec::decode_integration_service_row(row, profile, resolver)
+        }
+        IrCodec::Bot => ibcmd_ir::brace_codec::decode_bot_row(row, profile, resolver),
+        IrCodec::WebSocketClient => {
+            ibcmd_ir::brace_codec::decode_websocket_client_row(row, profile, resolver)
         }
     }
 }
@@ -121,6 +205,28 @@ pub(crate) fn encode_row_ir(
         }
         IrCodec::CommandGroup => {
             ibcmd_ir::brace_codec::encode_command_group_row(object, profile, resolver)
+        }
+        IrCodec::Subsystem => {
+            ibcmd_ir::brace_codec::encode_subsystem_row(object, profile, resolver)
+        }
+        IrCodec::XDTOPackage => {
+            ibcmd_ir::brace_codec::encode_xdto_package_row(object, profile, resolver)
+        }
+        IrCodec::WebService => {
+            ibcmd_ir::brace_codec::encode_web_service_row(object, profile, resolver)
+        }
+        IrCodec::HTTPService => {
+            ibcmd_ir::brace_codec::encode_http_service_row(object, profile, resolver)
+        }
+        IrCodec::WSReference => {
+            ibcmd_ir::brace_codec::encode_ws_reference_row(object, profile, resolver)
+        }
+        IrCodec::IntegrationService => {
+            ibcmd_ir::brace_codec::encode_integration_service_row(object, profile, resolver)
+        }
+        IrCodec::Bot => ibcmd_ir::brace_codec::encode_bot_row(object, profile, resolver),
+        IrCodec::WebSocketClient => {
+            ibcmd_ir::brace_codec::encode_websocket_client_row(object, profile, resolver)
         }
     }
 }
@@ -147,7 +253,31 @@ pub(crate) fn export_element(
     Ok(doc.object()?.clone())
 }
 
+struct RawUnresolvedResolver;
+
+impl RefResolver for RawUnresolvedResolver {
+    fn uuid_of(&self, _full_name: &str) -> Option<&str> {
+        None
+    }
+
+    fn name_of(&self, _uuid: &str) -> Option<&str> {
+        None
+    }
+
+    fn allow_raw_unresolved_refs(&self) -> bool {
+        true
+    }
+}
+
 pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> {
-    let object = decode_row_ir(codec, row, ProfileId::V8_3_27, &MapResolver::default())?;
+    let object = if codec == IrCodec::Subsystem {
+        let normalized = normalize_854_headers(row);
+        ibcmd_ir::brace_codec::decode_subsystem_header_only(
+            normalized.as_ref(),
+            ProfileId::V8_3_27,
+        )?
+    } else {
+        decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?
+    };
     object.names()
 }

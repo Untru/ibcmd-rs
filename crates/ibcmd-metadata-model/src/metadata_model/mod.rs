@@ -28,7 +28,6 @@ pub mod types;
 pub mod common;
 #[doc(hidden)]
 pub mod interface;
-pub mod websocket_client;
 // Base-free body rows of track D: predefined data, flowcharts, aggregates.
 pub mod bodies_aggregates;
 pub mod bodies_flowchart;
@@ -699,24 +698,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
     fn type_qname_of(&self, type_id: &str) -> Option<&str> {
         self.0.type_override(type_id)
     }
-}
 
-/// Compiles `CommonCommand` XML through the schema-driven IR codec
-/// (`CommonCommand -> BasicCommand -> MdObject`) and wraps it into its native
-/// descriptor row.
-pub(crate) fn compile_common_command_row(xml: &[u8], context: &DescriptorContext) -> Result<Brace> {
-    let profile = profile_for_version(&context.version)?;
-    let resolver = ContextResolver(context);
-    let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
-        xml,
-        ibcmd_format_schema::ObjectKind::CommonCommand,
-        profile,
-        true,
-        &resolver,
-    )?;
-    let mut row = ibcmd_ir::brace_codec::encode_common_command_row(&object, profile, &resolver)?;
-    common::crlf_strings(&mut row);
-    Ok(row)
+    fn allow_raw_unresolved_refs(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) fn xml_node_from_element(element: &Element) -> ibcmd_ir::xml_codec::XmlNode {
@@ -777,63 +762,6 @@ pub(crate) fn decode_common_command_element(
     ir_codec::decode_element(ir_codec::IrCodec::CommonCommand, element, context)
 }
 
-/// Compiles `CommonCommand` from an already parsed `ObjectXml`.
-pub(crate) fn compile_common_command_from_object(
-    object: &ObjectXml<'_>,
-    context: &DescriptorContext,
-) -> Result<Brace> {
-    let profile = profile_for_version(&context.version)?;
-    let resolver = ContextResolver(context);
-    let ir = decode_common_command_element(object.element, context)?;
-    let mut row = ibcmd_ir::brace_codec::encode_common_command_row(&ir, profile, &resolver)?;
-    common::crlf_strings(&mut row);
-    Ok(row)
-}
-
-/// Decodes an already parsed `CommandGroup` element directly into IR.
-pub(crate) fn decode_command_group_element(
-    element: &Element,
-    context: &DescriptorContext,
-) -> Result<ibcmd_ir::IrObject> {
-    ir_codec::decode_element(ir_codec::IrCodec::CommandGroup, element, context)
-}
-
-fn command_group_row_from_ir(
-    object: &ibcmd_ir::IrObject,
-    profile: ibcmd_format_schema::ProfileId,
-    resolver: &dyn ibcmd_ir::RefResolver,
-) -> Result<Brace> {
-    let mut row = ibcmd_ir::brace_codec::encode_command_group_row(object, profile, resolver)?;
-    common::crlf_strings(&mut row);
-    Ok(row)
-}
-
-/// Compiles `CommandGroup` from an already parsed `ObjectXml`.
-pub(crate) fn compile_command_group_from_object(
-    object: &ObjectXml<'_>,
-    context: &DescriptorContext,
-) -> Result<Brace> {
-    let profile = profile_for_version(&context.version)?;
-    let resolver = ContextResolver(context);
-    let ir = decode_command_group_element(object.element, context)?;
-    command_group_row_from_ir(&ir, profile, &resolver)
-}
-
-/// Compiles `CommandGroup` XML through the schema-driven IR codec and wraps
-/// it into the native descriptor row.
-pub(crate) fn compile_command_group_row(xml: &[u8], context: &DescriptorContext) -> Result<Brace> {
-    let profile = profile_for_version(&context.version)?;
-    let resolver = ContextResolver(context);
-    let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
-        xml,
-        ibcmd_format_schema::ObjectKind::CommandGroup,
-        profile,
-        true,
-        &resolver,
-    )?;
-    command_group_row_from_ir(&object, profile, &resolver)
-}
-
 /// Decodes an already parsed `CommonModule` element directly into IR.
 pub(crate) fn decode_common_module_element(
     element: &Element,
@@ -869,21 +797,6 @@ pub(crate) fn encode_common_module_row_from_ir(
     )?;
     common::crlf_strings(&mut row);
     Ok(row)
-}
-
-/// Compiles `CommonModule` XML through the schema-driven IR codec and wraps
-/// it into the native descriptor row.
-pub(crate) fn compile_common_module_row(
-    xml: &[u8],
-    profile: ibcmd_format_schema::ProfileId,
-) -> Result<Brace> {
-    let object = ibcmd_ir::xml_codec::decode_metadata_xml(
-        xml,
-        ibcmd_format_schema::ObjectKind::CommonModule,
-        profile,
-        true,
-    )?;
-    encode_common_module_row_from_ir(&object, profile)
 }
 
 /// Compiles one metadata XML into the inflated text of its Config row
@@ -985,7 +898,10 @@ fn compile_descriptor_with_layout(
     validate_orphan_characteristics_source(kind, xml, context)?;
     if let Some(codec) = ir_codec::for_kind(kind) {
         let tree = ir_codec::compile_row_from_xml(codec, xml, context)?;
-        return Ok(serialize_row(&tree));
+        return Ok(serialize_row(&descriptor_for_dialect(
+            tree,
+            &context.version,
+        )));
     }
     let configuration_document = if kind == "Configuration" {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
@@ -994,10 +910,6 @@ fn compile_descriptor_with_layout(
     } else {
         None
     };
-    if kind == ibcmd_schema::websocket_client::WebSocketClientLayout::KIND {
-        let document = ibcmd_xml::XmlReader::from_slice(xml)?;
-        ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
-    }
     let external_data_source = if kind == "ExternalDataSource" {
         Some(if matches!(&layout, Layout::InitialExternalSource { .. }) {
             external_data_source::validate_initial_graph(xml, &context.version)?

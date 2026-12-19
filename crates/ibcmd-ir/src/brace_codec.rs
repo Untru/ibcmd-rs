@@ -12,8 +12,8 @@ use ibcmd_restructure::brace::{Brace, NIL_UUID};
 use ibcmd_restructure::brace_list;
 
 use crate::ir::{
-    IrObject, IrValue, LocalizedText, RefResolver, check_profile_representability,
-    check_schema_representability, validate_profile_compatibility,
+    GeneratedTypeIr, IrObject, IrValue, LocalizedText, RefResolver, XdtoPackageRef,
+    check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
 
 // ---------------------------------------------------------------------------
@@ -64,6 +64,28 @@ fn as_i64(node: &Brace, label: &str) -> Result<i64> {
         .map_err(|_| anyhow!("{label}: expected integer"))
 }
 
+fn as_u64(node: &Brace, label: &str) -> Result<u64> {
+    as_atom(node, label)?
+        .parse::<u64>()
+        .map_err(|_| anyhow!("{label}: expected unsigned integer"))
+}
+
+fn to_crlf(text: &str) -> String {
+    if text.contains('\n') {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn to_lf(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_owned()
+    }
+}
+
 fn decode_localized(node: &Brace, label: &str) -> Result<LocalizedText> {
     let items = as_list(node, label)?;
     let count = usize::try_from(as_i64(item(items, 0, label)?, label)?)
@@ -107,6 +129,9 @@ fn decode_design_time_ref_list(
     if as_i64(item(items, 0, label)?, label)? != 0 {
         bail!("{label}: design-time ref list must start with 0");
     }
+    if items.len() == 1 {
+        return Ok(Vec::new());
+    }
     let count = usize::try_from(as_i64(item(items, 1, label)?, label)?)
         .map_err(|_| anyhow!("{label}: negative design-time ref count"))?;
     let expected_len = 2usize
@@ -137,15 +162,19 @@ fn decode_design_time_ref_list(
             bail!("{label}: invalid design-time reference target");
         }
         let uuid = as_atom(&target[1], label)?.to_ascii_lowercase();
-        let name = resolver
-            .name_of(&uuid)
-            .ok_or_else(|| anyhow!("{label}: unresolved object uuid `{uuid}`"))?;
-        if let Some(kind) = expected_kind
-            && !name.starts_with(&format!("{kind}."))
-        {
-            bail!("{label}: expected `{kind}.*`, resolved `{name}`");
-        }
-        out.push(name.to_owned());
+        let resolved = match resolver.name_of(&uuid) {
+            Some(name) => {
+                if let Some(kind) = expected_kind
+                    && !name.starts_with(&format!("{kind}."))
+                {
+                    bail!("{label}: expected `{kind}.*`, resolved `{name}`");
+                }
+                name.to_owned()
+            }
+            None if resolver.allow_raw_unresolved_refs() => uuid,
+            None => bail!("{label}: unresolved object uuid `{uuid}`"),
+        };
+        out.push(resolved);
     }
     Ok(out)
 }
@@ -165,16 +194,109 @@ fn encode_design_time_ref_list(
         {
             bail!("{label}: expected `{kind}.*`, got `{name}`");
         }
-        let uuid = resolver
-            .uuid_of(name)
-            .ok_or_else(|| anyhow!("{label}: unknown metadata reference `{name}`"))?;
+        let uuid = if let Some(resolved) = resolver.uuid_of(name) {
+            resolved.to_owned()
+        } else if expected_kind.is_none()
+            && let Some(raw) = name.strip_prefix("0:")
+            && is_uuid(raw)
+        {
+            raw.to_ascii_lowercase()
+        } else if expected_kind.is_none() && is_uuid(name) {
+            name.to_ascii_lowercase()
+        } else {
+            bail!("{label}: unknown metadata reference `{name}`");
+        };
         items.push(brace_list![
             Brace::str("#"),
             Brace::atom(DESIGN_TIME_REFERENCE_CLASS_ID),
-            brace_list![Brace::num(1), Brace::uuid(uuid)],
+            brace_list![Brace::num(1), Brace::uuid(&uuid)],
         ]);
     }
     Ok(Brace::list(items))
+}
+
+fn decode_string_list(node: &Brace, label: &str) -> Result<Vec<String>> {
+    let items = as_list(node, label)?;
+    let count = usize::try_from(as_i64(item(items, 0, label)?, label)?)
+        .map_err(|_| anyhow!("{label}: negative string list count"))?;
+    let expected = 1usize
+        .checked_add(count)
+        .ok_or_else(|| anyhow!("{label}: string list count overflow"))?;
+    if items.len() != expected {
+        bail!(
+            "{label}: string list declares {count} items, holds {}",
+            items.len().saturating_sub(1)
+        );
+    }
+    let mut out = Vec::with_capacity(count);
+    for entry in &items[1..] {
+        out.push(to_lf(as_str(entry, label)?));
+    }
+    Ok(out)
+}
+
+fn encode_string_list(values: &[String]) -> Brace {
+    let mut items = Vec::with_capacity(1 + values.len());
+    items.push(Brace::num(values.len() as i64));
+    for value in values {
+        items.push(Brace::str(to_crlf(value)));
+    }
+    Brace::list(items)
+}
+
+fn decode_key_value_string_list(node: &Brace, label: &str) -> Result<Vec<(String, String)>> {
+    let items = as_list(node, label)?;
+    let count = usize::try_from(as_i64(item(items, 0, label)?, label)?)
+        .map_err(|_| anyhow!("{label}: negative key-value list count"))?;
+    let expected = count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| anyhow!("{label}: key-value list count overflow"))?;
+    if items.len() != expected {
+        bail!(
+            "{label}: key-value list declares {count} pairs, found {} items",
+            items.len()
+        );
+    }
+    let mut out = Vec::with_capacity(count);
+    for pair in items[1..].chunks_exact(2) {
+        let key = to_lf(as_str(&pair[0], label)?);
+        let value = to_lf(as_str(&pair[1], label)?);
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
+fn encode_key_value_string_list(pairs: &[(String, String)]) -> Brace {
+    let mut items = Vec::with_capacity(1 + pairs.len() * 2);
+    items.push(Brace::atom(pairs.len()));
+    for (key, value) in pairs {
+        items.push(Brace::str(to_crlf(key)));
+        items.push(Brace::str(to_crlf(value)));
+    }
+    Brace::list(items)
+}
+
+fn decode_xdto_qname(node: &Brace, label: &str) -> Result<IrValue> {
+    let items = as_list(node, label)?;
+    if items.len() != 3 || as_i64(&items[0], label)? != 0 {
+        bail!("{label}: XDTO QName must be a {{0, namespace, name}} triple");
+    }
+    Ok(IrValue::XdtoQName {
+        namespace: as_str(&items[1], label)?.to_owned(),
+        name: as_str(&items[2], label)?.to_owned(),
+    })
+}
+
+fn encode_xdto_qname(value: &IrValue, label: &str) -> Result<Brace> {
+    let IrValue::XdtoQName { namespace, name } = value else {
+        bail!("{label}: expected XdtoQName value");
+    };
+    Ok(brace_list![
+        Brace::num(0),
+        Brace::str(namespace),
+        Brace::str(name),
+    ])
 }
 
 fn is_uuid(text: &str) -> bool {
@@ -336,7 +458,24 @@ fn decode_field_value(
             other => bail!("{label}: invalid boolean wire code {other}"),
         },
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
-        ValueKind::Str => Ok(IrValue::Str(as_str(node, label)?.to_owned())),
+        ValueKind::UInt => Ok(IrValue::UInt(as_u64(node, label)?)),
+        ValueKind::Str => Ok(IrValue::Str(to_lf(as_str(node, label)?))),
+        ValueKind::WrappedStr { trailing_const } => {
+            let items = as_list(node, label)?;
+            if items.len() != 2 {
+                bail!(
+                    "{label}: wrapped string must have 2 members, got {}",
+                    items.len()
+                );
+            }
+            let trailing = items[1].format_inline();
+            if trailing != trailing_const {
+                bail!(
+                    "{label}: wrapped string trailing constant expected `{trailing_const}`, got `{trailing}`"
+                );
+            }
+            Ok(IrValue::Str(to_lf(as_str(&items[0], label)?)))
+        }
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized(node, label)?)),
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
         ValueKind::DesignTimeRef { expected_kind } => {
@@ -356,6 +495,13 @@ fn decode_field_value(
         }
         ValueKind::DesignTimeRefList { expected_kind } => Ok(IrValue::RefList(
             decode_design_time_ref_list(node, expected_kind, resolver, label)?,
+        )),
+        ValueKind::XdtoQName { .. } => decode_xdto_qname(node, label),
+        ValueKind::XdtoPackageList => {
+            bail!("{label}: XdtoPackageList requires paired tuple slot decoding")
+        }
+        ValueKind::KeyValueStringList => Ok(IrValue::KeyValueStrings(
+            decode_key_value_string_list(node, label)?,
         )),
         ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_brace(
             node, resolver, label,
@@ -383,7 +529,12 @@ fn encode_field_value(
     match (value, kind) {
         (IrValue::Bool(b), ValueKind::Bool) => Ok(Brace::flag(*b)),
         (IrValue::Int(n), ValueKind::Int) => Ok(Brace::num(*n)),
-        (IrValue::Str(s), ValueKind::Str) => Ok(Brace::str(s)),
+        (IrValue::UInt(n), ValueKind::UInt) => Ok(Brace::atom(*n)),
+        (IrValue::Str(s), ValueKind::Str) => Ok(Brace::str(to_crlf(s))),
+        (IrValue::Str(s), ValueKind::WrappedStr { trailing_const }) => Ok(brace_list![
+            Brace::str(to_crlf(s)),
+            parse_const_default(trailing_const)?,
+        ]),
         (IrValue::Localized(l), ValueKind::Localized) => Ok(encode_localized(l)),
         (IrValue::Uuid(u), ValueKind::Uuid) => Ok(Brace::uuid(u)),
         (IrValue::Ref(r), ValueKind::DesignTimeRef { expected_kind }) => {
@@ -402,6 +553,20 @@ fn encode_field_value(
         }
         (IrValue::RefList(refs), ValueKind::DesignTimeRefList { expected_kind }) => {
             encode_design_time_ref_list(refs, expected_kind, resolver, label)
+        }
+        (value, ValueKind::XdtoQName { .. }) => encode_xdto_qname(value, label),
+        (IrValue::XdtoPackages(items), ValueKind::XdtoPackageList) => {
+            let refs: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    XdtoPackageRef::Reference(r) => Some(r.clone()),
+                    XdtoPackageRef::Namespace(_) => None,
+                })
+                .collect();
+            encode_design_time_ref_list(&refs, None, resolver, label)
+        }
+        (IrValue::KeyValueStrings(pairs), ValueKind::KeyValueStringList) => {
+            Ok(encode_key_value_string_list(pairs))
         }
         (IrValue::Picture(p), ValueKind::Picture) => {
             crate::picture_codec::encode_brace(p, resolver, label)
@@ -479,12 +644,36 @@ pub fn decode_tuple_with_revision(
     }
 
     let mut object = IrObject::new(schema.kind, "");
+    let mut generated_type_ids: Vec<(&'static str, String)> = Vec::new();
+    let mut generated_value_ids: Vec<(&'static str, String)> = Vec::new();
     for (index, accounting) in revision.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::RevisionTag
             | SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::FieldPairSecond(_) => {}
+            SlotAccounting::GeneratedTypeId(category) => {
+                let uuid = as_atom(&items[index], "generated type id")?.to_ascii_lowercase();
+                if !is_uuid(&uuid) {
+                    bail!(
+                        "{:?}@{:?}: invalid generated type id `{uuid}` for `{category}`",
+                        schema.kind,
+                        schema.profile
+                    );
+                }
+                generated_type_ids.push((*category, uuid));
+            }
+            SlotAccounting::GeneratedValueId(category) => {
+                let uuid = as_atom(&items[index], "generated value id")?.to_ascii_lowercase();
+                if !is_uuid(&uuid) {
+                    bail!(
+                        "{:?}@{:?}: invalid generated value id `{uuid}` for `{category}`",
+                        schema.kind,
+                        schema.profile
+                    );
+                }
+                generated_value_ids.push((*category, uuid));
+            }
             SlotAccounting::Header => {
                 let header = crate::md_header::MdObjectHeader::decode(&items[index])?;
                 object.uuid = header.uuid.clone();
@@ -497,7 +686,7 @@ pub fn decode_tuple_with_revision(
                             object.set(spec.id, IrValue::Localized(header.synonym.clone()));
                         }
                         BraceSlot::HeaderComment => {
-                            object.set(spec.id, IrValue::Str(header.comment.clone()));
+                            object.set(spec.id, IrValue::Str(to_lf(&header.comment)));
                         }
                         BraceSlot::HeaderBelonging
                             if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
@@ -541,10 +730,44 @@ pub fn decode_tuple_with_revision(
                         })?;
                         IrValue::Enum(entry.xml.map(str::to_owned))
                     }
+                    (_, ValueKind::XdtoPackageList) => {
+                        let refs =
+                            decode_design_time_ref_list(&items[index], None, resolver, &label)?;
+                        let second_slot = revision
+                            .slots
+                            .iter()
+                            .position(|s| *s == SlotAccounting::FieldPairSecond(*field_id))
+                            .ok_or_else(|| {
+                                anyhow!("{label}: XdtoPackageList missing FieldPairSecond slot")
+                            })?;
+                        let namespaces = decode_string_list(&items[second_slot], &label)?;
+                        let mut combined = Vec::with_capacity(refs.len() + namespaces.len());
+                        combined.extend(refs.into_iter().map(XdtoPackageRef::Reference));
+                        combined.extend(namespaces.into_iter().map(XdtoPackageRef::Namespace));
+                        IrValue::XdtoPackages(combined)
+                    }
                     _ => decode_field_value(&items[index], spec.value_kind, resolver, &label)?,
                 };
                 object.set(*field_id, val);
             }
+        }
+    }
+
+    for produced in schema.produced_types {
+        let type_id = generated_type_ids
+            .iter()
+            .find(|(cat, _)| *cat == produced.category)
+            .map(|(_, id)| id.clone());
+        let value_id = generated_value_ids
+            .iter()
+            .find(|(cat, _)| *cat == produced.category)
+            .map(|(_, id)| id.clone());
+        if let (Some(type_id), Some(value_id)) = (type_id, value_id) {
+            object.generated_types.push(GeneratedTypeIr {
+                category: produced.category.to_owned(),
+                type_id,
+                value_id,
+            });
         }
     }
 
@@ -589,7 +812,10 @@ fn default_ir_value(kind: ValueKind, default_xml: &str, label: &str) -> Result<I
                 anyhow!("{label}: invalid integer default `{default_xml}`")
             })?))
         }
-        ValueKind::Str => Ok(IrValue::Str(default_xml.to_owned())),
+        ValueKind::UInt => Ok(IrValue::UInt(default_xml.parse::<u64>().map_err(|_| {
+            anyhow!("{label}: invalid unsigned integer default `{default_xml}`")
+        })?)),
+        ValueKind::Str | ValueKind::WrappedStr { .. } => Ok(IrValue::Str(default_xml.to_owned())),
         ValueKind::Enum(map) => {
             let entry = map
                 .from_xml(Some(default_xml))
@@ -730,9 +956,50 @@ pub fn encode_tuple_to(
                     &label,
                 )?);
             }
-            SlotAccounting::IgnoredWithoutOutput
-            | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_) => {
+            SlotAccounting::GeneratedTypeId(category) => {
+                let gt = object.generated_type(category).ok_or_else(|| {
+                    anyhow!(
+                        "{} missing generated type `{category}`",
+                        schema.kind.xml_name()
+                    )
+                })?;
+                tuple_items.push(Brace::uuid(&gt.type_id));
+            }
+            SlotAccounting::GeneratedValueId(category) => {
+                let gt = object.generated_type(category).ok_or_else(|| {
+                    anyhow!(
+                        "{} missing generated type `{category}`",
+                        schema.kind.xml_name()
+                    )
+                })?;
+                tuple_items.push(Brace::uuid(&gt.value_id));
+            }
+            SlotAccounting::FieldPairSecond(field_id) => {
+                let spec = schema
+                    .field(*field_id)
+                    .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                match spec.value_kind {
+                    ValueKind::XdtoPackageList => {
+                        let namespaces: Vec<String> = object
+                            .get(*field_id)
+                            .and_then(IrValue::as_xdto_packages)
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter_map(|item| match item {
+                                XdtoPackageRef::Namespace(ns) => Some(ns.clone()),
+                                XdtoPackageRef::Reference(_) => None,
+                            })
+                            .collect();
+                        tuple_items.push(encode_string_list(&namespaces));
+                    }
+                    _ => bail!(
+                        "{} slot {index} cannot be encoded as FieldPairSecond for {:?}",
+                        schema.kind.xml_name(),
+                        spec.value_kind
+                    ),
+                }
+            }
+            SlotAccounting::IgnoredWithoutOutput | SlotAccounting::DeferredUnmodeled => {
                 bail!(
                     "{} slot {index} cannot be encoded without explicit default",
                     schema.kind.xml_name()
@@ -942,7 +1209,8 @@ pub fn encode_command_group_row(
     encode_standard_row(object, profile, resolver)
 }
 
-/// Decodes a complete `Subsystem` Config row `{1, <v22 tuple>, 1, {<class>, K, <uuids>}}`.
+/// Decodes a complete historical (`rev 20`/`21`) or current (`rev 22`) `Subsystem`
+/// Config row `{1, <tuple>, 1, {<class>, K, <uuids>}}`.
 pub fn decode_subsystem_row(
     row: &Brace,
     profile: ProfileId,
@@ -953,7 +1221,16 @@ pub fn decode_subsystem_row(
     if root.len() != 4 || as_i64(&root[0], "Subsystem row")? != 1 {
         bail!("Subsystem row must be 4-member list opening with 1");
     }
-    let mut object = decode_tuple(&root[1], schema, resolver)?;
+    let tuple = as_list(&root[1], "Subsystem payload")?;
+    let rev_tag = as_atom(item(tuple, 0, "Subsystem revision")?, "Subsystem revision")?;
+    let revision = ibcmd_format_schema::subsystem::record_revision(rev_tag, tuple.len())
+        .ok_or_else(|| {
+            anyhow!(
+                "unsupported Subsystem record revision {rev_tag} with {} members",
+                tuple.len()
+            )
+        })?;
+    let mut object = decode_tuple_with_revision(&root[1], schema, revision, resolver)?;
     if as_i64(&root[2], "Subsystem collections")? != 1 {
         bail!("Subsystem row must declare 1 child collection");
     }
@@ -983,12 +1260,54 @@ pub fn decode_subsystem_row(
         let full = resolver
             .name_of(&uuid)
             .ok_or_else(|| anyhow!("unresolved nested subsystem `{uuid}`"))?;
-        let (_, short_name) = full
+        let (owner, short_name) = full
             .rsplit_once(".Subsystem.")
             .ok_or_else(|| anyhow!("`{full}` is not a nested subsystem name"))?;
+        if let Some(own) = resolver.name_of(&object.uuid)
+            && own != owner
+        {
+            bail!("subsystem `{full}` is not owned by `{own}`");
+        }
         object.child_uuids.push(uuid);
         object.child_names.push(short_name.to_owned());
     }
+    Ok(object)
+}
+
+/// Decodes a `Subsystem` row's header and child UUIDs without resolving
+/// external `Content` references or nested subsystem full names (used when
+/// indexing names before the full `NameIndex` exists).
+pub fn decode_subsystem_header_only(row: &Brace, profile: ProfileId) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Subsystem, profile);
+    let root = as_list(row, "Subsystem row")?;
+    if root.len() != 4 || as_i64(&root[0], "Subsystem row")? != 1 {
+        bail!("Subsystem row must be 4-member list opening with 1");
+    }
+    let tuple = as_list(&root[1], "Subsystem payload")?;
+    let rev_tag = as_atom(item(tuple, 0, "Subsystem revision")?, "Subsystem revision")?;
+    if ibcmd_format_schema::subsystem::record_revision(rev_tag, tuple.len()).is_none() {
+        bail!(
+            "unsupported Subsystem record revision {rev_tag} with {} members",
+            tuple.len()
+        );
+    }
+    let header = crate::md_header::MdObjectHeader::decode(item(tuple, 1, "Subsystem header")?)?;
+    let mut object = IrObject::new(ObjectKind::Subsystem, header.uuid.clone());
+    for spec in &schema.fields {
+        match spec.brace {
+            BraceSlot::HeaderName => {
+                object.set(spec.id, IrValue::Str(header.name.clone()));
+            }
+            BraceSlot::HeaderSynonym => {
+                object.set(spec.id, IrValue::Localized(header.synonym.clone()));
+            }
+            BraceSlot::HeaderComment => {
+                object.set(spec.id, IrValue::Str(to_lf(&header.comment)));
+            }
+            _ => {}
+        }
+    }
+    object.header = Some(header);
     Ok(object)
 }
 
@@ -1008,17 +1327,17 @@ pub fn encode_subsystem_row(
         object.child_uuids.clone()
     } else if !object.child_names.is_empty() {
         let parent_name = object.name();
+        let own_full = resolver.name_of(&object.uuid);
         let mut uuids = Vec::with_capacity(object.child_names.len());
         for child_name in &object.child_names {
-            let scoped = format!("Subsystem.{parent_name}.Subsystem.{child_name}");
-            let flat = format!("Subsystem.{child_name}");
-            let uuid = resolver
-                .uuid_of(&scoped)
-                .or_else(|| resolver.uuid_of(&flat))
+            let uuid = own_full
+                .and_then(|own| resolver.uuid_of(&format!("{own}.Subsystem.{child_name}")))
+                .or_else(|| {
+                    resolver.uuid_of(&format!("Subsystem.{parent_name}.Subsystem.{child_name}"))
+                })
+                .or_else(|| resolver.uuid_of(&format!("Subsystem.{child_name}")))
                 .ok_or_else(|| {
-                    anyhow!(
-                        "Subsystem.{parent_name}: unresolved child subsystem `{child_name}` (tried `{scoped}` and `{flat}`)"
-                    )
+                    anyhow!("Subsystem.{parent_name}: unresolved child subsystem `{child_name}`")
                 })?;
             uuids.push(uuid.to_owned());
         }
@@ -1043,6 +1362,321 @@ pub fn encode_subsystem_row(
         Brace::num(1),
         Brace::list(children),
     ])
+}
+
+// ---------------------------------------------------------------------------
+// Recursive inline-child row codec (`WebService`, `HTTPService`, `IntegrationService`, ...)
+// ---------------------------------------------------------------------------
+
+fn decode_inline_collections(
+    collections: &[Brace],
+    schema: &ResolvedSchema,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<IrObject>> {
+    let label = schema.kind.xml_name();
+    if collections.len() != schema.inline_children.len() {
+        bail!(
+            "{label}: expected {} inline child collections, got {}",
+            schema.inline_children.len(),
+            collections.len()
+        );
+    }
+    let mut out = Vec::new();
+    for (spec, col_node) in schema.inline_children.iter().zip(collections) {
+        let items = as_list(col_node, spec.xml_tag)?;
+        if as_atom(item(items, 0, spec.xml_tag)?, spec.xml_tag)? != spec.collection_class {
+            bail!(
+                "{label}: expected collection class `{}`, got `{}`",
+                spec.collection_class,
+                as_atom(&items[0], spec.xml_tag)?
+            );
+        }
+        let count = usize::try_from(as_i64(item(items, 1, spec.xml_tag)?, spec.xml_tag)?)
+            .map_err(|_| anyhow!("{label}: negative {} count", spec.xml_tag))?;
+        let expected_len = 2usize
+            .checked_add(count)
+            .ok_or_else(|| anyhow!("{label}: {} count overflow", spec.xml_tag))?;
+        if items.len() != expected_len {
+            bail!(
+                "{label}: {} collection declares {count} items, holds {}",
+                spec.xml_tag,
+                items.len().saturating_sub(2)
+            );
+        }
+        let child_schema = ResolvedSchema::resolve_cached(spec.kind, profile);
+        for entry_node in &items[2..expected_len] {
+            let entry = as_list(entry_node, spec.xml_tag)?;
+            let expected_entry_len = 2 + child_schema.inline_children.len();
+            if entry.len() != expected_entry_len {
+                bail!(
+                    "{}: expected {expected_entry_len} entry members, got {}",
+                    spec.xml_tag,
+                    entry.len()
+                );
+            }
+            let mut child = decode_tuple(&entry[0], child_schema, resolver)?;
+            let declared_cols = usize::try_from(as_i64(&entry[1], spec.xml_tag)?)
+                .map_err(|_| anyhow!("{}: negative child collection count", spec.xml_tag))?;
+            if declared_cols != child_schema.inline_children.len() {
+                bail!(
+                    "{}: expected {} nested collections, got {declared_cols}",
+                    spec.xml_tag,
+                    child_schema.inline_children.len()
+                );
+            }
+            if !child_schema.inline_children.is_empty() {
+                child.children =
+                    decode_inline_collections(&entry[2..], child_schema, profile, resolver)?;
+            }
+            out.push(child);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_inline_collections(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<Brace>> {
+    let mut collections = Vec::with_capacity(schema.inline_children.len());
+    for spec in schema.inline_children {
+        let child_schema = ResolvedSchema::resolve_cached(spec.kind, profile);
+        let matching: Vec<&IrObject> = object
+            .children
+            .iter()
+            .filter(|child| child.kind == spec.kind)
+            .collect();
+        let mut items = Vec::with_capacity(2 + matching.len());
+        items.push(Brace::atom(spec.collection_class));
+        items.push(Brace::num(matching.len() as i64));
+        for child in matching {
+            let tuple = encode_tuple(child, child_schema, resolver)?;
+            let mut entry = Vec::with_capacity(2 + child_schema.inline_children.len());
+            entry.push(tuple);
+            entry.push(Brace::num(child_schema.inline_children.len() as i64));
+            if !child_schema.inline_children.is_empty() {
+                entry.extend(encode_inline_collections(
+                    child,
+                    child_schema,
+                    profile,
+                    resolver,
+                )?);
+            }
+            items.push(Brace::List(entry));
+        }
+        collections.push(Brace::List(items));
+    }
+    Ok(collections)
+}
+
+/// Decodes a row with zero or more inline child collections (`{1, <tuple>, K, <collections>...}`),
+/// optionally resolving historical revisions for the root tuple.
+pub fn decode_inline_row_with_revision(
+    kind: ObjectKind,
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+    revision_lookup: impl FnOnce(&str, usize) -> Option<&'static ibcmd_format_schema::RevisionSpec>,
+) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
+    let label = format!("{} row", kind.xml_name());
+    let root = as_list(row, &label)?;
+    let expected_len = 3 + schema.inline_children.len();
+    if root.len() != expected_len || as_i64(&root[0], &label)? != 1 {
+        bail!("{label} must be a {expected_len}-member list opening with 1");
+    }
+    let tuple_items = as_list(&root[1], &label)?;
+    let rev_tag = as_atom(item(tuple_items, 0, &label)?, &label)?;
+    let revision = revision_lookup(rev_tag, tuple_items.len()).ok_or_else(|| {
+        anyhow!(
+            "unsupported {} record revision {rev_tag} with {} members",
+            kind.xml_name(),
+            tuple_items.len()
+        )
+    })?;
+    let mut object = decode_tuple_with_revision(&root[1], schema, revision, resolver)?;
+    let declared_cols = usize::try_from(as_i64(&root[2], &label)?)
+        .map_err(|_| anyhow!("{label}: negative inline collection count"))?;
+    if declared_cols != schema.inline_children.len() {
+        bail!(
+            "{label}: expected {} inline child collections, got {declared_cols}",
+            schema.inline_children.len()
+        );
+    }
+    if !schema.inline_children.is_empty() {
+        object.children = decode_inline_collections(&root[3..], schema, profile, resolver)?;
+    }
+    Ok(object)
+}
+
+/// Decodes a row with zero or more inline child collections (`{1, <tuple>, K, <collections>...}`).
+pub fn decode_inline_row(
+    kind: ObjectKind,
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
+    decode_inline_row_with_revision(kind, row, profile, resolver, |tag, arity| {
+        (tag == schema.revision.revision_tag && arity == schema.revision.arity)
+            .then_some(&schema.revision)
+    })
+}
+
+/// Encodes an [`IrObject`] with zero or more inline child collections into `{1, <tuple>, K, <collections>...}`.
+pub fn encode_inline_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
+    let tuple = encode_tuple(object, schema, resolver)?;
+    let mut root = Vec::with_capacity(3 + schema.inline_children.len());
+    root.push(Brace::num(1));
+    root.push(tuple);
+    root.push(Brace::num(schema.inline_children.len() as i64));
+    if !schema.inline_children.is_empty() {
+        root.extend(encode_inline_collections(
+            object, schema, profile, resolver,
+        )?);
+    }
+    Ok(Brace::List(root))
+}
+
+/// Decodes an `XDTOPackage` descriptor row `{1, {1, <header>, "Namespace"}, 0}`.
+pub fn decode_xdto_package_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::XDTOPackage, row, profile, resolver)
+}
+
+/// Encodes an `XDTOPackage` [`IrObject`] into `{1, {1, <header>, "Namespace"}, 0}`.
+pub fn encode_xdto_package_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a `WebService` descriptor row (supports historical rev `3` and current rev `4`)
+/// with inline `Operation` -> `Parameter` children.
+pub fn decode_web_service_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_inline_row_with_revision(
+        ObjectKind::WebService,
+        row,
+        profile,
+        resolver,
+        ibcmd_format_schema::web_service::record_revision,
+    )
+}
+
+/// Encodes a `WebService` [`IrObject`] (canonical rev `4`) with inline `Operation` -> `Parameter`.
+pub fn encode_web_service_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_inline_row(object, profile, resolver)
+}
+
+/// Decodes an `HTTPService` descriptor row with inline `URLTemplate` -> `Method` children.
+pub fn decode_http_service_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_inline_row(ObjectKind::HTTPService, row, profile, resolver)
+}
+
+/// Encodes an `HTTPService` [`IrObject`] with inline `URLTemplate` -> `Method` children.
+pub fn encode_http_service_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_inline_row(object, profile, resolver)
+}
+
+/// Decodes a `WSReference` descriptor row `{1, {2, {"LocationURL", 0}, <header>, <type_id>, <value_id>}, 0}`.
+pub fn decode_ws_reference_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::WSReference, row, profile, resolver)
+}
+
+/// Encodes a `WSReference` [`IrObject`].
+pub fn encode_ws_reference_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes an `IntegrationService` descriptor row with inline `IntegrationServiceChannel` children.
+pub fn decode_integration_service_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_inline_row(ObjectKind::IntegrationService, row, profile, resolver)
+}
+
+/// Encodes an `IntegrationService` [`IrObject`] with inline `IntegrationServiceChannel` children.
+pub fn encode_integration_service_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_inline_row(object, profile, resolver)
+}
+
+/// Decodes a `Bot` descriptor row `{1, {1, <header>, predefined, <picture>}, 0}`.
+pub fn decode_bot_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::Bot, row, profile, resolver)
+}
+
+/// Encodes a `Bot` [`IrObject`].
+pub fn encode_bot_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a `WebSocketClient` descriptor row `{1, {0, <header>, ...}, 0}`.
+pub fn decode_websocket_client_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_standard_row(ObjectKind::WebSocketClient, row, profile, resolver)
+}
+
+/// Encodes a `WebSocketClient` [`IrObject`].
+pub fn encode_websocket_client_row(
+    object: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    encode_standard_row(object, profile, resolver)
 }
 
 /// Applies non-default modeled fields of `object` directly onto an existing
@@ -1219,7 +1853,9 @@ pub fn decode_form_root_trailer(
             | SlotAccounting::RevisionTag
             | SlotAccounting::Header
             | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_) => {}
+            | SlotAccounting::FieldPairSecond(_)
+            | SlotAccounting::GeneratedTypeId(_)
+            | SlotAccounting::GeneratedValueId(_) => {}
         }
     }
     Ok(object)
@@ -1311,7 +1947,9 @@ pub fn decode_form_item_tail(
             | SlotAccounting::RevisionTag
             | SlotAccounting::Header
             | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_) => {}
+            | SlotAccounting::FieldPairSecond(_)
+            | SlotAccounting::GeneratedTypeId(_)
+            | SlotAccounting::GeneratedValueId(_) => {}
         }
     }
     Ok(object)

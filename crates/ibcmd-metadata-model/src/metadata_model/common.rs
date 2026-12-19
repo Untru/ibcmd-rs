@@ -25,17 +25,7 @@ use super::brace::{Brace, parse_row};
 use super::xml::{Element, MetadataXml};
 use super::{DescriptorContext, ObjectXml, native_text, not_yet, parse_bool};
 use ibcmd_form_native::{format_native_color, format_native_control_border, format_native_font};
-use ibcmd_ir::ir::{MapResolver, PictureIr};
 use ibcmd_restructure::brace_list;
-
-fn picture_to_brace(picture: &PictureIr) -> Result<Brace> {
-    ibcmd_ir::picture_codec::encode_brace(picture, &MapResolver::default(), "picture")
-}
-
-fn picture_from_xml(element: Option<&Element>, context: &DescriptorContext) -> Result<PictureIr> {
-    let picture = super::projection::picture_from_xml(element)?;
-    super::projection::resolve_picture_for_storage(&picture, context)
-}
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let mut tree = compile_tree(object, context)?;
@@ -44,6 +34,9 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
 }
 
 fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
+    if let Some(codec) = super::ir_codec::for_kind(object.kind) {
+        return super::ir_codec::compile_row_from_object(codec, object, context);
+    }
     use ibcmd_format_schema::metadata_kind::CommonObjectKind as K;
     use ibcmd_format_schema::metadata_kind::common_object_kind;
 
@@ -56,24 +49,22 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
         K::CommonTemplate => Template::from_xml(object)?.to_common_brace(),
         K::Template => Template::from_xml(object)?.to_owned_brace(),
         K::Role => Role::from_xml(object)?.to_brace(),
-        K::XdtoPackage => XdtoPackage::from_xml(object)?.to_brace(),
         K::Style => Style::from_xml(object)?.to_brace(),
         K::PaletteColor => PaletteColor::from_xml(object, context)?.to_brace(),
         K::StyleItem => StyleItem::from_xml(object, context)?.to_brace(),
-        K::CommandGroup => super::compile_command_group_from_object(object, context)?,
-        K::CommonCommand => super::compile_common_command_from_object(object, context)?,
-        K::WsReference => WsReference::from_xml(object)?.to_brace(),
-        K::Bot => Bot::from_xml(object, context)?.to_brace()?,
-        K::IntegrationService => IntegrationService::from_xml(object)?.to_brace(),
-        K::HttpService => HttpService::from_xml(object)?.to_brace(),
-        K::WebSocketClient => {
-            super::websocket_client::WebSocketClient::from_xml(object)?.to_brace()
-        }
-        K::WebService => WebService::from_xml(object, context)?.to_brace(),
         K::ExternalDataSource => super::external_data_source::compile(object, context)?,
-        K::Subsystem => Subsystem::from_xml(object, context)?.to_brace()?,
         K::Form => Form::from_xml(object, context)?.to_brace(),
         K::CommonForm => CommonForm::from_xml(object, context)?.to_brace(),
+        K::XdtoPackage
+        | K::CommandGroup
+        | K::CommonCommand
+        | K::WsReference
+        | K::Bot
+        | K::IntegrationService
+        | K::HttpService
+        | K::WebSocketClient
+        | K::WebService
+        | K::Subsystem => unreachable!("handled by ir_codec"),
     })
 }
 
@@ -206,16 +197,6 @@ fn flag(properties: &Element, name: &str) -> Result<bool> {
     }
 }
 
-/// A field the platform stores as a 64-bit word
-/// (`SessionMaxAge`): the canonical spelling is unsigned, so a stored `-1`
-/// reads as `18446744073709551615`.
-fn number_u64(properties: &Element, name: &str) -> Result<u64> {
-    let value = text(properties, name).trim();
-    value
-        .parse::<u64>()
-        .with_context(|| format!("<{name}> is not a 64-bit number: {value:?}"))
-}
-
 /// The code a table gives an enumeration value.
 fn code(value: &str, table: &[(&str, i64)], what: &str) -> Result<i64> {
     let value = value.trim();
@@ -245,75 +226,6 @@ pub fn design_time_reference(uuid: &str) -> Brace {
         Brace::atom(DESIGN_TIME_REFERENCE),
         brace_list![Brace::num(1), Brace::uuid(uuid)],
     ]
-}
-
-/// The uuid of `Kind.Name[.Child.Name...]`.
-fn resolve(context: &DescriptorContext, full_name: &str) -> Result<String> {
-    context
-        .index
-        .uuid_of(full_name)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("unresolved reference {full_name}"))
-}
-
-/// A metadata reference as the XML spells it: a full name, or a uuid when the
-/// object it named no longer exists (`0:<uuid>` or the bare uuid).
-fn resolve_reference(context: &DescriptorContext, spelled: &str) -> Result<String> {
-    let bare = spelled.strip_prefix("0:").unwrap_or(spelled);
-    if is_uuid(bare) {
-        return Ok(bare.to_ascii_lowercase());
-    }
-    resolve(context, spelled)
-}
-
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.char_indices().all(|(index, ch)| match index {
-            8 | 13 | 18 | 23 => ch == '-',
-            _ => ch.is_ascii_hexdigit(),
-        })
-}
-
-/// This object's full name in the index (`Subsystem.A.Subsystem.B`).
-fn full_name_of<'a>(object: &ObjectXml<'_>, context: &'a DescriptorContext) -> Result<&'a str> {
-    context
-        .index
-        .objects_by_uuid
-        .get(&object.uuid)
-        .map(String::as_str)
-        .ok_or_else(|| anyhow!("{} {} is not in the index", object.kind, object.name))
-}
-
-/// A generated type of an element's `<InternalInfo>` by category:
-/// `(TypeId, ValueId)`.
-fn generated_ids(element: &Element, category: &str) -> Result<(String, String)> {
-    let generated = element
-        .child("InternalInfo")
-        .into_iter()
-        .flat_map(|info| info.children_named("GeneratedType"))
-        .find(|generated| generated.attr("category") == Some(category))
-        .ok_or_else(|| anyhow!("<{}> has no {category} generated type", element.name))?;
-    Ok((
-        generated
-            .child_text("TypeId")
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-        generated
-            .child_text("ValueId")
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-    ))
-}
-
-/// The child elements of `<ChildObjects>` with this local name.
-fn child_objects<'a>(
-    element: &'a Element,
-    name: &'a str,
-) -> impl Iterator<Item = &'a Element> + 'a {
-    element
-        .child("ChildObjects")
-        .into_iter()
-        .flat_map(move |children| children.children_named(name))
 }
 
 /// Whether descriptors take the layout 8.5.1 introduced (form record 14,
@@ -611,35 +523,6 @@ impl Role {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct XdtoPackage {
-    pub header: Header,
-    pub namespace: String,
-}
-
-impl XdtoPackage {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            header: Header::of(object)?,
-            namespace: text(p, "Namespace").to_string(),
-        })
-    }
-
-    /// `{1,{1,<header>,"Namespace"},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(1),
-                self.header.to_brace(),
-                Brace::str(self.namespace.clone())
-            ],
-            Brace::num(0),
-        ]
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Style {
     pub header: Header,
 }
@@ -775,11 +658,12 @@ impl StyleItem {
             let namespace = ns
                 .get(prefix)
                 .copied()
-                .or_else(|| standard_namespace(prefix));
+                .or_else(|| ibcmd_ir::xml_codec::standard_namespace(prefix));
             STYLE_ITEM_TYPES
                 .iter()
                 .find_map(|(name, _, _)| {
-                    (namespace == standard_namespace("v8ui") && *name == local).then_some(*name)
+                    (namespace == ibcmd_ir::xml_codec::standard_namespace("v8ui") && *name == local)
+                        .then_some(*name)
                 })
                 .ok_or_else(|| anyhow!("unsupported StyleItem value type {xsi:?}"))?
         } else {
@@ -958,594 +842,6 @@ pub const PARAMETER_USE_MODES: &[(&str, i64)] = &[("Single", 0), ("Multiple", 1)
 #[doc(hidden)]
 pub const MAIN_SERVER_UNAVAILABLE_BEHAVIORS: &[(&str, i64)] =
     &[("Auto", 0), ("MakeDisable", 1), ("DontChangeBehavior", 2)];
-
-// ---------------------------------------------------------------------------
-// Services
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WsReference {
-    pub header: Header,
-    pub location_url: String,
-    pub manager_type_id: String,
-    pub manager_value_id: String,
-}
-
-impl WsReference {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
-        let (manager_type_id, manager_value_id) = generated_ids(object.element, "Manager")?;
-        Ok(Self {
-            header: Header::of(object)?,
-            location_url: text(p, "LocationURL").to_string(),
-            manager_type_id,
-            manager_value_id,
-        })
-    }
-
-    /// `{1,{2,{"LocationURL",0},<header>,<manager type>,<manager value>},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(2),
-                brace_list![Brace::str(self.location_url.clone()), Brace::num(0)],
-                self.header.to_brace(),
-                Brace::uuid(&self.manager_type_id),
-                Brace::uuid(&self.manager_value_id),
-            ],
-            Brace::num(0),
-        ]
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Bot {
-    pub header: Header,
-    pub predefined: bool,
-    pub picture: PictureIr,
-}
-
-impl Bot {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            header: Header::of(object)?,
-            predefined: flag(p, "Predefined")?,
-            picture: picture_from_xml(p.child("Picture"), context)?,
-        })
-    }
-
-    /// `{1,{1,<header>,predefined,<picture>},0}`
-    pub fn to_brace(&self) -> Result<Brace> {
-        Ok(brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(1),
-                self.header.to_brace(),
-                Brace::flag(self.predefined),
-                picture_to_brace(&self.picture)?,
-            ],
-            Brace::num(0),
-        ])
-    }
-}
-
-const INTEGRATION_CHANNELS: &str = "acb7e81f-0637-4ebd-88ff-954ba075ae51";
-
-const MESSAGE_DIRECTIONS: &[(&str, i64)] = &[("Send", 0), ("Receive", 1)];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IntegrationServiceChannel {
-    pub header: Header,
-    pub manager_type_id: String,
-    pub manager_value_id: String,
-    pub external_name: String,
-    pub receive_message_processing: String,
-    pub message_direction: i64,
-    pub transactioned: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IntegrationService {
-    pub header: Header,
-    pub manager_type_id: String,
-    pub manager_value_id: String,
-    pub external_address: String,
-    pub channels: Vec<IntegrationServiceChannel>,
-}
-
-impl IntegrationService {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
-        let (manager_type_id, manager_value_id) = generated_ids(object.element, "Manager")?;
-        let mut channels = Vec::new();
-        for channel in child_objects(object.element, "IntegrationServiceChannel") {
-            let cp = child_properties(channel)?;
-            let (manager_type_id, manager_value_id) = generated_ids(channel, "Manager")?;
-            channels.push(IntegrationServiceChannel {
-                header: Header::of_child(channel)?,
-                manager_type_id,
-                manager_value_id,
-                external_name: text(cp, "ExternalIntegrationServiceChannelName").to_string(),
-                receive_message_processing: text(cp, "ReceiveMessageProcessing").to_string(),
-                message_direction: enum_prop(cp, "MessageDirection", MESSAGE_DIRECTIONS)?,
-                transactioned: flag(cp, "Transactioned")?,
-            });
-        }
-        Ok(Self {
-            header: Header::of(object)?,
-            manager_type_id,
-            manager_value_id,
-            external_address: text(p, "ExternalIntegrationServiceAddress").to_string(),
-            channels,
-        })
-    }
-
-    /// `{1,{0,<header>,<type>,<value>,"address"},1,{<channels>,N,
-    /// {{1,<header>,<type>,<value>,"name","handler",direction,transactioned},0}...}}`
-    pub fn to_brace(&self) -> Brace {
-        let mut channels = vec![
-            Brace::atom(INTEGRATION_CHANNELS),
-            Brace::num(self.channels.len() as i64),
-        ];
-        for channel in &self.channels {
-            channels.push(brace_list![
-                brace_list![
-                    Brace::num(1),
-                    channel.header.to_brace(),
-                    Brace::uuid(&channel.manager_type_id),
-                    Brace::uuid(&channel.manager_value_id),
-                    Brace::str(channel.external_name.clone()),
-                    Brace::str(channel.receive_message_processing.clone()),
-                    Brace::num(channel.message_direction),
-                    Brace::flag(channel.transactioned),
-                ],
-                Brace::num(0),
-            ]);
-        }
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(0),
-                self.header.to_brace(),
-                Brace::uuid(&self.manager_type_id),
-                Brace::uuid(&self.manager_value_id),
-                Brace::str(self.external_address.clone()),
-            ],
-            Brace::num(1),
-            Brace::List(channels),
-        ]
-    }
-}
-
-const HTTP_URL_TEMPLATES: &str = "ec6896c2-9b28-42d8-9140-48491146b8ea";
-const HTTP_METHODS: &str = "21c96ea8-c8fc-424a-a0b4-e1ffb2fa1a73";
-
-const REUSE_SESSIONS: &[(&str, i64)] = &[("DontUse", 0), ("Use", 1), ("AutoUse", 2)];
-
-/// Codes verified against the native HTTPService row and XML in the EDS matrix.
-const HTTP_METHOD_CODES: &[(&str, i64)] = &[
-    ("CONNECT", 0),
-    ("COPY", 1),
-    ("DELETE", 2),
-    ("GET", 3),
-    ("HEAD", 4),
-    ("LOCK", 5),
-    ("MERGE", 6),
-    ("MKCOL", 7),
-    ("MOVE", 8),
-    ("OPTIONS", 9),
-    ("PATCH", 10),
-    ("POST", 11),
-    ("PROPFIND", 12),
-    ("PROPPATCH", 13),
-    ("PUT", 14),
-    ("TRACE", 15),
-    ("UNLOCK", 16),
-    ("Any", 1000),
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpMethod {
-    pub header: Header,
-    pub handler: String,
-    pub http_method: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpUrlTemplate {
-    pub header: Header,
-    pub template: String,
-    pub methods: Vec<HttpMethod>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpService {
-    pub header: Header,
-    pub root_url: String,
-    pub reuse_sessions: i64,
-    pub session_max_age: u64,
-    pub templates: Vec<HttpUrlTemplate>,
-}
-
-impl HttpService {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
-        let mut templates = Vec::new();
-        for template in child_objects(object.element, "URLTemplate") {
-            let tp = child_properties(template)?;
-            let mut methods = Vec::new();
-            for method in child_objects(template, "Method") {
-                let mp = child_properties(method)?;
-                methods.push(HttpMethod {
-                    header: Header::of_child(method)?,
-                    handler: text(mp, "Handler").to_string(),
-                    http_method: enum_prop(mp, "HTTPMethod", HTTP_METHOD_CODES)?,
-                });
-            }
-            templates.push(HttpUrlTemplate {
-                header: Header::of_child(template)?,
-                template: text(tp, "Template").to_string(),
-                methods,
-            });
-        }
-        Ok(Self {
-            header: Header::of(object)?,
-            root_url: text(p, "RootURL").to_string(),
-            reuse_sessions: enum_prop(p, "ReuseSessions", REUSE_SESSIONS)?,
-            session_max_age: number_u64(p, "SessionMaxAge")?,
-            templates,
-        })
-    }
-
-    /// `{1,{2,"RootURL",<header>,reuse,max age},1,{<templates>,N,
-    /// {{0,"template",<header>},1,{<methods>,M,{{0,"handler",code,<header>},0}...}}...}}`
-    pub fn to_brace(&self) -> Brace {
-        let mut templates = vec![
-            Brace::atom(HTTP_URL_TEMPLATES),
-            Brace::num(self.templates.len() as i64),
-        ];
-        for template in &self.templates {
-            let mut methods = vec![
-                Brace::atom(HTTP_METHODS),
-                Brace::num(template.methods.len() as i64),
-            ];
-            for method in &template.methods {
-                methods.push(brace_list![
-                    brace_list![
-                        Brace::num(0),
-                        Brace::str(method.handler.clone()),
-                        Brace::num(method.http_method),
-                        method.header.to_brace(),
-                    ],
-                    Brace::num(0),
-                ]);
-            }
-            templates.push(brace_list![
-                brace_list![
-                    Brace::num(0),
-                    Brace::str(template.template.clone()),
-                    template.header.to_brace(),
-                ],
-                Brace::num(1),
-                Brace::List(methods),
-            ]);
-        }
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(2),
-                Brace::str(self.root_url.clone()),
-                self.header.to_brace(),
-                Brace::num(self.reuse_sessions),
-                Brace::atom(self.session_max_age),
-            ],
-            Brace::num(1),
-            Brace::List(templates),
-        ]
-    }
-}
-
-const WEB_OPERATIONS: &str = "36186084-c23a-43bd-876c-a3a8ba1a9622";
-const WEB_PARAMETERS: &str = "b78a00b2-2260-4ef5-a70c-17889cfee695";
-
-const TRANSFER_DIRECTIONS: &[(&str, i64)] = &[("In", 0), ("Out", 1), ("InOut", 2)];
-
-const DATA_LOCK_CONTROL_MODES: &[(&str, i64)] =
-    &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)];
-
-/// An XDTO type named by a QName: `{0,"namespace","name"}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct XdtoType {
-    pub namespace: String,
-    pub name: String,
-}
-
-impl XdtoType {
-    fn from_xml(element: Option<&Element>) -> Result<Self> {
-        let Some(element) = element else {
-            return Ok(Self {
-                namespace: String::new(),
-                name: String::new(),
-            });
-        };
-        let value = element.text.trim();
-        let (prefix, name) = value.split_once(':').unwrap_or(("", value));
-        let namespace = element
-            .namespaces
-            .iter()
-            .find(|(declared, _)| declared == prefix)
-            .map(|(_, uri)| uri.as_str())
-            .or_else(|| standard_namespace(prefix))
-            .ok_or_else(|| anyhow!("undeclared XML prefix in {value:?}"))?;
-        Ok(Self {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-        })
-    }
-
-    fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(0),
-            Brace::str(self.namespace.clone()),
-            Brace::str(self.name.clone())
-        ]
-    }
-}
-
-/// The prefixes every metadata XML declares on `<MetaDataObject>`.
-fn standard_namespace(prefix: &str) -> Option<&'static str> {
-    Some(match prefix {
-        "xs" => "http://www.w3.org/2001/XMLSchema",
-        "v8" => "http://v8.1c.ru/8.1/data/core",
-        "xsi" => "http://www.w3.org/2001/XMLSchema-instance",
-        "v8ui" => "http://v8.1c.ru/8.1/data/ui",
-        "app" => "http://v8.1c.ru/8.2/managed-application/core",
-        "cfg" => "http://v8.1c.ru/8.1/data/enterprise/current-config",
-        "ent" => "http://v8.1c.ru/8.1/data/enterprise",
-        "xr" => "http://v8.1c.ru/8.3/xcf/readable",
-        "xen" => "http://v8.1c.ru/8.3/xcf/enums",
-        "style" => "http://v8.1c.ru/8.1/data/ui/style",
-        "web" => "http://v8.1c.ru/8.1/data/ui/colors/web",
-        "win" => "http://v8.1c.ru/8.1/data/ui/colors/windows",
-        "lf" => "http://v8.1c.ru/8.2/managed-application/logform",
-        "cmi" => "http://v8.1c.ru/8.2/managed-application/cmi",
-        "sys" => "http://v8.1c.ru/8.1/data/ui/fonts/system",
-        "xpr" => "http://v8.1c.ru/8.3/xcf/predef",
-        _ => return None,
-    })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WebServiceParameter {
-    pub header: Header,
-    pub value_type: XdtoType,
-    pub nillable: bool,
-    pub transfer_direction: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WebServiceOperation {
-    pub header: Header,
-    pub returning_value_type: XdtoType,
-    pub nillable: bool,
-    pub transactioned: bool,
-    pub procedure_name: String,
-    pub data_lock_control_mode: i64,
-    pub parameters: Vec<WebServiceParameter>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WebService {
-    pub header: Header,
-    pub namespace: String,
-    /// `XDTOPackage` references, in source order.
-    pub packages: Vec<String>,
-    /// Namespace strings of the same list, in source order.
-    pub namespaces: Vec<String>,
-    pub descriptor_file_name: String,
-    pub reuse_sessions: i64,
-    pub session_max_age: u64,
-    pub operations: Vec<WebServiceOperation>,
-}
-
-impl WebService {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        let mut packages = Vec::new();
-        let mut namespaces = Vec::new();
-        for item in p
-            .child("XDTOPackages")
-            .into_iter()
-            .flat_map(|list| list.children_named("Item"))
-        {
-            let Some(value) = item.child("Value") else {
-                continue;
-            };
-            let spelled = value.text.trim();
-            match value.attr("type") {
-                Some("xr:MDObjectRef") => packages.push(resolve(context, spelled)?),
-                Some("xs:string") => namespaces.push(spelled.to_string()),
-                other => bail!("unsupported XDTOPackages item type {other:?}"),
-            }
-        }
-        let mut operations = Vec::new();
-        for operation in child_objects(object.element, "Operation") {
-            let op = child_properties(operation)?;
-            let mut parameters = Vec::new();
-            for parameter in child_objects(operation, "Parameter") {
-                let pp = child_properties(parameter)?;
-                parameters.push(WebServiceParameter {
-                    header: Header::of_child(parameter)?,
-                    value_type: XdtoType::from_xml(pp.child("XDTOValueType"))?,
-                    nillable: flag(pp, "Nillable")?,
-                    transfer_direction: enum_prop(pp, "TransferDirection", TRANSFER_DIRECTIONS)?,
-                });
-            }
-            operations.push(WebServiceOperation {
-                header: Header::of_child(operation)?,
-                returning_value_type: XdtoType::from_xml(op.child("XDTOReturningValueType"))?,
-                nillable: flag(op, "Nillable")?,
-                transactioned: flag(op, "Transactioned")?,
-                procedure_name: text(op, "ProcedureName").to_string(),
-                data_lock_control_mode: enum_prop(
-                    op,
-                    "DataLockControlMode",
-                    DATA_LOCK_CONTROL_MODES,
-                )?,
-                parameters,
-            });
-        }
-        Ok(Self {
-            header: Header::of(object)?,
-            namespace: text(p, "Namespace").to_string(),
-            packages,
-            namespaces,
-            descriptor_file_name: text(p, "DescriptorFileName").to_string(),
-            reuse_sessions: enum_prop(p, "ReuseSessions", REUSE_SESSIONS)?,
-            session_max_age: number_u64(p, "SessionMaxAge")?,
-            operations,
-        })
-    }
-
-    /// `{1,{4,"Namespace",<header>,{0,N,<package refs>},"descriptor",
-    /// {M,"ns"...},reuse,max age},1,{<operations>,K,{{1,<header>,<type>,
-    /// nillable,transactioned,"procedure",lock mode},1,{<parameters>,L,
-    /// {{0,<header>,<type>,nillable,direction},0}...}}...}}`
-    pub fn to_brace(&self) -> Brace {
-        let mut packages = vec![Brace::num(0), Brace::num(self.packages.len() as i64)];
-        packages.extend(self.packages.iter().map(|uuid| design_time_reference(uuid)));
-        let mut namespaces = vec![Brace::num(self.namespaces.len() as i64)];
-        namespaces.extend(self.namespaces.iter().map(|ns| Brace::str(ns.clone())));
-        let mut operations = vec![
-            Brace::atom(WEB_OPERATIONS),
-            Brace::num(self.operations.len() as i64),
-        ];
-        for operation in &self.operations {
-            let mut parameters = vec![
-                Brace::atom(WEB_PARAMETERS),
-                Brace::num(operation.parameters.len() as i64),
-            ];
-            for parameter in &operation.parameters {
-                parameters.push(brace_list![
-                    brace_list![
-                        Brace::num(0),
-                        parameter.header.to_brace(),
-                        parameter.value_type.to_brace(),
-                        Brace::flag(parameter.nillable),
-                        Brace::num(parameter.transfer_direction),
-                    ],
-                    Brace::num(0),
-                ]);
-            }
-            operations.push(brace_list![
-                brace_list![
-                    Brace::num(1),
-                    operation.header.to_brace(),
-                    operation.returning_value_type.to_brace(),
-                    Brace::flag(operation.nillable),
-                    Brace::flag(operation.transactioned),
-                    Brace::str(operation.procedure_name.clone()),
-                    Brace::num(operation.data_lock_control_mode),
-                ],
-                Brace::num(1),
-                Brace::List(parameters),
-            ]);
-        }
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(4),
-                Brace::str(self.namespace.clone()),
-                self.header.to_brace(),
-                Brace::List(packages),
-                Brace::str(self.descriptor_file_name.clone()),
-                Brace::List(namespaces),
-                Brace::num(self.reuse_sessions),
-                Brace::atom(self.session_max_age),
-            ],
-            Brace::num(1),
-            Brace::List(operations),
-        ]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Subsystem
-// ---------------------------------------------------------------------------
-
-const SUBSYSTEM_CHILDREN: &str = "37f2fa9a-b276-11d4-9435-004095e12fc7";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Subsystem {
-    pub header: Header,
-    pub include_help_in_contents: bool,
-    pub include_in_command_interface: bool,
-    pub use_one_command: bool,
-    pub explanation: Localized,
-    pub picture: PictureIr,
-    /// Content object uuids, in source order.
-    pub content: Vec<String>,
-    /// Nested subsystem uuids, in source order.
-    pub children: Vec<String>,
-}
-
-impl Subsystem {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        let mut content = Vec::new();
-        for item in p
-            .child("Content")
-            .into_iter()
-            .flat_map(|list| list.children_named("Item"))
-        {
-            content.push(resolve_reference(context, item.text.trim())?);
-        }
-        let own = full_name_of(object, context)?;
-        let children = child_objects(object.element, "Subsystem")
-            .map(|child| resolve(context, &format!("{own}.Subsystem.{}", child.text.trim())))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            header: Header::of(object)?,
-            include_help_in_contents: flag(p, "IncludeHelpInContents")?,
-            include_in_command_interface: flag(p, "IncludeInCommandInterface")?,
-            use_one_command: flag(p, "UseOneCommand")?,
-            explanation: localized_of(p, "Explanation"),
-            picture: picture_from_xml(p.child("Picture"), context)?,
-            content,
-            children,
-        })
-    }
-
-    /// `{1,{22,<header>,help,{0,0},in interface,<picture>,<explanation>,
-    /// {0,N,<content refs>},one command},1,{<children>,K,<uuids>}}`
-    pub fn to_brace(&self) -> Result<Brace> {
-        let mut content = vec![Brace::num(0), Brace::num(self.content.len() as i64)];
-        content.extend(self.content.iter().map(|uuid| design_time_reference(uuid)));
-        let mut children = vec![
-            Brace::atom(SUBSYSTEM_CHILDREN),
-            Brace::num(self.children.len() as i64),
-        ];
-        children.extend(self.children.iter().map(|uuid| Brace::uuid(uuid)));
-        Ok(brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(22),
-                self.header.to_brace(),
-                Brace::flag(self.include_help_in_contents),
-                brace_list![Brace::num(0), Brace::num(0)],
-                Brace::flag(self.include_in_command_interface),
-                picture_to_brace(&self.picture)?,
-                localized_brace(&self.explanation),
-                Brace::List(content),
-                Brace::flag(self.use_one_command),
-            ],
-            Brace::num(1),
-            Brace::List(children),
-        ])
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Forms
@@ -1773,7 +1069,6 @@ mod tests {
 
     use super::*;
     use crate::metadata_model::compile_descriptor;
-    use crate::metadata_model::xml::parse_element_tree;
 
     const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -1805,21 +1100,47 @@ mod tests {
 
     #[test]
     fn resolves_xdto_type_prefixes_declared_on_the_element() {
-        let own = parse_element_tree(
-            br#"<XDTOReturningValueType xmlns:d6p1="urn:exchange">d6p1:Features</XDTOReturningValueType>"#,
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" ",
+            "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" version=\"2.20\">",
+            "<WebService uuid=\"300c8045-655d-41da-bf92-d3de432334e1\"><Properties>",
+            "<Name>S</Name><Synonym/><Comment/><Namespace>urn:test</Namespace>",
+            "<XDTOPackages/><DescriptorFileName>s.1cws</DescriptorFileName>",
+            "<ReuseSessions>DontUse</ReuseSessions><SessionMaxAge>20</SessionMaxAge>",
+            "</Properties><ChildObjects>",
+            "<Operation uuid=\"0dd304ca-64fa-498e-b327-3219a9ef243e\"><Properties>",
+            "<Name>Op</Name><Synonym/><Comment/>",
+            "<XDTOReturningValueType xmlns:d6p1=\"urn:exchange\">d6p1:Features</XDTOReturningValueType>",
+            "<Nillable>false</Nillable><Transactioned>false</Transactioned>",
+            "<ProcedureName>Op</ProcedureName><DataLockControlMode>Managed</DataLockControlMode>",
+            "</Properties><ChildObjects>",
+            "<Parameter uuid=\"4b7df58c-b9fb-4e11-875a-9b1990515b8d\"><Properties>",
+            "<Name>P</Name><Synonym/><Comment/>",
+            "<XDTOValueType>xs:string</XDTOValueType>",
+            "<Nillable>false</Nillable><TransferDirection>In</TransferDirection>",
+            "</Properties></Parameter></ChildObjects></Operation>",
+            "</ChildObjects></WebService></MetaDataObject>",
+        );
+        let ws = ibcmd_ir::xml_codec::decode_metadata_xml(
+            xml.as_bytes(),
+            ibcmd_format_schema::ObjectKind::WebService,
+            ibcmd_format_schema::ProfileId::V8_3_27,
+            true,
         )
         .unwrap();
+        let op = &ws.children[0];
         assert_eq!(
-            XdtoType::from_xml(Some(&own)).unwrap(),
-            XdtoType {
-                namespace: "urn:exchange".into(),
-                name: "Features".into()
-            }
+            op.get(ibcmd_format_schema::web_service::F_OP_RETURNING_VALUE_TYPE)
+                .and_then(ibcmd_ir::IrValue::as_xdto_qname),
+            Some(("urn:exchange", "Features"))
         );
-        let standard = parse_element_tree(br#"<XDTOValueType>xs:string</XDTOValueType>"#).unwrap();
+        let param = &op.children[0];
         assert_eq!(
-            XdtoType::from_xml(Some(&standard)).unwrap().namespace,
-            "http://www.w3.org/2001/XMLSchema"
+            param
+                .get(ibcmd_format_schema::web_service::F_PARAM_VALUE_TYPE)
+                .and_then(ibcmd_ir::IrValue::as_xdto_qname),
+            Some(("http://www.w3.org/2001/XMLSchema", "string"))
         );
     }
 
@@ -1880,9 +1201,10 @@ mod tests {
             "\u{feff}{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,aaaaaaaa-0000-0000-0000-000000000001}},\"A\",\
              \r\n{{1,\"ru\",\"А\"}},\"\",0,0,{NIL},0}},1,\r\n{{0,0}},1,\
              \r\n{{4,0,\r\n{{0}},\"\",-1,-1,1,0,\"\"}},\r\n{{1,\"ru\",\"Line one\r\nline two\"}},\
-             \r\n{{0,2,{},{}\r\n}},0}},1,\r\n{{{SUBSYSTEM_CHILDREN},1,bbbbbbbb-0000-0000-0000-000000000002}}\r\n}}",
+             \r\n{{0,2,{},{}\r\n}},0}},1,\r\n{{{},1,bbbbbbbb-0000-0000-0000-000000000002}}\r\n}}",
             reference("cccccccc-0000-0000-0000-000000000003"),
             reference("dddddddd-0000-0000-0000-000000000004"),
+            ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID,
         );
         assert_eq!(String::from_utf8(compiled).unwrap(), expected);
     }

@@ -1,6 +1,8 @@
 use super::*;
-use ibcmd_metadata_model::metadata_model::{
-    common::Header, export::write_document, websocket_client::WebSocketClient,
+use ibcmd_format_schema::{ObjectKind, ProfileId, md_object as md, websocket_client as wsc};
+use ibcmd_ir::{
+    ir::{IrObject, IrValue},
+    xml_codec::encode_metadata_xml,
 };
 use ibcmd_restructure::initial::{InitialValue, reference_storage_bytes};
 
@@ -15,9 +17,9 @@ pub(super) fn extend_source(
     configuration: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
 ) {
-    let version = match profile {
-        BootstrapProfile::Platform83 => "2.20",
-        BootstrapProfile::Platform85 => "2.21",
+    let schema_profile = match profile {
+        BootstrapProfile::Platform83 => ProfileId::V8_3_27,
+        BootstrapProfile::Platform85 => ProfileId::V8_5_1,
         BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
     };
     for (uuid, name) in [
@@ -28,49 +30,62 @@ pub(super) fn extend_source(
     ] {
         let rich = uuid == RICH;
         let auto = uuid == AUTO;
-        let model = WebSocketClient {
-            header: Header {
-                uuid: uuid.into(),
-                name: name.into(),
-                ..Default::default()
-            },
-            predefined: uuid != SKIP,
-            auto_connect: auto || uuid == SKIP,
-            server_url: if rich {
-                "ws://127.0.0.1:9/lab".into()
-            } else if auto {
-                "ws://127.0.0.1:9/autoconn".into()
-            } else {
-                String::new()
-            },
-            user: if rich {
-                "Synthetic User".into()
-            } else {
-                String::new()
-            },
-            password: if rich {
-                "Synthetic Password".into()
-            } else {
-                String::new()
-            },
-            headers: if rich {
-                vec![
-                    ("X-Lab".into(), "alpha & beta".into()),
-                    ("X-More".into(), "quote \" test".into()),
-                ]
-            } else {
-                Vec::new()
-            },
-            use_os_proxy: rich || uuid == SKIP,
-            use_os_authentication: rich || auto,
-            timeout: if rich {
-                45
-            } else if auto {
-                5
-            } else {
-                30
-            },
-        };
+        let mut model = IrObject::new(ObjectKind::WebSocketClient, uuid);
+        model
+            .set(md::F_NAME, IrValue::Str(name.into()))
+            .set(md::F_SYNONYM, IrValue::Localized(Vec::new()))
+            .set(md::F_COMMENT, IrValue::Str(String::new()))
+            .set(wsc::F_PREDEFINED, IrValue::Bool(uuid != SKIP))
+            .set(wsc::F_AUTO_CONNECT, IrValue::Bool(auto || uuid == SKIP))
+            .set(
+                wsc::F_SERVER_URL,
+                IrValue::Str(if rich {
+                    "ws://127.0.0.1:9/lab".into()
+                } else if auto {
+                    "ws://127.0.0.1:9/autoconn".into()
+                } else {
+                    String::new()
+                }),
+            )
+            .set(
+                wsc::F_USER,
+                IrValue::Str(if rich {
+                    "Synthetic User".into()
+                } else {
+                    String::new()
+                }),
+            )
+            .set(
+                wsc::F_PASSWORD,
+                IrValue::Str(if rich {
+                    "Synthetic Password".into()
+                } else {
+                    String::new()
+                }),
+            )
+            .set(
+                wsc::F_HEADERS,
+                IrValue::KeyValueStrings(if rich {
+                    vec![
+                        ("X-Lab".into(), "alpha & beta".into()),
+                        ("X-More".into(), "quote \" test".into()),
+                    ]
+                } else {
+                    Vec::new()
+                }),
+            )
+            .set(wsc::F_USE_OS_PROXY, IrValue::Bool(rich || uuid == SKIP))
+            .set(wsc::F_USE_OS_AUTHENTICATION, IrValue::Bool(rich || auto))
+            .set(
+                wsc::F_TIMEOUT,
+                IrValue::UInt(if rich {
+                    45
+                } else if auto {
+                    5
+                } else {
+                    30
+                }),
+            );
         *configuration = String::from_utf8(configuration.clone())
             .unwrap()
             .replace(
@@ -80,7 +95,11 @@ pub(super) fn extend_source(
             .into_bytes();
         files.push((
             source.join(format!("WebSocketClients/{name}.xml")),
-            Arc::new(write_document(&model.to_xml().unwrap(), version).into_bytes()),
+            Arc::new(
+                encode_metadata_xml(&model, schema_profile)
+                    .unwrap()
+                    .into_bytes(),
+            ),
         ));
     }
 }
