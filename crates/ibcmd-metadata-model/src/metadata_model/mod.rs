@@ -763,18 +763,6 @@ pub(crate) fn xml_node_from_element(element: &Element) -> ibcmd_ir::xml_codec::X
     }
 }
 
-pub(crate) fn element_from_xml_node(node: &ibcmd_ir::xml_codec::XmlNode) -> Element {
-    Element {
-        name: node.local.clone(),
-        prefix: node.prefix.clone(),
-        attrs: node.attrs.clone(),
-        children: node.children.iter().map(element_from_xml_node).collect(),
-        text: node.text.clone(),
-        namespaces: node.namespaces.clone(),
-        type_name_namespace: node.type_name_namespace.clone(),
-    }
-}
-
 /// Decodes one already parsed metadata element directly into IR, without
 /// serializing it back to XML. The element local name is normalized to the
 /// target schema's root name (for example an owned `<Command>` decoded with

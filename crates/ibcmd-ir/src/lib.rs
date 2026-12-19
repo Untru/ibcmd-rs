@@ -16,6 +16,7 @@ pub mod ir;
 pub mod md_header;
 pub mod migrate;
 pub mod picture_codec;
+pub mod register_codec;
 pub mod si_project;
 pub mod style_codec;
 pub mod type_pattern;

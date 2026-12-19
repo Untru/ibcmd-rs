@@ -17,11 +17,12 @@ use super::brace::{Brace, NIL_UUID, parse_row};
 use super::common::Header;
 use super::export::values::{attribute_header, header, header_elements, type_element};
 use super::export::{
-    Build, GeneratedTypeName, NameIndex, ObjectNames, atom, el, item, leaf, list, string,
-    write_document,
+    Build, NameIndex, ObjectNames, atom, el, item, leaf, list, string, write_document,
 };
+use super::ir_codec::{self, IrCodec};
 use super::xml::Element;
 use super::{DescriptorContext, ObjectXml};
+use ibcmd_format_schema::ObjectKind;
 use ibcmd_restructure::brace_list;
 use ibcmd_schema::external_data_source_children as child_schema;
 
@@ -120,9 +121,7 @@ pub(crate) fn compile_admitted(
         reserved.insert(type_id.clone());
         reserved.insert(value_id.clone());
     }
-    let mut tables = Vec::new();
-    let mut cubes = Vec::new();
-    let mut functions = Vec::new();
+
     if let Some(children) = object.child_objects() {
         for child in &children.children {
             let kind = child.name.as_str();
@@ -153,11 +152,6 @@ pub(crate) fn compile_admitted(
                         && reserved.insert(id.clone()),
                     "inconsistent EDS child identity or owner"
                 );
-                if kind == child_schema::TABLE_KIND {
-                    tables.push(id);
-                } else {
-                    cubes.push(id);
-                }
                 continue;
             }
             ensure!(
@@ -172,27 +166,28 @@ pub(crate) fn compile_admitted(
                 ibcmd_1c_text::is_source_path_segment(&name.text),
                 "ExternalDataSource Function name is not a source name"
             );
-            let (identity, function) = compile_inline_function(child, context)?;
+            let identity = uuid(child.attr("uuid").context("missing function identity")?)?;
             ensure!(
                 unclaimed.remove(&identity),
                 "ExternalDataSource Function identity differs from the source envelope"
             );
-            functions.push(function);
         }
     }
     ensure!(
         unclaimed.is_empty(),
         "ExternalDataSource Function inventory differs from the source envelope"
     );
-    Ok(Record {
-        head,
-        generated,
-        lock_mode,
-        cubes,
-        tables,
-        functions,
-    }
-    .to_brace())
+    let row = ir_codec::compile_row_from_object(
+        IrCodec::Db(ObjectKind::ExternalDataSource),
+        object,
+        context,
+    )?;
+    let actual = Record::from_brace(&row)?;
+    ensure!(
+        actual.generated == generated && actual.lock_mode == lock_mode,
+        "ExternalDataSource envelope differs"
+    );
+    Ok(row)
 }
 
 impl Record {
@@ -325,50 +320,6 @@ impl Record {
             functions,
         })
     }
-
-    fn element(&self, names: &NameIndex) -> Result<Element> {
-        let mut internal = el("InternalInfo");
-        for (category, (type_id, value_id)) in
-            schema::GENERATED_CATEGORIES.iter().zip(&self.generated)
-        {
-            internal.children.push(
-                el("xr:GeneratedType")
-                    .attr("name", schema::generated_name(*category, &self.head.name))
-                    .attr("category", category.category)
-                    .child(leaf("xr:TypeId", type_id))
-                    .child(leaf("xr:ValueId", value_id)),
-            );
-        }
-        let header_tree = self.head.to_brace();
-        let head = header(&header_tree).expect("validated header");
-        let fields = header_elements(&head).expect("validated localized string");
-        Ok(el(schema::KIND)
-            .attr("uuid", &self.head.uuid)
-            .child(internal)
-            .child(el("Properties").children(fields).child(leaf(
-                "DataLockControlMode",
-                schema::data_lock_name(&self.lock_mode.to_string()).expect("validated mode"),
-            )))
-            .child(self.child_objects(names)?))
-    }
-
-    fn child_objects(&self, names: &NameIndex) -> Result<Element> {
-        let mut objects = el("ChildObjects");
-        for uuid in &self.tables {
-            objects
-                .children
-                .push(leaf("Table", short_name(names, uuid)?));
-        }
-        for uuid in &self.cubes {
-            objects
-                .children
-                .push(leaf("Cube", short_name(names, uuid)?));
-        }
-        for function in &self.functions {
-            objects.children.push(function_element(function, names)?);
-        }
-        Ok(objects)
-    }
 }
 
 fn collection(id: &str, items: impl ExactSizeIterator<Item = Brace>) -> Brace {
@@ -384,17 +335,6 @@ fn uuid_members(members: &[Brace]) -> Result<Vec<String>> {
         .collect()
 }
 
-fn short_name(names: &NameIndex, uuid: &str) -> Result<String> {
-    let full = names
-        .name(uuid)
-        .ok_or_else(|| anyhow!("ExternalDataSource has no name for child {uuid}"))?;
-    full.rsplit('.')
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("empty child name"))
-}
-
-/// Inline `{0,{27,...},<ReturnValue>,<tail>}` function of the root.
 fn function_record(node: &Brace) -> Result<&[Brace]> {
     let wrapper = list(node)?;
     if wrapper.len() != 2 || atom(item(wrapper, 1)?)? != "0" {
@@ -530,38 +470,22 @@ pub fn verify_staged_root(
 
 #[doc(hidden)]
 pub fn decode(row: &Brace, names: &NameIndex) -> Result<Element> {
-    Record::from_brace(row)?.element(names)
+    Record::from_brace(row)?;
+    let xml = ir_codec::encode_xml(
+        IrCodec::Db(ObjectKind::ExternalDataSource),
+        row,
+        ibcmd_format_schema::ProfileId::V8_3_27,
+        names,
+    )?;
+    Ok(super::xml::MetadataXml::parse(xml.as_bytes())?
+        .object()?
+        .clone())
 }
 
 #[doc(hidden)]
 pub fn names(row: &Brace) -> Result<ObjectNames> {
-    let record = Record::from_brace(row)?;
-    let full_name = format!("{}.{}", schema::KIND, record.head.name);
-    let children = record
-        .functions
-        .iter()
-        .filter_map(|node| {
-            let head = attribute_header(item(function_record(node).ok()?, 1).ok()?).ok()?;
-            Some((format!("{full_name}.Function.{}", head.name), head.uuid))
-        })
-        .collect();
-    Ok(ObjectNames {
-        type_definition: None,
-        uuid: record.head.uuid.clone(),
-        full_name,
-        children,
-        types: schema::GENERATED_CATEGORIES
-            .iter()
-            .zip(&record.generated)
-            .map(|(category, (type_id, value_id))| GeneratedTypeName {
-                name: schema::generated_name(*category, &record.head.name),
-                category: category.category.to_string(),
-                type_id: type_id.clone(),
-                value_id: value_id.clone(),
-            })
-            .collect(),
-        string_types: Vec::new(),
-    })
+    Record::from_brace(row)?;
+    ir_codec::names(IrCodec::Db(ObjectKind::ExternalDataSource), row)
 }
 
 #[doc(hidden)]
@@ -597,7 +521,7 @@ pub fn export_source(text: &str, expected_uuid: &str, version: &str) -> Result<(
     if !record.cubes.is_empty() || !record.tables.is_empty() || !record.functions.is_empty() {
         bail!("ExternalDataSource children require the model exporter");
     }
-    let result = write_document(&record.element(&NameIndex::default())?, version);
+    let result = write_document(&decode(&row, &NameIndex::default())?, version);
     validate_source(result.as_bytes(), version)?;
     Ok((record.head.name, result))
 }

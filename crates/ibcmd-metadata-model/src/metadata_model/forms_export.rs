@@ -219,8 +219,23 @@ mod tests {
     use crate::metadata_model::types::tests::{context, element};
 
     fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
-        let picture = crate::metadata_model::projection::picture_from_brace(node, names)?;
-        Ok(crate::metadata_model::projection::picture_to_xml(&picture))
+        use ibcmd_ir::{picture_codec, xml_codec::XmlNode};
+        fn element_from_node(node: XmlNode) -> Element {
+            Element {
+                name: node.local,
+                prefix: node.prefix,
+                attrs: node.attrs,
+                children: node.children.into_iter().map(element_from_node).collect(),
+                text: node.text,
+                namespaces: node.namespaces,
+                type_name_namespace: node.type_name_namespace,
+            }
+        }
+        let resolver = crate::metadata_model::ExportResolver(names);
+        let picture = picture_codec::decode_brace(node, &resolver, "picture")?;
+        Ok(element_from_node(picture_codec::encode_designer_xml(
+            &picture,
+        )))
     }
 
     const SUBSYSTEM: &str = "5f0bd9b1-0000-4000-8000-000000000001";

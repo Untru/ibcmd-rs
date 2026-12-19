@@ -1,22 +1,17 @@
-//! The export direction of `types.rs`: a type pattern -> the `<v8:Type>` /
-//! `<v8:TypeSet>` / `<v8:TypeId>` items of a type description with their
-//! qualifiers, a typed value -> its value element, design-time and metadata
-//! references and data paths -> their text. It reads the forward tables of
-//! `types.rs` (platform types, reference families, standard attribute codes),
-//! so each table has one owner; `export::values` re-exports it.
+//! Export of type descriptions, typed values and design-time references.
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 
 use super::{
     ACCOUNT_TYPE_TYPE, DESIGN_TIME_REF_TYPE, FIXED_ARRAY_TYPE, METADATA_OBJECT_REF_TYPE,
-    TYPE_DESCRIPTION_TYPE, ref_family, standard_attribute_codes,
+    TYPE_DESCRIPTION_TYPE, ref_family,
 };
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{Owner, bool_text};
+use crate::metadata_model::export::values::bool_text;
 use crate::metadata_model::export::{
-    Build, NameIndex, atom, el, is_nil, item, leaf, list, number, short, string, xml_text,
+    Build, NameIndex, atom, el, is_nil, item, leaf, list, number, string, xml_text,
 };
 use crate::metadata_model::xml::Element;
 
@@ -251,104 +246,6 @@ pub(crate) fn value_element(qname: &str, node: &Brace, names: &NameIndex) -> Res
         }
         other => bail!("unsupported typed value tag {other:?}"),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Data paths and standard attribute names.
-
-/// The name of a standard attribute of `base` (an object, or a tabular
-/// section `X.Y.TabularSection.T`) by its code.
-pub(crate) fn standard_attribute_name(base: &str, code: i64) -> Result<String> {
-    let kind = base.split('.').next().unwrap_or_default();
-    if base.contains(".TabularSection.")
-        && code == crate::metadata_model::objects::line_number_marker(kind)
-    {
-        return Ok("LineNumber".to_string());
-    }
-    standard_attribute_codes(kind)
-        .and_then(|table| {
-            table
-                .iter()
-                .find_map(|(name, value)| (*value == code).then_some(*name))
-        })
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("no standard attribute {code} of {base}"))
-}
-
-/// A data path's segments -> its text; `{-N}` segments are standard
-/// attributes of the object the path has reached (the owner at first).
-///
-/// A path is named only inside its owner: one that reaches into another
-/// object, or names a standard attribute the owner does not have, is written
-/// raw, segment by segment (`0:<uuid>/-8`).
-pub(crate) fn data_path_text(
-    segments: &[Brace],
-    owner: Owner<'_>,
-    names: &NameIndex,
-) -> Result<String> {
-    if let [segment] = segments
-        && list(segment)?.len() == 1
-    {
-        let code = number(&list(segment)?[0])?;
-        if code == 0 {
-            return Ok("0".to_string());
-        }
-    }
-    match named_data_path(segments, owner, names)? {
-        Some(named) => Ok(named),
-        None => raw_data_path(segments),
-    }
-}
-
-fn named_data_path(
-    segments: &[Brace],
-    owner: Owner<'_>,
-    names: &NameIndex,
-) -> Result<Option<String>> {
-    let inside = format!("{}.", owner.full_name);
-    let mut current: Option<String> = None;
-    for segment in segments {
-        let fields = list(segment)?;
-        match fields {
-            [code] => {
-                let code = number(code)?;
-                let base = current
-                    .clone()
-                    .unwrap_or_else(|| owner.full_name.to_string());
-                let Ok(name) = standard_attribute_name(&base, code) else {
-                    return Ok(None);
-                };
-                current = Some(format!("{base}.StandardAttribute.{name}"));
-            }
-            [kind, uuid] if atom(kind)? == "0" => {
-                let Some(name) = names.name(atom(uuid)?) else {
-                    return Ok(None);
-                };
-                // A top-level object (another constant a constant's link
-                // names) is named wherever it is.
-                if !name.starts_with(&inside) && name.matches('.').count() != 1 {
-                    return Ok(None);
-                }
-                current = Some(name.to_string());
-            }
-            _ => return Ok(None),
-        }
-    }
-    Ok(current)
-}
-
-/// `{0,<uuid>}` -> `0:<uuid>`, `{-8}` -> `-8`, joined by `/`.
-fn raw_data_path(segments: &[Brace]) -> Result<String> {
-    let mut parts = Vec::with_capacity(segments.len());
-    for segment in segments {
-        let fields = list(segment)?;
-        parts.push(match fields {
-            [code] => atom(code)?.to_string(),
-            [kind, uuid] => format!("{}:{}", atom(kind)?, atom(uuid)?),
-            _ => bail!("unsupported data path segment {}", short(segment)),
-        });
-    }
-    Ok(parts.join("/"))
 }
 
 #[cfg(test)]

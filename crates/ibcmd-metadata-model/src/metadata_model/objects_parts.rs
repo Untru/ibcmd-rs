@@ -1,36 +1,15 @@
-//! Compatibility and shared command / external data source helpers.
+//! Compatibility, command identity and external data source helpers.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 
-use super::{line_number_marker, standard_markers};
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::xml::{Element, MetadataXml};
-use crate::metadata_model::{DescriptorContext, ObjectXml, localized, md_base, native_text};
-use ibcmd_restructure::brace_list;
+use crate::metadata_model::{DescriptorContext, ObjectXml, native_text};
 
-pub(crate) fn num(value: i64) -> Brace {
-    Brace::num(value)
-}
-
-pub(crate) fn nil() -> Brace {
-    Brace::nil_uuid()
-}
-
-/// `{<class uuid>,<count>,<item>...}`.
-pub(crate) fn collection(class: &str, items: Vec<Brace>) -> Brace {
-    let mut list = Vec::with_capacity(items.len() + 2);
-    list.push(Brace::uuid(class));
-    list.push(num(items.len() as i64));
-    list.extend(items);
-    Brace::List(list)
-}
-
-// Platform type uuids of the typed values the rows hold.
-const CHARACTERISTIC: &str = "fe839d42-d094-40ba-b903-75bccc21ba30";
 const COMMAND_VALUE: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
 
 pub(super) fn is_command_value_class(value: &Brace) -> bool {
@@ -133,15 +112,11 @@ pub fn compatibility(context: &DescriptorContext) -> Compat {
     value
 }
 
-pub(crate) use ibcmd_restructure::descriptor::CommandWrapper;
-
-/// One object being compiled, with the readers every slot uses.
+/// An external data source child and its compilation context.
 pub(crate) struct Obj<'a> {
     pub xml: &'a ObjectXml<'a>,
     pub cx: &'a DescriptorContext,
     pub props: &'a Element,
-    /// `Catalog.Name`
-    pub full: String,
 }
 
 impl<'a> Obj<'a> {
@@ -150,7 +125,6 @@ impl<'a> Obj<'a> {
             xml,
             cx,
             props: xml.properties()?,
-            full: format!("{}.{}", xml.kind, xml.name),
         })
     }
 
@@ -158,242 +132,10 @@ impl<'a> Obj<'a> {
         self.props.child_text(name).unwrap_or("")
     }
 
-    pub fn flag(&self, name: &str) -> Result<Brace> {
-        flag_of(self.props, name)
-    }
-
-    pub fn code(&self, name: &str, table: &[(&str, i64)]) -> Result<Brace> {
-        code_of(self.props, name, table)
-    }
-
-    pub fn loc(&self, name: &str) -> Brace {
-        localized(self.props.child(name))
-    }
-
-    pub fn header(&self) -> Brace {
-        md_base(&self.xml.uuid, self.props)
-    }
-
-    /// `{0,<header>}`.
-    pub fn wrapped_header(&self) -> Brace {
-        brace_list![num(0), self.header()]
-    }
-
     /// TypeId and ValueId of the object's generated type of a category.
     pub fn generated(&self, category: &str) -> Result<[Brace; 2]> {
         generated_of(self.xml.element, category)
             .with_context(|| format!("{} {}", self.xml.kind, self.xml.name))
-    }
-
-    /// uuid of a metadata object or child object by full name.
-    pub fn resolve(&self, reference: &str) -> Result<String> {
-        if let Ok(uuid) = uuid::Uuid::parse_str(
-            reference
-                .trim()
-                .strip_prefix("0:")
-                .unwrap_or(reference.trim()),
-        ) {
-            return Ok(uuid.hyphenated().to_string());
-        }
-        self.cx
-            .index
-            .uuid_of(reference.trim())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("unresolved reference {reference}"))
-    }
-    /// A field of this object or of another one, as characteristics and
-    /// field lists name it: `{-N}` for a standard attribute, `{0,<uuid>}`
-    /// for an attribute, dimension, resource...
-    pub fn field_ref(&self, path: &str) -> Result<Brace> {
-        let path = path.trim();
-        if let Some((owner, name)) = path.rsplit_once(".StandardAttribute.") {
-            let kind = owner.split('.').next().unwrap_or_default();
-            let marker = if owner.contains(".TabularSection.") && name == "LineNumber" {
-                line_number_marker(kind)
-            } else {
-                standard_markers(kind)
-                    .and_then(|table| lookup(table, name))
-                    .ok_or_else(|| anyhow!("no standard attribute marker for {path}"))?
-            };
-            return Ok(brace_list![num(marker)]);
-        }
-        Ok(brace_list![num(0), Brace::uuid(&self.resolve(path)?)])
-    }
-
-    /// `{0,{N,{"#",<characteristic>,{4,...}}...}}`.
-    pub fn characteristics(&self) -> Result<Brace> {
-        let items = self
-            .props
-            .child("Characteristics")
-            .map(|list| list.children_named("Characteristic").collect::<Vec<_>>())
-            .unwrap_or_default();
-        let mut list = vec![num(items.len() as i64)];
-        for item in items {
-            let types = item
-                .child("CharacteristicTypes")
-                .ok_or_else(|| anyhow!("Characteristic has no CharacteristicTypes"))?;
-            let values = item
-                .child("CharacteristicValues")
-                .ok_or_else(|| anyhow!("Characteristic has no CharacteristicValues"))?;
-            let source = |element: &Element| -> Result<Brace> {
-                let from = element.attr("from").unwrap_or_default();
-                // A characteristic can name no source; it stores the nil uuid
-                // (the БСП 8.5 extension catalog `_ДемоСегментыПартнеровРасширение`).
-                if from.trim().is_empty() {
-                    return Ok(brace_list![num(1), nil()]);
-                }
-                Ok(brace_list![num(1), Brace::uuid(&self.resolve(from)?)])
-            };
-            let body = brace_list![
-                num(4),
-                source(types)?,
-                source(values)?,
-                self.characteristic_field(values.child_text("ObjectField"), values)?,
-                self.characteristic_field(values.child_text("TypeField"), values)?,
-                self.characteristic_field(values.child_text("ValueField"), values)?,
-                self.characteristic_field(types.child_text("TypesFilterField"), types)?,
-                crate::metadata_model::types::typed_value(
-                    types.child("TypesFilterValue"),
-                    self.cx
-                )?,
-                self.characteristic_field(types.child_text("KeyField"), types)?,
-                self.characteristic_field(types.child_text("DataPathField"), types)?,
-                self.characteristic_field(types.child_text("MultipleValuesUseField"), types)?,
-                self.characteristic_field(values.child_text("MultipleValuesKeyField"), values)?,
-                self.characteristic_field(values.child_text("MultipleValuesOrderField"), values)?,
-            ];
-            list.push(brace_list![
-                Brace::str("#"),
-                Brace::uuid(CHARACTERISTIC),
-                body
-            ]);
-        }
-        Ok(brace_list![num(0), Brace::List(list)])
-    }
-
-    /// `{1,<field>,0}`, `-1` for none.
-    fn characteristic_field(&self, text: Option<&str>, source: &Element) -> Result<Brace> {
-        let raw_text = text.unwrap_or("-1");
-        let text = raw_text.trim();
-        let field = match text {
-            "" | "-1" => brace_list![num(-1)],
-            "0" => brace_list![num(0)],
-            _ if ibcmd_schema::characteristics::orphan_standard_attribute_marker(text)
-                .is_some() =>
-            {
-                if raw_text != text
-                    || source
-                        .attr(ibcmd_schema::characteristics::SOURCE_ATTRIBUTE)
-                        .is_none_or(|from| !from.is_empty())
-                {
-                    bail!(
-                        "an unresolved characteristic standard attribute requires its exact marker and an empty source"
-                    );
-                }
-                brace_list![num(i64::from(
-                    ibcmd_schema::characteristics::orphan_standard_attribute_marker(text).unwrap()
-                ))]
-            }
-            _ if text.starts_with("0:") => {
-                let uuid = ibcmd_core::identity::ObjectUuid::parse(&text[2..])
-                    .map_err(|error| anyhow!("invalid unresolved characteristic field: {error}"))?;
-                brace_list![num(0), Brace::uuid(&uuid.to_string())]
-            }
-            _ => self.field_ref(text)?,
-        };
-        Ok(brace_list![num(1), field, num(0)])
-    }
-
-    /// Direct `ChildObjects` elements with this tag, in document order.
-    pub fn children(&self, tag: &str) -> Vec<&'a Element> {
-        self.xml
-            .child_objects()
-            .map(|children| {
-                children
-                    .children
-                    .iter()
-                    .filter(|child| child.name == tag)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Owned commands, each `{{0,<command>},0}` or `{{0,{0,0,0,<command>}},0}`.
-    pub fn commands(&self, wrapper: CommandWrapper) -> Result<Vec<Brace>> {
-        self.children("Command")
-            .into_iter()
-            .map(|command| {
-                let body = self.command(command)?;
-                let inner = match wrapper {
-                    CommandWrapper::Owner => brace_list![num(0), num(0), num(0), body],
-                    CommandWrapper::Bare => body,
-                };
-                Ok(brace_list![brace_list![num(0), inner], num(0)])
-            })
-            .collect()
-    }
-
-    /// `{1,{2,<uuid>,<command value>},{9,...}}`.
-    fn command(&self, element: &Element) -> Result<Brace> {
-        let properties = child_properties(element)?;
-        let uuid = element_uuid(element)?;
-        let group = properties
-            .child_text("Group")
-            .map(str::trim)
-            .unwrap_or_default();
-        let group = match builtin_command_group(group) {
-            Some(uuid) => uuid.to_string(),
-            None => self
-                .resolve(group)
-                .with_context(|| format!("command group of {}", self.full))?,
-        };
-        let record = brace_list![
-            num(9),
-            self.picture(properties.child("Picture"))?,
-            code_of(
-                properties,
-                "Representation",
-                &[
-                    ("Text", 0),
-                    ("Picture", 1),
-                    ("PictureAndText", 2),
-                    ("Auto", 3)
-                ],
-            )?,
-            localized(properties.child("ToolTip")),
-            num(1),
-            shortcut(properties.child_text("Shortcut").unwrap_or_default())?,
-            num(0),
-            brace_list![num(1), Brace::uuid(&group)],
-            crate::metadata_model::types::type_pattern(
-                properties.child("CommandParameterType"),
-                self.cx
-            )?,
-            md_base(&uuid, properties),
-            flag_of(properties, "ModifiesData")?,
-            code_of(
-                properties,
-                "ParameterUseMode",
-                &[("Single", 0), ("Multiple", 1)]
-            )?,
-            code_of(
-                properties,
-                "OnMainServerUnavalableBehavior",
-                crate::metadata_model::common::MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
-            )?,
-        ];
-        Ok(brace_list![
-            num(1),
-            brace_list![num(2), Brace::uuid(&uuid), Brace::uuid(COMMAND_VALUE)],
-            record,
-        ])
-    }
-
-    /// `{4,<present>,<value>,"",<x>,<y>,<load transparent>,0,""}` -> `<Picture>`
-    /// through the shared picture codec.
-    pub fn picture(&self, element: Option<&Element>) -> Result<Brace> {
-        let picture = crate::metadata_model::projection::picture_from_xml(element)?;
-        crate::metadata_model::projection::picture_brace_for_context(&picture, self.cx)
     }
 }
 
@@ -407,55 +149,6 @@ pub(crate) fn restore_crlf(node: &mut Brace) {
         Brace::List(items) => items.iter_mut().for_each(restore_crlf),
         _ => {}
     }
-}
-
-fn lookup(table: &[(&str, i64)], name: &str) -> Option<i64> {
-    table
-        .iter()
-        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))
-}
-
-fn child_properties(element: &Element) -> Result<&Element> {
-    element
-        .child("Properties")
-        .ok_or_else(|| anyhow!("<{}> has no <Properties>", element.name))
-}
-
-fn element_uuid(element: &Element) -> Result<String> {
-    element
-        .attr("uuid")
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| anyhow!("<{}> has no uuid", element.name))
-}
-
-fn flag_of(properties: &Element, name: &str) -> Result<Brace> {
-    if crate::metadata_model::absent_on_adopted(properties, name) {
-        return Ok(num(0));
-    }
-    let text = properties
-        .child_text(name)
-        .ok_or_else(|| anyhow!("no <{name}>"))?;
-    match text.trim() {
-        "true" => Ok(num(1)),
-        "false" => Ok(num(0)),
-        other => bail!("<{name}> is {other:?}, not a boolean"),
-    }
-}
-
-fn code_of(properties: &Element, name: &str, table: &[(&str, i64)]) -> Result<Brace> {
-    if crate::metadata_model::absent_on_adopted(properties, name) {
-        return table
-            .first()
-            .map(|(_, v)| num(*v))
-            .ok_or_else(|| anyhow!("empty code table for {name}"));
-    }
-    let text = properties
-        .child_text(name)
-        .ok_or_else(|| anyhow!("no <{name}>"))?
-        .trim();
-    lookup(table, text)
-        .map(num)
-        .ok_or_else(|| anyhow!("<{name}> value {text:?} is not mapped"))
 }
 
 /// TypeId and ValueId of an element's generated type of a category.
@@ -476,44 +169,20 @@ fn generated_of(element: &Element, category: &str) -> Result<[Brace; 2]> {
     Ok([id("TypeId")?, id("ValueId")?])
 }
 
-/// The platform's command groups, by the names the XML writes.
-fn builtin_command_group(name: &str) -> Option<&'static str> {
-    ibcmd_format_schema::form_commands::common_command_group_uuid(name)
-}
-
-/// The platform pictures a reference stores as a bare negative code.
-/// `{0,<virtual-key code>,<modifiers>}` of a `<Shortcut>`, Shift 4, Ctrl 8,
-/// Alt 16; `{0,0,0}` when empty.
-fn shortcut(text: &str) -> Result<Brace> {
-    let (code, mask) = ibcmd_format_schema::form::parse_shortcut_tuple(
-        text,
-        true,
-        ibcmd_format_schema::form::ShortcutKeySet::Extended,
-    )
-    .map_err(|err| anyhow!("{err}"))?;
-    Ok(brace_list![
-        num(0),
-        num(i64::from(code)),
-        num(i64::from(mask))
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata_model::brace::serialize;
+    use ibcmd_restructure::brace_list;
     use ibcmd_restructure::descriptor::TsWrapper;
-
-    fn text(node: &Brace) -> String {
-        serialize(node).replace("\r\n", "")
-    }
 
     #[test]
     fn shortcuts_are_virtual_key_and_modifier_mask() {
-        assert_eq!(text(&shortcut("").unwrap()), "{0,0,0}");
-        assert_eq!(text(&shortcut("F3").unwrap()), "{0,114,0}");
-        assert_eq!(text(&shortcut("Ctrl+Alt+F").unwrap()), "{0,70,24}");
-        assert_eq!(text(&shortcut("Ctrl+Shift+Num +").unwrap()), "{0,107,12}");
+        use ibcmd_format_schema::form::{ShortcutKeySet, parse_shortcut_tuple};
+        let shortcut = |text| parse_shortcut_tuple(text, true, ShortcutKeySet::Extended);
+        assert_eq!(shortcut("").unwrap(), (0, 0));
+        assert_eq!(shortcut("F3").unwrap(), (114, 0));
+        assert_eq!(shortcut("Ctrl+Alt+F").unwrap(), (70, 24));
+        assert_eq!(shortcut("Ctrl+Shift+Num +").unwrap(), (107, 12));
         assert!(shortcut("Ctrl+Pause").is_err());
     }
 

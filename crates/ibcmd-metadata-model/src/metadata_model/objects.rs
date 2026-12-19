@@ -1,7 +1,5 @@
 //! Shared identity and body references for schema-driven application descriptors.
 
-#[path = "objects_export.rs"]
-pub(crate) mod export;
 #[path = "objects_parts.rs"]
 #[doc(hidden)]
 pub mod parts;

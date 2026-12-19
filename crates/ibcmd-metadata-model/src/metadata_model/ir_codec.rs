@@ -168,6 +168,13 @@ pub(crate) fn decode_element(
 }
 
 fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool) -> DbWriteCompat {
+    if ibcmd_ir::register_codec::register_spec(kind).is_some() {
+        return if super::registers::parts::Generation::of(context).is_modern() {
+            DbWriteCompat::Modern8_3_27
+        } else {
+            DbWriteCompat::Legacy8_3_24
+        };
+    }
     let mut compat = compatibility(context).for_descriptor(kind);
     if writer_layout {
         let [major, minor, patch] = context.platform().release();

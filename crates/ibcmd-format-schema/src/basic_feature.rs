@@ -122,12 +122,17 @@ pub const ATTRIBUTE_USE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
-/// `TypeReductionMode` on `StandardAttribute` (`TransformValues` 0, `Deny` 2).
+/// `TypeReductionMode` (`TransformValues` 0, `DeleteData` 1, `Deny` 2).
 pub const TYPE_REDUCTION_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
         xml: Some("TransformValues"),
         edt: Some("TransformValues"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DeleteData"),
+        edt: Some("DeleteData"),
     },
     EnumEntry {
         brace: "2",
@@ -479,24 +484,8 @@ const HIERARCHICAL_DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[enum_field(
 
 const TABULAR_SECTION_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
     CHOICE_HISTORY_ON_INPUT_FIELD,
-    enum_field(
-        F_INDEXING,
-        "a93a67a0-1955-11d6-a3c7-0050bae0a776",
-        &INDEXING_VALUES,
-        "Indexing",
-        "indexing",
-        "DontIndex",
-        "DontIndex",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "DontUse",
-    ),
+    INDEXING_FIELD,
+    FULL_TEXT_SEARCH_FIELD,
 ];
 
 const CONCRETE_DB_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[CHOICE_HISTORY_ON_INPUT_FIELD];
@@ -1431,6 +1420,42 @@ pub fn attribute_wrapper_revisions(kind: ObjectKind) -> Option<&'static [Revisio
         | ObjectKind::ReportTabularSectionAttribute
         | ObjectKind::DataProcessorAttribute
         | ObjectKind::DataProcessorTabularSectionAttribute => BARE_ATTRIBUTE_REVISIONS,
+        ObjectKind::InformationRegisterResource => crate::information_register::RESOURCE_REVISIONS,
+        ObjectKind::InformationRegisterAttribute => {
+            crate::information_register::ATTRIBUTE_REVISIONS
+        }
+        ObjectKind::InformationRegisterDimension => {
+            crate::information_register::DIMENSION_REVISIONS
+        }
+        ObjectKind::AccumulationRegisterResource => {
+            crate::accumulation_register::RESOURCE_REVISIONS
+        }
+        ObjectKind::AccumulationRegisterAttribute => {
+            crate::accumulation_register::ATTRIBUTE_REVISIONS
+        }
+        ObjectKind::AccumulationRegisterDimension => {
+            crate::accumulation_register::DIMENSION_REVISIONS
+        }
+        ObjectKind::AccountingRegisterDimension => crate::accounting_register::DIMENSION_REVISIONS,
+        ObjectKind::AccountingRegisterResource => crate::accounting_register::RESOURCE_REVISIONS,
+        ObjectKind::AccountingRegisterAttribute => crate::accounting_register::ATTRIBUTE_REVISIONS,
+        ObjectKind::CalculationRegisterResource => crate::calculation_register::RESOURCE_REVISIONS,
+        ObjectKind::CalculationRegisterAttribute => {
+            crate::calculation_register::ATTRIBUTE_REVISIONS
+        }
+        ObjectKind::CalculationRegisterDimension => {
+            crate::calculation_register::DIMENSION_REVISIONS
+        }
+        ObjectKind::ExternalDataSourceFunction => {
+            std::slice::from_ref(&crate::external_data_source::FUNCTION_BASE.revision)
+        }
+        ObjectKind::ExternalDataSourceField => crate::external_data_source::FIELD_REVISIONS,
+        ObjectKind::ExternalDataSourceCubeDimension => {
+            crate::external_data_source::CUBE_DIMENSION_REVISIONS
+        }
+        ObjectKind::ExternalDataSourceCubeResource => {
+            crate::external_data_source::CUBE_RESOURCE_REVISIONS
+        }
         _ => return None,
     })
 }

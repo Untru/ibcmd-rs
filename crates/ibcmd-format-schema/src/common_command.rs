@@ -50,6 +50,21 @@ pub const COMMON_COMMAND_CLASS: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
 pub const CATALOG_COMMAND_CLASS: &str = "4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6";
 /// The `DocumentCommand` class UUID (`MdClass.xcore`).
 pub const DOCUMENT_COMMAND_CLASS: &str = "b544fc6a-2ba3-4885-8fb2-cb289fb6d65e";
+/// The `InformationRegisterCommand` class UUID (`MdClass.xcore`).
+pub const INFORMATION_REGISTER_COMMAND_CLASS: &str = "b44ba719-945c-445c-8aab-1088fa4df16e";
+/// The `AccumulationRegisterCommand` class UUID (`MdClass.xcore`).
+pub const ACCUMULATION_REGISTER_COMMAND_CLASS: &str = "99f328af-a77f-4572-a2d8-80ed20c81890";
+/// The `AccountingRegisterCommand` class UUID (`MdClass.xcore`).
+pub const ACCOUNTING_REGISTER_COMMAND_CLASS: &str = "7162da60-f7fe-4d78-ad5d-e31700f9af18";
+/// The `CalculationRegisterCommand` class UUID (`MdClass.xcore`).
+pub const CALCULATION_REGISTER_COMMAND_CLASS: &str = "acdf0f11-2d59-4e37-9945-c6721871a8fe";
+/// The `TableCommand` (`ExternalDataSourceTableCommand`) class UUID (`MdClass.xcore`).
+pub const EXTERNAL_DATA_SOURCE_TABLE_COMMAND_CLASS: &str = "5bb6f09e-5d80-41f6-8070-9faa4d15b69b";
+/// The `CubeCommand` (`ExternalDataSourceCubeCommand`) class UUID (`MdClass.xcore`).
+pub const EXTERNAL_DATA_SOURCE_CUBE_COMMAND_CLASS: &str = "4ee40ec7-3469-439f-adb4-aa26ce2d3ec3";
+/// The `DimensionTableCommand` class UUID (`MdClass.xcore`).
+pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND_CLASS: &str =
+    "8352a2a3-943d-43a2-95d9-1c592b1d337d";
 /// Namespace prefix of a `CommandGroup` metadata reference.
 pub const COMMAND_GROUP_REFERENCE_PREFIX: &str = "CommandGroup.";
 /// Explicit stored UUID fallback in the descriptor XML vocabulary.
@@ -598,33 +613,39 @@ const OWNED_COMMAND_EDT_ORDER: &[FieldId] = &[
     F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
 ];
 
-/// `CatalogCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
-pub const CATALOG_COMMAND: ClassSchema = ClassSchema {
-    class: MdClass::CatalogCommand,
-    parents: &[MdClass::BasicCommand],
-    is_abstract: false,
-    header: None,
-    fields: &[],
-    transient: &[],
-    produced_types: &[],
-    inline_children: &[],
-    xml_order: Some(OWNED_COMMAND_XML_ORDER),
-    edt_order: Some(OWNED_COMMAND_EDT_ORDER),
-};
+const fn owned_command_class(class: MdClass) -> ClassSchema {
+    ClassSchema {
+        class,
+        parents: &[MdClass::BasicCommand],
+        is_abstract: false,
+        header: None,
+        fields: &[],
+        transient: &[],
+        produced_types: &[],
+        inline_children: &[],
+        xml_order: Some(OWNED_COMMAND_XML_ORDER),
+        edt_order: Some(OWNED_COMMAND_EDT_ORDER),
+    }
+}
 
+/// `CatalogCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
+pub const CATALOG_COMMAND: ClassSchema = owned_command_class(MdClass::CatalogCommand);
 /// `DocumentCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
-pub const DOCUMENT_COMMAND: ClassSchema = ClassSchema {
-    class: MdClass::DocumentCommand,
-    parents: &[MdClass::BasicCommand],
-    is_abstract: false,
-    header: None,
-    fields: &[],
-    transient: &[],
-    produced_types: &[],
-    inline_children: &[],
-    xml_order: Some(OWNED_COMMAND_XML_ORDER),
-    edt_order: Some(OWNED_COMMAND_EDT_ORDER),
-};
+pub const DOCUMENT_COMMAND: ClassSchema = owned_command_class(MdClass::DocumentCommand);
+pub const INFORMATION_REGISTER_COMMAND: ClassSchema =
+    owned_command_class(MdClass::InformationRegisterCommand);
+pub const ACCUMULATION_REGISTER_COMMAND: ClassSchema =
+    owned_command_class(MdClass::AccumulationRegisterCommand);
+pub const ACCOUNTING_REGISTER_COMMAND: ClassSchema =
+    owned_command_class(MdClass::AccountingRegisterCommand);
+pub const CALCULATION_REGISTER_COMMAND: ClassSchema =
+    owned_command_class(MdClass::CalculationRegisterCommand);
+pub const EXTERNAL_DATA_SOURCE_TABLE_COMMAND: ClassSchema =
+    owned_command_class(MdClass::ExternalDataSourceTableCommand);
+pub const EXTERNAL_DATA_SOURCE_CUBE_COMMAND: ClassSchema =
+    owned_command_class(MdClass::ExternalDataSourceCubeCommand);
+pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND: ClassSchema =
+    owned_command_class(MdClass::ExternalDataSourceDimensionTableCommand);
 
 /// `FilterCriterionCommand extends BasicCommand` (reuses `BasicCommand` with zero duplication).
 pub const FILTER_CRITERION_COMMAND: ClassSchema = ClassSchema {
@@ -771,5 +792,19 @@ pub const FILTER_CRITERION_COMMAND_BASE: BaseObjectSchema = BaseObjectSchema {
     child_xml_tag: None,
     child_edt_tag: None,
 };
+pub const INFORMATION_REGISTER_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::InformationRegisterCommand);
+pub const ACCUMULATION_REGISTER_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::AccumulationRegisterCommand);
+pub const ACCOUNTING_REGISTER_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::AccountingRegisterCommand);
+pub const CALCULATION_REGISTER_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::CalculationRegisterCommand);
+pub const EXTERNAL_DATA_SOURCE_TABLE_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ExternalDataSourceTableCommand);
+pub const EXTERNAL_DATA_SOURCE_CUBE_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ExternalDataSourceCubeCommand);
+pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND_BASE: BaseObjectSchema =
+    owned_command_base(ObjectKind::ExternalDataSourceDimensionTableCommand);
 
 pub const DELTAS: &[ProfileDelta] = &[];
