@@ -213,6 +213,8 @@ pub(super) const F_LD_BORDER_COLOR: FieldId = FieldId(981);
 /// ERP-волны — cf-ячейка декорации НЕ витнесснута (SSL декорации без shortcut) ⇒ cf-writer
 /// отвергает типизированно (`KNOWN_COMMON`), до майнинга оракула.
 pub(super) const F_DEC_SHORTCUT: FieldId = FieldId(982);
+/// Extended tooltip behavior when the main server is unavailable.
+pub(super) const F_TOOLTIP_SERVER_UNAVAILABLE: FieldId = FieldId(983);
 
 /// Keep-политика «EDT эмитит всегда true; Designer опускает true» (`enabled`, `userVisible`).
 const KEEP_BOOL_TRUE: Policy = keep("true", None, "true", DesOmit::Eq("true"));

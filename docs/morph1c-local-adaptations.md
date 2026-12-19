@@ -1,5 +1,22 @@
 # Maintained morph1c adaptations
 
+## Extended tooltip behavior when the main server is unavailable
+
+The approved scope on 2026-12-19 starts at `72f59bf36` and retains upstream
+`962eedddd14493a914bae11f11667951de0f23a7`. Within
+`crates/formats-xml/src/form/`, it covers `tables/mod.rs`,
+`tables/button_decoration.rs`, `read/edt_controls.rs`,
+`read/designer_controls.rs`, `write/tooltip.rs` and
+`write/designer_controls.rs`. Only those six file digests change.
+
+The tooltip carries an explicit `MakeDisable` on both XML projections.
+The spelling `onMainServerUnavalableBehavior` follows the EDT schema.
+Omitting the field keeps it absent. Unknown enum values still fail.
+The button projection and CF storage rules are unchanged.
+`cargo test --locked -p ibcmd-edt --test tooltip_server_behavior`
+checks both directions and the rejection cases. Native order relative to
+tooltip events has no independent fixture yet.
+
 ## Reversible linkByType payloads (#1162)
 
 The user explicitly requested completing #1162 on 2026-12-16. The adaptation
