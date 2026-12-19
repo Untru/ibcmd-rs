@@ -47,6 +47,63 @@ pub struct GeneratedTypeIr {
     pub value_id: String,
 }
 
+/// Canonical 1C UI color value across CF brace (`{3,...}` / `{4,...}`),
+/// Designer XML (`#RRGGBB`, `auto`, `web:*`, `win:*`, `style:*`, `pal:*`),
+/// and EDT `.mdo` (`core:ColorDef` / `core:ColorRef`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColorIr {
+    Auto,
+    Rgb {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    Web(String),
+    Windows(String),
+    Style(String),
+    /// 1C:Enterprise 8.5.1+ palette color (`pal:<Name>` / `Palette.<Name>`).
+    Palette(String),
+}
+
+/// Canonical font inheritance kind for `StyleItem.Value` (`v8ui:Font`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontKindIr {
+    Absolute,
+    WindowsFont,
+    StyleItem,
+    AutoFont,
+}
+
+/// Canonical 1C UI font value across CF brace (`{7,...}` / `{8,...}`),
+/// Designer XML (`v8ui:Font`), and EDT `.mdo` (`core:FontDef` / `core:FontRef`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontIr {
+    pub kind: FontKindIr,
+    pub reference: Option<String>,
+    pub face_name: Option<String>,
+    pub height: Option<i64>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikeout: Option<bool>,
+    pub scale: Option<i64>,
+}
+
+/// Canonical 1C control border value (`v8ui:Border` / `core:BorderDef`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BorderIr {
+    pub style: String,
+    pub width: i64,
+}
+
+/// Canonical typed value of `StyleItem.Value`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StyleValueIr {
+    Color(ColorIr),
+    Font(FontIr),
+    Border(BorderIr),
+}
+
 /// Typed semantic value stored in [`IrObject::fields`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IrValue {
@@ -69,6 +126,8 @@ pub enum IrValue {
     /// Ordered `(key, value)` string list (e.g. `WebSocketClient.Headers`).
     KeyValueStrings(Vec<(String, String)>),
     Picture(PictureIr),
+    Color(ColorIr),
+    StyleValue(StyleValueIr),
     /// Canonical `{"Pattern",...}` type description (e.g. `CommandParameterType`).
     TypePattern(Brace),
     /// Canonical XML/EDT enum or version token (e.g. `"Automatic"`, `"Top"`, `"Version8_3_27"`).
@@ -144,6 +203,20 @@ impl IrValue {
     pub fn as_picture(&self) -> Option<&PictureIr> {
         match self {
             Self::Picture(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_color(&self) -> Option<&ColorIr> {
+        match self {
+            Self::Color(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_style_value(&self) -> Option<&StyleValueIr> {
+        match self {
+            Self::StyleValue(v) => Some(v),
             _ => None,
         }
     }
@@ -235,6 +308,8 @@ impl IrValue {
             | ValueKind::XdtoPackageList
             | ValueKind::KeyValueStringList
             | ValueKind::Picture
+            | ValueKind::Color
+            | ValueKind::StyleValue
             | ValueKind::TypeDescription => {
                 bail!("structured value kind {kind:?} cannot be parsed from plain text")
             }
@@ -480,9 +555,37 @@ impl RefResolver for MapResolver {
 /// or `Configuration.Caption`) with an explicit non-default value and the
 /// caller targets `V8_3_27`, this returns an error before any bytes are emitted.
 pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    if object.kind == ObjectKind::PaletteColor && target_profile < ProfileId::V8_5_1 {
+        bail!(
+            "PaletteColor requires profile V8_5_1+, cannot be represented in target profile {target_profile:?} (loss_policy=error)"
+        );
+    }
     let target_schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
     for (&field_id, value) in &object.fields {
         if let Some(target_spec) = target_schema.field(field_id) {
+            if target_profile < target_spec.min_profile {
+                bail!(
+                    "{:?}.{}: requires profile {:?}, cannot be represented in target profile {:?} (loss_policy=error)",
+                    object.kind,
+                    field_id.0,
+                    target_spec.min_profile,
+                    target_profile
+                );
+            }
+            if target_profile < ProfileId::V8_5_1
+                && matches!(
+                    value,
+                    IrValue::Color(ColorIr::Palette(_))
+                        | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Palette(_)))
+                )
+            {
+                bail!(
+                    "{:?}.{}: palette color cannot be represented in target profile {:?} (loss_policy=error)",
+                    object.kind,
+                    field_id.0,
+                    target_profile
+                );
+            }
             if let (ValueKind::Enum(map), IrValue::Enum(enum_val)) = (target_spec.value_kind, value)
                 && map.from_xml(enum_val.as_deref()).is_none()
             {

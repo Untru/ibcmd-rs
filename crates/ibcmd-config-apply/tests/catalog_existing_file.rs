@@ -505,7 +505,7 @@ fn catalog_with_retained_template(case: &str) {
 }
 
 fn staged_sheet_cf(path: &Path, profile: BootstrapProfile) -> (Vec<ConfigRow>, String, String) {
-    use ibcmd_metadata_model::metadata_model::common::{Header, Template};
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
     use ibcmd_restructure::{
         brace::{Brace, serialize_row},
         configuration_service::convert_cf_versions_for_database,
@@ -518,19 +518,16 @@ fn staged_sheet_cf(path: &Path, profile: BootstrapProfile) -> (Vec<ConfigRow>, S
     let (name, _, _, id) = selected_scalar_templates::TEMPLATES[0];
     let owner = Uuid::from_u128(id).to_string();
     let body = format!("{owner}.0");
-    let sheet = Template {
-        header: Header {
-            uuid: owner.clone(),
-            name: name.into(),
-            synonym: vec![],
-            comment: String::new(),
-        },
-        template_type: ibcmd_schema::external_named::TEMPLATE_TYPES
-            .iter()
-            .find(|(kind, _)| *kind == "SpreadsheetDocument")
-            .unwrap()
-            .1,
-    };
+    let sheet_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><CommonTemplate uuid="{owner}"><Properties><Name>{name}</Name><Synonym/><Comment/><TemplateType>SpreadsheetDocument</TemplateType></Properties></CommonTemplate></MetaDataObject>"#
+    );
+    let sheet_descriptor = compile_descriptor(
+        "CommonTemplate",
+        Path::new(""),
+        sheet_xml.as_bytes(),
+        &DescriptorContext::standalone("2.20"),
+    )
+    .unwrap();
     let build = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
         BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
@@ -570,10 +567,7 @@ fn staged_sheet_cf(path: &Path, profile: BootstrapProfile) -> (Vec<ConfigRow>, S
         convert_cf_versions_for_database(&serialize_row(&Brace::list(fields)), &names, &fresh())
             .unwrap();
     for (key, payload) in [
-        (
-            owner.as_str(),
-            deflate(&serialize_row(&sheet.to_common_brace())).unwrap(),
-        ),
+        (owner.as_str(), deflate(&sheet_descriptor).unwrap()),
         (body.as_str(), packed),
         ("versions", deflate(&versions).unwrap()),
     ] {

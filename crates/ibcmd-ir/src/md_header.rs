@@ -127,6 +127,21 @@ impl MdObjectHeader {
             .first()
             .and_then(Brace::as_atom)
             .ok_or_else(|| anyhow!("md header: missing revision tag"))?;
+        // Measured 8.5.4 revision-4 header (`{4, <9 V3 members>, 0, 3}`): verify
+        // the exact default suffix and project through canonical V3 decoding.
+        let file_854_v4 = {
+            use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+            tag == layout::NEW_HEADER_REVISION.to_string()
+                && items.len() == layout::HEADER_MEMBERS + layout::HEADER_SUFFIX.len()
+                && items.get(layout::HEADER_MEMBERS..)
+                    == Some(layout::HEADER_SUFFIX.map(Brace::num).as_slice())
+        };
+        let (items, tag) = if file_854_v4 {
+            use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
+            (&items[..layout::HEADER_MEMBERS], "3")
+        } else {
+            (items, tag)
+        };
         let revision = MdHeaderRevision::from_tag(tag)
             .ok_or_else(|| anyhow!("md header: unsupported revision {tag:?}"))?;
         let spec = revision
@@ -163,13 +178,14 @@ impl MdObjectHeader {
             items
                 .get(4)
                 .ok_or_else(|| anyhow!("md header: missing Comment"))?,
-        )?;
+        )?
+        .replace("\r\n", "\n");
 
         let mut header = Self {
             uuid,
             name: name.to_owned(),
             synonym,
-            comment: comment.to_owned(),
+            comment,
             belonging: ObjectBelonging::Native,
             extended_configuration_object: None,
             property_states: Vec::new(),
@@ -228,7 +244,7 @@ impl MdObjectHeader {
             ]),
             Brace::str(&self.name),
             encode_localized(&self.synonym),
-            Brace::str(&self.comment),
+            Brace::str(self.comment.replace('\n', "\r\n")),
         ];
 
         for &section in spec.tail {
@@ -380,7 +396,7 @@ fn encode_localized(pairs: &[(String, String)]) -> Brace {
     items.push(Brace::num(pairs.len() as i64));
     for (language, text) in pairs {
         items.push(Brace::str(language));
-        items.push(Brace::str(text));
+        items.push(Brace::str(text.replace('\n', "\r\n")));
     }
     Brace::List(items)
 }

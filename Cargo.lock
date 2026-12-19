@@ -978,6 +978,7 @@ dependencies = [
  "anyhow",
  "base64 0.21.7",
  "flate2",
+ "ibcmd-1c-vocab",
  "ibcmd-core",
  "ibcmd-format-schema",
  "ibcmd-restructure",
