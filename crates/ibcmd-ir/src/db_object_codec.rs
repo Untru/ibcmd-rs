@@ -30,6 +30,7 @@ use ibcmd_format_schema::basic_tabular_section::{
 use ibcmd_format_schema::common_command::{
     self, COMMON_COMMAND_CLASS, F_ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR,
 };
+use ibcmd_format_schema::extension_properties::tabular_section_inherits_line_number_length;
 use ibcmd_format_schema::external_data_source as eds;
 use ibcmd_format_schema::md_object::{
     F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdHeaderRevision,
@@ -49,7 +50,7 @@ use crate::brace_codec::{
 use crate::ir::{
     DbWriteCompat, GeneratedTypeIr, IrObject, IrValue, OwnedChildRefIr, RefResolver, TypedValueIr,
 };
-use crate::md_header::{MdObjectHeader, ObjectBelonging};
+use crate::md_header::{MdObjectHeader, ObjectBelonging, PropertyState};
 use crate::typed_value::{
     OwnerContext, as_atom, as_i64, as_list, as_str, decode_bool_wire, decode_characteristics_brace,
     decode_choice_parameter_links_brace, decode_choice_parameters_brace, decode_enum_wire,
@@ -597,16 +598,28 @@ pub fn decode_db_object_row(
                     }
                 }
                 DbCollectionKind::SimpleInline(kind) => {
+                    use ibcmd_format_schema::enum_object::{
+                        ENUM_VALUE_BASE, ENUM_VALUE_COLOR_FIELD,
+                    };
                     let schema = ResolvedSchema::resolve_cached(kind, profile);
                     for stored in members {
                         let tuple = inline_tuple(stored)?;
-                        let revision = if kind == ObjectKind::EnumValue
-                            && profile != ProfileId::V8_3_27
-                            && tuple.as_list().and_then(|v| v.first()) == Some(&Brace::num(0))
+                        let (schema, revision) = if kind != ObjectKind::EnumValue {
+                            (schema, &schema.revision)
+                        } else if tuple
+                            .as_list()
+                            .and_then(|v| v.first())
+                            .and_then(Brace::as_atom)
+                            == Some(ENUM_VALUE_BASE.revision.revision_tag)
                         {
-                            &ibcmd_format_schema::enum_object::ENUM_VALUE_BASE.revision
+                            (schema, &ENUM_VALUE_BASE.revision)
                         } else {
-                            &schema.revision
+                            // The writer may store a colour even for a 2.20 export.
+                            let writer = ResolvedSchema::resolve_cached(
+                                kind,
+                                profile.max(ENUM_VALUE_COLOR_FIELD.min_profile),
+                            );
+                            (writer, &writer.revision)
                         };
                         object.children.push(decode_tuple_with_revision(
                             tuple, schema, revision, resolver,
@@ -1622,6 +1635,21 @@ fn section_parts(stored: &Brace, kind: ObjectKind) -> Result<(&Brace, &[Brace])>
     Ok((wrapped_node, stored_attrs))
 }
 
+fn inherits_tabular_line_length(header: &MdObjectHeader, resolver: &dyn RefResolver) -> bool {
+    // The CFE projection normalizes headers before decoding and indexes adoption
+    // separately. A direct row decode still has the original property controls.
+    if header.belonging != ObjectBelonging::Adopted {
+        return resolver.inherits_tabular_line_length(&header.uuid);
+    }
+    tabular_section_inherits_line_number_length(
+        header
+            .property_states
+            .iter()
+            .filter(|(_, state)| *state != PropertyState::NotControlled)
+            .map(|(guid, _)| guid.as_str()),
+    )
+}
+
 pub fn decode_tabular_section_item(
     stored: &Brace,
     kind: ObjectKind,
@@ -1717,17 +1745,16 @@ pub fn decode_tabular_section_item(
         } else if *field_id == F_LINE_NUMBER_LENGTH {
             has_line_length_slot = true;
             let raw = as_i64(&wrapped[index], "LineNumberLength")?;
-            if raw == 0 && resolver.inherits_tabular_line_length(&header.uuid) {
-                // Adopted tabular section inheriting LineNumberLength: omit from XML.
-            } else {
-                let digits =
-                    u64::try_from(raw).map_err(|_| anyhow!("invalid LineNumberLength {raw}"))?;
-                let validated = LineNumberLength::new(digits)?;
-                object.set(
-                    F_LINE_NUMBER_LENGTH,
-                    IrValue::Int(i64::from(validated.digits())),
-                );
+            if raw == 0 && inherits_tabular_line_length(&header, resolver) {
+                continue;
             }
+            let digits =
+                u64::try_from(raw).map_err(|_| anyhow!("invalid LineNumberLength {raw}"))?;
+            let validated = LineNumberLength::new(digits)?;
+            object.set(
+                F_LINE_NUMBER_LENGTH,
+                IrValue::Int(i64::from(validated.digits())),
+            );
         }
     }
     if !has_line_length_slot && basic_tabular_section::has_line_number_length(kind) {
@@ -1759,7 +1786,7 @@ pub fn encode_tabular_section_item(
     let adopted = object.is_adopted();
     let ts_gen = find_generated_type(object, "TabularSection")?;
     let row_gen = find_generated_type(object, "TabularSectionRow")?;
-    let header = build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?;
+    let header = build_header_from_ir(object, schema)?;
 
     let fill_checking = match object
         .get(basic_tabular_section::F_FILL_CHECKING)
@@ -1790,7 +1817,7 @@ pub fn encode_tabular_section_item(
         Brace::uuid(&ts_gen.value_id),
         Brace::uuid(&row_gen.type_id),
         Brace::uuid(&row_gen.value_id),
-        brace_list![Brace::num(0), header],
+        brace_list![Brace::num(0), header.encode_to(MdHeaderRevision::V3)?],
         fill_checking,
         std_attrs,
         tool_tip,
@@ -1798,6 +1825,9 @@ pub fn encode_tabular_section_item(
 
     let line_length = || -> Result<Brace> {
         let Some(value) = object.get(F_LINE_NUMBER_LENGTH) else {
+            if inherits_tabular_line_length(&header, resolver) {
+                return Ok(Brace::num(0));
+            }
             // Native 8.3.27/8.5.1 stores 9 when `<LineNumberLength>` is omitted.
             return Ok(Brace::num(9));
         };

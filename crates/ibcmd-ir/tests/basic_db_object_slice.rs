@@ -1239,6 +1239,149 @@ fn adopted_db_properties_project_only_controlled_values_to_xml_and_edt() {
 }
 
 #[test]
+fn adopted_attribute_edt_round_trips_checked_types_and_binding() {
+    use ibcmd_format_schema::basic_feature::F_TYPE;
+    use ibcmd_ir::edt_codec::{decode_edt_mdo, encode_edt_mdo};
+
+    let fixture = include_str!(
+        "../../ibcmd-edt/tests/fixtures/extension-adoption/adopted-compound/Documents/ProbeDocument/ProbeDocument.mdo"
+    );
+    let profile = ProfileId::V8_3_27;
+    let decode = |source: &str| decode_edt_mdo(source.as_bytes(), ObjectKind::Document, profile);
+    let compound = fixture.replace(
+        "</typeExtension>",
+        "<types><state>Checked</state><type>String</type></types>\
+         <stringQualifiers><length>31</length></stringQualifiers></typeExtension>",
+    );
+    for source in [fixture, &compound] {
+        let object = decode(source).unwrap();
+        let attr = &object.children[0];
+        assert!(attr.is_adopted());
+        assert_eq!(attr.name(), "Ready");
+        let base = "b1000000-0000-4000-8000-0000000000e7";
+        assert_eq!(
+            attr.get(F_EXTENDED_OBJECT).and_then(IrValue::as_str),
+            Some(base)
+        );
+        let schema = ResolvedSchema::resolve_cached(attr.kind, profile);
+        for id in [F_EXTENDED_OBJECT, F_TYPE] {
+            let guid = schema.field(id).unwrap().property_id.unwrap();
+            assert!(
+                attr.header
+                    .as_ref()
+                    .unwrap()
+                    .property_states
+                    .contains(&(guid.into(), PropertyState::Recorded))
+            );
+        }
+        let edt = encode_edt_mdo(&object, profile).unwrap();
+        let child = edt.split_once("<attributes ").unwrap().1;
+        assert!(child.contains(&format!("extendedConfigurationObject=\"{base}\"")));
+        assert!(child.contains("mdclassExtension:BasicFeatureExtension"));
+        assert!(
+            child.contains("<extendedConfigurationObject>Checked</extendedConfigurationObject>")
+        );
+        let compact = child.split_whitespace().collect::<String>();
+        assert!(compact.contains("<types><state>Checked</state><type>Boolean</type></types>"));
+        assert_eq!(compact.contains("<length>31</length>"), source == compound);
+        assert_eq!(decode(&edt).unwrap().children[0], *attr);
+    }
+    assert!(decode(&fixture.replace("<state>Checked", "<state>Extended")).is_err());
+}
+
+#[test]
+fn adopted_inline_attributes_keep_their_binding_with_a_checked_type() {
+    use ibcmd_ir::edt_codec::{decode_edt_inline_entity, encode_edt_inline_entity};
+    let profile = ProfileId::V8_3_27;
+    let source = br#"<attributes uuid="11110000-0000-4000-8000-000000000001"
+                         extendedConfigurationObject="11110000-0000-4000-8000-000000000002">
+        <name>Amount</name><objectBelonging>Adopted</objectBelonging>
+        <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+          <extendedConfigurationObject>Checked</extendedConfigurationObject>
+          <typeExtension><types><state>Checked</state><type>Number</type></types>
+            <numberQualifiers><precision>12</precision><scale>3</scale></numberQualifiers>
+          </typeExtension>
+        </extension><type/>
+    </attributes>"#;
+    for kind in [
+        ObjectKind::CatalogAttribute,
+        ObjectKind::TabularSectionAttribute,
+    ] {
+        let attr = decode_edt_inline_entity(source, kind, profile).unwrap();
+        let edt = encode_edt_inline_entity(&attr, profile, "attributes", "").unwrap();
+        assert!(edt.contains("<precision>12</precision>"));
+        assert!(edt.contains("<scale>3</scale>"));
+        assert_eq!(
+            decode_edt_inline_entity(edt.as_bytes(), kind, profile).unwrap(),
+            attr
+        );
+    }
+}
+
+#[test]
+fn adopted_raw_section_allows_zero_only_for_inherited_length() {
+    use ibcmd_ir::db_object_codec::{decode_tabular_section_item, encode_tabular_section_item};
+    use ibcmd_ir::typed_value::OwnerContext;
+
+    let profile = ProfileId::V8_3_27;
+    let resolver = MapResolver::default();
+    let mut section = decode_metadata_xml_with_resolver(
+        make_document_xml("2.20").as_bytes(),
+        ObjectKind::Document,
+        profile,
+        true,
+        &demo_resolver(),
+    )
+    .unwrap()
+    .children
+    .into_iter()
+    .find(|c| c.kind == ObjectKind::DocumentTabularSection)
+    .unwrap();
+    section.children.clear();
+    let encode = |section: &IrObject| {
+        encode_tabular_section_item(
+            section,
+            "Document",
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &resolver,
+        )
+        .unwrap()
+    };
+    let decode_zero = |section: &IrObject| {
+        let mut stored = encode(section);
+        let wrapper = stored.as_list_mut().unwrap()[0].as_list_mut().unwrap();
+        *wrapper.last_mut().unwrap() = Brace::num(0);
+        let owner = OwnerContext {
+            kind: "Document",
+            full_name: "Document.Probe",
+        };
+        decode_tabular_section_item(&stored, section.kind, profile, owner, "Probe", &resolver)
+    };
+    assert!(decode_zero(&section).is_err());
+    section.set(F_OBJECT_BELONGING, IrValue::Str("Adopted".into()));
+    let schema = ResolvedSchema::resolve_cached(section.kind, profile);
+    let property = |id| schema.field(id).unwrap().property_id.unwrap().to_owned();
+    let header = section.header.as_mut().unwrap();
+    header.extended_configuration_object = Some("99990000-0000-4000-8000-000000000002".into());
+    header.property_states = vec![(property(F_EXTENDED_OBJECT), PropertyState::Recorded)];
+    let decoded = decode_zero(&section).unwrap();
+    assert!(decoded.is_adopted());
+    assert_eq!(decoded.get(F_LINE_NUMBER_LENGTH), None);
+    assert_eq!(
+        encode(&decoded).at(&[0, 2]).and_then(Brace::as_atom),
+        Some("0")
+    );
+    section
+        .header
+        .as_mut()
+        .unwrap()
+        .property_states
+        .push((property(F_LINE_NUMBER_LENGTH), PropertyState::Recorded));
+    assert!(decode_zero(&section).is_err());
+}
+
+#[test]
 fn adopted_db_edt_keeps_inherited_line_length_distinct_from_explicit_five() {
     use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
     let resolver = demo_resolver();

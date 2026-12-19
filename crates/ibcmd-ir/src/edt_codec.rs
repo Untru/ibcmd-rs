@@ -7,6 +7,7 @@
 //! flat sibling lists (`<content>`, `<subsystems>`).
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_format_schema::basic_feature::F_TYPE;
 use ibcmd_format_schema::basic_tabular_section::F_LINE_NUMBER_LENGTH;
 use ibcmd_format_schema::md_object::{F_EXTENDED_OBJECT, F_OBJECT_BELONGING, WriteTarget};
 use ibcmd_format_schema::{EdtListMode, ObjectKind, ProfileId, ResolvedSchema, ValueKind};
@@ -201,7 +202,8 @@ fn write_edt_object_body(
 
     let extension = object.checked_db_extension(schema)?;
     for spec in schema.edt_fields_iter() {
-        if extension.is_some() && (spec.id == F_EXTENDED_OBJECT || object.inherited_db_field(spec))
+        if extension.is_some()
+            && (matches!(spec.id, F_EXTENDED_OBJECT | F_TYPE) || object.inherited_db_field(spec))
         {
             continue;
         }
@@ -446,7 +448,16 @@ fn write_edt_object_body(
                 {
                     continue;
                 }
-                if let Some(binding) = field.edt {
+                if field.id == F_TYPE {
+                    let pattern = object
+                        .get(F_TYPE)
+                        .and_then(IrValue::as_type_pattern)
+                        .ok_or_else(|| anyhow!("missing checked EDT attribute type"))?;
+                    let nodes = crate::type_pattern::encode_edt_type_extension(pattern, resolver)?;
+                    out.push_str(&format!("{nested_indent}<typeExtension>{eol}"));
+                    write_edt_type_nodes(out, &nodes, &format!("{nested_indent}  "), eol);
+                    out.push_str(&format!("{nested_indent}</typeExtension>{eol}"));
+                } else if let Some(binding) = field.edt {
                     let tag = binding.tag;
                     out.push_str(&format!("{nested_indent}<{tag}>Checked</{tag}>{eol}"));
                 }
@@ -658,8 +669,9 @@ pub fn encode_edt_inline_entity_with_eol(
     let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut out = String::with_capacity(256);
     out.push_str(&format!(
-        "{indent}<{element_tag} uuid=\"{}\">{eol}",
-        object.uuid
+        "{indent}<{element_tag} uuid=\"{}\"{}>{eol}",
+        object.uuid,
+        db_binding(object, schema)
     ));
     let field_indent = format!("{indent}  ");
     write_edt_object_body(
@@ -1079,9 +1091,22 @@ fn decode_edt_node(
             bail!("{kind:?}: expected EDT {class}");
         }
         for control in &controls.children {
+            if class == "BasicFeatureExtension" && control.local == "typeExtension" {
+                if object
+                    .get(F_TYPE)
+                    .and_then(IrValue::as_type_pattern)
+                    .is_some_and(|pattern| !crate::type_pattern::is_empty_pattern(pattern))
+                {
+                    bail!("{kind:?}: conflicting EDT attribute types");
+                }
+                let pattern = crate::type_pattern::decode_edt_type_extension(control, resolver)?;
+                object.set(F_TYPE, IrValue::TypePattern(pattern));
+                continue;
+            }
             if control.text.trim() != "Checked"
                 || schema
                     .field_by_edt(&control.local)
+                    .filter(|field| field.id != F_TYPE)
                     .and_then(|field| db_control_id(kind, field))
                     .is_none()
             {
