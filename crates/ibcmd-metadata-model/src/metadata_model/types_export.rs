@@ -23,6 +23,12 @@ use crate::metadata_model::xml::Element;
 // ---------------------------------------------------------------------------
 // Type descriptions.
 
+/// Returns `Some(true)` when a declared `Type` pattern is known to exclude `xs:string`.
+pub(crate) fn pattern_excludes_string(pattern: &Brace, names: &NameIndex) -> Option<bool> {
+    let children = type_children(pattern, names).ok()?;
+    declared_type_excludes_string(&children, |name| names.type_definition(name))
+}
+
 /// The native exporter normalizes an empty string FillValue to undefined
 /// only when the declared type's leaves are known to exclude strings.
 /// This rule is specific to FillValue, not other typed-value properties.

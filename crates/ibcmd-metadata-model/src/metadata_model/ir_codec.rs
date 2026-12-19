@@ -8,10 +8,12 @@ use std::borrow::Cow;
 
 use anyhow::{Result, anyhow};
 use ibcmd_format_schema::{ObjectKind, ProfileId};
-use ibcmd_ir::ir::{IrObject, RefResolver};
+use ibcmd_ir::ir::{DbWriteCompat, InvalidWireValue, IrObject, RefResolver};
 
 use super::brace::Brace;
+use super::export::values::UnsupportedDescriptorValue;
 use super::export::{self, ModelNames};
+use super::objects::parts::{Compat, compatibility, restore_crlf};
 use super::xml::Element;
 use super::{ContextResolver, DescriptorContext, decode_metadata_element_with_profile};
 
@@ -35,6 +37,8 @@ pub(crate) enum IrCodec {
     IntegrationService,
     Bot,
     WebSocketClient,
+    Catalog,
+    Document,
 }
 
 impl IrCodec {
@@ -58,6 +62,8 @@ impl IrCodec {
             Self::IntegrationService => ObjectKind::IntegrationService,
             Self::Bot => ObjectKind::Bot,
             Self::WebSocketClient => ObjectKind::WebSocketClient,
+            Self::Catalog => ObjectKind::Catalog,
+            Self::Document => ObjectKind::Document,
         }
     }
 }
@@ -83,6 +89,8 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         ibcmd_format_schema::integration_service::KIND => Some(IrCodec::IntegrationService),
         ibcmd_format_schema::bot::KIND => Some(IrCodec::Bot),
         ibcmd_format_schema::websocket_client::KIND => Some(IrCodec::WebSocketClient),
+        ibcmd_schema::metadata_kind::CATALOG_KIND => Some(IrCodec::Catalog),
+        ibcmd_schema::metadata_kind::DOCUMENT_KIND => Some(IrCodec::Document),
         _ => None,
     }
 }
@@ -120,10 +128,37 @@ pub(crate) fn decode_element(
     decode_metadata_element_with_profile(element, codec.object_kind(), profile, context)
 }
 
+fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool) -> DbWriteCompat {
+    let mut compat = compatibility(context).for_descriptor(kind);
+    if writer_layout {
+        let [major, minor, patch] = context.platform().release();
+        compat = compat.max(Compat(major, minor, patch));
+    }
+    if compat >= Compat(8, 3, 27) {
+        DbWriteCompat::Modern8_3_27
+    } else {
+        DbWriteCompat::Legacy8_3_24
+    }
+}
+
+fn map_wire_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(invalid) = error.downcast_ref::<InvalidWireValue>() {
+        return match invalid {
+            InvalidWireValue::Boolean(v) => UnsupportedDescriptorValue::Boolean(v.clone()).into(),
+            InvalidWireValue::Enumeration(c) => UnsupportedDescriptorValue::Enumeration(*c).into(),
+            InvalidWireValue::NonNumericEnumeration(v) => {
+                UnsupportedDescriptorValue::NonNumericEnumeration(v.clone()).into()
+            }
+        };
+    }
+    error
+}
+
 pub(crate) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
     context: &DescriptorContext,
+    writer_layout: bool,
 ) -> Result<Brace> {
     if codec == IrCodec::WebSocketClient {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
@@ -134,15 +169,22 @@ pub(crate) fn compile_row_from_xml(
     }
     let profile = profile_for_codec(codec, context)?;
     let resolver = ContextResolver(context);
+    let kind = codec.object_kind();
     let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
-        xml,
-        codec.object_kind(),
-        profile,
-        true,
-        &resolver,
+        xml, kind, profile, true, &resolver,
     )?;
-    let mut row = encode_row_ir(codec, &object, profile, &resolver)?;
-    super::common::crlf_strings(&mut row);
+    let mut row = match codec {
+        IrCodec::Catalog | IrCodec::Document => {
+            let compat = db_write_compat(kind.xml_name(), context, writer_layout);
+            encode_db_row(codec, &object, profile, compat, &resolver)?
+        }
+        _ => encode_row_ir(codec, &object, profile, &resolver)?,
+    };
+    if matches!(codec, IrCodec::Catalog | IrCodec::Document) {
+        restore_crlf(&mut row);
+    } else {
+        super::common::crlf_strings(&mut row);
+    }
     Ok(row)
 }
 
@@ -156,15 +198,38 @@ pub(crate) fn compile_row_from_object(
     }
     let profile = profile_for_codec(codec, context)?;
     let resolver = ContextResolver(context);
-    let ir = decode_metadata_element_with_profile(
-        object.element,
-        codec.object_kind(),
-        profile,
-        context,
-    )?;
-    let mut row = encode_row_ir(codec, &ir, profile, &resolver)?;
-    super::common::crlf_strings(&mut row);
+    let ir = decode_element(codec, object.element, context)?;
+    let mut row = match codec {
+        IrCodec::Catalog | IrCodec::Document => {
+            let compat = db_write_compat(object.kind, context, false);
+            encode_db_row(codec, &ir, profile, compat, &resolver)?
+        }
+        _ => encode_row_ir(codec, &ir, profile, &resolver)?,
+    };
+    if matches!(codec, IrCodec::Catalog | IrCodec::Document) {
+        restore_crlf(&mut row);
+    } else {
+        super::common::crlf_strings(&mut row);
+    }
     Ok(row)
+}
+
+fn encode_db_row(
+    codec: IrCodec,
+    object: &IrObject,
+    profile: ProfileId,
+    compat: DbWriteCompat,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    match codec {
+        IrCodec::Catalog => {
+            ibcmd_ir::brace_codec::encode_catalog_row(object, profile, compat, resolver)
+        }
+        IrCodec::Document => {
+            ibcmd_ir::brace_codec::encode_document_row(object, profile, compat, resolver)
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Projects measured 8.5.4 rev-4 md headers (`{4, ..., 0, 3}`) inside a row
@@ -208,7 +273,7 @@ pub(crate) fn decode_row_ir(
     use ibcmd_ir::brace_codec as bc;
     let normalized = normalize_854_headers(row);
     let row = normalized.as_ref();
-    match codec {
+    let result = match codec {
         IrCodec::CommonModule => bc::decode_common_module_row(row, profile, resolver),
         IrCodec::CommonCommand => bc::decode_common_command_row(row, profile, resolver),
         IrCodec::CommandGroup => bc::decode_command_group_row(row, profile, resolver),
@@ -227,7 +292,10 @@ pub(crate) fn decode_row_ir(
         IrCodec::IntegrationService => bc::decode_integration_service_row(row, profile, resolver),
         IrCodec::Bot => bc::decode_bot_row(row, profile, resolver),
         IrCodec::WebSocketClient => bc::decode_websocket_client_row(row, profile, resolver),
-    }
+        IrCodec::Catalog => bc::decode_catalog_row(row, profile, resolver),
+        IrCodec::Document => bc::decode_document_row(row, profile, resolver),
+    };
+    result.map_err(map_wire_error)
 }
 
 pub(crate) fn encode_row_ir(
@@ -256,6 +324,18 @@ pub(crate) fn encode_row_ir(
         IrCodec::IntegrationService => {
             bc::encode_integration_service_row(object, profile, resolver)
         }
+        IrCodec::Catalog => ibcmd_ir::brace_codec::encode_catalog_row(
+            object,
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            resolver,
+        ),
+        IrCodec::Document => ibcmd_ir::brace_codec::encode_document_row(
+            object,
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            resolver,
+        ),
         IrCodec::Bot => bc::encode_bot_row(object, profile, resolver),
         IrCodec::WebSocketClient => bc::encode_websocket_client_row(object, profile, resolver),
     }
@@ -327,16 +407,68 @@ impl RefResolver for RawUnresolvedResolver {
 }
 
 pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> {
-    let object = if codec == IrCodec::Subsystem {
-        let normalized = normalize_854_headers(row);
-        ibcmd_ir::brace_codec::decode_subsystem_header_only(
-            normalized.as_ref(),
-            ProfileId::V8_3_27,
-        )?
-    } else if matches!(codec, IrCodec::StyleItem | IrCodec::PaletteColor) {
-        decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver)?
-    } else {
-        decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?
+    let object = match codec {
+        IrCodec::Subsystem => {
+            let normalized = normalize_854_headers(row);
+            ibcmd_ir::brace_codec::decode_subsystem_header_only(
+                normalized.as_ref(),
+                ProfileId::V8_3_27,
+            )?
+        }
+        IrCodec::Catalog => ibcmd_ir::brace_codec::decode_catalog_names(row)?,
+        IrCodec::Document => ibcmd_ir::brace_codec::decode_document_names(row)?,
+        IrCodec::StyleItem | IrCodec::PaletteColor => {
+            decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver)?
+        }
+        _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_format_schema::{ResolvedSchema, basic_db_object, catalog, document};
+    use ibcmd_ir::{IrValue, MapResolver};
+
+    #[test]
+    fn db_references_use_the_export_indexes_raw_uuid_policy() {
+        let profile = ProfileId::V8_3_27;
+        let uuid = "11111111-0000-4000-8000-000000000001";
+        let missing = "22222222-0000-4000-8000-000000000002";
+        for (codec, field, value) in [
+            (
+                IrCodec::Catalog,
+                catalog::F_OWNERS,
+                IrValue::RefList(vec![missing.into()]),
+            ),
+            (
+                IrCodec::Document,
+                document::F_REGISTER_RECORDS,
+                IrValue::RefList(vec![missing.into()]),
+            ),
+            (
+                IrCodec::Catalog,
+                basic_db_object::F_DEFAULT_OBJECT_FORM,
+                IrValue::Ref(missing.into()),
+            ),
+        ] {
+            let kind = codec.object_kind();
+            let mdo = format!("<Object uuid=\"{uuid}\"><name>Example</name></Object>");
+            let mut object =
+                ibcmd_ir::edt_codec::decode_edt_mdo(mdo.as_bytes(), kind, profile).unwrap();
+            for kind in ResolvedSchema::resolve_cached(kind, profile).produced_types {
+                object.set_generated_type(kind.category, uuid, uuid);
+            }
+            object.set(field, value);
+            let row = encode_row_ir(codec, &object, profile, &MapResolver::default()).unwrap();
+            let mut names = export::NameIndex::default();
+            let err = encode_xml(codec, &row, profile, &names)
+                .expect_err("ordinary export must resolve references");
+            assert!(err.to_string().contains(missing), "{err}");
+            names.set_raw_unresolved_refs(true);
+            let xml = encode_xml(codec, &row, profile, &names).unwrap();
+            assert!(xml.contains(missing));
+        }
+    }
 }

@@ -372,6 +372,31 @@ pub fn decode_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Result<Brace> {
     parse_type_node(node, resolver, true)
 }
 
+/// A checked type carries its state per member. Qualifiers use the same
+/// layout as in an ordinary EDT type description.
+pub(crate) fn decode_edt_type_extension(
+    node: &XmlNode,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let mut description = node.clone();
+    for member in &mut description.children {
+        if member.local != "types" {
+            continue;
+        }
+        let name = member.child_text("type").unwrap_or_default().trim();
+        if name.is_empty()
+            || member.child_text("state").map(str::trim) != Some("Checked")
+            || member.children.len() != 2
+            || !member.text.trim().is_empty()
+        {
+            bail!("expected a checked EDT typeExtension member");
+        }
+        member.text = name.to_owned();
+        member.children.clear();
+    }
+    decode_edt(&description, resolver)
+}
+
 const FAMILY_TYPE_SET_ORDER: &[&str] = &[
     "cfg:AnyIBRef",
     "cfg:ExchangePlanRef",
@@ -710,6 +735,22 @@ pub fn encode_edt(pattern: &Brace, resolver: &dyn RefResolver) -> Result<Vec<Typ
     out.extend(date_q);
     out.extend(binary_q);
     Ok(out)
+}
+
+pub(crate) fn encode_edt_type_extension(
+    pattern: &Brace,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<TypeNode>> {
+    let mut nodes = encode_edt(pattern, resolver)?;
+    for member in &mut nodes {
+        if member.tag == "types" {
+            member.children = vec![
+                TypeNode::leaf("", "state", "Checked"),
+                TypeNode::leaf("", "type", std::mem::take(&mut member.text)),
+            ];
+        }
+    }
+    Ok(nodes)
 }
 
 #[cfg(test)]

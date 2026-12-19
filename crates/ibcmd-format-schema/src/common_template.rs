@@ -9,124 +9,16 @@
 //! - rev `4` (8.3.27 / 8.5.1 canonical): `{1,{4,<header>,<TemplateType>},0}`
 //! - rev `5` (8.5.4): `{1,{5,<header>,<TemplateType>,1},0}`
 
-use crate::md_object::{ClassSchema, MdClass, TransientField};
-use crate::{
-    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, EnumEntry, FieldId, FieldSpec,
-    ObjectKind, ProfileDelta, ProfileId, RevisionSpec, SchemaRevision, SlotAccounting, ValueKind,
-    ValueMap, XmlBinding, XmlEmptyStyle,
+pub use crate::basic_template::{
+    BASIC_TEMPLATE, F_SUPPRESS_OBJECT, F_TEMPLATE, F_TEMPLATE_TYPE, TEMPLATE_TYPE_VALUES,
 };
-
+use crate::md_object::{ClassSchema, MdClass};
+use crate::{BaseObjectSchema, ObjectKind, ProfileDelta, ProfileId, RevisionSpec, SlotAccounting};
 pub const KIND: &str = "CommonTemplate";
 pub const SOURCE_FOLDER: &str = "CommonTemplates";
 
 /// Canonical revision tag of the `CommonTemplate` descriptor record body.
 pub const RECORD_REVISION_TAG: &str = "4";
-
-pub const F_TEMPLATE_TYPE: FieldId = FieldId("BasicTemplate.TemplateType");
-pub const F_TEMPLATE: FieldId = FieldId("BasicTemplate.template");
-pub const F_SUPPRESS_OBJECT: FieldId = FieldId("BasicTemplate.suppressObject");
-
-/// Closed `TemplateType` enumeration matching `MdClass.xcore` and 1C wire codes.
-pub const TEMPLATE_TYPE_VALUES: ValueMap = ValueMap::new(&[
-    EnumEntry {
-        brace: "0",
-        xml: Some("SpreadsheetDocument"),
-        edt: Some("SpreadsheetDocument"),
-    },
-    EnumEntry {
-        brace: "1",
-        xml: Some("BinaryData"),
-        edt: Some("BinaryData"),
-    },
-    EnumEntry {
-        brace: "2",
-        xml: Some("ActiveDocument"),
-        edt: Some("ActiveDocument"),
-    },
-    EnumEntry {
-        brace: "3",
-        xml: Some("HTMLDocument"),
-        edt: Some("HTMLDocument"),
-    },
-    EnumEntry {
-        brace: "4",
-        xml: Some("TextDocument"),
-        edt: Some("TextDocument"),
-    },
-    EnumEntry {
-        brace: "5",
-        xml: Some("GeographicalSchema"),
-        edt: Some("GeographicalSchema"),
-    },
-    EnumEntry {
-        brace: "6",
-        xml: Some("DataCompositionSchema"),
-        edt: Some("DataCompositionSchema"),
-    },
-    EnumEntry {
-        brace: "7",
-        xml: Some("DataCompositionAppearanceTemplate"),
-        edt: Some("DataCompositionAppearanceTemplate"),
-    },
-    EnumEntry {
-        brace: "8",
-        xml: Some("GraphicalSchema"),
-        edt: Some("GraphicalSchema"),
-    },
-    EnumEntry {
-        brace: "9",
-        xml: Some("AddIn"),
-        edt: Some("AddIn"),
-    },
-]);
-
-const TEMPLATE_TYPE_FIELD: FieldSpec = FieldSpec {
-    id: F_TEMPLATE_TYPE,
-    property_id: Some("84bb2ea5-9bcf-47e8-9d48-1b72249944a9"),
-    since: SchemaRevision::V3,
-    value_kind: ValueKind::Enum(&TEMPLATE_TYPE_VALUES),
-    min_profile: ProfileId::V8_3_27,
-    brace: BraceSlot::RecordField,
-    xml: XmlBinding {
-        tag: "TemplateType",
-        namespace: None,
-        empty_style: XmlEmptyStyle::SelfClosing,
-        default_xml: Some("SpreadsheetDocument"),
-    },
-    edt: Some(EdtBinding {
-        tag: "templateType",
-        implicit_default: Some("SpreadsheetDocument"),
-        list_mode: EdtListMode::None,
-    }),
-    si: None,
-};
-
-/// Abstract base `BasicTemplate extends MdObject`.
-pub const BASIC_TEMPLATE: ClassSchema = ClassSchema {
-    class: MdClass::BasicTemplate,
-    parents: &[MdClass::MdObject],
-    is_abstract: true,
-    header: None,
-    fields: &[TEMPLATE_TYPE_FIELD],
-    transient: &[
-        TransientField {
-            id: F_TEMPLATE,
-            property_id: Some("8eb4fad1-1fa6-403e-970f-2c12dbb43e23"),
-            edt_tag: "template",
-            xml_tag: Some("Template"),
-        },
-        TransientField {
-            id: F_SUPPRESS_OBJECT,
-            property_id: Some("07aa73ed-9e65-49c1-a6ca-f852cbb72b3f"),
-            edt_tag: "suppressObject",
-            xml_tag: None,
-        },
-    ],
-    produced_types: &[],
-    inline_children: &[],
-    xml_order: None,
-    edt_order: None,
-};
 
 /// Concrete `CommonTemplate extends BasicTemplate`.
 pub const COMMON_TEMPLATE: ClassSchema = ClassSchema {

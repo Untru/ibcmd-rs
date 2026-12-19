@@ -179,8 +179,6 @@ pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> 
     let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_old_attribute_wrappers(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_catalog_predefined_data_name(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
     // Kinds are told by record version, so these old versions are read by
     // shape: a document journal of the same members
     // with an older tag (one 8.3.27 corpus, 17 journals, revision-12
@@ -250,44 +248,6 @@ fn upgrade_old_attribute_wrappers(text: &str) -> Option<String> {
     }
     out.push_str(&text[copied..]);
     Some(out)
-}
-
-/// A catalog standard-attribute list of eight `{1,8,{-10},…}` -> nine, the
-/// `PredefinedDataName` (`{-13}`) entry inserted first as a copy of the
-/// `Predefined` (`{-10}`) one.
-///
-/// Evidence: catalogs of versions 46/47 in one 8.3.27 corpus store eight
-/// standard attributes; 8.3.27.2214 dumps nine, and in all 451 catalogs of
-/// that dump the `PredefinedDataName` block equals the `Predefined` one.
-fn upgrade_catalog_predefined_data_name(text: &str) -> Option<String> {
-    for open in unquoted_list_offsets(text, "{1,8,") {
-        let Some((list, _)) = members(text, open) else {
-            continue;
-        };
-        // A catalog's eight codes; a task's list also opens with `{-10}`.
-        let codes = [
-            "{-10}", "{-8}", "{-7}", "{-6}", "{-5}", "{-4}", "{-3}", "{-2}",
-        ];
-        if list.len() != 26
-            || codes
-                .iter()
-                .enumerate()
-                .any(|(index, code)| member(text, &list[2 + index * 3]) != *code)
-        {
-            continue;
-        }
-        let triplet = text[list[2].start..list[4].end].trim_start();
-        let triplet = triplet.replacen("{-10}", "{-13}", 1);
-        let count = trimmed(text, &list[1]);
-        let insert = trimmed(text, &list[2]).start;
-        return Some(format!(
-            "{}9{}{triplet},{}",
-            &text[..count.start],
-            &text[count.end..insert],
-            &text[insert..]
-        ));
-    }
-    None
 }
 
 /// Physical list starts only; record-shaped text in a quoted property is data.
@@ -531,55 +491,25 @@ mod tests {
 
     #[test]
     fn legacy_attribute_wrappers_inside_comments_stay_unchanged() {
-        let body = "{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{3,{27,c},0,0,1},0}}";
+        let body = "{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}}";
         let comment = format!(r#"{{1,"prefix ""quoted"" {body}"}}"#);
         assert!(upgrade_old_attribute_wrappers(&comment).is_none());
         let actual = format!("{{x,{comment},{body}}}");
         let upgraded = upgrade_old_attribute_wrappers(&actual).unwrap();
         assert!(upgraded.contains(&comment));
-        assert_eq!(upgraded.matches("{{5,{27,c},0,0,1,1},0}").count(), 1);
+        assert_eq!(upgraded.matches("{{8,{27,c},0,1,1},0}").count(), 1);
     }
 
     #[test]
-    fn legacy_catalog_standard_attributes_inside_comments_stay_unchanged() {
-        let codes = ["-10", "-8", "-7", "-6", "-5", "-4", "-3", "-2"];
-        let entries = codes
-            .map(|code| format!("{{{code}}},s,{{b{code}}}"))
-            .join(",");
-        let body = format!("{{1,8,{entries}}}");
-        let comment = format!(r#"{{1,"prefix ""quoted"" {body}"}}"#);
-        assert!(upgrade_catalog_predefined_data_name(&comment).is_none());
-        let actual = format!("{{x,{comment},{body}}}");
-        let upgraded = upgrade_catalog_predefined_data_name(&actual).unwrap();
-        assert!(upgraded.contains(&comment));
-        assert_eq!(upgraded.matches("{1,9,{-13}").count(), 1);
-    }
-
-    #[test]
-    fn upgrades_old_attribute_wrappers() {
-        let old = "{x,{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{3,{27,c},0,0,1},0}},{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{{3,{27,d},2,1},0}}}";
+    fn upgrades_old_wave2_attribute_wrappers_and_skips_catalog_document() {
+        let old = "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}";
         assert_eq!(
             upgrade_old_attribute_wrappers(old).unwrap(),
-            "{x,{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{5,{27,c},0,0,1,1},0}},{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{{5,{27,d},2,1,1},0}}}"
+            "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{8,{27,c},0,1,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{4,{27,d},1,0,1},0}}}"
         );
-    }
-
-    #[test]
-    fn inserts_catalog_predefined_data_name() {
-        let entry = |code: &str| format!("{{{code}}},s,{{b{code}}}");
-        let rest = ["-8", "-7", "-6", "-5", "-4", "-3", "-2"]
-            .map(entry)
-            .join(",");
-        let old = format!("{{1,{{1,8,{},{rest}}}}}", entry("-10"));
-        let new = format!("{{1,{{1,9,{{-13}},s,{{b-10}},{},{rest}}}}}", entry("-10"));
-        assert_eq!(upgrade_catalog_predefined_data_name(&old).unwrap(), new);
-        let task = ["-10", "-9", "-8", "-7", "-5", "-4", "-3", "-2"]
-            .map(entry)
-            .join(",");
-        assert_eq!(
-            upgrade_catalog_predefined_data_name(&format!("{{1,{{1,8,{task}}}}}")),
-            None
-        );
+        // Catalog and Document attribute wrappers are decoded declaratively in `ibcmd-ir`.
+        let cat_doc = "{x,{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{3,{27,c},0,0,1},0}},{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{{3,{27,d},2,1},0}}}";
+        assert_eq!(upgrade_old_attribute_wrappers(cat_doc), None);
     }
 
     #[test]

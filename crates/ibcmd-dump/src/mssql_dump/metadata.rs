@@ -678,11 +678,25 @@ pub(super) fn metadata_source_for_object_fields(
         32 => Some(("ChartOfAccounts", "ChartsOfAccounts")),
         33 if header_index == Some(1) => Some(("Task", "Tasks")),
         33 => Some(("InformationRegister", "InformationRegisters")),
+        34 | 37
+            if ibcmd_format_schema::basic_db_object::owner_kind_and_folder(
+                code,
+                fields.len(),
+                header_index,
+            )
+            .is_some() =>
+        {
+            ibcmd_format_schema::basic_db_object::owner_kind_and_folder(
+                code,
+                fields.len(),
+                header_index,
+            )
+        }
         34 => Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes")),
         35 => Some(("ChartOfCalculationTypes", "ChartsOfCalculationTypes")),
         36 | 37 => Some(("ExchangePlan", "ExchangePlans")),
-        40 => Some(("Document", "Documents")),
-        56 | 57 => Some(("Catalog", "Catalogs")),
+        38 | 40 => Some(("Document", "Documents")),
+        46 | 47 | 52..=57 => Some(("Catalog", "Catalogs")),
         _ => None,
     }
 }
@@ -748,6 +762,24 @@ pub(super) fn parse_metadata_header_from_text(text: &str, uuid: &str) -> Option<
 #[cfg(test)]
 mod overflow_tests {
     use super::*;
+
+    #[test]
+    fn db_review_revision_37_owners_have_distinct_header_positions() {
+        let uuid = "40000000-0000-4000-8000-000000000001";
+        let header = format!("{{1,0,{uuid}}}");
+        for (position, expected) in [
+            (9, ("Document", "Documents")),
+            (12, ("ExchangePlan", "ExchangePlans")),
+        ] {
+            let mut fields = ["0"; 50];
+            fields[0] = "37";
+            fields[position] = &header;
+            assert_eq!(
+                metadata_source_for_object_fields(37, "", uuid, &fields),
+                Some(expected)
+            );
+        }
+    }
 
     #[test]
     #[expect(

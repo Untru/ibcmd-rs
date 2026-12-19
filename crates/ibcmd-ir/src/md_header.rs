@@ -90,8 +90,13 @@ impl MdObjectHeader {
         Self {
             uuid: uuid.into().to_ascii_lowercase(),
             name: name.into(),
-            synonym,
-            comment: comment.into(),
+            // Callers of native() supply plain text. Decoded IR may instead
+            // contain a literal CR before LF, which must survive re-encoding.
+            synonym: synonym
+                .into_iter()
+                .map(|(lang, text)| (lang, text.replace("\r\n", "\n")))
+                .collect(),
+            comment: comment.into().replace("\r\n", "\n"),
             belonging: ObjectBelonging::Native,
             extended_configuration_object: None,
             property_states: Vec::new(),
