@@ -173,7 +173,9 @@ pub(crate) fn cf_export_with_selector(
         .arg(file)
         .arg(out)
         .args(selector)
-        .env("PATH", "");
+        .env("PATH", "")
+        .env("IBCMD_RS_REPORT_ISSUE", "0")
+        .env("IBCMD_RS_TELEMETRY", "0");
     if let Some(base) = base_source {
         command.arg("--base-source").arg(base);
     }
