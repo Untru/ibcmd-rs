@@ -268,6 +268,40 @@ fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
 }
 
 #[test]
+fn websocket_parsed_object_retains_headers_during_extension_build_and_audit() {
+    use ibcmd_metadata_model::metadata_model::{
+        ObjectXml, compile_object, export::decode_object, xml::MetadataXml,
+    };
+
+    for version in ["2.20", "2.21"] {
+        let expected = client().to_brace();
+        let xml = decode(&expected, version).unwrap();
+        let parsed = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let export = ExportContext {
+            names: NameIndex::default(),
+            version: version.into(),
+            compat: if version == "2.20" {
+                Compat(8, 3, 27)
+            } else {
+                Compat(8, 5, 1)
+            },
+        };
+        let decoded = decode_object(Layout::KIND, &expected, &export).unwrap();
+        let context = DescriptorContext::standalone(version);
+        for element in [parsed.object().unwrap(), &decoded] {
+            let object = ObjectXml {
+                element,
+                kind: Layout::KIND,
+                uuid: CLIENT.into(),
+                name: client().header.name,
+                path: Path::new("WebSocketClients/SocketWitness.xml"),
+            };
+            assert_eq!(compile_object(&object, &context).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compilation() {
     for version in ["2.20", "2.21"] {
         let xml = decode(&client().to_brace(), version).unwrap();

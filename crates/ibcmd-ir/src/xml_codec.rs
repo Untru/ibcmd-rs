@@ -648,10 +648,15 @@ fn list_type_matches(
     let [(key, value)] = node.attrs.as_slice() else {
         return false;
     };
+    let (value_prefix, local) = value.split_once(':').unwrap_or(("", value));
+    // MetadataXml stores attribute local names. The extension compiler and
+    // export audit pass its detached object, without the document bindings.
+    if key == "type" && ancestors.first().is_some_and(|root| root.is_empty()) {
+        return local == expected_local;
+    }
     let Some((attr_prefix, "type")) = key.split_once(':') else {
         return false;
     };
-    let (value_prefix, local) = value.split_once(':').unwrap_or(("", value));
     let namespace = |prefix: &str| {
         node.namespaces
             .iter()
