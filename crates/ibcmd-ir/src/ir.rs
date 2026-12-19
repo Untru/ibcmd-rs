@@ -187,6 +187,13 @@ pub struct StandardAttributeIr {
     pub choice_parameters: Vec<ChoiceParameterIr>,
 }
 
+/// One authored EDT entry. Omission of `autoRecord` differs from explicit `Allow`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangePlanContentItemIr {
+    pub md_object: String,
+    pub auto_record: Option<String>,
+}
+
 /// Canonical `<xr:Item>` entry inside `CommonAttribute.Content`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonAttributeContentItemIr {
@@ -533,6 +540,8 @@ pub struct IrObject {
     pub generated_types: Vec<GeneratedTypeIr>,
     /// Exchange-plan node identity (Designer InternalInfo, EDT root attribute).
     pub this_node: Option<String>,
+    /// Ordered EDT content. In storage this belongs to a separate asset.
+    pub exchange_plan_content: Vec<ExchangePlanContentItemIr>,
     /// A raw adopted section used 0 for an inherited line length. Sparse
     /// XML/EDT lacks this storage detail and writes the platform default 9.
     pub inherited_line_length_zero: bool,
@@ -613,9 +622,14 @@ pub(crate) fn header_from_fields(
             if object.get(field.id).is_some()
                 && let Some(guid) = db_control_id(object.kind, field)
             {
-                header
-                    .property_states
-                    .push((guid.into(), PropertyState::Recorded));
+                let state = if matches!(object.kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                    && field.id == ibcmd_format_schema::md_object::F_SYNONYM
+                {
+                    PropertyState::Extended
+                } else {
+                    PropertyState::Recorded
+                };
+                header.property_states.push((guid.into(), state));
             }
         }
     }
@@ -631,6 +645,7 @@ impl IrObject {
             header: None,
             generated_types: Vec::new(),
             this_node: None,
+            exchange_plan_content: Vec::new(),
             children: Vec::new(),
             owned_refs: Vec::new(),
             inherited_line_length_zero: false,
@@ -699,9 +714,27 @@ impl IrObject {
 
     pub(crate) fn adopted_db_extension(&self) -> Option<&'static str> {
         let class = match self.kind {
+            ObjectKind::InformationRegister => "InformationRegisterExtension",
+            ObjectKind::AccumulationRegister => "AccumulationRegisterExtension",
+            ObjectKind::AccountingRegister => "AccountingRegisterExtension",
+            ObjectKind::CalculationRegister => "CalculationRegisterExtension",
+            ObjectKind::Enum => "EnumExtension",
+            ObjectKind::EnumValue => "MdObjectExtension",
             ObjectKind::Catalog => "CatalogExtension",
             ObjectKind::Document => "DocumentExtension",
-            ObjectKind::CatalogAttribute
+            ObjectKind::InformationRegisterDimension
+            | ObjectKind::InformationRegisterResource
+            | ObjectKind::InformationRegisterAttribute
+            | ObjectKind::AccumulationRegisterDimension
+            | ObjectKind::AccumulationRegisterResource
+            | ObjectKind::AccumulationRegisterAttribute
+            | ObjectKind::AccountingRegisterDimension
+            | ObjectKind::AccountingRegisterResource
+            | ObjectKind::AccountingRegisterAttribute
+            | ObjectKind::CalculationRegisterDimension
+            | ObjectKind::CalculationRegisterResource
+            | ObjectKind::CalculationRegisterAttribute
+            | ObjectKind::CatalogAttribute
             | ObjectKind::DocumentAttribute
             | ObjectKind::TabularSectionAttribute => "BasicFeatureExtension",
             ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection => {
@@ -710,6 +743,18 @@ impl IrObject {
             _ => return None,
         };
         self.is_adopted().then_some(class)
+    }
+
+    pub(crate) fn enum_manager_extended(&self) -> bool {
+        self.kind == ObjectKind::Enum
+            && self.is_adopted()
+            && self.header.as_ref().is_some_and(|header| {
+                header.property_states.iter().any(|(id, state)| {
+                    *state == PropertyState::Extended
+                        && Some(id.as_str())
+                            == extension_properties::guid_for("Enum", "ManagerModule")
+                })
+            })
     }
 
     /// The direct codecs project ordinary checked fields. The CFE wrappers
@@ -726,6 +771,15 @@ impl IrObject {
                 bail!("{:?}: added values require the CFE projection", self.kind);
             }
             for (guid, state) in &header.property_states {
+                if *state == PropertyState::Extended
+                    && ((matches!(self.kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                        && guid == extension_properties::SYNONYM_PROPERTY)
+                        || (self.kind == ObjectKind::Enum
+                            && Some(guid.as_str())
+                                == extension_properties::guid_for("Enum", "ManagerModule")))
+                {
+                    continue;
+                }
                 if *state != PropertyState::NotControlled
                     && (*state != PropertyState::Recorded
                         || schema.field_by_property_id(guid).is_none())

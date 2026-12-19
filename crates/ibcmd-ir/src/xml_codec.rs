@@ -695,11 +695,24 @@ fn decode_xml_object_node_with_types(
         }
     }
 
-    object.header = Some(crate::ir::header_from_fields(
-        &object,
-        schema,
-        &object.uuid.clone(),
-    ));
+    let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
+    if kind == ObjectKind::Enum
+        && object.is_adopted()
+        && obj_node.child("InternalInfo").is_some_and(|internal| {
+            internal.children.iter().any(|field| {
+                field.local == "PropertyState"
+                    && field.child_text("Property") == Some("ManagerModule")
+                    && field.child_text("State") == Some("Extended")
+            })
+        })
+    {
+        let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")
+            .expect("Enum manager module");
+        header
+            .property_states
+            .push((guid.into(), crate::PropertyState::Extended));
+    }
+    object.header = Some(header);
     Ok(object)
 }
 
@@ -1255,11 +1268,17 @@ fn encode_xml_object_node(
                 ));
                 out.push_str(&format!("{prop_indent}</xr:GeneratedType>\r\n"));
             }
+            if object.enum_manager_extended() {
+                out.push_str(&format!("{prop_indent}<xr:PropertyState>\r\n{prop_indent}\t<xr:Property>ManagerModule</xr:Property>\r\n{prop_indent}\t<xr:State>Extended</xr:State>\r\n{prop_indent}</xr:PropertyState>\r\n"));
+            }
             out.push_str(&format!("{inner_indent}</InternalInfo>\r\n"));
         }
     }
 
     let adopted_db = object.checked_db_extension(schema)?.is_some();
+    if adopted_db && object.kind == ObjectKind::EnumValue {
+        out.push_str(&format!("{inner_indent}<InternalInfo/>\r\n"));
+    }
     out.push_str(&format!("{inner_indent}<Properties>\r\n"));
     for spec in schema.xml_fields_iter() {
         if adopted_db && object.inherited_db_field(spec) {

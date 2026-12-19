@@ -2641,9 +2641,9 @@ fn encode_owned_ref_collection(
     Ok(crate::db_object_codec::make_collection(class_id, refs))
 }
 
-/// Decodes a `FilterCriterion` descriptor row with owned `Form` refs and inline
-/// `FilterCriterionCommand` children (reusing `db_object_codec::decode_owned_command_item`).
-pub fn decode_filter_criterion_row(
+/// Reads the names contributed by the owner row itself. Forms and templates
+/// live in separate rows and cannot be named until the owner is indexed.
+pub fn decode_filter_criterion_names(
     row: &Brace,
     profile: ProfileId,
     resolver: &dyn RefResolver,
@@ -2655,14 +2655,6 @@ pub fn decode_filter_criterion_row(
     }
     let schema = ResolvedSchema::resolve_cached(ObjectKind::FilterCriterion, profile);
     let mut object = decode_tuple(&root[1], schema, resolver)?;
-    let full_name = format!("FilterCriterion.{}", object.name());
-    let forms = decode_owned_ref_collection(
-        find_collection_entries(root, fc::FORMS_COLLECTION_ID, "FilterCriterion")?,
-        &full_name,
-        ObjectKind::Form,
-        resolver,
-    )?;
-    object.owned_refs.extend(forms);
     for stored in find_collection_entries(root, fc::COMMANDS_COLLECTION_ID, "FilterCriterion")? {
         object
             .children
@@ -2674,6 +2666,25 @@ pub fn decode_filter_criterion_row(
                 resolver,
             )?);
     }
+    Ok(object)
+}
+
+/// Decodes a `FilterCriterion` row including the separately stored form references.
+pub fn decode_filter_criterion_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_format_schema::filter_criterion as fc;
+    let mut object = decode_filter_criterion_names(row, profile, resolver)?;
+    let root = as_list(row, "FilterCriterion row")?;
+    let full_name = format!("FilterCriterion.{}", object.name());
+    object.owned_refs = decode_owned_ref_collection(
+        find_collection_entries(root, fc::FORMS_COLLECTION_ID, "FilterCriterion")?,
+        &full_name,
+        ObjectKind::Form,
+        resolver,
+    )?;
     Ok(object)
 }
 
@@ -2709,6 +2720,20 @@ pub fn encode_filter_criterion_row(
     ])
 }
 
+/// Reads the storage name and generated type before forms and templates are indexed.
+pub fn decode_settings_storage_names(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let root = as_list(row, "SettingsStorage row")?;
+    if root.len() < 3 || as_i64(&root[0], "SettingsStorage row")? != 1 {
+        bail!("SettingsStorage row must open with 1");
+    }
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::SettingsStorage, profile);
+    decode_tuple(&root[1], schema, resolver)
+}
+
 /// Decodes a `SettingsStorage` descriptor row with owned `Template` and `Form` refs.
 pub fn decode_settings_storage_row(
     row: &Brace,
@@ -2716,12 +2741,8 @@ pub fn decode_settings_storage_row(
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
     use ibcmd_format_schema::settings_storage as ss;
+    let mut object = decode_settings_storage_names(row, profile, resolver)?;
     let root = as_list(row, "SettingsStorage row")?;
-    if root.len() < 3 || as_i64(&root[0], "SettingsStorage row")? != 1 {
-        bail!("SettingsStorage row must open with 1");
-    }
-    let schema = ResolvedSchema::resolve_cached(ObjectKind::SettingsStorage, profile);
-    let mut object = decode_tuple(&root[1], schema, resolver)?;
     let full_name = format!("SettingsStorage.{}", object.name());
     let forms = decode_owned_ref_collection(
         find_collection_entries(root, ss::FORMS_COLLECTION_ID, "SettingsStorage")?,

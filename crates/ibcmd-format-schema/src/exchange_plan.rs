@@ -188,6 +188,15 @@ const XML_ORDER: &[FieldId] = &[
     F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING,
 ];
 
+/// Repeated EDT entries between DescriptionLength and DefaultPresentation.
+/// The plan's owner record does not contain this external property.
+pub const CONTENT: TransientField = TransientField {
+    id: FieldId("ExchangePlan.Content"),
+    property_id: Some("ee705b5d-dd16-46e4-b613-3a7edba5ba84"),
+    edt_tag: "content",
+    xml_tag: Some("Content"),
+};
+
 pub const EXCHANGE_PLAN: ClassSchema = ClassSchema {
     class: MdClass::ExchangePlan,
     parents: &[
@@ -198,12 +207,7 @@ pub const EXCHANGE_PLAN: ClassSchema = ClassSchema {
     is_abstract: false,
     header: None,
     fields: OWN_FIELDS,
-    transient: &[TransientField {
-        id: FieldId("ExchangePlan.Content"),
-        property_id: Some("ee705b5d-dd16-46e4-b613-3a7edba5ba84"),
-        edt_tag: "content",
-        xml_tag: Some("Content"),
-    }],
+    transient: &[CONTENT],
     produced_types: PRODUCED_TYPES,
     inline_children: &[],
     xml_order: Some(XML_ORDER),

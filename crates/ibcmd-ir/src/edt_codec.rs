@@ -9,6 +9,7 @@
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::basic_feature::F_TYPE;
 use ibcmd_format_schema::basic_tabular_section::F_LINE_NUMBER_LENGTH;
+use ibcmd_format_schema::exchange_plan;
 use ibcmd_format_schema::md_object::{F_EXTENDED_OBJECT, F_OBJECT_BELONGING, WriteTarget};
 use ibcmd_format_schema::{EdtListMode, ObjectKind, ProfileId, ResolvedSchema, ValueKind};
 
@@ -99,6 +100,9 @@ fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
             .get(spec.id)
             .and_then(IrValue::as_xdto_packages)
             .is_some_and(|v| !v.is_empty()),
+        ValueKind::EnumValueColor => object.get(spec.id).is_some_and(|value| {
+            !value.matches_default(spec.edt.and_then(|binding| binding.implicit_default))
+        }),
         ValueKind::Color | ValueKind::StyleValue => object.get(spec.id).is_some(),
         _ => false,
     });
@@ -202,6 +206,23 @@ fn write_edt_object_body(
 
     let extension = object.checked_db_extension(schema)?;
     for spec in schema.edt_fields_iter() {
+        if spec.id == exchange_plan::F_DEFAULT_PRESENTATION {
+            let tag = exchange_plan::CONTENT.edt_tag;
+            for item in &object.exchange_plan_content {
+                out.push_str(&format!("{field_indent}<{tag}>{eol}"));
+                out.push_str(&format!(
+                    "{nested_indent}<mdObject>{}</mdObject>{eol}",
+                    escape_xml(&item.md_object)
+                ));
+                if let Some(mode) = &item.auto_record {
+                    out.push_str(&format!(
+                        "{nested_indent}<autoRecord>{}</autoRecord>{eol}",
+                        escape_xml(mode)
+                    ));
+                }
+                out.push_str(&format!("{field_indent}</{tag}>{eol}"));
+            }
+        }
         if extension.is_some()
             && (matches!(spec.id, F_EXTENDED_OBJECT | F_TYPE) || object.inherited_db_field(spec))
         {
@@ -238,6 +259,15 @@ fn write_edt_object_body(
                 out.push_str(&format!(
                     "{field_indent}<{}>{n}</{}>{eol}",
                     edt.tag, edt.tag
+                ));
+            }
+            (IrValue::Str(s), _) if matches!(spec.value_kind, ValueKind::EnumValueColor) => {
+                let color = crate::style_codec::decode_color_designer(s, spec.id.0)?;
+                out.push_str(&crate::style_codec::encode_color_edt(
+                    &color,
+                    edt.tag,
+                    field_indent,
+                    eol,
                 ));
             }
             (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
@@ -442,6 +472,13 @@ fn write_edt_object_body(
             for field in schema.edt_fields_iter() {
                 // A tabular section uses MdObjectExtension, which only
                 // carries the binding. It has no line length control.
+                if matches!(object.kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                    && field.id == ibcmd_format_schema::md_object::F_SYNONYM
+                    && !object.inherited_db_field(field)
+                {
+                    out.push_str(&format!("{nested_indent}<synonym>Extended</synonym>{eol}"));
+                    continue;
+                }
                 if (class == "MdObjectExtension" && field.id != F_EXTENDED_OBJECT)
                     || db_control_id(object.kind, field).is_none()
                     || object.inherited_db_field(field)
@@ -461,6 +498,11 @@ fn write_edt_object_body(
                     let tag = binding.tag;
                     out.push_str(&format!("{nested_indent}<{tag}>Checked</{tag}>{eol}"));
                 }
+            }
+            if object.enum_manager_extended() {
+                out.push_str(&format!(
+                    "{nested_indent}<managerModule>Extended</managerModule>{eol}"
+                ));
             }
             out.push_str(&format!("{field_indent}</extension>{eol}"));
         }
@@ -739,6 +781,48 @@ pub fn decode_edt_mdo_with_resolver(
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
     let doc = parse_xml_root(bytes)?;
+    if matches!(kind, ObjectKind::Enum | ObjectKind::EnumValue) {
+        let values = if kind == ObjectKind::Enum {
+            doc.children.as_slice()
+        } else {
+            std::slice::from_ref(&doc)
+        };
+        for value in values.iter().filter(|item| item.child("color").is_some()) {
+            for (prefix, uri) in [
+                ("core", "http://g5.1c.ru/v8/dt/mcore"),
+                ("xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+            ] {
+                if !doc.namespaces.iter().any(|(p, u)| p == prefix && u == uri)
+                    || (kind == ObjectKind::Enum
+                        && value.namespaces.iter().any(|(p, _)| p == prefix))
+                {
+                    bail!("EnumValue.Color requires root xmlns:{prefix}=\"{uri}\"");
+                }
+            }
+        }
+    }
+    if kind == ObjectKind::Enum {
+        for entry in std::iter::once(&doc).chain(
+            doc.children
+                .iter()
+                .filter(|entry| entry.local == "enumValues"),
+        ) {
+            let Some(controls) = entry.child("extension") else {
+                continue;
+            };
+            let ancestors: &[&[(String, String)]] = &[&doc.namespaces, &entry.namespaces];
+            let binding = controls
+                .attr("xsi:type")
+                .and_then(|value| value.split_once(':'));
+            if controls.namespace_uri("xsi", ancestors)
+                != Some("http://www.w3.org/2001/XMLSchema-instance")
+                || binding.and_then(|(prefix, _)| controls.namespace_uri(prefix, ancestors))
+                    != Some("http://g5.1c.ru/v8/dt/metadata/mdclass/extension")
+            {
+                bail!("invalid EDT enum extension namespace");
+            }
+        }
+    }
     let object = decode_edt_node(&doc, kind, profile, resolver)?;
     validate_profile_compatibility(&object, profile)?;
     Ok(object)
@@ -767,6 +851,37 @@ fn db_children(kind: ObjectKind) -> impl Iterator<Item = (String, ObjectKind, bo
                 false,
             )
         }))
+}
+
+fn exchange_plan_item(node: &XmlNode) -> Result<crate::ir::ExchangePlanContentItemIr> {
+    let leaf = |field: &XmlNode, tag: &str| -> Result<String> {
+        if field.local != tag
+            || !field.prefix.is_empty()
+            || !field.namespaces.is_empty()
+            || !field.attrs.is_empty()
+            || !field.children.is_empty()
+            || field.text.trim().is_empty()
+        {
+            bail!("ExchangePlan.Content expects a text-only <{tag}>");
+        }
+        Ok(field.text.clone())
+    };
+    if !node.prefix.is_empty()
+        || !node.attrs.is_empty()
+        || !node.namespaces.is_empty()
+        || !node.text.trim().is_empty()
+    {
+        bail!("invalid ExchangePlan.Content");
+    }
+    let (md, mode) = match node.children.as_slice() {
+        [md] => (md, None),
+        [md, mode] => (md, Some(leaf(mode, "autoRecord")?)),
+        _ => bail!("ExchangePlan.Content expects mdObject and optional autoRecord"),
+    };
+    Ok(crate::ir::ExchangePlanContentItemIr {
+        md_object: leaf(md, "mdObject")?,
+        auto_record: mode,
+    })
 }
 
 fn decode_edt_node(
@@ -820,6 +935,12 @@ fn decode_edt_node(
     let mut chars = Vec::new();
     let extension = doc.child("extension");
     for child in &doc.children {
+        if kind == ObjectKind::ExchangePlan && child.local == exchange_plan::CONTENT.edt_tag {
+            object
+                .exchange_plan_content
+                .push(exchange_plan_item(child)?);
+            continue;
+        }
         if child.local == "extension" {
             continue;
         }
@@ -999,6 +1120,28 @@ fn decode_edt_node(
                     IrValue::Picture(crate::picture_codec::decode_edt_node(child)?),
                 );
             }
+            ValueKind::EnumValueColor => {
+                if object.get(spec.id).is_some()
+                    || !child.prefix.is_empty()
+                    || !child.namespaces.is_empty()
+                    || !child.text.trim().is_empty()
+                    || child.attrs.len() != 1
+                    || child.attr("xsi:type").is_none()
+                    || child.children.iter().any(|leaf| {
+                        !leaf.prefix.is_empty()
+                            || !leaf.namespaces.is_empty()
+                            || !leaf.attrs.is_empty()
+                            || !leaf.children.is_empty()
+                    })
+                {
+                    bail!("invalid EDT EnumValue.Color");
+                }
+                let color = crate::style_codec::decode_color_edt(child, spec.id.0)?;
+                object.set(
+                    spec.id,
+                    IrValue::Str(crate::style_codec::encode_color_designer(&color)),
+                );
+            }
             ValueKind::Color => {
                 object.set(
                     spec.id,
@@ -1080,6 +1223,13 @@ fn decode_edt_node(
     }
 
     let adopted = object.adopted_db_extension();
+    if kind == ObjectKind::EnumValue
+        && extension.is_none()
+        && (adopted.is_some() || doc.attr("extendedConfigurationObject").is_some())
+    {
+        bail!("incomplete adopted EnumValue binding");
+    }
+    let mut enum_manager = false;
     if let Some(controls) = extension {
         let class = adopted.ok_or_else(|| anyhow!("{kind:?}: unexpected EDT extension"))?;
         if controls
@@ -1090,7 +1240,40 @@ fn decode_edt_node(
         {
             bail!("{kind:?}: expected EDT {class}");
         }
+        if matches!(kind, ObjectKind::Enum | ObjectKind::EnumValue) {
+            if controls.child("synonym").is_some() != doc.child("synonym").is_some() {
+                bail!("{kind:?}: EDT synonym and control disagree");
+            }
+            if kind == ObjectKind::EnumValue
+                && doc
+                    .attr("extendedConfigurationObject")
+                    .is_none_or(|id| id.eq_ignore_ascii_case(&object.uuid))
+            {
+                bail!("invalid adopted EnumValue binding");
+            }
+            // EDT may include an inherited UseStandardCommands without its checked control.
+            if kind == ObjectKind::Enum && controls.child("useStandardCommands").is_none() {
+                object
+                    .fields
+                    .remove(&ibcmd_format_schema::basic_db_object::F_USE_STANDARD_COMMANDS);
+            }
+        }
         for control in &controls.children {
+            if matches!(kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                && control.local == "synonym"
+            {
+                if control.text.trim() != "Extended" {
+                    bail!("{kind:?}: unsupported synonym control");
+                }
+                continue;
+            }
+            if kind == ObjectKind::Enum
+                && control.local == "managerModule"
+                && control.text.trim() == "Extended"
+            {
+                enum_manager = true;
+                continue;
+            }
             if class == "BasicFeatureExtension" && control.local == "typeExtension" {
                 if object
                     .get(F_TYPE)
@@ -1237,11 +1420,15 @@ fn decode_edt_node(
         }
     }
 
-    object.header = Some(crate::ir::header_from_fields(
-        &object,
-        schema,
-        &object.uuid.clone(),
-    ));
+    let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
+    if enum_manager {
+        let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")
+            .expect("Enum manager module");
+        header
+            .property_states
+            .push((guid.into(), crate::PropertyState::Extended));
+    }
+    object.header = Some(header);
     Ok(object)
 }
 

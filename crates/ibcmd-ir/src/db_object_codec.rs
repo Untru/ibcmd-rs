@@ -1564,13 +1564,14 @@ pub fn encode_attribute_item(
 
     let revisions = basic_feature::attribute_wrapper_revisions(object.kind)
         .ok_or_else(|| anyhow!("unsupported attribute kind {:?}", object.kind))?;
-    // Only wrappers with a modern binary-storage tail change on compatibility writes.
+    // A register dimension gained TypeReductionMode without a binary-storage tail.
     let revision = if !compat.is_modern()
         && revisions.len() > 1
-        && revisions[0]
-            .slots
-            .iter()
-            .any(|s| matches!(s, SlotAccounting::ConstDefault(_)))
+        && (object.kind == ObjectKind::InformationRegisterDimension
+            || revisions[0]
+                .slots
+                .iter()
+                .any(|s| matches!(s, SlotAccounting::ConstDefault(_))))
     {
         &revisions[1]
     } else {
@@ -2228,7 +2229,7 @@ fn build_header_from_ir(object: &IrObject, schema: &ResolvedSchema) -> Result<Md
     let mut header = object
         .header
         .clone()
-        .unwrap_or_else(|| MdObjectHeader::native(&object.uuid, name, syn.to_vec(), comment));
+        .unwrap_or_else(|| crate::ir::header_from_fields(object, schema, &object.uuid));
     header.uuid = object.uuid.clone();
     header.name = name.to_owned();
     header.synonym = syn.to_vec();

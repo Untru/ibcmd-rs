@@ -1063,6 +1063,18 @@ mod tests {
             }
             let context =
                 DescriptorContext::with_closed_files(&virtual_root, dialect, &files, shape)?;
+            // The initial import has no stored row from which the generic
+            // descriptor writer could infer the hidden member/parent IDs.
+            let ids =
+                dimension_table_builtin_field_ids(&super::super::brace::serialize(&dimension))?;
+            let initial = super::super::compile_initial_external_source(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension_path,
+                &files[4].1,
+                &context,
+                Some(ids),
+            )?;
+            assert_eq!(super::super::brace::parse_row(&initial)?, dimension);
             let (source_path, source) = &files[1];
             let canonical = external_data_source::validate_initial_graph(source, dialect)?;
             let root_object = super::super::ObjectXml {

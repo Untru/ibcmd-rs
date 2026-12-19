@@ -206,6 +206,87 @@ fn application_descriptors_follow_designer_and_edt_profiles() -> Result<()> {
 }
 
 #[test]
+fn enum_palette_color_uses_edt_color_ref() -> Result<()> {
+    let profile = ProfileId::V8_5_1;
+    let source = format!(
+        r#"<mdclass:Enum xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" uuid="{}"><name>Sample</name>
+        <enumValues uuid="{}"><name>Pending</name><color xsi:type="core:ColorRef"><color>Palette.Blue</color></color></enumValues>
+        </mdclass:Enum>"#,
+        id(1),
+        id(2)
+    );
+    let read = |s: &str| decode_edt_mdo(s.as_bytes(), K::Enum, profile);
+    let object = read(&source)?;
+    let xml = encode_metadata_xml_with_resolver(&object, profile, &references())?;
+    assert!(xml.contains("<Color>pal:Blue</Color>"));
+    let edt = encode_edt_mdo(&object, profile)?;
+    assert!(edt.contains(r#"<color xsi:type="core:ColorRef">"#));
+    assert!(edt.contains("<color>Palette.Blue</color>"));
+    assert_eq!(read(&edt)?, object);
+    let restored =
+        decode_metadata_xml_with_resolver(xml.as_bytes(), K::Enum, profile, true, &references())?;
+    assert!(encode_edt_mdo(&restored, profile)?.contains("<color>Palette.Blue</color>"));
+    for invalid in [
+        source.replace("http://g5.1c.ru/v8/dt/mcore", "urn:wrong"),
+        source.replace(
+            r#" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#,
+            "",
+        ),
+        source.replace("Palette.Blue", "Palette.Unknown"),
+        source.replace("<enumValues ", "<enumValues xmlns:core=\"urn:wrong\" "),
+        source.replace("<color>Palette.Blue</color>", "pal:Blue"),
+    ] {
+        assert!(read(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn exchange_plan_content_preserves_order_and_explicit_allow_only_in_edt() -> Result<()> {
+    let profile = ProfileId::V8_3_27;
+    let plan = sample(K::ExchangePlan, profile)?;
+    let blank = encode_edt_mdo(&plan, profile)?;
+    let content = concat!(
+        "<content><mdObject>Document.Order</mdObject></content>",
+        "<content><mdObject>Catalog.Sample</mdObject><autoRecord>Allow</autoRecord></content>",
+        "<content><mdObject>Catalog.Other</mdObject><autoRecord>Deny</autoRecord></content>",
+    );
+    let source = blank.replace(
+        "</mdclass:ExchangePlan>",
+        &format!("{content}</mdclass:ExchangePlan>"),
+    );
+    let read = |s: &str| decode_edt_mdo(s.as_bytes(), K::ExchangePlan, profile);
+    let decoded = read(&source)?;
+    assert_eq!(decoded.exchange_plan_content[0].auto_record, None);
+    assert_eq!(
+        decoded.exchange_plan_content[1].auto_record.as_deref(),
+        Some("Allow")
+    );
+    let edt = encode_edt_mdo(&decoded, profile)?;
+    assert!(edt.split_whitespace().collect::<String>().contains(content));
+    assert_eq!(read(&edt)?, decoded);
+    let row = |object: &IrObject| {
+        encode_db_object_row(
+            object,
+            db_wire_spec(K::ExchangePlan).unwrap(),
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &references(),
+        )
+    };
+    assert_eq!(row(&plan)?, row(&decoded)?);
+    for invalid in [
+        source.replace("mdObject", "autoRecord"),
+        source.replace("</content>", "<extra/></content>"),
+        source.replace("<mdObject>", "<mdObject flag=\"1\">"),
+        source.replace("mdObject", "mdclass:mdObject"),
+    ] {
+        assert!(read(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn report_writer_revision_is_decoded_before_projecting_to_220() -> Result<()> {
     use ibcmd_format_schema::report::F_AUXILIARY_VARIANT_FORM;
     let mut refs = references();

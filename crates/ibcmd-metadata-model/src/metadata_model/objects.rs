@@ -174,6 +174,36 @@ mod tests {
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#;
 
     #[test]
+    fn report_writer_layout_on_a_legacy_compatibility_configuration() -> anyhow::Result<()> {
+        use super::super::{matches_report_writer_layout, root::ConfigurationShape};
+        use std::{path::Path, sync::Arc};
+        let dir = Path::new("report-writer-layout");
+        let path = dir.join("Reports/CovUseStandardCommands_false.xml");
+        let xml=fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1150/combined-stored-command-panels/native/Reports/CovUseStandardCommands_false.xml"))?;
+        let xml = xml.as_slice();
+        let configuration=format!(r#"{HEAD}<Configuration uuid="11111111-1111-1111-1111-111111111111"><Properties><Name>C</Name><CompatibilityMode>Version8_3_27</CompatibilityMode></Properties></Configuration></MetaDataObject>"#).replace("2.20","2.21");
+        let files = [
+            (
+                dir.join("Configuration.xml"),
+                Arc::new(configuration.into_bytes()),
+            ),
+            (path.clone(), Arc::new(xml.to_vec())),
+        ];
+        let cx =
+            DescriptorContext::with_closed_files(dir, "2.21", &files, ConfigurationShape::V76)?;
+        let compatibility = parse_row(&compile_descriptor("Report", &path, xml, &cx)?)?;
+        assert_eq!(
+            compatibility.at(&[1, 0]).and_then(|n| n.as_atom()),
+            Some("19")
+        );
+        let writer = DescriptorContext::standalone("2.21");
+        let stored = parse_row(&compile_descriptor("Report", &path, xml, &writer)?)?;
+        assert_eq!(stored.at(&[1, 0]).and_then(|n| n.as_atom()), Some("20"));
+        assert!(matches_report_writer_layout(&stored, &path, xml, &cx)?);
+        Ok(())
+    }
+
+    #[test]
     fn patch_catalog_uses_writer_layout_in_older_compatibility() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("ibcmd-patch-catalog-{}", std::process::id()));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);

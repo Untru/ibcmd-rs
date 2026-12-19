@@ -439,3 +439,20 @@ fn edt_child_values_round_trip_with_their_register_bindings() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn information_register_dimension_follows_compatibility() -> Result<()> {
+    use ibcmd_ir::db_object_codec::encode_attribute_item;
+    let profile = ProfileId::V8_3_27;
+    let dimension = descriptor(Kind::InformationRegisterDimension, 3, profile)?;
+    for (compat, tag, arity) in [
+        (DbWriteCompat::Legacy8_3_24, "9", 8),
+        (DbWriteCompat::Modern8_3_27, "10", 9),
+    ] {
+        let item = encode_attribute_item(&dimension, profile, compat, &MapResolver::default())?;
+        let wrapper = item.at(&[0]).unwrap().as_list().unwrap();
+        assert_eq!(wrapper[0].as_atom(), Some(tag));
+        assert_eq!(wrapper.len(), arity);
+    }
+    Ok(())
+}

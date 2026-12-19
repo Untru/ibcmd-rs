@@ -126,6 +126,10 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         ibcmd_format_schema::sequence::KIND => Some(IrCodec::Sequence),
         ibcmd_schema::metadata_kind::FILTER_CRITERION_KIND => Some(IrCodec::FilterCriterion),
         ibcmd_format_schema::settings_storage::KIND => Some(IrCodec::SettingsStorage),
+        // External sources need graph validation and the retained (or freshly
+        // allocated) member/parent IDs before their adapters can call the IR.
+        ibcmd_schema::external_data_source::KIND => None,
+        kind if ibcmd_schema::external_data_source_children::is_child_kind(kind) => None,
         _ => ObjectKind::ALL
             .iter()
             .copied()
@@ -221,7 +225,9 @@ pub(crate) fn compile_row_from_xml(
     let (read_profile, profile) = if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
         (
             profile.max(ProfileId::V8_5_1),
-            if compatibility(context).since_8_5_1() {
+            if writer_layout && kind == ObjectKind::Report {
+                profile
+            } else if compatibility(context).since_8_5_1() {
                 profile.max(ProfileId::V8_5_1)
             } else {
                 ProfileId::V8_3_27
@@ -549,6 +555,18 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             ProfileId::V8_3_27,
             &RawUnresolvedResolver,
         )?,
+        IrCodec::FilterCriterion => ibcmd_ir::brace_codec::decode_filter_criterion_names(
+            normalize_854_headers(row).as_ref(),
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver,
+        )
+        .map_err(map_wire_error)?,
+        IrCodec::SettingsStorage => ibcmd_ir::brace_codec::decode_settings_storage_names(
+            normalize_854_headers(row).as_ref(),
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver,
+        )
+        .map_err(map_wire_error)?,
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()
