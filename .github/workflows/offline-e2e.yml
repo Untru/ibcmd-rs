@@ -142,7 +142,7 @@ jobs:
   offline-matrix:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     name: ${{ github.event_name == 'pull_request' && format('Offline matrix ({0})', matrix.name) || 'Focused cache seed (Windows)' }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -445,7 +445,7 @@ jobs:
     if: github.event_name != 'pull_request'
     name: Full offline matrix (${{ matrix.name }})
     needs: [spec, quality]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && matrix.os == 'windows-latest' && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

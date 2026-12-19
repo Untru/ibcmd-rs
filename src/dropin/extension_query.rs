@@ -18,8 +18,14 @@ use std::{
 };
 
 pub(super) fn run(mut common: Common, name: Option<String>) -> i32 {
+    let command = if name.is_some() {
+        "infobase config extension info"
+    } else {
+        "infobase config extension list"
+    };
     if let Err(error) = read_requested_password(&mut common) {
         eprintln!("[ERROR] {error}");
+        crate::error_report::record_error(Some(command), &error);
         return EXIT_FAILED;
     }
     let result = (|| -> Result<Option<String>> {
@@ -33,21 +39,26 @@ pub(super) fn run(mut common: Common, name: Option<String>) -> i32 {
         Ok(Some(output)) => match std::io::stdout().lock().write_all(output.as_bytes()) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("[ERROR] {error}");
+                let message = error.to_string();
+                eprintln!("[ERROR] {message}");
+                crate::error_report::record_error(Some(command), &message);
                 EXIT_FAILED
             }
         },
         Ok(None) => {
             let name = name.expect("only a named query can be absent");
             let ending = if cfg!(windows) { "\r\n" } else { "\n" };
-            let _ = write!(
-                std::io::stderr().lock(),
-                "[ERROR] Операция не может быть выполнена, так как расширение конфигурации '{name}' не найдено.{ending}"
+            let message = format!(
+                "Операция не может быть выполнена, так как расширение конфигурации '{name}' не найдено."
             );
+            let _ = write!(std::io::stderr().lock(), "[ERROR] {message}{ending}");
+            crate::error_report::record_error(Some(command), &message);
             EXIT_UNSUPPORTED
         }
         Err(error) => {
-            eprintln!("[ERROR] {error:#}");
+            let message = format!("{error:#}");
+            eprintln!("[ERROR] {message}");
+            crate::error_report::record_error(Some(command), &message);
             EXIT_FAILED
         }
     }

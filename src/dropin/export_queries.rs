@@ -102,13 +102,14 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
     })();
     match result {
         Ok(()) => {
-            if let Some(path) = request.export.common.report.as_deref() {
-                if let Err(error) =
+            if let Some(path) = request.export.common.report.as_deref()
+                && let Err(error) =
                     super::write_json(path, &serde_json::json!({"operation":command,"ok":true}))
-                {
-                    eprintln!("[ERROR] {error:#}");
-                    return EXIT_FAILED;
-                }
+            {
+                let message = format!("{error:#}");
+                eprintln!("[ERROR] {message}");
+                crate::error_report::record_error(Some(command), &message);
+                return EXIT_FAILED;
             }
             if logged {
                 let ended = if kind != ExportQueryKind::Objects {
@@ -141,6 +142,7 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
                 format!("{error:#}")
             };
             eprintln!("[ERROR] {message}");
+            crate::error_report::record_error(Some(command), &message);
             if let Some(path) = request.export.common.report.as_deref() {
                 let failure = super::FailureReport {
                     operation: command,

@@ -1570,7 +1570,9 @@ fn export_extension_records_to_source(
     let original_payloads = source_records
         .iter()
         .filter(|(record, _)| {
-            record.logical_name.ends_with(".0") || record.logical_name.ends_with(".1c")
+            ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::is_extension_cached_body_row(
+                &record.logical_name,
+            )
         })
         .map(|(record, payload)| (record.logical_name.clone(), payload.clone()))
         .collect::<BTreeMap<_, _>>();
@@ -2175,10 +2177,21 @@ fn adjust_predefined_files(
     context: &ExtensionContext,
     packed_rows: &BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
-    let Some(uuid) = entry.logical_name.strip_suffix(".1c") else {
+    if entry.outputs.is_empty() {
+        return Ok(());
+    }
+    let Some(uuid) =
+        ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::predefined_row_owner(
+            &entry.logical_name,
+        )
+    else {
         return Ok(());
     };
-    if context.adopted(uuid).is_none() {
+    if context.adopted(uuid).is_none()
+        || !entry.outputs.iter().any(|output| {
+            ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::is_predefined_output_path(output)
+        })
+    {
         return Ok(());
     }
     let packed = packed_rows

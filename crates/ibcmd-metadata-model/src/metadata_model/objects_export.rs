@@ -1188,11 +1188,12 @@ fn decode_child(
             attribute: attribute_wrapper,
             attribute_class,
         } => {
-            let wrapper = if modern { wrapper.modern } else { wrapper.old };
+            let (wrapped, attributes) = section_parts(stored, attribute_class)?;
+            let wrapper = wrapper.resolve(wrapped)?;
             tabular_section(
                 kind,
                 spec,
-                section_parts(stored, attribute_class)?,
+                (wrapped, attributes),
                 wrapper,
                 attribute_wrapper,
                 owner,

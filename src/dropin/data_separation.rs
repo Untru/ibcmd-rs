@@ -6,8 +6,10 @@ use super::{EXIT_FAILED, generation_id, parse::Common, postgres_apply, read_requ
 use crate::{mssql_dump::config_save, sql::SqlExec};
 
 pub(super) fn run(mut common: Common) -> i32 {
+    const COMMAND: &str = "infobase config data-separation list";
     if let Err(error) = read_requested_password(&mut common) {
         eprintln!("[ERROR] {error}");
+        crate::error_report::record_error(Some(COMMAND), &error);
         return EXIT_FAILED;
     }
     let result = (|| -> Result<()> {
@@ -48,7 +50,9 @@ pub(super) fn run(mut common: Common) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("[ERROR] {error:#}");
+            let message = format!("{error:#}");
+            eprintln!("[ERROR] {message}");
+            crate::error_report::record_error(Some(COMMAND), &message);
             EXIT_FAILED
         }
     }

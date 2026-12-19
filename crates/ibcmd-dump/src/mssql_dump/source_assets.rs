@@ -312,8 +312,7 @@ pub(super) fn dynamic_source_asset(
     }
     if let Some(model) = predefined_data_source_model(&owner.kind)
         && predefined_data_suffix(&owner.kind) == Some(suffix)
-        && parse_predefined_data_blob_with_model(bytes, context.type_index, model)
-            .is_some_and(|items| !items.is_empty())
+        && parse_predefined_data_blob_with_model(bytes, context.type_index, model).is_some()
     {
         let route = predefined_data_route(&owner.kind)?;
         return Some(SourceAsset {
@@ -1918,7 +1917,7 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 .ok()
                 .and_then(|bytes| parse_predefined_data_blob_with_model(&bytes, type_index, model));
             match decoded {
-                Some(items) if !items.is_empty() => {
+                Some(_) => {
                     let route = predefined_data_route(kind)?;
                     assets.push((
                         (*body_id).to_string(),
@@ -1930,15 +1929,6 @@ pub(super) fn source_assets_from_metadata_text_inner(
                             },
                         },
                     ));
-                }
-                // Decoded cleanly to zero predefined items. The platform
-                // does not write `Ext/Predefined.xml` for these -- confirmed
-                // against 12 ERP UH catalogs/charts whose predefined-items
-                // row decodes to an empty set and whose native tree has no
-                // `Predefined.xml` at all. Recorded under its own reason,
-                // distinct from a genuine decode failure.
-                Some(_) => {
-                    misses.insert((*body_id).to_string(), "predefined_data_empty".to_string());
                 }
                 None => {
                     misses.insert(
@@ -3198,6 +3188,11 @@ fn write_source_asset_inner(
                             asset.primary_path.display()
                         )
                     })?;
+            // Decoded cleanly to zero predefined items: the platform keeps the
+            // row identity without creating `Ext/Predefined.xml`.
+            if items.is_empty() {
+                return Ok(WrittenSourceAsset::NativeOmission);
+            }
             // A stored string code longer than the catalog's `CodeLength` is
             // written cut to that length: ЛИМС КОРП
             // `Catalogs/лимсВидыТрудовыхОтношений` (CodeLength 5) stores

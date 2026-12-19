@@ -985,6 +985,7 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     }
     match content_kind(relative) {
         ContentKind::Xml => {
+            compare_xml(state, tree)?;
             let normalized = normalize_native_import_tree_xml(relative, tree);
             if state == normalized.as_ref() {
                 return None;
@@ -1009,6 +1010,9 @@ pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[
     }
     match content_kind(relative) {
         ContentKind::Xml => {
+            if ibcmd_xml::equal_ignoring_source_formatting(state, tree) {
+                return true;
+            }
             let normalized = normalize_native_import_tree_xml(relative, tree);
             ibcmd_xml::equal_ignoring_source_formatting(state, normalized.as_ref())
         }

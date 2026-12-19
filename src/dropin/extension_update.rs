@@ -85,7 +85,9 @@ pub(super) fn run(mut request: ExtensionUpdateRequest) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("[ERROR] {error:#}");
+            let message = format!("{error:#}");
+            eprintln!("[ERROR] {message}");
+            crate::error_report::record_error(Some("infobase config extension update"), &message);
             EXIT_FAILED
         }
     }

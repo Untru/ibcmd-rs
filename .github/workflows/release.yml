@@ -120,7 +120,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     needs: gate
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && matrix.os == 'windows-latest' && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

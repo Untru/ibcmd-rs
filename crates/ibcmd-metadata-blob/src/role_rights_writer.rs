@@ -180,9 +180,19 @@ pub fn write_role_rights(
     write_role_rights_document(&document, source)
 }
 
-/// Compares an authored role to its native readback. An adopted object is
-/// stored with reference marker 3, for which the native XML renderer omits
-/// unconditioned false values. The writer still stores those values.
+/// Compares an authored role to its native readback. Projects the authored
+/// rights through the same default-omission rules that the native XML renderer
+/// (`role_rights_for_xml`) applies when reading a stored row back:
+///
+/// * Adopted objects (reference marker `3`) render in value-only mode (omitting
+///   unconditioned `false` values, and on `Configuration.*` omitting
+///   `ExclusiveModeTerminationAtSessionStart` when it equals `setForNewObjects`).
+/// * Own `Configuration.*` and top-level `Kind.Name` objects omit unconditioned
+///   rights equal to `setForNewObjects`.
+/// * Own non-action nested objects omit unconditioned `View`/`Edit` rights
+///   equal to `setForAttributesByDefault`, except own fields of an adopted
+///   owner when `setForAttributesByDefault` is `true`.
+/// * Objects whose rendered right list becomes empty are omitted.
 pub fn source_input_matches(
     expected: &[u8],
     actual: &[u8],
@@ -206,24 +216,102 @@ pub fn source_input_matches(
     if expected == actual {
         return Ok(true);
     }
+    let set_for_new_objects = expected.set_for_new_objects;
+    let set_for_attributes_by_default = expected.set_for_attributes_by_default;
     let mut projected = Vec::with_capacity(expected.objects.len());
     for mut object in std::mem::take(&mut expected.objects) {
-        if !object.rights.is_empty()
-            && source
-                .is_adopted_object(&object.name)
-                .map_err(|detail| RoleRightsRefusal::new("unresolved adoption", detail))?
-        {
-            object
-                .rights
-                .retain(|right| right.value || !right.restrictions.is_empty());
-            if object.rights.is_empty() {
-                continue;
-            }
+        if object.rights.is_empty() {
+            continue;
+        }
+        let adopted = source
+            .is_adopted_object(&object.name)
+            .map_err(|detail| RoleRightsRefusal::new("unresolved adoption", detail))?;
+        project_object_rights_for_xml(
+            &mut object,
+            adopted,
+            set_for_new_objects,
+            set_for_attributes_by_default,
+            source,
+        );
+        if object.rights.is_empty() {
+            continue;
         }
         projected.push(object);
     }
     expected.objects = projected;
     Ok(expected == actual)
+}
+
+fn project_object_rights_for_xml(
+    object: &mut RightsObject,
+    adopted: bool,
+    set_for_new_objects: bool,
+    set_for_attributes_by_default: bool,
+    source: &dyn RoleRightsSource,
+) {
+    if adopted {
+        if is_configuration_root(&object.name) {
+            object.rights.retain(|right| {
+                !(right.name
+                    == ibcmd_schema::configuration_rights::EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START
+                    && right.restrictions.is_empty()
+                    && right.value == set_for_new_objects)
+            });
+        }
+        object
+            .rights
+            .retain(|right| right.value || !right.restrictions.is_empty());
+        return;
+    }
+    if is_configuration_root(&object.name) || is_top_level_object(&object.name) {
+        object
+            .rights
+            .retain(|right| !right.restrictions.is_empty() || right.value != set_for_new_objects);
+        return;
+    }
+    if is_own_field_of_adopted_owner(&object.name, set_for_attributes_by_default, source) {
+        return;
+    }
+    let action_like_category = object
+        .name
+        .split('.')
+        .nth(2)
+        .is_some_and(ibcmd_schema::role_rights::is_action_like_nested_rights_category);
+    if !action_like_category {
+        object.rights.retain(|right| {
+            !ibcmd_schema::role_rights::is_attribute_default_right(&right.name)
+                || !right.restrictions.is_empty()
+                || right.value != set_for_attributes_by_default
+        });
+    }
+}
+
+fn is_top_level_object(name: &str) -> bool {
+    name.matches('.').count() == 1
+}
+
+fn is_own_field_of_adopted_owner(
+    name: &str,
+    set_for_attributes_by_default: bool,
+    source: &dyn RoleRightsSource,
+) -> bool {
+    if !set_for_attributes_by_default {
+        return false;
+    }
+    let parts = name.split('.').collect::<Vec<_>>();
+    if parts.len() < 4
+        || !parts.len().is_multiple_of(2)
+        || ibcmd_schema::role_rights::is_standard_member_kind(parts[2])
+    {
+        return false;
+    }
+    let category = parts[parts.len() - 2];
+    if !FIELD_CATEGORIES.contains(&category) {
+        return false;
+    }
+    name.rsplit_once('.')
+        .and_then(|(qualified_kind, _)| qualified_kind.rsplit_once('.'))
+        .is_some_and(|(owner, _)| source.is_adopted_object(owner).unwrap_or(false))
 }
 
 /// Collapses the object entries a stored rights row cannot carry and the
