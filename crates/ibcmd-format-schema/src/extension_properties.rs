@@ -42,12 +42,68 @@ pub fn is_type_property(guid: &str) -> bool {
 
 /// Whether a property or block may appear in an adopted header with state 0
 /// (`STATE_NOT_CONTROLLED`) without overriding the base object or contributing
-/// an `xr:PropertyState`.
+/// an `xr:PropertyState` or `<ExtendedConfigurationObject>`.
 pub fn allows_uncontrolled(meaning: Meaning) -> bool {
     matches!(
         meaning,
-        Meaning::Property(_) | Meaning::PropertyWithState(_) | Meaning::Block("Template")
+        Meaning::Property(_)
+            | Meaning::PropertyWithState(_)
+            | Meaning::Multi(_)
+            | Meaning::ExtendedObject
+            | Meaning::Block("Template")
     )
+}
+
+struct UncontrolledPropertyRule {
+    elements: &'static [&'static str],
+    guid: &'static str,
+}
+
+const fn uncontrolled_rule(
+    elements: &'static [&'static str],
+    guid: &'static str,
+) -> UncontrolledPropertyRule {
+    UncontrolledPropertyRule { elements, guid }
+}
+
+/// Known `(element, guid)` pairs verified in Designer 8.3.27.2342 for
+/// uncontrolled state `0` (`STATE_NOT_CONTROLLED`), where Designer emits the
+/// same object XML as when the property entry is absent. Controlled states
+/// (`2`/`3`) remain fail-closed until verified against Designer XML output.
+const UNCONTROLLED_ONLY_RULES: &[UncontrolledPropertyRule] = &[
+    // CommonPicture.AvailabilityForChoice
+    uncontrolled_rule(&["CommonPicture"], "475defa1-3251-4561-b313-24639a93ed63"),
+    // Document / AccumulationRegister AuxiliaryListForm
+    uncontrolled_rule(
+        &["Document", "AccumulationRegister"],
+        "367b60f5-2ad5-4399-a6b0-3dd8e4ac3650",
+    ),
+    // CommonTemplate.TemplateType (always printed regardless of state 0)
+    uncontrolled_rule(&["CommonTemplate"], "84bb2ea5-9bcf-47e8-9d48-1b72249944a9"),
+    // Report.AuxiliarySettingsForm
+    uncontrolled_rule(&["Report"], "4f4cf10a-99fa-4139-9a31-731e409d3a9e"),
+    // Subsystem.Picture
+    uncontrolled_rule(&["Subsystem"], "58e51e5d-aee0-41ea-89c0-b0962a74d237"),
+    // BusinessProcess.DefaultObjectForm
+    uncontrolled_rule(&["BusinessProcess"], "b69601f3-4cf6-11d4-9415-008048da11f9"),
+    // Enum.DefaultListForm
+    uncontrolled_rule(&["Enum"], "b69601f5-4cf6-11d4-9415-008048da11f9"),
+    // InformationRegister.AuxiliaryRecordForm
+    uncontrolled_rule(
+        &["InformationRegister"],
+        "5b0405ec-b187-4828-a005-f15921422b2b",
+    ),
+];
+
+/// Whether `(element, guid)` may appear in an adopted header with state 0
+/// (`STATE_NOT_CONTROLLED`).
+pub fn allows_uncontrolled_property(element: &str, guid: &str) -> bool {
+    if let Some(found) = meaning(element, guid) {
+        return allows_uncontrolled(found);
+    }
+    UNCONTROLLED_ONLY_RULES
+        .iter()
+        .any(|entry| entry.guid == guid && entry.elements.contains(&element))
 }
 
 /// Whether an adopted default-form property written empty (`<Prop/>`) omits
@@ -626,6 +682,16 @@ pub fn always_printed_properties(element: &str) -> &'static [&'static str] {
     }
 }
 
+/// `xr:PropertyState` entries the platform prints for every adopted object of a
+/// kind even when the corresponding block GUID is absent from its adoption
+/// header.
+pub fn always_printed_states(element: &str) -> &'static [(&'static str, &'static str)] {
+    match element {
+        "Subsystem" => &[("CommandInterface", "Extended")],
+        _ => &[],
+    }
+}
+
 /// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
 pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     if name == "ExtendedConfigurationObject" {
@@ -703,5 +769,54 @@ mod tests {
         );
         assert_eq!(always_printed_properties("Document"), &["RegisterRecords"]);
         assert_eq!(always_printed_properties("Subsystem"), &["Content"]);
+        assert_eq!(
+            always_printed_states("Subsystem"),
+            &[("CommandInterface", "Extended")]
+        );
+        assert!(always_printed_states("Catalog").is_empty());
+    }
+
+    #[test]
+    fn uncontrolled_rules_are_disjoint_and_fail_closed_for_unknown_pairs() {
+        for entry in UNCONTROLLED_ONLY_RULES {
+            for &element in entry.elements {
+                assert_eq!(
+                    meaning(element, entry.guid),
+                    None,
+                    "UNCONTROLLED_ONLY_RULES entry overlaps ELEMENT_RULES: {element} {}",
+                    entry.guid
+                );
+                assert!(
+                    allows_uncontrolled_property(element, entry.guid),
+                    "{element} {}",
+                    entry.guid
+                );
+                assert!(
+                    !allows_uncontrolled_property("Language", entry.guid),
+                    "wrong element accepted for {}",
+                    entry.guid
+                );
+            }
+        }
+        assert!(allows_uncontrolled(Meaning::Multi("Type")));
+        assert!(allows_uncontrolled(Meaning::Multi("CommandParameterType")));
+        assert!(allows_uncontrolled(Meaning::ExtendedObject));
+        assert!(allows_uncontrolled(Meaning::Block("Template")));
+        assert!(!allows_uncontrolled(Meaning::Block("Module")));
+        assert!(!allows_uncontrolled(Meaning::Hidden("X")));
+        assert!(!allows_uncontrolled(Meaning::Group("X")));
+        assert!(allows_uncontrolled_property(
+            "Catalog",
+            EXTENDED_OBJECT_PROPERTY
+        ));
+        assert!(allows_uncontrolled_property("DefinedType", TYPE_PROPERTY));
+        assert!(!allows_uncontrolled_property(
+            "CommonModule",
+            "d5963243-262e-4398-b4d7-fb16d06484f6"
+        ));
+        assert!(!allows_uncontrolled_property(
+            "Catalog",
+            "00000000-1111-2222-3333-444444444444"
+        ));
     }
 }
