@@ -316,6 +316,9 @@ fn decode_command_group(node: &Brace, resolver: &dyn RefResolver, label: &str) -
     if !is_uuid(&uuid) {
         bail!("{label}: bad command group uuid {uuid:?}");
     }
+    if uuid == NIL_UUID {
+        return Ok(IrValue::Ref(String::new()));
+    }
     let reference = ibcmd_format_schema::form_commands::COMMON_COMMAND_GROUPS
         .iter()
         .find_map(|(candidate, name)| (*candidate == uuid).then_some(*name))

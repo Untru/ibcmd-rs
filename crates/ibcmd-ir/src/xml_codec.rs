@@ -73,7 +73,8 @@ pub struct XmlNode {
     pub attrs: Vec<(String, String)>,
     pub text: String,
     pub children: Vec<XmlNode>,
-    /// `xmlns[:prefix]` declarations on this element, in document order.
+    /// Local `xmlns[:prefix]` declarations, followed by any nonstandard
+    /// inherited binding needed to interpret the type attribute.
     pub namespaces: Vec<(String, String)>,
     /// Resolved namespace URI of a QName-valued `<Type>`/`<TypeSet>` text.
     pub type_name_namespace: Option<String>,
@@ -109,7 +110,23 @@ impl XmlNode {
     }
 }
 
-fn resolve_type_name_namespace(node: &mut XmlNode, ancestors: &[XmlNode]) {
+fn resolve_type_namespaces(node: &mut XmlNode, ancestors: &[XmlNode]) {
+    // A typed value can be nested several levels below its XSI declaration.
+    // Retain just the binding needed by the attribute when decoding the node
+    // on its own. Local declarations take precedence over inherited ones.
+    for (key, _) in &node.attrs {
+        if let Some(prefix) = key.strip_suffix(":type")
+            && !node.namespaces.iter().any(|(name, _)| name == prefix)
+            && let Some(binding) = ancestors
+                .iter()
+                .rev()
+                .flat_map(|parent| &parent.namespaces)
+                .find(|(name, _)| name == prefix)
+            && Some(binding.1.as_str()) != standard_namespace(prefix)
+        {
+            node.namespaces.push(binding.clone());
+        }
+    }
     if !ibcmd_schema::metadata_storage_facts::type_description_name_member(&node.local) {
         return;
     }
@@ -175,7 +192,7 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
             }
             Event::Empty(e) => {
                 let mut node = make_node(&e, &reader)?;
-                resolve_type_name_namespace(&mut node, &stack);
+                resolve_type_namespaces(&mut node, &stack);
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
                 } else {
@@ -216,7 +233,7 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
             }
             Event::End(_) => {
                 let mut finished = stack.pop().ok_or_else(|| anyhow!("unbalanced XML end"))?;
-                resolve_type_name_namespace(&mut finished, &stack);
+                resolve_type_namespaces(&mut finished, &stack);
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(finished);
                 } else {
@@ -463,7 +480,7 @@ fn decode_xml_object_node(
             child,
             spec.value_kind,
             declared_style_type,
-            kind == ObjectKind::Interface,
+            kind,
             resolver,
             &prop_namespaces,
         )?;
@@ -848,12 +865,35 @@ fn decode_xml_field(
     node: &XmlNode,
     kind: ValueKind,
     declared_style_type: Option<&str>,
-    preserve_raw_crlf: bool,
+    owner_kind: ObjectKind,
     resolver: &dyn RefResolver,
     ancestor_namespaces: &[&[(String, String)]],
 ) -> Result<IrValue> {
     match kind {
-        ValueKind::Localized => Ok(IrValue::Localized(decode_localized_xml(node)?)),
+        ValueKind::Localized => {
+            let mut pairs = decode_localized_xml(node)?;
+            // DB descriptors distinguish literal CRLF from LF. Common
+            // metadata serializers expand each logical LF to CRLF on write.
+            if !matches!(
+                owner_kind,
+                ObjectKind::Catalog
+                    | ObjectKind::Document
+                    | ObjectKind::CatalogAttribute
+                    | ObjectKind::DocumentAttribute
+                    | ObjectKind::CatalogCommand
+                    | ObjectKind::DocumentCommand
+                    | ObjectKind::CatalogTabularSection
+                    | ObjectKind::DocumentTabularSection
+                    | ObjectKind::TabularSectionAttribute
+            ) {
+                for (_, text) in &mut pairs {
+                    if text.contains('\r') {
+                        *text = normalize_lf(text);
+                    }
+                }
+            }
+            Ok(IrValue::Localized(pairs))
+        }
         ValueKind::DesignTimeRefList { expected_kind } => {
             if !node.text.trim().is_empty() {
                 bail!("<{}> holds unexpected direct text", node.local);
@@ -941,11 +981,13 @@ fn decode_xml_field(
         ValueKind::TypeDescription => Ok(IrValue::TypePattern(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
-        ValueKind::Str | ValueKind::WrappedStr { .. } => Ok(IrValue::Str(if preserve_raw_crlf {
-            node.text.clone()
-        } else {
-            normalize_lf(&node.text)
-        })),
+        ValueKind::Str | ValueKind::WrappedStr { .. } => {
+            Ok(IrValue::Str(if owner_kind == ObjectKind::Interface {
+                node.text.clone()
+            } else {
+                normalize_lf(&node.text)
+            }))
+        }
         other => IrValue::parse_text(other, Some(&node.text)),
     }
 }
@@ -1322,7 +1364,7 @@ pub fn decode_form_element_properties_xml(
             child,
             spec.value_kind,
             None,
-            kind == ObjectKind::Interface,
+            kind,
             &MapResolver::default(),
             &[&doc.namespaces],
         )?;

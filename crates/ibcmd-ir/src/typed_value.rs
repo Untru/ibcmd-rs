@@ -2019,19 +2019,27 @@ fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(Stri
 }
 
 pub fn decode_typed_value_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
-    let xsi_type = node
-        .attrs
-        .iter()
-        .find(|(k, _)| k == "xsi:type" || k == "type")
-        .map(|(_, v)| v.as_str());
+    let mut xsi_type = node.attr("type");
+    for (key, value) in &node.attrs {
+        if let Some(prefix) = key.strip_suffix(":type") {
+            if node.namespace_uri(prefix, &[]) != crate::xml_codec::standard_namespace("xsi") {
+                bail!("EDT typed value: invalid namespace for {key}");
+            }
+            if xsi_type.replace(value.as_str()).is_some() {
+                bail!("EDT typed value: duplicate xsi:type");
+            }
+        }
+    }
     match xsi_type {
         None | Some("core:UndefinedValue") => Ok(TypedValueIr::Undefined),
         Some("core:StringValue") => Ok(TypedValueIr::String(
             node.child_text("value").unwrap_or_default().to_owned(),
         )),
-        Some("core:BooleanValue") => Ok(TypedValueIr::Bool(
-            node.child_text("value").map(str::trim) == Some("true"),
-        )),
+        Some("core:BooleanValue") => match node.child_text("value").map(str::trim) {
+            None | Some("false") => Ok(TypedValueIr::Bool(false)),
+            Some("true") => Ok(TypedValueIr::Bool(true)),
+            Some(other) => bail!("invalid EDT core:BooleanValue `{other}`"),
+        },
         Some("core:NumberValue") => Ok(TypedValueIr::Decimal(
             node.child_text("value")
                 .map(str::trim)

@@ -195,20 +195,7 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
         });
     }
 
-    let declared_collections = usize::try_from(as_i64(item(root, 2, kind_name)?, kind_name)?)
-        .map_err(|_| anyhow!("{kind_name}: negative collection count"))?;
-    if declared_collections.checked_add(3) != Some(root.len()) {
-        bail!(
-            "{kind_name}: declared {declared_collections} collections, got {}",
-            root.len().saturating_sub(3)
-        );
-    }
-    let mut stored_collections: HashMap<&str, &[Brace]> =
-        HashMap::with_capacity(declared_collections);
-    for coll in &root[3..] {
-        let (class_uuid, members) = collection_members(coll)?;
-        stored_collections.insert(class_uuid, members);
-    }
+    let stored_collections = read_collections(root, kind_name)?;
 
     for coll_spec in spec.collections {
         let Some(&members) = stored_collections.get(coll_spec.class_uuid) else {
@@ -418,20 +405,7 @@ pub fn decode_db_object_row(
     }
 
     // Decode collections `{<class_uuid>, <count>, <items>...}`.
-    let declared_collections = usize::try_from(as_i64(item(root, 2, kind_name)?, kind_name)?)
-        .map_err(|_| anyhow!("{kind_name}: negative collection count"))?;
-    if declared_collections.checked_add(3) != Some(root.len()) {
-        bail!(
-            "{kind_name}: declared {declared_collections} collections, got {}",
-            root.len().saturating_sub(3)
-        );
-    }
-    let mut stored_collections: HashMap<&str, &[Brace]> =
-        HashMap::with_capacity(declared_collections);
-    for coll in &root[3..] {
-        let (class_uuid, members) = collection_members(coll)?;
-        stored_collections.insert(class_uuid, members);
-    }
+    let stored_collections = read_collections(root, kind_name)?;
 
     for &xml_tag in spec.child_xml_order {
         for coll_spec in spec.collections {
@@ -1464,6 +1438,8 @@ pub fn encode_tabular_section_item(
         Ok(Brace::num(i64::from(validated.digits())))
     };
 
+    // Validate supplied precision even if the legacy wrapper has no slot.
+    let line_length = line_length()?;
     let modern = compat.is_modern();
     let wrapped = match object.kind {
         ObjectKind::CatalogTabularSection => {
@@ -1473,14 +1449,14 @@ pub fn encode_tabular_section_item(
                 None => bail!("CatalogTabularSection missing <Use>"),
             };
             if modern {
-                brace_list![Brace::num(2), record, use_val, line_length()?]
+                brace_list![Brace::num(2), record, use_val, line_length]
             } else {
                 brace_list![Brace::num(1), record, use_val]
             }
         }
         ObjectKind::DocumentTabularSection => {
             if modern {
-                brace_list![Brace::num(2), record, line_length()?]
+                brace_list![Brace::num(2), record, line_length]
             } else {
                 brace_list![Brace::num(1), record]
             }
@@ -1893,6 +1869,30 @@ fn find_generated_type<'a>(object: &'a IrObject, category: &str) -> Result<&'a G
                 object.name()
             )
         })
+}
+
+fn read_collections<'a>(
+    root: &'a [Brace],
+    kind_name: &str,
+) -> Result<HashMap<&'a str, &'a [Brace]>> {
+    let declared_collections = usize::try_from(as_i64(item(root, 2, kind_name)?, kind_name)?)
+        .map_err(|_| anyhow!("{kind_name}: negative collection count"))?;
+    if declared_collections.checked_add(3) != Some(root.len()) {
+        bail!(
+            "{kind_name}: declared {declared_collections} collections, got {}",
+            root.len().saturating_sub(3)
+        );
+    }
+    let mut stored_collections: HashMap<&str, &[Brace]> =
+        HashMap::with_capacity(declared_collections);
+    for coll in &root[3..] {
+        let (class_uuid, members) = collection_members(coll)?;
+        if stored_collections.insert(class_uuid, members).is_some() {
+            bail!("{kind_name}: duplicate collection {class_uuid}");
+        }
+    }
+
+    Ok(stored_collections)
 }
 
 fn collection_members(collection: &Brace) -> Result<(&str, &[Brace])> {

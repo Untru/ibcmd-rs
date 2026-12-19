@@ -25,7 +25,13 @@ pub(super) fn write_link(out: &mut String, indent: &str, link: Option<&LinkByTyp
         if link.link_item != "0" {
             leaf(out, &inner, "linkItem", &link.link_item, eol);
         }
-        leaf(out, &inner, "field", &link.data_path, eol);
+        // An explicit empty field encodes the zero path. An absent field
+        // would erase the link, including any non-default linkItem.
+        if link.data_path.is_empty() {
+            out.push_str(&format!("{inner}<field/>{eol}"));
+        } else {
+            leaf(out, &inner, "field", &link.data_path, eol);
+        }
         out.push_str(&format!("{indent}</linkByType>{eol}"));
     }
 }
