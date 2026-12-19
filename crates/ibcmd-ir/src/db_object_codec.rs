@@ -1746,6 +1746,7 @@ pub fn decode_tabular_section_item(
             has_line_length_slot = true;
             let raw = as_i64(&wrapped[index], "LineNumberLength")?;
             if raw == 0 && inherits_tabular_line_length(&header, resolver) {
+                object.inherited_line_length_zero = true;
                 continue;
             }
             let digits =
@@ -1825,7 +1826,8 @@ pub fn encode_tabular_section_item(
 
     let line_length = || -> Result<Brace> {
         let Some(value) = object.get(F_LINE_NUMBER_LENGTH) else {
-            if inherits_tabular_line_length(&header, resolver) {
+            if object.inherited_line_length_zero && inherits_tabular_line_length(&header, resolver)
+            {
                 return Ok(Brace::num(0));
             }
             // Native 8.3.27/8.5.1 stores 9 when `<LineNumberLength>` is omitted.

@@ -1416,6 +1416,16 @@ fn adopted_db_edt_keeps_inherited_line_length_distinct_from_explicit_five() {
             let from_xml =
                 decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &resolver)
                     .unwrap();
+            let stored = ibcmd_ir::db_object_codec::encode_tabular_section_item(
+                &from_xml.children[index],
+                kind.xml_name(),
+                profile,
+                DbWriteCompat::Modern8_3_27,
+                &resolver,
+            )
+            .unwrap();
+            let wrapper = stored.at(&[0]).unwrap().as_list().unwrap();
+            assert_eq!(wrapper.last(), Some(&Brace::num(length.unwrap_or(9))));
             let edt = encode_edt_mdo_with_resolver(&from_xml, profile, &resolver).unwrap();
             assert!(edt.contains("mdclassExtension:MdObjectExtension"));
             let actual =

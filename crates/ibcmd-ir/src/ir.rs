@@ -533,6 +533,9 @@ pub struct IrObject {
     pub generated_types: Vec<GeneratedTypeIr>,
     /// Exchange-plan node identity (Designer InternalInfo, EDT root attribute).
     pub this_node: Option<String>,
+    /// A raw adopted section used 0 for an inherited line length. Sparse
+    /// XML/EDT lacks this storage detail and writes the platform default 9.
+    pub inherited_line_length_zero: bool,
     /// Inline nested child objects stored inside the parent row
     /// (e.g. `Attribute`, `TabularSection`, `Command`, `Operation` -> `Parameter`,
     /// `URLTemplate` -> `Method`, `IntegrationServiceChannel`).
@@ -630,6 +633,7 @@ impl IrObject {
             this_node: None,
             children: Vec::new(),
             owned_refs: Vec::new(),
+            inherited_line_length_zero: false,
             child_names: Vec::new(),
             child_uuids: Vec::new(),
         }
