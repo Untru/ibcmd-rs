@@ -596,20 +596,6 @@ fn collect_headers(
                 for s in info.children_named("PropertyState") {
                     let name = s.child_text("Property").context("property state name")?;
                     let state = s.child_text("State").context("property state value")?;
-                    if e.name == "Configuration"
-                        && ["HomePageWorkArea", "Logo", "Splash"].contains(&name)
-                    {
-                        // These three ids are evidenced as one inseparable
-                        // changed-asset group by the extension exporter.
-                        for id in [
-                            "d98a8e01-7219-41ce-9f23-dada0860b9bf",
-                            "740eb5f6-e214-4e30-aefa-f15bab91c688",
-                            "3035a9db-d6b2-450e-8b22-4430577f8dab",
-                        ] {
-                            states.insert(id.into(), 3);
-                        }
-                        continue;
-                    }
                     let id = state_guid(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,

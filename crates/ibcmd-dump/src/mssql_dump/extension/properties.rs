@@ -4,7 +4,7 @@
 #[doc(hidden)]
 pub use ibcmd_format_schema::extension_properties::guid_for;
 pub(crate) use ibcmd_format_schema::extension_properties::{
-    Meaning, allows_uncontrolled, is_type_property, meaning,
+    Meaning, allows_uncontrolled, is_type_property, meaning, suppresses_empty_extended_state,
 };
 
 #[cfg(test)]
@@ -92,17 +92,18 @@ mod tests {
     }
 
     #[test]
-    fn the_8_5_root_asset_ids_form_one_group() {
-        for guid in [
-            "d98a8e01-7219-41ce-9f23-dada0860b9bf",
-            "740eb5f6-e214-4e30-aefa-f15bab91c688",
-            "3035a9db-d6b2-450e-8b22-4430577f8dab",
+    fn root_ext_asset_ids_are_independent_root_blocks() {
+        for (guid, name) in [
+            ("740eb5f6-e214-4e30-aefa-f15bab91c688", "HomePageWorkArea"),
+            ("3035a9db-d6b2-450e-8b22-4430577f8dab", "Logo"),
+            ("d98a8e01-7219-41ce-9f23-dada0860b9bf", "Splash"),
         ] {
             assert_eq!(
                 meaning("Configuration", guid),
-                Some(Meaning::Group("RootExtAssets")),
+                Some(Meaning::Block(name)),
                 "{guid}"
             );
+            assert_eq!(guid_for("Configuration", name), Some(guid), "{name}");
             assert_eq!(meaning("Catalog", guid), None, "{guid} outside the root");
         }
     }

@@ -104,14 +104,19 @@ impl TsWrapper {
 impl Versioned<TsWrapper> {
     /// Select one declared envelope by version and roles; an invalid modern
     /// precision never retries an older parser or acquires its default.
-    pub fn line_number_length(self, fields: &[Brace]) -> Result<LineNumberLength> {
-        let selected = match (self.old.matches(fields), self.modern.matches(fields)) {
-            (true, false) => self.old,
-            (false, true) => self.modern,
-            (true, true) if self.old == self.modern => self.old,
+    pub fn resolve(self, fields: &[Brace]) -> Result<TsWrapper> {
+        match (self.old.matches(fields), self.modern.matches(fields)) {
+            (true, false) => Ok(self.old),
+            (false, true) => Ok(self.modern),
+            (true, true) if self.old == self.modern => Ok(self.old),
             _ => anyhow::bail!("unknown or ambiguous tabular section envelope"),
-        };
-        selected.line_number_length(fields)
+        }
+    }
+
+    /// Select one declared envelope by version and roles; an invalid modern
+    /// precision never retries an older parser or acquires its default.
+    pub fn line_number_length(self, fields: &[Brace]) -> Result<LineNumberLength> {
+        self.resolve(fields)?.line_number_length(fields)
     }
 }
 
