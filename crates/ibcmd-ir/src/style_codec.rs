@@ -19,9 +19,7 @@ use ibcmd_restructure::brace::Brace;
 use ibcmd_restructure::brace_list;
 
 use crate::ir::{BorderIr, ColorIr, FontIr, FontKindIr, RefResolver, StyleValueIr};
-use crate::xml_codec::{XmlNode, escape_xml};
-
-const V8UI_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/ui";
+use crate::xml_codec::{XmlNode, escape_xml, standard_namespace};
 
 fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
     node.as_list()
@@ -661,7 +659,11 @@ pub fn encode_font_brace(
 // Font: Designer XML & EDT <-> FontIr
 // ---------------------------------------------------------------------------
 
-fn decode_font_designer(node: &XmlNode, label: &str) -> Result<FontIr> {
+fn decode_font_designer(
+    node: &XmlNode,
+    ancestor_namespaces: &[&[(String, String)]],
+    label: &str,
+) -> Result<FontIr> {
     let mut kind: Option<FontKindIr> = None;
     let mut reference = None;
     let mut face_name = None;
@@ -674,7 +676,7 @@ fn decode_font_designer(node: &XmlNode, label: &str) -> Result<FontIr> {
 
     for (key, value) in &node.attrs {
         match key.as_str() {
-            "xsi:type" | "type" => {}
+            key if is_designer_type_attr(key, node, ancestor_namespaces) => {}
             "kind" => {
                 kind = Some(match value.as_str() {
                     "Absolute" => FontKindIr::Absolute,
@@ -1171,20 +1173,25 @@ pub fn encode_style_value_brace(
     }
 }
 
+fn is_designer_type_attr(
+    key: &str,
+    node: &XmlNode,
+    ancestor_namespaces: &[&[(String, String)]],
+) -> bool {
+    // The compact metadata DOM passes local attribute names without prefixes.
+    key == "type"
+        || key.strip_suffix(":type").is_some_and(|prefix| {
+            node.namespace_uri(prefix, ancestor_namespaces) == standard_namespace("xsi")
+        })
+}
+
 fn resolve_v8ui_xsi_type<'a>(
     xsi: &'a str,
     ancestor_namespaces: &[&[(String, String)]],
     node: &XmlNode,
 ) -> Option<&'a str> {
     let (prefix, local) = xsi.trim().split_once(':').unwrap_or(("", xsi.trim()));
-    let uri = node
-        .namespaces
-        .iter()
-        .chain(ancestor_namespaces.iter().rev().flat_map(|ns| ns.iter()))
-        .find(|(p, _)| p == prefix)
-        .map(|(_, uri)| uri.as_str())
-        .or_else(|| (prefix == "v8ui").then_some(V8UI_NAMESPACE));
-    (uri == Some(V8UI_NAMESPACE)).then_some(local)
+    (node.namespace_uri(prefix, ancestor_namespaces) == standard_namespace("v8ui")).then_some(local)
 }
 
 /// Decodes Designer XML `<Value xsi:type="v8ui:Color|Font|Border">` into [`StyleValueIr`].
@@ -1198,7 +1205,11 @@ pub fn decode_style_value_designer(
     declared_type: Option<&str>,
     label: &str,
 ) -> Result<StyleValueIr> {
-    let value_kind = if let Some(xsi) = xsi_type_attr(node) {
+    let value_kind = if let Some((_, xsi)) = node
+        .attrs
+        .iter()
+        .find(|(key, _)| is_designer_type_attr(key, node, ancestor_namespaces))
+    {
         resolve_v8ui_xsi_type(xsi, ancestor_namespaces, node)
             .ok_or_else(|| anyhow!("{label}: unsupported StyleItem value type `{xsi}`"))?
     } else {
@@ -1208,7 +1219,11 @@ pub fn decode_style_value_designer(
         "Color" => Ok(StyleValueIr::Color(decode_color_designer(
             &node.text, label,
         )?)),
-        "Font" => Ok(StyleValueIr::Font(decode_font_designer(node, label)?)),
+        "Font" => Ok(StyleValueIr::Font(decode_font_designer(
+            node,
+            ancestor_namespaces,
+            label,
+        )?)),
         "Border" => Ok(StyleValueIr::Border(decode_border_designer(node, label)?)),
         other => bail!("{label}: unsupported StyleItem value type `{other}`"),
     }

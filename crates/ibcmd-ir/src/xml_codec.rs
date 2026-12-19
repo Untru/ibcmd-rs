@@ -87,6 +87,19 @@ impl XmlNode {
             .map(|(_, v)| v.as_str())
     }
 
+    pub(crate) fn namespace_uri<'a>(
+        &'a self,
+        prefix: &str,
+        ancestors: &[&'a [(String, String)]],
+    ) -> Option<&'a str> {
+        self.namespaces
+            .iter()
+            .chain(ancestors.iter().rev().flat_map(|ns| ns.iter()))
+            .find(|(declared, _)| declared == prefix)
+            .map(|(_, uri)| uri.as_str())
+            .or_else(|| standard_namespace(prefix))
+    }
+
     pub fn child(&self, local: &str) -> Option<&XmlNode> {
         self.children.iter().find(|c| c.local == local)
     }
@@ -776,17 +789,7 @@ fn decode_xml_xdto_qname(
     }
     let (prefix, name) = value.split_once(':').unwrap_or(("", value));
     let namespace = node
-        .namespaces
-        .iter()
-        .chain(
-            ancestor_namespaces
-                .iter()
-                .rev()
-                .flat_map(|list| list.iter()),
-        )
-        .find(|(declared, _)| declared == prefix)
-        .map(|(_, uri)| uri.as_str())
-        .or_else(|| standard_namespace(prefix))
+        .namespace_uri(prefix, ancestor_namespaces)
         .ok_or_else(|| anyhow!("undeclared XML prefix in {value:?}"))?;
     Ok(IrValue::XdtoQName {
         namespace: namespace.to_owned(),
@@ -1256,8 +1259,12 @@ fn encode_xml_object_node(
         }
     }
 
+    let adopted_db = object.checked_db_extension(schema)?.is_some();
     out.push_str(&format!("{inner_indent}<Properties>\r\n"));
     for spec in schema.xml_fields_iter() {
+        if adopted_db && object.inherited_db_field(spec) {
+            continue;
+        }
         let Some(value) = object.get(spec.id) else {
             if spec.xml.empty_style == XmlEmptyStyle::SelfClosing {
                 if let Some(default_xml) = spec.xml.default_xml {
