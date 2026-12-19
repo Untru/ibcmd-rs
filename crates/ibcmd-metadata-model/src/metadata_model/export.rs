@@ -531,6 +531,13 @@ impl ModelNames for ibcmd_ir::ir::IrObject {
             type_definition = Some(pattern.clone());
         }
 
+        if self.kind == ibcmd_format_schema::ObjectKind::ChartOfCharacteristicTypes {
+            type_definition = self
+                .get(ibcmd_format_schema::chart_of_characteristic_types::F_TYPE)
+                .and_then(ibcmd_ir::IrValue::as_type_pattern)
+                .cloned();
+        }
+
         Ok(ObjectNames {
             uuid: self.uuid.clone(),
             full_name,
@@ -549,7 +556,7 @@ pub fn decode_object(kind: &str, row: &Brace, context: &ExportContext) -> Result
     }
     use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
     match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
-        Some(Group::Objects) => super::objects::export::decode(kind, row, context),
+        Some(Group::Objects) => bail!("unregistered descriptor {kind}"),
         Some(Group::Registers) => super::registers::export::decode(kind, row, context),
         Some(Group::Configuration) => super::root::export::decode(row, context),
         Some(Group::Simple) => super::simple::export::decode(kind, row, context),
@@ -594,7 +601,7 @@ pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     }
     use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
     match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
-        Some(Group::Objects) => super::objects::export::names(kind, row),
+        Some(Group::Objects) => bail!("unregistered descriptor {kind}"),
         Some(Group::Registers) => super::registers::export::names(kind, row),
         Some(Group::Configuration) => super::root::export::names(row),
         Some(Group::Simple) => super::simple::export::names(kind, row),

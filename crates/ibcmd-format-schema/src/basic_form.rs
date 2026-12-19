@@ -189,18 +189,34 @@ pub const CATALOG_FORM: ClassSchema = ClassSchema {
 };
 
 /// `class DocumentForm extends BasicForm` (descriptor only).
-pub const DOCUMENT_FORM: ClassSchema = ClassSchema {
-    class: MdClass::DocumentForm,
-    parents: &[MdClass::BasicForm],
-    is_abstract: false,
-    header: None,
-    fields: &[],
-    transient: &[],
-    produced_types: &[],
-    inline_children: &[],
-    xml_order: None,
-    edt_order: None,
-};
+pub const DOCUMENT_FORM: ClassSchema = form_subclass(MdClass::DocumentForm);
+pub const EXCHANGE_PLAN_FORM: ClassSchema = form_subclass(MdClass::ExchangePlanForm);
+pub const CHART_OF_CHARACTERISTIC_TYPES_FORM: ClassSchema =
+    form_subclass(MdClass::ChartOfCharacteristicTypesForm);
+pub const CHART_OF_ACCOUNTS_FORM: ClassSchema = form_subclass(MdClass::ChartOfAccountsForm);
+pub const CHART_OF_CALCULATION_TYPES_FORM: ClassSchema =
+    form_subclass(MdClass::ChartOfCalculationTypesForm);
+pub const BUSINESS_PROCESS_FORM: ClassSchema = form_subclass(MdClass::BusinessProcessForm);
+pub const TASK_FORM: ClassSchema = form_subclass(MdClass::TaskForm);
+pub const ENUM_FORM: ClassSchema = form_subclass(MdClass::EnumForm);
+pub const DOCUMENT_JOURNAL_FORM: ClassSchema = form_subclass(MdClass::DocumentJournalForm);
+pub const REPORT_FORM: ClassSchema = form_subclass(MdClass::ReportForm);
+pub const DATA_PROCESSOR_FORM: ClassSchema = form_subclass(MdClass::DataProcessorForm);
+
+const fn form_subclass(class: MdClass) -> ClassSchema {
+    ClassSchema {
+        class,
+        parents: &[MdClass::BasicForm],
+        is_abstract: false,
+        header: None,
+        fields: &[],
+        transient: &[],
+        produced_types: &[],
+        inline_children: &[],
+        xml_order: None,
+        edt_order: None,
+    }
+}
 
 const REV_13_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
@@ -276,30 +292,34 @@ pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
     compatibility_rules: &[],
 }];
 
-pub const CATALOG_FORM_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::CatalogForm,
-    base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "13",
-        arity: 5,
-        slots: REV_13_SLOTS,
-    },
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
+    BaseObjectSchema {
+        kind,
+        base_profile: ProfileId::V8_3_27,
+        revision: RevisionSpec {
+            revision_tag: "13",
+            arity: 5,
+            slots: REV_13_SLOTS,
+        },
+        fields: &[],
+        child_collection_class: None,
+        child_xml_tag: None,
+        child_edt_tag: None,
+    }
+}
 
-pub const DOCUMENT_FORM_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::DocumentForm,
-    base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "13",
-        arity: 5,
-        slots: REV_13_SLOTS,
-    },
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+pub const CATALOG_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::CatalogForm);
+pub const DOCUMENT_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DocumentForm);
+pub const EXCHANGE_PLAN_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::ExchangePlanForm);
+pub const CHART_OF_CHARACTERISTIC_TYPES_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ChartOfCharacteristicTypesForm);
+pub const CHART_OF_ACCOUNTS_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ChartOfAccountsForm);
+pub const CHART_OF_CALCULATION_TYPES_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ChartOfCalculationTypesForm);
+pub const BUSINESS_PROCESS_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::BusinessProcessForm);
+pub const TASK_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::TaskForm);
+pub const ENUM_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::EnumForm);
+pub const DOCUMENT_JOURNAL_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DocumentJournalForm);
+pub const REPORT_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::ReportForm);
+pub const DATA_PROCESSOR_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DataProcessorForm);

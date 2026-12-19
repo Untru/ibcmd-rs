@@ -17,7 +17,7 @@ use super::{
     ACCUM_RESOURCES, CALC_ATTRIBUTES, CALC_COMMANDS, CALC_DIMENSIONS, CALC_FORMS,
     CALC_RECALCULATIONS, CALC_RESOURCES, CALCULATION_REGISTER_PERIODICITY, EXT_DIMENSION,
     EXT_DIMENSION_TYPE, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES,
-    JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS, RECALCULATION_DIMENSIONS, TEMPLATES,
+    RECALCULATION_DIMENSIONS, TEMPLATES,
 };
 use super::{
     BINARY_DATA_STORAGE_LOCATION_USE, DATA_HISTORY, DATA_LOCK_CONTROL_MODE, EDIT_TYPE,
@@ -451,7 +451,6 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         "AccountingRegister" => accounting_register(row, context),
         "CalculationRegister" => calculation_register(row, context),
         "Recalculation" => recalculation(row, context),
-        "DocumentJournal" => document_journal(row, context),
         other => bail!("{other} is not a register kind"),
     }
     .with_context(|| format!("{kind} row"))
@@ -1131,59 +1130,6 @@ fn recalculation(row: &Brace, context: &ExportContext) -> Result<Element> {
     ))
 }
 
-fn document_journal(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let row = Row::new(row)?;
-    let kind = "DocumentJournal";
-    let head = wrapped_header(row.slot(3)?)?;
-    let full_name = format!("{kind}.{}", head.name);
-    let owner = Owner {
-        kind,
-        full_name: &full_name,
-    };
-    let internal = internal_info(
-        |category| format!("{kind}{category}.{}", head.name),
-        row.owner,
-        &[("Selection", 10), ("List", 1), ("Manager", 8)],
-    )?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let mut properties = el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(reference("DefaultForm", row.slot(4)?, context)?)
-        .child(reference("AuxiliaryForm", row.slot(13)?, context)?)
-        .child(flag("UseStandardCommands", row.slot(5)?)?)
-        .child(references("RegisteredDocuments", row.slot(6)?, context)?)
-        .child(flag("IncludeHelpInContents", row.slot(7)?)?);
-    if let Some(block) = standard_attributes(row.slot(12)?, owner, context)? {
-        properties.children.push(block);
-    }
-    let properties = properties
-        .child(localized_element("ListPresentation", row.slot(14)?)?)
-        .child(localized_element(
-            "ExtendedListPresentation",
-            row.slot(15)?,
-        )?)
-        .child(localized_element("Explanation", row.slot(16)?)?);
-    let mut children = children_of(&row, JOURNAL_COLUMNS, |record| {
-        let head = header(item(record, 1)?)?;
-        let [name, synonym, comment] = header_elements(&head)?;
-        Ok(el("Column").attr("uuid", head.uuid.clone()).child(
-            el("Properties")
-                .child(name)
-                .child(synonym)
-                .child(comment)
-                .child(code("Indexing", item(record, 3)?, INDEXING)?)
-                .child(references("References", item(record, 2)?, context)?),
-        ))
-    })?;
-    children.extend(owned(&row, JOURNAL_FORMS, "Form", owner, context)?);
-    children.extend(owned(&row, TEMPLATES, "Template", owner, context)?);
-    children.extend(commands(&row, JOURNAL_COMMANDS, context)?);
-    Ok(object(kind, &head.uuid, internal, properties, children))
-}
-
-// ---------------------------------------------------------------------------
 // Names.
 
 /// What a recalculation's row contributes to a name index, under its
@@ -1314,11 +1260,6 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                 (CALC_DIMENSIONS, "Dimension"),
                 (CALC_COMMANDS, "Command"),
             ],
-        ),
-        "DocumentJournal" => (
-            3,
-            &[("Selection", 10), ("List", 1), ("Manager", 8)],
-            &[(JOURNAL_COLUMNS, "Column"), (JOURNAL_COMMANDS, "Command")],
         ),
         other => bail!("{other} is not a register kind"),
     };

@@ -89,7 +89,9 @@ fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
             object.get(spec.id),
             Some(IrValue::ChoiceParameters(v)) if !v.is_empty()
         ),
-        ValueKind::StandardAttributes | ValueKind::Characteristics => object.get(spec.id).is_some(),
+        ValueKind::StandardAttributes
+        | ValueKind::StandardTabularSections
+        | ValueKind::Characteristics => object.get(spec.id).is_some(),
         ValueKind::XdtoPackageList => object
             .get(spec.id)
             .and_then(IrValue::as_xdto_packages)
@@ -115,17 +117,22 @@ fn encode_edt_mdo_with_schema(
         .ok_or_else(|| anyhow!("{:?} has no EDT .mdo root element", object.kind))?;
 
     let needs_core_ns = object_needs_core_ns(object, schema);
+    let node_attr = object
+        .this_node
+        .as_deref()
+        .map(|id| format!(" thisNode=\"{}\"", escape_xml(id)))
+        .unwrap_or_default();
 
     let mut out = String::with_capacity(1024);
     out.push_str(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{eol}"));
     if needs_core_ns {
         out.push_str(&format!(
-            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
+            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\"{node_attr}>{eol}",
             object.uuid
         ));
     } else {
         out.push_str(&format!(
-            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
+            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\"{node_attr}>{eol}",
             object.uuid
         ));
     }
@@ -273,6 +280,11 @@ fn write_edt_object_body(
                         ));
                     }
                     out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
+                }
+            }
+            (IrValue::StandardTabularSections(values), _) => {
+                for section in values {
+                    properties::write_section(out, field_indent, section, eol, resolver)?;
                 }
             }
             (IrValue::StandardAttributes(values), _) => {
@@ -645,26 +657,25 @@ pub fn decode_edt_mdo_with_resolver(
     Ok(object)
 }
 
-fn db_children(kind: ObjectKind) -> impl Iterator<Item = (&'static str, ObjectKind, bool)> {
-    use ibcmd_format_schema::basic_db_object::DbCollectionKind;
+fn db_children(kind: ObjectKind) -> impl Iterator<Item = (String, ObjectKind, bool)> {
+    use ibcmd_format_schema::basic_tabular_section as ts;
     let collections = crate::db_object_codec::db_wire_spec(kind)
         .into_iter()
         .flat_map(|db| db.collections);
     collections
-        .map(|coll| match coll.kind {
-            DbCollectionKind::Attributes(k) => ("attributes", k, false),
-            DbCollectionKind::TabularSections(k) => ("tabularSections", k, false),
-            DbCollectionKind::Commands { kind, .. } => ("commands", kind, false),
-            DbCollectionKind::Forms(k) => ("forms", k, true),
-            DbCollectionKind::Templates => ("templates", ObjectKind::Template, true),
+        .map(|coll| {
+            let mut tag = coll.xml_tag.to_owned();
+            tag[..1].make_ascii_lowercase();
+            tag.push('s');
+            (tag, coll.kind.child_kind(), coll.kind.is_owned_ref())
         })
-        .chain(
-            matches!(
-                kind,
-                ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection
+        .chain(ts::is_tabular_section_kind(kind).then(|| {
+            (
+                "attributes".to_owned(),
+                ts::tabular_section_attribute_kind(kind),
+                false,
             )
-            .then_some(("attributes", ObjectKind::TabularSectionAttribute, false)),
-        )
+        }))
 }
 
 fn decode_edt_node(
@@ -678,6 +689,13 @@ fn decode_edt_node(
         .attr("uuid")
         .ok_or_else(|| anyhow!("EDT .mdo <{}> missing uuid attribute", doc.local))?;
     let mut object = IrObject::new(kind, uuid);
+    if kind == ObjectKind::ExchangePlan {
+        let node = doc
+            .attr("thisNode")
+            .filter(|id| crate::typed_value::is_uuid(id))
+            .ok_or_else(|| anyhow!("invalid or missing ExchangePlan thisNode"))?;
+        object.this_node = Some(node.to_ascii_lowercase());
+    }
 
     // Pre-populate repeated/localized accumulators.
     let mut localized_acc: std::collections::BTreeMap<ibcmd_format_schema::FieldId, LocalizedText> =
@@ -706,6 +724,7 @@ fn decode_edt_node(
         Vec<crate::ir::ChoiceParameterIr>,
     > = std::collections::BTreeMap::new();
 
+    let mut sections = Vec::new();
     let mut attrs = Vec::new();
     let mut chars = Vec::new();
     for child in &doc.children {
@@ -729,7 +748,7 @@ fn decode_edt_node(
             continue;
         }
         if let Some((_, child_kind, owned)) =
-            db_children(kind).find(|(tag, _, _)| *tag == child.local.as_str())
+            db_children(kind).find(|(tag, _, _)| *tag == child.local)
         {
             if owned {
                 object.owned_refs.push(crate::ir::OwnedChildRefIr {
@@ -905,6 +924,9 @@ fn decode_edt_node(
                     IrValue::LinkByType(crate::typed_value::decode_link_by_type_edt(child)?),
                 );
             }
+            ValueKind::StandardTabularSections => {
+                sections.push(properties::read_section(child, resolver)?)
+            }
             ValueKind::StandardAttributes => attrs.push(read_standard(child, resolver)?),
             ValueKind::Characteristics => chars.push(read_characteristic(child, resolver)?),
             other => {
@@ -982,6 +1004,14 @@ fn decode_edt_node(
             }
             ValueKind::EnumList(_) => {
                 object.set(spec.id, IrValue::EnumList(Vec::new()));
+            }
+            ValueKind::StandardTabularSections => {
+                if !sections.is_empty() {
+                    object.set(
+                        spec.id,
+                        IrValue::StandardTabularSections(std::mem::take(&mut sections)),
+                    );
+                }
             }
             ValueKind::StandardAttributes => {
                 if !attrs.is_empty() {

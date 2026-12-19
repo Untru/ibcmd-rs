@@ -169,6 +169,9 @@ pub const F_FULL_TEXT_SEARCH: FieldId = FieldId("DbObjectAttribute.FullTextSearc
 // `HierarchicalDbObjectAttribute` fields
 pub const F_USE: FieldId = FieldId("HierarchicalDbObjectAttribute.Use");
 
+// `AddressingAttribute` fields
+pub const F_ADDRESSING_DIMENSION: FieldId = FieldId("AddressingAttribute.AddressingDimension");
+
 pub const TYPE_FIELD: FieldSpec = FieldSpec {
     id: F_TYPE,
     property_id: Some("b1053250-abe6-11d4-9434-004095e12fc7"),
@@ -600,6 +603,249 @@ const TABULAR_SECTION_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
     F_DATA_HISTORY,
 ];
 
+/// `ChartOfCharacteristicTypesAttribute`: `Indexing` precedes `Use` in XML.
+const CCT_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_TYPE,
+    F_PASSWORD_MODE,
+    F_FORMAT,
+    F_EDIT_FORMAT,
+    F_TOOL_TIP,
+    F_MARK_NEGATIVES,
+    F_MASK,
+    F_MULTI_LINE,
+    F_EXTENDED_EDIT,
+    F_MIN_VALUE,
+    F_MAX_VALUE,
+    F_FILL_FROM_FILLING_VALUE,
+    F_FILL_VALUE,
+    F_FILL_CHECKING,
+    F_CHOICE_FOLDERS_AND_ITEMS,
+    F_CHOICE_PARAMETER_LINKS,
+    F_CHOICE_PARAMETERS,
+    F_QUICK_CHOICE,
+    F_CREATE_ON_INPUT,
+    F_CHOICE_FORM,
+    F_LINK_BY_TYPE,
+    F_CHOICE_HISTORY_ON_INPUT,
+    F_INDEXING,
+    F_USE,
+    F_FULL_TEXT_SEARCH,
+    F_DATA_HISTORY,
+];
+
+/// `AccountingFlag` & `ExtDimensionAccountingFlag`.
+const ACCOUNTING_FLAG_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_TYPE,
+    F_PASSWORD_MODE,
+    F_FORMAT,
+    F_EDIT_FORMAT,
+    F_TOOL_TIP,
+    F_MARK_NEGATIVES,
+    F_MASK,
+    F_MULTI_LINE,
+    F_EXTENDED_EDIT,
+    F_MIN_VALUE,
+    F_MAX_VALUE,
+    F_FILL_FROM_FILLING_VALUE,
+    F_FILL_VALUE,
+    F_FILL_CHECKING,
+    F_CHOICE_FOLDERS_AND_ITEMS,
+    F_CHOICE_PARAMETER_LINKS,
+    F_CHOICE_PARAMETERS,
+    F_QUICK_CHOICE,
+    F_CREATE_ON_INPUT,
+    F_CHOICE_FORM,
+    F_LINK_BY_TYPE,
+    F_CHOICE_HISTORY_ON_INPUT,
+    F_DATA_HISTORY,
+];
+
+/// `AddressingAttribute` on `Task`.
+const ADDRESSING_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_TYPE,
+    F_PASSWORD_MODE,
+    F_FORMAT,
+    F_EDIT_FORMAT,
+    F_TOOL_TIP,
+    F_MARK_NEGATIVES,
+    F_MASK,
+    F_MULTI_LINE,
+    F_EXTENDED_EDIT,
+    F_MIN_VALUE,
+    F_MAX_VALUE,
+    F_FILL_FROM_FILLING_VALUE,
+    F_FILL_VALUE,
+    F_FILL_CHECKING,
+    F_CHOICE_FOLDERS_AND_ITEMS,
+    F_CHOICE_PARAMETER_LINKS,
+    F_CHOICE_PARAMETERS,
+    F_QUICK_CHOICE,
+    F_CREATE_ON_INPUT,
+    F_CHOICE_FORM,
+    F_LINK_BY_TYPE,
+    F_CHOICE_HISTORY_ON_INPUT,
+    F_INDEXING,
+    F_ADDRESSING_DIMENSION,
+    F_FULL_TEXT_SEARCH,
+    F_DATA_HISTORY,
+];
+
+/// `ReportAttribute` & `DataProcessorAttribute` (no fill fields, no tail).
+const BARE_ROOT_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_TYPE,
+    F_PASSWORD_MODE,
+    F_FORMAT,
+    F_EDIT_FORMAT,
+    F_TOOL_TIP,
+    F_MARK_NEGATIVES,
+    F_MASK,
+    F_MULTI_LINE,
+    F_EXTENDED_EDIT,
+    F_MIN_VALUE,
+    F_MAX_VALUE,
+    F_FILL_CHECKING,
+    F_CHOICE_FOLDERS_AND_ITEMS,
+    F_CHOICE_PARAMETER_LINKS,
+    F_CHOICE_PARAMETERS,
+    F_QUICK_CHOICE,
+    F_CREATE_ON_INPUT,
+    F_CHOICE_FORM,
+    F_LINK_BY_TYPE,
+    F_CHOICE_HISTORY_ON_INPUT,
+];
+
+/// `ReportTabularSectionAttribute` & `DataProcessorTabularSectionAttribute` (has fill fields, no tail).
+const BARE_TS_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
+    F_OBJECT_BELONGING,
+    F_NAME,
+    F_SYNONYM,
+    F_COMMENT,
+    F_EXTENDED_OBJECT,
+    F_TYPE,
+    F_PASSWORD_MODE,
+    F_FORMAT,
+    F_EDIT_FORMAT,
+    F_TOOL_TIP,
+    F_MARK_NEGATIVES,
+    F_MASK,
+    F_MULTI_LINE,
+    F_EXTENDED_EDIT,
+    F_MIN_VALUE,
+    F_MAX_VALUE,
+    F_FILL_FROM_FILLING_VALUE,
+    F_FILL_VALUE,
+    F_FILL_CHECKING,
+    F_CHOICE_FOLDERS_AND_ITEMS,
+    F_CHOICE_PARAMETER_LINKS,
+    F_CHOICE_PARAMETERS,
+    F_QUICK_CHOICE,
+    F_CREATE_ON_INPUT,
+    F_CHOICE_FORM,
+    F_LINK_BY_TYPE,
+    F_CHOICE_HISTORY_ON_INPUT,
+];
+
+const FILL_AND_CHOICE_HISTORY_FIELDS: &[FieldSpec] = &[
+    bool_field(
+        F_FILL_FROM_FILLING_VALUE,
+        "2c8143d5-4248-4c43-8bfb-307c0be2e415",
+        "FillFromFillingValue",
+        "fillFromFillingValue",
+        "false",
+        "false",
+    ),
+    FieldSpec {
+        id: F_FILL_VALUE,
+        property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::TypedValue,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "FillValue",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: None,
+        si: None,
+    },
+    CHOICE_HISTORY_ON_INPUT_FIELD,
+];
+
+const ADDRESSING_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
+    bool_field(
+        F_FILL_FROM_FILLING_VALUE,
+        "2c8143d5-4248-4c43-8bfb-307c0be2e415",
+        "FillFromFillingValue",
+        "fillFromFillingValue",
+        "false",
+        "false",
+    ),
+    FieldSpec {
+        id: F_FILL_VALUE,
+        property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::TypedValue,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "FillValue",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: None,
+        si: None,
+    },
+    CHOICE_HISTORY_ON_INPUT_FIELD,
+    enum_field(
+        F_INDEXING,
+        "a93a67a0-1955-11d6-a3c7-0050bae0a776",
+        &INDEXING_VALUES,
+        "Indexing",
+        "indexing",
+        "DontIndex",
+        "DontIndex",
+    ),
+    ref_field(
+        F_ADDRESSING_DIMENSION,
+        "5448b2cc-2952-4876-878f-5c418068bc31",
+        None,
+        "AddressingDimension",
+        "addressingDimension",
+    ),
+    enum_field(
+        F_FULL_TEXT_SEARCH,
+        "d4232326-022b-421e-b6d3-88e418f74327",
+        &USE_DONT_USE_VALUES,
+        "FullTextSearch",
+        "fullTextSearch",
+        "Use",
+        "Use",
+    ),
+];
+
 // ---------------------------------------------------------------------------
 // ClassSchema hierarchy
 // ---------------------------------------------------------------------------
@@ -688,6 +934,142 @@ pub const DOCUMENT_ATTRIBUTE: ClassSchema = ClassSchema {
     produced_types: &[],
     inline_children: &[],
     xml_order: Some(DOCUMENT_ATTRIBUTE_XML_ORDER),
+    edt_order: None,
+};
+
+const fn db_plain_attribute_class(class: MdClass) -> ClassSchema {
+    ClassSchema {
+        class,
+        parents: &[MdClass::DbObjectAttribute, MdClass::DataHistorySupport],
+        is_abstract: false,
+        header: None,
+        fields: CONCRETE_DB_ATTRIBUTE_OWN_FIELDS,
+        transient: &[],
+        produced_types: &[],
+        inline_children: &[],
+        xml_order: Some(DOCUMENT_ATTRIBUTE_XML_ORDER),
+        edt_order: None,
+    }
+}
+
+pub const EXCHANGE_PLAN_ATTRIBUTE: ClassSchema =
+    db_plain_attribute_class(MdClass::ExchangePlanAttribute);
+
+pub const CHART_OF_CHARACTERISTIC_TYPES_ATTRIBUTE: ClassSchema = ClassSchema {
+    class: MdClass::ChartOfCharacteristicTypesAttribute,
+    parents: &[
+        MdClass::HierarchicalDbObjectAttribute,
+        MdClass::DataHistorySupport,
+    ],
+    is_abstract: false,
+    header: None,
+    fields: CONCRETE_DB_ATTRIBUTE_OWN_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(CCT_ATTRIBUTE_XML_ORDER),
+    edt_order: None,
+};
+
+pub const CHART_OF_ACCOUNTS_ATTRIBUTE: ClassSchema =
+    db_plain_attribute_class(MdClass::ChartOfAccountsAttribute);
+
+pub const ACCOUNTING_FLAG: ClassSchema = ClassSchema {
+    class: MdClass::AccountingFlag,
+    parents: &[MdClass::BasicFeature, MdClass::DataHistorySupport],
+    is_abstract: false,
+    header: None,
+    fields: FILL_AND_CHOICE_HISTORY_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(ACCOUNTING_FLAG_XML_ORDER),
+    edt_order: None,
+};
+
+pub const EXT_DIMENSION_ACCOUNTING_FLAG: ClassSchema = ClassSchema {
+    class: MdClass::ExtDimensionAccountingFlag,
+    parents: &[MdClass::BasicFeature, MdClass::DataHistorySupport],
+    is_abstract: false,
+    header: None,
+    fields: FILL_AND_CHOICE_HISTORY_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(ACCOUNTING_FLAG_XML_ORDER),
+    edt_order: None,
+};
+
+pub const CHART_OF_CALCULATION_TYPES_ATTRIBUTE: ClassSchema =
+    db_plain_attribute_class(MdClass::ChartOfCalculationTypesAttribute);
+
+pub const BUSINESS_PROCESS_ATTRIBUTE: ClassSchema =
+    db_plain_attribute_class(MdClass::BusinessProcessAttribute);
+
+pub const TASK_ATTRIBUTE: ClassSchema = db_plain_attribute_class(MdClass::TaskAttribute);
+
+pub const ADDRESSING_ATTRIBUTE: ClassSchema = ClassSchema {
+    class: MdClass::AddressingAttribute,
+    parents: &[MdClass::BasicFeature, MdClass::DataHistorySupport],
+    is_abstract: false,
+    header: None,
+    fields: ADDRESSING_ATTRIBUTE_OWN_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(ADDRESSING_ATTRIBUTE_XML_ORDER),
+    edt_order: None,
+};
+
+pub const REPORT_ATTRIBUTE: ClassSchema = ClassSchema {
+    class: MdClass::ReportAttribute,
+    parents: &[MdClass::BasicFeature],
+    is_abstract: false,
+    header: None,
+    fields: CONCRETE_DB_ATTRIBUTE_OWN_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(BARE_ROOT_ATTRIBUTE_XML_ORDER),
+    edt_order: None,
+};
+
+pub const REPORT_TABULAR_SECTION_ATTRIBUTE: ClassSchema = ClassSchema {
+    class: MdClass::ReportTabularSectionAttribute,
+    parents: &[MdClass::BasicFeature],
+    is_abstract: false,
+    header: None,
+    fields: FILL_AND_CHOICE_HISTORY_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(BARE_TS_ATTRIBUTE_XML_ORDER),
+    edt_order: None,
+};
+
+pub const DATA_PROCESSOR_ATTRIBUTE: ClassSchema = ClassSchema {
+    class: MdClass::DataProcessorAttribute,
+    parents: &[MdClass::BasicFeature],
+    is_abstract: false,
+    header: None,
+    fields: CONCRETE_DB_ATTRIBUTE_OWN_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(BARE_ROOT_ATTRIBUTE_XML_ORDER),
+    edt_order: None,
+};
+
+pub const DATA_PROCESSOR_TABULAR_SECTION_ATTRIBUTE: ClassSchema = ClassSchema {
+    class: MdClass::DataProcessorTabularSectionAttribute,
+    parents: &[MdClass::BasicFeature],
+    is_abstract: false,
+    header: None,
+    fields: FILL_AND_CHOICE_HISTORY_FIELDS,
+    transient: &[],
+    produced_types: &[],
+    inline_children: &[],
+    xml_order: Some(BARE_TS_ATTRIBUTE_XML_ORDER),
     edt_order: None,
 };
 
@@ -888,51 +1270,238 @@ pub const TABULAR_SECTION_ATTRIBUTE_REVISIONS: &[RevisionSpec] = &[
     },
 ];
 
+/// Plain DB attribute wrapper with modern tag `"4"`, legacy `"3"`, historical `"2"`
+/// (`ExchangePlanAttribute`, `ChartOfCalculationTypesAttribute`).
+pub const PLAIN_ATTR_4_3_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "4",
+        arity: 7,
+        slots: DOCUMENT_ATTR_REV_6_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "3",
+        arity: 5,
+        slots: DOCUMENT_ATTR_REV_5_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "2",
+        arity: 4,
+        slots: DOCUMENT_ATTR_REV_3_SLOTS,
+    },
+];
+
+/// Plain DB attribute wrapper with modern tag `"3"`, legacy `"2"`, historical `"1"`
+/// (`ChartOfAccountsAttribute`, `BusinessProcessAttribute`, `TaskAttribute`).
+pub const PLAIN_ATTR_3_2_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "3",
+        arity: 7,
+        slots: DOCUMENT_ATTR_REV_6_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "2",
+        arity: 5,
+        slots: DOCUMENT_ATTR_REV_5_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "1",
+        arity: 4,
+        slots: DOCUMENT_ATTR_REV_3_SLOTS,
+    },
+];
+
+/// Hierarchical DB attribute wrapper with modern tag `"3"`, legacy `"2"`, historical `"1"`
+/// (`ChartOfCharacteristicTypesAttribute`).
+pub const HIERARCHICAL_ATTR_3_2_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "3",
+        arity: 8,
+        slots: CATALOG_ATTR_REV_6_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "2",
+        arity: 6,
+        slots: CATALOG_ATTR_REV_5_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "1",
+        arity: 5,
+        slots: CATALOG_ATTR_REV_3_SLOTS,
+    },
+];
+
+const FLAG_ATTR_REV_6_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::Field(F_DATA_HISTORY),
+];
+
+const FLAG_ATTR_REV_5_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+];
+
+/// `AccountingFlag` and `ExtDimensionAccountingFlag` wrapper `{6, body, DataHistory}`.
+pub const ACCOUNTING_FLAG_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "6",
+        arity: 3,
+        slots: FLAG_ATTR_REV_6_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "5",
+        arity: 2,
+        slots: FLAG_ATTR_REV_5_SLOTS,
+    },
+];
+
+const ADDRESSING_ATTR_REV_4_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::Field(F_INDEXING),
+    SlotAccounting::Field(F_ADDRESSING_DIMENSION),
+    SlotAccounting::Field(F_FULL_TEXT_SEARCH),
+    SlotAccounting::Field(F_DATA_HISTORY),
+];
+
+const ADDRESSING_ATTR_REV_3_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::Field(F_INDEXING),
+    SlotAccounting::Field(F_ADDRESSING_DIMENSION),
+    SlotAccounting::Field(F_FULL_TEXT_SEARCH),
+];
+
+/// `AddressingAttribute` wrapper `{4, body, Indexing, AddressingDimension, FTS, DataHistory}`
+/// and historical `{3, ...}` (5 slots, omits `DataHistory` -> defaults to `Use`).
+pub const ADDRESSING_ATTRIBUTE_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "4",
+        arity: 6,
+        slots: ADDRESSING_ATTR_REV_4_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "3",
+        arity: 5,
+        slots: ADDRESSING_ATTR_REV_3_SLOTS,
+    },
+];
+
+const BARE_ATTR_REV_0_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+];
+
+/// Bare attribute wrapper `{0, body}` (`ReportAttribute`, `DataProcessorAttribute`,
+/// `ReportTabularSectionAttribute`, `DataProcessorTabularSectionAttribute`).
+pub const BARE_ATTRIBUTE_REVISIONS: &[RevisionSpec] = &[RevisionSpec {
+    revision_tag: "0",
+    arity: 2,
+    slots: BARE_ATTR_REV_0_SLOTS,
+}];
+
 /// Looks up the matching attribute wrapper revision for `(kind, tag, arity)`.
 pub fn attribute_wrapper_revision(
     kind: ObjectKind,
     tag: &str,
     arity: usize,
 ) -> Option<&'static RevisionSpec> {
-    let table = match kind {
-        ObjectKind::CatalogAttribute => CATALOG_ATTRIBUTE_REVISIONS,
-        ObjectKind::DocumentAttribute => DOCUMENT_ATTRIBUTE_REVISIONS,
-        ObjectKind::TabularSectionAttribute => TABULAR_SECTION_ATTRIBUTE_REVISIONS,
-        _ => return None,
-    };
-    table
+    attribute_wrapper_revisions(kind)?
         .iter()
         .find(|spec| spec.revision_tag == tag && spec.arity == arity)
 }
 
-pub const CATALOG_ATTRIBUTE_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::CatalogAttribute,
-    base_profile: ProfileId::V8_3_27,
-    revision: CATALOG_ATTRIBUTE_REVISIONS[0],
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+pub fn attribute_wrapper_revisions(kind: ObjectKind) -> Option<&'static [RevisionSpec]> {
+    Some(match kind {
+        ObjectKind::CatalogAttribute => CATALOG_ATTRIBUTE_REVISIONS,
+        ObjectKind::DocumentAttribute => DOCUMENT_ATTRIBUTE_REVISIONS,
+        ObjectKind::TabularSectionAttribute => TABULAR_SECTION_ATTRIBUTE_REVISIONS,
+        ObjectKind::ExchangePlanAttribute | ObjectKind::ChartOfCalculationTypesAttribute => {
+            PLAIN_ATTR_4_3_REVISIONS
+        }
+        ObjectKind::ChartOfCharacteristicTypesAttribute => HIERARCHICAL_ATTR_3_2_REVISIONS,
+        ObjectKind::ChartOfAccountsAttribute
+        | ObjectKind::BusinessProcessAttribute
+        | ObjectKind::TaskAttribute => PLAIN_ATTR_3_2_REVISIONS,
+        ObjectKind::AccountingFlag | ObjectKind::ExtDimensionAccountingFlag => {
+            ACCOUNTING_FLAG_REVISIONS
+        }
+        ObjectKind::AddressingAttribute => ADDRESSING_ATTRIBUTE_REVISIONS,
+        ObjectKind::ReportAttribute
+        | ObjectKind::ReportTabularSectionAttribute
+        | ObjectKind::DataProcessorAttribute
+        | ObjectKind::DataProcessorTabularSectionAttribute => BARE_ATTRIBUTE_REVISIONS,
+        _ => return None,
+    })
+}
 
-pub const DOCUMENT_ATTRIBUTE_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::DocumentAttribute,
-    base_profile: ProfileId::V8_3_27,
-    revision: DOCUMENT_ATTRIBUTE_REVISIONS[0],
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+const fn attr_base(kind: ObjectKind, revision: RevisionSpec) -> BaseObjectSchema {
+    BaseObjectSchema {
+        kind,
+        base_profile: ProfileId::V8_3_27,
+        revision,
+        fields: &[],
+        child_collection_class: None,
+        child_xml_tag: None,
+        child_edt_tag: None,
+    }
+}
 
-pub const TABULAR_SECTION_ATTRIBUTE_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::TabularSectionAttribute,
-    base_profile: ProfileId::V8_3_27,
-    revision: TABULAR_SECTION_ATTRIBUTE_REVISIONS[0],
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+pub const CATALOG_ATTRIBUTE_BASE: BaseObjectSchema =
+    attr_base(ObjectKind::CatalogAttribute, CATALOG_ATTRIBUTE_REVISIONS[0]);
+pub const DOCUMENT_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::DocumentAttribute,
+    DOCUMENT_ATTRIBUTE_REVISIONS[0],
+);
+pub const TABULAR_SECTION_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::TabularSectionAttribute,
+    TABULAR_SECTION_ATTRIBUTE_REVISIONS[0],
+);
+pub const EXCHANGE_PLAN_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::ExchangePlanAttribute,
+    PLAIN_ATTR_4_3_REVISIONS[0],
+);
+pub const CHART_OF_CHARACTERISTIC_TYPES_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::ChartOfCharacteristicTypesAttribute,
+    HIERARCHICAL_ATTR_3_2_REVISIONS[0],
+);
+pub const CHART_OF_ACCOUNTS_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::ChartOfAccountsAttribute,
+    PLAIN_ATTR_3_2_REVISIONS[0],
+);
+pub const ACCOUNTING_FLAG_BASE: BaseObjectSchema =
+    attr_base(ObjectKind::AccountingFlag, ACCOUNTING_FLAG_REVISIONS[0]);
+pub const EXT_DIMENSION_ACCOUNTING_FLAG_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::ExtDimensionAccountingFlag,
+    ACCOUNTING_FLAG_REVISIONS[0],
+);
+pub const CHART_OF_CALCULATION_TYPES_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::ChartOfCalculationTypesAttribute,
+    PLAIN_ATTR_4_3_REVISIONS[0],
+);
+pub const BUSINESS_PROCESS_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::BusinessProcessAttribute,
+    PLAIN_ATTR_3_2_REVISIONS[0],
+);
+pub const TASK_ATTRIBUTE_BASE: BaseObjectSchema =
+    attr_base(ObjectKind::TaskAttribute, PLAIN_ATTR_3_2_REVISIONS[0]);
+pub const ADDRESSING_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::AddressingAttribute,
+    ADDRESSING_ATTRIBUTE_REVISIONS[0],
+);
+pub const REPORT_ATTRIBUTE_BASE: BaseObjectSchema =
+    attr_base(ObjectKind::ReportAttribute, BARE_ATTRIBUTE_REVISIONS[0]);
+pub const REPORT_TABULAR_SECTION_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::ReportTabularSectionAttribute,
+    BARE_ATTRIBUTE_REVISIONS[0],
+);
+pub const DATA_PROCESSOR_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::DataProcessorAttribute,
+    BARE_ATTRIBUTE_REVISIONS[0],
+);
+pub const DATA_PROCESSOR_TABULAR_SECTION_ATTRIBUTE_BASE: BaseObjectSchema = attr_base(
+    ObjectKind::DataProcessorTabularSectionAttribute,
+    BARE_ATTRIBUTE_REVISIONS[0],
+);
 
 pub const EMPTY_DELTAS: &[ProfileDelta] = &[];

@@ -3,7 +3,7 @@
 use super::{decode_edt_localized_entry, write_edt_typed_value};
 use crate::ir::{
     CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, LinkByTypeIr, LocalizedText,
-    RefResolver, StandardAttributeIr, TypedValueIr,
+    RefResolver, StandardAttributeIr, StandardSectionIr, TypedValueIr,
 };
 use crate::typed_value::{
     decode_choice_parameter_edt, decode_choice_parameter_link_edt, decode_link_by_type_edt,
@@ -66,6 +66,59 @@ fn localized(out: &mut String, indent: &str, tag: &str, pairs: &LocalizedText, e
     for (key, value) in pairs {
         out.push_str(&format!("{indent}<{tag}>{eol}{indent}  <key>{}</key>{eol}{indent}  <value>{}</value>{eol}{indent}</{tag}>{eol}",escape_xml(key),escape_xml(value)));
     }
+}
+
+fn read_localized(n: &XmlNode, tag: &str) -> Result<LocalizedText> {
+    n.children
+        .iter()
+        .filter(|c| c.local == tag)
+        .map(decode_edt_localized_entry)
+        .collect()
+}
+
+pub(super) fn write_section(
+    out: &mut String,
+    indent: &str,
+    v: &StandardSectionIr,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    out.push_str(&format!("{indent}<standardTabularSections>{eol}"));
+    let inner = format!("{indent}  ");
+    leaf(out, &inner, "name", &v.name, eol);
+    localized(out, &inner, "synonym", &v.synonym, eol);
+    leaf(out, &inner, "comment", &v.comment, eol);
+    localized(out, &inner, "toolTip", &v.tool_tip, eol);
+    if v.fill_checking != "DontCheck" {
+        leaf(out, &inner, "fillChecking", &v.fill_checking, eol);
+    }
+    for attr in &v.attributes {
+        write_standard(out, &inner, attr, eol, resolver)?;
+    }
+    out.push_str(&format!("{indent}</standardTabularSections>{eol}"));
+    Ok(())
+}
+pub(super) fn read_section(n: &XmlNode, resolver: &dyn RefResolver) -> Result<StandardSectionIr> {
+    Ok(StandardSectionIr {
+        name: n
+            .child_text("name")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("EDT standard tabular section needs name"))?
+            .to_owned(),
+        synonym: read_localized(n, "synonym")?,
+        comment: n.child_text("comment").unwrap_or_default().to_owned(),
+        tool_tip: read_localized(n, "toolTip")?,
+        fill_checking: n
+            .child_text("fillChecking")
+            .unwrap_or("DontCheck")
+            .to_owned(),
+        attributes: n
+            .children
+            .iter()
+            .filter(|c| c.local == "standardAttributes")
+            .map(|c| read_standard(c, resolver))
+            .collect::<Result<_>>()?,
+    })
 }
 
 pub(super) fn write_standard(
@@ -134,13 +187,6 @@ pub(super) fn read_standard(
     resolver: &dyn RefResolver,
 ) -> Result<StandardAttributeIr> {
     let text = |tag: &str, default: &str| n.child_text(tag).unwrap_or(default).to_owned();
-    let loc = |tag: &str| {
-        n.children
-            .iter()
-            .filter(|c| c.local == tag)
-            .map(decode_edt_localized_entry)
-            .collect::<Result<LocalizedText>>()
-    };
     let typed = |tag: &str| {
         n.child(tag)
             .map(|v| decode_typed_value_edt(v, resolver))
@@ -169,18 +215,18 @@ pub(super) fn read_standard(
         create_on_input: text("createOnInput", "Auto"),
         type_reduction_mode: n.child_text("typeReductionMode").map(str::to_owned),
         max_value: typed("maxValue")?,
-        tool_tip: loc("toolTip")?,
+        tool_tip: read_localized(n, "toolTip")?,
         extended_edit: boolean("extendedEdit")?,
-        format: loc("format")?,
+        format: read_localized(n, "format")?,
         choice_form: text("choiceForm", ""),
         quick_choice: text("quickChoice", "Auto"),
         choice_history_on_input: text("choiceHistoryOnInput", "Auto"),
-        edit_format: loc("editFormat")?,
+        edit_format: read_localized(n, "editFormat")?,
         password_mode: boolean("passwordMode")?,
         data_history: text("dataHistory", "DontUse"),
         mark_negatives: boolean("markNegatives")?,
         min_value: typed("minValue")?,
-        synonym: loc("synonym")?,
+        synonym: read_localized(n, "synonym")?,
         comment: text("comment", ""),
         full_text_search: text("fullTextSearch", "Use"),
         choice_parameter_links: n

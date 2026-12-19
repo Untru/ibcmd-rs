@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod application_codec;
 pub mod brace_codec;
 pub mod db_object_codec;
 pub mod edt_codec;

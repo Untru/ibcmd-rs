@@ -25,7 +25,7 @@ fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
         .ok_or_else(|| anyhow!("{label}: expected brace list"))
 }
 
-fn parse_const_default(raw: &str) -> Result<Brace> {
+pub(crate) fn parse_const_default(raw: &str) -> Result<Brace> {
     let wrapped = format!("{{{raw}}}");
     let list = ibcmd_restructure::brace::parse_row(wrapped.as_bytes())?;
     let mut items = match list {
@@ -457,6 +457,7 @@ fn decode_field_value(
         ValueKind::Bool => Ok(IrValue::Bool(crate::typed_value::decode_bool_wire(node)?)),
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
         ValueKind::UInt => Ok(IrValue::UInt(as_u64(node, label)?)),
+        ValueKind::EnumValueColor => crate::application_codec::decode_color(node, resolver),
         ValueKind::Str => Ok(IrValue::Str(to_lf(as_str(node, label)?))),
         ValueKind::WrappedStr { trailing_const } => {
             let items = as_list(node, label)?;
@@ -546,6 +547,7 @@ fn decode_field_value(
         )?)),
         ValueKind::VersionToken => Ok(IrValue::Enum(Some(decode_version_token(node, label)?))),
         ValueKind::FieldRefList
+        | ValueKind::StandardTabularSections
         | ValueKind::StandardAttributes
         | ValueKind::Characteristics
         | ValueKind::TypedValue
@@ -569,6 +571,9 @@ fn encode_field_value(
         (IrValue::Bool(b), ValueKind::Bool) => Ok(Brace::flag(*b)),
         (IrValue::Int(n), ValueKind::Int) => Ok(Brace::num(*n)),
         (IrValue::UInt(n), ValueKind::UInt) => Ok(Brace::atom(*n)),
+        (IrValue::Str(s), ValueKind::EnumValueColor) => {
+            crate::application_codec::encode_color(s, resolver)
+        }
         (IrValue::Str(s), ValueKind::Str) => Ok(Brace::str(to_crlf(s))),
         (IrValue::Str(s), ValueKind::WrappedStr { trailing_const }) => Ok(brace_list![
             Brace::str(to_crlf(s)),
@@ -737,6 +742,8 @@ pub fn decode_tuple_with_revision(
             | SlotAccounting::IgnoredWithDefault(_)
             | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::FieldPairSecond(_)
+            | SlotAccounting::ThisNode
+            | SlotAccounting::NilUuidDefault
             | SlotAccounting::FieldGroup(_) => {}
             SlotAccounting::AttributeBody => {
                 let owner = crate::typed_value::OwnerContext {
@@ -934,7 +941,9 @@ fn default_ir_value(kind: ValueKind, default_xml: &str, label: &str) -> Result<I
         ValueKind::UInt => Ok(IrValue::UInt(default_xml.parse::<u64>().map_err(|_| {
             anyhow!("{label}: invalid unsigned integer default `{default_xml}`")
         })?)),
-        ValueKind::Str | ValueKind::WrappedStr { .. } => Ok(IrValue::Str(default_xml.to_owned())),
+        ValueKind::Str | ValueKind::EnumValueColor | ValueKind::WrappedStr { .. } => {
+            Ok(IrValue::Str(default_xml.to_owned()))
+        }
         ValueKind::Enum(map) => {
             let entry = map
                 .from_xml(Some(default_xml))
@@ -1106,6 +1115,8 @@ pub fn encode_tuple_to(
             }
             SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::ThisNode
+            | SlotAccounting::NilUuidDefault
             | SlotAccounting::FieldGroup(_) => {
                 bail!(
                     "{} slot {index} cannot be encoded without explicit default",
@@ -2079,7 +2090,7 @@ fn populate_md_header_fields(
                 object.set(spec.id, IrValue::Localized(header.synonym.clone()));
             }
             BraceSlot::HeaderComment => {
-                object.set(spec.id, IrValue::Str(to_lf(&header.comment)));
+                object.set(spec.id, IrValue::Str(header.comment.clone()));
             }
             BraceSlot::HeaderBelonging
                 if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
@@ -2940,6 +2951,8 @@ pub fn decode_form_root_trailer(
             | SlotAccounting::WrappedHeader
             | SlotAccounting::GeneratedTypeId(_)
             | SlotAccounting::GeneratedValueId(_)
+            | SlotAccounting::ThisNode
+            | SlotAccounting::NilUuidDefault
             | SlotAccounting::FieldGroup(_)
             | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::TypedHeader(_)
@@ -3042,6 +3055,8 @@ pub fn decode_form_item_tail(
             | SlotAccounting::WrappedHeader
             | SlotAccounting::GeneratedTypeId(_)
             | SlotAccounting::GeneratedValueId(_)
+            | SlotAccounting::ThisNode
+            | SlotAccounting::NilUuidDefault
             | SlotAccounting::FieldGroup(_)
             | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::TypedHeader(_)

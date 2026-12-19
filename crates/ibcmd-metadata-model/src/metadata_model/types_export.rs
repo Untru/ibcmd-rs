@@ -275,33 +275,6 @@ pub(crate) fn standard_attribute_name(base: &str, code: i64) -> Result<String> {
         .ok_or_else(|| anyhow!("no standard attribute {code} of {base}"))
 }
 
-/// A field reference `{-N}` / `{0,<uuid>}` / `{0}` / `{-1}` -> its text,
-/// relative to `base` for standard attributes.
-pub(crate) fn field_text(segment: &Brace, base: &str, names: &NameIndex) -> Result<String> {
-    let fields = list(segment)?;
-    match fields {
-        [code] => {
-            let code = number(code)?;
-            match code {
-                0 => Ok("0".to_string()),
-                -1 => Ok("-1".to_string()),
-                _ => Ok(format!(
-                    "{base}.StandardAttribute.{}",
-                    standard_attribute_name(base, code)?
-                )),
-            }
-        }
-        [kind, uuid] if atom(kind)? == "0" => {
-            let uuid = atom(uuid)?;
-            names
-                .name(uuid)
-                .map(str::to_string)
-                .ok_or_else(|| anyhow!("no name for field {uuid}"))
-        }
-        _ => bail!("unsupported field reference {}", short(segment)),
-    }
-}
-
 /// A data path's segments -> its text; `{-N}` segments are standard
 /// attributes of the object the path has reached (the owner at first).
 ///
