@@ -25,18 +25,26 @@ pub mod catalog;
 pub mod command_group;
 pub mod command_interface;
 pub mod commands;
+pub mod common_attribute;
 pub mod common_command;
 pub mod common_module;
 pub mod configuration;
 pub mod configuration_root;
+pub mod constant;
+pub mod defined_type;
 pub mod document;
+pub mod document_numerator;
 pub mod edt;
+pub mod event_subscription;
 pub mod extension_properties;
+pub mod filter_criterion;
 pub mod form;
 pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
 pub mod form_xml_order;
+pub mod functional_option;
+pub mod functional_options_parameter;
 pub mod http_service;
 pub mod integration_service;
 pub mod language;
@@ -48,6 +56,10 @@ pub mod pictures;
 pub mod profiles;
 pub mod role;
 pub mod role_rights;
+pub mod scheduled_job;
+pub mod sequence;
+pub mod session_parameter;
+pub mod settings_storage;
 pub mod standard_attribute_bag;
 pub mod subsystem;
 pub mod web_service;
@@ -169,6 +181,20 @@ pub enum ObjectKind {
     DocumentForm,
     TabularSectionAttribute,
     Template,
+    Constant,
+    DefinedType,
+    SessionParameter,
+    CommonAttribute,
+    FunctionalOption,
+    FunctionalOptionsParameter,
+    EventSubscription,
+    ScheduledJob,
+    DocumentNumerator,
+    Sequence,
+    SequenceDimension,
+    FilterCriterion,
+    FilterCriterionCommand,
+    SettingsStorage,
     Form,
     FormTable,
     FormInputField,
@@ -215,6 +241,20 @@ impl ObjectKind {
         ObjectKind::DocumentForm,
         ObjectKind::TabularSectionAttribute,
         ObjectKind::Template,
+        ObjectKind::Constant,
+        ObjectKind::DefinedType,
+        ObjectKind::SessionParameter,
+        ObjectKind::CommonAttribute,
+        ObjectKind::FunctionalOption,
+        ObjectKind::FunctionalOptionsParameter,
+        ObjectKind::EventSubscription,
+        ObjectKind::ScheduledJob,
+        ObjectKind::DocumentNumerator,
+        ObjectKind::Sequence,
+        ObjectKind::SequenceDimension,
+        ObjectKind::FilterCriterion,
+        ObjectKind::FilterCriterionCommand,
+        ObjectKind::SettingsStorage,
         ObjectKind::Form,
         ObjectKind::FormTable,
         ObjectKind::FormInputField,
@@ -255,10 +295,25 @@ impl ObjectKind {
                 "Attribute"
             }
             Self::CatalogTabularSection | Self::DocumentTabularSection => "TabularSection",
-            Self::CatalogCommand | Self::DocumentCommand => "Command",
+            Self::CatalogCommand | Self::DocumentCommand | Self::FilterCriterionCommand => {
+                "Command"
+            }
             Self::CatalogForm | Self::DocumentForm | Self::Form => "Form",
             Self::Document => "Document",
             Self::Template => "Template",
+            Self::Constant => "Constant",
+            Self::DefinedType => "DefinedType",
+            Self::SessionParameter => "SessionParameter",
+            Self::CommonAttribute => "CommonAttribute",
+            Self::FunctionalOption => "FunctionalOption",
+            Self::FunctionalOptionsParameter => "FunctionalOptionsParameter",
+            Self::EventSubscription => "EventSubscription",
+            Self::ScheduledJob => "ScheduledJob",
+            Self::DocumentNumerator => "DocumentNumerator",
+            Self::Sequence => "Sequence",
+            Self::SequenceDimension => "Dimension",
+            Self::FilterCriterion => "FilterCriterion",
+            Self::SettingsStorage => "SettingsStorage",
             Self::FormTable => "Table",
             Self::FormInputField => "InputField",
             Self::FormButton => "Button",
@@ -296,6 +351,18 @@ impl ObjectKind {
             Self::WebSocketClient => Some("mdclass:WebSocketClient"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Document => Some("mdclass:Document"),
+            Self::Constant => Some("mdclass:Constant"),
+            Self::DefinedType => Some("mdclass:DefinedType"),
+            Self::SessionParameter => Some("mdclass:SessionParameter"),
+            Self::CommonAttribute => Some("mdclass:CommonAttribute"),
+            Self::FunctionalOption => Some("mdclass:FunctionalOption"),
+            Self::FunctionalOptionsParameter => Some("mdclass:FunctionalOptionsParameter"),
+            Self::EventSubscription => Some("mdclass:EventSubscription"),
+            Self::ScheduledJob => Some("mdclass:ScheduledJob"),
+            Self::DocumentNumerator => Some("mdclass:DocumentNumerator"),
+            Self::Sequence => Some("mdclass:Sequence"),
+            Self::FilterCriterion => Some("mdclass:FilterCriterion"),
+            Self::SettingsStorage => Some("mdclass:SettingsStorage"),
             Self::CatalogAttribute
             | Self::CatalogTabularSection
             | Self::CatalogCommand
@@ -305,6 +372,8 @@ impl ObjectKind {
             | Self::DocumentCommand
             | Self::DocumentForm
             | Self::TabularSectionAttribute
+            | Self::SequenceDimension
+            | Self::FilterCriterionCommand
             | Self::Template
             | Self::Form
             | Self::FormTable
@@ -375,9 +444,25 @@ pub enum ValueKind {
     DesignTimeRef {
         expected_kind: Option<&'static str>,
     },
+    /// Design-time UUID stored inside a 2-member wrapper `{1, <uuid>}` (`CommonAttribute` separation refs).
+    WrappedDesignTimeRef {
+        expected_kind: Option<&'static str>,
+    },
     DesignTimeRefList {
         expected_kind: Option<&'static str>,
     },
+    /// Reference list whose empty form omits the count atom (`{0}` instead of `{0,0}`).
+    CompactDesignTimeRefList {
+        expected_kind: Option<&'static str>,
+    },
+    /// `FunctionalOption.Content`: typed list `{1, N, {0, <ref_item>}, ...}`.
+    FunctionalOptionContent,
+    /// `CommonAttribute.Content`: `{3, N, <obj_uuid>, {2, <use>, <cond_uuid>}, ...}`.
+    CommonAttributeContent,
+    /// `CommonModule.<Module>.<Method>` stored across module UUID + method string slots.
+    Handler,
+    /// `EventSubscription.Event`: bilingual wire spelling `<English>_<Russian>`.
+    EventName,
     /// Qualified XDTO type `{"namespace", "name"}` rendered as `prefix:local` in XML and `<name>`/`<nsUri>` in EDT.
     XdtoQName {
         designer_depth: usize,
@@ -564,10 +649,18 @@ pub enum SlotAccounting {
     Header,
     /// Wrapped `{0, <header>}` metadata header used by DB metadata objects and tabular sections.
     WrappedHeader,
+    /// Typed `{2, <header>, <Type>}` header used by `SessionParameter`, `FilterCriterion`, `SequenceDimension`.
+    TypedHeader(FieldId),
+    /// Shared `{27, {2, <header>, <Type>}, ...}` attribute body (`Constant`, `CommonAttribute`).
+    AttributeBody,
     /// Generated type `TypeId` UUID for the named category (`"Object"`, `"Ref"`, `"Manager"`, ...).
     GeneratedTypeId(&'static str),
     /// Generated type `ValueId` UUID for the named category.
     GeneratedValueId(&'static str),
+    /// Module UUID half of a `ValueKind::Handler` field (`EventSubscription.Handler`, `ScheduledJob.MethodName`).
+    HandlerModule(FieldId),
+    /// Method string half of a `ValueKind::Handler` field.
+    HandlerMethod(FieldId),
     /// Decoded by the named [`FieldSpec`].
     Field(FieldId),
     /// Secondary coordinate of a [`BraceSlot::TuplePair`] or split field (primary slot holds `Field(id)`).
@@ -576,6 +669,8 @@ pub enum SlotAccounting {
     FieldGroup(&'static [FieldId]),
     /// Proven constant default verified fail-closed on decode.
     ConstDefault(&'static str),
+    /// Ignored on decode; emitted with a canonical default atom/list on encode (e.g. `Constant` slot 11).
+    IgnoredWithDefault(&'static str),
     /// Field observed to vary without driving `<Properties>` output (explicitly audited).
     IgnoredWithoutOutput,
     /// Slot intentionally deferred to a later migration phase (never claimed as default-verified).
@@ -659,7 +754,7 @@ pub struct ResolvedSchema {
     edt_indices: HashMap<&'static str, usize>,
 }
 
-const OBJECT_KIND_COUNT: usize = 42;
+const OBJECT_KIND_COUNT: usize = 56;
 const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
@@ -697,16 +792,30 @@ fn kind_index(kind: ObjectKind) -> usize {
         ObjectKind::DocumentForm => 29,
         ObjectKind::TabularSectionAttribute => 30,
         ObjectKind::Template => 31,
-        ObjectKind::Form => 32,
-        ObjectKind::FormTable => 33,
-        ObjectKind::FormInputField => 34,
-        ObjectKind::FormButton => 35,
-        ObjectKind::FormPage => 36,
-        ObjectKind::FormUsualGroup => 37,
-        ObjectKind::FormPictureDecoration => 38,
-        ObjectKind::FormField => 39,
-        ObjectKind::FormCheckBoxField => 40,
-        ObjectKind::FormPictureField => 41,
+        ObjectKind::Constant => 32,
+        ObjectKind::DefinedType => 33,
+        ObjectKind::SessionParameter => 34,
+        ObjectKind::CommonAttribute => 35,
+        ObjectKind::FunctionalOption => 36,
+        ObjectKind::FunctionalOptionsParameter => 37,
+        ObjectKind::EventSubscription => 38,
+        ObjectKind::ScheduledJob => 39,
+        ObjectKind::DocumentNumerator => 40,
+        ObjectKind::Sequence => 41,
+        ObjectKind::SequenceDimension => 42,
+        ObjectKind::FilterCriterion => 43,
+        ObjectKind::FilterCriterionCommand => 44,
+        ObjectKind::SettingsStorage => 45,
+        ObjectKind::Form => 46,
+        ObjectKind::FormTable => 47,
+        ObjectKind::FormInputField => 48,
+        ObjectKind::FormButton => 49,
+        ObjectKind::FormPage => 50,
+        ObjectKind::FormUsualGroup => 51,
+        ObjectKind::FormPictureDecoration => 52,
+        ObjectKind::FormField => 53,
+        ObjectKind::FormCheckBoxField => 54,
+        ObjectKind::FormPictureField => 55,
     }
 }
 
@@ -1021,6 +1130,16 @@ impl ResolvedSchema {
                         }
                     }
                 }
+                SlotAccounting::TypedHeader(id)
+                | SlotAccounting::HandlerModule(id)
+                | SlotAccounting::HandlerMethod(id)
+                    if self.field(*id).is_none() =>
+                {
+                    return Err(format!(
+                        "{:?}@{:?}: slot {index} references undeclared FieldId {}",
+                        self.kind, self.profile, id.0
+                    ));
+                }
                 SlotAccounting::GeneratedTypeId(category)
                 | SlotAccounting::GeneratedValueId(category)
                     if !self.produced_types.iter().any(|p| p.category == *category) =>
@@ -1119,6 +1238,22 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::DocumentForm => Some(md_object::MdClass::DocumentForm),
         ObjectKind::TabularSectionAttribute => Some(md_object::MdClass::TabularSectionAttribute),
         ObjectKind::Template => Some(md_object::MdClass::Template),
+        ObjectKind::Constant => Some(md_object::MdClass::Constant),
+        ObjectKind::DefinedType => Some(md_object::MdClass::DefinedType),
+        ObjectKind::SessionParameter => Some(md_object::MdClass::SessionParameter),
+        ObjectKind::CommonAttribute => Some(md_object::MdClass::CommonAttribute),
+        ObjectKind::FunctionalOption => Some(md_object::MdClass::FunctionalOption),
+        ObjectKind::FunctionalOptionsParameter => {
+            Some(md_object::MdClass::FunctionalOptionsParameter)
+        }
+        ObjectKind::EventSubscription => Some(md_object::MdClass::EventSubscription),
+        ObjectKind::ScheduledJob => Some(md_object::MdClass::ScheduledJob),
+        ObjectKind::DocumentNumerator => Some(md_object::MdClass::DocumentNumerator),
+        ObjectKind::Sequence => Some(md_object::MdClass::Sequence),
+        ObjectKind::SequenceDimension => Some(md_object::MdClass::SequenceDimension),
+        ObjectKind::FilterCriterion => Some(md_object::MdClass::FilterCriterion),
+        ObjectKind::FilterCriterionCommand => Some(md_object::MdClass::FilterCriterionCommand),
+        ObjectKind::SettingsStorage => Some(md_object::MdClass::SettingsStorage),
         _ => None,
     }
 }
@@ -1188,6 +1323,26 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
             basic_feature::EMPTY_DELTAS,
         ),
         ObjectKind::Template => (&basic_template::BASE, basic_template::DELTAS),
+        ObjectKind::Constant => (&constant::BASE, constant::DELTAS),
+        ObjectKind::DefinedType => (&defined_type::BASE, defined_type::DELTAS),
+        ObjectKind::SessionParameter => (&session_parameter::BASE, session_parameter::DELTAS),
+        ObjectKind::CommonAttribute => (&common_attribute::BASE, common_attribute::DELTAS),
+        ObjectKind::FunctionalOption => (&functional_option::BASE, functional_option::DELTAS),
+        ObjectKind::FunctionalOptionsParameter => (
+            &functional_options_parameter::BASE,
+            functional_options_parameter::DELTAS,
+        ),
+        ObjectKind::EventSubscription => (&event_subscription::BASE, event_subscription::DELTAS),
+        ObjectKind::ScheduledJob => (&scheduled_job::BASE, scheduled_job::DELTAS),
+        ObjectKind::DocumentNumerator => (&document_numerator::BASE, document_numerator::DELTAS),
+        ObjectKind::Sequence => (&sequence::BASE, sequence::DELTAS),
+        ObjectKind::SequenceDimension => (&sequence::DIMENSION_BASE, sequence::DIMENSION_DELTAS),
+        ObjectKind::FilterCriterion => (&filter_criterion::BASE, filter_criterion::DELTAS),
+        ObjectKind::FilterCriterionCommand => (
+            &common_command::FILTER_CRITERION_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::SettingsStorage => (&settings_storage::BASE, settings_storage::DELTAS),
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
         ObjectKind::FormTable => (&form::TABLE_BASE, form::TABLE_DELTAS),
         ObjectKind::FormInputField => (&form::INPUT_FIELD_BASE, form::INPUT_FIELD_DELTAS),

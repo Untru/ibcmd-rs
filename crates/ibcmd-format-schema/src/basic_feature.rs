@@ -169,27 +169,29 @@ pub const F_FULL_TEXT_SEARCH: FieldId = FieldId("DbObjectAttribute.FullTextSearc
 // `HierarchicalDbObjectAttribute` fields
 pub const F_USE: FieldId = FieldId("HierarchicalDbObjectAttribute.Use");
 
-const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
-    FieldSpec {
-        id: F_TYPE,
-        property_id: Some("b1053250-abe6-11d4-9434-004095e12fc7"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::TypeDescription,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "Type",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "type",
-            implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
+pub const TYPE_FIELD: FieldSpec = FieldSpec {
+    id: F_TYPE,
+    property_id: Some("b1053250-abe6-11d4-9434-004095e12fc7"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::TypeDescription,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "Type",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
     },
+    edt: Some(EdtBinding {
+        tag: "type",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
+    TYPE_FIELD,
     bool_field(
         F_PASSWORD_MODE,
         "90ae4b5d-e0fd-49ef-a008-d67c1e75038c",
@@ -273,7 +275,11 @@ const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::SelfClosing,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(EdtBinding {
+            tag: "minValue",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
         si: None,
     },
     FieldSpec {
@@ -289,7 +295,11 @@ const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::SelfClosing,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(EdtBinding {
+            tag: "maxValue",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
         si: None,
     },
     enum_field(
@@ -323,7 +333,11 @@ const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::SelfClosing,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(EdtBinding {
+            tag: "choiceParameterLinks",
+            implicit_default: None,
+            list_mode: EdtListMode::RepeatedSibling,
+        }),
         si: None,
     },
     FieldSpec {
@@ -339,7 +353,11 @@ const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::SelfClosing,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(EdtBinding {
+            tag: "choiceParameters",
+            implicit_default: None,
+            list_mode: EdtListMode::RepeatedSibling,
+        }),
         si: None,
     },
     enum_field(
@@ -380,54 +398,70 @@ const BASIC_FEATURE_FIELDS: &[FieldSpec] = &[
             empty_style: XmlEmptyStyle::SelfClosing,
             default_xml: None,
         },
-        edt: None,
+        edt: Some(EdtBinding {
+            tag: "linkByType",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
         si: None,
     },
 ];
 
-const DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[
-    bool_field(
-        F_FILL_FROM_FILLING_VALUE,
-        "2c8143d5-4248-4c43-8bfb-307c0be2e415",
-        "FillFromFillingValue",
-        "fillFromFillingValue",
-        "false",
-        "false",
-    ),
-    FieldSpec {
-        id: F_FILL_VALUE,
-        property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::TypedValue,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "FillValue",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: None,
-        si: None,
+pub const FILL_FROM_FILLING_VALUE_FIELD: FieldSpec = bool_field(
+    F_FILL_FROM_FILLING_VALUE,
+    "2c8143d5-4248-4c43-8bfb-307c0be2e415",
+    "FillFromFillingValue",
+    "fillFromFillingValue",
+    "false",
+    "false",
+);
+
+pub const FILL_VALUE_FIELD: FieldSpec = FieldSpec {
+    id: F_FILL_VALUE,
+    property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::TypedValue,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "FillValue",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
     },
-    enum_field(
-        F_INDEXING,
-        "a93a67a0-1955-11d6-a3c7-0050bae0a776",
-        &INDEXING_VALUES,
-        "Indexing",
-        "indexing",
-        "DontIndex",
-        "DontIndex",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "DontUse",
-    ),
+    edt: Some(EdtBinding {
+        tag: "fillValue",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+pub const INDEXING_FIELD: FieldSpec = enum_field(
+    F_INDEXING,
+    "a93a67a0-1955-11d6-a3c7-0050bae0a776",
+    &INDEXING_VALUES,
+    "Indexing",
+    "indexing",
+    "DontIndex",
+    "DontIndex",
+);
+
+pub const FULL_TEXT_SEARCH_FIELD: FieldSpec = enum_field(
+    F_FULL_TEXT_SEARCH,
+    "d4232326-022b-421e-b6d3-88e418f74327",
+    &USE_DONT_USE_VALUES,
+    "FullTextSearch",
+    "fullTextSearch",
+    "Use",
+    "DontUse",
+);
+
+const DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[
+    FILL_FROM_FILLING_VALUE_FIELD,
+    FILL_VALUE_FIELD,
+    INDEXING_FIELD,
+    FULL_TEXT_SEARCH_FIELD,
 ];
 
 const HIERARCHICAL_DB_OBJECT_ATTRIBUTE_FIELDS: &[FieldSpec] = &[enum_field(

@@ -332,6 +332,27 @@ pub fn decode_metadata_xml_node(
     Ok(object)
 }
 
+/// A sparse XML patch keeps the generated type identities of its active row.
+/// The ordinary XML decoder still requires a complete InternalInfo section.
+pub fn decode_xml_patch(
+    node: &XmlNode,
+    active: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let object = decode_xml_object_node_with_types(
+        node,
+        active.kind,
+        profile,
+        true,
+        resolver,
+        &[],
+        Some(&active.generated_types),
+    )?;
+    validate_profile_compatibility(&object, profile)?;
+    Ok(object)
+}
+
 fn decode_xml_object_node(
     obj_node: &XmlNode,
     kind: ObjectKind,
@@ -339,6 +360,26 @@ fn decode_xml_object_node(
     strict_unknown: bool,
     resolver: &dyn RefResolver,
     ancestor_namespaces: &[&[(String, String)]],
+) -> Result<IrObject> {
+    decode_xml_object_node_with_types(
+        obj_node,
+        kind,
+        profile,
+        strict_unknown,
+        resolver,
+        ancestor_namespaces,
+        None,
+    )
+}
+
+fn decode_xml_object_node_with_types(
+    obj_node: &XmlNode,
+    kind: ObjectKind,
+    profile: ProfileId,
+    strict_unknown: bool,
+    resolver: &dyn RefResolver,
+    ancestor_namespaces: &[&[(String, String)]],
+    active_types: Option<&[crate::ir::GeneratedTypeIr]>,
 ) -> Result<IrObject> {
     let schema = ResolvedSchema::resolve_cached(kind, profile);
     let uuid = obj_node
@@ -357,7 +398,9 @@ fn decode_xml_object_node(
     obj_namespaces.extend_from_slice(ancestor_namespaces);
     obj_namespaces.push(&obj_node.namespaces);
 
-    if !schema.produced_types.is_empty() {
+    if let Some(types) = active_types {
+        object.generated_types = types.to_vec();
+    } else if !schema.produced_types.is_empty() {
         let internal = obj_node
             .child("InternalInfo")
             .ok_or_else(|| anyhow!("<{}> missing <InternalInfo>", kind.xml_name()))?;
@@ -463,6 +506,23 @@ fn decode_xml_object_node(
         }
     }
 
+    // Adopted `Constant` omitting `<Type>` inherits its base configuration's `Type` if available.
+    if kind == ObjectKind::Constant
+        && object.is_adopted()
+        && object
+            .get(ibcmd_format_schema::basic_feature::F_TYPE)
+            .is_none()
+        && let Some(base_id) = object
+            .get(ibcmd_format_schema::md_object::F_EXTENDED_OBJECT)
+            .and_then(IrValue::as_str)
+        && let Some(inherited) = resolver.external_constant_pattern(base_id)
+    {
+        object.set(
+            ibcmd_format_schema::basic_feature::F_TYPE,
+            IrValue::TypePattern(inherited),
+        );
+    }
+
     if let Some(child_objects) = obj_node.child("ChildObjects") {
         let mut child_ns = obj_namespaces.clone();
         child_ns.push(&child_objects.namespaces);
@@ -511,6 +571,58 @@ fn decode_xml_object_node(
                     continue;
                 }
                 object.child_names.push(child.text.trim().to_owned());
+            }
+        } else if kind == ObjectKind::FilterCriterion {
+            for child in &child_objects.children {
+                match child.local.as_str() {
+                    "Form" => {
+                        object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                            kind: ObjectKind::Form,
+                            xml_tag: "Form".to_owned(),
+                            short_name: child.text.trim().to_owned(),
+                            uuid: String::new(),
+                        });
+                    }
+                    "Command" => {
+                        object.children.push(decode_xml_object_node(
+                            child,
+                            ObjectKind::FilterCriterionCommand,
+                            profile,
+                            strict_unknown,
+                            resolver,
+                            &child_ns,
+                        )?);
+                    }
+                    other if strict_unknown => {
+                        bail!("{kind:?}@{profile:?}: unexpected child <{other}> in <ChildObjects>");
+                    }
+                    _ => {}
+                }
+            }
+        } else if kind == ObjectKind::SettingsStorage {
+            for child in &child_objects.children {
+                match child.local.as_str() {
+                    "Form" => {
+                        object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                            kind: ObjectKind::Form,
+                            xml_tag: "Form".to_owned(),
+                            short_name: child.text.trim().to_owned(),
+                            uuid: String::new(),
+                        });
+                    }
+                    "Template" => {
+                        object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                            kind: ObjectKind::Template,
+                            xml_tag: "Template".to_owned(),
+                            short_name: child.text.trim().to_owned(),
+                            uuid: String::new(),
+                        });
+                    }
+                    other if strict_unknown => {
+                        bail!("{kind:?}@{profile:?}: unexpected child <{other}> in <ChildObjects>");
+                    }
+                    _ => {}
+                }
             }
         } else if !schema.inline_children.is_empty() {
             for child in &child_objects.children {
@@ -837,7 +949,8 @@ fn decode_xml_field(
 ) -> Result<IrValue> {
     match kind {
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_xml(node)?)),
-        ValueKind::DesignTimeRefList { expected_kind } => {
+        ValueKind::DesignTimeRefList { expected_kind }
+        | ValueKind::CompactDesignTimeRefList { expected_kind } => {
             if !node.text.trim().is_empty() {
                 bail!("<{}> holds unexpected direct text", node.local);
             }
@@ -856,6 +969,22 @@ fn decode_xml_field(
             }
             Ok(IrValue::RefList(refs))
         }
+        ValueKind::FunctionalOptionContent => {
+            let mut refs = Vec::with_capacity(node.children.len());
+            for item in &node.children {
+                if item.local != "Object" {
+                    bail!("<{}> holds unexpected child <{}>", node.local, item.local);
+                }
+                let text = item.text.trim();
+                if !text.is_empty() {
+                    refs.push(text.to_owned());
+                }
+            }
+            Ok(IrValue::RefList(refs))
+        }
+        ValueKind::CommonAttributeContent => Ok(IrValue::CommonAttributeContent(
+            crate::typed_value::decode_common_attribute_content_xml(node)?,
+        )),
         ValueKind::XdtoQName { .. } => decode_xml_xdto_qname(node, ancestor_namespaces),
         ValueKind::XdtoPackageList => decode_xml_xdto_packages(node),
         ValueKind::KeyValueStringList => decode_xml_key_value_strings(node),
@@ -1063,7 +1192,13 @@ fn encode_xml_object_node(
                         | ValueKind::Uuid
                         | ValueKind::Localized
                         | ValueKind::DesignTimeRef { .. }
+                        | ValueKind::WrappedDesignTimeRef { .. }
                         | ValueKind::DesignTimeRefList { .. }
+                        | ValueKind::CompactDesignTimeRefList { .. }
+                        | ValueKind::FunctionalOptionContent
+                        | ValueKind::CommonAttributeContent
+                        | ValueKind::Handler
+                        | ValueKind::EventName
                         | ValueKind::XdtoQName { .. }
                         | ValueKind::XdtoPackageList
                         | ValueKind::FieldRefList
@@ -1104,6 +1239,15 @@ fn encode_xml_object_node(
             }
             continue;
         };
+        if object.kind == ObjectKind::FilterCriterion
+            && spec.id == ibcmd_format_schema::filter_criterion::F_TYPE
+            && let IrValue::TypePattern(pattern) = value
+        {
+            let nodes = crate::type_pattern::encode_designer(pattern, resolver)?;
+            if nodes.iter().any(|n| n.tag == "TypeId") {
+                bail!("FilterCriterion type contains an unresolved type id");
+            }
+        }
         write_xml_field(
             out,
             &prop_indent,
@@ -1164,6 +1308,51 @@ fn encode_xml_object_node(
                     "{prop_indent}<{child_tag}>{}</{child_tag}>\r\n",
                     escape_xml(child_name)
                 ));
+            }
+            out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
+        }
+    } else if object.kind == ObjectKind::FilterCriterion {
+        if object.owned_refs.is_empty() && object.children.is_empty() {
+            out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
+        } else {
+            out.push_str(&format!("{inner_indent}<ChildObjects>\r\n"));
+            for owned in object.owned_refs.iter().filter(|r| r.xml_tag == "Form") {
+                out.push_str(&format!(
+                    "{prop_indent}<Form>{}</Form>\r\n",
+                    escape_xml(&owned.short_name)
+                ));
+            }
+            let cmd_schema =
+                ResolvedSchema::resolve_cached(ObjectKind::FilterCriterionCommand, profile);
+            for child in object
+                .children
+                .iter()
+                .filter(|c| c.kind == ObjectKind::FilterCriterionCommand)
+            {
+                encode_xml_object_node(
+                    out,
+                    child,
+                    profile,
+                    cmd_schema,
+                    resolver,
+                    &prop_indent,
+                    &next_parent,
+                )?;
+            }
+            out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
+        }
+    } else if object.kind == ObjectKind::SettingsStorage {
+        if object.owned_refs.is_empty() {
+            out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
+        } else {
+            out.push_str(&format!("{inner_indent}<ChildObjects>\r\n"));
+            for tag in ["Form", "Template"] {
+                for owned in object.owned_refs.iter().filter(|r| r.xml_tag == tag) {
+                    out.push_str(&format!(
+                        "{prop_indent}<{tag}>{}</{tag}>\r\n",
+                        escape_xml(&owned.short_name)
+                    ));
+                }
             }
             out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
         }
@@ -1367,14 +1556,26 @@ fn write_xml_field(
                 }
             } else {
                 out.push_str(&format!("{indent}<{tag}>\r\n"));
-                for r in refs {
-                    out.push_str(&format!(
-                        "{indent}\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
-                        escape_xml(r)
-                    ));
+                if value_kind == ValueKind::FunctionalOptionContent {
+                    for r in refs {
+                        out.push_str(&format!(
+                            "{indent}\t<xr:Object>{}</xr:Object>\r\n",
+                            escape_xml(r)
+                        ));
+                    }
+                } else {
+                    for r in refs {
+                        out.push_str(&format!(
+                            "{indent}\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
+                            escape_xml(r)
+                        ));
+                    }
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
+        }
+        IrValue::CommonAttributeContent(items) => {
+            crate::typed_value::write_common_attribute_content_xml(out, indent, tag, items);
         }
         IrValue::XdtoQName { namespace, name } => {
             if namespace.is_empty() && name.is_empty() {

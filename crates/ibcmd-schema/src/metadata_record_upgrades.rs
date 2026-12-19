@@ -162,11 +162,6 @@ impl AttributeWrapperUpgrade {
 /// Structural revisions are tested separately from adapter-owned list traversal.
 pub struct LegacyMetadataRecordLayout;
 impl LegacyMetadataRecordLayout {
-    /// The v14 owner has a usable header but lacks the ValueKey type pair.
-    pub fn constant_without_value_key(tag: &str, members: usize) -> bool {
-        tag == "14" && members == 12
-    }
-
     /// The present, zero-count payload is distinct from an absent collection.
     pub fn empty_standard_attribute_set(tag: Option<&str>, count: Option<&str>) -> bool {
         tag == Some("1") && count == Some("0")

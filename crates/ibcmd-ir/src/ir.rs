@@ -174,6 +174,14 @@ pub struct StandardAttributeIr {
     pub choice_parameters: Vec<ChoiceParameterIr>,
 }
 
+/// Canonical `<xr:Item>` entry inside `CommonAttribute.Content`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonAttributeContentItemIr {
+    pub metadata: String,
+    pub use_mode: String,
+    pub conditional_separation: String,
+}
+
 /// Canonical `<xr:Characteristic>` entry inside `<Characteristics>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CharacteristicIr {
@@ -212,6 +220,8 @@ pub enum IrValue {
     XdtoPackages(Vec<XdtoPackageRef>),
     /// Ordered `(key, value)` string list (e.g. `WebSocketClient.Headers`).
     KeyValueStrings(Vec<(String, String)>),
+    /// `CommonAttribute.Content` items.
+    CommonAttributeContent(Vec<CommonAttributeContentItemIr>),
     FieldRefList(Vec<String>),
     StandardAttributes(Vec<StandardAttributeIr>),
     Characteristics(Vec<CharacteristicIr>),
@@ -323,6 +333,7 @@ impl IrValue {
             (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
             (Self::XdtoPackages(v), None) => v.is_empty(),
             (Self::KeyValueStrings(v), None) => v.is_empty(),
+            (Self::CommonAttributeContent(v), None) => v.is_empty(),
             (Self::StandardAttributes(v), None) => v.is_empty(),
             (Self::Characteristics(v), None) => v.is_empty(),
             (Self::TypedValue(v), None) => v.is_undefined(),
@@ -357,11 +368,13 @@ impl IrValue {
                     .map_err(|_| anyhow::anyhow!("invalid unsigned integer value `{raw}`"))?;
                 Ok(Self::UInt(value))
             }
-            ValueKind::Str | ValueKind::WrappedStr { .. } => {
-                Ok(Self::Str(text.unwrap_or("").to_owned()))
-            }
+            ValueKind::Str
+            | ValueKind::WrappedStr { .. }
+            | ValueKind::Handler
+            | ValueKind::EventName => Ok(Self::Str(text.unwrap_or("").to_owned())),
             ValueKind::Uuid => Ok(Self::Uuid(text.unwrap_or("").trim().to_ascii_lowercase())),
-            ValueKind::DesignTimeRef { expected_kind } => {
+            ValueKind::DesignTimeRef { expected_kind }
+            | ValueKind::WrappedDesignTimeRef { expected_kind } => {
                 let trimmed = text.unwrap_or("").trim();
                 if !trimmed.is_empty()
                     && let Some(expected) = expected_kind
@@ -390,6 +403,9 @@ impl IrValue {
             }
             ValueKind::Localized
             | ValueKind::DesignTimeRefList { .. }
+            | ValueKind::CompactDesignTimeRefList { .. }
+            | ValueKind::FunctionalOptionContent
+            | ValueKind::CommonAttributeContent
             | ValueKind::XdtoQName { .. }
             | ValueKind::XdtoPackageList
             | ValueKind::KeyValueStringList
@@ -627,6 +643,12 @@ pub trait RefResolver {
     fn type_excludes_string(&self, _pattern: &Brace) -> Option<bool> {
         None
     }
+
+    /// Returns the inherited `Type` pattern of an extended `Constant` when an
+    /// adopted `Constant` omits `<Type>` in its XML.
+    fn external_constant_pattern(&self, _base_id: &str) -> Option<Brace> {
+        None
+    }
 }
 
 /// Simple in-memory [`RefResolver`] for tests and standalone conversions.
@@ -722,6 +744,7 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
             )
             || matches!(value, IrValue::XdtoPackages(v) if v.is_empty())
             || matches!(value, IrValue::KeyValueStrings(v) if v.is_empty())
+            || matches!(value, IrValue::CommonAttributeContent(v) if v.is_empty())
             || matches!(value, IrValue::StandardAttributes(v) if v.is_empty())
             || matches!(value, IrValue::Characteristics(v) if v.is_empty())
             || matches!(value, IrValue::TypedValue(v) if v.is_undefined())

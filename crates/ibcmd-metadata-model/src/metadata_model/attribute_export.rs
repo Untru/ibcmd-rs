@@ -222,179 +222,6 @@ pub(crate) fn attribute_properties(
     Ok(properties.children(tail))
 }
 
-// ---------------------------------------------------------------------------
-// The attribute body by property, in any XML order.
-
-/// The XML properties an attribute body `{27,...}` holds, by name: the md
-/// header, `Type`, and the 21 properties of its slots.
-pub(crate) const ATTRIBUTE_BODY_PROPERTIES: &[&str] = &[
-    "Name",
-    "Synonym",
-    "Comment",
-    "Type",
-    "PasswordMode",
-    "Format",
-    "EditFormat",
-    "ToolTip",
-    "MarkNegatives",
-    "Mask",
-    "MultiLine",
-    "ExtendedEdit",
-    "MinValue",
-    "MaxValue",
-    "FillFromFillingValue",
-    "FillValue",
-    "FillChecking",
-    "ChoiceFoldersAndItems",
-    "ChoiceParameterLinks",
-    "ChoiceParameters",
-    "QuickChoice",
-    "CreateOnInput",
-    "ChoiceForm",
-    "LinkByType",
-    "ChoiceHistoryOnInput",
-];
-
-/// A decoded attribute body: its header and its properties as XML elements
-/// by name, for an owner to place in its own order (a constant writes its
-/// own properties between `Type` and `PasswordMode` and has no fill value; a
-/// register dimension or resource adds its own): the general form of
-/// [`attribute_properties`].
-pub(crate) struct AttributeElements {
-    elements: Vec<(&'static str, Option<Element>)>,
-}
-
-impl AttributeElements {
-    /// The element of one property of [`ATTRIBUTE_BODY_PROPERTIES`], once.
-    pub fn take(&mut self, name: &str) -> Result<Element> {
-        self.elements
-            .iter_mut()
-            .find(|(candidate, _)| *candidate == name)
-            .and_then(|(_, element)| element.take())
-            .ok_or_else(|| anyhow!("attribute body has no <{name}> left"))
-    }
-
-    /// The elements of `order`: body properties are taken, any other name
-    /// comes from `extra` (the owner's own properties, by name).
-    pub fn ordered(
-        mut self,
-        order: &[&str],
-        mut extra: impl FnMut(&str) -> Result<Element>,
-    ) -> Result<Vec<Element>> {
-        let mut out = Vec::with_capacity(order.len());
-        for name in order {
-            if ATTRIBUTE_BODY_PROPERTIES.contains(name) {
-                out.push(self.take(name)?);
-            } else {
-                out.push(extra(name)?);
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// `{27,{2,<md base>,<pattern>},...}` -> its properties by name.
-pub(crate) fn attribute_elements(
-    body: &Brace,
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<AttributeElements> {
-    let names = &context.names;
-    let slots = list(body)?;
-    if atom(item(slots, 0)?)? != "27" || slots.len() != 23 {
-        bail!("not an attribute body: {}", short(body));
-    }
-    let typed = list(item(slots, 1)?)?;
-    let head = header(item(typed, 1)?)?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let pattern = item(typed, 2)?;
-    let elements = vec![
-        ("Name", name),
-        ("Synonym", synonym),
-        ("Comment", comment),
-        ("Type", type_element("Type", pattern, names)?),
-        ("PasswordMode", leaf("PasswordMode", bool_text(&slots[2])?)),
-        ("Format", localized_element("Format", &slots[3])?),
-        ("EditFormat", localized_element("EditFormat", &slots[18])?),
-        ("ToolTip", localized_element("ToolTip", &slots[4])?),
-        (
-            "MarkNegatives",
-            leaf("MarkNegatives", bool_text(&slots[5])?),
-        ),
-        ("Mask", leaf("Mask", xml_text(string(&slots[6])?))),
-        ("MultiLine", leaf("MultiLine", bool_text(&slots[7])?)),
-        ("ExtendedEdit", leaf("ExtendedEdit", bool_text(&slots[17])?)),
-        ("MinValue", value_element("MinValue", &slots[8], names)?),
-        ("MaxValue", value_element("MaxValue", &slots[9], names)?),
-        (
-            "FillFromFillingValue",
-            leaf("FillFromFillingValue", bool_text(&slots[20])?),
-        ),
-        ("FillValue", fill_value_element(&slots[19], pattern, names)?),
-        (
-            "FillChecking",
-            leaf("FillChecking", code_text(&slots[13], FILL_CHECKING)?),
-        ),
-        (
-            "ChoiceFoldersAndItems",
-            leaf(
-                "ChoiceFoldersAndItems",
-                code_text(&slots[10], CHOICE_FOLDERS_AND_ITEMS)?,
-            ),
-        ),
-        (
-            "ChoiceParameterLinks",
-            choice_parameter_links_element("ChoiceParameterLinks", &slots[14], owner, names)?,
-        ),
-        (
-            "ChoiceParameters",
-            choice_parameters_element("ChoiceParameters", &slots[16], names)?,
-        ),
-        (
-            "QuickChoice",
-            leaf("QuickChoice", code_text(&slots[12], QUICK_CHOICE)?),
-        ),
-        (
-            "CreateOnInput",
-            leaf("CreateOnInput", code_text(&slots[21], CREATE_ON_INPUT)?),
-        ),
-        (
-            "ChoiceForm",
-            leaf("ChoiceForm", reference_name(atom(&slots[11])?, names)?),
-        ),
-        (
-            "LinkByType",
-            link_by_type_element("LinkByType", &slots[15], owner, names)?,
-        ),
-        (
-            "ChoiceHistoryOnInput",
-            leaf(
-                "ChoiceHistoryOnInput",
-                code_text(&slots[22], CHOICE_HISTORY_ON_INPUT)?,
-            ),
-        ),
-    ];
-    Ok(AttributeElements {
-        elements: elements
-            .into_iter()
-            .map(|(name, element)| (name, Some(element)))
-            .collect(),
-    })
-}
-
-/// `{2,<md base>,<pattern>}` (a session parameter, a sequence dimension, the
-/// head of every attribute body) -> the header and the `Type` element.
-pub(crate) fn typed_header_elements(node: &Brace, names: &NameIndex) -> Result<(Header, Element)> {
-    let typed = list(node)?;
-    if atom(item(typed, 0)?)? != "2" {
-        bail!("not a typed header: {}", short(node));
-    }
-    Ok((
-        header(item(typed, 1)?)?,
-        type_element("Type", item(typed, 2)?, names)?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,22 +266,13 @@ mod tests {
                 ])
             );
             let direct = attribute_properties(&body, true, Vec::new(), owner, &context).unwrap();
-            let mut ordered = attribute_elements(&body, owner, &context).unwrap();
-            for fill in [
-                Element::child(&direct, "FillValue").unwrap().clone(),
-                ordered.take("FillValue").unwrap(),
-            ] {
-                assert_eq!(
-                    Element::attr(&fill, "nil"),
-                    nil.then_some("true"),
-                    "{types}"
-                );
-                assert_eq!(
-                    Element::attr(&fill, "type"),
-                    (!nil).then_some("xs:string"),
-                    "{types}"
-                );
-            }
+            let fill = Element::child(&direct, "FillValue").unwrap();
+            assert_eq!(Element::attr(fill, "nil"), nil.then_some("true"), "{types}");
+            assert_eq!(
+                Element::attr(fill, "type"),
+                (!nil).then_some("xs:string"),
+                "{types}"
+            );
         }
     }
 }

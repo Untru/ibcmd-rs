@@ -501,16 +501,43 @@ impl ModelNames for ibcmd_ir::ir::IrObject {
             && self.child_names.len() == self.child_uuids.len()
         {
             for (name, uuid) in self.child_names.iter().zip(&self.child_uuids) {
-                children.push((format!("{kind}.{}.{}", self.name(), name), uuid.clone()));
+                children.push((format!("{full_name}.{name}"), uuid.clone()));
             }
         }
+        // A rev-14 Constant omits ValueKey. Only complete type sets enter the index.
+        if self.kind == ibcmd_format_schema::ObjectKind::Constant
+            && types.len() != schema.produced_types.len()
+        {
+            types.clear();
+        }
+
+        let mut string_types = Vec::new();
+        let mut type_definition = None;
+        if self.kind == ibcmd_format_schema::ObjectKind::DefinedType
+            && let Some(pattern) = self
+                .get(ibcmd_format_schema::defined_type::F_TYPE)
+                .and_then(ibcmd_ir::IrValue::as_type_pattern)
+        {
+            if pattern.as_list().is_some_and(|entries| {
+                entries.iter().skip(1).any(|entry| {
+                    entry
+                        .as_list()
+                        .and_then(|fields| fields.first().and_then(Brace::as_str))
+                        == Some("S")
+                })
+            }) {
+                string_types.extend(types.iter().map(|g| g.type_id.clone()));
+            }
+            type_definition = Some(pattern.clone());
+        }
+
         Ok(ObjectNames {
             uuid: self.uuid.clone(),
             full_name,
             children,
             types,
-            string_types: Vec::new(),
-            type_definition: None,
+            string_types,
+            type_definition,
         })
     }
 }
