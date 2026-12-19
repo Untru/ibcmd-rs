@@ -335,7 +335,9 @@ fn encode_command_group(value: &IrValue, resolver: &dyn RefResolver, label: &str
         bail!("{label}: command group expects a reference");
     };
     let reference = reference.trim();
-    let uuid = if let Some((uuid, _)) = ibcmd_format_schema::form_commands::COMMON_COMMAND_GROUPS
+    let uuid = if reference.is_empty() {
+        NIL_UUID.to_owned()
+    } else if let Some((uuid, _)) = ibcmd_format_schema::form_commands::COMMON_COMMAND_GROUPS
         .iter()
         .find(|(_, name)| *name == reference)
     {
@@ -452,11 +454,7 @@ fn decode_field_value(
     label: &str,
 ) -> Result<IrValue> {
     match kind {
-        ValueKind::Bool => match as_i64(node, label)? {
-            0 => Ok(IrValue::Bool(false)),
-            1 => Ok(IrValue::Bool(true)),
-            other => bail!("{label}: invalid boolean wire code {other}"),
-        },
+        ValueKind::Bool => Ok(IrValue::Bool(crate::typed_value::decode_bool_wire(node)?)),
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
         ValueKind::UInt => Ok(IrValue::UInt(as_u64(node, label)?)),
         ValueKind::Str => Ok(IrValue::Str(to_lf(as_str(node, label)?))),
@@ -509,14 +507,20 @@ fn decode_field_value(
         ValueKind::CommandGroup => decode_command_group(node, resolver, label),
         ValueKind::Shortcut => decode_shortcut(node, label),
         ValueKind::TypeDescription => decode_type_pattern(node, label),
-        ValueKind::Enum(map) => {
-            let atom = as_atom(node, label)?;
-            let entry = map
-                .from_brace(atom)
-                .ok_or_else(|| anyhow!("{label}: unrecognized wire enum code `{atom}`"))?;
-            Ok(IrValue::Enum(entry.xml.map(str::to_owned)))
-        }
+        ValueKind::Enum(map) => Ok(IrValue::Enum(crate::typed_value::decode_enum_wire(
+            node, map,
+        )?)),
         ValueKind::VersionToken => Ok(IrValue::Enum(Some(decode_version_token(node, label)?))),
+        ValueKind::FieldRefList
+        | ValueKind::StandardAttributes
+        | ValueKind::Characteristics
+        | ValueKind::TypedValue
+        | ValueKind::LinkByType
+        | ValueKind::ChoiceParameterLinks
+        | ValueKind::ChoiceParameters
+        | ValueKind::EnumList(_) => {
+            bail!("{label}: structured value kind {kind:?} requires DB object codec")
+        }
     }
 }
 
@@ -651,7 +655,8 @@ pub fn decode_tuple_with_revision(
             SlotAccounting::RevisionTag
             | SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_) => {}
+            | SlotAccounting::FieldPairSecond(_)
+            | SlotAccounting::FieldGroup(_) => {}
             SlotAccounting::GeneratedTypeId(category) => {
                 let uuid = as_atom(&items[index], "generated type id")?.to_ascii_lowercase();
                 if !is_uuid(&uuid) {
@@ -674,7 +679,7 @@ pub fn decode_tuple_with_revision(
                 }
                 generated_value_ids.push((*category, uuid));
             }
-            SlotAccounting::Header => {
+            SlotAccounting::Header | SlotAccounting::WrappedHeader => {
                 let header = crate::md_header::MdObjectHeader::decode(&items[index])?;
                 object.uuid = header.uuid.clone();
                 for spec in &schema.fields {
@@ -871,7 +876,7 @@ pub fn encode_tuple_to(
             SlotAccounting::RevisionTag => {
                 tuple_items.push(Brace::atom(schema.revision.revision_tag));
             }
-            SlotAccounting::Header => {
+            SlotAccounting::Header | SlotAccounting::WrappedHeader => {
                 let name = schema
                     .fields
                     .iter()
@@ -932,7 +937,12 @@ pub fn encode_tuple_to(
                         _ => {}
                     }
                 }
-                tuple_items.push(header.encode_to(target.header)?);
+                let encoded = header.encode_to(target.header)?;
+                if matches!(accounting, SlotAccounting::WrappedHeader) {
+                    tuple_items.push(brace_list![Brace::num(0), encoded]);
+                } else {
+                    tuple_items.push(encoded);
+                }
             }
             SlotAccounting::ConstDefault(raw) => {
                 tuple_items.push(parse_const_default(raw)?);
@@ -999,7 +1009,9 @@ pub fn encode_tuple_to(
                     ),
                 }
             }
-            SlotAccounting::IgnoredWithoutOutput | SlotAccounting::DeferredUnmodeled => {
+            SlotAccounting::IgnoredWithoutOutput
+            | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::FieldGroup(_) => {
                 bail!(
                     "{} slot {index} cannot be encoded without explicit default",
                     schema.kind.xml_name()
@@ -1207,6 +1219,100 @@ pub fn encode_command_group_row(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     encode_standard_row(object, profile, resolver)
+}
+
+/// Decodes a complete historical or current `Catalog` descriptor row.
+pub fn decode_catalog_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    crate::db_object_codec::decode_db_object_row(
+        row,
+        &crate::db_object_codec::CATALOG_WIRE_SPEC,
+        profile,
+        resolver,
+    )
+}
+
+/// Encodes an `IrObject` as a `Catalog` descriptor row in `compat` layout.
+pub fn encode_catalog_row(
+    object: &IrObject,
+    profile: ProfileId,
+    compat: crate::ir::DbWriteCompat,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    crate::db_object_codec::encode_db_object_row(
+        object,
+        &crate::db_object_codec::CATALOG_WIRE_SPEC,
+        profile,
+        compat,
+        resolver,
+    )
+}
+
+/// Decodes a complete historical or current `Document` descriptor row.
+pub fn decode_document_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    crate::db_object_codec::decode_db_object_row(
+        row,
+        &crate::db_object_codec::DOCUMENT_WIRE_SPEC,
+        profile,
+        resolver,
+    )
+}
+
+/// Encodes an `IrObject` as a `Document` descriptor row in `compat` layout.
+pub fn encode_document_row(
+    object: &IrObject,
+    profile: ProfileId,
+    compat: crate::ir::DbWriteCompat,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    crate::db_object_codec::encode_db_object_row(
+        object,
+        &crate::db_object_codec::DOCUMENT_WIRE_SPEC,
+        profile,
+        compat,
+        resolver,
+    )
+}
+
+/// Fast identity-only decode of a `Catalog` row for name-index construction.
+pub fn decode_catalog_names(row: &Brace) -> Result<IrObject> {
+    crate::db_object_codec::decode_db_object_names(row, &crate::db_object_codec::CATALOG_WIRE_SPEC)
+}
+
+/// Fast identity-only decode of a `Document` row for name-index construction.
+pub fn decode_document_names(row: &Brace) -> Result<IrObject> {
+    crate::db_object_codec::decode_db_object_names(row, &crate::db_object_codec::DOCUMENT_WIRE_SPEC)
+}
+
+/// Decodes a `BasicForm` descriptor-only row (`CatalogForm` / `DocumentForm`).
+pub fn decode_form_descriptor_row(
+    row: &Brace,
+    kind: ObjectKind,
+    profile: ProfileId,
+) -> Result<IrObject> {
+    crate::db_object_codec::decode_form_descriptor_row(row, kind, profile)
+}
+
+/// Encodes a `BasicForm` descriptor-only row (`CatalogForm` / `DocumentForm`).
+pub fn encode_form_descriptor_row(object: &IrObject, profile: ProfileId) -> Result<Brace> {
+    crate::db_object_codec::encode_form_descriptor_row(object, profile)
+}
+
+/// Decodes an owned `Template` descriptor-only row (`{1, {2, <type>, <header>}, 0}`).
+pub fn decode_template_descriptor_row(row: &Brace, profile: ProfileId) -> Result<IrObject> {
+    crate::db_object_codec::decode_template_descriptor_row(row, profile)
+}
+
+/// Encodes an owned `Template` descriptor-only row (`{1, {2, <type>, <header>}, 0}`).
+pub fn encode_template_descriptor_row(object: &IrObject, profile: ProfileId) -> Result<Brace> {
+    crate::db_object_codec::encode_template_descriptor_row(object, profile)
 }
 
 /// Decodes a complete historical (`rev 20`/`21`) or current (`rev 22`) `Subsystem`
@@ -1852,10 +1958,12 @@ pub fn decode_form_root_trailer(
             SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::RevisionTag
             | SlotAccounting::Header
-            | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_)
+            | SlotAccounting::WrappedHeader
             | SlotAccounting::GeneratedTypeId(_)
-            | SlotAccounting::GeneratedValueId(_) => {}
+            | SlotAccounting::GeneratedValueId(_)
+            | SlotAccounting::FieldGroup(_)
+            | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::FieldPairSecond(_) => {}
         }
     }
     Ok(object)
@@ -1946,10 +2054,12 @@ pub fn decode_form_item_tail(
             SlotAccounting::IgnoredWithoutOutput
             | SlotAccounting::RevisionTag
             | SlotAccounting::Header
-            | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_)
+            | SlotAccounting::WrappedHeader
             | SlotAccounting::GeneratedTypeId(_)
-            | SlotAccounting::GeneratedValueId(_) => {}
+            | SlotAccounting::GeneratedValueId(_)
+            | SlotAccounting::FieldGroup(_)
+            | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::FieldPairSecond(_) => {}
         }
     }
     Ok(object)
@@ -2071,7 +2181,7 @@ fn extract_form_v59_logical_trailer(raw: &[Brace]) -> Result<Vec<Brace>> {
 }
 
 /// Small formatting helper to inspect a `Brace` inline for const checks.
-trait InlineBrace {
+pub(crate) trait InlineBrace {
     fn format_inline(&self) -> String;
 }
 

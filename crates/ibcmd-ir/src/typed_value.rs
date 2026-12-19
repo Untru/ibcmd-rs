@@ -1,0 +1,1992 @@
+//! Reusable codecs for heavy DB metadata value structures:
+//! - [`TypedValueIr`] (`MinValue`, `MaxValue`, `FillValue`, `ChoiceParameters`, `TypesFilterValue`)
+//! - [`LinkByTypeIr`], [`ChoiceParameterLinkIr`], [`ChoiceParameterIr`]
+//! - [`StandardAttributeIr`] (rev 13 & 14 bags + declarative Catalog 8-entry legacy synthesis)
+//! - [`CharacteristicIr`] (including empty `from`, orphan markers, and detached `0:<uuid>`)
+//! - `FieldRefList` (`InputByString`, `DataLockFields`) and `DataPath`
+//!
+//! Shared across `Catalog`, `Document`, and all Wave 2 DB metadata objects.
+
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow, bail};
+use ibcmd_format_schema::basic_db_object::{
+    CHARACTERISTIC_CLASS_ID, CHOICE_HISTORY_ON_INPUT_VALUES, CREATE_ON_INPUT_VALUES,
+    FIELD_REF_CLASS_ID, LOCALIZED_STRING_CLASS_ID, STANDARD_ATTRIBUTE_CLASS_ID,
+    USE_DONT_USE_VALUES,
+};
+use ibcmd_format_schema::basic_feature::{
+    FILL_CHECKING_VALUES, QUICK_CHOICE_VALUES, TYPE_REDUCTION_MODE_VALUES,
+};
+use ibcmd_format_schema::standard_attribute_bag as bag;
+use ibcmd_format_schema::{DESIGN_TIME_REFERENCE_CLASS_ID, ValueMap};
+use ibcmd_restructure::brace::{Brace, NIL_UUID};
+use ibcmd_restructure::brace_list;
+
+use crate::brace_codec::InlineBrace;
+use crate::ir::{
+    CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, DbWriteCompat, InvalidWireValue,
+    LinkByTypeIr, LocalizedText, RefResolver, StandardAttributeIr, TypedValueIr,
+};
+use crate::xml_codec::{XmlNode, escape_xml};
+
+/// `{"#",<this>,{0,<type>,<value>}}`: a design-time reference value.
+pub const DESIGN_TIME_REF_TYPE: &str = "5c14e26f-099b-4d37-84a6-b433d87400da";
+/// `{"#",<this>,<pattern>}`: a `v8:TypeDescription` value.
+pub const TYPE_DESCRIPTION_TYPE: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
+/// `{"#",<this>,<0 active | 1 passive | 2 active-passive>}`: `ent:AccountType`.
+pub const ACCOUNT_TYPE_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
+/// `{"#",<this>,{<count>,<items>...}}`: `v8:FixedArray`.
+pub const FIXED_ARRAY_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+
+const REF_FAMILIES: &[(&str, &str)] = &[
+    ("Catalog", "CatalogRef"),
+    ("Document", "DocumentRef"),
+    ("Enum", "EnumRef"),
+    ("ExchangePlan", "ExchangePlanRef"),
+    (
+        "ChartOfCharacteristicTypes",
+        "ChartOfCharacteristicTypesRef",
+    ),
+    ("ChartOfAccounts", "ChartOfAccountsRef"),
+    ("ChartOfCalculationTypes", "ChartOfCalculationTypesRef"),
+    ("BusinessProcess", "BusinessProcessRef"),
+    ("Task", "TaskRef"),
+];
+
+pub fn ref_type_prefix(kind: &str) -> Option<&'static str> {
+    REF_FAMILIES
+        .iter()
+        .find_map(|(family, prefix)| (*family == kind).then_some(*prefix))
+}
+
+pub fn ref_family(prefix: &str) -> Option<&'static str> {
+    REF_FAMILIES
+        .iter()
+        .find_map(|(family, candidate)| (*candidate == prefix).then_some(*family))
+}
+
+pub fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// Owner context (`Catalog`, `Catalog.Products`) for data paths and standard attributes.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnerContext<'a> {
+    pub kind: &'a str,
+    pub full_name: &'a str,
+}
+
+// ---------------------------------------------------------------------------
+// Standard-attribute marker tables (all DB metadata families)
+// ---------------------------------------------------------------------------
+
+pub fn standard_attribute_codes(kind: &str) -> Option<&'static [(&'static str, i64)]> {
+    Some(match kind {
+        "Catalog" => ibcmd_format_schema::catalog::STANDARD_ATTRIBUTES,
+        "Document" => ibcmd_format_schema::document::STANDARD_ATTRIBUTES,
+        "ExchangePlan" => ibcmd_restructure::descriptor::EXCHANGE_PLAN_STANDARD,
+        "ChartOfCharacteristicTypes" => ibcmd_restructure::descriptor::CCT_STANDARD,
+        "ChartOfAccounts" => ibcmd_restructure::descriptor::COA_STANDARD,
+        "ChartOfCalculationTypes" => ibcmd_restructure::descriptor::CCALC_STANDARD,
+        "BusinessProcess" => ibcmd_restructure::descriptor::BUSINESS_PROCESS_STANDARD,
+        "Task" => ibcmd_restructure::descriptor::TASK_STANDARD,
+        "Enum" => ibcmd_restructure::descriptor::ENUM_STANDARD,
+        "InformationRegister" => ibcmd_restructure::descriptor::INFORMATION_REGISTER_STANDARD,
+        "AccumulationRegister" => &[
+            ("RecordType", -9),
+            ("Active", -5),
+            ("LineNumber", -4),
+            ("Recorder", -3),
+            ("Period", -2),
+        ],
+        "AccountingRegister" => &[
+            ("PeriodAdjustment", -30),
+            ("Account", -10),
+            ("RecordType", -9),
+            ("Active", -5),
+            ("LineNumber", -4),
+            ("Recorder", -3),
+            ("Period", -2),
+        ],
+        "CalculationRegister" => &[
+            ("RegistrationPeriod", -13),
+            ("ReversingEntry", -11),
+            ("Active", -10),
+            ("EndOfBasePeriod", -9),
+            ("BegOfBasePeriod", -8),
+            ("EndOfActionPeriod", -7),
+            ("BegOfActionPeriod", -6),
+            ("ActionPeriod", -5),
+            ("CalculationType", -4),
+            ("LineNumber", -3),
+            ("Recorder", -2),
+        ],
+        "DocumentJournal" => &[
+            ("Type", -60003),
+            ("Ref", -101),
+            ("Date", -100),
+            ("Posted", -7),
+            ("DeletionMark", -4),
+            ("Number", -2),
+        ],
+        _ => return None,
+    })
+}
+
+pub fn line_number_marker(kind: &str) -> i64 {
+    ibcmd_restructure::descriptor::line_number_marker(kind)
+}
+
+pub fn standard_attribute_name(base: &str, code: i64) -> Result<String> {
+    let kind = base.split('.').next().unwrap_or_default();
+    if base.contains(".TabularSection.") && code == line_number_marker(kind) {
+        return Ok("LineNumber".to_owned());
+    }
+    standard_attribute_codes(kind)
+        .and_then(|table| {
+            table
+                .iter()
+                .find_map(|(name, value)| (*value == code).then_some(*name))
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("no standard attribute {code} of {base}"))
+}
+
+// ---------------------------------------------------------------------------
+// Primitive helpers with typed InvalidWireValue errors
+// ---------------------------------------------------------------------------
+
+pub(crate) fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
+    node.as_list()
+        .ok_or_else(|| anyhow!("{label}: expected brace list"))
+}
+
+pub(crate) fn item<'a>(items: &'a [Brace], index: usize, label: &str) -> Result<&'a Brace> {
+    items
+        .get(index)
+        .ok_or_else(|| anyhow!("{label}: missing element at index {index}"))
+}
+
+pub(crate) fn as_atom<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
+    node.as_atom()
+        .ok_or_else(|| anyhow!("{label}: expected atom"))
+}
+
+pub(crate) fn as_str<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
+    node.as_str()
+        .ok_or_else(|| anyhow!("{label}: expected quoted string"))
+}
+
+pub(crate) fn as_i64(node: &Brace, label: &str) -> Result<i64> {
+    as_atom(node, label)?
+        .parse::<i64>()
+        .map_err(|_| anyhow!("{label}: expected integer"))
+}
+
+pub(crate) fn decode_bool_wire(node: &Brace) -> Result<bool> {
+    let raw = match node {
+        Brace::Atom(s) => s.as_str(),
+        _ => return Err(InvalidWireValue::Boolean(node.format_inline()).into()),
+    };
+    match raw {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        other => Err(InvalidWireValue::Boolean(other.to_owned()).into()),
+    }
+}
+
+pub(crate) fn decode_enum_wire(node: &Brace, map: &ValueMap) -> Result<Option<String>> {
+    let raw = match node {
+        Brace::Atom(s) => s.as_str(),
+        _ => return Err(InvalidWireValue::NonNumericEnumeration(node.format_inline()).into()),
+    };
+    let code = raw
+        .parse::<i64>()
+        .map_err(|_| InvalidWireValue::NonNumericEnumeration(raw.to_owned()))?;
+    let entry = map
+        .from_brace(raw)
+        .ok_or(InvalidWireValue::Enumeration(code))?;
+    Ok(entry.xml.map(str::to_owned))
+}
+
+pub(crate) fn decode_enum_xml_str(node: &Brace, map: &ValueMap) -> Result<String> {
+    decode_enum_wire(node, map)?.ok_or_else(|| anyhow!("enum wire code has no XML spelling"))
+}
+
+pub(crate) fn encode_enum_wire(value: &str, map: &ValueMap, label: &str) -> Result<Brace> {
+    let entry = map
+        .from_xml(Some(value))
+        .ok_or_else(|| anyhow!("{label}: unsupported enum value {value:?}"))?;
+    Ok(Brace::atom(entry.brace))
+}
+
+pub(crate) fn decode_localized_brace(node: &Brace, label: &str) -> Result<LocalizedText> {
+    let items = as_list(node, label)?;
+    let count = usize::try_from(as_i64(item(items, 0, label)?, label)?)
+        .map_err(|_| anyhow!("{label}: negative localized count"))?;
+    if count.checked_mul(2).and_then(|n| n.checked_add(1)) != Some(items.len()) {
+        bail!(
+            "{label}: localized count {count} disagrees with {}",
+            items.len()
+        );
+    }
+    let mut out = Vec::with_capacity(count);
+    for pair in items[1..].as_chunks::<2>().0 {
+        out.push((
+            as_str(&pair[0], label)?.to_owned(),
+            as_str(&pair[1], label)?.replace("\r\n", "\n"),
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn encode_localized_brace(pairs: &[(String, String)]) -> Brace {
+    let mut items = Vec::with_capacity(1 + 2 * pairs.len());
+    items.push(Brace::num(pairs.len() as i64));
+    for (lang, text) in pairs {
+        items.push(Brace::str(lang));
+        items.push(Brace::str(text.replace('\n', "\r\n")));
+    }
+    Brace::List(items)
+}
+
+pub(crate) fn resolve_uuid_or_explicit(
+    reference: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
+    let trimmed = reference.trim();
+    let explicit = trimmed.strip_prefix("0:").unwrap_or(trimmed);
+    if is_uuid(explicit) {
+        return Ok(explicit.to_ascii_lowercase());
+    }
+    resolver
+        .uuid_of(trimmed)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| anyhow!("unresolved reference {trimmed}"))
+}
+
+pub(crate) fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
+    let uuid = uuid.trim().to_ascii_lowercase();
+    if uuid == NIL_UUID {
+        return Ok(String::new());
+    }
+    if let Some(name) = resolver.name_of(&uuid) {
+        return Ok(name.to_owned());
+    }
+    if resolver.allow_raw_unresolved_refs() {
+        return Ok(uuid);
+    }
+    Err(anyhow!("no name for uuid {uuid}"))
+}
+
+// ---------------------------------------------------------------------------
+// Field references & Data paths
+// ---------------------------------------------------------------------------
+
+pub fn encode_field_ref(path: &str, resolver: &dyn RefResolver) -> Result<Brace> {
+    let path = path.trim();
+    if let Some((owner, name)) = path.rsplit_once(".StandardAttribute.") {
+        let kind = owner.split('.').next().unwrap_or_default();
+        let marker = if owner.contains(".TabularSection.") && name == "LineNumber" {
+            line_number_marker(kind)
+        } else {
+            standard_attribute_codes(kind)
+                .and_then(|table| {
+                    table
+                        .iter()
+                        .find_map(|(candidate, v)| (*candidate == name).then_some(*v))
+                })
+                .ok_or_else(|| anyhow!("no standard attribute marker for {path}"))?
+        };
+        return Ok(brace_list![Brace::num(marker)]);
+    }
+    let uuid = resolve_uuid_or_explicit(path, resolver)?;
+    Ok(brace_list![Brace::num(0), Brace::uuid(&uuid)])
+}
+
+pub fn decode_field_ref(segment: &Brace, base: &str, resolver: &dyn RefResolver) -> Result<String> {
+    let fields = as_list(segment, "field ref")?;
+    match fields {
+        [code] => {
+            let code = as_i64(code, "field ref marker")?;
+            match code {
+                0 => Ok("0".to_owned()),
+                -1 => Ok("-1".to_owned()),
+                _ => Ok(format!(
+                    "{base}.StandardAttribute.{}",
+                    standard_attribute_name(base, code)?
+                )),
+            }
+        }
+        [kind, uuid] if as_atom(kind, "field ref kind")? == "0" => {
+            let uuid = as_atom(uuid, "field ref uuid")?;
+            resolver
+                .name_of(uuid)
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("no name for field {uuid}"))
+        }
+        _ => bail!("unsupported field reference {}", segment.format_inline()),
+    }
+}
+
+pub fn decode_field_ref_list_brace(
+    node: &Brace,
+    base: &str,
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Vec<String>> {
+    let outer = as_list(node, label)?;
+    let body = as_list(item(outer, 1, label)?, label)?;
+    let count = usize::try_from(as_i64(item(body, 1, label)?, label)?)
+        .map_err(|_| anyhow!("{label}: negative field count"))?;
+    let mut out = Vec::with_capacity(count);
+    for entry in body.iter().skip(2).take(count) {
+        let segment = item(as_list(entry, label)?, 2, label)?;
+        out.push(decode_field_ref(segment, base, resolver)?);
+    }
+    Ok(out)
+}
+
+pub fn encode_field_ref_list_brace(fields: &[String], resolver: &dyn RefResolver) -> Result<Brace> {
+    let mut items = Vec::with_capacity(2 + fields.len());
+    items.push(Brace::num(0));
+    items.push(Brace::num(fields.len() as i64));
+    for field in fields {
+        items.push(brace_list![
+            Brace::str("#"),
+            Brace::uuid(FIELD_REF_CLASS_ID),
+            encode_field_ref(field, resolver)?,
+        ]);
+    }
+    Ok(brace_list![Brace::num(1), Brace::List(items)])
+}
+
+fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
+    const EXT_DIMENSION: &str = "91162600-3161-4326-89a0-4a7cecd5092a";
+    const EXT_DIMENSION_TYPE: &str = "b3b48b29-d652-47ab-9d21-7e06768c31b5";
+    if owner_kind != "AccountingRegister" {
+        return None;
+    }
+    let (class, number) = match name.strip_prefix("ExtDimensionType") {
+        Some(number) => (EXT_DIMENSION_TYPE, number),
+        None => (EXT_DIMENSION, name.strip_prefix("ExtDimension")?),
+    };
+    let number: i64 = number.parse().ok()?;
+    Some(brace_list![Brace::num(number - 1), Brace::uuid(class)])
+}
+
+pub fn encode_data_path(text: &str, resolver: &dyn RefResolver) -> Result<Vec<Brace>> {
+    let text = text.trim();
+    if text == "0" || text.is_empty() {
+        return Ok(vec![brace_list![Brace::num(0)]]);
+    }
+    if let Ok(code) = text.parse::<i64>() {
+        return Ok(vec![brace_list![Brace::num(code)]]);
+    }
+    if text.contains('/') {
+        let mut segments = Vec::new();
+        for segment in text.split('/') {
+            segments.extend(encode_data_path(segment, resolver)?);
+        }
+        return Ok(segments);
+    }
+    if let Some((kind, uuid)) = text.split_once(':') {
+        if !is_uuid(uuid) {
+            bail!("unsupported data path segment {text:?}");
+        }
+        return Ok(vec![brace_list![Brace::atom(kind), Brace::uuid(uuid)]]);
+    }
+    let parts = text.split('.').collect::<Vec<_>>();
+    if parts.len() < 2 || parts.len() % 2 != 0 {
+        bail!("unsupported data path {text}");
+    }
+    let owner = format!("{}.{}", parts[0], parts[1]);
+    if parts.len() == 2 {
+        return Ok(vec![brace_list![
+            Brace::num(0),
+            Brace::uuid(&resolve_uuid_or_explicit(&owner, resolver)?),
+        ]]);
+    }
+    let mut segments = Vec::new();
+    let mut prefix = owner;
+    let owner_kind = parts[0];
+    let mut in_section = false;
+    for pair in parts[2..].chunks(2) {
+        let (member_kind, member) = (pair[0], pair[1]);
+        if member_kind == "StandardAttribute" {
+            if let Some(segment) = ext_dimension_segment(owner_kind, member) {
+                segments.push(segment);
+                continue;
+            }
+            let code = if in_section {
+                (member == "LineNumber").then(|| line_number_marker(owner_kind))
+            } else {
+                standard_attribute_codes(owner_kind).and_then(|table| {
+                    table
+                        .iter()
+                        .find_map(|(candidate, v)| (*candidate == member).then_some(*v))
+                })
+            }
+            .ok_or_else(|| {
+                anyhow!("unknown standard attribute {member} of {owner_kind} in {text}")
+            })?;
+            segments.push(brace_list![Brace::num(code)]);
+        } else {
+            prefix = format!("{prefix}.{member_kind}.{member}");
+            segments.push(brace_list![
+                Brace::num(0),
+                Brace::uuid(&resolve_uuid_or_explicit(&prefix, resolver)?),
+            ]);
+            if member_kind == "TabularSection" {
+                in_section = true;
+            }
+        }
+    }
+    Ok(segments)
+}
+
+pub fn decode_data_path(
+    segments: &[Brace],
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
+    if let [segment] = segments
+        && as_list(segment, "data path")?.len() == 1
+        && as_i64(&as_list(segment, "data path")?[0], "data path")? == 0
+    {
+        return Ok("0".to_owned());
+    }
+    if let Some(named) = named_data_path(segments, owner, resolver)? {
+        return Ok(named);
+    }
+    raw_data_path(segments)
+}
+
+fn named_data_path(
+    segments: &[Brace],
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<Option<String>> {
+    let inside = format!("{}.", owner.full_name);
+    let mut current: Option<String> = None;
+    for segment in segments {
+        let fields = as_list(segment, "data path segment")?;
+        match fields {
+            [code] => {
+                let code = as_i64(code, "data path code")?;
+                let base = current
+                    .clone()
+                    .unwrap_or_else(|| owner.full_name.to_owned());
+                let Ok(name) = standard_attribute_name(&base, code) else {
+                    return Ok(None);
+                };
+                current = Some(format!("{base}.StandardAttribute.{name}"));
+            }
+            [kind, uuid] if as_atom(kind, "data path kind")? == "0" => {
+                let Some(name) = resolver.name_of(as_atom(uuid, "data path uuid")?) else {
+                    return Ok(None);
+                };
+                if !name.starts_with(&inside) && name.matches('.').count() != 1 {
+                    return Ok(None);
+                }
+                current = Some(name.to_owned());
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(current)
+}
+
+fn raw_data_path(segments: &[Brace]) -> Result<String> {
+    let mut parts = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let fields = as_list(segment, "raw data path")?;
+        parts.push(match fields {
+            [code] => as_atom(code, "raw data path")?.to_owned(),
+            [kind, uuid] => format!("{}:{}", as_atom(kind, "kind")?, as_atom(uuid, "uuid")?),
+            _ => bail!("unsupported data path segment {}", segment.format_inline()),
+        });
+    }
+    Ok(parts.join("/"))
+}
+
+// ---------------------------------------------------------------------------
+// TypedValueIr <-> Brace & Designer XML
+// ---------------------------------------------------------------------------
+
+fn format_date_text(digits: &str) -> Result<String> {
+    if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("bad stored date {digits}");
+    }
+    Ok(format!(
+        "{}-{}-{}T{}:{}:{}",
+        &digits[0..4],
+        &digits[4..6],
+        &digits[6..8],
+        &digits[8..10],
+        &digits[10..12],
+        &digits[12..14]
+    ))
+}
+
+fn parse_date_digits(text: &str) -> Result<String> {
+    let digits: String = text.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if digits.len() != 14 {
+        bail!("bad dateTime value {text:?}");
+    }
+    Ok(digits)
+}
+
+pub fn decode_design_time_ref(
+    type_id: &str,
+    value: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
+    let type_id = type_id.to_ascii_lowercase();
+    let value = value.to_ascii_lowercase();
+    if type_id == NIL_UUID && value == NIL_UUID {
+        return Ok(String::new());
+    }
+    let owner = resolver
+        .type_name_of(&type_id)
+        .and_then(|type_name| {
+            let (prefix, object) = type_name.split_once('.')?;
+            let family = ref_family(prefix)?;
+            Some(format!("{family}.{object}"))
+        })
+        .or_else(|| resolver.base_design_time_owner(&type_id).map(str::to_owned));
+    if let Some(owner) = owner {
+        if value == NIL_UUID {
+            return Ok(format!("{owner}.EmptyRef"));
+        }
+        if let Some(full) = resolver.name_of(&value)
+            && full.starts_with(&format!("{owner}.EnumValue."))
+        {
+            return Ok(full.to_owned());
+        }
+        if let Some(item) = resolver.predefined_item_name(&value) {
+            return Ok(format!("{owner}.{item}"));
+        }
+        if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
+            return Ok(base_enum);
+        }
+    }
+    Ok(format!("{type_id}.{value}"))
+}
+
+pub fn encode_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<(String, String)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok((NIL_UUID.to_owned(), NIL_UUID.to_owned()));
+    }
+    if let Some((left, right)) = text.split_once('.')
+        && is_uuid(left)
+        && is_uuid(right)
+    {
+        return Ok((left.to_ascii_lowercase(), right.to_ascii_lowercase()));
+    }
+    let parts = text.split('.').collect::<Vec<_>>();
+    if parts.len() < 3 {
+        bail!("unsupported design-time reference {text}");
+    }
+    let (kind, name) = (parts[0], parts[1]);
+    let prefix = ref_type_prefix(kind).ok_or_else(|| anyhow!("{kind} has no reference type"))?;
+    let type_id = resolver
+        .type_id_of(&format!("{prefix}.{name}"))
+        .ok_or_else(|| anyhow!("no generated type {prefix}.{name}"))?
+        .to_ascii_lowercase();
+    let value_id = match &parts[2..] {
+        ["EmptyRef"] => NIL_UUID.to_owned(),
+        ["EnumValue", value] => resolver
+            .uuid_of(&format!("{kind}.{name}.EnumValue.{value}"))
+            .ok_or_else(|| anyhow!("unknown enum value {text}"))?
+            .to_ascii_lowercase(),
+        [item] => resolver
+            .predefined_item_id(kind, name, item)?
+            .ok_or_else(|| anyhow!("unknown predefined item {kind}.{name}.{item}"))?,
+        _ => bail!("unsupported design-time reference {text}"),
+    };
+    Ok((type_id, value_id))
+}
+
+pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    let fields = as_list(node, "typed value")?;
+    let tag = fields.first().and_then(Brace::as_str).unwrap_or_default();
+    Ok(match tag {
+        "U" => TypedValueIr::Undefined,
+        "S" => TypedValueIr::String(
+            as_str(item(fields, 1, "typed string")?, "typed string")?.replace("\r\n", "\n"),
+        ),
+        "B" => TypedValueIr::Bool(decode_bool_wire(item(fields, 1, "typed bool")?)?),
+        "N" => TypedValueIr::Decimal(
+            as_atom(item(fields, 1, "typed decimal")?, "typed decimal")?.to_owned(),
+        ),
+        "D" => TypedValueIr::DateTime(format_date_text(as_atom(
+            item(fields, 1, "typed date")?,
+            "typed date",
+        )?)?),
+        "#" => {
+            let type_id = as_atom(item(fields, 1, "typed # class")?, "typed # class")?;
+            let payload = item(fields, 2, "typed # payload")?;
+            match type_id {
+                DESIGN_TIME_REF_TYPE => {
+                    let pair = as_list(payload, "design-time ref")?;
+                    TypedValueIr::DesignTimeRef(decode_design_time_ref(
+                        as_atom(
+                            item(pair, 1, "design-time ref type")?,
+                            "design-time ref type",
+                        )?,
+                        as_atom(
+                            item(pair, 2, "design-time ref value")?,
+                            "design-time ref value",
+                        )?,
+                        resolver,
+                    )?)
+                }
+                DESIGN_TIME_REFERENCE_CLASS_ID => {
+                    let reference = as_list(payload, "md object ref")?;
+                    let uuid = as_atom(
+                        item(reference, 1, "md object ref uuid")?,
+                        "md object ref uuid",
+                    )?;
+                    let name = resolver
+                        .name_of(uuid)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| uuid.to_owned());
+                    TypedValueIr::MdObjectRef(name)
+                }
+                TYPE_DESCRIPTION_TYPE => TypedValueIr::TypeDescription(payload.clone()),
+                ACCOUNT_TYPE_TYPE => TypedValueIr::AccountType(
+                    match as_i64(payload, "account type")? {
+                        0 => "Active",
+                        1 => "Passive",
+                        2 => "ActivePassive",
+                        other => bail!("unknown account type {other}"),
+                    }
+                    .to_owned(),
+                ),
+                FIXED_ARRAY_TYPE => {
+                    let members = as_list(payload, "fixed array")?;
+                    let count = usize::try_from(as_i64(
+                        item(members, 0, "fixed array count")?,
+                        "fixed array count",
+                    )?)
+                    .map_err(|_| anyhow!("negative fixed array count"))?;
+                    let mut out = Vec::with_capacity(count);
+                    for member in members.iter().skip(1).take(count) {
+                        out.push(decode_typed_value_brace(member, resolver)?);
+                    }
+                    TypedValueIr::FixedArray(out)
+                }
+                other => bail!("unsupported typed value {other}"),
+            }
+        }
+        other => bail!("unsupported typed value tag {other:?}"),
+    })
+}
+
+pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver) -> Result<Brace> {
+    Ok(match value {
+        TypedValueIr::Undefined => brace_list![Brace::str("U")],
+        TypedValueIr::String(s) => {
+            brace_list![Brace::str("S"), Brace::str(s.replace('\n', "\r\n"))]
+        }
+        TypedValueIr::Bool(b) => brace_list![Brace::str("B"), Brace::flag(*b)],
+        TypedValueIr::Decimal(n) => brace_list![Brace::str("N"), Brace::atom(n.trim())],
+        TypedValueIr::DateTime(dt) => {
+            brace_list![Brace::str("D"), Brace::atom(parse_date_digits(dt)?)]
+        }
+        TypedValueIr::DesignTimeRef(text) => {
+            let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(DESIGN_TIME_REF_TYPE),
+                brace_list![Brace::num(0), Brace::uuid(&type_id), Brace::uuid(&value_id)],
+            ]
+        }
+        TypedValueIr::MdObjectRef(full_name) => {
+            let uuid = resolve_uuid_or_explicit(full_name, resolver)?;
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(DESIGN_TIME_REFERENCE_CLASS_ID),
+                brace_list![Brace::num(1), Brace::uuid(&uuid)],
+            ]
+        }
+        TypedValueIr::TypeDescription(pattern) => {
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(TYPE_DESCRIPTION_TYPE),
+                pattern.clone(),
+            ]
+        }
+        TypedValueIr::AccountType(text) => {
+            let code = match text.trim() {
+                "Active" => 0,
+                "Passive" => 1,
+                "ActivePassive" => 2,
+                other => bail!("unsupported account type {other}"),
+            };
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(ACCOUNT_TYPE_TYPE),
+                Brace::num(code),
+            ]
+        }
+        TypedValueIr::FixedArray(items) => {
+            let mut list = Vec::with_capacity(items.len() + 1);
+            list.push(Brace::num(items.len() as i64));
+            for member in items {
+                list.push(encode_typed_value_brace(member, resolver)?);
+            }
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(FIXED_ARRAY_TYPE),
+                Brace::List(list),
+            ]
+        }
+    })
+}
+
+pub fn decode_typed_value_xml(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    if node
+        .attr("xsi:nil")
+        .or_else(|| node.attr("nil"))
+        .is_some_and(|v| v == "true")
+    {
+        return Ok(TypedValueIr::Undefined);
+    }
+    let xsi_type = node.attr("xsi:type").or_else(|| node.attr("type"));
+    match xsi_type {
+        Some("xs:string") => Ok(TypedValueIr::String(node.text.clone())),
+        Some("xs:boolean") => Ok(TypedValueIr::Bool(node.text.trim() == "true")),
+        Some("xs:decimal") => Ok(TypedValueIr::Decimal(node.text.trim().to_owned())),
+        Some("xs:dateTime") => Ok(TypedValueIr::DateTime(node.text.trim().to_owned())),
+        Some("xr:DesignTimeRef") => Ok(TypedValueIr::DesignTimeRef(node.text.trim().to_owned())),
+        Some("xr:MDObjectRef") => Ok(TypedValueIr::MdObjectRef(node.text.trim().to_owned())),
+        Some("v8:TypeDescription") => Ok(TypedValueIr::TypeDescription(
+            crate::type_pattern::decode_designer(node, resolver)?,
+        )),
+        Some("ent:AccountType") => Ok(TypedValueIr::AccountType(node.text.trim().to_owned())),
+        Some("v8:FixedArray") => {
+            let mut items = Vec::new();
+            for child in &node.children {
+                if child.local == "Value" {
+                    items.push(decode_typed_value_xml(child, resolver)?);
+                }
+            }
+            Ok(TypedValueIr::FixedArray(items))
+        }
+        Some(other) => bail!("unsupported value type {other}"),
+        None if node.children.is_empty() && node.text.trim().is_empty() => {
+            Ok(TypedValueIr::Undefined)
+        }
+        None => bail!("value without xsi:type: {:?}", node.text),
+    }
+}
+
+pub fn write_typed_value_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    value: &TypedValueIr,
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    match value {
+        TypedValueIr::Undefined => {
+            out.push_str(&format!("{indent}<{tag} xsi:nil=\"true\"/>\r\n"));
+        }
+        TypedValueIr::String(s) => {
+            if s.is_empty() {
+                out.push_str(&format!("{indent}<{tag} xsi:type=\"xs:string\"/>\r\n"));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"xs:string\">{}</{tag}>\r\n",
+                    escape_xml(s)
+                ));
+            }
+        }
+        TypedValueIr::Bool(b) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"xs:boolean\">{}</{tag}>\r\n",
+                if *b { "true" } else { "false" }
+            ));
+        }
+        TypedValueIr::Decimal(n) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"xs:decimal\">{}</{tag}>\r\n",
+                escape_xml(n)
+            ));
+        }
+        TypedValueIr::DateTime(dt) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"xs:dateTime\">{}</{tag}>\r\n",
+                escape_xml(dt)
+            ));
+        }
+        TypedValueIr::DesignTimeRef(r) => {
+            if r.is_empty() {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"xr:DesignTimeRef\"/>\r\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"xr:DesignTimeRef\">{}</{tag}>\r\n",
+                    escape_xml(r)
+                ));
+            }
+        }
+        TypedValueIr::MdObjectRef(r) => {
+            if r.is_empty() {
+                out.push_str(&format!("{indent}<{tag} xsi:type=\"xr:MDObjectRef\"/>\r\n"));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"xr:MDObjectRef\">{}</{tag}>\r\n",
+                    escape_xml(r)
+                ));
+            }
+        }
+        TypedValueIr::TypeDescription(pattern) => {
+            let nodes = crate::type_pattern::encode_designer(pattern, resolver)?;
+            if nodes.is_empty() {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"v8:TypeDescription\"/>\r\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{indent}<{tag} xsi:type=\"v8:TypeDescription\">\r\n"
+                ));
+                crate::xml_codec::write_type_nodes(out, &nodes, &format!("{indent}\t"));
+                out.push_str(&format!("{indent}</{tag}>\r\n"));
+            }
+        }
+        TypedValueIr::AccountType(a) => {
+            out.push_str(&format!(
+                "{indent}<{tag} xsi:type=\"ent:AccountType\">{}</{tag}>\r\n",
+                escape_xml(a)
+            ));
+        }
+        TypedValueIr::FixedArray(items) => {
+            if items.is_empty() {
+                out.push_str(&format!("{indent}<{tag} xsi:type=\"v8:FixedArray\"/>\r\n"));
+            } else {
+                out.push_str(&format!("{indent}<{tag} xsi:type=\"v8:FixedArray\">\r\n"));
+                let child_indent = format!("{indent}\t");
+                for member in items {
+                    write_typed_value_xml(out, &child_indent, "v8:Value", member, resolver)?;
+                }
+                out.push_str(&format!("{indent}</{tag}>\r\n"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// LinkByType, ChoiceParameterLinks, ChoiceParameters
+// ---------------------------------------------------------------------------
+
+pub fn decode_link_by_type_brace(
+    node: &Brace,
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<Option<LinkByTypeIr>> {
+    let fields = as_list(node, "LinkByType")?;
+    let count = usize::try_from(as_i64(item(fields, 1, "LinkByType count")?, "LinkByType")?)
+        .map_err(|_| anyhow!("negative LinkByType segment count"))?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let segments = fields
+        .get(2..2 + count)
+        .ok_or_else(|| anyhow!("short LinkByType"))?;
+    let link_item = as_atom(item(fields, 2 + count, "LinkItem")?, "LinkItem")?.to_owned();
+    Ok(Some(LinkByTypeIr {
+        data_path: decode_data_path(segments, owner, resolver)?,
+        link_item,
+    }))
+}
+
+pub fn encode_link_by_type_brace(
+    link: Option<&LinkByTypeIr>,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let Some(link) = link else {
+        return Ok(brace_list![Brace::num(3), Brace::num(0), Brace::num(0)]);
+    };
+    let segments = encode_data_path(&link.data_path, resolver)?;
+    let mut items = Vec::with_capacity(3 + segments.len());
+    items.push(Brace::num(3));
+    items.push(Brace::num(segments.len() as i64));
+    items.extend(segments);
+    items.push(Brace::atom(link.link_item.trim()));
+    Ok(Brace::List(items))
+}
+
+pub fn decode_link_by_type_xml(node: &XmlNode) -> Option<LinkByTypeIr> {
+    let data_path = node.child_text("DataPath")?.trim().to_owned();
+    let link_item = node.child_text("LinkItem").unwrap_or("0").trim().to_owned();
+    Some(LinkByTypeIr {
+        data_path,
+        link_item,
+    })
+}
+
+pub fn write_link_by_type_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    link: Option<&LinkByTypeIr>,
+) {
+    let Some(link) = link else {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return;
+    };
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    out.push_str(&format!(
+        "{indent}\t<xr:DataPath>{}</xr:DataPath>\r\n",
+        escape_xml(&link.data_path)
+    ));
+    out.push_str(&format!(
+        "{indent}\t<xr:LinkItem>{}</xr:LinkItem>\r\n",
+        escape_xml(&link.link_item)
+    ));
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+}
+
+pub fn decode_choice_parameter_links_brace(
+    node: &Brace,
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<ChoiceParameterLinkIr>> {
+    let fields = as_list(node, "ChoiceParameterLinks")?;
+    let count = usize::try_from(as_i64(
+        item(fields, 1, "ChoiceParameterLinks count")?,
+        "ChoiceParameterLinks",
+    )?)
+    .map_err(|_| anyhow!("negative ChoiceParameterLinks count"))?;
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 2;
+    for _ in 0..count {
+        let name = as_str(item(fields, pos, "link name")?, "link name")?.to_owned();
+        let seg_count = usize::try_from(as_i64(
+            item(fields, pos + 1, "link segments")?,
+            "link segments",
+        )?)
+        .map_err(|_| anyhow!("negative link segment count"))?;
+        let segments = fields
+            .get(pos + 2..pos + 2 + seg_count)
+            .ok_or_else(|| anyhow!("short ChoiceParameterLink"))?;
+        let change = match as_atom(
+            item(fields, pos + 2 + seg_count, "ValueChange")?,
+            "ValueChange",
+        )? {
+            "0" => "Clear",
+            "1" => "DontChange",
+            other => bail!("unknown ValueChange {other}"),
+        };
+        out.push(ChoiceParameterLinkIr {
+            name,
+            data_path: decode_data_path(segments, owner, resolver)?,
+            value_change: change.to_owned(),
+        });
+        pos += 3 + seg_count;
+    }
+    Ok(out)
+}
+
+pub fn encode_choice_parameter_links_brace(
+    links: &[ChoiceParameterLinkIr],
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let mut items = vec![Brace::num(5006), Brace::num(links.len() as i64)];
+    for link in links {
+        items.push(Brace::str(&link.name));
+        let segments = encode_data_path(&link.data_path, resolver)?;
+        items.push(Brace::num(segments.len() as i64));
+        items.extend(segments);
+        items.push(match link.value_change.as_str() {
+            "Clear" => Brace::num(0),
+            "DontChange" => Brace::num(1),
+            other => bail!("unknown ValueChange {other:?}"),
+        });
+    }
+    Ok(Brace::List(items))
+}
+
+pub fn decode_choice_parameter_links_xml(node: &XmlNode) -> Result<Vec<ChoiceParameterLinkIr>> {
+    let mut out = Vec::new();
+    for child in &node.children {
+        if child.local != "Link" {
+            continue;
+        }
+        out.push(ChoiceParameterLinkIr {
+            name: child.child_text("Name").unwrap_or_default().to_owned(),
+            data_path: child.child_text("DataPath").unwrap_or_default().to_owned(),
+            value_change: child
+                .child_text("ValueChange")
+                .unwrap_or("Clear")
+                .trim()
+                .to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+pub fn write_choice_parameter_links_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    links: &[ChoiceParameterLinkIr],
+) {
+    if links.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return;
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    for link in links {
+        out.push_str(&format!("{indent}\t<xr:Link>\r\n"));
+        out.push_str(&format!(
+            "{indent}\t\t<xr:Name>{}</xr:Name>\r\n",
+            escape_xml(&link.name)
+        ));
+        out.push_str(&format!(
+            "{indent}\t\t<xr:DataPath xsi:type=\"xs:string\">{}</xr:DataPath>\r\n",
+            escape_xml(&link.data_path)
+        ));
+        out.push_str(&format!(
+            "{indent}\t\t<xr:ValueChange>{}</xr:ValueChange>\r\n",
+            escape_xml(&link.value_change)
+        ));
+        out.push_str(&format!("{indent}\t</xr:Link>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+}
+
+pub fn decode_choice_parameters_brace(
+    node: &Brace,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<ChoiceParameterIr>> {
+    let fields = as_list(node, "ChoiceParameters")?;
+    let count = usize::try_from(as_i64(
+        item(fields, 1, "ChoiceParameters count")?,
+        "ChoiceParameters",
+    )?)
+    .map_err(|_| anyhow!("negative ChoiceParameters count"))?;
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let name = as_str(item(fields, 2 + 2 * idx, "param name")?, "param name")?.to_owned();
+        let value = decode_typed_value_brace(item(fields, 3 + 2 * idx, "param value")?, resolver)?;
+        out.push(ChoiceParameterIr { name, value });
+    }
+    Ok(out)
+}
+
+pub fn encode_choice_parameters_brace(
+    params: &[ChoiceParameterIr],
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let mut items = Vec::with_capacity(2 + 2 * params.len());
+    items.push(Brace::num(0));
+    items.push(Brace::num(params.len() as i64));
+    for param in params {
+        items.push(Brace::str(&param.name));
+        items.push(encode_typed_value_brace(&param.value, resolver)?);
+    }
+    Ok(Brace::List(items))
+}
+
+pub fn decode_choice_parameters_xml(
+    node: &XmlNode,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<ChoiceParameterIr>> {
+    let mut out = Vec::new();
+    for child in &node.children {
+        if child.local != "item" {
+            continue;
+        }
+        let name = child.attr("name").unwrap_or_default().to_owned();
+        let value = match child.child("value") {
+            Some(v) => decode_typed_value_xml(v, resolver)?,
+            None => TypedValueIr::Undefined,
+        };
+        out.push(ChoiceParameterIr { name, value });
+    }
+    Ok(out)
+}
+
+pub fn write_choice_parameters_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    params: &[ChoiceParameterIr],
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    if params.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return Ok(());
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    let value_indent = format!("{indent}\t\t");
+    for param in params {
+        out.push_str(&format!(
+            "{indent}\t<app:item name=\"{}\">\r\n",
+            escape_xml(&param.name).replace('"', "&quot;")
+        ));
+        write_typed_value_xml(out, &value_indent, "app:value", &param.value, resolver)?;
+        out.push_str(&format!("{indent}\t</app:item>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// StandardAttributes (`{0}` or `{1, {1, N, {marker}, <class>, <bag>...}}`)
+// ---------------------------------------------------------------------------
+
+pub fn decode_standard_attributes_brace(
+    node: &Brace,
+    codes: &[(&'static str, i64)],
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<StandardAttributeIr>> {
+    let fields = as_list(node, "StandardAttributes")?;
+    let body = match fields {
+        [flag] if as_atom(flag, "StandardAttributes flag")? == "0" => return Ok(Vec::new()),
+        [flag, body] if as_atom(flag, "StandardAttributes flag")? == "1" => body,
+        _ => bail!("bad StandardAttributes {}", node.format_inline()),
+    };
+    let entries = as_list(body, "StandardAttributes body")?;
+    if as_atom(
+        item(entries, 0, "StandardAttributes body tag")?,
+        "StandardAttributes",
+    )? != "1"
+    {
+        bail!("not a standard attribute block");
+    }
+    let count = usize::try_from(as_i64(
+        item(entries, 1, "StandardAttributes count")?,
+        "StandardAttributes",
+    )?)
+    .map_err(|_| anyhow!("negative StandardAttributes count"))?;
+    if count == 0 {
+        bail!("empty standard attributes block {}", node.format_inline());
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut seen_markers = Vec::with_capacity(count);
+    for idx in 0..count {
+        let marker = as_list(
+            item(entries, 2 + 3 * idx, "std attr marker")?,
+            "std attr marker",
+        )?;
+        let code = as_i64(item(marker, 0, "std attr code")?, "std attr code")?;
+        if as_atom(
+            item(entries, 3 + 3 * idx, "std attr class")?,
+            "std attr class",
+        )? != STANDARD_ATTRIBUTE_CLASS_ID
+        {
+            bail!("unexpected standard attribute class");
+        }
+        let name = codes
+            .iter()
+            .find_map(|(n, v)| (*v == code).then_some(*n))
+            .ok_or_else(|| anyhow!("no standard attribute {code} for {}", owner.kind))?;
+        let bag_node = item(entries, 4 + 3 * idx, "std attr bag")?;
+        out.push(decode_standard_attribute_bag(
+            name, bag_node, owner, resolver,
+        )?);
+        seen_markers.push(code);
+    }
+
+    // Declarative historical Catalog rev-46/47 rule: 8-entry standard attribute list
+    // (`[-10, -8, -7, -6, -5, -4, -3, -2]`) omits `PredefinedDataName` (`-13`), which
+    // 8.3.27+ synthesizes as a copy of `Predefined` (`-10`) at index 0.
+    if owner.kind == "Catalog" && seen_markers == [-10, -8, -7, -6, -5, -4, -3, -2] {
+        let mut predefined_data_name = out[0].clone();
+        predefined_data_name.name = "PredefinedDataName".to_owned();
+        out.insert(0, predefined_data_name);
+    }
+
+    Ok(out)
+}
+
+fn decode_standard_attribute_bag(
+    name: &str,
+    bag_node: &Brace,
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<StandardAttributeIr> {
+    let fields = as_list(bag_node, "standard attribute bag")?;
+    let declared = usize::try_from(as_i64(item(fields, 1, "bag count")?, "bag count")?)
+        .map_err(|_| anyhow!("negative bag count"))?;
+    if fields.len() != 2 + 2 * declared {
+        bail!("bad standard attribute bag");
+    }
+    let mut values: HashMap<&str, &Brace> = HashMap::with_capacity(declared);
+    for pair in fields[2..].chunks(2) {
+        values.insert(as_atom(&pair[0], "bag key")?, &pair[1]);
+    }
+    let get = |key: &str| -> Result<&Brace> {
+        values
+            .get(key)
+            .copied()
+            .ok_or_else(|| anyhow!("standard attribute {name} has no {key}"))
+    };
+    let payload = |key: &str| -> Result<&Brace> { item(as_list(get(key)?, key)?, 2, key) };
+    let nested = |key: &str| -> Result<&Brace> { item(as_list(payload(key)?, key)?, 1, key) };
+    let flag =
+        |key: &str| -> Result<bool> { decode_bool_wire(item(as_list(get(key)?, key)?, 1, key)?) };
+    let text = |key: &str| -> Result<String> {
+        Ok(as_str(item(as_list(get(key)?, key)?, 1, key)?, key)?.replace("\r\n", "\n"))
+    };
+
+    let choice_form_ref = as_list(payload(bag::KEY_CHOICE_FORM)?, "ChoiceForm")?;
+    let choice_form = resolve_name_or_raw(
+        as_atom(item(choice_form_ref, 1, "ChoiceForm uuid")?, "ChoiceForm")?,
+        resolver,
+    )?;
+
+    let type_reduction_mode = match values.get(bag::KEY_TYPE_REDUCTION_MODE) {
+        None if name == "Owner" => Some("Deny".to_owned()),
+        None => Some("TransformValues".to_owned()),
+        Some(_) => Some(decode_enum_xml_str(
+            nested(bag::KEY_TYPE_REDUCTION_MODE)?,
+            &TYPE_REDUCTION_MODE_VALUES,
+        )?),
+    };
+
+    Ok(StandardAttributeIr {
+        name: name.to_owned(),
+        link_by_type: decode_link_by_type_brace(payload(bag::KEY_LINK_BY_TYPE)?, owner, resolver)?,
+        fill_checking: decode_enum_xml_str(
+            payload(bag::KEY_FILL_CHECKING)?,
+            &FILL_CHECKING_VALUES,
+        )?,
+        multi_line: flag(bag::KEY_MULTI_LINE)?,
+        fill_from_filling_value: flag(bag::KEY_FILL_FROM_FILLING_VALUE)?,
+        create_on_input: decode_enum_xml_str(
+            nested(bag::KEY_CREATE_ON_INPUT)?,
+            &CREATE_ON_INPUT_VALUES,
+        )?,
+        type_reduction_mode,
+        max_value: decode_typed_value_brace(get(bag::KEY_MAX_VALUE)?, resolver)?,
+        tool_tip: decode_localized_brace(payload(bag::KEY_TOOL_TIP)?, "ToolTip")?,
+        extended_edit: flag(bag::KEY_EXTENDED_EDIT)?,
+        format: decode_localized_brace(payload(bag::KEY_FORMAT)?, "Format")?,
+        choice_form,
+        quick_choice: decode_enum_xml_str(nested(bag::KEY_QUICK_CHOICE)?, &QUICK_CHOICE_VALUES)?,
+        choice_history_on_input: decode_enum_xml_str(
+            payload(bag::KEY_CHOICE_HISTORY_ON_INPUT)?,
+            &CHOICE_HISTORY_ON_INPUT_VALUES,
+        )?,
+        edit_format: decode_localized_brace(payload(bag::KEY_EDIT_FORMAT)?, "EditFormat")?,
+        password_mode: flag(bag::KEY_PASSWORD_MODE)?,
+        data_history: decode_enum_xml_str(nested(bag::KEY_DATA_HISTORY)?, &USE_DONT_USE_VALUES)?,
+        mark_negatives: flag(bag::KEY_MARK_NEGATIVES)?,
+        min_value: decode_typed_value_brace(get(bag::KEY_MIN_VALUE)?, resolver)?,
+        synonym: decode_localized_brace(payload(bag::KEY_SYNONYM)?, "Synonym")?,
+        comment: text(bag::KEY_COMMENT)?,
+        full_text_search: decode_enum_xml_str(
+            nested(bag::KEY_FULL_TEXT_SEARCH)?,
+            &USE_DONT_USE_VALUES,
+        )?,
+        choice_parameter_links: decode_choice_parameter_links_brace(
+            payload(bag::KEY_CHOICE_PARAMETER_LINKS)?,
+            owner,
+            resolver,
+        )?,
+        fill_value: decode_typed_value_brace(get(bag::KEY_FILL_VALUE)?, resolver)?,
+        mask: text(bag::KEY_MASK)?,
+        choice_parameters: decode_choice_parameters_brace(
+            payload(bag::KEY_CHOICE_PARAMETERS)?,
+            resolver,
+        )?,
+    })
+}
+
+pub fn encode_standard_attributes_brace(
+    attrs: &[StandardAttributeIr],
+    codes: &[(&'static str, i64)],
+    owner_kind: &str,
+    compat: DbWriteCompat,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    if attrs.is_empty() {
+        return Ok(brace_list![Brace::num(0)]);
+    }
+    let mut items = Vec::with_capacity(2 + 3 * attrs.len());
+    items.push(Brace::num(1));
+    items.push(Brace::num(attrs.len() as i64));
+    for attr in attrs {
+        let marker = codes
+            .iter()
+            .find_map(|(n, v)| (*n == attr.name).then_some(*v))
+            .ok_or_else(|| anyhow!("no marker for standard attribute {}", attr.name))?;
+        items.push(brace_list![Brace::num(marker)]);
+        items.push(Brace::uuid(STANDARD_ATTRIBUTE_CLASS_ID));
+        items.push(encode_standard_attribute_bag(
+            attr, owner_kind, compat, resolver,
+        )?);
+    }
+    Ok(brace_list![Brace::num(1), Brace::List(items)])
+}
+
+fn encode_standard_attribute_bag(
+    attr: &StandardAttributeIr,
+    owner_kind: &str,
+    compat: DbWriteCompat,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let typed = |type_uuid: &str, value: Brace| -> Brace {
+        brace_list![Brace::str("#"), Brace::uuid(type_uuid), value]
+    };
+    let nested = |type_uuid: &str, value: Brace| -> Brace {
+        typed(type_uuid, brace_list![Brace::uuid(type_uuid), value])
+    };
+    let boolean = |b: bool| brace_list![Brace::str("B"), Brace::flag(b)];
+    let text = |s: &str| brace_list![Brace::str("S"), Brace::str(s.replace('\n', "\r\n"))];
+    let loc = |pairs: &[(String, String)]| {
+        typed(LOCALIZED_STRING_CLASS_ID, encode_localized_brace(pairs))
+    };
+
+    let choice_form_uuid = if attr.choice_form.trim().is_empty() {
+        NIL_UUID.to_owned()
+    } else {
+        resolve_uuid_or_explicit(&attr.choice_form, resolver)?
+    };
+    let choice_form = typed(
+        DESIGN_TIME_REFERENCE_CLASS_ID,
+        brace_list![Brace::num(1), Brace::uuid(&choice_form_uuid)],
+    );
+
+    let modern = compat.is_modern();
+    let mut items = vec![
+        Brace::num(if modern { 14 } else { 13 }),
+        Brace::num(if modern { 25 } else { 24 }),
+    ];
+    let mut push = |key: &str, value: Brace| {
+        items.push(Brace::uuid(key));
+        items.push(value);
+    };
+
+    push(
+        bag::KEY_LINK_BY_TYPE,
+        typed(
+            bag::WRAPPER_LINK_BY_TYPE,
+            encode_link_by_type_brace(attr.link_by_type.as_ref(), resolver)?,
+        ),
+    );
+    push(
+        bag::KEY_FILL_CHECKING,
+        typed(
+            bag::WRAPPER_FILL_CHECKING,
+            encode_enum_wire(&attr.fill_checking, &FILL_CHECKING_VALUES, "FillChecking")?,
+        ),
+    );
+    push(bag::KEY_MULTI_LINE, boolean(attr.multi_line));
+    push(
+        bag::KEY_FILL_FROM_FILLING_VALUE,
+        boolean(attr.fill_from_filling_value),
+    );
+    push(
+        bag::KEY_CREATE_ON_INPUT,
+        nested(
+            bag::WRAPPER_CREATE_ON_INPUT,
+            encode_enum_wire(
+                &attr.create_on_input,
+                &CREATE_ON_INPUT_VALUES,
+                "CreateOnInput",
+            )?,
+        ),
+    );
+    if modern {
+        let reduction_code = match attr.type_reduction_mode.as_deref() {
+            Some(mode) => encode_enum_wire(mode, &TYPE_REDUCTION_MODE_VALUES, "TypeReductionMode")?,
+            None => {
+                let default_code = ibcmd_schema::legacy_standard_attribute_property_default(
+                    owner_kind,
+                    Some(&attr.name),
+                    "TypeReductionMode",
+                )
+                .unwrap_or(if attr.name == "Owner" { 2 } else { 0 });
+                Brace::num(default_code)
+            }
+        };
+        push(
+            bag::KEY_TYPE_REDUCTION_MODE,
+            nested(bag::WRAPPER_TYPE_REDUCTION_MODE, reduction_code),
+        );
+    }
+    push(
+        bag::KEY_MAX_VALUE,
+        encode_typed_value_brace(&attr.max_value, resolver)?,
+    );
+    push(bag::KEY_TOOL_TIP, loc(&attr.tool_tip));
+    push(bag::KEY_EXTENDED_EDIT, boolean(attr.extended_edit));
+    push(bag::KEY_FORMAT, loc(&attr.format));
+    push(bag::KEY_CHOICE_FORM, choice_form);
+    push(
+        bag::KEY_QUICK_CHOICE,
+        nested(
+            bag::WRAPPER_QUICK_CHOICE,
+            encode_enum_wire(&attr.quick_choice, &QUICK_CHOICE_VALUES, "QuickChoice")?,
+        ),
+    );
+    push(
+        bag::KEY_CHOICE_HISTORY_ON_INPUT,
+        typed(
+            bag::WRAPPER_CHOICE_HISTORY_ON_INPUT,
+            encode_enum_wire(
+                &attr.choice_history_on_input,
+                &CHOICE_HISTORY_ON_INPUT_VALUES,
+                "ChoiceHistoryOnInput",
+            )?,
+        ),
+    );
+    push(bag::KEY_EDIT_FORMAT, loc(&attr.edit_format));
+    push(bag::KEY_PASSWORD_MODE, boolean(attr.password_mode));
+    push(
+        bag::KEY_DATA_HISTORY,
+        nested(
+            bag::WRAPPER_DATA_HISTORY,
+            encode_enum_wire(&attr.data_history, &USE_DONT_USE_VALUES, "DataHistory")?,
+        ),
+    );
+    push(bag::KEY_MARK_NEGATIVES, boolean(attr.mark_negatives));
+    push(
+        bag::KEY_MIN_VALUE,
+        encode_typed_value_brace(&attr.min_value, resolver)?,
+    );
+    push(bag::KEY_SYNONYM, loc(&attr.synonym));
+    push(bag::KEY_COMMENT, text(&attr.comment));
+    push(
+        bag::KEY_FULL_TEXT_SEARCH,
+        nested(
+            bag::WRAPPER_FULL_TEXT_SEARCH,
+            encode_enum_wire(
+                &attr.full_text_search,
+                &USE_DONT_USE_VALUES,
+                "FullTextSearch",
+            )?,
+        ),
+    );
+    push(
+        bag::KEY_CHOICE_PARAMETER_LINKS,
+        typed(
+            bag::WRAPPER_CHOICE_PARAMETER_LINKS,
+            encode_choice_parameter_links_brace(&attr.choice_parameter_links, resolver)?,
+        ),
+    );
+    push(
+        bag::KEY_FILL_VALUE,
+        encode_typed_value_brace(&attr.fill_value, resolver)?,
+    );
+    push(bag::KEY_MASK, text(&attr.mask));
+    push(
+        bag::KEY_CHOICE_PARAMETERS,
+        typed(
+            bag::WRAPPER_CHOICE_PARAMETERS,
+            encode_choice_parameters_brace(&attr.choice_parameters, resolver)?,
+        ),
+    );
+    Ok(Brace::List(items))
+}
+
+pub fn decode_standard_attributes_xml(
+    node: &XmlNode,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<StandardAttributeIr>> {
+    let mut out = Vec::new();
+    for attr in &node.children {
+        if attr.local != "StandardAttribute" {
+            continue;
+        }
+        let name = attr.attr("name").unwrap_or_default().to_owned();
+        let loc = |tag: &str| -> Result<LocalizedText> {
+            match attr.child(tag) {
+                Some(child) => crate::xml_codec::decode_localized_xml(child),
+                None => Ok(Vec::new()),
+            }
+        };
+        let typed = |tag: &str| -> Result<TypedValueIr> {
+            match attr.child(tag) {
+                Some(child) => decode_typed_value_xml(child, resolver),
+                None => Ok(TypedValueIr::Undefined),
+            }
+        };
+        let boolean = |tag: &str| attr.child_text(tag).unwrap_or("false").trim() == "true";
+        let req_str = |tag: &str| -> Result<String> {
+            attr.child_text(tag)
+                .map(|s| s.trim().to_owned())
+                .ok_or_else(|| anyhow!("standard attribute {name} has no <{tag}>"))
+        };
+        out.push(StandardAttributeIr {
+            name: name.clone(),
+            link_by_type: attr.child("LinkByType").and_then(decode_link_by_type_xml),
+            fill_checking: req_str("FillChecking")?,
+            multi_line: boolean("MultiLine"),
+            fill_from_filling_value: boolean("FillFromFillingValue"),
+            create_on_input: req_str("CreateOnInput")?,
+            type_reduction_mode: attr
+                .child_text("TypeReductionMode")
+                .map(|s| s.trim().to_owned()),
+            max_value: typed("MaxValue")?,
+            tool_tip: loc("ToolTip")?,
+            extended_edit: boolean("ExtendedEdit"),
+            format: loc("Format")?,
+            choice_form: attr
+                .child_text("ChoiceForm")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            quick_choice: req_str("QuickChoice")?,
+            choice_history_on_input: req_str("ChoiceHistoryOnInput")?,
+            edit_format: loc("EditFormat")?,
+            password_mode: boolean("PasswordMode"),
+            data_history: req_str("DataHistory")?,
+            mark_negatives: boolean("MarkNegatives"),
+            min_value: typed("MinValue")?,
+            synonym: loc("Synonym")?,
+            comment: attr.child_text("Comment").unwrap_or_default().to_owned(),
+            full_text_search: req_str("FullTextSearch")?,
+            choice_parameter_links: match attr.child("ChoiceParameterLinks") {
+                Some(c) => decode_choice_parameter_links_xml(c)?,
+                None => Vec::new(),
+            },
+            fill_value: typed("FillValue")?,
+            mask: attr.child_text("Mask").unwrap_or_default().to_owned(),
+            choice_parameters: match attr.child("ChoiceParameters") {
+                Some(c) => decode_choice_parameters_xml(c, resolver)?,
+                None => Vec::new(),
+            },
+        });
+    }
+    Ok(out)
+}
+
+pub fn write_standard_attributes_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    attrs: &[StandardAttributeIr],
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    if attrs.is_empty() {
+        return Ok(());
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    let item_indent = format!("{indent}\t");
+    let prop_indent = format!("{indent}\t\t");
+    for attr in attrs {
+        out.push_str(&format!(
+            "{item_indent}<xr:StandardAttribute name=\"{}\">\r\n",
+            escape_xml(&attr.name)
+        ));
+        write_link_by_type_xml(
+            out,
+            &prop_indent,
+            "xr:LinkByType",
+            attr.link_by_type.as_ref(),
+        );
+        write_leaf(out, &prop_indent, "xr:FillChecking", &attr.fill_checking);
+        write_bool_leaf(out, &prop_indent, "xr:MultiLine", attr.multi_line);
+        write_bool_leaf(
+            out,
+            &prop_indent,
+            "xr:FillFromFillingValue",
+            attr.fill_from_filling_value,
+        );
+        write_leaf(out, &prop_indent, "xr:CreateOnInput", &attr.create_on_input);
+        let trm = attr
+            .type_reduction_mode
+            .as_deref()
+            .unwrap_or(if attr.name == "Owner" {
+                "Deny"
+            } else {
+                "TransformValues"
+            });
+        write_leaf(out, &prop_indent, "xr:TypeReductionMode", trm);
+        write_typed_value_xml(out, &prop_indent, "xr:MaxValue", &attr.max_value, resolver)?;
+        write_localized_xml(out, &prop_indent, "xr:ToolTip", &attr.tool_tip);
+        write_bool_leaf(out, &prop_indent, "xr:ExtendedEdit", attr.extended_edit);
+        write_localized_xml(out, &prop_indent, "xr:Format", &attr.format);
+        write_leaf(out, &prop_indent, "xr:ChoiceForm", &attr.choice_form);
+        write_leaf(out, &prop_indent, "xr:QuickChoice", &attr.quick_choice);
+        write_leaf(
+            out,
+            &prop_indent,
+            "xr:ChoiceHistoryOnInput",
+            &attr.choice_history_on_input,
+        );
+        write_localized_xml(out, &prop_indent, "xr:EditFormat", &attr.edit_format);
+        write_bool_leaf(out, &prop_indent, "xr:PasswordMode", attr.password_mode);
+        write_leaf(out, &prop_indent, "xr:DataHistory", &attr.data_history);
+        write_bool_leaf(out, &prop_indent, "xr:MarkNegatives", attr.mark_negatives);
+        write_typed_value_xml(out, &prop_indent, "xr:MinValue", &attr.min_value, resolver)?;
+        write_localized_xml(out, &prop_indent, "xr:Synonym", &attr.synonym);
+        write_leaf(out, &prop_indent, "xr:Comment", &attr.comment);
+        write_leaf(
+            out,
+            &prop_indent,
+            "xr:FullTextSearch",
+            &attr.full_text_search,
+        );
+        write_choice_parameter_links_xml(
+            out,
+            &prop_indent,
+            "xr:ChoiceParameterLinks",
+            &attr.choice_parameter_links,
+        );
+        write_typed_value_xml(
+            out,
+            &prop_indent,
+            "xr:FillValue",
+            &attr.fill_value,
+            resolver,
+        )?;
+        write_leaf(out, &prop_indent, "xr:Mask", &attr.mask);
+        write_choice_parameters_xml(
+            out,
+            &prop_indent,
+            "xr:ChoiceParameters",
+            &attr.choice_parameters,
+            resolver,
+        )?;
+        out.push_str(&format!("{item_indent}</xr:StandardAttribute>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Characteristics (`{0, {N, {"#", <CHARACTERISTIC>, {4, ...}}...}}`)
+// ---------------------------------------------------------------------------
+
+pub fn decode_characteristics_brace(
+    node: &Brace,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<CharacteristicIr>> {
+    let outer = as_list(node, "Characteristics")?;
+    let body = as_list(item(outer, 1, "Characteristics body")?, "Characteristics")?;
+    let count = usize::try_from(as_i64(
+        item(body, 0, "Characteristics count")?,
+        "Characteristics",
+    )?)
+    .map_err(|_| anyhow!("negative Characteristics count"))?;
+    let mut out = Vec::with_capacity(count);
+    for typed in body.iter().skip(1).take(count) {
+        let fields = as_list(
+            item(as_list(typed, "Characteristic")?, 2, "Characteristic body")?,
+            "Characteristic body",
+        )?;
+        let source = |idx: usize| -> Result<String> {
+            let reference = as_list(item(fields, idx, "Characteristic source")?, "source")?;
+            resolve_name_or_raw(
+                as_atom(item(reference, 1, "source uuid")?, "source")?,
+                resolver,
+            )
+        };
+        let types_from = source(1)?;
+        let values_from = source(2)?;
+        let field = |idx: usize, base: &str| -> Result<String> {
+            match fields.get(idx) {
+                None => Ok("-1".to_owned()),
+                Some(value) => {
+                    let payload = item(as_list(value, "Characteristic field")?, 1, "field")?;
+                    if base.is_empty() {
+                        match as_list(payload, "Characteristic field payload")? {
+                            [marker]
+                                if ibcmd_schema::characteristics::orphan_standard_attribute_marker(
+                                    as_atom(marker, "marker")?,
+                                )
+                                .is_some() =>
+                            {
+                                return Ok(as_atom(marker, "marker")?.to_owned());
+                            }
+                            [kind, uuid]
+                                if ibcmd_schema::characteristics::is_uuid_field_kind(as_atom(
+                                    kind, "kind",
+                                )?) =>
+                            {
+                                let uuid_str = as_atom(uuid, "uuid")?;
+                                if uuid_str == NIL_UUID {
+                                    bail!("an unresolved characteristic field has a nil UUID");
+                                }
+                                if resolver.name_of(uuid_str).is_some() {
+                                    bail!("a resolved characteristic field has no source");
+                                }
+                                if !is_uuid(uuid_str) {
+                                    bail!("invalid unresolved characteristic field: {uuid_str}");
+                                }
+                                return Ok(format!("0:{}", uuid_str.to_ascii_lowercase()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    decode_field_ref(payload, base, resolver)
+                }
+            }
+        };
+        out.push(CharacteristicIr {
+            types_from: types_from.clone(),
+            key_field: field(8, &types_from)?,
+            types_filter_field: field(6, &types_from)?,
+            types_filter_value: decode_typed_value_brace(
+                item(fields, 7, "TypesFilterValue")?,
+                resolver,
+            )?,
+            data_path_field: field(9, &types_from)?,
+            multiple_values_use_field: field(10, &types_from)?,
+            values_from: values_from.clone(),
+            object_field: field(3, &values_from)?,
+            type_field: field(4, &values_from)?,
+            value_field: field(5, &values_from)?,
+            multiple_values_key_field: field(11, &values_from)?,
+            multiple_values_order_field: field(12, &values_from)?,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_characteristic_field(
+    raw_text: &str,
+    from: &str,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let text = raw_text.trim();
+    let field = match text {
+        "" | "-1" => brace_list![Brace::num(-1)],
+        "0" => brace_list![Brace::num(0)],
+        _ if ibcmd_schema::characteristics::orphan_standard_attribute_marker(text).is_some() => {
+            if raw_text != text || !from.is_empty() {
+                bail!(
+                    "an unresolved characteristic standard attribute requires its exact marker and an empty source"
+                );
+            }
+            let marker = ibcmd_schema::characteristics::orphan_standard_attribute_marker(text)
+                .expect("checked above");
+            brace_list![Brace::num(i64::from(marker))]
+        }
+        _ if text.starts_with("0:") => {
+            let uuid = &text[2..];
+            if !is_uuid(uuid) {
+                bail!("invalid unresolved characteristic field: {text}");
+            }
+            brace_list![Brace::num(0), Brace::uuid(&uuid.to_ascii_lowercase())]
+        }
+        _ => encode_field_ref(text, resolver)?,
+    };
+    Ok(brace_list![Brace::num(1), field, Brace::num(0)])
+}
+
+pub fn encode_characteristics_brace(
+    items: &[CharacteristicIr],
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    let mut list = Vec::with_capacity(1 + items.len());
+    list.push(Brace::num(items.len() as i64));
+    for item in items {
+        let source = |from: &str| -> Result<Brace> {
+            if from.trim().is_empty() {
+                return Ok(brace_list![Brace::num(1), Brace::nil_uuid()]);
+            }
+            Ok(brace_list![
+                Brace::num(1),
+                Brace::uuid(&resolve_uuid_or_explicit(from, resolver)?),
+            ])
+        };
+        let body = brace_list![
+            Brace::num(4),
+            source(&item.types_from)?,
+            source(&item.values_from)?,
+            encode_characteristic_field(&item.object_field, &item.values_from, resolver)?,
+            encode_characteristic_field(&item.type_field, &item.values_from, resolver)?,
+            encode_characteristic_field(&item.value_field, &item.values_from, resolver)?,
+            encode_characteristic_field(&item.types_filter_field, &item.types_from, resolver)?,
+            encode_typed_value_brace(&item.types_filter_value, resolver)?,
+            encode_characteristic_field(&item.key_field, &item.types_from, resolver)?,
+            encode_characteristic_field(&item.data_path_field, &item.types_from, resolver)?,
+            encode_characteristic_field(
+                &item.multiple_values_use_field,
+                &item.types_from,
+                resolver
+            )?,
+            encode_characteristic_field(
+                &item.multiple_values_key_field,
+                &item.values_from,
+                resolver
+            )?,
+            encode_characteristic_field(
+                &item.multiple_values_order_field,
+                &item.values_from,
+                resolver
+            )?,
+        ];
+        list.push(brace_list![
+            Brace::str("#"),
+            Brace::uuid(CHARACTERISTIC_CLASS_ID),
+            body,
+        ]);
+    }
+    Ok(brace_list![Brace::num(0), Brace::List(list)])
+}
+
+pub fn decode_characteristics_xml(
+    node: &XmlNode,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<CharacteristicIr>> {
+    let mut out = Vec::new();
+    for item in &node.children {
+        if item.local != "Characteristic" {
+            continue;
+        }
+        let types = item
+            .child("CharacteristicTypes")
+            .ok_or_else(|| anyhow!("Characteristic has no CharacteristicTypes"))?;
+        let values = item
+            .child("CharacteristicValues")
+            .ok_or_else(|| anyhow!("Characteristic has no CharacteristicValues"))?;
+        let field = |parent: &XmlNode, tag: &str| parent.child_text(tag).unwrap_or("-1").to_owned();
+        let filter_value = match types.child("TypesFilterValue") {
+            Some(v) => decode_typed_value_xml(v, resolver)?,
+            None => TypedValueIr::Undefined,
+        };
+        out.push(CharacteristicIr {
+            types_from: types.attr("from").unwrap_or_default().to_owned(),
+            key_field: field(types, "KeyField"),
+            types_filter_field: field(types, "TypesFilterField"),
+            types_filter_value: filter_value,
+            data_path_field: field(types, "DataPathField"),
+            multiple_values_use_field: field(types, "MultipleValuesUseField"),
+            values_from: values.attr("from").unwrap_or_default().to_owned(),
+            object_field: field(values, "ObjectField"),
+            type_field: field(values, "TypeField"),
+            value_field: field(values, "ValueField"),
+            multiple_values_key_field: field(values, "MultipleValuesKeyField"),
+            multiple_values_order_field: field(values, "MultipleValuesOrderField"),
+        });
+    }
+    Ok(out)
+}
+
+pub fn write_characteristics_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    items: &[CharacteristicIr],
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    if items.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return Ok(());
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    let char_indent = format!("{indent}\t");
+    let group_indent = format!("{indent}\t\t");
+    let field_indent = format!("{indent}\t\t\t");
+    for item in items {
+        out.push_str(&format!("{char_indent}<xr:Characteristic>\r\n"));
+        out.push_str(&format!(
+            "{group_indent}<xr:CharacteristicTypes from=\"{}\">\r\n",
+            escape_xml(&item.types_from)
+        ));
+        write_leaf(out, &field_indent, "xr:KeyField", &item.key_field);
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:TypesFilterField",
+            &item.types_filter_field,
+        );
+        write_typed_value_xml(
+            out,
+            &field_indent,
+            "xr:TypesFilterValue",
+            &item.types_filter_value,
+            resolver,
+        )?;
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:DataPathField",
+            &item.data_path_field,
+        );
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:MultipleValuesUseField",
+            &item.multiple_values_use_field,
+        );
+        out.push_str(&format!("{group_indent}</xr:CharacteristicTypes>\r\n"));
+        out.push_str(&format!(
+            "{group_indent}<xr:CharacteristicValues from=\"{}\">\r\n",
+            escape_xml(&item.values_from)
+        ));
+        write_leaf(out, &field_indent, "xr:ObjectField", &item.object_field);
+        write_leaf(out, &field_indent, "xr:TypeField", &item.type_field);
+        write_leaf(out, &field_indent, "xr:ValueField", &item.value_field);
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:MultipleValuesKeyField",
+            &item.multiple_values_key_field,
+        );
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:MultipleValuesOrderField",
+            &item.multiple_values_order_field,
+        );
+        out.push_str(&format!("{group_indent}</xr:CharacteristicValues>\r\n"));
+        out.push_str(&format!("{char_indent}</xr:Characteristic>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Small XML writing helpers
+// ---------------------------------------------------------------------------
+
+fn write_leaf(out: &mut String, indent: &str, tag: &str, text: &str) {
+    if text.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+    } else {
+        out.push_str(&format!("{indent}<{tag}>{}</{tag}>\r\n", escape_xml(text)));
+    }
+}
+
+fn write_bool_leaf(out: &mut String, indent: &str, tag: &str, value: bool) {
+    out.push_str(&format!(
+        "{indent}<{tag}>{}</{tag}>\r\n",
+        if value { "true" } else { "false" }
+    ));
+}
+
+fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(String, String)]) {
+    if pairs.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return;
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    for (lang, text) in pairs {
+        out.push_str(&format!("{indent}\t<v8:item>\r\n"));
+        out.push_str(&format!(
+            "{indent}\t\t<v8:lang>{}</v8:lang>\r\n",
+            escape_xml(lang)
+        ));
+        if text.is_empty() {
+            out.push_str(&format!("{indent}\t\t<v8:content/>\r\n"));
+        } else {
+            out.push_str(&format!(
+                "{indent}\t\t<v8:content>{}</v8:content>\r\n",
+                escape_xml(text)
+            ));
+        }
+        out.push_str(&format!("{indent}\t</v8:item>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+}

@@ -732,11 +732,18 @@ fn catalog_real_native_xml_and_edt_roundtrip_both_profiles() {
             Some("Use")
         );
 
-        // Round-trip through EDT .mdo and verify every modeled property survives
+        // Round-trip through EDT .mdo and verify every EDT-modeled property survives
         let mdo = encode_edt_mdo(&ir, profile).expect("encode Catalog EDT");
         let from_mdo = decode_edt_mdo(mdo.as_bytes(), ObjectKind::Catalog, profile)
             .expect("decode Catalog EDT");
-        for spec in &ResolvedSchema::resolve(ObjectKind::Catalog, profile).fields {
+        assert_eq!(
+            from_mdo.get(ibcmd_format_schema::md_object::F_OBJECT_BELONGING),
+            Some(&IrValue::Str("Native".to_owned()))
+        );
+        for spec in ResolvedSchema::resolve(ObjectKind::Catalog, profile).edt_fields_iter() {
+            if spec.id == ibcmd_format_schema::md_object::F_OBJECT_BELONGING {
+                continue;
+            }
             assert_eq!(
                 from_mdo.get(spec.id),
                 ir.get(spec.id),
