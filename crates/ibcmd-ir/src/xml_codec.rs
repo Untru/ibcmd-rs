@@ -294,7 +294,10 @@ fn is_uuid(text: &str) -> bool {
 }
 
 fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
-    node.attr("xsi:type").or_else(|| node.attr("type"))
+    node.attrs.iter().find_map(|(k, v)| {
+        (k == "type" || k.rsplit_once(':').is_some_and(|(_, local)| local == "type"))
+            .then_some(v.as_str())
+    })
 }
 
 fn normalize_lf(text: &str) -> String {
