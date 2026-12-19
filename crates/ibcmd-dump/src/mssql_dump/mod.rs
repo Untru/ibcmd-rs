@@ -10801,20 +10801,26 @@ fn parse_indexed_generated_types_from_text(
     let mut entries = Vec::new();
     let header_index = metadata_header_field_index(&fields, &row.file_name);
 
-    // Historical information register revisions carry exactly the same generated
-    // type pairs. Select their schema without rewriting the stored row.
-    let schema_code = ibcmd_format_schema::basic_register::generated_type_code(
+    // Historical charts and registers keep their generated type pairs. Use
+    // the matching schema for both the slots and the DCS type-set policy.
+    use ibcmd_format_schema::{
+        basic_db_object, basic_register, chart_of_characteristic_types as chart,
+    };
+    let schema_code = match basic_db_object::owner_kind_and_folder_with_header(
         object_code,
         fields.len(),
         header_index,
-    );
+    ) {
+        Some((chart::KIND, _)) => chart::BASE.revision.revision_tag.parse().ok()?,
+        _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
+    };
     for schema in raw_generated_type_schemas() {
         if schema.matches(schema_code, header_index, &fields) {
             push_indexed_generated_type_slots(
                 &mut entries,
                 &fields,
                 schema.slots,
-                object_code,
+                schema_code,
                 &header.name,
             );
         }

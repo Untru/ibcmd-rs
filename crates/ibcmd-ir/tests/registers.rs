@@ -61,12 +61,34 @@ fn round_trip(
         decode_metadata_xml_with_resolver(xml.as_bytes(), obj.kind, profile, true, resolver)?;
     let rebuilt = encode_db_object_row(&imported, spec, profile, compat, resolver)?;
     assert_eq!(rebuilt, row, "{xml}");
-    let mdo=ibcmd_ir::edt_codec::encode_edt_mdo_with_resolver(&decoded,profile,resolver)?;
-    let restored=ibcmd_ir::edt_codec::decode_edt_mdo_with_resolver(mdo.as_bytes(),obj.kind,profile,resolver)?;
+    use ibcmd_ir::edt_codec::{encode_edt_inline_entity, encode_edt_mdo_with_resolver};
+    let mdo = if obj.kind == Kind::Recalculation {
+        encode_edt_inline_entity(&decoded, profile, "recalculations", "")?
+    } else {
+        encode_edt_mdo_with_resolver(&decoded, profile, resolver)?
+    };
+    if obj.kind == Kind::ExternalDataSource && !decoded.owned_refs.is_empty() {
+        assert!(
+            mdo.contains("<tables>ExternalDataSource.Example1.Table.Example2</tables>"),
+            "{mdo}"
+        );
+    }
+    if obj.kind == Kind::ExternalDataSourceTable {
+        assert!(
+            mdo.contains("<mdclass:Table ") && mdo.contains("<tableFields uuid="),
+            "{mdo}"
+        );
+    }
+    let restored = ibcmd_ir::edt_codec::decode_edt_mdo_with_resolver(
+        mdo.as_bytes(),
+        obj.kind,
+        profile,
+        resolver,
+    )?;
     assert_eq!(restored.children.len(), decoded.children.len());
-    assert_eq!(restored.owned_refs.len(),decoded.owned_refs.len());
-    let from_edt=encode_db_object_row(&restored,spec,profile,compat,resolver)?;
-    assert_eq!(from_edt,row,"EDT round trip of {:?}",obj.kind);
+    assert_eq!(restored.owned_refs.len(), decoded.owned_refs.len());
+    let from_edt = encode_db_object_row(&restored, spec, profile, compat, resolver)?;
+    assert_eq!(from_edt, row, "EDT round trip of {:?}", obj.kind);
     Ok((row, xml))
 }
 
@@ -173,6 +195,26 @@ fn accumulation_calculation_and_recalculation() -> Result<()> {
         });
         let (_, xml) = round_trip(&register, profile, &resolver)?;
         assert!(xml.contains("<Recalculation>Example4</Recalculation>"));
+        register.children.push(recalc.clone());
+        let mdo = ibcmd_ir::edt_codec::encode_edt_mdo_with_resolver(&register, profile, &resolver)?;
+        assert_eq!(mdo.matches("<recalculations").count(), 1);
+        let edt = ibcmd_ir::edt_codec::decode_edt_mdo_with_resolver(
+            mdo.as_bytes(),
+            register.kind,
+            profile,
+            &resolver,
+        )?;
+        let child = edt
+            .children
+            .iter()
+            .find(|c| c.kind == Kind::Recalculation)
+            .unwrap();
+        assert_eq!(child.name(), recalc.name());
+        assert_eq!(
+            child.children[0].get(ibcmd_format_schema::calculation_register::F_REGISTER_DIMENSION),
+            recalc.children[0].get(ibcmd_format_schema::calculation_register::F_REGISTER_DIMENSION)
+        );
+        assert_eq!(edt.owned_refs[0].uuid, recalc.uuid);
         let (_, xml) = round_trip(&recalc, profile, &resolver)?;
         assert!(xml.contains("RecalculationRecord.Example3.Example4"));
     }
@@ -227,7 +269,7 @@ fn external_data_source_with_table_cube_and_inline_function() -> Result<()> {
         );
         table.set(
             eds::F_UNFILLED_PARENT_VALUE,
-            IrValue::TypedValue(Default::default()),
+            IrValue::TypedValue(ibcmd_ir::ir::TypedValueIr::String("root".into())),
         );
         let (_, xml) = round_trip(&table, profile, &resolver)?;
         assert!(xml.contains("ExternalDataSourceTableRef.Example1.Example2"));

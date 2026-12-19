@@ -23230,6 +23230,38 @@ fn a_data_processor_of_revision_16_indexes_its_object_and_manager_types() {
 }
 
 #[test]
+fn historical_characteristic_charts_keep_the_generated_type_set_and_ref() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let mut owner = vec!["34".to_string()];
+    owner.extend((1..=12).map(|i| format!("22222222-2222-4222-8222-{i:012}")));
+    owner.push(format!(
+        r#"{{0,{{3,{{1,0,{uuid}}},"Kinds",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}"#
+    ));
+    let mut control = None;
+    for (tag, length) in [("34", 59), ("33", 57), ("32", 56)] {
+        owner[0] = tag.into();
+        owner.resize(length, "0".into());
+        let row =
+            metadata_text_row_from_text(uuid, format!("{{1,{{{}}},0}}", owner.join(","))).unwrap();
+        let entries = parse_indexed_generated_types_from_text(&row).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.reference == "cfg:Characteristic.Kinds"
+                    && entry.dcs_policy == GeneratedTypeDcsPolicy::TypeSet)
+        );
+        assert!(entries.iter().any(|entry| entry.reference
+            == "cfg:ChartOfCharacteristicTypesRef.Kinds"
+            && entry.dcs_policy == GeneratedTypeDcsPolicy::Type));
+        assert_eq!(
+            &entries,
+            control.get_or_insert_with(|| entries.clone()),
+            "revision {tag}"
+        );
+    }
+}
+
+#[test]
 fn revision_16_data_processor_generated_types_require_the_complete_record() {
     let uuid = "84871d25-90e1-43a9-8431-aaa4e9749b2d";
     let root = split_1c_braced_fields(revision_16_data_processor_text_for_test(), 0).unwrap();

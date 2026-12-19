@@ -370,7 +370,11 @@ const UNFILLED_PARENT_VALUE_FIELD: FieldSpec = FieldSpec {
         empty_style: XmlEmptyStyle::SelfClosing,
         default_xml: None,
     },
-    edt: None,
+    edt: Some(EdtBinding {
+        tag: "unfilledParentValue",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
     si: None,
 };
 

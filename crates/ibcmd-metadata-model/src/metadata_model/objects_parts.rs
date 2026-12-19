@@ -177,12 +177,34 @@ mod tests {
 
     #[test]
     fn shortcuts_are_virtual_key_and_modifier_mask() {
-        use ibcmd_format_schema::form::{ShortcutKeySet, parse_shortcut_tuple};
-        let shortcut = |text| parse_shortcut_tuple(text, true, ShortcutKeySet::Extended);
-        assert_eq!(shortcut("").unwrap(), (0, 0));
-        assert_eq!(shortcut("F3").unwrap(), (114, 0));
-        assert_eq!(shortcut("Ctrl+Alt+F").unwrap(), (70, 24));
-        assert_eq!(shortcut("Ctrl+Shift+Num +").unwrap(), (107, 12));
+        use crate::metadata_model::brace::serialize;
+        use ibcmd_format_schema::{ObjectKind, ProfileId, common_command as command};
+        use ibcmd_ir::{IrObject, IrValue, MapResolver, si_project::project_common_command_si};
+        let mut object = IrObject::new(
+            ObjectKind::CommonCommand,
+            "10000000-0000-4000-8000-000000000001",
+        );
+        object.set(
+            command::F_GROUP,
+            IrValue::Ref("FormCommandBarImportant".into()),
+        );
+        object.set(
+            command::F_REPRESENTATION,
+            IrValue::Enum(Some("Text".into())),
+        );
+        object.set(
+            command::F_PARAMETER_USE_MODE,
+            IrValue::Enum(Some("Single".into())),
+        );
+        let mut shortcut = |text: &str| {
+            object.set(command::F_SHORTCUT, IrValue::Str(text.to_owned()));
+            project_common_command_si(&object, ProfileId::V8_3_27, &MapResolver::default())
+                .map(|parts| serialize(&parts.shortcut).replace("\r\n", ""))
+        };
+        assert_eq!(shortcut("").unwrap(), "{0,0,0}");
+        assert_eq!(shortcut("F3").unwrap(), "{0,114,0}");
+        assert_eq!(shortcut("Ctrl+Alt+F").unwrap(), "{0,70,24}");
+        assert_eq!(shortcut("Ctrl+Shift+Num +").unwrap(), "{0,107,12}");
         assert!(shortcut("Ctrl+Pause").is_err());
     }
 

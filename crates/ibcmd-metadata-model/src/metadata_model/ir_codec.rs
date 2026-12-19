@@ -567,17 +567,17 @@ mod tests {
         let missing = "22222222-0000-4000-8000-000000000002";
         for (codec, field, value) in [
             (
-                IrCodec::Catalog,
+                IrCodec::Db(ibcmd_format_schema::ObjectKind::Catalog),
                 catalog::F_OWNERS,
                 IrValue::RefList(vec![missing.into()]),
             ),
             (
-                IrCodec::Document,
+                IrCodec::Db(ibcmd_format_schema::ObjectKind::Document),
                 document::F_REGISTER_RECORDS,
                 IrValue::RefList(vec![missing.into()]),
             ),
             (
-                IrCodec::Catalog,
+                IrCodec::Db(ibcmd_format_schema::ObjectKind::Catalog),
                 basic_db_object::F_DEFAULT_OBJECT_FORM,
                 IrValue::Ref(missing.into()),
             ),

@@ -788,7 +788,11 @@ pub const STANDARD_ATTRIBUTES_FIELD: FieldSpec = FieldSpec {
         empty_style: XmlEmptyStyle::OmitWhenEmpty,
         default_xml: None,
     },
-    edt: None,
+    edt: Some(EdtBinding {
+        tag: "standardAttributes",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
     si: None,
 };
 
@@ -805,7 +809,11 @@ pub const CHARACTERISTICS_FIELD: FieldSpec = FieldSpec {
         empty_style: XmlEmptyStyle::SelfClosing,
         default_xml: None,
     },
-    edt: None,
+    edt: Some(EdtBinding {
+        tag: "characteristics",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
     si: None,
 };
 

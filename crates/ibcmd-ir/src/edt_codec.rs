@@ -480,9 +480,28 @@ fn write_edt_object_body(
     for child in &object.owned_refs {
         if let Some((tag, _, _)) = db_children(object.kind).find(|(_, kind, _)| *kind == child.kind)
         {
+            // Recalculations are separate rows in the DB but inline in EDT.
+            if child.kind == ObjectKind::Recalculation
+                && object
+                    .children
+                    .iter()
+                    .any(|item| item.kind == child.kind && item.name() == child.short_name)
+            {
+                continue;
+            }
+            let reference = if object.kind == ObjectKind::ExternalDataSource {
+                format!(
+                    "ExternalDataSource.{}.{}.{}",
+                    object.name(),
+                    child.xml_tag,
+                    child.short_name
+                )
+            } else {
+                child.short_name.clone()
+            };
             out.push_str(&format!(
                 "{field_indent}<{tag}>{}</{tag}>{eol}",
-                escape_xml(&child.short_name)
+                escape_xml(&reference)
             ));
         }
     }
@@ -719,8 +738,12 @@ fn db_children(kind: ObjectKind) -> impl Iterator<Item = (String, ObjectKind, bo
         .into_iter()
         .flat_map(|db| db.collections);
     collections
-        .map(|coll| {
-            let mut tag = coll.xml_tag.to_owned();
+        .map(move |coll| {
+            let mut tag = match (kind, coll.xml_tag) {
+                (ObjectKind::ExternalDataSourceTable, "Field") => "tableField",
+                _ => coll.xml_tag,
+            }
+            .to_owned();
             tag[..1].make_ascii_lowercase();
             tag.push('s');
             (tag, coll.kind.child_kind(), coll.kind.is_owned_ref())
@@ -810,11 +833,31 @@ fn decode_edt_node(
         if let Some((_, child_kind, owned)) =
             db_children(kind).find(|(tag, _, _)| *tag == child.local)
         {
-            if owned {
+            if child_kind == ObjectKind::Recalculation && child.attr("uuid").is_some() {
+                let item = decode_edt_node(child, child_kind, profile, resolver)?;
                 object.owned_refs.push(crate::ir::OwnedChildRefIr {
                     kind: child_kind,
                     xml_tag: child_kind.xml_name().to_owned(),
-                    short_name: child.text.trim().to_owned(),
+                    short_name: item.name().to_owned(),
+                    uuid: item.uuid.clone(),
+                });
+                object.children.push(item);
+            } else if owned {
+                let mut name = child.text.trim();
+                if kind == ObjectKind::ExternalDataSource && name.contains('.') {
+                    let prefix = format!(
+                        "ExternalDataSource.{}.{}.",
+                        doc.child_text("name").unwrap_or_default(),
+                        child_kind.xml_name()
+                    );
+                    name = name.strip_prefix(&prefix).ok_or_else(|| {
+                        anyhow!("invalid external data source child reference {name}")
+                    })?;
+                }
+                object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                    kind: child_kind,
+                    xml_tag: child_kind.xml_name().to_owned(),
+                    short_name: name.to_owned(),
                     uuid: String::new(),
                 });
             } else {

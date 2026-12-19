@@ -206,6 +206,69 @@ fn application_descriptors_follow_designer_and_edt_profiles() -> Result<()> {
 }
 
 #[test]
+fn report_writer_revision_is_decoded_before_projecting_to_220() -> Result<()> {
+    use ibcmd_format_schema::report::F_AUXILIARY_VARIANT_FORM;
+    let mut refs = references();
+    let form = "Report.Sample.Form.Variants";
+    refs.insert(form, id(110));
+    let spec = db_wire_spec(K::Report).unwrap();
+    let mut report = sample(K::Report, ProfileId::V8_5_1)?;
+    for name in ["", form] {
+        report.set(F_AUXILIARY_VARIANT_FORM, IrValue::Ref(name.into()));
+        let row = encode_db_object_row(
+            &report,
+            spec,
+            ProfileId::V8_5_1,
+            DbWriteCompat::Modern8_3_27,
+            &refs,
+        )?;
+        let decoded = decode_db_object_row(&row, spec, ProfileId::V8_3_27, &refs)?;
+        assert_eq!(
+            decoded.get(F_AUXILIARY_VARIANT_FORM),
+            report.get(F_AUXILIARY_VARIANT_FORM)
+        );
+        let xml = encode_metadata_xml_with_resolver(&decoded, ProfileId::V8_3_27, &refs);
+        if name.is_empty() {
+            let xml = xml?;
+            assert!(!xml.contains("AuxiliaryVariantForm"));
+            assert!(xml.contains("<VariantsStorage>SettingsStorage.Variants</VariantsStorage>"));
+        } else {
+            assert!(
+                xml.unwrap_err()
+                    .to_string()
+                    .contains("AuxiliaryVariantForm")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn enum_value_automatic_color_is_implicit_in_220() -> Result<()> {
+    use ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR;
+    let refs = references();
+    let spec = db_wire_spec(K::Enum).unwrap();
+    let row = encode_db_object_row(
+        &sample(K::Enum, ProfileId::V8_5_1)?,
+        spec,
+        ProfileId::V8_5_1,
+        DbWriteCompat::Modern8_3_27,
+        &refs,
+    )?;
+    let mut decoded = decode_db_object_row(&row, spec, ProfileId::V8_3_27, &refs)?;
+    let xml = encode_metadata_xml_with_resolver(&decoded, ProfileId::V8_3_27, &refs)?;
+    assert!(xml.contains("<Name>Pending</Name>"));
+    assert!(!xml.contains("<Color>"));
+    let modern = encode_metadata_xml_with_resolver(&decoded, ProfileId::V8_5_1, &refs)?;
+    assert!(modern.contains("<Color>auto</Color>"));
+
+    decoded.children[0].set(F_ENUM_VALUE_COLOR, IrValue::Str("pal:Red".into()));
+    let err = encode_metadata_xml_with_resolver(&decoded, ProfileId::V8_3_27, &refs).unwrap_err();
+    assert!(err.to_string().contains("EnumValue.Color"));
+    Ok(())
+}
+
+#[test]
 fn legacy_layouts_are_read_without_rewriting_the_stored_rows() -> Result<()> {
     let profile = ProfileId::V8_3_27;
     let refs = references();

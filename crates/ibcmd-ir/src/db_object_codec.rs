@@ -366,7 +366,14 @@ pub fn decode_db_object_row(
             )
         })?;
 
-    let schema = ResolvedSchema::resolve_cached(spec.kind, profile);
+    // An 8.5 writer can store a newer report under 8.3.27 compatibility.
+    // Decode its full row before projecting it to the requested dialect.
+    let owner_profile = if spec.kind == ObjectKind::Report && owner_tag == spec.modern_owner_tag {
+        profile.max(ibcmd_format_schema::report::AUXILIARY_VARIANT_FORM_FIELD.min_profile)
+    } else {
+        profile
+    };
+    let schema = ResolvedSchema::resolve_cached(spec.kind, owner_profile);
 
     // Decode header first so OwnerContext is available for field refs, standard
     // attributes, and generated type names.
@@ -1413,14 +1420,16 @@ pub(crate) fn encode_attribute_body(
         other => bail!("FillValue: expected TypedValue, got {other:?}"),
     };
     let body_enum = |id: FieldId, default_xml: &str| -> Result<Brace> {
-        let spec = schema
+        // Functions and cube resources expose only a subset of the common
+        // EDS field body. Its remaining enum slots still need their wire codes.
+        let layout = match object.kind {
+            ObjectKind::ExternalDataSourceFunction | ObjectKind::ExternalDataSourceCubeResource => {
+                ResolvedSchema::resolve_cached(ObjectKind::ExternalDataSourceField, schema.profile)
+            }
+            _ => schema,
+        };
+        let spec = layout
             .field(id)
-            .or_else(|| {
-                // EDS functions and cube resources store the shared attribute
-                // body but expose only part of BasicFeature in their schemas.
-                basic_feature::BASIC_FEATURE.fields.iter().find(|field|field.id==id)
-            })
-            .or_else(||(id==ibcmd_format_schema::basic_db_object::F_CHOICE_HISTORY_ON_INPUT).then_some(&ibcmd_format_schema::basic_db_object::CHOICE_HISTORY_ON_INPUT_FIELD))
             .ok_or_else(|| anyhow!("missing FieldSpec {}", id.0))?;
         let ValueKind::Enum(map) = spec.value_kind else {
             bail!("{} is not enum", id.0);
@@ -1543,7 +1552,8 @@ pub fn encode_attribute_item(
     let revisions = basic_feature::attribute_wrapper_revisions(object.kind)
         .ok_or_else(|| anyhow!("unsupported attribute kind {:?}", object.kind))?;
     // Only wrappers with a modern binary-storage tail change on compatibility writes.
-    let revision = if !compat.is_modern() && revisions.len()>1
+    let revision = if !compat.is_modern()
+        && revisions.len() > 1
         && revisions[0]
             .slots
             .iter()
@@ -1564,11 +1574,15 @@ pub fn encode_attribute_item(
                 use ibcmd_format_schema::information_register::F_TYPE_REDUCTION_MODE;
                 let default;
                 let value = match object.get(*id) {
-                    None if matches!(*id, F_TYPE_REDUCTION_MODE | F_BINARY_DATA_STORAGE_LOCATION_USE)=>{
-                        default = IrValue::parse_text(field.value_kind,field.xml.default_xml)?;
+                    None if matches!(
+                        *id,
+                        F_TYPE_REDUCTION_MODE | F_BINARY_DATA_STORAGE_LOCATION_USE
+                    ) =>
+                    {
+                        default = IrValue::parse_text(field.value_kind, field.xml.default_xml)?;
                         Some(&default)
                     }
-                    value=>value,
+                    value => value,
                 };
                 encode_db_field_value(
                     value,

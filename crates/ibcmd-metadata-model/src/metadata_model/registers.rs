@@ -7,9 +7,9 @@ pub use export::matches_native_information_register_projection;
 #[path = "registers_parts.rs"]
 pub mod parts;
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    let codec=super::ir_codec::for_kind(object.kind)
-        .ok_or_else(||anyhow::anyhow!("unknown register kind {}", object.kind))?;
-    super::ir_codec::compile_row_from_object(codec,object,context)
+    let codec = super::ir_codec::for_kind(object.kind)
+        .ok_or_else(|| anyhow::anyhow!("unknown register kind {}", object.kind))?;
+    super::ir_codec::compile_row_from_object(codec, object, context)
 }
 
 pub const INFORMATION_REGISTER_GENERATED_TYPES: &[&str] = &[
@@ -140,13 +140,13 @@ pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'stat
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use ibcmd_restructure::brace_list;
     use super::parts::StandardAttributes;
     use super::*;
     use crate::metadata_model::brace::serialize;
     use crate::metadata_model::index::ConfigIndex;
     use crate::metadata_model::xml::MetadataXml;
     use ibcmd_metadata_blob::MetadataSourceContext;
+    use ibcmd_restructure::brace_list;
 
     const NAMESPACES: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
 
@@ -304,7 +304,9 @@ mod tests {
             // Keep the native wrapper value even while testing a compiler
             // that does not yet preserve it, so the reader fails independently.
             first_resource(&mut row)[5] = Brace::num(1);
-            let exported = crate::metadata_model::export::decode_object("InformationRegister", &row, &context).unwrap();
+            let exported =
+                crate::metadata_model::export::decode_object("InformationRegister", &row, &context)
+                    .unwrap();
             let properties = exported
                 .path(&["ChildObjects", "Resource", "Properties"])
                 .unwrap();
@@ -319,7 +321,9 @@ mod tests {
             );
 
             first_resource(&mut row)[5] = Brace::num(0);
-            let absent = crate::metadata_model::export::decode_object("InformationRegister", &row, &context).unwrap();
+            let absent =
+                crate::metadata_model::export::decode_object("InformationRegister", &row, &context)
+                    .unwrap();
             assert!(
                 absent
                     .path(&[
@@ -332,7 +336,10 @@ mod tests {
             );
 
             first_resource(&mut row)[5] = Brace::num(2);
-            assert!(crate::metadata_model::export::decode_object("InformationRegister", &row, &context).is_err());
+            assert!(
+                crate::metadata_model::export::decode_object("InformationRegister", &row, &context)
+                    .is_err()
+            );
         }
     }
 
@@ -372,7 +379,9 @@ mod tests {
                 version: version.to_owned(),
                 compat: crate::metadata_model::objects::parts::compatibility(&descriptor),
             };
-            let exported = crate::metadata_model::export::decode_object("InformationRegister", &row, &context).unwrap();
+            let exported =
+                crate::metadata_model::export::decode_object("InformationRegister", &row, &context)
+                    .unwrap();
             assert_eq!(
                 exported
                     .path(&["ChildObjects", "Attribute", "Properties"])
@@ -381,7 +390,9 @@ mod tests {
                 Some("DontUse")
             );
             first_field(&mut row, IR_ATTRIBUTES)[5] = Brace::num(0);
-            let absent = crate::metadata_model::export::decode_object("InformationRegister", &row, &context).unwrap();
+            let absent =
+                crate::metadata_model::export::decode_object("InformationRegister", &row, &context)
+                    .unwrap();
             assert!(
                 absent
                     .path(&[

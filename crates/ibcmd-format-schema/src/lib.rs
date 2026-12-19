@@ -709,6 +709,9 @@ impl ObjectKind {
             Self::AccountingRegister => Some("mdclass:AccountingRegister"),
             Self::CalculationRegister => Some("mdclass:CalculationRegister"),
             Self::ExternalDataSource => Some("mdclass:ExternalDataSource"),
+            Self::ExternalDataSourceTable => Some("mdclass:Table"),
+            Self::ExternalDataSourceCube => Some("mdclass:Cube"),
+            Self::ExternalDataSourceCubeDimensionTable => Some("mdclass:DimensionTable"),
             _ => None,
         }
     }
