@@ -946,6 +946,8 @@ fn check_palette_representability(object: &IrObject, target_profile: ProfileId) 
 /// Fail-closed check: verifies every non-default property stored in `object`
 /// can be losslessly represented in `target_profile`.
 pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    use ibcmd_format_schema::enum_object::ENUM_VALUE_COLOR_FIELD;
+
     check_palette_representability(object, target_profile)?;
     let target_schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
     for (&field_id, value) in &object.fields {
@@ -970,6 +972,14 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
                     target_profile
                 );
             }
+            continue;
+        }
+        // XML 2.20 has no EnumValue.Color. Only the implicit automatic
+        // colour can be omitted without losing a palette selection.
+        if object.kind == ObjectKind::EnumValue
+            && field_id == ENUM_VALUE_COLOR_FIELD.id
+            && value.as_str() == ENUM_VALUE_COLOR_FIELD.xml.default_xml
+        {
             continue;
         }
         let is_empty_default = matches!(value, IrValue::Enum(None))
