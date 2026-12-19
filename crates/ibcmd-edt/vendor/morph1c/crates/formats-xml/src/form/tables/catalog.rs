@@ -246,6 +246,7 @@ pub(crate) fn field_kind_carries_font(kind: &str) -> bool {
         kind,
         "LabelField"
             | "InputField"
+            | "CheckBoxField"
             | "RadioButtonField"
             | "TextDocumentField"
             | "FormattedDocumentField"
