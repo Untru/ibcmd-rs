@@ -72,6 +72,7 @@ pub const FUNCTIONAL_OPTIONS_PARAMETER_KIND: &str = "FunctionalOptionsParameter"
 pub const SESSION_PARAMETER_KIND: &str = "SessionParameter";
 pub const STYLE_ITEM_KIND: &str = "StyleItem";
 pub const STYLE_KIND: &str = "Style";
+pub const PALETTE_COLOR_KIND: &str = "PaletteColor";
 pub const INTERFACE_KIND: &str = crate::interface::InterfaceLayout::KIND;
 pub const XDTO_PACKAGE_KIND: &str = "XDTOPackage";
 pub const DOCUMENT_NUMERATOR_KIND: &str = "DocumentNumerator";

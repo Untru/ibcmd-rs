@@ -704,12 +704,15 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
     }
 }
 
+/// Converts a compact `Element` into an `ibcmd-ir` `XmlNode`.
 pub(crate) fn xml_node_from_element(element: &Element) -> ibcmd_ir::xml_codec::XmlNode {
     ibcmd_ir::xml_codec::XmlNode {
         local: element.name.clone(),
         prefix: element.prefix.clone(),
         attrs: element.attrs.clone(),
-        text: element.text.clone(),
+        // `MetadataXml::parse` encodes XML `\r\n` as `\r\r\n` for idempotent
+        // legacy `native_text`; restore canonical XML text for IR codecs.
+        text: element.text.replace("\r\r\n", "\r\n"),
         children: element.children.iter().map(xml_node_from_element).collect(),
         namespaces: element.namespaces.clone(),
         type_name_namespace: element.type_name_namespace.clone(),
@@ -738,6 +741,15 @@ pub fn decode_metadata_element(
     context: &DescriptorContext,
 ) -> Result<ibcmd_ir::IrObject> {
     let profile = profile_for_version(&context.version)?;
+    decode_metadata_element_with_profile(element, kind, profile, context)
+}
+
+pub(crate) fn decode_metadata_element_with_profile(
+    element: &Element,
+    kind: ibcmd_format_schema::ObjectKind,
+    profile: ibcmd_format_schema::ProfileId,
+    context: &DescriptorContext,
+) -> Result<ibcmd_ir::IrObject> {
     let resolver = ContextResolver(context);
     let mut node = xml_node_from_element(element);
     if node.local != kind.xml_name() {
@@ -919,9 +931,6 @@ fn compile_descriptor_with_layout(
     } else {
         None
     };
-    if kind == "Interface" {
-        interface::validate_source(xml, &context.version)?;
-    }
     let mut doc = MetadataXml::parse(xml)?;
     // Family compilers receive the object, so retain namespace declarations
     // inherited from MetaDataObject for QName-valued properties.
