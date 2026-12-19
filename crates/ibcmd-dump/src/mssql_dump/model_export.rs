@@ -66,10 +66,6 @@ fn upgrade_inflated_row(raw: &[u8], file_name: &str, kind: Option<&str>) -> Opti
         Some(upgraded) => std::borrow::Cow::Owned(upgraded),
         None => upgraded,
     };
-    let upgraded = match upgrade::upgrade_subsystem_to_v22(&upgraded) {
-        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
-        None => upgraded,
-    };
     let upgraded = match legacy_child::upgrade_legacy_child_records(&upgraded) {
         Some(upgraded) => std::borrow::Cow::Owned(upgraded),
         None => upgraded,

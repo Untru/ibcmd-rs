@@ -172,6 +172,8 @@ pub const COMMON_MODULE: ClassSchema = ClassSchema {
         edt_tag: "module",
         xml_tag: Some("Module"),
     }],
+    produced_types: &[],
+    inline_children: &[],
     xml_order: None,
     edt_order: None,
 };

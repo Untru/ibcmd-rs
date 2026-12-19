@@ -3,12 +3,16 @@
 //! service cache (`c40aafd6-c889-4229-807a-851d0bc5bc97.si`).
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_ir::ir::PictureIr;
+use ibcmd_ir::si_project::project_subsystem_si;
 use ibcmd_metadata_model::metadata_model::{
-    DescriptorContext, ObjectXml,
+    ContextResolver, DescriptorContext,
     brace::{Brace as ModelBrace, parse_row_strict, serialize_row},
-    common::Subsystem,
+    common::Header,
+    decode_metadata_element,
     export::{NameIndex, names::owned_objects_strict, owned_object_names},
-    projection::validate_picture_identity,
+    projection::{header as ir_header, resolve_picture_for_storage, validate_picture_identity},
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -32,6 +36,18 @@ use crate::{
     },
     si::NewRecord,
 };
+
+/// Verified initial `Subsystem` facts projected from `ibcmd-ir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SubsystemFacts {
+    pub header: Header,
+    pub registry_flags: (u8, u8),
+    pub picture: PictureIr,
+    pub content_uuids_reversed: Vec<String>,
+    pub use_one_command: bool,
+    pub explanation: Vec<(String, String)>,
+    pub children: Vec<String>,
+}
 
 /// Recursively index nested `Subsystem` descriptors in the global identity
 /// graph and export name index before descriptor roundtrip verification.
@@ -97,7 +113,11 @@ pub(super) fn index_nested(
 
 /// Called only after the complete descriptor was recompiled and matched in
 /// the closed staged source context.
-pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Result<Subsystem> {
+pub(super) fn decode(
+    xml: &[u8],
+    _path: &Path,
+    context: &DescriptorContext,
+) -> Result<SubsystemFacts> {
     let doc = MetadataXml::parse(xml)?;
     let element = doc.object()?;
     let props = element
@@ -123,31 +143,46 @@ pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Re
             "duplicate subsystem content identity"
         );
     }
-    let subsystem = Subsystem::from_xml(
-        &ObjectXml {
-            element,
-            kind: layout::SUBSYSTEM_KIND,
-            uuid: element
-                .attr("uuid")
-                .context("subsystem identity")?
-                .to_owned(),
-            name: props
-                .child_text("Name")
-                .context("subsystem name")?
-                .to_owned(),
-            path,
-        },
-        context,
-    )?;
-    validate_picture_identity(&subsystem.picture)?;
+
+    let object = decode_metadata_element(element, ObjectKind::Subsystem, context)?;
+    let profile = ProfileId::from_xml_version(&context.version)
+        .with_context(|| format!("unsupported XML version {:?}", context.version))?;
+    let resolver = ContextResolver(context);
+    let si = project_subsystem_si(&object, profile, &resolver)?;
+    let picture = resolve_picture_for_storage(&si.help_picture.2, context)?;
+    validate_picture_identity(&picture)?;
+
+    let header = ir_header(&object);
+    let own = context
+        .index
+        .objects_by_uuid
+        .get(&header.uuid)
+        .with_context(|| format!("Subsystem {} is not in the index", header.name))?;
+    let mut children = Vec::with_capacity(object.child_names.len());
     let mut seen_children = BTreeSet::new();
-    for child in &subsystem.children {
+    for child_name in &object.child_names {
+        let full = format!("{own}.Subsystem.{child_name}");
+        let child_uuid = context
+            .index
+            .uuid_of(&full)
+            .with_context(|| format!("unresolved nested subsystem {full}"))?
+            .to_owned();
         ensure!(
-            seen_children.insert(super::wire_uuid(child)?),
+            seen_children.insert(super::wire_uuid(&child_uuid)?),
             "duplicate nested subsystem identity"
         );
+        children.push(child_uuid);
     }
-    Ok(subsystem)
+
+    Ok(SubsystemFacts {
+        header,
+        registry_flags: si.registry_flags,
+        picture,
+        content_uuids_reversed: si.content_uuids_reversed,
+        use_one_command: si.use_one_command,
+        explanation: si.explanation,
+        children,
+    })
 }
 
 /// Consume a verified subsystem and its nested subtree in recursive pre-order,
@@ -162,7 +197,7 @@ pub(super) fn collect_tree(
     kinds: &mut BTreeMap<String, String>,
     classes: &mut Vec<String>,
     records: &mut Vec<NewRecord>,
-    ordered: &mut Vec<Subsystem>,
+    ordered: &mut Vec<SubsystemFacts>,
     depth: usize,
 ) -> Result<()> {
     ensure!(
@@ -188,10 +223,7 @@ pub(super) fn collect_tree(
         kind: class_index,
         name: subsystem.header.name.clone(),
         synonyms: super::escaped_synonyms(subsystem.header.synonym.clone()),
-        flags: (
-            u8::from(subsystem.include_help_in_contents),
-            u8::from(subsystem.include_in_command_interface),
-        ),
+        flags: subsystem.registry_flags,
     });
     let children = subsystem.children.clone();
     ordered.push(subsystem);
@@ -219,7 +251,7 @@ pub(super) fn collect_tree(
 /// Build `c4629235` (`HELP_PROPS`) entries for all subsystems in recursive
 /// pre-order. Every subsystem carries property `12` (`Picture`), even when the
 /// picture is empty.
-pub(super) fn help_entries(subsystems: &[Subsystem]) -> Result<Vec<HelpEntry>> {
+pub(super) fn help_entries(subsystems: &[SubsystemFacts]) -> Result<Vec<HelpEntry>> {
     subsystems
         .iter()
         .map(|subsystem| {
@@ -238,7 +270,7 @@ pub(super) fn help_entries(subsystems: &[Subsystem]) -> Result<Vec<HelpEntry>> {
 
 /// Collect non-empty localized `Explanation` values in recursive pre-order for
 /// `facbfffe` section 7.
-pub(super) fn explanations(subsystems: &[Subsystem]) -> Vec<(String, Vec<(String, String)>)> {
+pub(super) fn explanations(subsystems: &[SubsystemFacts]) -> Vec<(String, Vec<(String, String)>)> {
     subsystems
         .iter()
         .filter(|subsystem| !subsystem.explanation.is_empty())
@@ -249,10 +281,10 @@ pub(super) fn explanations(subsystems: &[Subsystem]) -> Vec<(String, Vec<(String
 /// Build `c40aafd6-c889-4229-807a-851d0bc5bc97.si`:
 /// `{1, <non-empty content map in MsvcTable pre-order, members reversed>,
 ///      <UseOneCommand=true UUIDs sorted in unsigned canonical order>}`.
-pub(super) fn content_cache(subsystems: &[Subsystem]) -> Result<Vec<u8>> {
-    let with_content: Vec<&Subsystem> = subsystems
+pub(super) fn content_cache(subsystems: &[SubsystemFacts]) -> Result<Vec<u8>> {
+    let with_content: Vec<&SubsystemFacts> = subsystems
         .iter()
-        .filter(|subsystem| !subsystem.content.is_empty())
+        .filter(|subsystem| !subsystem.content_uuids_reversed.is_empty())
         .collect();
     let mut table = MsvcTable::new();
     for subsystem in &with_content {
@@ -262,8 +294,10 @@ pub(super) fn content_cache(subsystems: &[Subsystem]) -> Result<Vec<u8>> {
     for &position in table.order() {
         let subsystem = with_content[position];
         content_list.push(ModelBrace::atom(&subsystem.header.uuid));
-        content_list.push(ModelBrace::num(i64::try_from(subsystem.content.len())?));
-        for member in subsystem.content.iter().rev() {
+        content_list.push(ModelBrace::num(i64::try_from(
+            subsystem.content_uuids_reversed.len(),
+        )?));
+        for member in &subsystem.content_uuids_reversed {
             content_list.push(ModelBrace::atom(member));
         }
     }

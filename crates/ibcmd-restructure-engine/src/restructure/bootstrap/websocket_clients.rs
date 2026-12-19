@@ -5,8 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_format_schema::websocket_client as wsc;
+use ibcmd_ir::ir::{IrObject, IrValue};
 use ibcmd_metadata_model::metadata_model::{
-    brace::parse_row_strict, websocket_client::WebSocketClient,
+    brace::parse_row_strict,
+    export::{ExportContext, NameIndex, try_decode_descriptor_ir},
+    objects::parts::Compat,
 };
 use ibcmd_restructure::{
     brace::{Brace, serialize_row},
@@ -21,14 +25,18 @@ use ibcmd_restructure::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-fn connection_parameters(client: &WebSocketClient) -> Result<Vec<u8>> {
+fn connection_parameters(client: &IrObject) -> Result<Vec<u8>> {
     // Native Map assignment replaces the last value for an exact-case key.
     // Map iteration order is implementation-dependent (native controls with
     // four headers showed differing permutations); deterministic output does
     // not interpret that iteration order as part of the transport semantics.
+    let raw_headers = client
+        .get(wsc::F_HEADERS)
+        .and_then(IrValue::as_key_value_strings)
+        .unwrap_or(&[]);
     let mut headers = Vec::new();
     let mut positions = BTreeMap::new();
-    for (key, value) in &client.headers {
+    for (key, value) in raw_headers {
         if let Some(&position) = positions.get(key) {
             headers[position] = (key, value);
         } else {
@@ -36,6 +44,26 @@ fn connection_parameters(client: &WebSocketClient) -> Result<Vec<u8>> {
             headers.push((key, value));
         }
     }
+    let timeout = client
+        .get(wsc::F_TIMEOUT)
+        .and_then(IrValue::as_uint)
+        .context("WebSocketClient Timeout missing")?;
+    let user = client
+        .get(wsc::F_USER)
+        .and_then(IrValue::as_str)
+        .unwrap_or("");
+    let password = client
+        .get(wsc::F_PASSWORD)
+        .and_then(IrValue::as_str)
+        .unwrap_or("");
+    let use_os_proxy = client
+        .get(wsc::F_USE_OS_PROXY)
+        .and_then(IrValue::as_bool)
+        .unwrap_or(false);
+    let use_os_authentication = client
+        .get(wsc::F_USE_OS_AUTHENTICATION)
+        .and_then(IrValue::as_bool)
+        .unwrap_or(false);
     let string = |text: &str| brace_list![Brace::str(Layout::MAP_STRING_TAG), Brace::str(text)];
     let mut map = vec![Brace::atom(headers.len())];
     map.extend(
@@ -49,11 +77,11 @@ fn connection_parameters(client: &WebSocketClient) -> Result<Vec<u8>> {
         Brace::uuid(Layout::CONNECTION_TYPE_UUID),
         brace_list![
             Brace::num(Layout::CONNECTION_VERSION),
-            Brace::atom(client.timeout),
-            Brace::str(&client.user),
-            Brace::str(&client.password),
-            Brace::flag(client.use_os_proxy),
-            Brace::flag(client.use_os_authentication),
+            Brace::atom(timeout),
+            Brace::str(user),
+            Brace::str(password),
+            Brace::flag(use_os_proxy),
+            Brace::flag(use_os_authentication),
             Brace::num(Layout::CONNECTION_RESERVED),
             Brace::list(
                 Layout::CONNECTION_PROXY_DEFAULTS
@@ -82,6 +110,11 @@ pub(super) fn records(
     let mut rows = Vec::new();
     let mut ids = BTreeSet::new();
     let mut keys = BTreeSet::new();
+    let export_context = ExportContext {
+        names: NameIndex::default(),
+        version: "2.20".to_owned(),
+        compat: Compat(8, 3, 27),
+    };
     for owner in owners
         .iter()
         .filter(|(kind, _)| kind == Layout::KIND)
@@ -92,15 +125,30 @@ pub(super) fn records(
                 .get(owner)
                 .context("missing WebSocketClient descriptor")?,
         )?;
-        let client = WebSocketClient::from_brace(&parse_row_strict(&plain)?)?;
-        let metadata = Uuid::parse_str(&client.header.uuid)?;
+        let client =
+            try_decode_descriptor_ir(Layout::KIND, &parse_row_strict(&plain)?, &export_context)?
+                .context("WebSocketClient IR codec unavailable")?;
+        let metadata = Uuid::parse_str(&client.uuid)?;
         ensure!(
-            !metadata.is_nil() && &client.header.uuid == owner && keys.insert(metadata),
+            !metadata.is_nil() && &client.uuid == owner && keys.insert(metadata),
             "invalid WebSocketClient descriptor identity"
         );
-        if !client.predefined {
+        let predefined = client
+            .get(wsc::F_PREDEFINED)
+            .and_then(IrValue::as_bool)
+            .unwrap_or(false);
+        if !predefined {
             continue;
         }
+        let server_url = client
+            .get(wsc::F_SERVER_URL)
+            .and_then(IrValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let auto_connect = client
+            .get(wsc::F_AUTO_CONNECT)
+            .and_then(IrValue::as_bool)
+            .unwrap_or(false);
         ensure!(
             !generation.is_nil(),
             "predefined WebSocketClient requires a fresh publication identity"
@@ -120,11 +168,11 @@ pub(super) fn records(
             V::GeneratedBinary16(reference_storage_bytes(identity.as_bytes())),
             V::Text(metadata.to_string()),
             V::Binary16(reference_storage_bytes(metadata.as_bytes())),
-            V::Text(client.server_url.clone()),
+            V::Text(server_url),
             V::Boolean(true),
             V::Blob(connection_parameters(&client)?),
             V::EmptyString,
-            V::Boolean(client.auto_connect),
+            V::Boolean(auto_connect),
         ]);
     }
     if rows.is_empty() {
@@ -140,24 +188,28 @@ mod tests {
 
     #[test]
     fn connection_headers_are_exact_case_last_assignment_map() {
-        let client = WebSocketClient {
-            header: Default::default(),
-            predefined: true,
-            auto_connect: false,
-            server_url: String::new(),
-            user: String::new(),
-            password: String::new(),
-            headers: vec![
+        let mut client = IrObject::new(
+            ibcmd_format_schema::ObjectKind::WebSocketClient,
+            "00000000-0000-0000-0000-000000000000",
+        );
+        client.set(wsc::F_PREDEFINED, IrValue::Bool(true));
+        client.set(wsc::F_AUTO_CONNECT, IrValue::Bool(false));
+        client.set(wsc::F_SERVER_URL, IrValue::Str(String::new()));
+        client.set(wsc::F_USER, IrValue::Str(String::new()));
+        client.set(wsc::F_PASSWORD, IrValue::Str(String::new()));
+        client.set(
+            wsc::F_HEADERS,
+            IrValue::KeyValueStrings(vec![
                 ("Alpha".into(), "first".into()),
                 ("Z".into(), "more".into()),
                 ("alpha".into(), "case".into()),
                 ("Alpha".into(), "last".into()),
                 ("Б".into(), "Unicode".into()),
-            ],
-            use_os_proxy: false,
-            use_os_authentication: false,
-            timeout: 30,
-        };
+            ]),
+        );
+        client.set(wsc::F_USE_OS_PROXY, IrValue::Bool(false));
+        client.set(wsc::F_USE_OS_AUTHENTICATION, IrValue::Bool(false));
+        client.set(wsc::F_TIMEOUT, IrValue::UInt(30));
         let payload = connection_parameters(&client).unwrap();
         assert_eq!(&payload[..2], &[1, 1]);
         assert_eq!(

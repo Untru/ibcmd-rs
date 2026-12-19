@@ -10,18 +10,14 @@
 
 use anyhow::{Result, anyhow, bail};
 
-use super::{
-    BORDER_TYPE, COLOR_TYPE, DATA_LOCK_CONTROL_MODES, FONT_TYPE, HTTP_METHOD_CODES, HTTP_METHODS,
-    HTTP_URL_TEMPLATES, INTEGRATION_CHANNELS, MESSAGE_DIRECTIONS, REUSE_SESSIONS, TEMPLATE_TYPES,
-    TRANSFER_DIRECTIONS, WEB_OPERATIONS, WEB_PARAMETERS, standard_namespace,
-};
+use super::{BORDER_TYPE, COLOR_TYPE, FONT_TYPE, TEMPLATE_TYPES};
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
     Header, bool_text, code_text, header, header_elements,
 };
 use crate::metadata_model::export::{
-    Build, ExportContext, GeneratedTypeName, NameIndex, ObjectNames, atom, el, item, leaf, list,
-    number, short, string, xml_text,
+    Build, ExportContext, NameIndex, ObjectNames, atom, el, item, leaf, list, number, short,
+    string, xml_text,
 };
 use crate::metadata_model::xml::Element;
 use ibcmd_1c_vocab::{border, palette, spellings};
@@ -48,17 +44,8 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         "CommonTemplate" => common_template(payload),
         "Role" => header_only("Role", payload, "6"),
         "Style" => header_only("Style", payload, "3"),
-        "XDTOPackage" => xdto_package(payload),
         "PaletteColor" => palette_color(payload, names),
         "StyleItem" => style_item(payload, names),
-        "Bot" => bot(payload, names),
-        "WSReference" => ws_reference(payload),
-        "IntegrationService" => integration_service(root),
-        "HTTPService" => http_service(root),
-        "WebSocketClient" => {
-            crate::metadata_model::websocket_client::WebSocketClient::from_brace(row)?.to_xml()
-        }
-        "WebService" => web_service(root, names),
         other => bail!("{other} is not a common kind"),
     }
 }
@@ -88,39 +75,6 @@ fn flag(name: &str, node: &Brace) -> Result<Element> {
 
 fn coded(name: &str, node: &Brace, table: &[(&'static str, i64)]) -> Result<Element> {
     Ok(leaf(name, code_text(node, table)?))
-}
-
-fn text(name: &str, node: &Brace) -> Result<Element> {
-    Ok(leaf(name, xml_text(string(node)?)))
-}
-
-/// `<xr:GeneratedType name=.. category="Manager">`.
-fn manager_type(name: String, type_id: &Brace, value_id: &Brace) -> Result<Element> {
-    Ok(el("xr:GeneratedType")
-        .attr("name", name)
-        .attr("category", "Manager")
-        .child(leaf("xr:TypeId", atom(type_id)?))
-        .child(leaf("xr:ValueId", atom(value_id)?)))
-}
-
-/// `{<class>,<n>,<item>...}` -> the items.
-fn collection<'a>(node: &'a Brace, class: &str) -> Result<&'a [Brace]> {
-    let fields = list(node)?;
-    if atom(item(fields, 0)?)? != class {
-        bail!("expected collection {class}: {}", short(node));
-    }
-    let count = number(item(fields, 1)?)? as usize;
-    fields
-        .get(2..2 + count)
-        .ok_or_else(|| anyhow!("short collection {class}"))
-}
-
-/// The row's only child collection: `{1,<payload>,1,<collection>}`.
-fn only_collection<'a>(root: &'a [Brace], class: &str) -> Result<&'a [Brace]> {
-    if number(item(root, 2)?)? != 1 {
-        bail!("expected one child collection");
-    }
-    collection(item(root, 3)?, class)
 }
 
 // ---------------------------------------------------------------------------
@@ -161,30 +115,6 @@ fn header_only(kind: &str, payload: &Brace, version: &str) -> Result<Element> {
     let fields = record(payload, version, kind)?;
     let head = header(item(fields, 1)?)?;
     Ok(object(kind, &head.uuid).child(header_properties(&head)?))
-}
-
-/// `{1,<header>,"Namespace"}`
-fn xdto_package(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "1", "XDTOPackage")?;
-    let head = header(item(fields, 1)?)?;
-    let properties = header_properties(&head)?.child(text("Namespace", item(fields, 2)?)?);
-    Ok(object("XDTOPackage", &head.uuid).child(properties))
-}
-
-/// `{2,{"LocationURL",0},<header>,<manager type>,<manager value>}`
-fn ws_reference(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "2", "WSReference")?;
-    let head = header(item(fields, 2)?)?;
-    let location = item(list(item(fields, 1)?)?, 0)?;
-    let internal = el("InternalInfo").child(manager_type(
-        format!("WSReferenceManager.{}", head.name),
-        item(fields, 3)?,
-        item(fields, 4)?,
-    )?);
-    let properties = header_properties(&head)?.child(text("LocationURL", location)?);
-    Ok(object("WSReference", &head.uuid)
-        .child(internal)
-        .child(properties))
 }
 
 // ---------------------------------------------------------------------------
@@ -424,253 +354,7 @@ fn palette_color(payload: &Brace, names: &NameIndex) -> Result<Element> {
 }
 
 // ---------------------------------------------------------------------------
-// Pictures, commands, groups, bots.
-
-/// `{4|3,<present>,{0}|{<code>}|{0,<uuid>},"",<x>,<y>,<load transparent>,0[,""]}`
-/// -> `<Picture>`: the shared picture codec rendered for the legacy XML DOM.
-fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
-    let picture = crate::metadata_model::projection::picture_from_brace(node, names)?;
-    Ok(crate::metadata_model::projection::picture_to_xml(&picture))
-}
-
-/// `{1,<header>,predefined,<picture>}`
-fn bot(payload: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = record(payload, "1", "Bot")?;
-    let head = header(item(fields, 1)?)?;
-    let properties = header_properties(&head)?
-        .child(flag("Predefined", item(fields, 2)?)?)
-        .child(picture(item(fields, 3)?, names)?);
-    Ok(object("Bot", &head.uuid).child(properties))
-}
-
-// ---------------------------------------------------------------------------
-// Services.
-
-/// `{1,{0,<header>,<type>,<value>,"address"},1,{acb7e81f-...,N,
-/// {{1,<header>,<type>,<value>,"name","handler",direction,transactioned},0}...}}`
-fn integration_service(root: &[Brace]) -> Result<Element> {
-    let fields = record(item(root, 1)?, "0", "IntegrationService")?;
-    let head = header(item(fields, 1)?)?;
-    let internal = el("InternalInfo").child(manager_type(
-        format!("IntegrationServiceManager.{}", head.name),
-        item(fields, 2)?,
-        item(fields, 3)?,
-    )?);
-    let properties = header_properties(&head)?
-        .child(text("ExternalIntegrationServiceAddress", item(fields, 4)?)?);
-    let mut children = el("ChildObjects");
-    for stored in only_collection(root, INTEGRATION_CHANNELS)? {
-        let channel = record(item(list(stored)?, 0)?, "1", "IntegrationServiceChannel")?;
-        let channel_head = header(item(channel, 1)?)?;
-        let internal = el("InternalInfo").child(manager_type(
-            format!(
-                "IntegrationServiceChannelManager.{}.{}",
-                head.name, channel_head.name
-            ),
-            item(channel, 2)?,
-            item(channel, 3)?,
-        )?);
-        let channel_properties = header_properties(&channel_head)?
-            .child(text(
-                "ExternalIntegrationServiceChannelName",
-                item(channel, 4)?,
-            )?)
-            .child(coded(
-                "MessageDirection",
-                item(channel, 6)?,
-                MESSAGE_DIRECTIONS,
-            )?)
-            .child(text("ReceiveMessageProcessing", item(channel, 5)?)?)
-            .child(flag("Transactioned", item(channel, 7)?)?);
-        children.children.push(
-            object("IntegrationServiceChannel", &channel_head.uuid)
-                .child(internal)
-                .child(channel_properties),
-        );
-    }
-    Ok(object("IntegrationService", &head.uuid)
-        .child(internal)
-        .child(properties)
-        .child(children))
-}
-
-/// `{1,{2,"RootURL",<header>,reuse,max age},1,{ec6896c2-...,N,
-/// {{0,"template",<header>},1,{21c96ea8-...,M,
-/// {{0,"handler",code,<header>},0}...}}...}}`
-fn http_service(root: &[Brace]) -> Result<Element> {
-    let fields = record(item(root, 1)?, "2", "HTTPService")?;
-    let head = header(item(fields, 2)?)?;
-    let properties = header_properties(&head)?
-        .child(text("RootURL", item(fields, 1)?)?)
-        .child(coded("ReuseSessions", item(fields, 3)?, REUSE_SESSIONS)?)
-        .child(leaf("SessionMaxAge", atom(item(fields, 4)?)?));
-    let mut children = el("ChildObjects");
-    for stored in only_collection(root, HTTP_URL_TEMPLATES)? {
-        let template = list(stored)?;
-        let record = self::record(item(template, 0)?, "0", "URLTemplate")?;
-        let template_head = header(item(record, 2)?)?;
-        let mut methods = el("ChildObjects");
-        if number(item(template, 1)?)? != 1 {
-            bail!("an URL template has one collection");
-        }
-        for stored_method in collection(item(template, 2)?, HTTP_METHODS)? {
-            let method = self::record(item(list(stored_method)?, 0)?, "0", "Method")?;
-            let method_head = header(item(method, 3)?)?;
-            methods.children.push(
-                object("Method", &method_head.uuid).child(
-                    header_properties(&method_head)?
-                        .child(coded("HTTPMethod", item(method, 2)?, HTTP_METHOD_CODES)?)
-                        .child(text("Handler", item(method, 1)?)?),
-                ),
-            );
-        }
-        children.children.push(
-            object("URLTemplate", &template_head.uuid)
-                .child(
-                    header_properties(&template_head)?.child(text("Template", item(record, 1)?)?),
-                )
-                .child(methods),
-        );
-    }
-    Ok(object("HTTPService", &head.uuid)
-        .child(properties)
-        .child(children))
-}
-
-/// The namespace prefix the metadata root declares for `uri`.
-fn root_prefix(uri: &str) -> Option<&'static str> {
-    [
-        "xs", "v8", "xsi", "v8ui", "app", "cfg", "ent", "xr", "xen", "style", "web", "win", "lf",
-        "cmi", "sys", "xpr",
-    ]
-    .into_iter()
-    .find(|prefix| standard_namespace(prefix) == Some(uri))
-}
-
-/// `{0,"namespace","name"}` -> an XDTO type element: a root prefix when the
-/// root declares the namespace, else `d<depth>p1` declared on the element
-/// (`depth` is its 1-based element depth).
-fn xdto_type(qname: &str, node: &Brace, depth: usize) -> Result<Element> {
-    let fields = list(node)?;
-    let uri = string(item(fields, 1)?)?;
-    let name = string(item(fields, 2)?)?;
-    if uri.is_empty() && name.is_empty() {
-        return Ok(el(qname));
-    }
-    Ok(match root_prefix(uri) {
-        Some(prefix) => leaf(qname, format!("{prefix}:{name}")),
-        None => {
-            let prefix = format!("d{depth}p1");
-            let mut element = leaf(qname, format!("{prefix}:{name}"));
-            element.namespaces.push((prefix, uri.to_string()));
-            element
-        }
-    })
-}
-
-/// `<xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value ..>`.
-fn xdto_package_item(value_type: &str, value: String) -> Element {
-    el("xr:Item")
-        .child(el("xr:Presentation"))
-        .child(leaf("xr:CheckState", "0"))
-        .child(leaf("xr:Value", value).attr("type", value_type))
-}
-
-/// `{1,{4,"Namespace",<header>,{0,N,<package refs>},"descriptor",{M,"ns"...},
-/// reuse,max age},1,{<operations>,K,{{1,<header>,<type>,nillable,
-/// transactioned,"procedure",lock mode},1,{<parameters>,L,{{0,<header>,
-/// <type>,nillable,direction},0}...}}...}}`
-fn web_service(root: &[Brace], names: &NameIndex) -> Result<Element> {
-    let fields = record(item(root, 1)?, "4", "WebService")?;
-    let head = header(item(fields, 2)?)?;
-    // The XML lists the packages the service names, then the namespaces.
-    let mut packages = el("XDTOPackages");
-    let references = list(item(fields, 3)?)?;
-    let count = match references.get(1) {
-        Some(count) => number(count)? as usize,
-        None => 0,
-    };
-    for reference in references.iter().skip(2).take(count) {
-        let uuid = atom(item(list(item(list(reference)?, 2)?)?, 1)?)?;
-        let name = names
-            .name(uuid)
-            .map(str::to_string)
-            .unwrap_or_else(|| uuid.to_string());
-        packages
-            .children
-            .push(xdto_package_item("xr:MDObjectRef", name));
-    }
-    let namespaces = list(item(fields, 5)?)?;
-    let count = number(item(namespaces, 0)?)? as usize;
-    for namespace in namespaces.iter().skip(1).take(count) {
-        packages
-            .children
-            .push(xdto_package_item("xs:string", xml_text(string(namespace)?)));
-    }
-    let properties = header_properties(&head)?
-        .child(text("Namespace", item(fields, 1)?)?)
-        .child(packages)
-        .child(text("DescriptorFileName", item(fields, 4)?)?)
-        .child(coded("ReuseSessions", item(fields, 6)?, REUSE_SESSIONS)?)
-        .child(leaf("SessionMaxAge", atom(item(fields, 7)?)?));
-    let mut children = el("ChildObjects");
-    for stored in only_collection(root, WEB_OPERATIONS)? {
-        let operation = list(stored)?;
-        let record = self::record(item(operation, 0)?, "1", "Operation")?;
-        let operation_head = header(item(record, 1)?)?;
-        if number(item(operation, 1)?)? != 1 {
-            bail!("an operation has one collection");
-        }
-        let mut parameters = el("ChildObjects");
-        for stored_parameter in collection(item(operation, 2)?, WEB_PARAMETERS)? {
-            let parameter = self::record(item(list(stored_parameter)?, 0)?, "0", "Parameter")?;
-            let parameter_head = header(item(parameter, 1)?)?;
-            parameters.children.push(
-                object("Parameter", &parameter_head.uuid).child(
-                    header_properties(&parameter_head)?
-                        .child(xdto_type("XDTOValueType", item(parameter, 2)?, 8)?)
-                        .child(flag("Nillable", item(parameter, 3)?)?)
-                        .child(coded(
-                            "TransferDirection",
-                            item(parameter, 4)?,
-                            TRANSFER_DIRECTIONS,
-                        )?),
-                ),
-            );
-        }
-        children.children.push(
-            object("Operation", &operation_head.uuid)
-                .child(
-                    header_properties(&operation_head)?
-                        .child(xdto_type("XDTOReturningValueType", item(record, 2)?, 6)?)
-                        .child(flag("Nillable", item(record, 3)?)?)
-                        .child(flag("Transactioned", item(record, 4)?)?)
-                        .child(text("ProcedureName", item(record, 5)?)?)
-                        .child(coded(
-                            "DataLockControlMode",
-                            item(record, 6)?,
-                            DATA_LOCK_CONTROL_MODES,
-                        )?),
-                )
-                .child(parameters),
-        );
-    }
-    Ok(object("WebService", &head.uuid)
-        .child(properties)
-        .child(children))
-}
-
-// ---------------------------------------------------------------------------
 // Names.
-
-fn manager_name(name: String, type_id: &Brace, value_id: &Brace) -> Result<GeneratedTypeName> {
-    Ok(GeneratedTypeName {
-        name,
-        category: "Manager".to_string(),
-        type_id: atom(type_id)?.to_string(),
-        value_id: atom(value_id)?.to_string(),
-    })
-}
 
 /// What a common object's row contributes to a name index.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
@@ -685,110 +369,20 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     }
     let root = list(row)?;
     let fields = list(item(root, 1)?)?;
-    let mut children = Vec::new();
-    let mut types = Vec::new();
     use ibcmd_format_schema::metadata_kind::{CommonObjectKind as K, common_object_kind};
     let head = match common_object_kind(kind) {
-        Some(
-            K::CommonPicture
-            | K::CommonTemplate
-            | K::Role
-            | K::Style
-            | K::XdtoPackage
-            | K::PaletteColor
-            | K::Bot,
-        ) => header(item(fields, 1)?)?,
-        Some(K::WebSocketClient) => {
-            return Ok(
-                crate::metadata_model::websocket_client::WebSocketClient::from_brace(row)?.names(),
-            );
+        Some(K::CommonPicture | K::CommonTemplate | K::Role | K::Style | K::PaletteColor) => {
+            header(item(fields, 1)?)?
         }
         Some(K::StyleItem) => header(item(fields, 3)?)?,
-        Some(K::WsReference) => {
-            let head = header(item(fields, 2)?)?;
-            types.push(manager_name(
-                format!("WSReferenceManager.{}", head.name),
-                item(fields, 3)?,
-                item(fields, 4)?,
-            )?);
-            head
-        }
-        Some(K::IntegrationService) => {
-            let head = header(item(fields, 1)?)?;
-            types.push(manager_name(
-                format!("IntegrationServiceManager.{}", head.name),
-                item(fields, 2)?,
-                item(fields, 3)?,
-            )?);
-            for stored in only_collection(root, INTEGRATION_CHANNELS)? {
-                let channel = list(item(list(stored)?, 0)?)?;
-                let channel_head = header(item(channel, 1)?)?;
-                types.push(manager_name(
-                    format!(
-                        "IntegrationServiceChannelManager.{}.{}",
-                        head.name, channel_head.name
-                    ),
-                    item(channel, 2)?,
-                    item(channel, 3)?,
-                )?);
-                children.push((
-                    format!(
-                        "IntegrationService.{}.IntegrationServiceChannel.{}",
-                        head.name, channel_head.name
-                    ),
-                    channel_head.uuid,
-                ));
-            }
-            head
-        }
-        Some(K::HttpService) => {
-            let head = header(item(fields, 2)?)?;
-            for stored in only_collection(root, HTTP_URL_TEMPLATES)? {
-                let template = list(stored)?;
-                let template_head = header(item(list(item(template, 0)?)?, 2)?)?;
-                let template_full = format!(
-                    "HTTPService.{}.URLTemplate.{}",
-                    head.name, template_head.name
-                );
-                for stored_method in collection(item(template, 2)?, HTTP_METHODS)? {
-                    let method = list(item(list(stored_method)?, 0)?)?;
-                    let method_head = header(item(method, 3)?)?;
-                    children.push((
-                        format!("{template_full}.Method.{}", method_head.name),
-                        method_head.uuid,
-                    ));
-                }
-                children.push((template_full, template_head.uuid));
-            }
-            head
-        }
-        Some(K::WebService) => {
-            let head = header(item(fields, 2)?)?;
-            for stored in only_collection(root, WEB_OPERATIONS)? {
-                let operation = list(stored)?;
-                let operation_head = header(item(list(item(operation, 0)?)?, 1)?)?;
-                let operation_full =
-                    format!("WebService.{}.Operation.{}", head.name, operation_head.name);
-                for stored_parameter in collection(item(operation, 2)?, WEB_PARAMETERS)? {
-                    let parameter = list(item(list(stored_parameter)?, 0)?)?;
-                    let parameter_head = header(item(parameter, 1)?)?;
-                    children.push((
-                        format!("{operation_full}.Parameter.{}", parameter_head.name),
-                        parameter_head.uuid,
-                    ));
-                }
-                children.push((operation_full, operation_head.uuid));
-            }
-            head
-        }
         _ => bail!("{kind} is not a common kind"),
     };
     Ok(ObjectNames {
         type_definition: None,
         uuid: head.uuid.clone(),
         full_name: format!("{kind}.{}", head.name),
-        children,
-        types,
+        children: Vec::new(),
+        types: Vec::new(),
         string_types: Vec::new(),
     })
 }

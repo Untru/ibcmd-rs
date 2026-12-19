@@ -11,7 +11,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::ir::{
-    IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver,
+    IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver, XdtoPackageRef,
     check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
 
@@ -251,6 +251,60 @@ pub fn decode_metadata_xml_with_resolver(
     decode_metadata_xml_node(&doc, kind, profile, strict_unknown, resolver)
 }
 
+const STANDARD_XML_NAMESPACES: &[(&str, &str)] = &[
+    ("xs", "http://www.w3.org/2001/XMLSchema"),
+    ("v8", "http://v8.1c.ru/8.1/data/core"),
+    ("xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+    ("v8ui", "http://v8.1c.ru/8.1/data/ui"),
+    ("app", "http://v8.1c.ru/8.2/managed-application/core"),
+    ("cfg", "http://v8.1c.ru/8.1/data/enterprise/current-config"),
+    ("ent", "http://v8.1c.ru/8.1/data/enterprise"),
+    ("xr", "http://v8.1c.ru/8.3/xcf/readable"),
+    ("xen", "http://v8.1c.ru/8.3/xcf/enums"),
+    ("style", "http://v8.1c.ru/8.1/data/ui/style"),
+    ("web", "http://v8.1c.ru/8.1/data/ui/colors/web"),
+    ("win", "http://v8.1c.ru/8.1/data/ui/colors/windows"),
+    ("lf", "http://v8.1c.ru/8.2/managed-application/logform"),
+    ("cmi", "http://v8.1c.ru/8.2/managed-application/cmi"),
+    ("sys", "http://v8.1c.ru/8.1/data/ui/fonts/system"),
+    ("xpr", "http://v8.1c.ru/8.3/xcf/predef"),
+];
+
+pub fn standard_namespace(prefix: &str) -> Option<&'static str> {
+    if prefix == "pal" {
+        return Some("http://v8.1c.ru/8.1/data/ui/colors/palette");
+    }
+    STANDARD_XML_NAMESPACES
+        .iter()
+        .find_map(|(p, uri)| (*p == prefix).then_some(*uri))
+}
+
+fn root_prefix(uri: &str) -> Option<&'static str> {
+    STANDARD_XML_NAMESPACES
+        .iter()
+        .find_map(|(p, u)| (*u == uri).then_some(*p))
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
+    node.attr("xsi:type").or_else(|| node.attr("type"))
+}
+
+fn normalize_lf(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Decodes an already parsed `<MetaDataObject>` DOM node directly, without
 /// serializing it back to XML and parsing again.
 pub fn decode_metadata_xml_node(
@@ -260,21 +314,112 @@ pub fn decode_metadata_xml_node(
     strict_unknown: bool,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    let schema = ResolvedSchema::resolve_cached(kind, profile);
     if doc.local != "MetaDataObject" {
         bail!("expected <MetaDataObject>, got <{}>", doc.local);
     }
     let obj_node = doc
         .child(kind.xml_name())
         .ok_or_else(|| anyhow!("missing <{}> root element", kind.xml_name()))?;
+    let object = decode_xml_object_node(
+        obj_node,
+        kind,
+        profile,
+        strict_unknown,
+        resolver,
+        &[&doc.namespaces],
+    )?;
+    validate_profile_compatibility(&object, profile)?;
+    Ok(object)
+}
+
+fn decode_xml_object_node(
+    obj_node: &XmlNode,
+    kind: ObjectKind,
+    profile: ProfileId,
+    strict_unknown: bool,
+    resolver: &dyn RefResolver,
+    ancestor_namespaces: &[&[(String, String)]],
+) -> Result<IrObject> {
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
     let uuid = obj_node
         .attr("uuid")
         .ok_or_else(|| anyhow!("<{}> missing uuid attribute", kind.xml_name()))?;
+
+    let is_strict_ws_client = kind == ObjectKind::WebSocketClient;
+    if is_strict_ws_client {
+        validate_websocket_client_node_shape(obj_node, uuid)?;
+    }
+
     let mut object = IrObject::new(kind, uuid);
+
+    let mut obj_namespaces: Vec<&[(String, String)]> =
+        Vec::with_capacity(ancestor_namespaces.len() + 2);
+    obj_namespaces.extend_from_slice(ancestor_namespaces);
+    obj_namespaces.push(&obj_node.namespaces);
+
+    if !schema.produced_types.is_empty() {
+        let internal = obj_node
+            .child("InternalInfo")
+            .ok_or_else(|| anyhow!("<{}> missing <InternalInfo>", kind.xml_name()))?;
+        for child in &internal.children {
+            if child.local != "GeneratedType" {
+                continue;
+            }
+            let Some(category) = child.attr("category") else {
+                continue;
+            };
+            if !schema
+                .produced_types
+                .iter()
+                .any(|spec| spec.category == category)
+            {
+                continue;
+            }
+            let type_id = child
+                .child_text("TypeId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "<{}> GeneratedType `{category}` missing TypeId",
+                        kind.xml_name()
+                    )
+                })?;
+            let value_id = child
+                .child_text("ValueId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "<{}> GeneratedType `{category}` missing ValueId",
+                        kind.xml_name()
+                    )
+                })?;
+            object.set_generated_type(category, type_id, value_id);
+        }
+        for spec in schema.produced_types {
+            if object.generated_type(spec.category).is_none() {
+                bail!(
+                    "<{}> missing GeneratedType `{}` in <InternalInfo>",
+                    kind.xml_name(),
+                    spec.category
+                );
+            }
+        }
+    }
 
     let props = obj_node
         .child("Properties")
         .ok_or_else(|| anyhow!("<{}> missing <Properties>", kind.xml_name()))?;
+
+    let mut prop_namespaces = obj_namespaces.clone();
+    prop_namespaces.push(&props.namespaces);
+
+    let mut seen_props = if is_strict_ws_client {
+        Some(std::collections::HashSet::new())
+    } else {
+        None
+    };
 
     for child in &props.children {
         let Some(spec) = schema.field_by_xml(&child.local) else {
@@ -286,24 +431,77 @@ pub fn decode_metadata_xml_node(
             }
             continue;
         };
-        let value = decode_xml_field(child, spec.value_kind, resolver)?;
+        if let Some(seen) = seen_props.as_mut()
+            && !seen.insert(child.local.as_str())
+        {
+            bail!("WebSocketClient duplicate property {}", child.local);
+        }
+        if is_strict_ws_client {
+            validate_websocket_client_property(child, spec.value_kind)?;
+        }
+        let value = decode_xml_field(child, spec.value_kind, resolver, &prop_namespaces)?;
         object.set(spec.id, value);
     }
 
-    if let (Some(child_tag), Some(child_objects)) =
-        (schema.child_xml_tag, obj_node.child("ChildObjects"))
-    {
-        for child in &child_objects.children {
-            if child.local != child_tag {
-                if strict_unknown {
-                    bail!(
-                        "{kind:?}@{profile:?}: unexpected child <{}> in <ChildObjects>",
-                        child.local
-                    );
-                }
+    if is_strict_ws_client {
+        for spec in schema.xml_fields_iter() {
+            if matches!(
+                spec.brace,
+                ibcmd_format_schema::BraceSlot::HeaderBelonging
+                    | ibcmd_format_schema::BraceSlot::HeaderExtendedObject
+            ) {
                 continue;
             }
-            object.child_names.push(child.text.trim().to_owned());
+            if object.get(spec.id).is_none() {
+                bail!(
+                    "WebSocketClient missing required property <{}>",
+                    spec.xml.tag
+                );
+            }
+        }
+    }
+
+    if let Some(child_objects) = obj_node.child("ChildObjects") {
+        let mut child_ns = obj_namespaces.clone();
+        child_ns.push(&child_objects.namespaces);
+        if let Some(child_tag) = schema.child_xml_tag {
+            for child in &child_objects.children {
+                if child.local != child_tag {
+                    if strict_unknown {
+                        bail!(
+                            "{kind:?}@{profile:?}: unexpected child <{}> in <ChildObjects>",
+                            child.local
+                        );
+                    }
+                    continue;
+                }
+                object.child_names.push(child.text.trim().to_owned());
+            }
+        } else if !schema.inline_children.is_empty() {
+            for child in &child_objects.children {
+                let Some(spec) = schema
+                    .inline_children
+                    .iter()
+                    .find(|spec| spec.xml_tag == child.local)
+                else {
+                    if strict_unknown {
+                        bail!(
+                            "{kind:?}@{profile:?}: unexpected child <{}> in <ChildObjects>",
+                            child.local
+                        );
+                    }
+                    continue;
+                };
+                let child_obj = decode_xml_object_node(
+                    child,
+                    spec.kind,
+                    profile,
+                    strict_unknown,
+                    resolver,
+                    &child_ns,
+                )?;
+                object.children.push(child_obj);
+            }
         }
     }
 
@@ -312,14 +510,198 @@ pub fn decode_metadata_xml_node(
         schema,
         &object.uuid.clone(),
     ));
-    validate_profile_compatibility(&object, profile)?;
     Ok(object)
+}
+
+fn validate_websocket_client_node_shape(obj_node: &XmlNode, uuid: &str) -> Result<()> {
+    if obj_node.attrs.len() != 1 || obj_node.attr("uuid").is_none() {
+        bail!("WebSocketClient requires only its UUID attribute");
+    }
+    if !is_uuid(uuid) {
+        bail!("WebSocketClient invalid UUID `{uuid}`");
+    }
+    if !obj_node.text.trim().is_empty() {
+        bail!("WebSocketClient unsupported object or Properties text/attributes");
+    }
+    let props_count = obj_node
+        .children
+        .iter()
+        .filter(|child| child.local == "Properties")
+        .count();
+    if props_count != 1 {
+        bail!("WebSocketClient duplicate Properties");
+    }
+    let props = obj_node
+        .child("Properties")
+        .ok_or_else(|| anyhow!("WebSocketClient missing <Properties>"))?;
+    if !props.attrs.is_empty() || !props.text.trim().is_empty() {
+        bail!("WebSocketClient unsupported object or Properties text/attributes");
+    }
+    for child in &obj_node.children {
+        if child.local == "Properties" {
+            continue;
+        }
+        if child.local == "ChildObjects"
+            && child.children.is_empty()
+            && child.attrs.is_empty()
+            && child.text.trim().is_empty()
+        {
+            continue;
+        }
+        bail!("WebSocketClient unsupported child collection");
+    }
+    Ok(())
+}
+
+fn validate_websocket_client_property(node: &XmlNode, kind: ValueKind) -> Result<()> {
+    match kind {
+        ValueKind::Bool | ValueKind::UInt | ValueKind::Str | ValueKind::Int
+            if !node.children.is_empty() || !node.attrs.is_empty() =>
+        {
+            bail!("WebSocketClient {} must be a scalar", node.local);
+        }
+        ValueKind::Localized => {
+            if !node.attrs.is_empty() || !node.text.trim().is_empty() {
+                bail!("WebSocketClient invalid {}", node.local);
+            }
+            for entry in &node.children {
+                if entry.local != "item"
+                    || !entry.attrs.is_empty()
+                    || !entry.text.trim().is_empty()
+                    || entry.children.len() != 2
+                {
+                    bail!("WebSocketClient invalid {} item", node.local);
+                }
+                for (field, name) in entry.children.iter().zip(["lang", "content"]) {
+                    if field.local != name || !field.attrs.is_empty() || !field.children.is_empty()
+                    {
+                        bail!("WebSocketClient invalid {} {name}", node.local);
+                    }
+                }
+            }
+        }
+        ValueKind::KeyValueStringList => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+fn decode_xml_xdto_qname(
+    node: &XmlNode,
+    ancestor_namespaces: &[&[(String, String)]],
+) -> Result<IrValue> {
+    let value = node.text.trim();
+    if value.is_empty() {
+        return Ok(IrValue::XdtoQName {
+            namespace: String::new(),
+            name: String::new(),
+        });
+    }
+    let (prefix, name) = value.split_once(':').unwrap_or(("", value));
+    let namespace = node
+        .namespaces
+        .iter()
+        .chain(
+            ancestor_namespaces
+                .iter()
+                .rev()
+                .flat_map(|list| list.iter()),
+        )
+        .find(|(declared, _)| declared == prefix)
+        .map(|(_, uri)| uri.as_str())
+        .or_else(|| standard_namespace(prefix))
+        .ok_or_else(|| anyhow!("undeclared XML prefix in {value:?}"))?;
+    Ok(IrValue::XdtoQName {
+        namespace: namespace.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+fn decode_xml_xdto_packages(node: &XmlNode) -> Result<IrValue> {
+    let mut items = Vec::new();
+    for item in &node.children {
+        if item.local != "Item" {
+            continue;
+        }
+        let Some(value) = item.child("Value") else {
+            continue;
+        };
+        let spelled = value.text.trim();
+        match xsi_type_attr(value) {
+            Some("xr:MDObjectRef") => items.push(XdtoPackageRef::Reference(spelled.to_owned())),
+            Some("xs:string") => items.push(XdtoPackageRef::Namespace(spelled.to_owned())),
+            other => bail!("unsupported XDTOPackages item type {other:?}"),
+        }
+    }
+    Ok(IrValue::XdtoPackages(items))
+}
+
+fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
+    let type_attr = xsi_type_attr(node);
+    if type_attr.is_some_and(|ty| ty.rsplit(':').next() != Some("ValueList")) {
+        bail!("{} must be a ValueList", node.local);
+    }
+    if node.attrs.len() != usize::from(type_attr.is_some()) {
+        bail!("{} unsupported attribute", node.local);
+    }
+    if !node.text.trim().is_empty() {
+        bail!("{} has direct text", node.local);
+    }
+    let mut pairs = Vec::with_capacity(node.children.len());
+    for entry in &node.children {
+        if entry.local != "Item"
+            || entry.children.len() != 3
+            || !entry.text.trim().is_empty()
+            || !entry.attrs.is_empty()
+        {
+            bail!("invalid {} item", node.local);
+        }
+        let presentation = &entry.children[0];
+        let state = &entry.children[1];
+        let value = &entry.children[2];
+        if presentation.local != "Presentation"
+            || !presentation.children.is_empty()
+            || !presentation.text.is_empty()
+            || !presentation.attrs.is_empty()
+        {
+            bail!("{} presentation cannot be stored", node.local);
+        }
+        if state.local != "CheckState"
+            || !state.children.is_empty()
+            || state.text.trim() != "0"
+            || !state.attrs.is_empty()
+        {
+            bail!("{} check state cannot be stored", node.local);
+        }
+        if value.local != "Value"
+            || value.attrs.len() != 1
+            || value.children.len() != 2
+            || !value.text.trim().is_empty()
+            || xsi_type_attr(value).is_none_or(|ty| ty.rsplit(':').next() != Some("KeyAndValue"))
+        {
+            bail!("{} must contain KeyAndValue", node.local);
+        }
+        let key = &value.children[0];
+        let text = &value.children[1];
+        for (element, name) in [(key, "Key"), (text, "Value")] {
+            if element.local != name
+                || !element.children.is_empty()
+                || element.attrs.len() != 1
+                || xsi_type_attr(element).is_none_or(|ty| ty.rsplit(':').next() != Some("string"))
+            {
+                bail!("{} {name} must be a string", node.local);
+            }
+        }
+        pairs.push((normalize_lf(&key.text), normalize_lf(&text.text)));
+    }
+    Ok(IrValue::KeyValueStrings(pairs))
 }
 
 fn decode_xml_field(
     node: &XmlNode,
     kind: ValueKind,
     resolver: &dyn RefResolver,
+    ancestor_namespaces: &[&[(String, String)]],
 ) -> Result<IrValue> {
     match kind {
         ValueKind::Localized => {
@@ -360,6 +742,9 @@ fn decode_xml_field(
             }
             Ok(IrValue::RefList(refs))
         }
+        ValueKind::XdtoQName { .. } => decode_xml_xdto_qname(node, ancestor_namespaces),
+        ValueKind::XdtoPackageList => decode_xml_xdto_packages(node),
+        ValueKind::KeyValueStringList => decode_xml_key_value_strings(node),
         ValueKind::Picture => Ok(IrValue::Picture(crate::picture_codec::decode_designer_xml(
             node,
         )?)),
@@ -374,6 +759,7 @@ fn decode_xml_field(
         ValueKind::TypeDescription => Ok(IrValue::TypePattern(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
+        ValueKind::Str | ValueKind::WrappedStr { .. } => Ok(IrValue::Str(normalize_lf(&node.text))),
         other => IrValue::parse_text(other, Some(&node.text)),
     }
 }
@@ -435,50 +821,122 @@ fn encode_metadata_xml_with_schema(
         out.push_str(XML_HEADER_2_20);
     }
 
+    encode_xml_object_node(&mut out, object, profile, schema, resolver, "\t", "")?;
+    out.push_str("</MetaDataObject>");
+    Ok(out)
+}
+
+fn encode_xml_object_node(
+    out: &mut String,
+    object: &IrObject,
+    profile: ProfileId,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    indent: &str,
+    parent_name_path: &str,
+) -> Result<()> {
     let root_tag = object.kind.xml_name();
-    out.push_str(&format!("\t<{root_tag} uuid=\"{}\">\r\n", object.uuid));
-    out.push_str("\t\t<Properties>\r\n");
+    let prop_indent = format!("{indent}\t\t");
+    out.push_str(&format!(
+        "{indent}<{root_tag} uuid=\"{}\">\r\n",
+        object.uuid
+    ));
+
+    if !schema.produced_types.is_empty() {
+        out.push_str(&format!("{indent}\t<InternalInfo>\r\n"));
+        for produced in schema.produced_types {
+            let gt = object.generated_type(produced.category).ok_or_else(|| {
+                anyhow!(
+                    "{:?}@{profile:?}: missing generated type `{}`",
+                    object.kind,
+                    produced.category
+                )
+            })?;
+            let qualified_name = if parent_name_path.is_empty() {
+                format!("{}.{}", produced.designer_type_prefix, object.name())
+            } else {
+                format!(
+                    "{}.{parent_name_path}.{}",
+                    produced.designer_type_prefix,
+                    object.name()
+                )
+            };
+            out.push_str(&format!(
+                "{prop_indent}<xr:GeneratedType name=\"{}\" category=\"{}\">\r\n",
+                escape_xml(&qualified_name),
+                produced.category
+            ));
+            out.push_str(&format!(
+                "{prop_indent}\t<xr:TypeId>{}</xr:TypeId>\r\n",
+                escape_xml(&gt.type_id)
+            ));
+            out.push_str(&format!(
+                "{prop_indent}\t<xr:ValueId>{}</xr:ValueId>\r\n",
+                escape_xml(&gt.value_id)
+            ));
+            out.push_str(&format!("{prop_indent}</xr:GeneratedType>\r\n"));
+        }
+        out.push_str(&format!("{indent}\t</InternalInfo>\r\n"));
+    }
+
+    out.push_str(&format!("{indent}\t<Properties>\r\n"));
 
     for spec in schema.xml_fields_iter() {
         let Some(value) = object.get(spec.id) else {
             if spec.xml.empty_style == XmlEmptyStyle::SelfClosing {
                 if let Some(default_xml) = spec.xml.default_xml {
                     out.push_str(&format!(
-                        "\t\t\t<{}>{}</{}>\r\n",
+                        "{prop_indent}<{}>{}</{}>\r\n",
                         spec.xml.tag,
                         escape_xml(default_xml),
                         spec.xml.tag
                     ));
                 } else {
-                    let empty_allowed = match spec.value_kind {
+                    match spec.value_kind {
+                        ValueKind::KeyValueStringList => {
+                            out.push_str(&format!(
+                                "{prop_indent}<{} xsi:type=\"xr:ValueList\"/>\r\n",
+                                spec.xml.tag
+                            ));
+                        }
                         ValueKind::Str
+                        | ValueKind::WrappedStr { .. }
                         | ValueKind::Uuid
                         | ValueKind::Localized
                         | ValueKind::DesignTimeRef { .. }
                         | ValueKind::DesignTimeRefList { .. }
+                        | ValueKind::XdtoQName { .. }
+                        | ValueKind::XdtoPackageList
                         | ValueKind::Picture
                         | ValueKind::CommandGroup
                         | ValueKind::Shortcut
-                        | ValueKind::TypeDescription => true,
-                        ValueKind::Enum(map) => map.from_xml(None).is_some(),
-                        ValueKind::Bool | ValueKind::Int | ValueKind::VersionToken => false,
-                    };
-                    if !empty_allowed {
-                        bail!(
-                            "{:?}@{profile:?}: missing required field `{}` (no XML default)",
-                            object.kind,
-                            spec.id.0
-                        );
+                        | ValueKind::TypeDescription => {
+                            out.push_str(&format!("{prop_indent}<{}/>\r\n", spec.xml.tag));
+                        }
+                        ValueKind::Enum(map) if map.from_xml(None).is_some() => {
+                            out.push_str(&format!("{prop_indent}<{}/>\r\n", spec.xml.tag));
+                        }
+                        ValueKind::Bool
+                        | ValueKind::Int
+                        | ValueKind::UInt
+                        | ValueKind::Enum(_)
+                        | ValueKind::VersionToken => {
+                            bail!(
+                                "{:?}@{profile:?}: missing required field `{}` (no XML default)",
+                                object.kind,
+                                spec.id.0
+                            );
+                        }
                     }
-                    out.push_str(&format!("\t\t\t<{}/>\r\n", spec.xml.tag));
                 }
             }
             continue;
         };
         write_xml_field(
-            &mut out,
-            "\t\t\t",
+            out,
+            &prop_indent,
             spec.xml.tag,
+            spec.value_kind,
             spec.xml.empty_style,
             spec.xml.default_xml,
             value,
@@ -486,24 +944,53 @@ fn encode_metadata_xml_with_schema(
         )?;
     }
 
-    out.push_str("\t\t</Properties>\r\n");
+    out.push_str(&format!("{indent}\t</Properties>\r\n"));
     if let Some(child_tag) = schema.child_xml_tag {
         if object.child_names.is_empty() {
-            out.push_str("\t\t<ChildObjects/>\r\n");
+            out.push_str(&format!("{indent}\t<ChildObjects/>\r\n"));
         } else {
-            out.push_str("\t\t<ChildObjects>\r\n");
+            out.push_str(&format!("{indent}\t<ChildObjects>\r\n"));
             for child_name in &object.child_names {
                 out.push_str(&format!(
-                    "\t\t\t<{child_tag}>{}</{child_tag}>\r\n",
+                    "{prop_indent}<{child_tag}>{}</{child_tag}>\r\n",
                     escape_xml(child_name)
                 ));
             }
-            out.push_str("\t\t</ChildObjects>\r\n");
+            out.push_str(&format!("{indent}\t</ChildObjects>\r\n"));
+        }
+    } else if !schema.inline_children.is_empty() {
+        if object.children.is_empty() {
+            out.push_str(&format!("{indent}\t<ChildObjects/>\r\n"));
+        } else {
+            out.push_str(&format!("{indent}\t<ChildObjects>\r\n"));
+            let next_parent = if parent_name_path.is_empty() {
+                object.name().to_owned()
+            } else {
+                format!("{parent_name_path}.{}", object.name())
+            };
+            for spec in schema.inline_children {
+                let child_schema = ResolvedSchema::resolve_cached(spec.kind, profile);
+                for child in object
+                    .children
+                    .iter()
+                    .filter(|child| child.kind == spec.kind)
+                {
+                    encode_xml_object_node(
+                        out,
+                        child,
+                        profile,
+                        child_schema,
+                        resolver,
+                        &prop_indent,
+                        &next_parent,
+                    )?;
+                }
+            }
+            out.push_str(&format!("{indent}\t</ChildObjects>\r\n"));
         }
     }
-    out.push_str(&format!("\t</{root_tag}>\r\n"));
-    out.push_str("</MetaDataObject>");
-    Ok(out)
+    out.push_str(&format!("{indent}</{root_tag}>\r\n"));
+    Ok(())
 }
 
 /// Encodes form root or form control properties directly in `profile`'s XML
@@ -522,6 +1009,7 @@ pub fn encode_form_element_properties_xml(
                 &mut out,
                 indent,
                 spec.xml.tag,
+                spec.value_kind,
                 spec.xml.empty_style,
                 spec.xml.default_xml,
                 value,
@@ -548,16 +1036,23 @@ pub fn decode_form_element_properties_xml(
                 child.local
             );
         };
-        let value = decode_xml_field(child, spec.value_kind, &MapResolver::default())?;
+        let value = decode_xml_field(
+            child,
+            spec.value_kind,
+            &MapResolver::default(),
+            &[&doc.namespaces],
+        )?;
         object.set(spec.id, value);
     }
     Ok(object)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_xml_field(
     out: &mut String,
     indent: &str,
     tag: &str,
+    value_kind: ValueKind,
     empty_style: XmlEmptyStyle,
     default_xml: Option<&str>,
     value: &IrValue,
@@ -574,6 +1069,9 @@ fn write_xml_field(
             ));
         }
         IrValue::Int(n) => {
+            out.push_str(&format!("{indent}<{tag}>{n}</{tag}>\r\n"));
+        }
+        IrValue::UInt(n) => {
             out.push_str(&format!("{indent}<{tag}>{n}</{tag}>\r\n"));
         }
         IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s) => {
@@ -608,7 +1106,7 @@ fn write_xml_field(
                     ));
                     out.push_str(&format!(
                         "{indent}\t\t<v8:content>{}</v8:content>\r\n",
-                        escape_xml(&text.replace('\n', "\r\n"))
+                        escape_xml(text)
                     ));
                     out.push_str(&format!("{indent}\t</v8:item>\r\n"));
                 }
@@ -627,6 +1125,99 @@ fn write_xml_field(
                         "{indent}\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
                         escape_xml(r)
                     ));
+                }
+                out.push_str(&format!("{indent}</{tag}>\r\n"));
+            }
+        }
+        IrValue::XdtoQName { namespace, name } => {
+            if namespace.is_empty() && name.is_empty() {
+                if empty_style == XmlEmptyStyle::SelfClosing {
+                    out.push_str(&format!("{indent}<{tag}/>\r\n"));
+                }
+            } else if let Some(prefix) = root_prefix(namespace) {
+                out.push_str(&format!(
+                    "{indent}<{tag}>{prefix}:{}</{tag}>\r\n",
+                    escape_xml(name)
+                ));
+            } else {
+                let depth = match value_kind {
+                    ValueKind::XdtoQName { designer_depth } => designer_depth,
+                    _ => 6,
+                };
+                let prefix = format!("d{depth}p1");
+                out.push_str(&format!(
+                    "{indent}<{tag} xmlns:{prefix}=\"{}\">{prefix}:{}</{tag}>\r\n",
+                    escape_xml(namespace),
+                    escape_xml(name)
+                ));
+            }
+        }
+        IrValue::XdtoPackages(items) => {
+            if items.is_empty() {
+                if empty_style == XmlEmptyStyle::SelfClosing {
+                    out.push_str(&format!("{indent}<{tag}/>\r\n"));
+                }
+            } else {
+                out.push_str(&format!("{indent}<{tag}>\r\n"));
+                let write_pkg = |out: &mut String, ty: &str, val: &str| {
+                    out.push_str(&format!("{indent}\t<xr:Item>\r\n"));
+                    out.push_str(&format!("{indent}\t\t<xr:Presentation/>\r\n"));
+                    out.push_str(&format!("{indent}\t\t<xr:CheckState>0</xr:CheckState>\r\n"));
+                    out.push_str(&format!(
+                        "{indent}\t\t<xr:Value xsi:type=\"{ty}\">{}</xr:Value>\r\n",
+                        escape_xml(val)
+                    ));
+                    out.push_str(&format!("{indent}\t</xr:Item>\r\n"));
+                };
+                for item in items {
+                    if let XdtoPackageRef::Reference(r) = item {
+                        write_pkg(out, "xr:MDObjectRef", r);
+                    }
+                }
+                for item in items {
+                    if let XdtoPackageRef::Namespace(ns) = item {
+                        write_pkg(out, "xs:string", ns);
+                    }
+                }
+                out.push_str(&format!("{indent}</{tag}>\r\n"));
+            }
+        }
+        IrValue::KeyValueStrings(pairs) => {
+            if pairs.is_empty() {
+                if empty_style == XmlEmptyStyle::SelfClosing {
+                    out.push_str(&format!("{indent}<{tag} xsi:type=\"xr:ValueList\"/>\r\n"));
+                }
+            } else {
+                out.push_str(&format!("{indent}<{tag} xsi:type=\"xr:ValueList\">\r\n"));
+                for (key, val) in pairs {
+                    out.push_str(&format!("{indent}\t<xr:Item>\r\n"));
+                    out.push_str(&format!("{indent}\t\t<xr:Presentation/>\r\n"));
+                    out.push_str(&format!("{indent}\t\t<xr:CheckState>0</xr:CheckState>\r\n"));
+                    out.push_str(&format!(
+                        "{indent}\t\t<xr:Value xsi:type=\"v8:KeyAndValue\">\r\n"
+                    ));
+                    if key.is_empty() {
+                        out.push_str(&format!(
+                            "{indent}\t\t\t<v8:Key xsi:type=\"xs:string\"/>\r\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{indent}\t\t\t<v8:Key xsi:type=\"xs:string\">{}</v8:Key>\r\n",
+                            escape_xml(key)
+                        ));
+                    }
+                    if val.is_empty() {
+                        out.push_str(&format!(
+                            "{indent}\t\t\t<v8:Value xsi:type=\"xs:string\"/>\r\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{indent}\t\t\t<v8:Value xsi:type=\"xs:string\">{}</v8:Value>\r\n",
+                            escape_xml(val)
+                        ));
+                    }
+                    out.push_str(&format!("{indent}\t\t</xr:Value>\r\n"));
+                    out.push_str(&format!("{indent}\t</xr:Item>\r\n"));
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }

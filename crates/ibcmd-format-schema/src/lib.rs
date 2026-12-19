@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bot;
 pub mod builtin_types;
 pub mod catalog;
 pub mod command_group;
@@ -30,6 +31,8 @@ pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
 pub mod form_xml_order;
+pub mod http_service;
+pub mod integration_service;
 pub mod language;
 pub mod md_object;
 pub mod metadata_kind;
@@ -41,6 +44,10 @@ pub mod role;
 pub mod role_rights;
 pub mod standard_attribute_bag;
 pub mod subsystem;
+pub mod web_service;
+pub mod websocket_client;
+pub mod ws_reference;
+pub mod xdto_package;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -132,6 +139,18 @@ pub enum ObjectKind {
     CommonCommand,
     CommandGroup,
     Subsystem,
+    XDTOPackage,
+    WebService,
+    WebServiceOperation,
+    WebServiceParameter,
+    HTTPService,
+    URLTemplate,
+    HTTPServiceMethod,
+    WSReference,
+    IntegrationService,
+    IntegrationServiceChannel,
+    Bot,
+    WebSocketClient,
     Catalog,
     Form,
     FormTable,
@@ -155,6 +174,18 @@ impl ObjectKind {
         ObjectKind::CommonCommand,
         ObjectKind::CommandGroup,
         ObjectKind::Subsystem,
+        ObjectKind::XDTOPackage,
+        ObjectKind::WebService,
+        ObjectKind::WebServiceOperation,
+        ObjectKind::WebServiceParameter,
+        ObjectKind::HTTPService,
+        ObjectKind::URLTemplate,
+        ObjectKind::HTTPServiceMethod,
+        ObjectKind::WSReference,
+        ObjectKind::IntegrationService,
+        ObjectKind::IntegrationServiceChannel,
+        ObjectKind::Bot,
+        ObjectKind::WebSocketClient,
         ObjectKind::Catalog,
         ObjectKind::Form,
         ObjectKind::FormTable,
@@ -179,6 +210,18 @@ impl ObjectKind {
             Self::CommonCommand => "CommonCommand",
             Self::CommandGroup => "CommandGroup",
             Self::Subsystem => "Subsystem",
+            Self::XDTOPackage => "XDTOPackage",
+            Self::WebService => "WebService",
+            Self::WebServiceOperation => "Operation",
+            Self::WebServiceParameter => "Parameter",
+            Self::HTTPService => "HTTPService",
+            Self::URLTemplate => "URLTemplate",
+            Self::HTTPServiceMethod => "Method",
+            Self::WSReference => "WSReference",
+            Self::IntegrationService => "IntegrationService",
+            Self::IntegrationServiceChannel => "IntegrationServiceChannel",
+            Self::Bot => "Bot",
+            Self::WebSocketClient => "WebSocketClient",
             Self::Catalog => "Catalog",
             Self::Form => "Form",
             Self::FormTable => "Table",
@@ -204,6 +247,18 @@ impl ObjectKind {
             Self::CommonCommand => Some("mdclass:CommonCommand"),
             Self::CommandGroup => Some("mdclass:CommandGroup"),
             Self::Subsystem => Some("mdclass:Subsystem"),
+            Self::XDTOPackage => Some("mdclass:XDTOPackage"),
+            Self::WebService => Some("mdclass:WebService"),
+            Self::WebServiceOperation => None,
+            Self::WebServiceParameter => None,
+            Self::HTTPService => Some("mdclass:HTTPService"),
+            Self::URLTemplate => None,
+            Self::HTTPServiceMethod => None,
+            Self::WSReference => Some("mdclass:WSReference"),
+            Self::IntegrationService => Some("mdclass:IntegrationService"),
+            Self::IntegrationServiceChannel => None,
+            Self::Bot => Some("mdclass:Bot"),
+            Self::WebSocketClient => Some("mdclass:WebSocketClient"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Form
             | Self::FormTable
@@ -263,17 +318,58 @@ impl ValueMap {
 pub enum ValueKind {
     Bool,
     Int,
+    UInt,
     Str,
+    /// String stored inside a 2-member brace wrapper `{"<value>", <trailing_const>}` (e.g. `WSReference.LocationURL`).
+    WrappedStr {
+        trailing_const: &'static str,
+    },
     Localized,
     Uuid,
-    DesignTimeRef { expected_kind: Option<&'static str> },
-    DesignTimeRefList { expected_kind: Option<&'static str> },
+    DesignTimeRef {
+        expected_kind: Option<&'static str>,
+    },
+    DesignTimeRefList {
+        expected_kind: Option<&'static str>,
+    },
+    /// Qualified XDTO type `{"namespace", "name"}` rendered as `prefix:local` in XML and `<name>`/`<nsUri>` in EDT.
+    XdtoQName {
+        designer_depth: usize,
+    },
+    /// `WebService.XDTOPackages` split across a brace reference list and namespace string list.
+    XdtoPackageList,
+    /// `WebSocketClient.Headers` key/value string pairs stored as a brace `ValueList` of `KeyAndValue`.
+    KeyValueStringList,
     Picture,
     CommandGroup,
     Shortcut,
     TypeDescription,
     Enum(&'static ValueMap),
     VersionToken,
+}
+
+/// Produced runtime type (`<xr:GeneratedType>` in Designer XML, `<producedTypes>` in EDT).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProducedTypeSpec {
+    /// Designer XML `category="..."` (e.g. `"Manager"`).
+    pub category: &'static str,
+    /// Designer XML type name prefix (e.g. `"WSReferenceManager"` -> `"WSReferenceManager.<Name>"`).
+    pub designer_type_prefix: &'static str,
+    /// EDT `<producedTypes>` child tag (e.g. `"managerType"`).
+    pub edt_tag: &'static str,
+}
+
+/// Inline nested child collection owned inside a parent brace record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineChildCollectionSpec {
+    /// Schema kind of each inline child entry.
+    pub kind: ObjectKind,
+    /// Brace child collection class UUID (`{<collection_class>, N, <entry>...}`).
+    pub collection_class: &'static str,
+    /// Designer XML element name inside `<ChildObjects>` (e.g. `"Operation"`, `"URLTemplate"`).
+    pub xml_tag: &'static str,
+    /// EDT `.mdo` repeated sibling element name (e.g. `"operations"`, `"urlTemplates"`).
+    pub edt_tag: &'static str,
 }
 
 /// Coordinate of a property inside a native 1C brace record.
@@ -414,8 +510,12 @@ pub enum SlotAccounting {
     Header,
     /// Decoded by the named [`FieldSpec`].
     Field(FieldId),
-    /// Secondary coordinate of a [`BraceSlot::TuplePair`] field (primary slot holds `Field(id)`).
+    /// Secondary coordinate of a [`BraceSlot::TuplePair`] or split field (primary slot holds `Field(id)`).
     FieldPairSecond(FieldId),
+    /// Generated type UUID (`<xr:TypeId>` / `typeId`) for a [`ProducedTypeSpec`] category.
+    GeneratedTypeId(&'static str),
+    /// Generated value type UUID (`<xr:ValueId>` / `valueTypeId`) for a [`ProducedTypeSpec`] category.
+    GeneratedValueId(&'static str),
     /// Proven constant default verified fail-closed on decode.
     ConstDefault(&'static str),
     /// Field observed to vary without driving `<Properties>` output (explicitly audited).
@@ -491,6 +591,8 @@ pub struct ResolvedSchema {
     pub xml_order: Vec<FieldId>,
     pub edt_order: Vec<FieldId>,
     pub compatibility_rules: Vec<CompatibilityRule>,
+    pub produced_types: &'static [ProducedTypeSpec],
+    pub inline_children: &'static [InlineChildCollectionSpec],
     pub child_collection_class: Option<&'static str>,
     pub child_xml_tag: Option<&'static str>,
     pub child_edt_tag: Option<&'static str>,
@@ -499,7 +601,7 @@ pub struct ResolvedSchema {
     edt_indices: HashMap<&'static str, usize>,
 }
 
-const OBJECT_KIND_COUNT: usize = 19;
+const OBJECT_KIND_COUNT: usize = 31;
 const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
@@ -513,17 +615,29 @@ fn kind_index(kind: ObjectKind) -> usize {
         ObjectKind::CommonCommand => 5,
         ObjectKind::CommandGroup => 6,
         ObjectKind::Subsystem => 7,
-        ObjectKind::Catalog => 8,
-        ObjectKind::Form => 9,
-        ObjectKind::FormTable => 10,
-        ObjectKind::FormInputField => 11,
-        ObjectKind::FormButton => 12,
-        ObjectKind::FormPage => 13,
-        ObjectKind::FormUsualGroup => 14,
-        ObjectKind::FormPictureDecoration => 15,
-        ObjectKind::FormField => 16,
-        ObjectKind::FormCheckBoxField => 17,
-        ObjectKind::FormPictureField => 18,
+        ObjectKind::XDTOPackage => 8,
+        ObjectKind::WebService => 9,
+        ObjectKind::WebServiceOperation => 10,
+        ObjectKind::WebServiceParameter => 11,
+        ObjectKind::HTTPService => 12,
+        ObjectKind::URLTemplate => 13,
+        ObjectKind::HTTPServiceMethod => 14,
+        ObjectKind::WSReference => 15,
+        ObjectKind::IntegrationService => 16,
+        ObjectKind::IntegrationServiceChannel => 17,
+        ObjectKind::Bot => 18,
+        ObjectKind::WebSocketClient => 19,
+        ObjectKind::Catalog => 20,
+        ObjectKind::Form => 21,
+        ObjectKind::FormTable => 22,
+        ObjectKind::FormInputField => 23,
+        ObjectKind::FormButton => 24,
+        ObjectKind::FormPage => 25,
+        ObjectKind::FormUsualGroup => 26,
+        ObjectKind::FormPictureDecoration => 27,
+        ObjectKind::FormField => 28,
+        ObjectKind::FormCheckBoxField => 29,
+        ObjectKind::FormPictureField => 30,
     }
 }
 
@@ -653,6 +767,8 @@ impl ResolvedSchema {
             xml_order,
             edt_order,
             compatibility_rules,
+            produced_types: class.map_or(&[], |s| s.produced_types),
+            inline_children: class.map_or(&[], |s| s.inline_children),
             child_collection_class: base.child_collection_class,
             child_xml_tag: base.child_xml_tag,
             child_edt_tag: base.child_edt_tag,
@@ -826,6 +942,7 @@ impl ResolvedSchema {
                         ));
                     };
                     match spec.brace {
+                        BraceSlot::RecordField => {}
                         BraceSlot::TuplePair(_, second) if second == index => {}
                         other => {
                             return Err(format!(
@@ -834,6 +951,15 @@ impl ResolvedSchema {
                             ));
                         }
                     }
+                }
+                SlotAccounting::GeneratedTypeId(category)
+                | SlotAccounting::GeneratedValueId(category)
+                    if !self.produced_types.iter().any(|p| p.category == *category) =>
+                {
+                    return Err(format!(
+                        "{:?}@{:?}: slot {index} references undeclared ProducedTypeSpec category {category}",
+                        self.kind, self.profile
+                    ));
                 }
                 _ => {}
             }
@@ -887,6 +1013,21 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::CommonModule => Some(md_object::MdClass::CommonModule),
         ObjectKind::CommonCommand => Some(md_object::MdClass::CommonCommand),
         ObjectKind::CommandGroup => Some(md_object::MdClass::CommandGroup),
+        ObjectKind::Subsystem => Some(md_object::MdClass::Subsystem),
+        ObjectKind::XDTOPackage => Some(md_object::MdClass::XDTOPackage),
+        ObjectKind::WebService => Some(md_object::MdClass::WebService),
+        ObjectKind::WebServiceOperation => Some(md_object::MdClass::WebServiceOperation),
+        ObjectKind::WebServiceParameter => Some(md_object::MdClass::WebServiceParameter),
+        ObjectKind::HTTPService => Some(md_object::MdClass::HTTPService),
+        ObjectKind::URLTemplate => Some(md_object::MdClass::URLTemplate),
+        ObjectKind::HTTPServiceMethod => Some(md_object::MdClass::HTTPServiceMethod),
+        ObjectKind::WSReference => Some(md_object::MdClass::WSReference),
+        ObjectKind::IntegrationService => Some(md_object::MdClass::IntegrationService),
+        ObjectKind::IntegrationServiceChannel => {
+            Some(md_object::MdClass::IntegrationServiceChannel)
+        }
+        ObjectKind::Bot => Some(md_object::MdClass::Bot),
+        ObjectKind::WebSocketClient => Some(md_object::MdClass::WebSocketClient),
         _ => None,
     }
 }
@@ -901,6 +1042,28 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
         ObjectKind::CommonCommand => (&common_command::BASE, common_command::DELTAS),
         ObjectKind::CommandGroup => (&command_group::BASE, command_group::DELTAS),
         ObjectKind::Subsystem => (&subsystem::BASE, subsystem::DELTAS),
+        ObjectKind::XDTOPackage => (&xdto_package::BASE, xdto_package::DELTAS),
+        ObjectKind::WebService => (&web_service::BASE, web_service::DELTAS),
+        ObjectKind::WebServiceOperation => {
+            (&web_service::OPERATION_BASE, web_service::OPERATION_DELTAS)
+        }
+        ObjectKind::WebServiceParameter => {
+            (&web_service::PARAMETER_BASE, web_service::PARAMETER_DELTAS)
+        }
+        ObjectKind::HTTPService => (&http_service::BASE, http_service::DELTAS),
+        ObjectKind::URLTemplate => (
+            &http_service::URL_TEMPLATE_BASE,
+            http_service::URL_TEMPLATE_DELTAS,
+        ),
+        ObjectKind::HTTPServiceMethod => (&http_service::METHOD_BASE, http_service::METHOD_DELTAS),
+        ObjectKind::WSReference => (&ws_reference::BASE, ws_reference::DELTAS),
+        ObjectKind::IntegrationService => (&integration_service::BASE, integration_service::DELTAS),
+        ObjectKind::IntegrationServiceChannel => (
+            &integration_service::CHANNEL_BASE,
+            integration_service::CHANNEL_DELTAS,
+        ),
+        ObjectKind::Bot => (&bot::BASE, bot::DELTAS),
+        ObjectKind::WebSocketClient => (&websocket_client::BASE, websocket_client::DELTAS),
         ObjectKind::Catalog => (&catalog::BASE, catalog::DELTAS),
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
         ObjectKind::FormTable => (&form::TABLE_BASE, form::TABLE_DELTAS),

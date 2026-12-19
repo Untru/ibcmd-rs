@@ -123,7 +123,7 @@ pub(super) struct VerifiedDescriptor {
     pub command_group: Option<super::command_groups::CommandGroupFacts>,
     pub common_command: Option<super::common_commands::CommandFacts>,
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
-    pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+    pub subsystem: Option<super::subsystems::SubsystemFacts>,
     pub plain_owner: Option<super::nonpersistent::Owner>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
     role: bool,

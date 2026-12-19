@@ -66,10 +66,18 @@ pub fn project_subsystem_si(
                 if let Some(refs) = object.get(spec.id).and_then(IrValue::as_ref_list) {
                     content_uuids_reversed.reserve(refs.len());
                     for name in refs.iter().rev() {
-                        let uuid = resolver
-                            .uuid_of(name)
-                            .ok_or_else(|| anyhow!("Subsystem Content ref `{name}` unresolved"))?;
-                        content_uuids_reversed.push(uuid.to_owned());
+                        let uuid = if let Some(found) = resolver.uuid_of(name) {
+                            found.to_owned()
+                        } else if let Some(raw) = name.strip_prefix("0:")
+                            && is_uuid(raw)
+                        {
+                            raw.to_ascii_lowercase()
+                        } else if is_uuid(name) {
+                            name.to_ascii_lowercase()
+                        } else {
+                            bail!("Subsystem Content ref `{name}` unresolved");
+                        };
+                        content_uuids_reversed.push(uuid);
                     }
                 }
             }

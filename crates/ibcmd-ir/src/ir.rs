@@ -31,17 +31,43 @@ impl PictureIr {
     }
 }
 
+/// One entry of `WebService.XDTOPackages`: either a metadata `XDTOPackage`
+/// reference or an external XML namespace string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XdtoPackageRef {
+    Reference(String),
+    Namespace(String),
+}
+
+/// Generated runtime type identity (`<xr:GeneratedType>` / `<producedTypes>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedTypeIr {
+    pub category: String,
+    pub type_id: String,
+    pub value_id: String,
+}
+
 /// Typed semantic value stored in [`IrObject::fields`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IrValue {
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Str(String),
     Localized(LocalizedText),
     Uuid(String),
     /// Empty string represents an unset optional reference.
     Ref(String),
     RefList(Vec<String>),
+    /// Qualified XDTO type `(namespace, local_name)`. Both empty means unset.
+    XdtoQName {
+        namespace: String,
+        name: String,
+    },
+    /// `WebService.XDTOPackages` references and namespace URIs.
+    XdtoPackages(Vec<XdtoPackageRef>),
+    /// Ordered `(key, value)` string list (e.g. `WebSocketClient.Headers`).
+    KeyValueStrings(Vec<(String, String)>),
     Picture(PictureIr),
     /// Canonical `{"Pattern",...}` type description (e.g. `CommandParameterType`).
     TypePattern(Brace),
@@ -61,6 +87,13 @@ impl IrValue {
     pub fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_uint(&self) -> Option<u64> {
+        match self {
+            Self::UInt(v) => Some(*v),
             _ => None,
         }
     }
@@ -87,6 +120,27 @@ impl IrValue {
         }
     }
 
+    pub fn as_xdto_qname(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::XdtoQName { namespace, name } => Some((namespace.as_str(), name.as_str())),
+            _ => None,
+        }
+    }
+
+    pub fn as_xdto_packages(&self) -> Option<&[XdtoPackageRef]> {
+        match self {
+            Self::XdtoPackages(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_key_value_strings(&self) -> Option<&[(String, String)]> {
+        match self {
+            Self::KeyValueStrings(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn as_picture(&self) -> Option<&PictureIr> {
         match self {
             Self::Picture(v) => Some(v),
@@ -108,10 +162,14 @@ impl IrValue {
             (Self::Enum(Some(v)), Some(d)) => v == d,
             (Self::Bool(v), Some(d)) => (*v && d == "true") || (!*v && d == "false"),
             (Self::Int(v), Some(d)) => d.parse::<i64>().is_ok_and(|parsed| parsed == *v),
+            (Self::UInt(v), Some(d)) => d.parse::<u64>().is_ok_and(|parsed| parsed == *v),
             (Self::Str(v) | Self::Ref(v), Some(d)) => v == d,
             (Self::Str(v) | Self::Ref(v), None) => v.is_empty(),
             (Self::Localized(v), None) => v.is_empty(),
             (Self::RefList(v), None) => v.is_empty(),
+            (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
+            (Self::XdtoPackages(v), None) => v.is_empty(),
+            (Self::KeyValueStrings(v), None) => v.is_empty(),
             (Self::Picture(p), None) => p.is_empty(),
             (Self::TypePattern(p), None) => crate::type_pattern::is_empty_pattern(p),
             _ => false,
@@ -133,7 +191,16 @@ impl IrValue {
                     .map_err(|_| anyhow::anyhow!("invalid integer value `{raw}`"))?;
                 Ok(Self::Int(value))
             }
-            ValueKind::Str => Ok(Self::Str(text.unwrap_or("").to_owned())),
+            ValueKind::UInt => {
+                let raw = text.unwrap_or("").trim();
+                let value = raw
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("invalid unsigned integer value `{raw}`"))?;
+                Ok(Self::UInt(value))
+            }
+            ValueKind::Str | ValueKind::WrappedStr { .. } => {
+                Ok(Self::Str(text.unwrap_or("").to_owned()))
+            }
             ValueKind::Uuid => Ok(Self::Uuid(text.unwrap_or("").trim().to_ascii_lowercase())),
             ValueKind::DesignTimeRef { expected_kind } => {
                 let trimmed = text.unwrap_or("").trim();
@@ -164,6 +231,9 @@ impl IrValue {
             }
             ValueKind::Localized
             | ValueKind::DesignTimeRefList { .. }
+            | ValueKind::XdtoQName { .. }
+            | ValueKind::XdtoPackageList
+            | ValueKind::KeyValueStringList
             | ValueKind::Picture
             | ValueKind::TypeDescription => {
                 bail!("structured value kind {kind:?} cannot be parsed from plain text")
@@ -188,6 +258,11 @@ pub struct IrObject {
     pub child_names: Vec<String>,
     /// Direct child object UUIDs in document order (used by brace encode/decode).
     pub child_uuids: Vec<String>,
+    /// Generated runtime types (`<InternalInfo><xr:GeneratedType>` / `<producedTypes>`).
+    pub generated_types: Vec<GeneratedTypeIr>,
+    /// Inline nested child objects stored inside the parent row
+    /// (e.g. `Operation` -> `Parameter`, `URLTemplate` -> `Method`, `IntegrationServiceChannel`).
+    pub children: Vec<IrObject>,
 }
 
 /// Builds the canonical md-header from an object whose XML/EDT fields have
@@ -240,7 +315,39 @@ impl IrObject {
             header: None,
             child_names: Vec::new(),
             child_uuids: Vec::new(),
+            generated_types: Vec::new(),
+            children: Vec::new(),
         }
+    }
+
+    pub fn generated_type(&self, category: &str) -> Option<&GeneratedTypeIr> {
+        self.generated_types
+            .iter()
+            .find(|gt| gt.category == category)
+    }
+
+    pub fn set_generated_type(
+        &mut self,
+        category: impl Into<String>,
+        type_id: impl Into<String>,
+        value_id: impl Into<String>,
+    ) -> &mut Self {
+        let category = category.into();
+        let entry = GeneratedTypeIr {
+            category: category.clone(),
+            type_id: type_id.into().to_ascii_lowercase(),
+            value_id: value_id.into().to_ascii_lowercase(),
+        };
+        if let Some(existing) = self
+            .generated_types
+            .iter_mut()
+            .find(|gt| gt.category == category)
+        {
+            *existing = entry;
+        } else {
+            self.generated_types.push(entry);
+        }
+        self
     }
 
     pub fn set(&mut self, id: FieldId, value: IrValue) -> &mut Self {
@@ -295,6 +402,12 @@ pub trait RefResolver {
     /// Explicit QName override for a type id (e.g. `cfg:AnyRef`).
     fn type_qname_of(&self, _type_id: &str) -> Option<&str> {
         None
+    }
+
+    /// Whether unresolved design-time references (e.g. `Subsystem.Content`,
+    /// `WebService.XDTOPackages`) may fall back to their raw UUID text on decode.
+    fn allow_raw_unresolved_refs(&self) -> bool {
+        false
     }
 }
 
@@ -389,6 +502,12 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
             || matches!(value, IrValue::Localized(v) if v.is_empty())
             || matches!(value, IrValue::Str(s) | IrValue::Ref(s) if s.is_empty())
             || matches!(value, IrValue::RefList(v) if v.is_empty())
+            || matches!(
+                value,
+                IrValue::XdtoQName { namespace, name } if namespace.is_empty() && name.is_empty()
+            )
+            || matches!(value, IrValue::XdtoPackages(v) if v.is_empty())
+            || matches!(value, IrValue::KeyValueStrings(v) if v.is_empty())
             || matches!(value, IrValue::Picture(p) if p.is_empty())
             || matches!(value, IrValue::TypePattern(p) if crate::type_pattern::is_empty_pattern(p));
         if !is_empty_default {
@@ -400,6 +519,9 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
                 target_profile
             );
         }
+    }
+    for child in &object.children {
+        check_profile_representability(child, target_profile)?;
     }
     Ok(())
 }
@@ -429,6 +551,10 @@ pub fn check_schema_representability(
             );
         }
     }
+    for child in &object.children {
+        let child_schema = ResolvedSchema::resolve_cached(child.kind, target_schema.profile);
+        check_schema_representability(child, child_schema)?;
+    }
     Ok(())
 }
 
@@ -455,6 +581,9 @@ pub fn validate_profile_compatibility(object: &IrObject, target_profile: Profile
                 }
             }
         }
+    }
+    for child in &object.children {
+        validate_profile_compatibility(child, target_profile)?;
     }
     Ok(())
 }

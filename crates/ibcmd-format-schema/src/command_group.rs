@@ -165,6 +165,8 @@ pub const COMMAND_GROUP: ClassSchema = ClassSchema {
         edt_tag: "suppressObject",
         xml_tag: None,
     }],
+    produced_types: &[],
+    inline_children: &[],
     xml_order: None,
     edt_order: None,
 };

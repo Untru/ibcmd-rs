@@ -44,5 +44,6 @@ src/server/mod.rs text eol=lf
 src/server/rpc.rs text eol=lf
 src/stored_objects.rs text eol=lf
 
-# Golden IR XML/MDO fixtures must preserve exact bytes across platforms.
-crates/ibcmd-ir/tests/golden/** -text whitespace=cr-at-eol
+# Golden IR XML/MDO fixtures must preserve exact line endings across platforms.
+crates/ibcmd-ir/tests/golden/*.xml text eol=crlf whitespace=cr-at-eol
+crates/ibcmd-ir/tests/golden/*.mdo text eol=lf

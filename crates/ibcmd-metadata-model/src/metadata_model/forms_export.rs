@@ -14,42 +14,44 @@
 use anyhow::{Result, anyhow, bail};
 
 use super::{
-    FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, SUBSYSTEM_CHILDREN, TEMPLATE_TYPES,
-    USE_PURPOSE_CLASS, USE_PURPOSES,
+    FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, TEMPLATE_TYPES, USE_PURPOSE_CLASS, USE_PURPOSES,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
-    Header, bool_text, code_text, header, header_elements, localized_element, metadata_ref_text,
+    Header, bool_text, code_text, header, header_elements, localized_element,
 };
 use crate::metadata_model::export::{
-    Build, ExportContext, NameIndex, ObjectNames, atom, el, item, leaf, list, number, short, string,
+    Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string,
 };
 use crate::metadata_model::xml::Element;
 
 /// Decodes one stored row of these kinds into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
+    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
+        return crate::metadata_model::ir_codec::export_element(codec, row, context);
+    }
     let root = list(row)?;
     if atom(item(root, 0)?)? != "1" {
         bail!("not a descriptor row: {}", short(row));
     }
     let payload = item(root, 1)?;
     match kind {
-        "Subsystem" => subsystem(root, &context.names),
         "Form" => form(payload, context),
         "CommonForm" => common_form(payload, context),
         "Template" => template(payload),
-        other => bail!("{other} is not a subsystem or form kind"),
+        other => bail!("{other} is not a form or template kind"),
     }
 }
 
-/// What a row contributes to a name index: a top-level subsystem or a
-/// common form. A nested subsystem's name starts with its owner's, which only
-/// the owner pass knows; so do a form's and a template's, which this refuses.
+/// What a row contributes to a name index: a common form. A form's and a
+/// template's full name starts with its owner's, which this refuses.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
+    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
+        return crate::metadata_model::ir_codec::names(codec, row);
+    }
     let root = list(row)?;
     let payload = item(root, 1)?;
     let head = match kind {
-        "Subsystem" => header(item(record(payload, "22", kind)?, 1)?)?,
         "CommonForm" => {
             let fields = record(payload, "4", kind)?;
             header(item(list(item(fields, 1)?)?, 1)?)?
@@ -57,7 +59,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         "Form" | "Template" => bail!(
             "an owned {kind}'s full name starts with its owner's, which its row does not hold"
         ),
-        other => bail!("{other} is not a subsystem or form kind"),
+        other => bail!("{other} is not a form or template kind"),
     };
     Ok(ObjectNames {
         type_definition: None,
@@ -90,94 +92,6 @@ fn coded(name: &str, node: &Brace, table: &[(&'static str, i64)]) -> Result<Elem
 fn header_properties(head: &Header) -> Result<Element> {
     let [name, synonym, comment] = header_elements(head)?;
     Ok(el("Properties").child(name).child(synonym).child(comment))
-}
-
-// ---------------------------------------------------------------------------
-// Subsystem
-
-/// `{1,{22,<header>,help,{0,0},in interface,<picture>,<explanation>,
-/// {0,N,<content refs>},one command},1,{<children class>,K,<uuids>}}`
-fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
-    let fields = record(item(root, 1)?, "22", "Subsystem")?;
-    let [_, _, _, reserved, _, _, _, _, _] = fields else {
-        bail!("unexpected subsystem owner length");
-    };
-    if root.len() != 4
-        || !matches!(list(reserved)?, [a, b] if a == &Brace::num(0) && b == &Brace::num(0))
-    {
-        bail!("unsupported subsystem envelope or reserved field");
-    }
-    let head = header(item(fields, 1)?)?;
-    let stored = list(item(fields, 7)?)?;
-    if atom(item(stored, 0)?)? != "0" {
-        bail!("bad subsystem content {}", short(item(fields, 7)?));
-    }
-    let count = usize::try_from(number(item(stored, 1)?)?)
-        .map_err(|_| anyhow!("negative subsystem content count"))?;
-    let end = 2usize
-        .checked_add(count)
-        .ok_or_else(|| anyhow!("subsystem content count overflow"))?;
-    let mut content = el("Content");
-    if stored.len() != end {
-        bail!("subsystem content count does not match its payload");
-    }
-    for reference in &stored[2..] {
-        content.children.push(
-            leaf("xr:Item", metadata_ref_text(reference, names)?).attr("type", "xr:MDObjectRef"),
-        );
-    }
-    let properties = header_properties(&head)?
-        .child(flag("IncludeHelpInContents", item(fields, 2)?)?)
-        .child(flag("IncludeInCommandInterface", item(fields, 4)?)?)
-        .child(flag("UseOneCommand", item(fields, 8)?)?)
-        .child(localized_element("Explanation", item(fields, 6)?)?)
-        .child(picture(item(fields, 5)?, names)?)
-        .child(content);
-
-    // Nested subsystems by their short names: the last part of the full name
-    // the index gives them (`Subsystem.A.Subsystem.B` -> `B`).
-    if number(item(root, 2)?)? != 1 {
-        bail!("expected one child collection");
-    }
-    let nested = list(item(root, 3)?)?;
-    if atom(item(nested, 0)?)? != SUBSYSTEM_CHILDREN {
-        bail!("expected nested subsystems: {}", short(item(root, 3)?));
-    }
-    let count = usize::try_from(number(item(nested, 1)?)?)
-        .map_err(|_| anyhow!("negative nested subsystem count"))?;
-    let end = 2usize
-        .checked_add(count)
-        .ok_or_else(|| anyhow!("nested subsystem count overflow"))?;
-    let mut children = el("ChildObjects");
-    if nested.len() != end {
-        bail!("nested subsystem count does not match its payload");
-    }
-    for stored in &nested[2..] {
-        let uuid = atom(stored)?;
-        let full = names
-            .name(uuid)
-            .ok_or_else(|| anyhow!("no name for subsystem {uuid}"))?;
-        let (owner, name) = full
-            .rsplit_once(".Subsystem.")
-            .ok_or_else(|| anyhow!("{full} is not a nested subsystem"))?;
-        if let Some(own) = names.name(&head.uuid)
-            && own != owner
-        {
-            bail!("subsystem {full} is not owned by {own}");
-        }
-        children.children.push(leaf("Subsystem", name));
-    }
-    Ok(el("Subsystem")
-        .attr("uuid", head.uuid)
-        .child(properties)
-        .child(children))
-}
-
-/// The nine-member `{4,present,<ref>,"",x,y,load transparent,0,""}` picture
-/// reference -> `<Picture>` through the shared picture codec.
-fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
-    let picture = crate::metadata_model::projection::picture_from_brace(node, names)?;
-    Ok(crate::metadata_model::projection::picture_to_xml(&picture))
 }
 
 // ---------------------------------------------------------------------------
@@ -299,10 +213,15 @@ mod tests {
 
     use super::*;
     use crate::metadata_model::ObjectXml;
-    use crate::metadata_model::export::write_document;
+    use crate::metadata_model::export::{NameIndex, write_document};
     use crate::metadata_model::index::{ConfigIndex, ObjectEntry};
     use crate::metadata_model::objects::parts::Compat;
     use crate::metadata_model::types::tests::{context, element};
+
+    fn picture(node: &Brace, names: &NameIndex) -> Result<Element> {
+        let picture = crate::metadata_model::projection::picture_from_brace(node, names)?;
+        Ok(crate::metadata_model::projection::picture_to_xml(&picture))
+    }
 
     const SUBSYSTEM: &str = "5f0bd9b1-0000-4000-8000-000000000001";
     const NESTED: &str = "5f0bd9b1-0000-4000-8000-000000000002";
@@ -536,13 +455,14 @@ mod tests {
         let header = "{3,{1,0,5f0bd9b1-0000-4000-8000-000000000050},\"S\",{0},\"\",0,0,00000000-0000-0000-0000-000000000000,0}";
         let empty_pic = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
 
+        let subsystem_children = ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
         for (reserved, content, nested) in [
             ("{0,1}", "{0,0}", "0"),
             ("{0,0}", "{0,0,42}", "0"),
             ("{0,0}", "{0,0}", "0,42"),
         ] {
             let raw = format!(
-                "{{1,{{22,{header},1,{reserved},1,{empty_pic},{{0}},{content},1}},1,{{{SUBSYSTEM_CHILDREN},{nested}}}}}"
+                "{{1,{{22,{header},1,{reserved},1,{empty_pic},{{0}},{content},1}},1,{{{subsystem_children},{nested}}}}}"
             );
             let row = crate::metadata_model::brace::parse_row(raw.as_bytes()).unwrap();
             assert!(decode("Subsystem", &row, &export).is_err(), "{raw}");
@@ -550,20 +470,17 @@ mod tests {
 
         let neg_content = crate::metadata_model::brace::parse_row(
             format!(
-                "{{1,{{22,{header},1,{{0,0}},1,{empty_pic},{{0}},{{0,-1}},0}},1,{{{SUBSYSTEM_CHILDREN},0}}}}"
+                "{{1,{{22,{header},1,{{0,0}},1,{empty_pic},{{0}},{{0,-1}},0}},1,{{{subsystem_children},0}}}}"
             )
             .as_bytes(),
         )
         .unwrap();
         let err = decode("Subsystem", &neg_content, &export).unwrap_err();
-        assert!(
-            err.to_string().contains("negative subsystem content count"),
-            "{err:#}"
-        );
+        assert!(err.to_string().contains("negative"), "{err:#}");
 
         let neg_nested = crate::metadata_model::brace::parse_row(
             format!(
-                "{{1,{{22,{header},1,{{0,0}},1,{empty_pic},{{0}},{{0,0}},0}},1,{{{SUBSYSTEM_CHILDREN},-1}}}}"
+                "{{1,{{22,{header},1,{{0,0}},1,{empty_pic},{{0}},{{0,0}},0}},1,{{{subsystem_children},-1}}}}"
             )
             .as_bytes(),
         )

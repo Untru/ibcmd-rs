@@ -188,7 +188,12 @@ fn subsystem_four_way_convergence_xml_edt_brace_si_on_v8_5_4() {
     let from_mdo =
         decode_edt_mdo(mdo.as_bytes(), ObjectKind::Subsystem, ProfileId::V8_5_4).unwrap();
     assert_eq!(from_mdo.uuid, sub.uuid);
-    assert_eq!(from_mdo.fields, sub.fields);
+    let mut mdo_fields = from_mdo.fields.clone();
+    assert_eq!(
+        mdo_fields.remove(&ibcmd_format_schema::md_object::F_OBJECT_BELONGING),
+        Some(IrValue::Str("Native".to_owned()))
+    );
+    assert_eq!(mdo_fields, sub.fields);
     assert_eq!(from_mdo.child_names, vec!["Orders".to_owned()]);
 
     // 3. Brace Config row <-> IR
