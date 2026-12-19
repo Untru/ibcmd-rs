@@ -2263,6 +2263,8 @@ pub struct FormChildItem {
     pub(super) show_current_date: Option<bool>,
     pub(super) show_months_panel: Option<bool>,
     pub(super) calendar_selection_mode: Option<&'static str>,
+    pub(super) calendar_navigation: Option<bool>,
+    pub(super) calendar_enable_start_drag: Option<bool>,
     pub(super) calendar_enable_drag: Option<bool>,
     pub(super) width_in_months: Option<String>,
     pub(super) height_in_months: Option<String>,
@@ -2278,6 +2280,7 @@ pub struct FormChildItem {
     pub(super) step: Option<String>,
     pub(super) large_step: Option<String>,
     pub(super) marking_step: Option<String>,
+    pub(super) bar_orientation: Option<&'static str>,
     pub(super) marking_appearance: Option<&'static str>,
     pub(super) input_min_value: Option<FormInputBoundValue>,
     pub(super) input_max_value: Option<FormInputBoundValue>,
@@ -2294,6 +2297,7 @@ pub struct FormChildItem {
     pub(super) auto_correction_on_text_input: Option<&'static str>,
     pub(super) spell_checking_on_text_input: Option<&'static str>,
     pub(super) allow_input_empty_multiple_values: Option<bool>,
+    pub(super) allow_multiple_values_duplicates: Option<bool>,
     pub(super) show_check_boxes_in_drop_list: Option<bool>,
     pub(super) show_percent: Option<bool>,
     pub(super) password_mode: Option<bool>,
@@ -17389,6 +17393,21 @@ fn parse_form_child_item_with_metadata_owners(
             None
         },
         child_items,
+        calendar_navigation: field_schema_and_options
+            .as_ref()
+            .and_then(|(schema, options)| schema.calendar_navigation(options)),
+        calendar_enable_start_drag: field_schema_and_options
+            .as_ref()
+            .and_then(|(schema, options)| schema.calendar_enable_start_drag(options)),
+        bar_orientation: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.orientation(options)),
+        allow_multiple_values_duplicates: field_schema_and_options.as_ref().and_then(
+            |(schema, options)| {
+                let members = parse_form_input_field_multiple_values_options(*schema, options)?;
+                FormFieldSchema::allow_multiple_values_duplicates_from_bag(&members)
+            },
+        ),
     };
     if conditional_group_schema.is_some() {
         sanitize_form_conditional_group_descendants(&mut item.child_items);
@@ -25079,8 +25098,9 @@ pub(super) fn parse_form_child_item_data_path(
             | "ChartField"
             | "GanttChartField"
     );
-    let field_layout_tag =
-        field_layout_tag || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag);
+    let field_layout_tag = field_layout_tag
+        || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
+        || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag);
     let input_field_offset = field_layout_tag
         .then(|| {
             form_input_field_layout_is_extended(fields)
@@ -25234,7 +25254,9 @@ pub(super) fn parse_form_child_item_data_path(
         // form attribute the platform writes in `<DataPath>`, and none of them
         // falls back to a parent path.
         | "GanttChartField" => resolve_slots(primary_slots, &parse_bound),
-        _ if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) => {
+        _ if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
+            || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag) =>
+        {
             resolve_slots(primary_slots, &parse_bound)
         }
         "LabelField" => resolve_slots(primary_slots, &parse_direct_bound),
@@ -32922,6 +32944,15 @@ fn format_form_input_field_tail_xml(
                     "{tab}<AllowInputEmptyMultipleValues>true</AllowInputEmptyMultipleValues>\r\n"
                 ));
             }
+            FormInputFieldTailXmlProperty::AllowMultipleValuesDuplicates
+                if item.allow_multiple_values_duplicates == Some(true) =>
+            {
+                xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+                    indent,
+                    FormFieldSchema::ALLOW_MULTIPLE_VALUES_DUPLICATES_XML_TAG,
+                    xml_bool(true),
+                ));
+            }
             FormInputFieldTailXmlProperty::ListChoiceMode
                 if item.list_choice_mode == Some(true) =>
             {
@@ -35081,10 +35112,39 @@ pub(super) fn format_form_child_item_xml(
     // directly behind the width, ahead of everything the shared geometry run
     // emits after it -- harmless only while the calendar's own caps and
     // stretch flags were unread.
+    if FormFieldSchema::emits_document_output_after_stretch(item.tag)
+        && let Some(output) = item.document_field_output
+    {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::OUTPUT_XML_TAG,
+            output,
+        ));
+    }
     if item.tag == "CalendarField" {
         if let Some(selection_mode) = item.calendar_selection_mode {
             xml.push_str(&format!(
                 "{tab}\t<SelectionMode>{selection_mode}</SelectionMode>\r\n"
+            ));
+        }
+        if let Some(show_current_date) = item.show_current_date {
+            xml.push_str(&format!(
+                "{tab}\t<ShowCurrentDate>{}</ShowCurrentDate>\r\n",
+                xml_bool(show_current_date)
+            ));
+        }
+        if let Some(calendar_navigation) = item.calendar_navigation {
+            xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+                indent + 1,
+                FormFieldSchema::CALENDAR_NAVIGATION_XML_TAG,
+                xml_bool(calendar_navigation),
+            ));
+        }
+        if let Some(enable_start_drag) = item.calendar_enable_start_drag {
+            xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+                indent + 1,
+                FormFieldSchema::ENABLE_START_DRAG_XML_TAG,
+                xml_bool(enable_start_drag),
             ));
         }
         if let Some(enable_drag) = item.calendar_enable_drag {
@@ -35094,12 +35154,6 @@ pub(super) fn format_form_child_item_xml(
             ));
         }
         xml.push_str(&format_form_control_border_xml(item, indent + 1));
-        if let Some(show_current_date) = item.show_current_date {
-            xml.push_str(&format!(
-                "{tab}\t<ShowCurrentDate>{}</ShowCurrentDate>\r\n",
-                xml_bool(show_current_date)
-            ));
-        }
         if let Some(show_months_panel) = item.show_months_panel {
             xml.push_str(&format!(
                 "{tab}\t<ShowMonthsPanel>{}</ShowMonthsPanel>\r\n",
@@ -35160,6 +35214,13 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format!(
             "{tab}\t<MarkingStep>{}</MarkingStep>\r\n",
             escape_xml_text(marking_step)
+        ));
+    }
+    if let Some(orientation) = item.bar_orientation {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::ORIENTATION_XML_TAG,
+            orientation,
         ));
     }
     if let Some(marking_appearance) = item.marking_appearance {
