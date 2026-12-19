@@ -1,11 +1,12 @@
 //! Public packed-storage export controls for empty native child collections.
 //! Descriptors and names are generated cleanroom inputs, not a foreign CF.
 use flate2::{Compression, write::DeflateEncoder};
+use ibcmd_format_schema::{http_service, integration_service};
 use ibcmd_rs::{
     cli::InfobaseConfigSourceVersion,
     metadata_model::{
-        brace::serialize_row,
-        common::{Header, HttpService, IntegrationService},
+        brace::{Brace, serialize_row},
+        common::Header,
     },
     mssql_dump::export_packed_entries_to_source,
 };
@@ -71,28 +72,43 @@ fn journal() -> Vec<u8> {
 
 #[test]
 fn empty_service_and_journal_children_survive_public_cf_export_both_profiles() {
-    let http = HttpService {
-        header: header(1, "EmptyHTTP"),
-        root_url: "example".into(),
-        reuse_sessions: 2,
-        session_max_age: 20,
-        templates: vec![],
+    // Author the two empty collections independently of the XML reader.
+    let service = |fields: Vec<Brace>, collection: &str| {
+        serialize_row(&Brace::list(vec![
+            Brace::num(1),
+            Brace::list(fields),
+            Brace::num(1),
+            Brace::list(vec![Brace::atom(collection), Brace::num(0)]),
+        ]))
     };
-    let integration = IntegrationService {
-        header: header(2, "EmptyIntegration"),
-        manager_type_id: uuid(20),
-        manager_value_id: uuid(21),
-        external_address: String::new(),
-        channels: vec![],
-    };
+    let http = service(
+        vec![
+            Brace::atom(http_service::RECORD_REVISION_TAG),
+            Brace::str("example"),
+            header(1, "EmptyHTTP").to_brace(),
+            Brace::num(2),
+            Brace::num(20),
+        ],
+        http_service::HTTP_URL_TEMPLATES_COLLECTION_ID,
+    );
+    let integration = service(
+        vec![
+            Brace::atom(integration_service::RECORD_REVISION_TAG),
+            header(2, "EmptyIntegration").to_brace(),
+            Brace::uuid(&uuid(20)),
+            Brace::uuid(&uuid(21)),
+            Brace::str(""),
+        ],
+        integration_service::INTEGRATION_CHANNELS_COLLECTION_ID,
+    );
     for version in [
         InfobaseConfigSourceVersion::V2_20,
         InfobaseConfigSourceVersion::V2_21,
     ] {
         let scratch = Scratch::new();
         let rows = vec![
-            (uuid(1), packed(&serialize_row(&http.to_brace()))),
-            (uuid(2), packed(&serialize_row(&integration.to_brace()))),
+            (uuid(1), packed(&http)),
+            (uuid(2), packed(&integration)),
             (uuid(3), packed(&journal())),
         ];
         let out = scratch.0.join("export");

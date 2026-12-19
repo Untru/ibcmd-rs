@@ -3,6 +3,7 @@
 
 use ibcmd_cf::payload::{PayloadEncoding, encode_payload};
 use ibcmd_core::limits::ResourceLimits;
+use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 use ibcmd_rs::{
     compiler::families::assets::{SourceAssetCodec, SourceAssetRegistry},
     metadata_model::{
@@ -11,13 +12,12 @@ use ibcmd_rs::{
         common::Header,
         compile_descriptor,
         export::{
-            configuration_objects,
+            ExportContext, NameIndex, configuration_objects, export_descriptor,
             names::{root_kinds, root_members},
-            object_names, write_document,
+            object_names,
         },
         index::{ConfigIndex, ObjectEntry},
         root::{ConfigurationFacts, ConfigurationShape, root_row, section_class_ids, version_row},
-        websocket_client::WebSocketClient,
     },
     module_blob::{pack_module_blob_bytes_base_free, unpack_module_blob_text},
 };
@@ -59,8 +59,62 @@ impl Drop for Scratch {
     }
 }
 
-fn client() -> WebSocketClient {
-    WebSocketClient {
+// A cleanroom wire witness. The public descriptor codec reads the record,
+// so a change in the production writer cannot change the expected slots.
+struct SocketSample {
+    header: Header,
+    predefined: bool,
+    auto_connect: bool,
+    server_url: String,
+    user: String,
+    password: String,
+    headers: Vec<(String, String)>,
+    use_os_proxy: bool,
+    use_os_authentication: bool,
+    timeout: u64,
+}
+
+impl SocketSample {
+    fn to_brace(&self) -> Brace {
+        let mut pairs = vec![Brace::atom(self.headers.len())];
+        for (key, value) in &self.headers {
+            pairs.extend([Brace::str(key), Brace::str(value)]);
+        }
+        Brace::list(vec![
+            Brace::num(1),
+            Brace::list(vec![
+                Brace::atom(ibcmd_format_schema::websocket_client::RECORD_REVISION_TAG),
+                self.header.to_brace(),
+                Brace::flag(self.predefined),
+                Brace::str(&self.server_url),
+                Brace::str(&self.user),
+                Brace::str(&self.password),
+                Brace::list(pairs),
+                Brace::flag(self.use_os_proxy),
+                Brace::flag(self.use_os_authentication),
+                Brace::atom(self.timeout),
+                Brace::flag(self.auto_connect),
+            ]),
+            Brace::num(0),
+        ])
+    }
+}
+
+fn decode(row: &Brace, version: &str) -> anyhow::Result<String> {
+    let context = ExportContext {
+        names: NameIndex::default(),
+        version: version.into(),
+        compat: if version == "2.20" {
+            Compat(8, 3, 27)
+        } else {
+            Compat(8, 5, 1)
+        },
+    };
+    export_descriptor(Layout::KIND, &serialize_row(row), &context)
+}
+
+fn client() -> SocketSample {
+    SocketSample {
         header: Header {
             uuid: CLIENT.into(),
             name: "SocketWitness".into(),
@@ -119,8 +173,7 @@ fn websocket_all_boolean_slots_and_authored_pairs_roundtrip_both_profiles() {
             assert_eq!(fields[4], Brace::str("public-user"));
             assert_eq!(fields[5], Brace::str("PUBLIC-NONSECRET"));
             assert_eq!(fields[9], Brace::num(47));
-            assert_eq!(WebSocketClient::from_brace(&row).unwrap(), value);
-            let xml = write_document(&value.to_xml().unwrap(), version);
+            let xml = decode(&row, version).unwrap();
             assert!(xml.contains("<xr:Item>"));
             assert!(xml.contains("xsi:type=\"v8:KeyAndValue\""));
             assert!(xml.contains("A&amp;B&lt;typed&gt;"));
@@ -149,7 +202,7 @@ fn websocket_empty_pairs_duplicate_keys_and_integer_range_are_not_capped() {
                 value.headers = headers;
                 value.timeout = timeout;
                 let row = value.to_brace();
-                let xml = write_document(&value.to_xml().unwrap(), version);
+                let xml = decode(&row, version).unwrap();
                 assert_eq!(recompile(&xml, version).unwrap(), row);
             }
         }
@@ -175,25 +228,25 @@ fn websocket_malformed_native_shapes_counts_and_flags_are_refused() {
             node = &mut node.as_list_mut().unwrap()[*index];
         }
         node.as_list_mut().unwrap()[*path.last().unwrap()] = Brace::num(9);
-        let error = WebSocketClient::from_brace(&bad).unwrap_err();
+        let error = decode(&bad, "2.20").unwrap_err();
         assert!(format!("{error:#}").contains("WebSocketClient"));
     }
     let mut bad = good.clone();
     bad.as_list_mut().unwrap().push(Brace::num(0));
-    assert!(WebSocketClient::from_brace(&bad).is_err());
+    assert!(decode(&bad, "2.20").is_err());
     let mut bad = good.clone();
     bad.as_list_mut().unwrap()[1].as_list_mut().unwrap().pop();
-    assert!(WebSocketClient::from_brace(&bad).is_err());
+    assert!(decode(&bad, "2.20").is_err());
     let mut bad = good;
     bad.as_list_mut().unwrap()[1].as_list_mut().unwrap()[6]
         .as_list_mut()
         .unwrap()[1] = Brace::num(1);
-    assert!(WebSocketClient::from_brace(&bad).is_err());
+    assert!(decode(&bad, "2.20").is_err());
 }
 
 #[test]
 fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
-    let xml = write_document(&client().to_xml().unwrap(), "2.20");
+    let xml = decode(&client().to_brace(), "2.20").unwrap();
     for bad in [
         xml.replace(
             "<xr:CheckState>0</xr:CheckState>",
@@ -217,7 +270,7 @@ fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
 #[test]
 fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compilation() {
     for version in ["2.20", "2.21"] {
-        let xml = write_document(&client().to_xml().unwrap(), version);
+        let xml = decode(&client().to_brace(), version).unwrap();
         let aliases = xml
             .replace("xr:", "r:")
             .replace("xmlns:xr=", "xmlns:r=")
@@ -255,7 +308,7 @@ fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compila
     }
 }
 
-fn archive(value: &WebSocketClient, with_module: bool) -> Vec<u8> {
+fn archive(value: &SocketSample, with_module: bool) -> Vec<u8> {
     archive_with_row(value.to_brace(), with_module)
 }
 
@@ -376,7 +429,7 @@ fn report(output: Output) -> Value {
 fn export(cf: &Path, target: &Path, version: &str) -> Value {
     let result = report(
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["cf", "export"])
+            .args(["--telemetry", "cf", "export"])
             .arg(cf)
             .arg(target)
             .args(["--source-version", version])
@@ -445,7 +498,7 @@ fn websocket_public_base_free_cf_routes_keep_owner_headers_and_module_both_profi
             let rebuilt = scratch.0.join("rebuilt.cf");
             report(
                 Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                    .args(["cf", "bootstrap"])
+                    .args(["--telemetry", "cf", "bootstrap"])
                     .arg(&source)
                     .arg(&rebuilt)
                     .args(["--base-free", "--source-version", version])
@@ -549,7 +602,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         current.headers.push(("X-C".into(), "edited&value".into()));
         fs::write(
             source.join("WebSocketClients/SocketWitness.xml"),
-            write_document(&current.to_xml().unwrap(), version),
+            decode(&current.to_brace(), version).unwrap(),
         )
         .unwrap();
         let edited_module = b"\xef\xbb\xbf// Edited cleanroom module.\r\nProcedure CurrentSocket() Export\r\nEndProcedure\r\n";
@@ -561,7 +614,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         let rebuilt = scratch.0.join("rebuilt.cf");
         report(
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                .args(["cf", "bootstrap"])
+                .args(["--telemetry", "cf", "bootstrap"])
                 .arg(&source)
                 .arg(&rebuilt)
                 .args(["--base-free", "--source-version", version])
@@ -586,7 +639,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         let extracted = scratch.0.join("module-entry");
         report(
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                .args(["cf", "extract"])
+                .args(["--telemetry", "cf", "extract"])
                 .arg(&rebuilt)
                 .arg(format!("{CLIENT}.0"))
                 .arg(&extracted)
@@ -613,7 +666,7 @@ fn websocket_declared_malformed_descriptor_does_not_become_form_or_partial_xml()
         fs::write(&cf, archive_with_row(row, false)).unwrap();
         let output = scratch.0.join("output");
         let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["cf", "export"])
+            .args(["--telemetry", "cf", "export"])
             .arg(&cf)
             .arg(&output)
             .args(["--source-version", version, "--fail-on-opaque"])
