@@ -1902,6 +1902,38 @@ mod tests {
     }
 
     #[test]
+    fn deferred_attribute_resolves_nested_choice_value_like_indexed_export() {
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let version = InfobaseConfigSourceVersion::V2_21.as_str();
+        let mut context = DescriptorContext::standalone(version);
+        context.index = ConfigIndex::build(&root).unwrap();
+        let path = root.join("Constants/CovExtendedEdit_true.xml");
+        let xml = std::fs::read_to_string(&path).unwrap().replace(
+            "<ChoiceParameters/>",
+            concat!(
+                r#"<ChoiceParameters><app:item name="Filter.Status">"#,
+                r#"<app:value xsi:type="xr:DesignTimeRef">Enum.CovPaletteEnum.EnumValue.Violet"#,
+                "</app:value></app:item></ChoiceParameters>",
+            ),
+        );
+        let bytes = compile_descriptor("Constant", &path, xml.as_bytes(), &context).unwrap();
+        let tree = parse_row(&bytes).unwrap();
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: version.to_owned(),
+            compat: Compat(8, 3, 27),
+        };
+        let expected = try_export_descriptor_xml("Constant", &tree, &export)
+            .unwrap()
+            .unwrap();
+        assert!(expected.contains("Enum.CovPaletteEnum.EnumValue.Violet"));
+        let (_, prepared) = DeferredDescriptor::prepare("Constant", &tree, version).unwrap();
+        assert_eq!(prepared.render(&export.names).unwrap(), expected);
+    }
+
+    #[test]
     fn referenced_descriptors_use_one_decode_for_qualified_names_and_xml() {
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
         let kinds = [

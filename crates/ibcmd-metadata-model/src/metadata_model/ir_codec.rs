@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use anyhow::{Result, anyhow};
-use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_format_schema::{FieldId, ObjectKind, ProfileId};
 use ibcmd_ir::db_object_codec::{self, db_wire_spec};
 use ibcmd_ir::ir::{DbWriteCompat, IrObject, RefResolver};
 
@@ -540,6 +540,7 @@ struct DeferredResolver {
     handler: bool,
     module: std::cell::OnceCell<String>,
     picture_lookup: std::cell::Cell<bool>,
+    attribute_fields: std::cell::RefCell<Vec<(FieldId, Brace)>>,
 }
 impl RefResolver for DeferredResolver {
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
@@ -551,6 +552,11 @@ impl RefResolver for DeferredResolver {
             self.module.get_or_init(|| uuid.to_owned());
         }
         None
+    }
+
+    fn defer_attribute_field(&self, id: FieldId, node: &Brace) -> bool {
+        self.attribute_fields.borrow_mut().push((id, node.clone()));
+        true
     }
 
     fn picture_name_of(&self, _uuid: &str) -> Option<&str> {
@@ -603,10 +609,12 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
 }
 
 /// A decoded descriptor whose outgoing references still use stored identities.
-/// No brace tree or rendered XML is retained alongside it.
+/// Only structured attribute slots that require an index retain their
+/// original nodes. Neither the whole row nor rendered XML is retained.
 pub struct DeferredDescriptor {
     object: IrObject,
     handler_module: Option<String>,
+    attribute_fields: Vec<(FieldId, Brace)>,
     picture_lookup: bool,
     style_uuid: Option<String>,
     profile: ProfileId,
@@ -656,6 +664,7 @@ impl DeferredDescriptor {
                 object,
                 style_uuid: style.0.into_inner(),
                 handler_module: capture.module.into_inner(),
+                attribute_fields: capture.attribute_fields.into_inner(),
                 picture_lookup: capture.picture_lookup.get(),
                 profile,
             },
@@ -668,6 +677,14 @@ impl DeferredDescriptor {
 
         let resolver = super::ExportResolver(names);
         let mut object = Cow::Borrowed(&self.object);
+        if !self.attribute_fields.is_empty() {
+            db_object_codec::finish_attribute_fields(
+                object.to_mut(),
+                self.profile,
+                &self.attribute_fields,
+                &resolver,
+            )?;
+        }
         if let Some(uuid) = &self.style_uuid {
             use ibcmd_ir::ir::{ColorIr, StyleValueIr};
             let full = names
