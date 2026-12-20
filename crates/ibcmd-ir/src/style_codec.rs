@@ -19,34 +19,8 @@ use ibcmd_restructure::brace::Brace;
 use ibcmd_restructure::brace_list;
 
 use crate::ir::{BorderIr, ColorIr, FontIr, FontKindIr, RefResolver, StyleValueIr};
+use crate::wire::{as_atom, as_i64, as_list, as_str, item};
 use crate::xml_codec::{XmlNode, escape_xml, standard_namespace};
-
-fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
-    node.as_list()
-        .ok_or_else(|| anyhow!("{label}: expected brace list"))
-}
-
-fn item<'a>(items: &'a [Brace], index: usize, label: &str) -> Result<&'a Brace> {
-    items
-        .get(index)
-        .ok_or_else(|| anyhow!("{label}: missing element at index {index}"))
-}
-
-fn as_atom<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    node.as_atom()
-        .ok_or_else(|| anyhow!("{label}: expected atom"))
-}
-
-fn as_str<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    node.as_str()
-        .ok_or_else(|| anyhow!("{label}: expected quoted string"))
-}
-
-fn as_i64(node: &Brace, label: &str) -> Result<i64> {
-    as_atom(node, label)?
-        .parse::<i64>()
-        .map_err(|_| anyhow!("{label}: expected integer"))
-}
 
 fn as_i32(node: &Brace, label: &str) -> Result<i32> {
     as_atom(node, label)?
@@ -274,10 +248,6 @@ pub fn encode_color_designer(color: &ColorIr) -> String {
     }
 }
 
-fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
-    node.attr("xsi:type").or_else(|| node.attr("type"))
-}
-
 fn parse_rgb_component(node: &XmlNode, label: &str) -> Result<u8> {
     node.text
         .trim()
@@ -286,7 +256,8 @@ fn parse_rgb_component(node: &XmlNode, label: &str) -> Result<u8> {
 }
 
 pub fn decode_color_edt(node: &XmlNode, label: &str) -> Result<ColorIr> {
-    let xsi = xsi_type_attr(node)
+    let xsi = node
+        .xsi_type_attr()
         .ok_or_else(|| anyhow!("{label}: EDT color element missing xsi:type"))?;
     match xsi {
         "core:ColorDef" => {
@@ -805,7 +776,8 @@ fn parse_edt_font_height(raw: &str, label: &str) -> Result<i64> {
 }
 
 fn decode_font_edt(inner: &XmlNode, label: &str) -> Result<FontIr> {
-    let xsi = xsi_type_attr(inner)
+    let xsi = inner
+        .xsi_type_attr()
         .ok_or_else(|| anyhow!("{label}: EDT font element missing xsi:type"))?;
     match xsi {
         "core:FontDef" => {
@@ -1062,7 +1034,8 @@ fn encode_border_designer(border_ir: &BorderIr, tag: &str) -> XmlNode {
 }
 
 fn decode_border_edt(inner: &XmlNode, label: &str) -> Result<BorderIr> {
-    let xsi = xsi_type_attr(inner)
+    let xsi = inner
+        .xsi_type_attr()
         .ok_or_else(|| anyhow!("{label}: EDT border element missing xsi:type"))?;
     if xsi != "core:BorderDef" {
         bail!("{label}: unsupported EDT border xsi:type `{xsi}`");
@@ -1245,7 +1218,8 @@ pub fn encode_style_value_designer(value: &StyleValueIr, tag: &str) -> XmlNode {
 
 /// Decodes EDT `<value xsi:type="core:ColorValue|FontValue|BorderValue">` into [`StyleValueIr`].
 pub fn decode_style_value_edt(node: &XmlNode, label: &str) -> Result<StyleValueIr> {
-    let outer_xsi = xsi_type_attr(node)
+    let outer_xsi = node
+        .xsi_type_attr()
         .ok_or_else(|| anyhow!("{label}: EDT StyleItem <value> missing xsi:type"))?;
     if node.children.len() != 1 || node.children[0].local != "value" {
         bail!("{label}: EDT StyleItem <value> must contain exactly one nested <value>");

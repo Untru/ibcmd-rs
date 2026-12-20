@@ -11,6 +11,7 @@ use ibcmd_format_schema::{
 use ibcmd_restructure::brace::{Brace, parse_row};
 
 use crate::ir::{IrObject, IrValue, LocalizedText, PictureIr, RefResolver};
+use crate::wire::is_uuid;
 
 /// Service-cache projection derived from one `Subsystem` [`IrObject`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,14 +149,6 @@ fn enum_code(object: &IrObject, spec: &FieldSpec, owner: &str, what: &str) -> Re
         .brace
         .parse::<i64>()
         .map_err(|_| anyhow!("unsupported {what} code `{}`", entry.brace))
-}
-
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 fn command_group_reference(reference: &str, resolver: &dyn RefResolver) -> Result<String> {

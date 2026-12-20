@@ -15,60 +15,13 @@
 //!   rewrite, which the platform itself loads and dumps to the XML of the
 //!   original (`_onecdec/make_upgrade_fixtures.py`).
 //!
-//! A record in a version no rule names is left as stored; its reader refuses
-//! it as before (fail closed).
+//! Other versions reach their schema readers as stored. Unknown layouts
+//! remain errors.
 
 use ibcmd_schema::metadata_record_upgrades::{
     ATTRIBUTE_WRAPPER_UPGRADES, LegacyMetadataRecordLayout,
 };
 use std::ops::Range;
-
-use super::metadata::{MetadataTextRow, parse_metadata_object_code};
-
-/// Upgrade every row whose kind (as the configuration root states it) has a
-/// rule for the version the row is stored in.
-pub(super) fn upgrade_metadata_text_rows(rows: &mut [MetadataTextRow]) {
-    for row in rows {
-        let Some(kind) = row.kind.as_deref() else {
-            continue;
-        };
-        if let Some(text) = upgrade_metadata_record(kind, &row.text) {
-            row.object_code = parse_metadata_object_code(&text);
-            row.text = text;
-        }
-    }
-}
-
-/// The record rewritten into a version the readers know, or `None` when no
-/// rule applies (current versions, unknown versions, other kinds).
-pub(super) fn upgrade_metadata_record(kind: &str, text: &str) -> Option<String> {
-    match kind {
-        "Subsystem" => retag_owner(text, "20", 8, "21"),
-        _ => None,
-    }
-}
-
-/// The owner record `{<from>,…}` of `members` members retagged `<to>`, all
-/// members kept.
-///
-/// Subsystem `{20,…}` -> `{21,…}` (8 members each): re-serialized by 8.3.27,
-/// the subsystems of a real configuration stored as 20 and as 21 came back
-/// alike -- `{22,…}` with one member `0` appended, nothing else changed (2 and
-/// 4 records); the reader reads 21 as it is.
-fn retag_owner(text: &str, from: &str, count: usize, to: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if member(text, root.first()?) != "1" {
-        return None;
-    }
-    let owner_open = list_open(text, root.get(1)?)?;
-    let (owner, _) = members(text, owner_open)?;
-    if owner.len() != count || member(text, &owner[0]) != from {
-        return None;
-    }
-    let tag = trimmed(text, &owner[0]);
-    Some(format!("{}{to}{}", &text[..tag.start], &text[tag.end..]))
-}
 
 /// Every rule that reads a record by its shape alone (no kind needed), in the
 /// order they apply; `None` when none does.
@@ -404,26 +357,16 @@ mod tests {
     }
 
     #[test]
-    fn a_20_subsystem_reads_as_21() {
-        let old = "{1,\r\n{20,{h},1,\r\n{0,0},1,{p},{e},{c}},\r\n{a},0}";
-        assert_eq!(
-            upgrade_metadata_record("Subsystem", old).unwrap(),
-            "{1,\r\n{21,{h},1,\r\n{0,0},1,{p},{e},{c}},\r\n{a},0}"
-        );
-        assert_eq!(
-            upgrade_metadata_record("Subsystem", &old.replace("{20,", "{21,")),
-            None
-        );
-        assert_eq!(
-            upgrade_metadata_record("Subsystem", &old.replace(",{c}}", "}")),
-            None
-        );
-    }
-
-    #[test]
     fn application_owners_are_left_as_stored_for_schema_decoding() {
         for (kind, tag, size) in [
+            ("Subsystem", "20", 8),
+            ("Subsystem", "21", 8),
+            ("Subsystem", "21", 9),
+            ("Subsystem", "22", 9),
+            ("ExchangePlan", "35", 48),
             ("ExchangePlan", "35", 49),
+            ("ExchangePlan", "36", 50),
+            ("ExchangePlan", "37", 51),
             ("DocumentJournal", "25", 17),
             ("Enum", "19", 20),
             ("Enum", "18", 19),
@@ -432,25 +375,8 @@ mod tests {
             ("DataProcessor", "16", 12),
         ] {
             let row = plan(tag, size);
-            assert_eq!(upgrade_metadata_record(kind, &row), None);
-            assert_eq!(upgrade_record_by_shape(&row, U), None);
+            assert_eq!(upgrade_record_by_shape(&row, U), None, "{kind} rev {tag}");
         }
-        assert_eq!(
-            upgrade_metadata_record("ExchangePlan", &plan("36", 50)),
-            None
-        );
-        assert_eq!(
-            upgrade_metadata_record("ExchangePlan", &plan("37", 51)),
-            None
-        );
-        assert_eq!(
-            upgrade_metadata_record("ExchangePlan", &plan("35", 48)),
-            None
-        );
-        assert_eq!(
-            upgrade_metadata_record("ChartOfCalculationTypes", &plan("35", 49)),
-            None
-        );
     }
 
     #[test]

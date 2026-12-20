@@ -14,6 +14,7 @@ use crate::ir::{
     IrObject, IrValue, LocalizedText, MapResolver, PictureIr, RefResolver, XdtoPackageRef,
     check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
+use crate::wire::{is_uuid, to_lf};
 
 const UTF8_BOM: &str = "\u{feff}";
 
@@ -86,6 +87,12 @@ impl XmlNode {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Standard spelling or the local name retained by detached metadata nodes.
+    /// Codecs that resolve the namespace explicitly use `namespace_uri` instead.
+    pub(crate) fn xsi_type_attr(&self) -> Option<&str> {
+        self.attr("xsi:type").or_else(|| self.attr("type"))
     }
 
     pub(crate) fn namespace_uri<'a>(
@@ -308,21 +315,6 @@ fn root_prefix(uri: &str) -> Option<&'static str> {
         .find_map(|(p, u)| (*u == uri).then_some(*p))
 }
 
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
-    node.attrs.iter().find_map(|(k, v)| {
-        (k == "type" || k.rsplit_once(':').is_some_and(|(_, local)| local == "type"))
-            .then_some(v.as_str())
-    })
-}
-
 // Common metadata expands logical LF on write. Normalize physical line
 // endings before appending character references: &#xD; is data. DB objects
 // and nested typed values retain their literal CRLF.
@@ -339,18 +331,10 @@ fn push_xml_text(stack: &mut [XmlNode], text: &str) {
                     && crate::db_object_codec::db_wire_spec(*kind).is_none()
             })
         {
-            node.text.push_str(&normalize_lf(text));
+            node.text.push_str(&to_lf(text));
         } else {
             node.text.push_str(text);
         }
-    }
-}
-
-fn normalize_lf(text: &str) -> String {
-    if text.contains('\r') {
-        text.replace("\r\n", "\n")
-    } else {
-        text.to_owned()
     }
 }
 
@@ -848,6 +832,15 @@ fn decode_xml_xdto_qname(
     })
 }
 
+// Designer XDTO packages historically match the local name, including
+// aliased prefixes. Keep this broader lookup confined to package values.
+fn xdto_package_type(node: &XmlNode) -> Option<&str> {
+    node.attrs.iter().find_map(|(k, v)| {
+        (k == "type" || k.rsplit_once(':').is_some_and(|(_, local)| local == "type"))
+            .then_some(v.as_str())
+    })
+}
+
 fn decode_xml_xdto_packages(node: &XmlNode) -> Result<IrValue> {
     let mut items = Vec::new();
     for item in &node.children {
@@ -858,7 +851,7 @@ fn decode_xml_xdto_packages(node: &XmlNode) -> Result<IrValue> {
             continue;
         };
         let spelled = value.text.trim();
-        match xsi_type_attr(value) {
+        match xdto_package_type(value) {
             Some("xr:MDObjectRef") => items.push(XdtoPackageRef::Reference(spelled.to_owned())),
             Some("xs:string") => items.push(XdtoPackageRef::Namespace(spelled.to_owned())),
             other => bail!("unsupported XDTOPackages item type {other:?}"),
@@ -956,7 +949,7 @@ fn decode_xml_key_value_strings(
                 bail!("{} {name} must be a string", node.local);
             }
         }
-        pairs.push((normalize_lf(&key.text), normalize_lf(&text.text)));
+        pairs.push((to_lf(&key.text), to_lf(&text.text)));
     }
     Ok(IrValue::KeyValueStrings(pairs))
 }
@@ -1180,7 +1173,7 @@ fn decode_xml_field(
             Ok(IrValue::Str(if owner_kind == ObjectKind::Interface {
                 node.text.clone()
             } else {
-                normalize_lf(&node.text)
+                to_lf(&node.text)
             }))
         }
         other => IrValue::parse_text(other, Some(&node.text))
@@ -2141,6 +2134,43 @@ mod tests {
     use super::*;
     use ibcmd_format_schema::language as lang_schema;
     use ibcmd_format_schema::{FieldId, SchemaRevision};
+
+    #[test]
+    fn edt_style_reads_xsi_or_detached_type_only() -> Result<()> {
+        use crate::ir::ColorIr;
+        use crate::style_codec::decode_color_edt;
+
+        for attr in ["xsi:type", "type"] {
+            let xml = format!(r#"<color {attr}="core:ColorDef"><red>17</red></color>"#);
+            let color = parse_xml_root(xml.as_bytes())?;
+            assert_eq!(
+                decode_color_edt(&color, "color")?,
+                ColorIr::Rgb { r: 17, g: 0, b: 0 }
+            );
+        }
+        let other =
+            parse_xml_root(br#"<color xmlns:other="urn:other" other:type="core:ColorDef"/>"#)?;
+        assert!(decode_color_edt(&other, "color").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn designer_xdto_packages_read_type_by_local_name() -> Result<()> {
+        let packages = parse_xml_root(
+            br#"<XDTOPackages xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+                <Item><Value i:type="xs:string">urn:example</Value></Item>
+                <Item><Value type="xr:MDObjectRef">XDTOPackage.Example</Value></Item>
+            </XDTOPackages>"#,
+        )?;
+        assert_eq!(
+            decode_xml_xdto_packages(&packages)?,
+            IrValue::XdtoPackages(vec![
+                XdtoPackageRef::Namespace("urn:example".into()),
+                XdtoPackageRef::Reference("XDTOPackage.Example".into()),
+            ])
+        );
+        Ok(())
+    }
 
     #[test]
     fn module_synonym_distinguishes_physical_newline_from_explicit_cr() -> Result<()> {

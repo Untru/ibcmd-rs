@@ -6329,9 +6329,6 @@ fn audit_model_rows(
         }
     }
     correct_metadata_kinds_from_root(&mut audit);
-    // With each row's kind settled by the root, records stored in an older
-    // version are upgraded before any index or reader sees them.
-    upgrade::upgrade_metadata_text_rows(&mut audit.rows);
     (audit, descriptor_inputs)
 }
 

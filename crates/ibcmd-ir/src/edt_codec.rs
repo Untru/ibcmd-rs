@@ -918,7 +918,7 @@ fn decode_edt_node(
     if kind == ObjectKind::ExchangePlan {
         let node = doc
             .attr("thisNode")
-            .filter(|id| crate::typed_value::is_uuid(id))
+            .filter(|id| crate::wire::is_uuid(id))
             .ok_or_else(|| anyhow!("invalid or missing ExchangePlan thisNode"))?;
         object.this_node = Some(node.to_ascii_lowercase());
     }
@@ -1110,7 +1110,7 @@ fn decode_edt_node(
                     .map(str::trim)
                     .unwrap_or("")
                     .to_owned();
-                let xsi_type = child.attr("xsi:type").or_else(|| child.attr("type"));
+                let xsi_type = child.xsi_type_attr();
                 let entry = match xsi_type {
                     Some("core:ReferenceValue") => XdtoPackageRef::Reference(value),
                     Some("core:StringValue") => XdtoPackageRef::Namespace(value),
@@ -1272,12 +1272,7 @@ fn decode_edt_node(
     let mut enum_manager = false;
     if let Some(controls) = extension {
         let class = adopted.ok_or_else(|| anyhow!("{kind:?}: unexpected EDT extension"))?;
-        if controls
-            .attr("xsi:type")
-            .or_else(|| controls.attr("type"))
-            .and_then(|t| t.rsplit(':').next())
-            != Some(class)
-        {
+        if controls.xsi_type_attr().and_then(|t| t.rsplit(':').next()) != Some(class) {
             bail!("{kind:?}: expected EDT {class}");
         }
         if matches!(kind, ObjectKind::Enum | ObjectKind::EnumValue) {

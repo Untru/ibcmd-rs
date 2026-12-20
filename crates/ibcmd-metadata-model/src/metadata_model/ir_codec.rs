@@ -26,6 +26,7 @@ pub(crate) enum IrCodec {
     Role,
     CommonPicture,
     CommonTemplate,
+    Style,
     StyleItem,
     PaletteColor,
     Interface,
@@ -62,6 +63,7 @@ impl IrCodec {
             Self::Role => ObjectKind::Role,
             Self::CommonPicture => ObjectKind::CommonPicture,
             Self::CommonTemplate => ObjectKind::CommonTemplate,
+            Self::Style => ObjectKind::Style,
             Self::StyleItem => ObjectKind::StyleItem,
             Self::PaletteColor => ObjectKind::PaletteColor,
             Self::Interface => ObjectKind::Interface,
@@ -100,6 +102,7 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         mk::ROLE_KIND => Some(IrCodec::Role),
         mk::COMMON_PICTURE_KIND => Some(IrCodec::CommonPicture),
         mk::COMMON_TEMPLATE_KIND => Some(IrCodec::CommonTemplate),
+        mk::STYLE_KIND => Some(IrCodec::Style),
         mk::STYLE_ITEM_KIND => Some(IrCodec::StyleItem),
         mk::PALETTE_COLOR_KIND => Some(IrCodec::PaletteColor),
         mk::INTERFACE_KIND => Some(IrCodec::Interface),
@@ -344,6 +347,7 @@ pub(crate) fn decode_row_ir(
         IrCodec::Role => bc::decode_role_row(row, profile, resolver),
         IrCodec::CommonPicture => bc::decode_common_picture_row(row, profile, resolver),
         IrCodec::CommonTemplate => bc::decode_common_template_row(row, profile, resolver),
+        IrCodec::Style => bc::decode_style_row(row, profile, resolver),
         IrCodec::StyleItem => bc::decode_style_item_row(row, profile, resolver),
         IrCodec::PaletteColor => bc::decode_palette_color_row(row, profile, resolver),
         IrCodec::Interface => bc::decode_interface_row(row, profile, resolver),
@@ -411,6 +415,7 @@ pub(crate) fn encode_row_ir(
         IrCodec::Role => bc::encode_role_row(object, profile, resolver),
         IrCodec::CommonPicture => bc::encode_common_picture_row(object, profile, resolver),
         IrCodec::CommonTemplate => bc::encode_common_template_row(object, profile, resolver),
+        IrCodec::Style => bc::encode_style_row(object, profile, resolver),
         IrCodec::StyleItem => bc::encode_style_item_row(object, profile, resolver),
         IrCodec::PaletteColor => bc::encode_palette_color_row(object, profile, resolver),
         IrCodec::Interface => bc::encode_interface_row(object, profile, resolver),
@@ -874,6 +879,56 @@ mod tests {
     use super::*;
     use ibcmd_format_schema::{ResolvedSchema, basic_db_object, catalog, document};
     use ibcmd_ir::{IrValue, MapResolver};
+
+    #[test]
+    fn style_revision_three_round_trips_as_an_independent_ir_leaf() -> Result<()> {
+        use crate::metadata_model::{
+            brace::parse_row, compile_descriptor, descriptor_for_dialect, types::tests::element,
+        };
+        use ibcmd_ir::edt_codec::{decode_edt_mdo, encode_edt_mdo};
+        use std::path::Path;
+
+        let codec = for_kind("Style").expect("Style must use the IR codec");
+        assert_eq!(codec, IrCodec::Style);
+        assert_eq!(codec.object_kind(), ObjectKind::Style);
+        let uuid = "11111111-0000-4000-8000-000000000001";
+        let original = element(&format!(
+            r#"<Style uuid="{uuid}"><Properties><Name>Main</Name><Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Основной</v8:content></v8:item></Synonym><Comment>Sample</Comment></Properties></Style>"#
+        ));
+        let expected = parse_row(
+            format!(
+                r#"{{1,{{3,{{3,{{1,0,{uuid}}},"Main",{{1,"ru","Основной"}},"Sample",0,0,00000000-0000-0000-0000-000000000000,0}}}},0}}"#
+            )
+            .as_bytes(),
+        )?;
+        for &profile in ProfileId::ALL {
+            let version = profile.xml_version();
+            let xml = export::write_document(&original, version);
+            let row = parse_row(&compile_descriptor(
+                "Style",
+                Path::new("Styles/Main.xml"),
+                xml.as_bytes(),
+                &DescriptorContext::standalone(version),
+            )?)?;
+            assert_eq!(row, descriptor_for_dialect(expected.clone(), version));
+            let (names, rendered) = export::prepare_independent_xml("Style", &row, version)
+                .expect("Style exports without the name index");
+            assert_eq!(names.full_name, "Style.Main");
+            assert_eq!(names.uuid, uuid);
+            assert_eq!(export::object_names("Style", &row)?, names);
+            assert_eq!(rendered, xml);
+
+            let resolver = MapResolver::default();
+            let object = decode_row_ir(codec, &row, profile, &resolver)?;
+            let edt = encode_edt_mdo(&object, profile)?;
+            let decoded = decode_edt_mdo(edt.as_bytes(), ObjectKind::Style, profile)?;
+            assert_eq!(
+                encode_row_ir(codec, &decoded, profile, &resolver)?,
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn parsed_objects_and_source_bytes_use_the_same_compatibility() -> Result<()> {
