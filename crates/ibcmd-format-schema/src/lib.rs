@@ -1350,8 +1350,9 @@ impl ResolvedSchema {
                     self.kind, self.profile, f.id.0
                 ));
             }
+            // Use the same GUID identity as field_by_property_id.
             if let Some(property) = f.property_id
-                && !seen_properties.insert(property)
+                && !seen_properties.insert(property.to_ascii_lowercase())
             {
                 return Err(format!(
                     "{:?}@{:?}: duplicate property_id {}",
@@ -2186,16 +2187,22 @@ mod tests {
 
     #[test]
     fn completeness_rejects_distinct_fields_with_the_same_property_id() {
-        let mut schema = ResolvedSchema::resolve(ObjectKind::Style, ProfileId::V8_3_27);
-        let name_id = md_object::NAME_FIELD.property_id;
-        let synonym = schema
-            .fields
-            .iter_mut()
-            .find(|field| field.id == md_object::F_SYNONYM)
-            .unwrap();
-        synonym.property_id = name_id;
-        let error = schema.validate_completeness().unwrap_err();
-        assert!(error.contains(&format!("duplicate property_id {}", name_id.unwrap())));
+        let name_id = md_object::NAME_FIELD.property_id.unwrap();
+        for property in [name_id, "CF4ABEA2-37B2-11D4-940F-008048DA11F9"] {
+            let mut schema = ResolvedSchema::resolve(ObjectKind::Style, ProfileId::V8_3_27);
+            assert_eq!(
+                schema.field_by_property_id(property).unwrap().id,
+                md_object::F_NAME
+            );
+            let synonym = schema
+                .fields
+                .iter_mut()
+                .find(|field| field.id == md_object::F_SYNONYM)
+                .unwrap();
+            synonym.property_id = Some(property);
+            let error = schema.validate_completeness().unwrap_err();
+            assert!(error.contains(&format!("duplicate property_id {property}")));
+        }
     }
 
     #[test]
