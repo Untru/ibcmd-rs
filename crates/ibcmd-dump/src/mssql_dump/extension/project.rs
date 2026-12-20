@@ -814,6 +814,152 @@ mod tests {
     }
 
     #[test]
+    fn adopted_property_states_uncontrolled_match_the_control_xml() {
+        const ID: &str = "e3000000-0000-4000-8000-000000000009";
+        // State 0 only. The same GUID on a different class can be controllable.
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "2b017861-cb7f-449d-812a-3bd6a81b0177",
+                &["DataProcessor", "Report"],
+            ),
+            (
+                "98388ad1-7b6f-4049-bfdb-02b3e3789cdc",
+                &["BusinessProcess", "Catalog", "Document"],
+            ),
+            (
+                "367b60f5-2ad5-4399-a6b0-3dd8e4ac3650",
+                &["BusinessProcess", "Catalog", "Enum", "InformationRegister"],
+            ),
+            (
+                "4f0c02fe-c9da-4f51-ae93-e69119d4eb2c",
+                &["BusinessProcess", "Catalog", "Document", "Enum"],
+            ),
+            ("b69601f5-4cf6-11d4-9415-008048da11f9", &["BusinessProcess"]),
+            (
+                "b69601f6-4cf6-11d4-9415-008048da11f9",
+                &["BusinessProcess", "Enum"],
+            ),
+            ("c6c9689d-2978-42e8-863f-0280c6a85b56", &["BusinessProcess"]),
+            ("d44b8a1c-43c9-408d-a415-861b6f9005f5", &["CommonPicture"]),
+        ];
+        for &(guid, kinds) in cases {
+            for kind in kinds {
+                let xml = format!(
+                    "<{kind} uuid=\"{ID}\">\r\n\t<Properties>\r\n\t\t<Name>Example</Name>\r\n\t\t<Comment/>\r\n\t\t<Synonym/>\r\n\t</Properties>\r\n</{kind}>"
+                );
+                let control =
+                    project_object_xml(&xml, &context(header(ID, &[EXTENDED_OBJECT]))).unwrap();
+                for state in [0, 2, 3] {
+                    let ctx = context(header(ID, &[EXTENDED_OBJECT, (guid, state)]));
+                    let projected = project_object_xml(&xml, &ctx);
+                    if state == 0 {
+                        assert_eq!(projected.unwrap(), control, "{kind} {guid}");
+                        assert!(
+                            ctx.adopted(ID)
+                                .unwrap()
+                                .properties
+                                .contains(&(guid.into(), 0))
+                        );
+                    } else {
+                        assert!(
+                            projected.unwrap_err().to_string().contains(guid),
+                            "{kind} {guid} {state}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adopted_property_states_nested_dimension_keeps_the_register_xml() {
+        const REGISTER: &str = "e3000000-0000-4000-8000-000000000010";
+        const KEY: &str = "e3000000-0000-4000-8000-000000000011";
+        const MASTER: &str = "25160ea0-0ab1-11d6-a3c7-0050bae0a776";
+        let xml = format!(
+            "<InformationRegister uuid=\"{REGISTER}\">\r\n\t<Properties>\r\n\t\t<Name>Example</Name>\r\n\t\t<Comment/>\r\n\t</Properties>\r\n\t<ChildObjects>\r\n\t\t<Dimension uuid=\"{KEY}\">\r\n\t\t\t<Properties>\r\n\t\t\t\t<Name>Key</Name>\r\n\t\t\t\t<Comment/>\r\n\t\t\t\t<Master>true</Master>\r\n\t\t\t</Properties>\r\n\t\t</Dimension>\r\n\t</ChildObjects>\r\n</InformationRegister>"
+        );
+        let project = |props: &[(&str, u8)]| {
+            let ctx =
+                ExtensionContext::new([header(REGISTER, &[EXTENDED_OBJECT]), header(KEY, props)]);
+            project_object_xml(&xml, &ctx)
+        };
+        let control = project(&[EXTENDED_OBJECT]).unwrap();
+        assert_eq!(
+            control
+                .matches("<ObjectBelonging>Adopted</ObjectBelonging>")
+                .count(),
+            2
+        );
+        assert!(!control.contains("<Master>"));
+        assert_eq!(project(&[EXTENDED_OBJECT, (MASTER, 0)]).unwrap(), control);
+        for state in [2, 3] {
+            assert!(project(&[EXTENDED_OBJECT, (MASTER, state)]).is_err());
+        }
+        assert!(project_object_xml(&xml, &context(header(REGISTER, &[(MASTER, 0)]))).is_err());
+    }
+
+    #[test]
+    fn adopted_property_states_only_emit_the_verified_elements() {
+        const ID: &str = "e3000000-0000-4000-8000-000000000012";
+        for (kind, guid, state, property) in [
+            (
+                "Catalog",
+                "8c626437-9d8e-44dc-b70d-fc827b097643",
+                3,
+                "<AuxiliaryFolderChoiceForm/>",
+            ),
+            (
+                "Catalog",
+                "53c0f725-cc2e-4a43-a19b-3740401a996b",
+                3,
+                "<AuxiliaryFolderForm/>",
+            ),
+            (
+                "Task",
+                "37f2fa9f-b276-11d4-9435-004095e12fc7",
+                2,
+                "<DescriptionLength>25</DescriptionLength>",
+            ),
+            (
+                "Task",
+                "6ac2b7da-1ae1-4c98-9cc9-45415e84ac92",
+                2,
+                "<MainAddressingAttribute/>",
+            ),
+            (
+                "BusinessProcess",
+                "e0084c38-04d3-4089-a4f0-40735edd1528",
+                2,
+                "<Task/>",
+            ),
+        ] {
+            let xml = format!(
+                "<{kind} uuid=\"{ID}\">\r\n\t<Properties>\r\n\t\t<Name>Example</Name>\r\n\t\t<Comment/>\r\n\t\t{property}\r\n\t</Properties>\r\n</{kind}>"
+            );
+            let project = |state| {
+                project_object_xml(
+                    &xml,
+                    &context(header(ID, &[EXTENDED_OBJECT, (guid, state)])),
+                )
+            };
+            let control =
+                project_object_xml(&xml, &context(header(ID, &[EXTENDED_OBJECT]))).unwrap();
+            let expected = control.replace(
+                "\t</Properties>",
+                &format!("\t\t{property}\r\n\t</Properties>"),
+            );
+            assert_eq!(project(state).unwrap(), expected, "{kind} {guid}");
+            if kind == "Catalog" {
+                assert_eq!(project(0).unwrap(), control);
+            } else {
+                assert!(project(0).is_err());
+            }
+            assert!(project(if state == 2 { 3 } else { 2 }).is_err());
+        }
+    }
+
+    #[test]
     fn adopted_default_form_properties_preserve_empty_and_named_references() {
         const ID: &str = "e3000000-0000-4000-8000-000000000008";
         for (kind, name, property, guid, target, child_objects) in [

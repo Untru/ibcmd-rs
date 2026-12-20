@@ -1874,6 +1874,103 @@ mod tests {
         })
     }
 
+    fn owner_header(id: &str, name: &str) -> String {
+        format!(
+            r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        )
+    }
+
+    fn owner_fields(id: &str, tag: &str, arity: usize, header: usize) -> Vec<String> {
+        let mut fields = vec![tag.to_owned()];
+        fields.extend((1..header).map(|i| format!("22222222-2222-4222-8222-{i:012}")));
+        let head = owner_header(id, "Sample");
+        fields.push(if header == 9 {
+            format!("{{0,{head}}}")
+        } else {
+            head
+        });
+        fields.resize(arity, "0".into());
+        fields
+    }
+
+    #[test]
+    fn historical_owner_references_reach_the_dcs_index() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        for (tag, arity, header, kind) in [
+            ("53", 58, 9, "Catalog"),
+            ("38", 51, 9, "Document"),
+            ("37", 50, 9, "Document"),
+            ("35", 49, 12, "ExchangePlan"),
+        ] {
+            let fields = owner_fields(id, tag, arity, header);
+            let text = format!("{{1,{{{}}},0}}", fields.join(","));
+            let row = metadata_text_row_from_text(id, text).unwrap();
+            let indexes = build_metadata_type_indexes_from_texts(&[row]);
+            let expected = format!("cfg:{kind}Ref.Sample");
+            assert_eq!(indexes.references.get(&fields[3]), Some(&expected), "{tag}");
+            assert!(matches!(
+                indexes.dcs.get(&fields[3]),
+                Some(DcsTypeResolution::Type { qname }) if qname == &expected
+            ));
+            assert!(!indexes.references.contains_key(&fields[4]));
+        }
+    }
+
+    #[test]
+    fn historical_owner_plan_names_root_and_owned_declarations() -> Result<()> {
+        use ibcmd_format_schema::{
+            basic_db_object::TEMPLATES_COLLECTION_CLASS, exchange_plan::FORMS_COLLECTION_CLASS,
+        };
+        let id = "11111111-1111-4111-8111-111111111111";
+        let form = "33333333-3333-4333-8333-333333333333";
+        let template = "44444444-4444-4444-8444-444444444444";
+        let row = |uuid: &str, text: String| -> Result<ConfigRow> {
+            Ok(descriptor_row(
+                uuid.to_owned(),
+                &parse_row(text.as_bytes())?,
+            ))
+        };
+        for (tag, arity) in [("35", 49), ("31", 45), ("32", 45), ("33", 46)] {
+            let fields = owner_fields(id, tag, arity, 12);
+            let owner = format!(
+                "{{1,{{{}}},2,{{{TEMPLATES_COLLECTION_CLASS},1,{template}}},{{{FORMS_COLLECTION_CLASS},1,{form}}}}}",
+                fields.join(",")
+            );
+            let rows = [
+                row(id, owner)?,
+                row(
+                    form,
+                    format!("{{1,{{13,{},0,1,{{0}}}},0}}", owner_header(form, "Edit")),
+                )?,
+                row(
+                    template,
+                    format!("{{1,{{2,0,{},0}},0}}", owner_header(template, "Note")),
+                )?,
+            ];
+            let (audit, inputs) = audit_for_model(&rows, true);
+            let plan = ModelPlan::from_inputs(
+                &rows,
+                &audit.rows,
+                InfobaseConfigSourceVersion::V2_20,
+                true,
+                inputs,
+            );
+            let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+            assert_eq!(model.names().name(id), Some("ExchangePlan.Sample"), "{tag}");
+            for (uuid, kind, child) in [
+                (form, "Form", "Forms/Edit.xml"),
+                (template, "Template", "Templates/Note.xml"),
+            ] {
+                assert_eq!(
+                    model.relative_path(uuid, kind),
+                    Some(PathBuf::from("ExchangePlans/Sample").join(child)),
+                    "{tag}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn prepared_recalculation_qualifies_dimensions_and_types_with_its_register() -> Result<()> {
         use ibcmd_format_schema::{

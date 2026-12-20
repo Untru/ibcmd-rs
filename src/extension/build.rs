@@ -1489,6 +1489,88 @@ mod tests {
     }
 
     #[test]
+    fn adopted_property_states_from_xml_restore_the_native_header() -> Result<()> {
+        const ID: &str = "e3000000-0000-4000-8000-000000000012";
+        let ctx = DescriptorContext::standalone("2.20");
+        for (kind, property, value, state) in [
+            ("Catalog", "AuxiliaryFolderChoiceForm", "", 3),
+            ("Catalog", "AuxiliaryFolderForm", "", 3),
+            ("Task", "DescriptionLength", "25", 2),
+            ("Task", "MainAddressingAttribute", "", 2),
+            ("BusinessProcess", "Task", "", 2),
+            ("Catalog", "DefaultFolderForm", "", 2),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{ID}"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/><{property}>{value}</{property}></Properties></{kind}></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let mut headers = BTreeMap::new();
+            collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            assert_eq!(
+                headers[ID],
+                [
+                    Brace::num(1),
+                    Brace::num(1),
+                    Brace::uuid(state_guid(kind, property)?),
+                    Brace::num(state),
+                    Brace::nil_uuid(),
+                    Brace::num(0)
+                ],
+                "{kind} {property}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_property_states_reference_keeps_hidden_entries_but_respects_edits() -> Result<()> {
+        const ID: &str = "e3000000-0000-4000-8000-000000000013";
+        const BASE: &str = "b3000000-0000-4000-8000-000000000013";
+        const AUX: &str = "98388ad1-7b6f-4049-bfdb-02b3e3789cdc";
+        const LENGTH: &str = "37f2fa9d-b276-11d4-9435-004095e12fc7";
+        const HIERARCHICAL: &str = "b0ec341d-eede-4bb4-b303-ed50020b4c7f";
+        let row = format!(
+            "{{1,{{3,{{1,0,{ID}}},\"Example\",{{0}},\"\",1,3,{AUX},0,{LENGTH},2,{HIERARCHICAL},0,{BASE},0}},0}}"
+        );
+        use crate::extension::adoption;
+        let (normalized, stored) =
+            crate::mssql_dump::extension::normalize_reference_descriptor(&row)?;
+        let parse = |props| -> Result<Element> {
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><Catalog uuid="{ID}"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/>{props}</Properties></Catalog></MetaDataObject>"#
+            );
+            Ok(MetadataXml::parse(xml.as_bytes())?.object()?.clone())
+        };
+        let reference = parse(
+            "<AuxiliaryObjectForm/><CodeLength>9</CodeLength><Hierarchical>false</Hierarchical>",
+        )?;
+        let ctx = DescriptorContext::standalone("2.20");
+        for (props, edited) in [
+            ("<CodeLength>9</CodeLength>", false),
+            ("<Hierarchical>true</Hierarchical>", true),
+        ] {
+            let original = parse(props)?;
+            let mut merged = original.clone();
+            let mut inherited = BTreeMap::new();
+            merge_uncontrolled_properties(&mut merged, &reference, &stored, &mut inherited)?;
+            let mut headers = BTreeMap::new();
+            collect_headers(&original, &ctx, &inherited, &mut headers)?;
+            let mut tree = crate::metadata_model::brace::parse_row(normalized.as_bytes())?;
+            replace_headers(&mut tree, &headers)?;
+            let encoded = String::from_utf8(serialize_row(&tree))?;
+            let adopted = adoption::parse(adoption::header_of(&encoded, ID).unwrap()).unwrap();
+            assert_eq!(adopted.extended_object, BASE);
+            assert_eq!(adopted.state(AUX), Some(0));
+            assert_eq!(adopted.state(LENGTH), (!edited).then_some(2));
+            assert_eq!(
+                adopted.state(HIERARCHICAL),
+                Some(if edited { 2 } else { 0 })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn root_form_and_style_are_controlled_when_present() {
         let root = source_fixture();
         let context = DescriptorContext::new(&root.0, "2.21").unwrap();
