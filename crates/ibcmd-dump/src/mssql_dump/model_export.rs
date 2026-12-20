@@ -23,7 +23,7 @@ use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorV
 use ibcmd_metadata_model::metadata_model::export::{
     DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex, ObjectNames,
     PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf, object_names,
-    owned_object_names, prepare_independent_xml, try_decode_descriptor_ir,
+    owned_object_names, prepare_independent_xml, qualify_prepared_names, try_decode_descriptor_ir,
     try_export_descriptor_xml, write_document,
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
@@ -809,10 +809,9 @@ impl ModelExport {
                         .binary_bytes()?;
                     let input = inputs.get(uuid).filter(|input| input.matches(&stored));
                     if let Some(input) = input
-                        && let Some((mut names, descriptor)) =
-                            prepared_children.remove(uuid.as_str())
+                        && let Some((names, descriptor)) = prepared_children.remove(uuid.as_str())
                     {
-                        names.full_name = format!("{owner_name}.{}", names.full_name);
+                        let names = qualify_prepared_names(kind, names, &owner_name)?;
                         #[cfg(test)]
                         plan.count_decode();
                         prepared_rows.insert(
@@ -1804,14 +1803,110 @@ mod tests {
             &ibcmd_ir::ir::MapResolver::default(),
         )
         .unwrap();
-        let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(&tree);
+        descriptor_row(object.uuid, &tree)
+    }
+
+    fn descriptor_row(file_name: String, tree: &Brace) -> ConfigRow {
+        let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(tree);
         let binary = ibcmd_module_blob::deflate_raw(&bytes).unwrap();
         config_row_from_binary(BinaryConfigRow {
-            file_name: object.uuid,
+            file_name,
             part_no: 0,
             data_size: binary.len() as i64,
             binary,
         })
+    }
+
+    #[test]
+    fn prepared_recalculation_qualifies_dimensions_and_types_with_its_register() -> Result<()> {
+        use ibcmd_format_schema::{
+            ObjectKind as Kind, ProfileId, ResolvedSchema, ValueKind, md_object::F_NAME,
+        };
+        use ibcmd_ir::db_object_codec::{db_wire_spec, encode_db_object_row};
+        use ibcmd_ir::ir::{DbWriteCompat, IrObject, IrValue, MapResolver, OwnedChildRefIr};
+
+        let profile = ProfileId::V8_3_27;
+        let id = |n: usize| format!("10000000-0000-4000-8000-{n:012}");
+        let object = |kind, n| -> Result<IrObject> {
+            let schema = ResolvedSchema::resolve_cached(kind, profile);
+            let mut obj = IrObject::new(kind, id(n));
+            obj.set(F_NAME, IrValue::Str(format!("Example{n}")));
+            for (index, produced) in schema.produced_types.iter().enumerate() {
+                let key = 100 * n + 2 * index;
+                obj.set_generated_type(produced.category, id(key), id(key + 1));
+            }
+            for field in schema.xml_fields_iter() {
+                if let Some(default) = field.xml.default_xml
+                    && matches!(
+                        field.value_kind,
+                        ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
+                    )
+                {
+                    obj.set(
+                        field.id,
+                        IrValue::parse_text(field.value_kind, Some(default))?,
+                    );
+                }
+            }
+            Ok(obj)
+        };
+        let mut register = object(Kind::CalculationRegister, 3)?;
+        let mut recalc = object(Kind::Recalculation, 4)?;
+        recalc
+            .children
+            .push(object(Kind::RecalculationDimension, 5)?);
+        let mut resolver = MapResolver::default();
+        resolver.insert(
+            "CalculationRegister.Example3.Recalculation.Example4",
+            &recalc.uuid,
+        );
+        register.owned_refs.push(OwnedChildRefIr {
+            kind: recalc.kind,
+            xml_tag: recalc.kind.xml_name().to_owned(),
+            short_name: recalc.name().to_owned(),
+            uuid: recalc.uuid.clone(),
+        });
+        let encode = |obj: &IrObject| -> Result<ConfigRow> {
+            let tree = encode_db_object_row(
+                obj,
+                db_wire_spec(obj.kind).unwrap(),
+                profile,
+                DbWriteCompat::Modern8_3_27,
+                &resolver,
+            )?;
+            Ok(descriptor_row(obj.uuid.clone(), &tree))
+        };
+        let rows = [encode(&recalc)?, encode(&register)?];
+        let (audit, inputs) = audit_for_model(&rows, true);
+        let texts = audit.rows;
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &texts,
+            InfobaseConfigSourceVersion::V2_20,
+            true,
+            inputs,
+        );
+        let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None)?;
+        assert_eq!(
+            model.names().name(&recalc.uuid),
+            Some("CalculationRegister.Example3.Recalculation.Example4")
+        );
+        assert_eq!(
+            model.names().name(&id(5)),
+            Some("CalculationRegister.Example3.Recalculation.Example4.Dimension.Example5")
+        );
+        for ty in &recalc.generated_types {
+            let expected = format!("Recalculation{}.Example3.Example4", ty.category);
+            assert_eq!(
+                model.names().type_name(&ty.type_id),
+                Some(expected.as_str())
+            );
+        }
+        assert!(matches!(
+            model.prepared_rows[&recalc.uuid].descriptor,
+            PreparedDescriptor::Xml(_)
+        ));
+        Ok(())
     }
 
     #[test]

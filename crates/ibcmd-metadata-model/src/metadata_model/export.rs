@@ -660,6 +660,20 @@ fn defined_type_xml_has_string(bytes: &[u8]) -> bool {
     parse_element_tree(bytes).is_ok_and(|root| walk(&root))
 }
 
+/// Attach the owner after parallel decoding. A recalculation also owns
+/// dimensions and produces register-specific types.
+pub fn qualify_prepared_names(
+    kind: &str,
+    mut names: ObjectNames,
+    owner: &str,
+) -> Result<ObjectNames> {
+    if kind == ibcmd_schema::metadata_kind::RECALCULATION_KIND {
+        return super::registers::export::qualify_recalculation(names, owner);
+    }
+    names.full_name = format!("{owner}.{}", names.full_name);
+    Ok(names)
+}
+
 /// What the row of an owned object (a recalculation, a nested subsystem)
 /// contributes to a name index. Its names start with its owner's full name
 /// (`owner`, `CalculationRegister.X`), which its own row does not hold: the
@@ -668,7 +682,13 @@ fn defined_type_xml_has_string(bytes: &[u8]) -> bool {
 /// and their own name, and they carry no child objects or generated types.
 pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> {
     match kind {
-        "Recalculation" => super::registers::export::owned_names(kind, row, owner),
+        ibcmd_schema::metadata_kind::RECALCULATION_KIND => {
+            let names = super::ir_codec::names(
+                super::ir_codec::IrCodec::Db(ibcmd_format_schema::ObjectKind::Recalculation),
+                row,
+            )?;
+            qualify_prepared_names(kind, names, owner)
+        }
         "Cube" | "Table" | "DimensionTable" => {
             super::external_data_source_children::owned_names(kind, row, owner)
         }
