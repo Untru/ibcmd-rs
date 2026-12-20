@@ -4,6 +4,9 @@
 //! Replaces the previously duplicated compiler (`builtin_type_ids.rs`) and
 //! exporter (`types.rs`) UUID tables with a single unified table.
 
+/// Counted array, distinct from the immutable FixedArray type below.
+pub const ARRAY_VALUE_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+
 /// `{"#",<this>,{<count>,<value>...}}`: `v8:FixedArray`.
 pub const FIXED_ARRAY_TYPE: &str = "4500381b-db30-4a10-9db4-990038032acf";
 

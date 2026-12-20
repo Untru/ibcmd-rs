@@ -30,6 +30,64 @@ use coverage_compare::{
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
 #[test]
+fn fixed_array_choice_parameter_uses_the_schema_type_in_both_directions() {
+    use ibcmd_format_schema::builtin_types::{ARRAY_VALUE_TYPE, FIXED_ARRAY_TYPE};
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        export::{ExportContext, NameIndex, try_export_descriptor_xml},
+        index::ConfigIndex,
+        objects::parts::Compat,
+    };
+    use ibcmd_restructure::brace::parse_row;
+
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let root = Path::new("tests/fixtures/1c-fixtures/coverage")
+            .join(build)
+            .join("combined/native");
+        let path = root.join("Catalogs/CovBindingGoods.xml");
+        let native = std::fs::read_to_string(&path).unwrap();
+        let mut context = DescriptorContext::standalone(version);
+        context.index = ConfigIndex::build(&root).unwrap();
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: version.to_owned(),
+            compat: Compat(8, 3, 27),
+        };
+        let compile = |xml: &str| {
+            let bytes = compile_descriptor("Catalog", &path, xml.as_bytes(), &context).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let expected = native.replace(
+            "<ChoiceParameters/>",
+            &[
+                "<ChoiceParameters>",
+                "\t<app:item name=\"Filter.Enabled\">",
+                "\t\t<app:value xsi:type=\"v8:FixedArray\">",
+                "\t\t\t<v8:Value xsi:type=\"xs:boolean\">true</v8:Value>",
+                "\t\t</app:value>",
+                "\t</app:item>",
+                "</ChoiceParameters>",
+            ]
+            .join("\r\n\t\t\t\t\t\t\t"),
+        );
+        // A self-roundtrip would miss use of the same incorrect UUID by
+        // reader and writer. Exercise the platform wire type and the one
+        // produced by the older IR writer on this single-value descriptor.
+        let fixed = compile(&expected).replace(ARRAY_VALUE_TYPE, FIXED_ARRAY_TYPE);
+        assert_eq!(fixed.matches(FIXED_ARRAY_TYPE).count(), 1);
+        let previous = fixed.replace(FIXED_ARRAY_TYPE, ARRAY_VALUE_TYPE);
+        for wire in [&fixed, &previous] {
+            let stored = parse_row(wire.as_bytes()).unwrap();
+            let xml = try_export_descriptor_xml("Catalog", &stored, &export)
+                .unwrap()
+                .unwrap();
+            assert_eq!(xml, expected, "{build}");
+            assert_eq!(compile(&xml), fixed, "{build}");
+        }
+    }
+}
+
+#[test]
 fn saved_fields_round_trip_with_shared_attribute_uuids() {
     let temp = crate::common::Scratch::new("ibcmd-rs-form-owners");
     if crate::common::keep_fixtures() {
