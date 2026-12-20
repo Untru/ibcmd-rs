@@ -7,13 +7,16 @@ use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::metadata_model::brace::{Brace, serialize_row};
 use crate::metadata_model::xml::{Element, MetadataXml};
 use crate::metadata_model::{DescriptorContext, ObjectXml};
+use crate::mssql_dump::extension::InheritedHeader;
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
 };
-use ibcmd_format_schema::extension_properties::{control_for_xml, meaning_for_state};
+use ibcmd_format_schema::extension_properties::{
+    allows_uncontrolled_property, control_for_xml, meaning_for_state,
+};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -360,7 +363,7 @@ pub(crate) fn compile_descriptor_with_reference(
         .map(|e| e.text.clone())
         .unwrap_or_default();
     let mut warnings = Vec::new();
-    let mut implicit_bases = BTreeMap::new();
+    let mut inherited = BTreeMap::new();
 
     if kind != "Configuration" && has_adopted_nodes(&element) {
         let mut found_in_reference = false;
@@ -375,8 +378,8 @@ pub(crate) fn compile_descriptor_with_reference(
                 merge_uncontrolled_properties(
                     &mut element,
                     &reference.element,
-                    &reference.implicit_bases,
-                    &mut implicit_bases,
+                    &reference.inherited,
+                    &mut inherited,
                 )?;
             }
         }
@@ -470,7 +473,7 @@ pub(crate) fn compile_descriptor_with_reference(
     // Validate the original extension state before the general XML codec
     // can mask a missing controlled-property identifier.
     let mut headers = BTreeMap::new();
-    collect_headers(original, context, &implicit_bases, &mut headers)?;
+    collect_headers(original, context, &inherited, &mut headers)?;
     let mut row = crate::metadata_model::compile_object(&object, context)?;
     if kind == "Configuration" {
         let module = original
@@ -553,7 +556,7 @@ fn property_control(kind: &str, name: &str) -> Result<(&'static str, u8)> {
 fn collect_headers(
     e: &Element,
     ctx: &DescriptorContext,
-    implicit_bases: &BTreeMap<String, String>,
+    inherited: &BTreeMap<String, InheritedHeader>,
     out: &mut BTreeMap<String, Vec<Brace>>,
 ) -> Result<()> {
     if let Some(p) = e.child("Properties") {
@@ -562,7 +565,20 @@ fn collect_headers(
                 .attr("uuid")
                 .context("adopted object uuid")?
                 .to_ascii_lowercase();
+            let hidden = inherited.get(&uuid);
             let mut states = BTreeMap::<String, u8>::new();
+            // Explicit XML controls below replace any inherited state for the same GUID.
+            if let Some(header) = hidden {
+                for guid in &header.uncontrolled {
+                    if !allows_uncontrolled_property(&e.name, guid) {
+                        bail!(
+                            "--source-cfe adopted {} {uuid}: unexpected uncontrolled property {guid}",
+                            e.name
+                        );
+                    }
+                    states.insert(guid.clone(), 0);
+                }
+            }
             let fixed_root = [
                 "Synonym",
                 "ConfigurationExtensionPurpose",
@@ -660,7 +676,7 @@ fn collect_headers(
             }
             tail.push(Brace::uuid(
                 p.child_text("ExtendedConfigurationObject")
-                    .or_else(|| implicit_bases.get(&uuid).map(String::as_str))
+                    .or_else(|| hidden.and_then(|header| header.implicit_base.as_deref()))
                     .unwrap_or(crate::metadata_model::brace::NIL_UUID),
             ));
             tail.push(Brace::num(widened.len() as i64));
@@ -673,7 +689,7 @@ fn collect_headers(
     for c in &e.children {
         if c.name == "ChildObjects" {
             for child in &c.children {
-                collect_headers(child, ctx, implicit_bases, out)?;
+                collect_headers(child, ctx, inherited, out)?;
             }
         }
     }
@@ -766,8 +782,8 @@ fn format_synthesized_properties(names: &[String]) -> String {
 fn merge_uncontrolled_properties(
     target: &mut Element,
     reference: &Element,
-    stored_bases: &BTreeMap<String, String>,
-    implicit_bases: &mut BTreeMap<String, String>,
+    stored: &BTreeMap<String, InheritedHeader>,
+    inherited: &mut BTreeMap<String, InheritedHeader>,
 ) -> Result<()> {
     if is_adopted(target) && target.name != "Configuration" {
         // Only carry bindings across matched nodes under the same owner.
@@ -776,17 +792,17 @@ fn merge_uncontrolled_properties(
             .attr("uuid")
             .context("adopted object uuid")?
             .to_ascii_lowercase();
-        if let Some(base) = stored_bases.get(&id) {
-            if let Some(explicit) = target.path(&["Properties", "ExtendedConfigurationObject"]) {
-                if !explicit.text.trim().eq_ignore_ascii_case(base) {
-                    bail!(
-                        "--source-cfe adopted {} ({id}) has a different base identity",
-                        target.name
-                    );
-                }
-            } else {
-                implicit_bases.insert(id, base.clone());
+        if let Some(header) = stored.get(&id) {
+            if let Some(base) = header.implicit_base.as_deref()
+                && let Some(explicit) = target.path(&["Properties", "ExtendedConfigurationObject"])
+                && !explicit.text.trim().eq_ignore_ascii_case(base)
+            {
+                bail!(
+                    "--source-cfe adopted {} ({id}) has a different base identity",
+                    target.name
+                );
             }
+            inherited.insert(id, header.clone());
         }
         if let (Some(target_props), Some(ref_props)) = (
             target.children.iter_mut().find(|c| c.name == "Properties"),
@@ -839,7 +855,7 @@ fn merge_uncontrolled_properties(
                 continue;
             };
             if let Some(ref_child) = ref_children.get(&(child.name.clone(), child_uuid)) {
-                merge_uncontrolled_properties(child, ref_child, stored_bases, implicit_bases)?;
+                merge_uncontrolled_properties(child, ref_child, stored, inherited)?;
             }
         }
     }
@@ -1588,6 +1604,13 @@ mod tests {
                 Some(if edited { 2 } else { 0 })
             );
         }
+
+        let unknown = "00000000-1111-2222-3333-444444444444";
+        let (_, invalid) = crate::mssql_dump::extension::normalize_reference_descriptor(
+            &row.replace(AUX, unknown),
+        )?;
+        let error = collect_headers(&parse("")?, &ctx, &invalid, &mut BTreeMap::new()).unwrap_err();
+        assert!(error.to_string().contains(unknown));
         Ok(())
     }
 

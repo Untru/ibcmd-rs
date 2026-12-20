@@ -1944,28 +1944,45 @@ pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
     Ok(normalize_adopted_headers(body, HeaderTarget::ReferenceDecoder)?.text)
 }
 
-/// Decode a reference row once, retaining the base identities that have
-/// no XML property. A printed property may be deliberately removed in XML.
+/// The parts of an adoption header that have no XML representation.
 #[doc(hidden)]
-pub fn normalize_reference_descriptor(text: &str) -> Result<(String, BTreeMap<String, String>)> {
+#[derive(Clone, Debug)]
+pub struct InheritedHeader {
+    pub implicit_base: Option<String>,
+    pub uncontrolled: Vec<String>,
+}
+
+/// Decode a reference row once. Never restore printed controls, since the
+/// author may have deliberately removed them from the XML.
+#[doc(hidden)]
+pub fn normalize_reference_descriptor(
+    text: &str,
+) -> Result<(String, BTreeMap<String, InheritedHeader>)> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let normalized = normalize_adopted_headers(body, HeaderTarget::ReferenceDecoder)?;
-    let mut implicit = BTreeMap::new();
+    let mut inherited = BTreeMap::new();
     for header in normalized.adopted {
-        let Some(base) = header.extended_object else {
-            continue;
-        };
-        if header.properties.iter().any(|(guid, state)| {
-            guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)
-                && *state != STATE_NOT_CONTROLLED
-        }) {
+        let mut implicit_base = header.extended_object;
+        let mut uncontrolled = Vec::new();
+        for (guid, state) in header.properties {
+            if state == STATE_NOT_CONTROLLED {
+                uncontrolled.push(guid);
+            } else if guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY) {
+                implicit_base = None;
+            }
+        }
+        if implicit_base.is_none() && uncontrolled.is_empty() {
             continue;
         }
-        if implicit.insert(header.uuid, base).is_some() {
-            bail!("duplicate implicit base mapping in reference descriptor");
+        let entry = InheritedHeader {
+            implicit_base,
+            uncontrolled,
+        };
+        if inherited.insert(header.uuid, entry).is_some() {
+            bail!("duplicate inherited header in reference descriptor");
         }
     }
-    Ok((normalized.text, implicit))
+    Ok((normalized.text, inherited))
 }
 
 /// Check the standalone CFE configuration root before using its manifest.
@@ -2980,12 +2997,23 @@ mod tests {
             "{{1,{{3,{{1,0,{uuid}}},\"Item\",{{0}},\"\",1,1,{EXTENDED_OBJECT_PROPERTY},0,{base},0}},0}}"
         );
         let (_, implicit_0) = normalize_reference_descriptor(&state_0).unwrap();
-        assert_eq!(implicit_0.get(uuid).map(String::as_str), Some(base));
+        assert_eq!(implicit_0[uuid].implicit_base.as_deref(), Some(base));
+        assert_eq!(implicit_0[uuid].uncontrolled, [EXTENDED_OBJECT_PROPERTY]);
 
         let state_2 = format!(
             "{{1,{{3,{{1,0,{uuid}}},\"Item\",{{0}},\"\",1,1,{EXTENDED_OBJECT_PROPERTY},2,{base},0}},0}}"
         );
         let (_, implicit_2) = normalize_reference_descriptor(&state_2).unwrap();
         assert!(implicit_2.is_empty());
+
+        // An explicit base and a hidden property can coexist in the same header.
+        let aux = "98388ad1-7b6f-4049-bfdb-02b3e3789cdc";
+        let mixed = state_2.replace(
+            &format!(",1,{EXTENDED_OBJECT_PROPERTY},2,"),
+            &format!(",2,{EXTENDED_OBJECT_PROPERTY},2,{aux},0,"),
+        );
+        let (_, inherited) = normalize_reference_descriptor(&mixed).unwrap();
+        assert_eq!(inherited[uuid].implicit_base, None);
+        assert_eq!(inherited[uuid].uncontrolled, [aux]);
     }
 }
