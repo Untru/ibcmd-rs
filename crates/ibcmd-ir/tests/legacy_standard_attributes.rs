@@ -274,7 +274,7 @@ fn legacy_bag_layouts_decode_to_platform_defaults() -> Result<()> {
 }
 
 #[test]
-fn catalog_owner_legacy_missing_type_reduction_mode_uses_transform_values() -> Result<()> {
+fn catalog_owner_legacy_missing_type_reduction_mode_uses_deny() -> Result<()> {
     let resolver = MapResolver::default();
     let mut bag_node = modern_bag("Owner");
     remove_key(&mut bag_node, bag::KEY_TYPE_REDUCTION_MODE);
@@ -290,14 +290,11 @@ fn catalog_owner_legacy_missing_type_reduction_mode_uses_transform_values() -> R
         &resolver,
     )?;
     assert_eq!(attrs.len(), 1);
-    assert_eq!(
-        attrs[0].type_reduction_mode.as_deref(),
-        Some("TransformValues")
-    );
+    assert_eq!(attrs[0].type_reduction_mode.as_deref(), Some("Deny"));
     let mut xml = String::new();
     write_standard_attributes_xml(&mut xml, "", "StandardAttributes", &attrs, &resolver)?;
-    assert!(xml.contains("<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>"));
-    assert!(!xml.contains("<xr:TypeReductionMode>Deny</xr:TypeReductionMode>"));
+    assert!(xml.contains("<xr:TypeReductionMode>Deny</xr:TypeReductionMode>"));
+    assert!(!xml.contains("<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>"));
     Ok(())
 }
 
@@ -328,6 +325,65 @@ fn empty_string_fill_value_normalizes_to_nil() -> Result<()> {
     assert!(xml.contains("<xr:FillValue xsi:nil=\"true\"/>"), "{xml}");
     assert!(
         !xml.contains("<xr:FillValue xsi:type=\"xs:string\"/>"),
+        "{xml}"
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_string_fill_value_preserves_string_valued_attribute() -> Result<()> {
+    let resolver = MapResolver::default();
+    let mut bag_node = modern_bag("Active");
+    set_key(
+        &mut bag_node,
+        bag::KEY_FILL_VALUE,
+        Brace::List(vec![Brace::str("S"), Brace::str("")]),
+    );
+    set_rev(&mut bag_node, 14);
+    let node = standard_attributes_node(bag_node, -3);
+    let attrs = decode_standard_attributes_brace(
+        &node,
+        &[("Description", -3)],
+        OwnerContext {
+            kind: "Catalog",
+            full_name: "Catalog.Legacy",
+        },
+        &resolver,
+    )?;
+    assert_eq!(attrs.len(), 1);
+    assert_eq!(attrs[0].fill_value, TypedValueIr::String(String::new()));
+    let mut xml = String::new();
+    write_standard_attributes_xml(&mut xml, "", "StandardAttributes", &attrs, &resolver)?;
+    assert!(
+        xml.contains("<xr:FillValue xsi:type=\"xs:string\"/>"),
+        "{xml}"
+    );
+    assert!(!xml.contains("<xr:FillValue xsi:nil=\"true\"/>"), "{xml}");
+    Ok(())
+}
+
+#[test]
+fn fill_from_filling_value_accepts_undefined_sentinel() -> Result<()> {
+    let resolver = MapResolver::default();
+    let mut bag_node = modern_bag("Active");
+    set_undefined(&mut bag_node, bag::KEY_FILL_FROM_FILLING_VALUE);
+    set_rev(&mut bag_node, 8);
+    let node = standard_attributes_node(bag_node, -5);
+    let attrs = decode_standard_attributes_brace(
+        &node,
+        &[("Active", -5)],
+        OwnerContext {
+            kind: "InformationRegister",
+            full_name: "InformationRegister.Legacy",
+        },
+        &resolver,
+    )?;
+    assert_eq!(attrs.len(), 1);
+    assert!(!attrs[0].fill_from_filling_value);
+    let mut xml = String::new();
+    write_standard_attributes_xml(&mut xml, "", "StandardAttributes", &attrs, &resolver)?;
+    assert!(
+        xml.contains("<xr:FillFromFillingValue>false</xr:FillFromFillingValue>"),
         "{xml}"
     );
     Ok(())

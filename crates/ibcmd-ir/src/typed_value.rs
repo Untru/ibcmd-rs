@@ -1197,6 +1197,15 @@ fn is_undefined_sentinel(node: &Brace) -> bool {
     )
 }
 
+/// Standard attributes whose value type can hold `xs:string` (including
+/// `Code`/`Number` when the owner's code/number type is String).
+fn standard_attribute_excludes_string(name: &str) -> bool {
+    !matches!(
+        name,
+        "Description" | "PredefinedDataName" | "Code" | "Number" | "ReceivedNo" | "SentNo"
+    )
+}
+
 fn decode_standard_attribute_bag(
     name: &str,
     bag_node: &Brace,
@@ -1234,9 +1243,14 @@ fn decode_standard_attribute_bag(
         resolver,
     )?;
 
+    let default_type_reduction_mode = if name == "Owner" {
+        "Deny"
+    } else {
+        "TransformValues"
+    };
     let type_reduction_mode = match values.get(bag::KEY_TYPE_REDUCTION_MODE) {
-        None => Some("TransformValues".to_owned()),
-        Some(node) if is_undefined_sentinel(node) => Some("TransformValues".to_owned()),
+        None => Some(default_type_reduction_mode.to_owned()),
+        Some(node) if is_undefined_sentinel(node) => Some(default_type_reduction_mode.to_owned()),
         Some(_) => Some(decode_enum_xml_str(
             nested(bag::KEY_TYPE_REDUCTION_MODE)?,
             &TYPE_REDUCTION_MODE_VALUES,
@@ -1244,6 +1258,7 @@ fn decode_standard_attribute_bag(
     };
     let fill_from_filling_value = match values.get(bag::KEY_FILL_FROM_FILLING_VALUE) {
         None => false,
+        Some(node) if is_undefined_sentinel(node) => false,
         Some(node) => decode_bool_wire(item(
             as_list(node, bag::KEY_FILL_FROM_FILLING_VALUE)?,
             1,
@@ -1283,10 +1298,16 @@ fn decode_standard_attribute_bag(
         Some(node) => decode_typed_value_brace(node, resolver)?,
         None => TypedValueIr::Undefined,
     };
-    // The platform normalizes an empty-string StandardAttribute FillValue
-    // (observed as `{"S",""}` in legacy layouts) to the undefined/nil value.
+    // An empty-string StandardAttribute FillValue is normalized to the
+    // undefined/nil value only for attributes whose value domain excludes
+    // strings. String-valued attributes (Description, Number, Code, ...)
+    // keep the explicit empty string.
     let fill_value = match fill_value {
-        TypedValueIr::String(ref text) if text.is_empty() => TypedValueIr::Undefined,
+        TypedValueIr::String(ref text)
+            if text.is_empty() && standard_attribute_excludes_string(name) =>
+        {
+            TypedValueIr::Undefined
+        }
         other => other,
     };
 
