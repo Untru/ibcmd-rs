@@ -1508,8 +1508,14 @@ impl FailureOutput<'_> {
         // A private upload offer would make redirected JSON invalid and
         // expose the upload capability in the caller's diagnostic logs.
         // The native export protocol also requires byte-exact redirected stderr.
-        if !terminal && (matches!(self, Self::JsonStderr(_)) || command == "infobase config export")
-        {
+        let export = matches!(
+            command,
+            "infobase config export"
+                | "infobase config export info"
+                | "infobase config export status"
+                | "infobase config export objects"
+        );
+        if !terminal && (matches!(self, Self::JsonStderr(_)) || export) {
             return None;
         }
         response.upload_token.as_deref()
@@ -1629,6 +1635,28 @@ fn report_failure(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn redirected_export_queries_keep_their_original_diagnostics() {
+        let reply: RunResponse =
+            serde_json::from_str(r#"{"ok":true,"upload_token":"example"}"#).unwrap();
+        for command in [
+            "infobase config export status",
+            "infobase config export info",
+            "infobase config export objects",
+        ] {
+            let output = FailureOutput::Text("export query error");
+            assert_eq!(
+                output.telemetry_upload_token(&reply, command, false),
+                None,
+                "{command}"
+            );
+            assert_eq!(
+                output.telemetry_upload_token(&reply, command, true),
+                Some("example")
+            );
+        }
+    }
 
     #[test]
     fn a_run_receipt_does_not_append_an_upload_offer_to_redirected_json() {
