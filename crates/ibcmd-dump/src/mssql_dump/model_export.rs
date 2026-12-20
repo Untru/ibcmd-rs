@@ -58,15 +58,11 @@ fn raw_row_bytes(stored: &[u8]) -> Result<Vec<u8>> {
 /// Applies evidenced legacy record-layout upgrades (`upgrade.rs` +
 /// `legacy_child.rs`) to an already-inflated row without downgrading 8.5
 /// colour/font tuples. Returns `None` when no upgrade rule changed the text.
-fn upgrade_inflated_row(raw: &[u8], file_name: &str, kind: Option<&str>) -> Option<Vec<u8>> {
+fn upgrade_inflated_row(raw: &[u8], file_name: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(raw).ok()?;
     let upgraded = match upgrade::upgrade_record_by_shape(text, file_name) {
         Some(upgraded) => std::borrow::Cow::Owned(upgraded),
         None => std::borrow::Cow::Borrowed(text),
-    };
-    let upgraded = match kind.and_then(|k| upgrade::upgrade_metadata_record(k, &upgraded)) {
-        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
-        None => upgraded,
     };
     let upgraded = match legacy_child::upgrade_legacy_child_records(&upgraded) {
         Some(upgraded) => std::borrow::Cow::Owned(upgraded),
@@ -91,22 +87,20 @@ fn raw_row_text(row: &ConfigRow) -> Result<Vec<u8>> {
 fn decode_raw_or_upgraded<T>(
     raw: &[u8],
     file_name: &str,
-    kind: Option<&str>,
     op: impl FnMut(&[u8], bool) -> Result<T>,
 ) -> Result<T> {
-    decode_raw_or_upgraded_used(raw, file_name, kind, op).map(|(value, _)| value)
+    decode_raw_or_upgraded_used(raw, file_name, op).map(|(value, _)| value)
 }
 
 fn decode_raw_or_upgraded_used<T>(
     raw: &[u8],
     file_name: &str,
-    kind: Option<&str>,
     mut op: impl FnMut(&[u8], bool) -> Result<T>,
 ) -> Result<(T, bool)> {
     match op(raw, false) {
         Ok(value) => Ok((value, false)),
         Err(error) if error.is::<UnsupportedDescriptorValue>() => Err(error),
-        Err(raw_error) => match upgrade_inflated_row(raw, file_name, kind) {
+        Err(raw_error) => match upgrade_inflated_row(raw, file_name) {
             Some(upgraded) => op(&upgraded, true).map(|value| (value, true)),
             None => Err(raw_error),
         },
@@ -309,7 +303,7 @@ impl ModelPlan {
                     Some(input) => Cow::Borrowed(input.raw.as_bytes()),
                     None => Cow::Owned(raw_row_text(raw_by_name.get(uuid)?).ok()?),
                 };
-                let upgraded = upgrade_inflated_row(&raw, uuid, kind);
+                let upgraded = upgrade_inflated_row(&raw, uuid);
                 let text = upgraded.as_deref().unwrap_or(&raw);
                 if !may_own_objects(std::str::from_utf8(text).ok()?) {
                     return None;
@@ -639,7 +633,6 @@ impl ModelExport {
                                         decode_raw_or_upgraded_used(
                                             &raw,
                                             &row.file_name,
-                                            Some(kind),
                                             |text, upgraded| {
                                                 let tree = model_tree(input, text, upgraded)?;
                                                 if selected
@@ -835,7 +828,7 @@ impl ModelExport {
                     }
                     let raw = raw_for_model(input, &stored)?;
                     let ((names, tree, headers), upgraded) =
-                        decode_raw_or_upgraded_used(&raw, uuid, Some(kind), |text, upgraded| {
+                        decode_raw_or_upgraded_used(&raw, uuid, |text, upgraded| {
                             let tree = model_tree(input, text, upgraded)?;
                             let (names, headers) = IndexedHeaders::capture(|| {
                                 owned_object_names(kind, &tree, &owner_name)
@@ -1060,8 +1053,7 @@ impl ModelExport {
                             // A legacy descriptor can name itself in the original
                             // layout but require an upgrade to render its values.
                             let raw = raw_row_bytes(stored)?;
-                            let Some(upgraded) = upgrade_inflated_row(&raw, file_name, Some(kind))
-                            else {
+                            let Some(upgraded) = upgrade_inflated_row(&raw, file_name) else {
                                 return Err(error);
                             };
                             op(&parse_row(&upgraded)?, true)
@@ -1072,7 +1064,7 @@ impl ModelExport {
             };
         }
         let raw = raw_row_bytes(stored)?;
-        decode_raw_or_upgraded(&raw, file_name, Some(kind), |text, upgraded| {
+        decode_raw_or_upgraded(&raw, file_name, |text, upgraded| {
             let tree = parse_row(text)?;
             op(&tree, upgraded)
         })
@@ -1657,6 +1649,62 @@ fn compare_legacy_map<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subsystem_revisions_route_and_export_as_stored_without_a_root() {
+        use ibcmd_format_schema::{ProfileId, SUBSYSTEM_CHILD_COLLECTION_ID};
+        use ibcmd_ir::brace_codec::encode_subsystem_row;
+
+        let id = "40000000-0000-4000-8000-000000000001";
+        let header = format!(r#"{{0,{{0,0,{id}}},"Ops",{{0}},""}}"#);
+        let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+        let context = ExportContext {
+            names: NameIndex::default(),
+            version: "2.20".to_owned(),
+            compat: Compat(8, 3, 27),
+        };
+        for (code, tail) in [(20, ""), (21, ""), (21, ",1"), (22, ",1")] {
+            let text = format!(
+                "{{1,{{{code},{header},1,{{0,0}},0,{picture},{{0}},{{0,0}}{tail}}},1,{{{SUBSYSTEM_CHILD_COLLECTION_ID},0}}}}"
+            );
+            let binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+            let audit =
+                build_metadata_text_rows_audited(&[config_row_from_binary(BinaryConfigRow {
+                    file_name: id.to_owned(),
+                    part_no: 0,
+                    data_size: binary.len() as i64,
+                    binary,
+                })]);
+            assert!(audit.misses.is_empty(), "rev {code}: {:?}", audit.misses);
+            let row = &audit.rows[0];
+            assert_eq!(row.kind.as_deref(), Some("Subsystem"));
+            assert_eq!(row.folder, Some("Subsystems"));
+            assert_eq!(row.object_code, Some(code));
+            assert_eq!(row.text, text);
+            assert_eq!(upgrade_inflated_row(text.as_bytes(), id), None);
+
+            let tree = parse_row(row.text.as_bytes()).unwrap();
+            let ir = try_decode_descriptor_ir("Subsystem", &tree, &context)
+                .unwrap()
+                .unwrap();
+            let encoded =
+                encode_subsystem_row(&ir, ProfileId::V8_3_27, &ibcmd_ir::MapResolver::default())
+                    .unwrap();
+            let xml = try_export_descriptor_xml("Subsystem", &tree, &context)
+                .unwrap()
+                .unwrap();
+            assert!(xml.contains("<Name>Ops</Name>"));
+            assert!(xml.contains("<IncludeHelpInContents>true</IncludeHelpInContents>"));
+            assert_eq!(
+                xml.contains("<UseOneCommand>true</UseOneCommand>"),
+                !tail.is_empty()
+            );
+            assert_eq!(
+                try_export_descriptor_xml("Subsystem", &encoded, &context).unwrap(),
+                Some(xml)
+            );
+        }
+    }
 
     #[test]
     fn combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml() {
