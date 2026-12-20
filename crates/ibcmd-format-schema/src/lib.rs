@@ -1340,6 +1340,7 @@ impl ResolvedSchema {
         }
 
         let mut seen_ids = BTreeSet::new();
+        let mut seen_properties = BTreeSet::new();
         let mut seen_xml = BTreeSet::new();
         let mut seen_edt = BTreeSet::new();
         for f in &self.fields {
@@ -1347,6 +1348,14 @@ impl ResolvedSchema {
                 return Err(format!(
                     "{:?}@{:?}: duplicate FieldId {}",
                     self.kind, self.profile, f.id.0
+                ));
+            }
+            if let Some(property) = f.property_id
+                && !seen_properties.insert(property)
+            {
+                return Err(format!(
+                    "{:?}@{:?}: duplicate property_id {}",
+                    self.kind, self.profile, property
                 ));
             }
             if !seen_xml.insert(f.xml.tag) {
@@ -2173,6 +2182,20 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn completeness_rejects_distinct_fields_with_the_same_property_id() {
+        let mut schema = ResolvedSchema::resolve(ObjectKind::Style, ProfileId::V8_3_27);
+        let name_id = md_object::NAME_FIELD.property_id;
+        let synonym = schema
+            .fields
+            .iter_mut()
+            .find(|field| field.id == md_object::F_SYNONYM)
+            .unwrap();
+        synonym.property_id = name_id;
+        let error = schema.validate_completeness().unwrap_err();
+        assert!(error.contains(&format!("duplicate property_id {}", name_id.unwrap())));
     }
 
     #[test]
