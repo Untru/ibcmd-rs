@@ -153,12 +153,18 @@ fn direct_table_form_keeps_the_external_source_directory() {
     );
     let header = format!(r#"{{1,{{0,0,{FORM}}},"Edit",{{0}},"",0,0}}"#);
     let text = format!("{{1,{{14,{header},0,1,{{0}},0}},0}}");
+    // The platform fixtures start with a BOM. Use the same blob reader as
+    // the exporter so it is removed before object-code classification.
+    let row = |uuid: &str, text: &str| {
+        metadata_text_row_from_blob(uuid, &deflate_for_test(text.as_bytes())).unwrap()
+    };
     let rows = [
-        metadata_text_row_from_text("35f0f3eb-6bc6-455e-8200-2a8c1664122b", root.to_string())
-            .unwrap(),
-        metadata_text_row_from_text("87f7ae12-3120-4257-92a1-11beacd7b790", table).unwrap(),
-        metadata_text_row_from_text(FORM, text).unwrap(),
+        row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", root),
+        row("87f7ae12-3120-4257-92a1-11beacd7b790", &table),
+        row(FORM, &text),
     ];
+    assert_eq!(rows[1].kind.as_deref(), Some("Table"));
+    assert!(is_direct_code14_form_metadata_text(&rows[2].text, FORM));
     assert_managed_form_paths(
         &rows,
         FORM,
