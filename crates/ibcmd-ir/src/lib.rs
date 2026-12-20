@@ -21,6 +21,7 @@ pub mod si_project;
 pub mod style_codec;
 pub mod type_pattern;
 pub mod typed_value;
+mod wire;
 pub mod xml_codec;
 
 pub use ir::{

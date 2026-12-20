@@ -13,6 +13,8 @@ use ibcmd_format_schema::md_object::{HeaderSection, MD_HEADER_REVISIONS, MdHeade
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
 pub use indexed::IndexedHeaders;
 
+use crate::wire::{decode_localized_pairs, encode_localized, is_uuid};
+
 /// `ObjectBelonging` values from EDT `MdObject`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectBelonging {
@@ -181,7 +183,7 @@ impl MdObjectHeader {
                 .get(2)
                 .ok_or_else(|| anyhow!("md header: missing Name"))?,
         )?;
-        let synonym = decode_localized(
+        let synonym = decode_synonym(
             items
                 .get(3)
                 .ok_or_else(|| anyhow!("md header: missing Synonym"))?,
@@ -368,19 +370,13 @@ fn string(node: &Brace) -> Result<&str> {
 
 fn parse_uuid(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    let shaped = bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        });
-    if !shaped {
+    if !is_uuid(trimmed) {
         bail!("md header: bad UUID {raw:?}");
     }
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn decode_localized(node: &Brace) -> Result<Vec<(String, String)>> {
+fn decode_synonym(node: &Brace) -> Result<Vec<(String, String)>> {
     let items = node
         .as_list()
         .ok_or_else(|| anyhow!("md header synonym: expected list"))?;
@@ -394,24 +390,7 @@ fn decode_localized(node: &Brace) -> Result<Vec<(String, String)>> {
     if count.checked_mul(2).and_then(|n| n.checked_add(1)) != Some(items.len()) {
         bail!("md header synonym: count {count} disagrees with fields");
     }
-    let mut out = Vec::with_capacity(count);
-    for pair in items[1..].as_chunks::<2>().0 {
-        out.push((
-            string(&pair[0])?.to_owned(),
-            string(&pair[1])?.replace("\r\n", "\n"),
-        ));
-    }
-    Ok(out)
-}
-
-fn encode_localized(pairs: &[(String, String)]) -> Brace {
-    let mut items = Vec::with_capacity(1 + 2 * pairs.len());
-    items.push(Brace::num(pairs.len() as i64));
-    for (language, text) in pairs {
-        items.push(Brace::str(language));
-        items.push(Brace::str(text.replace('\n', "\r\n")));
-    }
-    Brace::List(items)
+    decode_localized_pairs(&items[1..], string)
 }
 
 struct TailCursor<'a> {

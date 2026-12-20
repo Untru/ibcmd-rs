@@ -29,6 +29,11 @@ use crate::ir::{
     DbWriteCompat, InvalidWireValue, LinkByTypeIr, LocalizedText, RefResolver, StandardAttributeIr,
     TypedValueIr,
 };
+pub use crate::wire::is_uuid;
+use crate::wire::{
+    as_atom, as_i64, as_list, as_str, decode_localized_pairs, encode_localized, item,
+    localized_list,
+};
 use crate::xml_codec::{XmlNode, escape_xml};
 
 /// `{"#",<this>,{0,<type>,<value>}}`: a design-time reference value.
@@ -65,14 +70,6 @@ pub fn ref_family(prefix: &str) -> Option<&'static str> {
     REF_FAMILIES
         .iter()
         .find_map(|(family, candidate)| (*candidate == prefix).then_some(*family))
-}
-
-pub fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 /// Owner context (`Catalog`, `Catalog.Products`) for data paths and standard attributes.
@@ -133,33 +130,6 @@ pub fn standard_attribute_name(base: &str, code: i64) -> Result<String> {
 // Primitive helpers with typed InvalidWireValue errors
 // ---------------------------------------------------------------------------
 
-pub(crate) fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
-    node.as_list()
-        .ok_or_else(|| anyhow!("{label}: expected brace list"))
-}
-
-pub(crate) fn item<'a>(items: &'a [Brace], index: usize, label: &str) -> Result<&'a Brace> {
-    items
-        .get(index)
-        .ok_or_else(|| anyhow!("{label}: missing element at index {index}"))
-}
-
-pub(crate) fn as_atom<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    node.as_atom()
-        .ok_or_else(|| anyhow!("{label}: expected atom"))
-}
-
-pub(crate) fn as_str<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    node.as_str()
-        .ok_or_else(|| anyhow!("{label}: expected quoted string"))
-}
-
-pub(crate) fn as_i64(node: &Brace, label: &str) -> Result<i64> {
-    as_atom(node, label)?
-        .parse::<i64>()
-        .map_err(|_| anyhow!("{label}: expected integer"))
-}
-
 pub(crate) fn decode_bool_wire(node: &Brace) -> Result<bool> {
     let raw = match node {
         Brace::Atom(s) => s.as_str(),
@@ -198,33 +168,14 @@ pub(crate) fn encode_enum_wire(value: &str, map: &ValueMap, label: &str) -> Resu
 }
 
 pub(crate) fn decode_localized_brace(node: &Brace, label: &str) -> Result<LocalizedText> {
-    let items = as_list(node, label)?;
-    let count = usize::try_from(as_i64(item(items, 0, label)?, label)?)
-        .map_err(|_| anyhow!("{label}: negative localized count"))?;
+    let (items, count) = localized_list(node, label)?;
     if count.checked_mul(2).and_then(|n| n.checked_add(1)) != Some(items.len()) {
         bail!(
             "{label}: localized count {count} disagrees with {}",
             items.len()
         );
     }
-    let mut out = Vec::with_capacity(count);
-    for pair in items[1..].as_chunks::<2>().0 {
-        out.push((
-            as_str(&pair[0], label)?.to_owned(),
-            as_str(&pair[1], label)?.replace("\r\n", "\n"),
-        ));
-    }
-    Ok(out)
-}
-
-pub(crate) fn encode_localized_brace(pairs: &[(String, String)]) -> Brace {
-    let mut items = Vec::with_capacity(1 + 2 * pairs.len());
-    items.push(Brace::num(pairs.len() as i64));
-    for (lang, text) in pairs {
-        items.push(Brace::str(lang));
-        items.push(Brace::str(text.replace('\n', "\r\n")));
-    }
-    Brace::List(items)
+    decode_localized_pairs(&items[1..], |v| as_str(v, label))
 }
 
 pub(crate) fn resolve_uuid_or_explicit(
@@ -753,7 +704,7 @@ pub fn decode_typed_value_xml(node: &XmlNode, resolver: &dyn RefResolver) -> Res
     {
         return Ok(TypedValueIr::Undefined);
     }
-    let xsi_type = node.attr("xsi:type").or_else(|| node.attr("type"));
+    let xsi_type = node.xsi_type_attr();
     match xsi_type {
         Some("xs:string") => Ok(TypedValueIr::String(node.text.clone())),
         Some("xs:boolean") => Ok(TypedValueIr::Bool(node.text.trim() == "true")),
@@ -1375,9 +1326,8 @@ fn encode_standard_attribute_bag(
     };
     let boolean = |b: bool| brace_list![Brace::str("B"), Brace::flag(b)];
     let text = |s: &str| brace_list![Brace::str("S"), Brace::str(s.replace('\n', "\r\n"))];
-    let loc = |pairs: &[(String, String)]| {
-        typed(LOCALIZED_STRING_CLASS_ID, encode_localized_brace(pairs))
-    };
+    let loc =
+        |pairs: &[(String, String)]| typed(LOCALIZED_STRING_CLASS_ID, encode_localized(pairs));
 
     let choice_form_uuid = if attr.choice_form.trim().is_empty() {
         NIL_UUID.to_owned()

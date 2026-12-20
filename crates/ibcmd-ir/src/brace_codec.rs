@@ -15,15 +15,10 @@ use crate::ir::{
     GeneratedTypeIr, IrObject, IrValue, LocalizedText, RefResolver, XdtoPackageRef,
     check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
-
-// ---------------------------------------------------------------------------
-// Primitive Brace helpers
-// ---------------------------------------------------------------------------
-
-fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
-    node.as_list()
-        .ok_or_else(|| anyhow!("{label}: expected brace list"))
-}
+use crate::wire::{
+    as_atom, as_i64, as_list, as_str, decode_localized_pairs, encode_localized, is_uuid, item,
+    localized_list, to_lf,
+};
 
 pub(crate) fn parse_const_default(raw: &str) -> Result<Brace> {
     let wrapped = format!("{{{raw}}}");
@@ -36,32 +31,6 @@ pub(crate) fn parse_const_default(raw: &str) -> Result<Brace> {
         bail!("const default `{raw}` parsed into {} items", items.len());
     }
     Ok(items.remove(0))
-}
-
-fn item<'a>(items: &'a [Brace], index: usize, label: &str) -> Result<&'a Brace> {
-    items
-        .get(index)
-        .ok_or_else(|| anyhow!("{label}: missing element at index {index}"))
-}
-
-fn as_atom<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    match node {
-        Brace::Atom(s) => Ok(s.as_str()),
-        _ => bail!("{label}: expected atom"),
-    }
-}
-
-fn as_str<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    match node {
-        Brace::Str(s) => Ok(s.as_str()),
-        _ => bail!("{label}: expected quoted string"),
-    }
-}
-
-fn as_i64(node: &Brace, label: &str) -> Result<i64> {
-    as_atom(node, label)?
-        .parse::<i64>()
-        .map_err(|_| anyhow!("{label}: expected integer"))
 }
 
 fn as_u64(node: &Brace, label: &str) -> Result<u64> {
@@ -78,18 +47,8 @@ fn to_crlf(text: &str) -> String {
     }
 }
 
-fn to_lf(text: &str) -> String {
-    if text.contains('\r') {
-        text.replace("\r\n", "\n")
-    } else {
-        text.to_owned()
-    }
-}
-
 fn decode_localized(node: &Brace, label: &str) -> Result<LocalizedText> {
-    let items = as_list(node, label)?;
-    let count = usize::try_from(as_i64(item(items, 0, label)?, label)?)
-        .map_err(|_| anyhow!("{label}: negative localized count"))?;
+    let (items, count) = localized_list(node, label)?;
     let expected = count
         .checked_mul(2)
         .and_then(|n| n.checked_add(1))
@@ -100,23 +59,7 @@ fn decode_localized(node: &Brace, label: &str) -> Result<LocalizedText> {
             items.len()
         );
     }
-    let mut out = Vec::with_capacity(count);
-    for pair in items[1..].as_chunks::<2>().0 {
-        let lang = as_str(&pair[0], label)?.to_owned();
-        let text = as_str(&pair[1], label)?.replace("\r\n", "\n");
-        out.push((lang, text));
-    }
-    Ok(out)
-}
-
-fn encode_localized(values: &[(String, String)]) -> Brace {
-    let mut items = Vec::with_capacity(1 + values.len() * 2);
-    items.push(Brace::num(values.len() as i64));
-    for (lang, text) in values {
-        items.push(Brace::str(lang));
-        items.push(Brace::str(text.replace('\n', "\r\n")));
-    }
-    Brace::list(items)
+    decode_localized_pairs(&items[1..], |v| as_str(v, label))
 }
 
 fn decode_design_time_ref_list(
@@ -297,14 +240,6 @@ fn encode_xdto_qname(value: &IrValue, label: &str) -> Result<Brace> {
         Brace::str(namespace),
         Brace::str(name),
     ])
-}
-
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 fn decode_command_group(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Result<IrValue> {

@@ -52,15 +52,15 @@ use crate::ir::{
 };
 use crate::md_header::{MdObjectHeader, ObjectBelonging, PropertyState};
 use crate::typed_value::{
-    OwnerContext, as_atom, as_i64, as_list, as_str, decode_bool_wire, decode_characteristics_brace,
+    OwnerContext, decode_bool_wire, decode_characteristics_brace,
     decode_choice_parameter_links_brace, decode_choice_parameters_brace, decode_enum_wire,
     decode_field_ref_list_brace, decode_link_by_type_brace, decode_localized_brace,
     decode_standard_attributes_brace, decode_typed_value_brace, encode_characteristics_brace,
     encode_choice_parameter_links_brace, encode_choice_parameters_brace, encode_enum_wire,
-    encode_field_ref_list_brace, encode_link_by_type_brace, encode_localized_brace,
-    encode_standard_attributes_brace, encode_typed_value_brace, is_uuid, item, line_number_marker,
-    resolve_name_or_raw, resolve_uuid_or_explicit,
+    encode_field_ref_list_brace, encode_link_by_type_brace, encode_standard_attributes_brace,
+    encode_typed_value_brace, line_number_marker, resolve_name_or_raw, resolve_uuid_or_explicit,
 };
+use crate::wire::{as_atom, as_i64, as_list, as_str, encode_localized, is_uuid, item};
 
 /// Declarative wire layout binding for one concrete `BasicDbObject` subclass.
 #[derive(Clone, Copy, Debug)]
@@ -1203,8 +1203,8 @@ fn encode_db_field_value(
         (None, ValueKind::Int) if adopted => Ok(Brace::num(0)),
         (Some(IrValue::Str(s)), ValueKind::Str) => Ok(Brace::str(s.replace('\n', "\r\n"))),
         (None, ValueKind::Str) => Ok(Brace::str("")),
-        (Some(IrValue::Localized(l)), ValueKind::Localized) => Ok(encode_localized_brace(l)),
-        (None, ValueKind::Localized) => Ok(encode_localized_brace(&[])),
+        (Some(IrValue::Localized(l)), ValueKind::Localized) => Ok(encode_localized(l)),
+        (None, ValueKind::Localized) => Ok(encode_localized(&[])),
         (Some(IrValue::Enum(Some(s))), ValueKind::Enum(map)) => encode_enum_wire(s, map, label),
         (None, ValueKind::Enum(map)) if adopted => Ok(Brace::atom(map.entries[0].brace)),
         (Some(IrValue::Ref(r)), ValueKind::DesignTimeRef { .. }) => {
@@ -1432,7 +1432,7 @@ pub(crate) fn encode_attribute_body(
         Brace::flag(object.get(id).and_then(IrValue::as_bool).unwrap_or(false))
     };
     let loc_val = |id: FieldId| -> Brace {
-        encode_localized_brace(
+        encode_localized(
             object
                 .get(id)
                 .and_then(IrValue::as_localized)
@@ -1860,7 +1860,7 @@ pub fn encode_tabular_section_item(
         None => brace_list![Brace::num(0)],
         other => bail!("TabularSection StandardAttributes: unexpected {other:?}"),
     };
-    let tool_tip = encode_localized_brace(
+    let tool_tip = encode_localized(
         object
             .get(basic_tabular_section::F_TOOL_TIP)
             .and_then(IrValue::as_localized)
