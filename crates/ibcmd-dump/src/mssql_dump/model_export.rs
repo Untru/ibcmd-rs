@@ -304,14 +304,15 @@ impl ModelPlan {
                     Some(input) => Cow::Borrowed(input.raw.as_bytes()),
                     None => Cow::Owned(raw_row_text(raw_by_name.get(uuid)?).ok()?),
                 };
-                let upgraded = upgrade_inflated_row(&raw, uuid);
-                let text = upgraded.as_deref().unwrap_or(&raw);
-                if !may_own_objects(std::str::from_utf8(text).ok()?) {
+                // Ownership is a list of class and object UUIDs. Legacy upgrades
+                // change record versions and properties, never those lists.
+                // Read the stored tree so descriptor decoding can reuse it.
+                if !may_own_objects(std::str::from_utf8(&raw).ok()?) {
                     return None;
                 }
                 let tree = match input {
-                    Some(input) if upgraded.is_none() => input.tree().ok()?,
-                    _ => std::sync::Arc::new(parse_row(text).ok()?),
+                    Some(input) => input.tree().ok()?,
+                    None => std::sync::Arc::new(parse_row(&raw).ok()?),
                 };
                 Some(owned_objects(&tree))
             };
@@ -1763,6 +1764,13 @@ mod tests {
             let texts = audit.rows;
             validate_interfaces_with_inputs(&texts, &mut inputs, version.as_str()).unwrap();
             let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
+            assert!(!plan.owned.is_empty());
+            for (owner, _, _) in &plan.owned {
+                assert!(
+                    matches!(plan.inputs[owner].tree.get(), Some(Ok(_))),
+                    "{platform}/{owner}: ownership must retain the stored tree for decoding"
+                );
+            }
             let predefined = plan.predefined_body_file_names();
             let items = rows
                 .iter()

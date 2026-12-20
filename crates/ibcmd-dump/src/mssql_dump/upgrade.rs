@@ -95,6 +95,10 @@ fn upgrade_old_attribute_wrappers(text: &str) -> Option<String> {
 
 /// Physical list starts only; record-shaped text in a quoted property is data.
 fn unquoted_list_offsets(text: &str, marker: &str) -> Vec<usize> {
+    // Only records containing this collection need the quote-aware scan.
+    if !text.contains(marker) {
+        return Vec::new();
+    }
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut cursor = 0;
