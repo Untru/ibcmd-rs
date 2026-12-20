@@ -7,13 +7,13 @@ use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::metadata_model::brace::{Brace, serialize_row};
 use crate::metadata_model::xml::{Element, MetadataXml};
 use crate::metadata_model::{DescriptorContext, ObjectXml};
-use crate::mssql_dump::extension::properties::guid_for;
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
 };
+use ibcmd_format_schema::extension_properties::{control_for_xml, meaning_for_state};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -545,8 +545,8 @@ fn normalize_values(e: &mut Element) {
         e.name = name;
     }
 }
-fn state_guid(kind: &str, name: &str) -> Result<&'static str> {
-    guid_for(kind, name).ok_or_else(|| {
+fn property_control(kind: &str, name: &str) -> Result<(&'static str, u8)> {
+    control_for_xml(kind, name).ok_or_else(|| {
         anyhow!("{kind} property {name} has no evidenced extension property identifier")
     })
 }
@@ -593,14 +593,15 @@ fn collect_headers(
                 {
                     continue;
                 }
-                states.insert(state_guid(&e.name, &prop.name)?.to_owned(), 2);
+                let (id, state) = property_control(&e.name, &prop.name)?;
+                states.insert(id.to_owned(), state);
             }
             let mut widened = Vec::new();
             if let Some(info) = e.child("InternalInfo") {
                 for s in info.children_named("PropertyState") {
                     let name = s.child_text("Property").context("property state name")?;
                     let state = s.child_text("State").context("property state value")?;
-                    let id = state_guid(&e.name, name)?;
+                    let (id, _) = property_control(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,
                         "Notify" if e.name == "EventSubscription" && name == "Source" => 4,
@@ -619,6 +620,12 @@ fn collect_headers(
                         }
                         other => bail!("unsupported extension property state {other}"),
                     };
+                    if meaning_for_state(&e.name, id, code).is_none() {
+                        bail!(
+                            "unsupported extension property state {state} for {}.{name} ({id})",
+                            e.name
+                        );
+                    }
                     states.insert(id.into(), code);
                     if state == "MultiState" {
                         let prop = p.child(name).context("extended property")?;
@@ -1491,6 +1498,7 @@ mod tests {
     #[test]
     fn adopted_property_states_from_xml_restore_the_native_header() -> Result<()> {
         const ID: &str = "e3000000-0000-4000-8000-000000000012";
+        use ibcmd_format_schema::extension_properties::guid_for;
         let ctx = DescriptorContext::standalone("2.20");
         for (kind, property, value, state) in [
             ("Catalog", "AuxiliaryFolderChoiceForm", "", 3),
@@ -1511,7 +1519,7 @@ mod tests {
                 [
                     Brace::num(1),
                     Brace::num(1),
-                    Brace::uuid(state_guid(kind, property)?),
+                    Brace::uuid(guid_for(kind, property).unwrap()),
                     Brace::num(state),
                     Brace::nil_uuid(),
                     Brace::num(0)
@@ -1519,6 +1527,19 @@ mod tests {
                 "{kind} {property}"
             );
         }
+        let invalid = MetadataXml::parse(br#"<MetaDataObject version="2.20">
+            <Task uuid="e3000000-0000-4000-8000-000000000012">
+                <InternalInfo><PropertyState><Property>DescriptionLength</Property><State>Extended</State></PropertyState></InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/><DescriptionLength>25</DescriptionLength></Properties>
+            </Task></MetaDataObject>"#)?;
+        let err = collect_headers(
+            invalid.object()?,
+            &ctx,
+            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Task.DescriptionLength"));
         Ok(())
     }
 

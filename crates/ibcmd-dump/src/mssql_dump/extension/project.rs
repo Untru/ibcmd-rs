@@ -17,11 +17,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PREDECESSOR;
+use ibcmd_format_schema::extension_properties::{EXTENDED_OBJECT_PREDECESSOR, meaning_for_state};
 
 use super::properties::{
-    Meaning, allows_uncontrolled_property, always_printed_states, meaning,
-    suppresses_empty_extended_state,
+    Meaning, allows_uncontrolled_property, always_printed_states, suppresses_empty_extended_state,
 };
 use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
 
@@ -251,9 +250,9 @@ impl Projector<'_> {
                 }
                 continue;
             }
-            let meaning = meaning(&element, guid).ok_or_else(|| {
+            let meaning = meaning_for_state(&element, guid, *state).ok_or_else(|| {
                 anyhow!(
-                    "adopted {element} {} lists property {guid}, which the extension export does not know",
+                    "adopted {element} {} lists property {guid}, which the extension export does not know in state {state}",
                     header.uuid
                 )
             })?;
@@ -768,7 +767,7 @@ mod tests {
                 Some(MODULE)
             );
         }
-        assert_eq!(meaning("Catalog", MODULE), None);
+        assert_eq!(super::super::properties::meaning("Catalog", MODULE), None);
     }
 
     #[test]

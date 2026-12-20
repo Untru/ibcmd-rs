@@ -77,6 +77,22 @@ pub const F_MAIN_ADDRESSING_ATTRIBUTE: FieldId = FieldId("Task.MainAddressingAtt
 pub const F_CURRENT_PERFORMER: FieldId = FieldId("Task.CurrentPerformer");
 pub const F_DEFAULT_PRESENTATION: FieldId = FieldId("Task.DefaultPresentation");
 
+pub(crate) const DESCRIPTION_LENGTH_FIELD: FieldSpec = int_field(
+    F_DESCRIPTION_LENGTH,
+    "37f2fa9f-b276-11d4-9435-004095e12fc7",
+    "DescriptionLength",
+    "descriptionLength",
+    "25",
+    "25",
+);
+pub(crate) const MAIN_ADDRESSING_ATTRIBUTE_FIELD: FieldSpec = ref_field(
+    F_MAIN_ADDRESSING_ATTRIBUTE,
+    "6ac2b7da-1ae1-4c98-9cc9-45415e84ac92",
+    None,
+    "MainAddressingAttribute",
+    "mainAddressingAttribute",
+);
+
 const OWN_FIELDS: &[FieldSpec] = &[
     enum_field(
         F_NUMBER_TYPE,
@@ -114,14 +130,7 @@ const OWN_FIELDS: &[FieldSpec] = &[
         "DontUse",
         "DontUse",
     ),
-    int_field(
-        F_DESCRIPTION_LENGTH,
-        "37f2fa9f-b276-11d4-9435-004095e12fc7",
-        "DescriptionLength",
-        "descriptionLength",
-        "25",
-        "25",
-    ),
+    DESCRIPTION_LENGTH_FIELD,
     ref_field(
         F_ADDRESSING,
         "ecd25ed0-49f3-4efc-accc-aef0ad1da2fe",
@@ -129,13 +138,7 @@ const OWN_FIELDS: &[FieldSpec] = &[
         "Addressing",
         "addressing",
     ),
-    ref_field(
-        F_MAIN_ADDRESSING_ATTRIBUTE,
-        "6ac2b7da-1ae1-4c98-9cc9-45415e84ac92",
-        None,
-        "MainAddressingAttribute",
-        "mainAddressingAttribute",
-    ),
+    MAIN_ADDRESSING_ATTRIBUTE_FIELD,
     ref_field(
         F_CURRENT_PERFORMER,
         "d7bee74f-4650-4970-a96a-e11b9adfaa7d",
