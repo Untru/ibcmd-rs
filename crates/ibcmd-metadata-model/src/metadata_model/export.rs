@@ -679,6 +679,7 @@ pub fn has_ir_codec(kind: &str) -> bool {
 /// metadata references. Its own name is still needed by other objects.
 pub fn is_independent_leaf(kind: &str) -> bool {
     use super::ir_codec::IrCodec;
+    use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND, STYLE_KIND, TEMPLATE_KIND};
     // HTTP templates, methods and integration channels are inline children.
     // Their names and generated types come from this same descriptor.
     matches!(
@@ -696,7 +697,10 @@ pub fn is_independent_leaf(kind: &str) -> bool {
                 | IrCodec::Language
                 | IrCodec::Interface
         )
-    ) || matches!(kind, "Style" | "CommonForm" | "Form" | "Template")
+    ) || matches!(
+        kind,
+        STYLE_KIND | COMMON_FORM_KIND | FORM_KIND | TEMPLATE_KIND
+    )
 }
 
 /// Prepare a leaf without the global name index. If the original row cannot
