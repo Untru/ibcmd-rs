@@ -812,6 +812,12 @@ pub(super) fn is_code21_accounting_register_fields(fields: &[&str], uuid: &str) 
         && field_starts_with(fields.get(header_index + 9), "{")
 }
 
+pub(super) fn is_metadata_header_text(text: &str) -> bool {
+    ibcmd_restructure::brace::parse_row(text.as_bytes())
+        .ok()
+        .is_some_and(|node| ibcmd_ir::md_header::MdObjectHeader::decode(&node).is_ok())
+}
+
 /// The identity range includes the comma before the name. Keep the match
 /// position: a bare UUID reference earlier in this record is not the header.
 pub(super) fn metadata_header_identities(
@@ -834,7 +840,7 @@ pub(super) fn metadata_header_identities(
         if legacy {
             let header = enclosing_counted_block_start(text, start)?;
             let end = scan_1c_braced_value(text, header)?;
-            if !upgrade::is_metadata_header_text(&text[header..end]) {
+            if !is_metadata_header_text(&text[header..end]) {
                 return None;
             }
         }

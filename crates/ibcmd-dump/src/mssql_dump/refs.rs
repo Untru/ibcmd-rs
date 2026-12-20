@@ -2687,6 +2687,9 @@ pub(super) fn build_complete_form_source_reference_index(
         .filter(|(_, is_form)| **is_form)
         .filter_map(|(row, _)| Some((row, row.header.as_ref()?)))
         .collect::<Vec<_>>();
+    if forms.is_empty() {
+        return BTreeMap::new();
+    }
     let form_uuids = forms
         .iter()
         .map(|(_, form)| form.uuid.clone())

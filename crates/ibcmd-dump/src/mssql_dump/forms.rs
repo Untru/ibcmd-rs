@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
+    use ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout;
     matches!(parse_metadata_object_code(text), Some(0 | 1 | 4 | 13))
         && metadata_header_identities(text).any(|(identity, id)| {
             // The identity opens the header, which opens the form record.
@@ -8,11 +9,9 @@ pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
             id == uuid
                 && enclosing_counted_block_start(text, identity.start)
                     .and_then(|header| enclosing_counted_block_start(text, header))
-                    .is_some_and(|form| {
-                        ["{13,", "{14,", "{15,"]
-                            .into_iter()
-                            .any(|prefix| text[form..].starts_with(prefix))
-                    })
+                    .and_then(|form| split_1c_braced_fields(text, form))
+                    .and_then(|fields| FormMetadataRecordLayout::from_fields(&fields))
+                    .is_some_and(|layout| layout.application_purposes_slot.is_none())
         })
 }
 

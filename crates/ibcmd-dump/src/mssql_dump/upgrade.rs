@@ -151,19 +151,13 @@ fn upgrade_form_record(text: &str) -> Option<String> {
     let (form, _) = members(text, form_open)?;
     if form.len() != 5
         || member(text, &form[0]).trim().parse::<u32>().ok() != Some(12)
-        || !is_metadata_header_text(member(text, &form[1]))
+        || !super::metadata::is_metadata_header_text(member(text, &form[1]))
         || list_open(text, &form[4]).is_none()
     {
         return None;
     }
     let tag = trimmed(text, &form[0]);
     Some(format!("{}13{}", &text[..tag.start], &text[tag.end..]))
-}
-
-pub(super) fn is_metadata_header_text(text: &str) -> bool {
-    ibcmd_restructure::brace::parse_row(text.as_bytes())
-        .ok()
-        .is_some_and(|node| ibcmd_ir::md_header::MdObjectHeader::decode(&node).is_ok())
 }
 
 fn is_uuid(value: &str) -> bool {
