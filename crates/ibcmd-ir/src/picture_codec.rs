@@ -10,36 +10,8 @@ use ibcmd_restructure::brace::Brace;
 use ibcmd_restructure::brace_list;
 
 use crate::ir::{PictureIr, RefResolver};
+use crate::wire::{as_atom, as_i64, as_list, as_str, is_uuid};
 use crate::xml_codec::{XmlNode, escape_xml};
-
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-fn as_list<'a>(node: &'a Brace, label: &str) -> Result<&'a [Brace]> {
-    node.as_list()
-        .ok_or_else(|| anyhow!("{label}: expected brace list"))
-}
-
-fn as_atom<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    node.as_atom()
-        .ok_or_else(|| anyhow!("{label}: expected atom"))
-}
-
-fn as_str<'a>(node: &'a Brace, label: &str) -> Result<&'a str> {
-    node.as_str()
-        .ok_or_else(|| anyhow!("{label}: expected quoted string"))
-}
-
-fn as_i64(node: &Brace, label: &str) -> Result<i64> {
-    as_atom(node, label)?
-        .parse::<i64>()
-        .map_err(|_| anyhow!("{label}: expected integer"))
-}
 
 /// Decodes one stored brace picture record into canonical [`PictureIr`].
 pub fn decode_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Result<PictureIr> {

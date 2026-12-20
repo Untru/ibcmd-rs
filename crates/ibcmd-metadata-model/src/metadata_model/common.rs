@@ -1,14 +1,6 @@
-//! Common objects and services: CommonPicture, CommonTemplate,
-//! Role, XDTOPackage, StyleItem, Style,
-//! WebService, HTTPService, WSReference, IntegrationService, Bot, Subsystem,
-//! owned Form and Template, CommonForm.
-//!
-//! One typed model per kind: `from_xml` reads the metadata XML and
-//! `to_brace` writes the stored descriptor, so the export can later decode a
-//! row into the same struct.
-//!
-//! Empty ExternalDataSource is measured against a native 8.3.27.2214 CF;
-//! its nonempty child families require separate layouts. Interface has its own model.
+//! Common descriptors use `ir_codec` except for owned forms and templates,
+//! common forms and external data sources. Shared header and layout helpers
+//! also serve the family-specific compilers.
 
 #[path = "common_export.rs"]
 pub(crate) mod export;
@@ -44,7 +36,6 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
     };
     Ok(match kind {
         K::Template => Template::from_xml(object)?.to_owned_brace(),
-        K::Style => Style::from_xml(object)?.to_brace(),
         K::ExternalDataSource => super::external_data_source::compile(object, context)?,
         K::Form => Form::from_xml(object, context)?.to_brace(),
         K::CommonForm => CommonForm::from_xml(object, context)?.to_brace(),
@@ -53,6 +44,7 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
         | K::CommonTemplate
         | K::Role
         | K::PaletteColor
+        | K::Style
         | K::StyleItem
         | K::XdtoPackage
         | K::CommandGroup
@@ -423,32 +415,6 @@ impl Template {
                 Brace::num(self.template_type),
                 self.header.to_brace()
             ],
-            Brace::num(0),
-        ]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// XDTOPackage, Style
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Style {
-    pub header: Header,
-}
-
-impl Style {
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        Ok(Self {
-            header: Header::of(object)?,
-        })
-    }
-
-    /// `{1,{3,<header>},0}`
-    pub fn to_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![Brace::num(3), self.header.to_brace()],
             Brace::num(0),
         ]
     }

@@ -1,95 +1,39 @@
-//! The export direction for the remaining non-IR common objects (`Style`,
-//! `ExternalDataSource`); all other common/service kinds route through
-//! `ir_codec`.
+//! `ExternalDataSource` is the only common object still exported outside
+//! `ir_codec`. Its member and parent identities require graph validation.
 
 use anyhow::{Result, bail};
+use ibcmd_schema::external_data_source::KIND;
 
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{Header, header, header_elements};
-use crate::metadata_model::export::{
-    Build, ExportContext, ObjectNames, atom, el, item, list, short,
-};
+use crate::metadata_model::export::{ExportContext, ObjectNames};
+use crate::metadata_model::external_data_source;
 use crate::metadata_model::xml::Element;
 
-/// Decodes one stored row of a common kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
-    if kind == "ExternalDataSource" {
-        return crate::metadata_model::external_data_source::decode(row, &context.names);
+    if kind == KIND {
+        return external_data_source::decode(row, &context.names);
     }
-    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
-        return crate::metadata_model::ir_codec::export_element(codec, row, context);
-    }
-    let root = list(row)?;
-    if atom(item(root, 0)?)? != "1" {
-        bail!("not a descriptor row: {}", short(row));
-    }
-    let payload = item(root, 1)?;
-    match kind {
-        "Style" => header_only("Style", payload, "3"),
-        other => bail!("{other} is not a common kind"),
-    }
+    bail!("missing IR codec for {kind}")
 }
 
-/// The payload's fields, its version checked.
-fn record<'a>(payload: &'a Brace, version: &str, kind: &str) -> Result<&'a [Brace]> {
-    let fields = list(payload)?;
-    if atom(item(fields, 0)?)? != version {
-        bail!("not a {kind} record: {}", short(payload));
-    }
-    Ok(fields)
-}
-
-/// `<Properties>` with the header's `Name`, `Synonym`, `Comment`.
-fn header_properties(head: &Header) -> Result<Element> {
-    let [name, synonym, comment] = header_elements(head)?;
-    Ok(el("Properties").child(name).child(synonym).child(comment))
-}
-
-fn object(kind: &str, uuid: &str) -> Element {
-    el(kind).attr("uuid", uuid)
-}
-
-/// A style `{3,<header>}`: the header alone.
-fn header_only(kind: &str, payload: &Brace, version: &str) -> Result<Element> {
-    let fields = record(payload, version, kind)?;
-    let head = header(item(fields, 1)?)?;
-    Ok(object(kind, &head.uuid).child(header_properties(&head)?))
-}
-
-/// What a common object's row contributes to a name index.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
-    if kind == "ExternalDataSource" {
-        return crate::metadata_model::external_data_source::names(row);
+    if kind == KIND {
+        return external_data_source::names(row);
     }
-    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
-        return crate::metadata_model::ir_codec::names(codec, row);
-    }
-    let root = list(row)?;
-    let fields = list(item(root, 1)?)?;
-    use ibcmd_format_schema::metadata_kind::{CommonObjectKind as K, common_object_kind};
-    let head = match common_object_kind(kind) {
-        Some(K::Style) => header(item(fields, 1)?)?,
-        _ => bail!("{kind} is not a common kind"),
-    };
-    Ok(ObjectNames {
-        type_definition: None,
-        uuid: head.uuid.clone(),
-        full_name: format!("{kind}.{}", head.name),
-        children: Vec::new(),
-        types: Vec::new(),
-        string_types: Vec::new(),
-    })
+    bail!("missing IR codec for {kind}")
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::*;
     use crate::metadata_model::ObjectXml;
-    use crate::metadata_model::export::{NameIndex, write_document};
+    use crate::metadata_model::export::{
+        ExportContext, NameIndex, decode_object, object_names, write_document,
+    };
     use crate::metadata_model::objects::parts::Compat;
     use crate::metadata_model::types::tests::{context, element};
+    use crate::metadata_model::xml::Element;
 
     /// XML -> row (the load direction) -> model -> XML: the same text.
     fn round_trip(kind: &str, xml: &str) {
@@ -113,13 +57,13 @@ mod tests {
             version: "2.20".to_string(),
             compat: Compat(8, 3, 27),
         };
-        let decoded = decode(kind, &row, &export).unwrap();
+        let decoded = decode_object(kind, &row, &export).unwrap();
         assert_eq!(
             write_document(&decoded, "2.20"),
             write_document(&original, "2.20")
         );
         assert_eq!(
-            names(kind, &row).unwrap().full_name,
+            object_names(kind, &row).unwrap().full_name,
             format!("{kind}.{}", object.name)
         );
     }

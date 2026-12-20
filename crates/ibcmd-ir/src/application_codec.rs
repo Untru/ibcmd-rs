@@ -9,10 +9,10 @@ use ibcmd_restructure::{brace::Brace, brace_list};
 use crate::db_object_codec::DbObjectWireSpec;
 use crate::ir::{DbWriteCompat, IrValue, RefResolver, StandardSectionIr};
 use crate::typed_value::{
-    OwnerContext, as_i64, as_list, as_str, decode_enum_xml_str, decode_localized_brace,
-    decode_standard_attributes_brace, encode_enum_wire, encode_localized_brace,
-    encode_standard_attributes_brace,
+    OwnerContext, decode_enum_xml_str, decode_localized_brace, decode_standard_attributes_brace,
+    encode_enum_wire, encode_standard_attributes_brace,
 };
+use crate::wire::{as_i64, as_list, as_str, encode_localized};
 
 macro_rules! wire {
     ($kind:ident, $module:ident, $legacy:expr, $standard:expr) => {
@@ -224,7 +224,7 @@ pub(crate) fn encode_sections(
         entries.push(Brace::num(spec.marker));
         entries.push(brace_list![
             Brace::num(3),
-            encode_localized_brace(&section.synonym),
+            encode_localized(&section.synonym),
             Brace::str(&section.comment),
             encode_enum_wire(
                 &section.fill_checking,
@@ -233,7 +233,7 @@ pub(crate) fn encode_sections(
             )?,
             Brace::num(0),
             body,
-            encode_localized_brace(&section.tool_tip)
+            encode_localized(&section.tool_tip)
         ]);
     }
     Ok(brace_list![Brace::num(1), Brace::List(entries)])

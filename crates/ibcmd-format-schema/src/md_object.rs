@@ -864,24 +864,34 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
 /// All persisted fields of `class`, inherited fields first in parent order.
 /// The `MdObject` UUID field is header identity, not an XML property, and is
 /// omitted from the property field list.
+///
+/// # Panics
+/// A repeated field ID is a conflicting schema declaration, including
+/// when the first declaration comes from a parent.
 pub fn class_fields(class: MdClass) -> Vec<FieldSpec> {
-    fn walk(class: MdClass, out: &mut Vec<FieldSpec>) {
-        let Some(schema) = class_schema(class) else {
-            return;
-        };
-        for parent in schema.parents {
-            walk(*parent, out);
-        }
-        for field in schema.fields {
-            if field.id == F_UUID || out.iter().any(|existing| existing.id == field.id) {
-                continue;
-            }
-            out.push(*field);
+    let mut out = Vec::new();
+    if let Some(schema) = class_schema(class) {
+        collect_fields(schema, &mut out);
+        out.retain(|field| field.id != F_UUID);
+    }
+    out
+}
+
+fn collect_fields(schema: &ClassSchema, out: &mut Vec<FieldSpec>) {
+    for parent in schema.parents {
+        if let Some(parent) = class_schema(*parent) {
+            collect_fields(parent, out);
         }
     }
-    let mut out = Vec::new();
-    walk(class, &mut out);
-    out
+    for field in schema.fields {
+        assert!(
+            !out.iter().any(|existing| existing.id == field.id),
+            "{:?}: duplicate FieldId {}",
+            schema.class,
+            field.id.0
+        );
+        out.push(*field);
+    }
 }
 
 /// Designer XML property emission order for `class`.
@@ -941,6 +951,26 @@ impl WriteTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "Style: duplicate FieldId MdObject.name")]
+    fn class_rejects_redeclaring_an_inherited_field() {
+        let invalid = ClassSchema {
+            fields: &[NAME_FIELD],
+            ..STYLE
+        };
+        collect_fields(&invalid, &mut Vec::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "MdObject: duplicate FieldId MdObject.name")]
+    fn class_rejects_duplicate_own_fields() {
+        let invalid = ClassSchema {
+            fields: &[NAME_FIELD, NAME_FIELD],
+            ..MD_OBJECT
+        };
+        collect_fields(&invalid, &mut Vec::new());
+    }
 
     #[test]
     fn revision_table_covers_v0_through_v3_without_duplicate_tags() {
