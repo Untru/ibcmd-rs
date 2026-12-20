@@ -31,9 +31,9 @@ fn task_identity_markers_preserve_both_addressing_values() {
         };
         let empty = BTreeMap::new();
         let refs = build_standalone_content_references_for_uuids(
-            &[task],
+            std::slice::from_ref(&task),
             &BTreeSet::from([role.into(), probe.into()]),
-            &empty,
+            &BTreeMap::from([(owner.into(), "Task.Example".into())]),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -46,16 +46,39 @@ fn task_identity_markers_preserve_both_addressing_values() {
             &BTreeSet::new(),
         )
         .unwrap();
-        let mut xml = String::new();
-        push_flowchart_addressing_attributes_xml(&mut xml, &attributes);
-        xml
+        let mut chart = platform_business_process_flowchart();
+        let activity = chart
+            .items
+            .iter_mut()
+            .find(|item| item.tag == "Activity")
+            .unwrap();
+        activity.properties.addressing_attributes = attributes;
+        order_flowchart_addressing_attributes(
+            &mut chart,
+            &refs.object_refs,
+            &BTreeMap::from([(owner, &task)]),
+        );
+        format_business_process_flowchart_xml(&chart)
     };
     let expected = render(1, 1);
-    assert!(expected.contains("Task.Example.AddressingAttribute.Role"));
-    assert!(expected.contains("Task.Example.AddressingAttribute.Probe"));
+    let role_pos = expected
+        .find("Task.Example.AddressingAttribute.Role")
+        .unwrap();
+    let probe_pos = expected
+        .find("Task.Example.AddressingAttribute.Probe")
+        .unwrap();
+    assert!(role_pos < probe_pos);
     assert!(expected.contains(">filled</Value>"));
-    assert_eq!(render(1, 0), expected);
-    assert_eq!(render(0, 0), expected);
+    for actual in [render(1, 0), render(0, 0)] {
+        let role_pos = actual
+            .find("Task.Example.AddressingAttribute.Role")
+            .unwrap();
+        let probe_pos = actual
+            .find("Task.Example.AddressingAttribute.Probe")
+            .unwrap();
+        assert!(role_pos < probe_pos, "unexpected addressing order");
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]

@@ -9037,13 +9037,17 @@ pub(super) fn order_flowchart_addressing_attributes(
         else {
             continue;
         };
+        // A reference in the task's properties can precede its declaration.
+        // Use the same header identities as the object reference index.
+        let mut declared = BTreeMap::new();
+        for (identity, uuid) in metadata_header_identities(text) {
+            if let Some(reference) = object_refs.get(uuid) {
+                declared.entry(reference).or_insert(identity.start);
+            }
+        }
         let positions = attributes
             .iter()
-            .map(|attribute| {
-                // The attribute's own header `{1,0,<uuid>}`: the bare uuid also
-                // stands earlier, in the task's own properties.
-                uuid_of(&attribute.reference).and_then(|uuid| text.find(&format!("1,0,{uuid}}}")))
-            })
+            .map(|attribute| declared.get(&attribute.reference).copied())
             .collect::<Option<Vec<_>>>();
         let Some(positions) = positions else {
             continue;
