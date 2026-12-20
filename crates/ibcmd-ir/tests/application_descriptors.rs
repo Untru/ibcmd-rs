@@ -290,35 +290,43 @@ fn exchange_plan_content_preserves_order_and_explicit_allow_only_in_edt() -> Res
 fn report_writer_revision_is_decoded_before_projecting_to_220() -> Result<()> {
     use ibcmd_format_schema::report::F_AUXILIARY_VARIANT_FORM;
     let mut refs = references();
-    let form = "Report.Sample.Form.Variants";
-    refs.insert(form, id(110));
-    let spec = db_wire_spec(K::Report).unwrap();
-    let mut report = sample(K::Report, ProfileId::V8_5_1)?;
-    for name in ["", form] {
-        report.set(F_AUXILIARY_VARIANT_FORM, IrValue::Ref(name.into()));
-        let row = encode_db_object_row(
-            &report,
-            spec,
-            ProfileId::V8_5_1,
-            DbWriteCompat::Modern8_3_27,
-            &refs,
-        )?;
-        let decoded = decode_db_object_row(&row, spec, ProfileId::V8_3_27, &refs)?;
-        assert_eq!(
-            decoded.get(F_AUXILIARY_VARIANT_FORM),
-            report.get(F_AUXILIARY_VARIANT_FORM)
-        );
-        let xml = encode_metadata_xml_with_resolver(&decoded, ProfileId::V8_3_27, &refs);
-        if name.is_empty() {
-            let xml = xml?;
-            assert!(!xml.contains("AuxiliaryVariantForm"));
-            assert!(xml.contains("<VariantsStorage>SettingsStorage.Variants</VariantsStorage>"));
-        } else {
-            assert!(
-                xml.unwrap_err()
-                    .to_string()
-                    .contains("AuxiliaryVariantForm")
+    for (kind, form) in [
+        (K::Report, "Report.Sample.Form.Variants"),
+        (K::ExternalReport, "ExternalReport.Sample.Form.Variants"),
+    ] {
+        if kind == K::Report {
+            refs.insert(form, id(110));
+        }
+        let spec = db_wire_spec(kind).unwrap();
+        let mut report = sample(kind, ProfileId::V8_5_1)?;
+        for name in ["", form] {
+            report.set(F_AUXILIARY_VARIANT_FORM, IrValue::Ref(name.into()));
+            let row = encode_db_object_row(
+                &report,
+                spec,
+                ProfileId::V8_5_1,
+                DbWriteCompat::Modern8_3_27,
+                &refs,
+            )?;
+            let decoded = decode_db_object_row(&row, spec, ProfileId::V8_3_27, &refs)?;
+            assert_eq!(
+                decoded.get(F_AUXILIARY_VARIANT_FORM),
+                report.get(F_AUXILIARY_VARIANT_FORM)
             );
+            let xml = encode_metadata_xml_with_resolver(&decoded, ProfileId::V8_3_27, &refs);
+            if name.is_empty() {
+                let xml = xml?;
+                assert!(!xml.contains("AuxiliaryVariantForm"));
+                assert!(
+                    xml.contains("<VariantsStorage>SettingsStorage.Variants</VariantsStorage>")
+                );
+            } else {
+                assert!(
+                    xml.unwrap_err()
+                        .to_string()
+                        .contains("AuxiliaryVariantForm")
+                );
+            }
         }
     }
     Ok(())
@@ -424,6 +432,19 @@ fn chart_standard_section_survives_a_designer_round_trip() -> Result<()> {
     assert_eq!(
         restored.get(F_STANDARD_TABULAR_SECTIONS),
         object.get(F_STANDARD_TABULAR_SECTIONS)
+    );
+    let quoted = xml.replace(
+        r#"name="ExtDimensionTypes""#,
+        r#"name="Dimension&quot;Types""#,
+    );
+    let parsed = decode_metadata_xml_with_resolver(quoted.as_bytes(), kind, profile, true, &refs)?;
+    let encoded = encode_metadata_xml_with_resolver(&parsed, profile, &refs)?;
+    assert!(encoded.contains(r#"name="Dimension&quot;Types""#));
+    let restored =
+        decode_metadata_xml_with_resolver(encoded.as_bytes(), kind, profile, true, &refs)?;
+    assert_eq!(
+        restored.get(F_STANDARD_TABULAR_SECTIONS),
+        parsed.get(F_STANDARD_TABULAR_SECTIONS)
     );
     Ok(())
 }

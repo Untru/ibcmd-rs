@@ -23230,6 +23230,35 @@ fn a_data_processor_of_revision_16_indexes_its_object_and_manager_types() {
 }
 
 #[test]
+fn shared_owner_revisions_index_the_generated_types_of_the_actual_owner() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let header = format!(
+        r#"{{0,{{3,{{1,0,{uuid}}},"Sample",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}"#
+    );
+    for (tag, arity, header_index, first_type, count) in [
+        ("19", 20, 5, "EnumRef", 1),
+        ("20", 21, 5, "EnumRef", 1),
+        ("19", 18, 3, "ReportObject", 2),
+        ("20", 19, 3, "ReportObject", 2),
+        ("20", 29, 15, "AccountingRegisterRecord", 7),
+    ] {
+        let mut owner = vec![tag.to_owned()];
+        owner.extend((1..header_index).map(|i| format!("22222222-2222-4222-8222-{i:012}")));
+        owner.push(header.clone());
+        owner.resize(arity, "0".into());
+        if header_index == 3 {
+            owner[12] = "33333333-3333-4333-8333-333333333333".into();
+        }
+        let row =
+            metadata_text_row_from_text(uuid, format!("{{1,{{{}}},0}}", owner.join(","))).unwrap();
+        let entries = parse_indexed_generated_types_from_text(&row).unwrap();
+        assert_eq!(entries.len(), count, "{tag} {first_type}");
+        assert_eq!(entries[0].reference, format!("cfg:{first_type}.Sample"));
+        assert_eq!(entries[0].type_id, owner[1]);
+    }
+}
+
+#[test]
 fn historical_characteristic_charts_keep_the_generated_type_set_and_ref() {
     let uuid = "11111111-1111-4111-8111-111111111111";
     let mut owner = vec!["34".to_string()];

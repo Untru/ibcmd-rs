@@ -755,68 +755,16 @@ const BARE_TS_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
 ];
 
 const FILL_AND_CHOICE_HISTORY_FIELDS: &[FieldSpec] = &[
-    bool_field(
-        F_FILL_FROM_FILLING_VALUE,
-        "2c8143d5-4248-4c43-8bfb-307c0be2e415",
-        "FillFromFillingValue",
-        "fillFromFillingValue",
-        "false",
-        "false",
-    ),
-    FieldSpec {
-        id: F_FILL_VALUE,
-        property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::TypedValue,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "FillValue",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: None,
-        si: None,
-    },
+    FILL_FROM_FILLING_VALUE_FIELD,
+    FILL_VALUE_FIELD,
     CHOICE_HISTORY_ON_INPUT_FIELD,
 ];
 
 const ADDRESSING_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
-    bool_field(
-        F_FILL_FROM_FILLING_VALUE,
-        "2c8143d5-4248-4c43-8bfb-307c0be2e415",
-        "FillFromFillingValue",
-        "fillFromFillingValue",
-        "false",
-        "false",
-    ),
-    FieldSpec {
-        id: F_FILL_VALUE,
-        property_id: Some("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::TypedValue,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "FillValue",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: None,
-        si: None,
-    },
+    FILL_FROM_FILLING_VALUE_FIELD,
+    FILL_VALUE_FIELD,
     CHOICE_HISTORY_ON_INPUT_FIELD,
-    enum_field(
-        F_INDEXING,
-        "a93a67a0-1955-11d6-a3c7-0050bae0a776",
-        &INDEXING_VALUES,
-        "Indexing",
-        "indexing",
-        "DontIndex",
-        "DontIndex",
-    ),
+    INDEXING_FIELD,
     ref_field(
         F_ADDRESSING_DIMENSION,
         "5448b2cc-2952-4876-878f-5c418068bc31",
@@ -824,15 +772,7 @@ const ADDRESSING_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
         "AddressingDimension",
         "addressingDimension",
     ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "Use",
-    ),
+    FULL_TEXT_SEARCH_FIELD,
 ];
 
 // ---------------------------------------------------------------------------

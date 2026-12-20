@@ -356,7 +356,9 @@ pub fn decode_db_object_row(
 
     // An 8.5 writer can store a newer report under 8.3.27 compatibility.
     // Decode its full row before projecting it to the requested dialect.
-    let owner_profile = if spec.kind == ObjectKind::Report && owner_tag == spec.modern_owner_tag {
+    let owner_profile = if matches!(spec.kind, ObjectKind::Report | ObjectKind::ExternalReport)
+        && owner_tag == spec.modern_owner_tag
+    {
         profile.max(ibcmd_format_schema::report::AUXILIARY_VARIANT_FORM_FIELD.min_profile)
     } else {
         profile
@@ -631,7 +633,60 @@ pub fn decode_db_object_row(
         }
     }
 
+    validate_table_keys(&object, revision, owner_items)?;
     Ok(object)
+}
+
+fn table_key_ids(node: &Brace) -> Result<impl Iterator<Item = Result<&str>>> {
+    let label = eds::F_KEY_FIELDS.0;
+    let [tag, count, refs @ ..] = as_list(node, label)? else {
+        bail!("missing key field list")
+    };
+    if tag != &Brace::num(0) || as_i64(count, label)? != refs.len() as i64 {
+        bail!("invalid key field count")
+    }
+    Ok(refs.iter().map(move |reference| {
+        let [marker, class, body] = as_list(reference, label)? else {
+            bail!("invalid key field")
+        };
+        let [kind, id] = as_list(body, label)? else {
+            bail!("invalid key field payload")
+        };
+        if marker.as_str() != Some("#")
+            || class.as_atom() != Some(DESIGN_TIME_REFERENCE_CLASS_ID)
+            || kind != &Brace::num(1)
+        {
+            bail!("invalid key field reference")
+        }
+        as_atom(id, label)
+    }))
+}
+
+// A resolver indexes the whole source, including other tables. Check the
+// stored IDs directly: export resolvers need not support name-to-ID lookup.
+fn validate_table_keys(object: &IrObject, revision: &RevisionSpec, owner: &[Brace]) -> Result<()> {
+    if object.kind != ObjectKind::ExternalDataSourceTable {
+        return Ok(());
+    }
+    let Some(slot) = revision
+        .slots
+        .iter()
+        .position(|s| *s == SlotAccounting::Field(eds::F_KEY_FIELDS))
+    else {
+        return Ok(());
+    };
+    for id in table_key_ids(&owner[slot])? {
+        let id = id?;
+        if !object.children.iter().any(|child| {
+            child.kind == ObjectKind::ExternalDataSourceField && child.uuid.eq_ignore_ascii_case(id)
+        }) {
+            bail!(
+                "KeyFields reference {id} is not a field of {}",
+                object.name()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn encode_db_object_row(
@@ -758,6 +813,7 @@ pub fn encode_db_object_row_with_builtins(
         }
     }
 
+    validate_table_keys(object, revision, &owner_items)?;
     // Encode collections in UUID-sorted wire order.
     let mut collections = Vec::with_capacity(spec.collections.len());
     for coll_spec in spec.collections {
@@ -990,29 +1046,11 @@ fn decode_db_field_value(
         ));
     }
     if spec.id == eds::F_KEY_FIELDS {
-        let [tag, count, refs @ ..] = as_list(node, label)? else {
-            bail!("missing key field list")
-        };
-        if tag != &Brace::num(0) || as_i64(count, label)? != refs.len() as i64 {
-            bail!("invalid key field count")
-        }
         let mut names = Vec::new();
-        for reference in refs {
-            let [marker, class, body] = as_list(reference, label)? else {
-                bail!("invalid key field")
-            };
-            let [kind, id] = as_list(body, label)? else {
-                bail!("invalid key field payload")
-            };
-            if marker.as_str() != Some("#")
-                || class.as_atom() != Some(DESIGN_TIME_REFERENCE_CLASS_ID)
-                || kind != &Brace::num(1)
-            {
-                bail!("invalid key field reference")
-            }
+        for id in table_key_ids(node)? {
             names.push(
                 resolver
-                    .name_of(as_atom(id, label)?)
+                    .name_of(id?)
                     .ok_or_else(|| anyhow!("unknown key field"))?
                     .to_owned(),
             );
@@ -1266,8 +1304,10 @@ pub fn decode_attribute_item(
                     decode_db_field_value(&wrapper[index], field_spec, &[], owner, resolver)?,
                 );
             }
-            SlotAccounting::ConstDefault(_) => {
-                // Modern rev-6 tail (`0, {1,<nil>}`) is structural; accepted as-is.
+            SlotAccounting::ConstDefault(expected)
+                if wrapper[index].format_inline() != *expected =>
+            {
+                bail!("{kind:?} wrapper slot {index}: expected {expected}");
             }
             _ => {}
         }

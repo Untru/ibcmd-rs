@@ -190,6 +190,31 @@ fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool)
     }
 }
 
+fn descriptor_profiles(
+    codec: IrCodec,
+    context: &DescriptorContext,
+    writer_layout: bool,
+) -> Result<(ProfileId, ProfileId)> {
+    let profile = profile_for_codec(codec, context)?;
+    let kind = codec.object_kind();
+    // Report and Enum use the configuration compatibility mode for their
+    // writer, even when the XML dialect exposes a newer optional field.
+    Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
+        (
+            profile.max(ProfileId::V8_5_1),
+            if writer_layout && kind == ObjectKind::Report {
+                profile
+            } else if compatibility(context).since_8_5_1() {
+                profile.max(ProfileId::V8_5_1)
+            } else {
+                ProfileId::V8_3_27
+            },
+        )
+    } else {
+        (profile, profile)
+    })
+}
+
 pub(crate) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
@@ -203,25 +228,9 @@ pub(crate) fn compile_row_from_xml(
     if codec == IrCodec::Interface {
         super::interface::validate_source(xml, &context.version)?;
     }
-    let profile = profile_for_codec(codec, context)?;
-    let resolver = ContextResolver(context);
+    let (read_profile, profile) = descriptor_profiles(codec, context, writer_layout)?;
     let kind = codec.object_kind();
-    // Report and Enum use the configuration compatibility mode for their
-    // writer, even when the XML dialect exposes a newer optional field.
-    let (read_profile, profile) = if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
-        (
-            profile.max(ProfileId::V8_5_1),
-            if writer_layout && kind == ObjectKind::Report {
-                profile
-            } else if compatibility(context).since_8_5_1() {
-                profile.max(ProfileId::V8_5_1)
-            } else {
-                ProfileId::V8_3_27
-            },
-        )
-    } else {
-        (profile, profile)
-    };
+    let resolver = ContextResolver(context);
     let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
         xml,
         kind,
@@ -252,9 +261,14 @@ pub(crate) fn compile_row_from_object(
     if codec == IrCodec::Interface {
         super::interface::validate_object_xml(object)?;
     }
-    let profile = profile_for_codec(codec, context)?;
+    let (read_profile, profile) = descriptor_profiles(codec, context, false)?;
     let resolver = ContextResolver(context);
-    let ir = decode_element(codec, object.element, context)?;
+    let ir = decode_metadata_element_with_profile(
+        object.element,
+        codec.object_kind(),
+        read_profile,
+        context,
+    )?;
     let mut row = match codec {
         IrCodec::Db(_) => {
             let compat = db_write_compat(object.kind, context, false);
@@ -560,6 +574,77 @@ mod tests {
     use super::*;
     use ibcmd_format_schema::{ResolvedSchema, basic_db_object, catalog, document};
     use ibcmd_ir::{IrValue, MapResolver};
+
+    #[test]
+    fn parsed_objects_and_source_bytes_use_the_same_compatibility() -> Result<()> {
+        use crate::metadata_model::{
+            ObjectXml, compile_descriptor, compile_object, root::ConfigurationShape,
+            xml::MetadataXml,
+        };
+        use std::{path::Path, sync::Arc};
+
+        let root = Path::new("virtual-descriptor-profiles");
+        for (kind, version, mode, expected) in [
+            (ObjectKind::Report, "2.21", "Version8_3_27", 19),
+            (ObjectKind::Enum, "2.20", "Version8_5_1", 20),
+        ] {
+            let config = format!(
+                r#"<MetaDataObject version="{version}"><Configuration uuid="11111111-0000-4000-8000-000000000001"><Properties><Name>Config</Name><CompatibilityMode>{mode}</CompatibilityMode></Properties></Configuration></MetaDataObject>"#
+            );
+            let context = DescriptorContext::with_closed_files(
+                root,
+                version,
+                &[(
+                    root.join("Configuration.xml"),
+                    Arc::new(config.into_bytes()),
+                )],
+                ConfigurationShape::V68,
+            )?;
+            let profile = ProfileId::V8_5_1;
+            let uuid = "22222222-0000-4000-8000-000000000002";
+            let mdo = format!(r#"<Object uuid="{uuid}"><name>Sample</name></Object>"#);
+            let mut object = ibcmd_ir::edt_codec::decode_edt_mdo(mdo.as_bytes(), kind, profile)?;
+            for (i, ty) in ResolvedSchema::resolve_cached(kind, profile)
+                .produced_types
+                .iter()
+                .enumerate()
+            {
+                let id = |n: usize| format!("33333333-0000-4000-8000-{n:012}");
+                object.set_generated_type(ty.category, id(2 * i), id(2 * i + 1));
+            }
+            if kind == ObjectKind::Enum {
+                let mut value = IrObject::new(
+                    ObjectKind::EnumValue,
+                    "44444444-0000-4000-8000-000000000004",
+                );
+                value.set(
+                    ibcmd_format_schema::md_object::F_NAME,
+                    IrValue::Str("Pending".into()),
+                );
+                value.set(
+                    ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR,
+                    IrValue::Str("pal:Red".into()),
+                );
+                object.children.push(value);
+            }
+            let xml = ibcmd_ir::xml_codec::encode_metadata_xml(&object, profile)?
+                .replace("version=\"2.21\"", &format!("version=\"{version}\""));
+            let path = root.join(format!("{}s/Sample.xml", kind.xml_name()));
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let parsed = ObjectXml {
+                element: doc.object()?,
+                kind: kind.xml_name(),
+                uuid: uuid.into(),
+                name: "Sample".into(),
+                path: &path,
+            };
+            let bytes = compile_descriptor(parsed.kind, &path, xml.as_bytes(), &context)?;
+            let row = compile_object(&parsed, &context)?;
+            assert_eq!(row.at(&[1, 0]), Some(&Brace::num(expected)));
+            assert_eq!(crate::metadata_model::brace::serialize_row(&row), bytes);
+        }
+        Ok(())
+    }
 
     #[test]
     fn db_references_use_the_export_indexes_raw_uuid_policy() {

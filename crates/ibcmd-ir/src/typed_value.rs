@@ -341,6 +341,8 @@ pub fn encode_field_ref_list_brace(fields: &[String], resolver: &dyn RefResolver
     Ok(brace_list![Brace::num(1), Brace::List(items)])
 }
 
+const EXT_DIMENSION_COUNT: i64 = 3;
+
 fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
     use ibcmd_format_schema::accounting_register::{
         EXT_DIMENSION_STANDARD_CLASS as EXT_DIMENSION,
@@ -354,6 +356,9 @@ fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
         None => (EXT_DIMENSION, name.strip_prefix("ExtDimension")?),
     };
     let number: i64 = number.parse().ok()?;
+    if !(1..=EXT_DIMENSION_COUNT).contains(&number) {
+        return None;
+    }
     Some(brace_list![Brace::num(number - 1), Brace::uuid(class)])
 }
 
@@ -1196,7 +1201,7 @@ pub fn decode_standard_attributes_brace(
             use ibcmd_format_schema::accounting_register::{
                 EXT_DIMENSION_STANDARD_CLASS, EXT_DIMENSION_TYPE_STANDARD_CLASS,
             };
-            if !(0..3).contains(&code) {
+            if !(0..EXT_DIMENSION_COUNT).contains(&code) {
                 bail!("unsupported ext dimension {code}")
             }
             let prefix = match as_atom(class, "ext dimension class")? {
@@ -2294,4 +2299,17 @@ pub fn decode_link_by_type_edt(node: &XmlNode) -> Result<Option<LinkByTypeIr>> {
         data_path: field.trim().to_owned(),
         link_item,
     }))
+}
+
+#[test]
+fn accounting_dimension_markers_match_the_readable_range() {
+    for prefix in ["ExtDimension", "ExtDimensionType"] {
+        for suffix in ["0", "1", "3", "4", "-9223372036854775808"] {
+            let name = format!("{prefix}{suffix}");
+            assert_eq!(
+                ext_dimension_segment("AccountingRegister", &name).is_some(),
+                matches!(suffix, "1" | "3")
+            );
+        }
+    }
 }

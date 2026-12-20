@@ -159,6 +159,32 @@ fn accounting_length_controls_the_second_tag() -> Result<()> {
 }
 
 #[test]
+fn accounting_attribute_requires_the_reserved_tail_only_in_modern_rows() -> Result<()> {
+    use ibcmd_ir::db_object_codec::{decode_attribute_item, encode_attribute_item};
+    use ibcmd_ir::typed_value::OwnerContext;
+
+    let profile = ProfileId::V8_3_27;
+    let resolver = MapResolver::default();
+    let kind = Kind::AccountingRegisterAttribute;
+    let field = descriptor(kind, 2, profile)?;
+    let owner = OwnerContext {
+        kind: "AccountingRegister",
+        full_name: "AccountingRegister.Sample",
+    };
+    for compat in [DbWriteCompat::Legacy8_3_24, DbWriteCompat::Modern8_3_27] {
+        let mut row = encode_attribute_item(&field, profile, compat, &resolver)?;
+        decode_attribute_item(&row, kind, profile, owner, &resolver)?;
+        if compat.is_modern() {
+            let wrapper = row.as_list_mut().unwrap()[0].as_list_mut().unwrap();
+            *wrapper.last_mut().unwrap() = Brace::num(0);
+            let err = decode_attribute_item(&row, kind, profile, owner, &resolver).unwrap_err();
+            assert!(err.to_string().contains("wrapper slot"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn accumulation_calculation_and_recalculation() -> Result<()> {
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let mut resolver = MapResolver::default();
@@ -215,6 +241,9 @@ fn accumulation_calculation_and_recalculation() -> Result<()> {
             recalc.children[0].get(ibcmd_format_schema::calculation_register::F_REGISTER_DIMENSION)
         );
         assert_eq!(edt.owned_refs[0].uuid, recalc.uuid);
+        let owner_xml = encode_metadata_xml_with_resolver(&edt, profile, &resolver)?;
+        assert_eq!(owner_xml.matches("<Recalculation").count(), 1);
+        assert!(owner_xml.contains("<Recalculation>Example4</Recalculation>"));
         let (_, xml) = round_trip(&recalc, profile, &resolver)?;
         assert!(xml.contains("RecalculationRecord.Example3.Example4"));
     }
@@ -271,7 +300,25 @@ fn external_data_source_with_table_cube_and_inline_function() -> Result<()> {
             eds::F_UNFILLED_PARENT_VALUE,
             IrValue::TypedValue(ibcmd_ir::ir::TypedValueIr::String("root".into())),
         );
-        let (_, xml) = round_trip(&table, profile, &resolver)?;
+        let (row, xml) = round_trip(&table, profile, &resolver)?;
+        let other = "ExternalDataSource.Example1.Table.Other.Field.Example5";
+        resolver.insert(other, id(50));
+        let spec = db_wire_spec(table.kind).unwrap();
+        // The key UUID precedes the field declaration. Change just the key.
+        let foreign = ibcmd_restructure::brace::serialize(&row).replacen(&id(5), &id(50), 1);
+        let foreign = ibcmd_restructure::brace::parse_row(foreign.as_bytes())?;
+        let err = decode_db_object_row(&foreign, spec, profile, &resolver).unwrap_err();
+        assert!(err.to_string().contains("KeyFields"));
+        table.set(eds::F_KEY_FIELDS, IrValue::FieldRefList(vec![other.into()]));
+        let err = encode_db_object_row(
+            &table,
+            spec,
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &resolver,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("KeyFields"));
         assert!(xml.contains("ExternalDataSourceTableRef.Example1.Example2"));
         assert!(xml.contains("<NameInDataSource>order_id</NameInDataSource>"));
         cube.children.push(descriptor(
@@ -286,6 +333,33 @@ fn external_data_source_with_table_cube_and_inline_function() -> Result<()> {
         )?);
         let (_, xml) = round_trip(&cube, profile, &resolver)?;
         assert!(xml.contains("ExternalDataSourceCubeManager.Example1.Example3"));
+        let unsupported = xml.replace(
+            "<Name>Example7</Name>",
+            "<Name>Example7</Name><LinkByType><xr:DataPath>Example6</xr:DataPath></LinkByType>",
+        );
+        let error = decode_metadata_xml_with_resolver(
+            unsupported.as_bytes(),
+            cube.kind,
+            profile,
+            true,
+            &resolver,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("LinkByType"));
+        let edt = ibcmd_ir::edt_codec::encode_edt_mdo_with_resolver(&cube, profile, &resolver)?;
+        let linked = edt.replace(
+            "<name>Example7</name>",
+            "<name>Example7</name><linkByType><field>Example6</field></linkByType>",
+        );
+        assert_ne!(edt, linked);
+        let error = ibcmd_ir::edt_codec::decode_edt_mdo_with_resolver(
+            linked.as_bytes(),
+            cube.kind,
+            profile,
+            &resolver,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("LinkByType"));
     }
     Ok(())
 }

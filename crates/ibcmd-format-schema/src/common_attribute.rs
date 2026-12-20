@@ -282,7 +282,7 @@ const OWN_FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "usersSeparation",
-            implicit_default: Some("DontUse"),
+            implicit_default: Some("Separate"),
             list_mode: EdtListMode::None,
         }),
         si: None,
@@ -302,7 +302,7 @@ const OWN_FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "authenticationSeparation",
-            implicit_default: Some("DontUse"),
+            implicit_default: Some("Separate"),
             list_mode: EdtListMode::None,
         }),
         si: None,
@@ -322,7 +322,7 @@ const OWN_FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "configurationExtensionsSeparation",
-            implicit_default: Some("DontUse"),
+            implicit_default: Some("Separate"),
             list_mode: EdtListMode::None,
         }),
         si: None,

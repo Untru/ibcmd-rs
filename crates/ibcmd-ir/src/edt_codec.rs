@@ -10,7 +10,9 @@ use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::basic_feature::F_TYPE;
 use ibcmd_format_schema::basic_tabular_section::F_LINE_NUMBER_LENGTH;
 use ibcmd_format_schema::exchange_plan;
-use ibcmd_format_schema::md_object::{F_EXTENDED_OBJECT, F_OBJECT_BELONGING, WriteTarget};
+use ibcmd_format_schema::md_object::{
+    F_EXTENDED_OBJECT, F_OBJECT_BELONGING, F_SYNONYM, WriteTarget,
+};
 use ibcmd_format_schema::{EdtListMode, ObjectKind, ProfileId, ResolvedSchema, ValueKind};
 
 use crate::ir::{
@@ -179,6 +181,13 @@ fn db_binding(object: &IrObject, schema: &ResolvedSchema) -> String {
     String::new()
 }
 
+fn check_enum_color(color: &crate::ColorIr) -> Result<()> {
+    if !matches!(color, crate::ColorIr::Auto | crate::ColorIr::Palette(_)) {
+        bail!("EnumValue.Color requires Auto or a palette color");
+    }
+    Ok(())
+}
+
 fn write_edt_object_body(
     out: &mut String,
     object: &IrObject,
@@ -263,6 +272,7 @@ fn write_edt_object_body(
             }
             (IrValue::Str(s), _) if matches!(spec.value_kind, ValueKind::EnumValueColor) => {
                 let color = crate::style_codec::decode_color_designer(s, spec.id.0)?;
+                check_enum_color(&color)?;
                 out.push_str(&crate::style_codec::encode_color_edt(
                     &color,
                     edt.tag,
@@ -290,6 +300,15 @@ fn write_edt_object_body(
             }
             (IrValue::Enum(None), _) => {}
             (IrValue::Localized(pairs), _) => {
+                // Inherited synonyms were skipped above. An empty override
+                // still needs a value alongside its Extended control.
+                if pairs.is_empty()
+                    && extension.is_some()
+                    && matches!(object.kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                    && spec.id == F_SYNONYM
+                {
+                    out.push_str(&format!("{field_indent}<synonym/>{eol}"));
+                }
                 for (lang, text) in pairs {
                     out.push_str(&format!("{field_indent}<{}>{eol}", edt.tag));
                     out.push_str(&format!(
@@ -473,7 +492,7 @@ fn write_edt_object_body(
                 // A tabular section uses MdObjectExtension, which only
                 // carries the binding. It has no line length control.
                 if matches!(object.kind, ObjectKind::Enum | ObjectKind::EnumValue)
-                    && field.id == ibcmd_format_schema::md_object::F_SYNONYM
+                    && field.id == F_SYNONYM
                     && !object.inherited_db_field(field)
                 {
                     out.push_str(&format!("{nested_indent}<synonym>Extended</synonym>{eol}"));
@@ -1037,6 +1056,24 @@ fn decode_edt_node(
         };
         match spec.value_kind {
             ValueKind::Localized => {
+                if extension.is_some()
+                    && matches!(kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                    && spec.id == F_SYNONYM
+                {
+                    if object.get(spec.id).is_some() {
+                        bail!("{kind:?}: duplicate empty synonym override");
+                    }
+                    if child.children.is_empty()
+                        && child.text.trim().is_empty()
+                        && child.attrs.is_empty()
+                    {
+                        if localized_acc.contains_key(&spec.id) {
+                            bail!("{kind:?}: empty synonym override after localized entries");
+                        }
+                        object.set(spec.id, IrValue::Localized(Vec::new()));
+                        continue;
+                    }
+                }
                 let (key, value) = decode_edt_localized_entry(child)?;
                 localized_acc.entry(spec.id).or_default().push((key, value));
             }
@@ -1137,6 +1174,7 @@ fn decode_edt_node(
                     bail!("invalid EDT EnumValue.Color");
                 }
                 let color = crate::style_codec::decode_color_edt(child, spec.id.0)?;
+                check_enum_color(&color)?;
                 object.set(
                     spec.id,
                     IrValue::Str(crate::style_codec::encode_color_designer(&color)),
@@ -1177,10 +1215,11 @@ fn decode_edt_node(
                 );
             }
             ValueKind::LinkByType => {
-                object.set(
-                    spec.id,
-                    IrValue::LinkByType(crate::typed_value::decode_link_by_type_edt(child)?),
-                );
+                let link = crate::typed_value::decode_link_by_type_edt(child)?;
+                if kind == ObjectKind::ExternalDataSourceCubeResource && link.is_some() {
+                    bail!("ExternalDataSourceCubeResource cannot store LinkByType");
+                }
+                object.set(spec.id, IrValue::LinkByType(link));
             }
             ValueKind::StandardTabularSections => {
                 sections.push(properties::read_section(child, resolver)?)

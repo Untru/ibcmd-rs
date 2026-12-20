@@ -323,15 +323,21 @@ fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
     })
 }
 
-// CommonCommand expands logical newlines on write. Normalize its physical
-// XML line endings before appending character references: &#xD; is data.
-// Register caches and typed values preserve literal CRLF separately.
+// Common metadata expands logical LF on write. Normalize physical line
+// endings before appending character references: &#xD; is data. DB objects
+// and nested typed values retain their literal CRLF.
 fn push_xml_text(stack: &mut [XmlNode], text: &str) {
     if let Some((node, parents)) = stack.split_last_mut() {
         if text.contains('\r')
             && node.local == "content"
-            && parents.last().is_some_and(|parent| parent.local == "item")
-            && parents.iter().any(|parent| parent.local == "CommonCommand")
+            && let [root, owner, props, _, item] = parents
+            && root.local == "MetaDataObject"
+            && props.local == "Properties"
+            && item.local == "item"
+            && ObjectKind::ALL.iter().any(|kind| {
+                kind.xml_name() == owner.local
+                    && crate::db_object_codec::db_wire_spec(*kind).is_none()
+            })
         {
             node.text.push_str(&normalize_lf(text));
         } else {
@@ -543,6 +549,13 @@ fn decode_xml_object_node_with_types(
             resolver,
             &prop_namespaces,
         )?;
+        // A cube resource inherits BasicFeature but its wire projection
+        // omits LinkByType. Do not silently discard an explicit link.
+        if kind == ObjectKind::ExternalDataSourceCubeResource
+            && matches!(value, IrValue::LinkByType(Some(_)))
+        {
+            bail!("ExternalDataSourceCubeResource cannot store LinkByType");
+        }
         object.set(spec.id, value);
     }
 
@@ -1556,6 +1569,21 @@ fn write_db_child_objects(
     let child_indent = format!("{indent}\t");
     out.push_str(&format!("{indent}<ChildObjects>\r\n"));
     for &tag in db_spec.child_xml_order {
+        // EDT embeds recalculations. Designer stores the body separately,
+        // so its owner contains only the reference, as in a DB descriptor.
+        if db_spec
+            .collections
+            .iter()
+            .any(|c| c.xml_tag == tag && c.kind.is_owned_ref())
+        {
+            for owned in object.owned_refs.iter().filter(|r| r.xml_tag == tag) {
+                out.push_str(&format!(
+                    "{child_indent}<{tag}>{}</{tag}>\r\n",
+                    escape_xml(&owned.short_name)
+                ));
+            }
+            continue;
+        }
         for child in object.children.iter().filter(|c| c.kind.xml_name() == tag) {
             let child_schema = ResolvedSchema::resolve_cached(child.kind, profile);
             encode_xml_object_node(
@@ -1567,12 +1595,6 @@ fn write_db_child_objects(
                 &child_indent,
                 parent_name_path,
             )?;
-        }
-        for owned in object.owned_refs.iter().filter(|r| r.xml_tag == tag) {
-            out.push_str(&format!(
-                "{child_indent}<{tag}>{}</{tag}>\r\n",
-                escape_xml(&owned.short_name)
-            ));
         }
     }
     out.push_str(&format!("{indent}</ChildObjects>\r\n"));
@@ -1852,7 +1874,7 @@ fn write_xml_field(
                 for section in sections {
                     out.push_str(&format!(
                         "{indent}\t<xr:StandardTabularSection name=\"{}\">\r\n",
-                        escape_xml(&section.name)
+                        escape_xml_attr(&section.name)
                     ));
                     write_localized_xml(out, &inner, "xr:Synonym", &section.synonym);
                     write_leaf(out, &inner, "xr:Comment", &section.comment);
@@ -2096,6 +2118,36 @@ mod tests {
     use super::*;
     use ibcmd_format_schema::language as lang_schema;
     use ibcmd_format_schema::{FieldId, SchemaRevision};
+
+    #[test]
+    fn module_synonym_distinguishes_physical_newline_from_explicit_cr() -> Result<()> {
+        use crate::brace_codec::{decode_common_module_row, encode_common_module_row};
+        use ibcmd_format_schema::md_object::F_SYNONYM;
+
+        let xml = concat!(
+            "<MetaDataObject xmlns:v8=\"http://v8.1c.ru/8.1/data/core\">",
+            "<CommonModule uuid=\"11111111-1111-4111-8111-111111111111\">",
+            "<Properties><Name>Library</Name><Synonym><v8:item><v8:lang>en</v8:lang>",
+            "<v8:content>A\r\nB&#xD;\nC</v8:content></v8:item></Synonym><Comment/>",
+            "<Global>false</Global><ClientManagedApplication>false</ClientManagedApplication>",
+            "<Server>true</Server><ExternalConnection>false</ExternalConnection>",
+            "<ClientOrdinaryApplication>false</ClientOrdinaryApplication><ServerCall>false</ServerCall>",
+            "<Privileged>false</Privileged><ReturnValuesReuse>DontUse</ReturnValuesReuse>",
+            "</Properties></CommonModule></MetaDataObject>"
+        );
+        let resolver = MapResolver::default();
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+            let object =
+                decode_metadata_xml(xml.as_bytes(), ObjectKind::CommonModule, profile, true)?;
+            let row = encode_common_module_row(&object, profile, &resolver)?;
+            let restored = decode_common_module_row(&row, profile, &resolver)?;
+            assert_eq!(
+                restored.get(F_SYNONYM),
+                Some(&IrValue::Localized(vec![("en".into(), "A\nB\r\nC".into())]))
+            );
+        }
+        Ok(())
+    }
 
     fn schema_with_v4_field() -> (ResolvedSchema, FieldId) {
         let mut schema = ResolvedSchema::resolve(ObjectKind::Language, ProfileId::V8_3_27);

@@ -53,7 +53,7 @@ pub struct DeclaredSessionParameter {
 }
 
 pub fn declared_session_parameter(row: &Brace) -> Result<DeclaredSessionParameter> {
-    let object = ibcmd_ir::brace_codec::decode_session_parameter_row(
+    let object = ibcmd_ir::brace_codec::decode_declared_session_parameter_row(
         row,
         ProfileId::V8_3_27,
         &RawUnresolvedResolver,

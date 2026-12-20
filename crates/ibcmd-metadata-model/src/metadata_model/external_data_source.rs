@@ -477,9 +477,11 @@ pub fn decode(row: &Brace, names: &NameIndex) -> Result<Element> {
         ibcmd_format_schema::ProfileId::V8_3_27,
         names,
     )?;
-    Ok(super::xml::MetadataXml::parse(xml.as_bytes())?
-        .object()?
-        .clone())
+    let root = ibcmd_metadata_blob::xml::parse_element_tree_raw_line_breaks(xml.as_bytes())?;
+    root.children
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("encoded ExternalDataSource XML missing root object element"))
 }
 
 #[doc(hidden)]
@@ -563,6 +565,30 @@ mod tests {
             unreachable!()
         };
         tail[2] = Brace::str("changed presentation");
+    }
+
+    #[test]
+    fn generated_source_comment_preserves_one_explicit_cr() -> Result<()> {
+        let id = |number| uuid::Uuid::from_u128(number).to_string();
+        let record = Record {
+            head: Header {
+                uuid: id(1),
+                name: "GeneratedSource".to_owned(),
+                synonym: Default::default(),
+                comment: "A\r\r\nB".into(),
+            },
+            generated: [(id(2), id(3)), (id(4), id(5)), (id(6), id(7))],
+            lock_mode: schema::data_lock_code("Managed").unwrap(),
+            cubes: Vec::new(),
+            tables: Vec::new(),
+            functions: Vec::new(),
+        };
+        let element = decode(&record.to_brace(), &NameIndex::default())?;
+        for version in ["2.20", "2.21"] {
+            let xml = write_document(&element, version);
+            assert!(xml.contains("<Comment>A&#xD;\nB</Comment>"), "{xml}");
+        }
+        Ok(())
     }
 
     #[test]

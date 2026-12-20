@@ -71,3 +71,26 @@ fn settings_storage_names_do_not_need_its_forms_or_templates() {
     let decoded = decode_settings_storage_row(&row, PROFILE, &resolver).unwrap();
     assert_eq!(decoded.owned_refs.len(), 2);
 }
+
+#[test]
+fn only_ordinary_session_parameter_identities_can_declare_separation() {
+    use ibcmd_metadata_model::metadata_model::{
+        brace::parse_row, simple::export::declared_session_parameter,
+    };
+    for tag in [1, 0] {
+        let stored =
+            r#"{1,{1,{2,{1,{TAG,0,OWNER},"TenantKey",{0},"",0,0},{"Pattern",{"N",10,0,0}}}},0}"#
+                .replace("TAG", &tag.to_string())
+                .replace("OWNER", OWNER);
+        let row = parse_row(stored.as_bytes()).unwrap();
+        assert!(
+            ibcmd_ir::brace_codec::decode_session_parameter_row(
+                &row,
+                PROFILE,
+                &MapResolver::default()
+            )
+            .is_ok()
+        );
+        assert_eq!(declared_session_parameter(&row).is_ok(), tag == 1);
+    }
+}

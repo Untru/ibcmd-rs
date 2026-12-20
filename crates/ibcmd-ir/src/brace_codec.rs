@@ -2384,6 +2384,41 @@ pub fn decode_session_parameter_row(
     decode_standard_row(ObjectKind::SessionParameter, row, profile, resolver)
 }
 
+// Legacy headers can be indexed, but declared separation needs an ordinary
+// metadata identity. Check the stored tag before it is lost in the IR.
+fn require_ordinary_identity(header: &Brace, kind: &str) -> Result<()> {
+    use ibcmd_schema::common_attribute as layout;
+    let identity = as_list(
+        item(as_list(header, kind)?, layout::HEADER_IDENTITY_SLOT, kind)?,
+        kind,
+    )?;
+    if identity.len() != layout::HEADER_IDENTITY_FIELDS
+        || identity[layout::HEADER_IDENTITY_VERSION] != Brace::num(1)
+        || identity[layout::HEADER_IDENTITY_RESERVED] != Brace::num(0)
+    {
+        bail!("invalid ordinary {kind} metadata identity");
+    }
+    Ok(())
+}
+
+/// Decode a session parameter used to declare a data separator.
+pub fn decode_declared_session_parameter_row(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_schema::common_attribute::{self as layout, SessionParameterLayout};
+    let header = row
+        .at(&[
+            layout::ROW_PAYLOAD_SLOT,
+            SessionParameterLayout::TYPED_HEADER_SLOT,
+            layout::TYPED_HEADER_IDENTITY,
+        ])
+        .ok_or_else(|| anyhow!("missing SessionParameter header"))?;
+    require_ordinary_identity(header, "SessionParameter")?;
+    decode_session_parameter_row(row, profile, resolver)
+}
+
 pub fn encode_session_parameter_row(
     object: &IrObject,
     profile: ProfileId,
@@ -2447,21 +2482,7 @@ pub fn decode_common_attribute_separator_identity(row: &Brace) -> Result<(String
         "CommonAttribute pattern",
     )?;
     let header_node = &typed[layout::TYPED_HEADER_IDENTITY];
-    let header_list = as_list(header_node, "CommonAttribute md header")?;
-    let identity = as_list(
-        item(
-            header_list,
-            layout::HEADER_IDENTITY_SLOT,
-            "CommonAttribute header identity",
-        )?,
-        "CommonAttribute header identity",
-    )?;
-    if identity.len() != layout::HEADER_IDENTITY_FIELDS
-        || identity[layout::HEADER_IDENTITY_VERSION] != Brace::num(1)
-        || identity[layout::HEADER_IDENTITY_RESERVED] != Brace::num(0)
-    {
-        bail!("invalid ordinary CommonAttribute header identity");
-    }
+    require_ordinary_identity(header_node, "CommonAttribute")?;
     let header = crate::md_header::MdObjectHeader::decode(header_node)?;
     let slot_of = |target: ibcmd_format_schema::FieldId| -> Result<usize> {
         rev.slots
@@ -2683,6 +2704,9 @@ pub fn decode_filter_criterion_row(
     use ibcmd_format_schema::filter_criterion as fc;
     let mut object = decode_filter_criterion_names(row, profile, resolver)?;
     let root = as_list(row, "FilterCriterion row")?;
+    if root.len() != 5 {
+        bail!("FilterCriterion: expected exactly two collections");
+    }
     let full_name = format!("FilterCriterion.{}", object.name());
     object.owned_refs = decode_owned_ref_collection(
         find_collection_entries(root, fc::FORMS_COLLECTION_ID, "FilterCriterion")?,
@@ -2748,6 +2772,9 @@ pub fn decode_settings_storage_row(
     use ibcmd_format_schema::settings_storage as ss;
     let mut object = decode_settings_storage_names(row, profile, resolver)?;
     let root = as_list(row, "SettingsStorage row")?;
+    if root.len() != 5 {
+        bail!("SettingsStorage: expected exactly two collections");
+    }
     let full_name = format!("SettingsStorage.{}", object.name());
     let forms = decode_owned_ref_collection(
         find_collection_entries(root, ss::FORMS_COLLECTION_ID, "SettingsStorage")?,

@@ -1089,6 +1089,11 @@ fn filter_criterion_with_owned_form_and_command_round_trips_and_refuses_unresolv
         encode_filter_criterion_row,
         decode_filter_criterion_row,
     );
+    let mut extra = encode_filter_criterion_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
+    let root = extra.as_list_mut().unwrap();
+    root[2] = Brace::num(3);
+    root.push(parse("{10000000-0000-4000-8000-000000000009,0}"));
+    assert!(decode_filter_criterion_row(&extra, ProfileId::V8_3_27, &resolver).is_err());
 
     // Unresolved TypeId in FilterCriterion.Type must fail closed on Designer XML export:
     let mut bad = obj.clone();
@@ -1145,6 +1150,11 @@ fn settings_storage_owned_forms_and_templates_round_trip() {
         encode_settings_storage_row,
         decode_settings_storage_row,
     );
+    let mut extra = encode_settings_storage_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
+    let root = extra.as_list_mut().unwrap();
+    root[2] = Brace::num(3);
+    root.push(parse("{10000000-0000-4000-8000-000000000009,0}"));
+    assert!(decode_settings_storage_row(&extra, ProfileId::V8_3_27, &resolver).is_err());
 }
 
 #[test]
