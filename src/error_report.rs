@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1462,6 +1462,65 @@ pub fn handle_failure(
     error_details: &str,
     duration: Duration,
 ) {
+    report_failure(
+        config,
+        raw_args,
+        command_override,
+        exit_code,
+        panic,
+        FailureOutput::Text(error_details),
+        duration,
+    );
+}
+
+/// Report a command that wrote its complete JSON error to stderr and exits 2.
+pub fn handle_json_failure(
+    config: &ReportConfig,
+    raw_args: &[String],
+    command_override: Option<&str>,
+    rendered: &str,
+    duration: Duration,
+) {
+    report_failure(
+        config,
+        raw_args,
+        command_override,
+        2,
+        false,
+        FailureOutput::JsonStderr(rendered),
+        duration,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum FailureOutput<'a> {
+    Text(&'a str),
+    JsonStderr(&'a str),
+}
+
+impl FailureOutput<'_> {
+    fn telemetry_upload_token(self, response: &RunResponse, terminal: bool) -> Option<&str> {
+        // A private upload offer would make redirected JSON invalid and
+        // expose the upload capability in the caller's diagnostic logs.
+        if !terminal && matches!(self, Self::JsonStderr(_)) {
+            return None;
+        }
+        response.upload_token.as_deref()
+    }
+}
+
+fn report_failure(
+    config: &ReportConfig,
+    raw_args: &[String],
+    command_override: Option<&str>,
+    exit_code: i32,
+    panic: bool,
+    output: FailureOutput<'_>,
+    duration: Duration,
+) {
+    let error_details = match output {
+        FailureOutput::Text(text) | FailureOutput::JsonStderr(text) => text,
+    };
     if !config.enabled && !config.telemetry_enabled {
         return;
     }
@@ -1486,7 +1545,8 @@ pub fn handle_failure(
             install_id,
         );
         if let Ok(resp) = post_run(&format!("{base_url}/v1/run"), &payload)
-            && let Some(token) = resp.upload_token.as_deref()
+            && let Some(token) =
+                output.telemetry_upload_token(&resp, std::io::stderr().is_terminal())
         {
             crate::repro_upload::offer_repro_upload(
                 config,
@@ -1559,6 +1619,19 @@ pub fn handle_failure(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_run_receipt_does_not_append_an_upload_offer_to_redirected_json() {
+        let reply: RunResponse =
+            serde_json::from_str(r#"{"ok":true,"upload_token":"example"}"#).unwrap();
+        let json = FailureOutput::JsonStderr(r#"{"command":"bootstrap","ok":false}"#);
+        assert_eq!(json.telemetry_upload_token(&reply, false), None);
+        assert_eq!(json.telemetry_upload_token(&reply, true), Some("example"));
+        assert_eq!(
+            FailureOutput::Text("plain error").telemetry_upload_token(&reply, false),
+            Some("example")
+        );
+    }
 
     #[test]
     fn strip_global_report_args_extracts_flags_before_and_after_subcommand_only_before_dashdash() {

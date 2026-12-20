@@ -109,15 +109,38 @@ pub(super) fn metadata_text_row_audit_from_blob(
     file_name: &str,
     blob: &[u8],
 ) -> MetadataTextRowAudit {
+    audit_with_original(file_name, blob).0
+}
+
+/// Audit text can have rewritten headers and primitives. The model decoder
+/// needs the original bytes, including adoption data and the stored revision.
+pub(super) fn audit_with_original(
+    file_name: &str,
+    blob: &[u8],
+) -> (MetadataTextRowAudit, Option<String>) {
     let inflated = match inflate_raw_deflate(blob) {
         Ok(value) => value,
-        Err(_) => return metadata_text_row_miss(file_name, MetadataExtractionMissReason::Inflate),
+        Err(_) => {
+            return (
+                metadata_text_row_miss(file_name, MetadataExtractionMissReason::Inflate),
+                None,
+            );
+        }
     };
     let text = match String::from_utf8(inflated) {
         Ok(value) => value,
-        Err(_) => return metadata_text_row_miss(file_name, MetadataExtractionMissReason::Utf8),
+        Err(_) => {
+            return (
+                metadata_text_row_miss(file_name, MetadataExtractionMissReason::Utf8),
+                None,
+            );
+        }
     };
-    metadata_text_row_audit_from_text(file_name, text.trim_start_matches('\u{feff}').to_string())
+    let audit = metadata_text_row_audit_from_text(
+        file_name,
+        text.trim_start_matches('\u{feff}').to_string(),
+    );
+    (audit, Some(text))
 }
 
 pub(super) fn metadata_text_row_from_text(

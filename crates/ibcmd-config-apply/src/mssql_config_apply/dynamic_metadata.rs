@@ -887,17 +887,12 @@ mod tests {
     }
 
     fn header(id: &str) -> Brace {
-        crate::brace_list![
-            Brace::num(3),
-            crate::brace_list![Brace::num(1), Brace::num(0), Brace::atom(id)],
-            Brace::str("fixture"),
-            Brace::num(0),
-            Brace::str(""),
-            Brace::num(0),
-            Brace::num(0),
-            Brace::num(0),
-            Brace::num(0)
-        ]
+        crate::metadata_model::common::Header {
+            uuid: id.into(),
+            name: "fixture".into(),
+            ..Default::default()
+        }
+        .to_brace()
     }
     fn collection(class: &str, count: &str, ids: &[&str]) -> Brace {
         let mut items = vec![Brace::atom(class), Brace::atom(count)];

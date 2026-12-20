@@ -39,60 +39,73 @@ fn compiled(kind: &str, mode: &str, dialect: &str) -> Compiled {
         r#"<Configuration uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>TestConfiguration</Name><CompatibilityMode>{mode}</CompatibilityMode></Properties><ChildObjects/></Configuration>"#
     ));
     let mut properties = BTreeMap::new();
-    for name in [
-        "FoldersOnTop",
-        "CheckUnique",
-        "Autonumbering",
-        "UseStandardCommands",
-        "IncludeHelpInContents",
-        "Hierarchical",
-        "LimitLevelCount",
-        "QuickChoice",
-        "UpdateDataHistoryImmediatelyAfterWrite",
-        "ExecuteAfterWriteDataHistoryVersionProcessing",
-        "PostInPrivilegedMode",
-        "UnpostInPrivilegedMode",
-        "DistributedInfoBase",
-        "IncludeConfigurationExtensions",
-    ] {
-        properties.insert(name, "false".to_owned());
-    }
-    for name in [
-        "LevelCount",
-        "CodeLength",
-        "DescriptionLength",
-        "NumberLength",
-    ] {
-        properties.insert(name, "0".to_owned());
-    }
     for (name, value) in [
-        ("EditType", "InList"),
-        ("CodeSeries", "WholeCatalog"),
-        ("CodeType", "String"),
-        ("DefaultPresentation", "AsDescription"),
-        ("HierarchyType", "HierarchyFoldersAndItems"),
-        ("SubordinationUse", "ToItems"),
-        ("ChoiceMode", "FromForm"),
-        ("DataLockControlMode", "Managed"),
-        ("FullTextSearch", "DontUse"),
-        ("CodeAllowedLength", "Variable"),
-        ("CreateOnInput", "DontUse"),
-        ("PredefinedDataUpdate", "Auto"),
-        ("ChoiceHistoryOnInput", "Auto"),
-        ("DataHistory", "DontUse"),
-        ("SearchStringModeOnInputByString", "Begin"),
-        ("FullTextSearchOnInputByString", "DontUse"),
+        ("Autonumbering", "false"),
+        ("CheckUnique", "false"),
         ("ChoiceDataGetModeOnInputByString", "Directly"),
-        ("NumberType", "String"),
-        ("NumberPeriodicity", "Nonperiodical"),
-        ("Posting", "Deny"),
-        ("RegisterRecordsDeletion", "AutoDelete"),
-        ("RealTimePosting", "Deny"),
-        ("SequenceFilling", "AutoFill"),
-        ("RegisterRecordsWritingOnPost", "WriteSelected"),
-        ("NumberAllowedLength", "Variable"),
+        ("ChoiceHistoryOnInput", "Auto"),
+        ("CreateOnInput", "DontUse"),
+        ("DataHistory", "DontUse"),
+        ("DataLockControlMode", "Managed"),
+        ("ExecuteAfterWriteDataHistoryVersionProcessing", "false"),
+        ("FullTextSearch", "DontUse"),
+        ("FullTextSearchOnInputByString", "DontUse"),
+        ("IncludeHelpInContents", "false"),
+        ("SearchStringModeOnInputByString", "Begin"),
+        ("UpdateDataHistoryImmediatelyAfterWrite", "false"),
+        ("UseStandardCommands", "false"),
     ] {
         properties.insert(name, value.to_owned());
+    }
+    if matches!(
+        kind,
+        "Catalog" | "ExchangePlan" | "ChartOfCharacteristicTypes"
+    ) {
+        for (name, value) in [
+            ("ChoiceMode", "FromForm"),
+            ("CodeAllowedLength", "Variable"),
+            ("CodeLength", "0"),
+            ("CodeSeries", "WholeCatalog"),
+            ("CodeType", "String"),
+            ("DefaultPresentation", "AsDescription"),
+            ("DescriptionLength", "0"),
+            ("EditType", "InList"),
+            ("FoldersOnTop", "false"),
+            ("Hierarchical", "false"),
+            ("HierarchyType", "HierarchyFoldersAndItems"),
+            ("LevelCount", "0"),
+            ("LimitLevelCount", "false"),
+            ("PredefinedDataUpdate", "Auto"),
+            ("QuickChoice", "false"),
+            ("SubordinationUse", "ToItems"),
+        ] {
+            properties.insert(name, value.to_owned());
+        }
+    }
+    if kind == "Document" {
+        for (name, value) in [
+            ("NumberAllowedLength", "Variable"),
+            ("NumberLength", "0"),
+            ("NumberPeriodicity", "Nonperiodical"),
+            ("NumberType", "String"),
+            ("PostInPrivilegedMode", "false"),
+            ("Posting", "Deny"),
+            ("RealTimePosting", "Deny"),
+            ("RegisterRecordsDeletion", "AutoDelete"),
+            ("RegisterRecordsWritingOnPost", "WriteSelected"),
+            ("SequenceFilling", "AutoFill"),
+            ("UnpostInPrivilegedMode", "false"),
+        ] {
+            properties.insert(name, value.to_owned());
+        }
+    }
+    if kind == "ExchangePlan" {
+        for (name, value) in [
+            ("DistributedInfoBase", "false"),
+            ("IncludeConfigurationExtensions", "false"),
+        ] {
+            properties.insert(name, value.to_owned());
+        }
     }
     if kind == "ChartOfCharacteristicTypes" {
         properties.insert("CodeSeries", "WholeCharacteristicKind".to_owned());

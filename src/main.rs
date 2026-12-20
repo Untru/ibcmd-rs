@@ -218,12 +218,10 @@ fn run(
                 Ok(_) => println!("{rendered}"),
                 Err(_) => {
                     eprintln!("{rendered}");
-                    error_report::handle_failure(
+                    error_report::handle_json_failure(
                         report_config,
                         raw_args,
                         Some("convert"),
-                        2,
-                        false,
                         &rendered,
                         started_at.elapsed(),
                     );
@@ -237,12 +235,10 @@ fn run(
                 let rendered = serde_json::to_string_pretty(error.report())
                     .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
                 eprintln!("{rendered}");
-                error_report::handle_failure(
+                error_report::handle_json_failure(
                     report_config,
                     raw_args,
                     None,
-                    2,
-                    false,
                     &rendered,
                     started_at.elapsed(),
                 );

@@ -467,9 +467,11 @@ pub(crate) fn compile_descriptor_with_reference(
         name,
         path,
     };
-    let mut row = crate::metadata_model::compile_object(&object, context)?;
+    // Validate the original extension state before the general XML codec
+    // can mask a missing controlled-property identifier.
     let mut headers = BTreeMap::new();
     collect_headers(original, context, &implicit_bases, &mut headers)?;
+    let mut row = crate::metadata_model::compile_object(&object, context)?;
     if kind == "Configuration" {
         let module = original
             .child("InternalInfo")
@@ -878,10 +880,17 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
                     ("DescriptionLength", "25"),
                     ("CodeAllowedLength", "Variable"),
                 ],
-                // Both fields are mandatory in the WebService row even if the
-                // extension inherits them. Use the encoder pair documented in
-                // docs/evidence/service-web-service-8.3.27.md for missing slots.
-                "WebService" => &[("ReuseSessions", "DontUse"), ("SessionMaxAge", "20")],
+                // Missing inherited values still occupy physical slots. The
+                // adoption header is built from the original sparse element.
+                "WebService" => &[
+                    ("Namespace", ""),
+                    ("XDTOPackages", ""),
+                    ("DescriptorFileName", ""),
+                    // docs/evidence/service-web-service-8.3.27.md
+                    ("ReuseSessions", "DontUse"),
+                    ("SessionMaxAge", "20"),
+                ],
+                "CommandGroup" => &[("ToolTip", ""), ("Picture", "")],
                 "CommonAttribute" => &[
                     ("FullTextSearch", "Use"),
                     ("DataSeparation", "DontUse"),
@@ -895,7 +904,21 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
             };
             let adopted_defaults =
                 ibcmd_format_schema::extension_properties::adopted_default_properties(&e.name);
-            for &(name, value) in defaults.iter().chain(adopted_defaults.iter()) {
+            use ibcmd_format_schema::{common_module, common_picture};
+            let fields = match e.name.as_str() {
+                common_module::KIND => common_module::COMMON_MODULE.fields,
+                common_picture::KIND => common_picture::COMMON_PICTURE.fields,
+                _ => &[],
+            };
+            let schema_defaults = fields
+                .iter()
+                .filter_map(|field| Some((field.xml.tag, field.xml.default_xml?)));
+            for (name, value) in defaults
+                .iter()
+                .chain(adopted_defaults)
+                .copied()
+                .chain(schema_defaults)
+            {
                 if p.child(name).is_none() {
                     p.children.push(Element {
                         name: name.into(),

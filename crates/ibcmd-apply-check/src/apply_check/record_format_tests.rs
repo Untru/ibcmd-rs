@@ -264,14 +264,14 @@ fn a_stored_row_in_the_newer_format_is_read_like_a_staged_one() {
         Compat(8, 3, 24),
         &[Compat(8, 3, 27)],
     );
-    // The active mode alone does not read it: this is what stopped the check.
-    let error = decoder.decode("Catalog", &twin.after_apply).unwrap_err();
-    assert!(
-        format!("{error:#}").contains("record version 57, the compatibility mode stores 56"),
-        "{error:#}"
-    );
-    // A stored row is read in the other mode, and says what it holds.
+    // ClassSchema reads both known revisions from their wire tags. The
+    // compatibility setting still selects the writer (see the twin test).
+    let active = decoder.decode("Catalog", &twin.after_apply).unwrap();
+    let (staged, fallback) = decoder.decode_staged("Catalog", &twin.after_apply).unwrap();
     let stored = decoder.decode_stored("Catalog", &twin.after_apply).unwrap();
+    assert!(!fallback);
+    assert!(super::tree_diff::diff(&active, &staged).is_empty());
+    assert!(super::tree_diff::diff(&active, &stored).is_empty());
     assert!(
         stored
             .path(&["ChildObjects"])
@@ -284,6 +284,30 @@ fn a_stored_row_in_the_newer_format_is_read_like_a_staged_one() {
     assert!(text.contains("Rcheck1"), "{}", &text[..text.len().min(200)]);
     // The old format still reads in the active mode.
     assert!(decoder.decode("Catalog", &twin.before).is_ok());
+}
+
+#[test]
+fn an_unknown_catalog_revision_is_not_accepted_by_a_fallback_mode() {
+    let twin = twin();
+    let decoder =
+        Decoder::for_comparison(twin.names, "2.20", Compat(8, 3, 24), &[Compat(8, 3, 27)]);
+    let unknown = String::from_utf8(twin.after_apply)
+        .unwrap()
+        .replacen("{57,", "{999,", 1);
+    for error in [
+        decoder.decode("Catalog", unknown.as_bytes()).unwrap_err(),
+        decoder
+            .decode_stored("Catalog", unknown.as_bytes())
+            .unwrap_err(),
+        decoder
+            .decode_staged("Catalog", unknown.as_bytes())
+            .unwrap_err(),
+    ] {
+        assert!(
+            format!("{error:#}").contains("unsupported owner revision 999"),
+            "{error:#}"
+        );
+    }
 }
 
 #[test]
