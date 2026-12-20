@@ -1684,6 +1684,7 @@ fn write_xml_field(
         return Ok(());
     }
     match value {
+        IrValue::Pending(_) => anyhow::bail!("cannot encode unresolved metadata field"),
         IrValue::Bool(b) => {
             out.push_str(&format!(
                 "{indent}<{tag}>{}</{tag}>\r\n",
