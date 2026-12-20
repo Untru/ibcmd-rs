@@ -1543,6 +1543,18 @@ pub fn decode_subsystem_row(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
+    let mut object = decode_subsystem_with_child_ids(row, profile, resolver)?;
+    object.child_names = subsystem_child_names(&object, resolver)?;
+    Ok(object)
+}
+
+/// Keep the child identities for the name pass. Owner checks must run
+/// against the complete index, where all nested names are available.
+pub fn decode_subsystem_with_child_ids(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
     let schema = ResolvedSchema::resolve_cached(ObjectKind::Subsystem, profile);
     let root = as_list(row, "Subsystem row")?;
     if root.len() != 4 || as_i64(&root[0], "Subsystem row")? != 1 {
@@ -1584,8 +1596,17 @@ pub fn decode_subsystem_row(
     }
     for stored in &nested[2..end] {
         let uuid = as_atom(stored, "Subsystem child uuid")?.to_ascii_lowercase();
+        object.child_uuids.push(uuid);
+    }
+    Ok(object)
+}
+
+/// Resolve in stored order and reject children of a different subsystem.
+pub fn subsystem_child_names(object: &IrObject, resolver: &dyn RefResolver) -> Result<Vec<String>> {
+    let mut names = Vec::with_capacity(object.child_uuids.len());
+    for uuid in &object.child_uuids {
         let full = resolver
-            .name_of(&uuid)
+            .name_of(uuid)
             .ok_or_else(|| anyhow!("unresolved nested subsystem `{uuid}`"))?;
         let (owner, short_name) = full
             .rsplit_once(".Subsystem.")
@@ -1595,10 +1616,9 @@ pub fn decode_subsystem_row(
         {
             bail!("subsystem `{full}` is not owned by `{own}`");
         }
-        object.child_uuids.push(uuid);
-        object.child_names.push(short_name.to_owned());
+        names.push(short_name.to_owned());
     }
-    Ok(object)
+    Ok(names)
 }
 
 /// Decodes a `Subsystem` row's header and child UUIDs without resolving

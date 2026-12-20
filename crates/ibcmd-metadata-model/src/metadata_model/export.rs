@@ -667,6 +667,8 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
     }
 }
 
+pub use super::ir_codec::DeferredDescriptor;
+
 /// Whether a kind exports through the schema-driven IR codec rather than the
 /// legacy DOM model path.
 pub fn has_ir_codec(kind: &str) -> bool {
@@ -676,10 +678,25 @@ pub fn has_ir_codec(kind: &str) -> bool {
 /// An independent leaf has no owned descriptor lists and no outgoing
 /// metadata references. Its own name is still needed by other objects.
 pub fn is_independent_leaf(kind: &str) -> bool {
+    use super::ir_codec::IrCodec;
+    // HTTP templates, methods and integration channels are inline children.
+    // Their names and generated types come from this same descriptor.
     matches!(
         super::ir_codec::for_kind(kind),
-        Some(super::ir_codec::IrCodec::CommonModule)
-    )
+        Some(
+            IrCodec::CommonModule
+                | IrCodec::HTTPService
+                | IrCodec::IntegrationService
+                | IrCodec::WebSocketClient
+                | IrCodec::XDTOPackage
+                | IrCodec::WSReference
+                | IrCodec::CommonPicture
+                | IrCodec::CommonTemplate
+                | IrCodec::Role
+                | IrCodec::Language
+                | IrCodec::Interface
+        )
+    ) || matches!(kind, "Style" | "CommonForm" | "Form" | "Template")
 }
 
 /// Prepare a leaf without the global name index. If the original row cannot
@@ -692,8 +709,22 @@ pub fn prepare_independent_xml(
     if !is_independent_leaf(kind) {
         return None;
     }
-    let codec = super::ir_codec::for_kind(kind)?;
     let profile = super::profile_for_version(version).ok()?;
+    let Some(codec) = super::ir_codec::for_kind(kind) else {
+        let [major, minor, patch] = ibcmd_platform::of_xml_dialect(version).release();
+        let context = ExportContext {
+            names: NameIndex::default(),
+            version: version.to_owned(),
+            compat: Compat(major, minor, patch),
+        };
+        let object = decode_object(kind, tree, &context).ok()?;
+        let names = ObjectNames {
+            uuid: Element::attr(&object, "uuid")?.to_owned(),
+            full_name: format!("{kind}.{}", object.path(&["Properties", "Name"])?.text),
+            ..ObjectNames::default()
+        };
+        return Some((names, write_document(&object, version)));
+    };
     let object =
         super::ir_codec::decode_row_ir(codec, tree, profile, &ibcmd_ir::ir::MapResolver::default())
             .ok()?;

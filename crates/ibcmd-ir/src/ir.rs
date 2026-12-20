@@ -743,6 +743,12 @@ pub trait RefResolver {
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
 
+    /// Only a stored picture UUID needs lookup. Legacy literal references
+    /// keep their spelling even if they look like a raw UUID reference.
+    fn picture_name_of(&self, uuid: &str) -> Option<&str> {
+        self.name_of(uuid)
+    }
+
     /// Generated type id for `CatalogRef.X`, `DefinedType.Y`, etc.
     fn type_id_of(&self, _full_name: &str) -> Option<&str> {
         None

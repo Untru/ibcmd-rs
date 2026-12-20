@@ -3324,7 +3324,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let (mut metadata_audit, independent_inputs) = if extract_metadata_xml
+    let (mut metadata_audit, mut descriptor_inputs) = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -3343,7 +3343,11 @@ fn dump_table_rows_with_options_mode(
     }
     let metadata_texts = &metadata_audit.rows;
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
-        validate_interface_descriptors(metadata_texts)?;
+        validate_interfaces_with_inputs(
+            metadata_texts,
+            &mut descriptor_inputs,
+            source_version.as_str(),
+        )?;
     }
     let metadata_texts_by_file_name = metadata_texts
         .iter()
@@ -3828,9 +3832,13 @@ fn dump_table_rows_with_options_mode(
     };
     let active_extension = extension::active();
     let model_export = if extract_metadata_xml {
-        let mut plan =
-            model_export::ModelPlan::new_with_options(&rows, metadata_texts, source_version, true);
-        plan.independent_inputs = independent_inputs;
+        let plan = model_export::ModelPlan::from_inputs(
+            &rows,
+            metadata_texts,
+            source_version,
+            true,
+            descriptor_inputs,
+        );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             let predefined_rows: Vec<ConfigRow> = rows
@@ -4483,7 +4491,7 @@ fn dump_table_rows_streamed(
         Vec::new()
     };
     let metadata_texts_started = Instant::now();
-    let (selected_metadata_audit, independent_inputs) = if extract_metadata_xml
+    let (selected_metadata_audit, mut descriptor_inputs) = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -4812,13 +4820,18 @@ fn dump_table_rows_streamed(
             &metadata_rows,
             &selected_metadata_rows,
             selected_metadata_texts,
+            &mut descriptor_inputs,
         )
     } else {
         Cow::Borrowed(selected_metadata_texts.as_slice())
     };
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
-        validate_interface_descriptors(&index_metadata_texts)?;
+        validate_interfaces_with_inputs(
+            &index_metadata_texts,
+            &mut descriptor_inputs,
+            source_version.as_str(),
+        )?;
     }
     // `--model-export`: what each row is, from the rows alone and before the
     // legacy indexes, so the ones only the legacy descriptor converters of
@@ -4828,7 +4841,13 @@ fn dump_table_rows_streamed(
     let plan_cpu = process_cpu_ms();
     let model_plan =
         (!inventory_only && extract_metadata_xml && broad_metadata_indexes).then(|| {
-            model_export::ModelPlan::new(&metadata_rows, &index_metadata_texts, source_version)
+            model_export::ModelPlan::from_inputs(
+                &metadata_rows,
+                &index_metadata_texts,
+                source_version,
+                false,
+                descriptor_inputs,
+            )
         });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);
     cpu_add(&mut timings, "prepare.model_plan", plan_cpu);
@@ -5529,8 +5548,7 @@ fn dump_table_rows_streamed(
     // `--model-export`: the descriptors of the modelled kinds are decoded
     // from their rows; names come from an index of the whole row set, so a
     // run that fetched only part of it keeps the legacy converters.
-    let model = if let Some(mut plan) = model_plan {
-        plan.independent_inputs = independent_inputs;
+    let model = if let Some(plan) = model_plan {
         let started = Instant::now();
         let model_cpu = process_cpu_ms();
         let predefined_names = plan.predefined_body_file_names();
@@ -6226,18 +6244,24 @@ fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit
     audit_for_model(rows, false).0
 }
 
+fn audit_for_model(
+    rows: &[ConfigRow],
+    prepare_xml: bool,
+) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
+    audit_model_rows(rows, prepare_xml, None)
+}
+
 #[expect(
     clippy::nonminimal_bool,
     reason = "moved verbatim in #559; cleanup later"
 )]
-fn audit_for_model(
+fn audit_model_rows(
     rows: &[ConfigRow],
     prepare_xml: bool,
-) -> (MetadataTextRowsAudit, model_export::IndependentInputs) {
-    use ibcmd_metadata_model::metadata_model::export::is_independent_leaf;
-
+    reused: Option<&HashMap<&str, (&ConfigRow, &MetadataTextRow)>>,
+) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
     let mut audit = MetadataTextRowsAudit::default();
-    let mut independent_inputs = model_export::IndependentInputs::default();
+    let mut descriptor_inputs = model_export::DescriptorInputs::default();
     // `map` over this indexed iterator collects in source order, so only the
     // expensive independent inflate/parse work is parallel; collision and
     // diagnostic ordering below remains byte-for-byte deterministic.
@@ -6254,12 +6278,21 @@ fn audit_for_model(
                     };
                     return Some((MetadataTextRowAudit::Miss(miss), None));
                 };
-                let (result, original) = metadata::audit_with_original(&row.file_name, &bytes);
-                let input = if prepare_xml
-                    && let MetadataTextRowAudit::Extracted(text) = &result
-                    && text.kind.as_deref().is_some_and(is_independent_leaf)
+                if let Some(&(previous, text)) =
+                    reused.and_then(|map| map.get(row.file_name.as_str()))
+                    && previous == row
                 {
-                    original.map(|raw| Box::new((bytes.into_owned(), raw)))
+                    return Some((MetadataTextRowAudit::Extracted(text.clone()), None));
+                }
+                let (result, original) = metadata::audit_with_original(&row.file_name, &bytes);
+                let input = if prepare_xml && !matches!(result, MetadataTextRowAudit::Miss(_)) {
+                    original.map(|raw| {
+                        Box::new(model_export::DescriptorInput::new(
+                            bytes.into_owned(),
+                            raw,
+                            reused.is_none(),
+                        ))
+                    })
                 } else {
                     None
                 };
@@ -6271,12 +6304,15 @@ fn audit_for_model(
         match row_audit {
             MetadataTextRowAudit::Extracted(mut metadata) => {
                 if let Some(input) = input {
-                    independent_inputs.insert(metadata.file_name.clone(), *input);
+                    descriptor_inputs.insert(metadata.file_name.clone(), *input);
                 }
                 normalize_direct_form_metadata(&mut metadata);
                 audit.rows.push(metadata);
             }
             MetadataTextRowAudit::ExtractedWithWarning(mut metadata, miss) => {
+                if let Some(input) = input {
+                    descriptor_inputs.insert(metadata.file_name.clone(), *input);
+                }
                 let recognized_configuration = is_configuration_metadata_row(&metadata);
                 let recognized_direct_form = normalize_direct_form_metadata(&mut metadata);
                 if !recognized_configuration
@@ -6296,7 +6332,7 @@ fn audit_for_model(
     // With each row's kind settled by the root, records stored in an older
     // version are upgraded before any index or reader sees them.
     upgrade::upgrade_metadata_text_rows(&mut audit.rows);
-    (audit, independent_inputs)
+    (audit, descriptor_inputs)
 }
 
 /// The kind of every top-level object as the configuration root lists it:
@@ -6382,12 +6418,29 @@ fn metadata_for_index<'a>(
     rows: &[ConfigRow],
     selected: &[ConfigRow],
     audited: &'a [MetadataTextRow],
+    inputs: &mut model_export::DescriptorInputs,
 ) -> Cow<'a, [MetadataTextRow]> {
     if rows == selected {
-        Cow::Borrowed(audited)
-    } else {
-        Cow::Owned(build_metadata_text_rows(rows))
+        return Cow::Borrowed(audited);
     }
+    if inputs.is_empty() {
+        return Cow::Owned(build_metadata_text_rows(rows));
+    }
+    let selected_by_name = selected
+        .iter()
+        .map(|row| (row.file_name.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let mut reused = HashMap::new();
+    if selected_by_name.len() == selected.len() {
+        for row in audited {
+            if let Some(&source) = selected_by_name.get(row.file_name.as_str()) {
+                reused.insert(row.file_name.as_str(), (source, row));
+            }
+        }
+    }
+    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused));
+    inputs.extend(dependencies);
+    Cow::Owned(index.rows)
 }
 
 fn build_metadata_text_rows(rows: &[ConfigRow]) -> Vec<MetadataTextRow> {
@@ -6845,11 +6898,6 @@ fn dump_table_row_bytes(
     let mut model_fallback = None;
     let metadata_xml_relative = if context.extract_metadata_xml {
         let started = Instant::now();
-        if let Some(validator) = context.selected_metadata_validator {
-            validator
-                .validate_descriptor_values(file_name, bytes)
-                .context("selected metadata conversion is incomplete")?;
-        }
         let modelled = context
             .metadata_texts_by_file_name
             .get(file_name)
@@ -6859,6 +6907,14 @@ fn dump_table_row_bytes(
                     .or(context.model_export)
                     .and_then(|model| model.export_row(row, bytes))
             });
+        // A rendered descriptor has already passed the same model decoder.
+        // Keep explicit validation for fallbacks and non-rendered paths.
+        let rendered = matches!(modelled, Some(Ok(_)));
+        if !rendered && let Some(validator) = context.selected_metadata_validator {
+            validator
+                .validate_descriptor_values(file_name, bytes)
+                .context("selected metadata conversion is incomplete")?;
+        }
         if context.selected_metadata_validator.is_some()
             && let Some(Err(error)) = &modelled
             && error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>()
@@ -6867,7 +6923,10 @@ fn dump_table_row_bytes(
                 "selected metadata conversion is incomplete: {error}"
             ));
         }
-        if let Some((requested, validator)) = context.requested_descriptor
+        let mut validated_requested = false;
+        if !rendered
+            && context.selected_metadata_validator.is_none()
+            && let Some((requested, validator)) = context.requested_descriptor
             && validator
                 .validation_path(
                     file_name,
@@ -6879,6 +6938,7 @@ fn dump_table_row_bytes(
                 .as_deref()
                 == Some(Path::new(requested))
         {
+            validated_requested = true;
             validator.validate_descriptor_values(file_name, bytes)?;
         }
         let modelled = context.model_export.and(modelled);
@@ -6973,8 +7033,11 @@ fn dump_table_row_bytes(
         timings.metadata_xml_convert_us += micros(started);
         match extracted {
             Ok(extracted) => {
-                if let Some((requested, validator)) = context.requested_descriptor
+                if !rendered
+                    && context.selected_metadata_validator.is_none()
+                    && let Some((requested, validator)) = context.requested_descriptor
                     && extracted.relative_path == Path::new(requested)
+                    && !validated_requested
                 {
                     // The bytes are this converter's input, never a second source
                     // read after returning an Arc from the observational cache.

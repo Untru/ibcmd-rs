@@ -83,7 +83,7 @@ pub fn decode_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Re
                 }
                 if let Some(name) = ibcmd_format_schema::pictures::standard_picture_name(&uuid) {
                     name.to_owned()
-                } else if let Some(name) = resolver.name_of(&uuid) {
+                } else if let Some(name) = resolver.picture_name_of(&uuid) {
                     name.to_owned()
                 } else {
                     format!("0:{uuid}")

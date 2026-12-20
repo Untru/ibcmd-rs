@@ -232,22 +232,22 @@ fn normalize_854_headers(node: &Brace) -> Cow<'_, Brace> {
         v3[0] = Brace::num(layout::HEADER_REVISION);
         return Cow::Owned(Brace::List(v3));
     }
-    let mut changed = false;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    // Normal headers need no allocation. Start copying the path only at
+    // the first changed child, keeping already visited siblings intact.
+    let mut out: Option<Vec<Brace>> = None;
+    for (index, item) in items.iter().enumerate() {
         match normalize_854_headers(item) {
-            Cow::Borrowed(same) => out.push(same.clone()),
-            Cow::Owned(updated) => {
-                changed = true;
-                out.push(updated);
-            }
+            Cow::Borrowed(_) if out.is_none() => {}
+            normalized => out
+                .get_or_insert_with(|| {
+                    let mut children = Vec::with_capacity(items.len());
+                    children.extend_from_slice(&items[..index]);
+                    children
+                })
+                .push(normalized.into_owned()),
         }
     }
-    if changed {
-        Cow::Owned(Brace::List(out))
-    } else {
-        Cow::Borrowed(node)
-    }
+    out.map_or(Cow::Borrowed(node), |items| Cow::Owned(Brace::List(items)))
 }
 
 pub(crate) fn decode_row_ir(
@@ -363,19 +363,24 @@ pub(crate) fn export_element(
 /// scan, before the cross-object `NameIndex` exists. It satisfies custom
 /// `StyleItem` UUID references structurally while full export uses
 /// `ExportResolver(&context.names)` and fails closed on dangling UUIDs.
-struct NamesPassStyleResolver;
+#[derive(Default)]
+struct NamesPassStyleResolver(std::cell::OnceCell<String>);
 
 impl RefResolver for NamesPassStyleResolver {
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
         None
     }
 
-    fn name_of(&self, _uuid: &str) -> Option<&str> {
-        Some("StyleItem.__pending__")
+    fn name_of(&self, uuid: &str) -> Option<&str> {
+        // A style or palette descriptor has a single typed value.
+        (self.0.get_or_init(|| uuid.to_owned()) == uuid).then_some("StyleItem.__pending__")
     }
 }
 
-struct RawUnresolvedResolver;
+#[derive(Default)]
+struct RawUnresolvedResolver {
+    picture_lookup: std::cell::Cell<bool>,
+}
 
 impl RefResolver for RawUnresolvedResolver {
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
@@ -383,6 +388,11 @@ impl RefResolver for RawUnresolvedResolver {
     }
 
     fn name_of(&self, _uuid: &str) -> Option<&str> {
+        None
+    }
+
+    fn picture_name_of(&self, _uuid: &str) -> Option<&str> {
+        self.picture_lookup.set(true);
         None
     }
 
@@ -402,12 +412,143 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
         }
         IrCodec::Catalog => ibcmd_ir::brace_codec::decode_catalog_names(row)?,
         IrCodec::Document => ibcmd_ir::brace_codec::decode_document_names(row)?,
-        IrCodec::StyleItem | IrCodec::PaletteColor => {
-            decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver)?
-        }
-        _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
+        IrCodec::StyleItem | IrCodec::PaletteColor => decode_row_ir(
+            codec,
+            row,
+            ProfileId::V8_5_1,
+            &NamesPassStyleResolver::default(),
+        )?,
+        _ => decode_row_ir(
+            codec,
+            row,
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver::default(),
+        )?,
     };
     object.names()
+}
+
+/// A decoded descriptor whose outgoing references still use stored identities.
+/// No brace tree or rendered XML is retained alongside it.
+pub struct DeferredDescriptor {
+    object: IrObject,
+    picture_lookup: bool,
+    style_uuid: Option<String>,
+    profile: ProfileId,
+}
+
+impl DeferredDescriptor {
+    /// These codecs can preserve every unresolved reference, including a
+    /// command's type pattern, without guessing a qualified name.
+    pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
+        let codec = for_kind(kind)?;
+        let profile = super::profile_for_version(version).ok()?;
+        let capture = RawUnresolvedResolver::default();
+        let style = NamesPassStyleResolver::default();
+        let object = match codec {
+            IrCodec::StyleItem | IrCodec::PaletteColor => {
+                decode_row_ir(codec, row, profile, &style)
+            }
+            IrCodec::Subsystem => ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(
+                normalize_854_headers(row).as_ref(),
+                profile,
+                &capture,
+            ),
+            IrCodec::CommonCommand | IrCodec::CommandGroup | IrCodec::Bot | IrCodec::WebService => {
+                decode_row_ir(codec, row, profile, &capture)
+            }
+            _ => return None,
+        }
+        .ok()?;
+        let names = object.names().ok()?;
+        Some((
+            names,
+            Self {
+                object,
+                style_uuid: style.0.into_inner(),
+                picture_lookup: capture.picture_lookup.get(),
+                profile,
+            },
+        ))
+    }
+
+    pub fn render(&self, names: &export::NameIndex) -> Result<String> {
+        use ibcmd_format_schema::common_command::EXPLICIT_UUID_REFERENCE_PREFIX;
+        use ibcmd_ir::ir::{IrValue, PictureIr, XdtoPackageRef};
+
+        let resolver = super::ExportResolver(names);
+        let mut object = Cow::Borrowed(&self.object);
+        if let Some(uuid) = &self.style_uuid {
+            use ibcmd_ir::ir::{ColorIr, StyleValueIr};
+            let full = names
+                .name(uuid)
+                .ok_or_else(|| anyhow!("unresolved StyleItem uuid {uuid}"))?;
+            let name = full
+                .strip_prefix("StyleItem.")
+                .ok_or_else(|| anyhow!("{full} is not a StyleItem"))?;
+            for value in object.to_mut().fields.values_mut() {
+                match value {
+                    IrValue::Color(ColorIr::Style(s))
+                    | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Style(s))) => {
+                        name.clone_into(s)
+                    }
+                    IrValue::StyleValue(StyleValueIr::Font(font)) => {
+                        font.reference = Some(format!("style:{name}"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !object.child_uuids.is_empty() && object.kind == ObjectKind::Subsystem {
+            let children = ibcmd_ir::brace_codec::subsystem_child_names(&object, &resolver)?;
+            object.to_mut().child_names = children;
+        }
+        // Lists here are Subsystem.Content and WebService.XDTOPackages.
+        // Both allow raw unresolved UUIDs in the ordinary export resolver.
+        for (id, value) in &self.object.fields {
+            let resolved = match value {
+                IrValue::Ref(reference) if object.kind == ObjectKind::CommonCommand => reference
+                    .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
+                    .and_then(|uuid| names.name(uuid))
+                    .map(|name| IrValue::Ref(name.to_owned())),
+                IrValue::Picture(PictureIr::Ref {
+                    reference,
+                    load_transparent,
+                    pixel,
+                }) if self.picture_lookup => reference
+                    .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
+                    .and_then(|uuid| names.name(uuid))
+                    .map(|name| {
+                        IrValue::Picture(PictureIr::Ref {
+                            reference: name.to_owned(),
+                            load_transparent: *load_transparent,
+                            pixel: *pixel,
+                        })
+                    }),
+                IrValue::RefList(ids) if !ids.is_empty() => Some(IrValue::RefList(
+                    ids.iter()
+                        .map(|id| names.name(id).unwrap_or(id).to_owned())
+                        .collect(),
+                )),
+                IrValue::XdtoPackages(items) if !items.is_empty() => Some(IrValue::XdtoPackages(
+                    items
+                        .iter()
+                        .map(|entry| match entry {
+                            XdtoPackageRef::Reference(id) => {
+                                XdtoPackageRef::Reference(names.name(id).unwrap_or(id).to_owned())
+                            }
+                            XdtoPackageRef::Namespace(_) => entry.clone(),
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            };
+            if let Some(value) = resolved {
+                object.to_mut().set(*id, value);
+            }
+        }
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(&object, self.profile, &resolver)
+    }
 }
 
 #[cfg(test)]

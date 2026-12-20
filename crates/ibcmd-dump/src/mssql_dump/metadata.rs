@@ -2,16 +2,31 @@ use super::*;
 
 /// Interface has no permissive legacy decoder. Validate its records before
 /// the full source writer starts, including class-identified future layouts.
+#[cfg(test)]
 pub(super) fn validate_interface_descriptors(rows: &[MetadataTextRow]) -> Result<()> {
+    validate_interfaces_with_inputs(rows, &mut model_export::DescriptorInputs::default(), "2.20")
+}
+
+pub(super) fn validate_interfaces_with_inputs(
+    rows: &[MetadataTextRow],
+    inputs: &mut model_export::DescriptorInputs,
+    version: &str,
+) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::{
         brace::parse_row, export::configuration_objects, interface::Interface,
     };
     use ibcmd_schema::interface::InterfaceLayout as Layout;
+    let parsed = |row: &MetadataTextRow, inputs: &model_export::DescriptorInputs| {
+        inputs
+            .get(&row.file_name)
+            .and_then(|input| input.normalized_tree(&row.text))
+            .unwrap_or_else(|| parse_row(row.text.as_bytes()).map(std::sync::Arc::new))
+    };
     let mut declared = BTreeSet::new();
     for row in rows.iter().filter(|row| {
         parse_configuration_reference_text_for_row(&row.text, &row.file_name).is_some()
     }) {
-        if let Ok(tree) = parse_row(row.text.as_bytes())
+        if let Ok(tree) = parsed(row, inputs)
             && let Ok(objects) = configuration_objects(&tree)
         {
             declared.extend(
@@ -26,16 +41,31 @@ pub(super) fn validate_interface_descriptors(rows: &[MetadataTextRow]) -> Result
             bail!("missing Interface descriptor {id}");
         }
     }
-    for row in rows.iter().filter(|row| {
-        declared.contains(&row.file_name)
-            || (!row.file_name.contains('.')
-                && row.object_code == Some(Layout::RECORD_CODE)
-                && parse_row(row.text.as_bytes())
-                    .is_ok_and(|tree| Interface::matches_descriptor_layout(&tree)))
-    }) {
-        let tree = parse_row(row.text.as_bytes()).context("Interface descriptor syntax")?;
-        Interface::from_brace(&tree)
+    for row in rows {
+        let declared_interface = declared.contains(&row.file_name);
+        if !declared_interface
+            && (row.file_name.contains('.') || row.object_code != Some(Layout::RECORD_CODE))
+        {
+            continue;
+        }
+        let parsed = parsed(row, inputs);
+        if !declared_interface
+            && !parsed
+                .as_ref()
+                .is_ok_and(|tree| Interface::matches_descriptor_layout(tree))
+        {
+            continue;
+        }
+        let tree = parsed.context("Interface descriptor syntax")?;
+        let interface = Interface::from_brace(&tree)
             .with_context(|| format!("unsupported Interface descriptor {}", row.file_name))?;
+        if let Some(input) = inputs.get_mut(&row.file_name)
+            && input.selected
+            && input.normalized_tree(&row.text).is_some()
+            && let Ok(ready) = interface.names_and_xml(version)
+        {
+            input.validated_xml = Some(Box::new(ready));
+        }
     }
     Ok(())
 }
