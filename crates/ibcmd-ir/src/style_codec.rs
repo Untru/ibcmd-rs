@@ -226,7 +226,7 @@ pub fn decode_color_designer(text: &str, label: &str) -> Result<ColorIr> {
         return Ok(ColorIr::Auto);
     }
     if let Some(hex) = spelled.strip_prefix('#') {
-        if hex.len() != 6 {
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             bail!("{label}: invalid RGB color `{spelled}`");
         }
         let r = u8::from_str_radix(&hex[0..2], 16)

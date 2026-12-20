@@ -1499,10 +1499,17 @@ enum FailureOutput<'a> {
 }
 
 impl FailureOutput<'_> {
-    fn telemetry_upload_token(self, response: &RunResponse, terminal: bool) -> Option<&str> {
+    fn telemetry_upload_token<'a>(
+        self,
+        response: &'a RunResponse,
+        command: &str,
+        terminal: bool,
+    ) -> Option<&'a str> {
         // A private upload offer would make redirected JSON invalid and
         // expose the upload capability in the caller's diagnostic logs.
-        if !terminal && matches!(self, Self::JsonStderr(_)) {
+        // The native export protocol also requires byte-exact redirected stderr.
+        if !terminal && (matches!(self, Self::JsonStderr(_)) || command == "infobase config export")
+        {
             return None;
         }
         response.upload_token.as_deref()
@@ -1545,8 +1552,11 @@ fn report_failure(
             install_id,
         );
         if let Ok(resp) = post_run(&format!("{base_url}/v1/run"), &payload)
-            && let Some(token) =
-                output.telemetry_upload_token(&resp, std::io::stderr().is_terminal())
+            && let Some(token) = output.telemetry_upload_token(
+                &resp,
+                &payload.command,
+                std::io::stderr().is_terminal(),
+            )
         {
             crate::repro_upload::offer_repro_upload(
                 config,
@@ -1625,10 +1635,28 @@ mod tests {
         let reply: RunResponse =
             serde_json::from_str(r#"{"ok":true,"upload_token":"example"}"#).unwrap();
         let json = FailureOutput::JsonStderr(r#"{"command":"bootstrap","ok":false}"#);
-        assert_eq!(json.telemetry_upload_token(&reply, false), None);
-        assert_eq!(json.telemetry_upload_token(&reply, true), Some("example"));
         assert_eq!(
-            FailureOutput::Text("plain error").telemetry_upload_token(&reply, false),
+            json.telemetry_upload_token(&reply, "cf bootstrap", false),
+            None
+        );
+        assert_eq!(
+            json.telemetry_upload_token(&reply, "cf bootstrap", true),
+            Some("example")
+        );
+        assert_eq!(
+            FailureOutput::Text("native error").telemetry_upload_token(
+                &reply,
+                "infobase config export",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            FailureOutput::Text("plain error").telemetry_upload_token(
+                &reply,
+                "infobase config import",
+                false
+            ),
             Some("example")
         );
     }

@@ -38,87 +38,83 @@ fn compiled(kind: &str, mode: &str, dialect: &str) -> Compiled {
     let configuration = envelope(&format!(
         r#"<Configuration uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>TestConfiguration</Name><CompatibilityMode>{mode}</CompatibilityMode></Properties><ChildObjects/></Configuration>"#
     ));
-    let mut properties = BTreeMap::new();
-    for (name, value) in [
-        ("Autonumbering", "false"),
-        ("CheckUnique", "false"),
-        ("ChoiceDataGetModeOnInputByString", "Directly"),
-        ("ChoiceHistoryOnInput", "Auto"),
-        ("CreateOnInput", "DontUse"),
-        ("DataHistory", "DontUse"),
-        ("DataLockControlMode", "Managed"),
-        ("ExecuteAfterWriteDataHistoryVersionProcessing", "false"),
-        ("FullTextSearch", "DontUse"),
-        ("FullTextSearchOnInputByString", "DontUse"),
-        ("IncludeHelpInContents", "false"),
-        ("SearchStringModeOnInputByString", "Begin"),
-        ("UpdateDataHistoryImmediatelyAfterWrite", "false"),
+    let mut properties = vec![
         ("UseStandardCommands", "false"),
-    ] {
-        properties.insert(name, value.to_owned());
+        ("IncludeHelpInContents", "false"),
+    ];
+    let input = format!("<xr:Field>{kind}.Sample.StandardAttribute.Ref</xr:Field>");
+    if kind != "Report" {
+        properties.extend([
+            ("InputByString", input.as_str()),
+            ("SearchStringModeOnInputByString", "Begin"),
+            ("FullTextSearchOnInputByString", "DontUse"),
+            ("ChoiceDataGetModeOnInputByString", "Directly"),
+            ("CreateOnInput", "DontUse"),
+            ("ChoiceHistoryOnInput", "Auto"),
+            ("DataLockControlMode", "Managed"),
+            ("FullTextSearch", "DontUse"),
+            ("DataHistory", "DontUse"),
+            ("UpdateDataHistoryImmediatelyAfterWrite", "false"),
+            ("ExecuteAfterWriteDataHistoryVersionProcessing", "false"),
+        ]);
     }
     if matches!(
         kind,
-        "Catalog" | "ExchangePlan" | "ChartOfCharacteristicTypes"
+        "Catalog" | "ChartOfCharacteristicTypes" | "ExchangePlan"
     ) {
-        for (name, value) in [
-            ("ChoiceMode", "FromForm"),
-            ("CodeAllowedLength", "Variable"),
+        properties.extend([
             ("CodeLength", "0"),
-            ("CodeSeries", "WholeCatalog"),
-            ("CodeType", "String"),
-            ("DefaultPresentation", "AsDescription"),
             ("DescriptionLength", "0"),
+            ("CodeAllowedLength", "Variable"),
+            ("DefaultPresentation", "AsDescription"),
             ("EditType", "InList"),
+            ("QuickChoice", "false"),
+            ("ChoiceMode", "FromForm"),
+        ]);
+    }
+    if matches!(kind, "Catalog" | "ChartOfCharacteristicTypes" | "Document") {
+        properties.extend([("CheckUnique", "false"), ("Autonumbering", "false")]);
+    }
+    if matches!(kind, "Catalog" | "ChartOfCharacteristicTypes") {
+        properties.extend([
             ("FoldersOnTop", "false"),
             ("Hierarchical", "false"),
-            ("HierarchyType", "HierarchyFoldersAndItems"),
-            ("LevelCount", "0"),
-            ("LimitLevelCount", "false"),
             ("PredefinedDataUpdate", "Auto"),
-            ("QuickChoice", "false"),
+        ]);
+    }
+    match kind {
+        "Catalog" => properties.extend([
+            ("CodeSeries", "WholeCatalog"),
+            ("CodeType", "String"),
+            ("HierarchyType", "HierarchyFoldersAndItems"),
+            ("LimitLevelCount", "false"),
+            ("LevelCount", "0"),
             ("SubordinationUse", "ToItems"),
-        ] {
-            properties.insert(name, value.to_owned());
-        }
-    }
-    if kind == "Document" {
-        for (name, value) in [
-            ("NumberAllowedLength", "Variable"),
-            ("NumberLength", "0"),
-            ("NumberPeriodicity", "Nonperiodical"),
+            ("Owners", "<xr:Item>Catalog.Sample</xr:Item>"),
+        ]),
+        "ChartOfCharacteristicTypes" => properties.extend([
+            ("CodeSeries", "WholeCharacteristicKind"),
+            ("Type", "<v8:Type>xs:string</v8:Type>"),
+        ]),
+        "Document" => properties.extend([
             ("NumberType", "String"),
-            ("PostInPrivilegedMode", "false"),
+            ("NumberLength", "0"),
+            ("NumberAllowedLength", "Variable"),
+            ("NumberPeriodicity", "Nonperiodical"),
             ("Posting", "Deny"),
-            ("RealTimePosting", "Deny"),
             ("RegisterRecordsDeletion", "AutoDelete"),
-            ("RegisterRecordsWritingOnPost", "WriteSelected"),
+            ("RealTimePosting", "Deny"),
             ("SequenceFilling", "AutoFill"),
+            ("RegisterRecordsWritingOnPost", "WriteSelected"),
+            ("PostInPrivilegedMode", "false"),
             ("UnpostInPrivilegedMode", "false"),
-        ] {
-            properties.insert(name, value.to_owned());
-        }
-    }
-    if kind == "ExchangePlan" {
-        for (name, value) in [
+        ]),
+        "ExchangePlan" => properties.extend([
             ("DistributedInfoBase", "false"),
             ("IncludeConfigurationExtensions", "false"),
-        ] {
-            properties.insert(name, value.to_owned());
-        }
-    }
-    if kind == "ChartOfCharacteristicTypes" {
-        properties.insert("CodeSeries", "WholeCharacteristicKind".to_owned());
-        properties.insert("Type", "<v8:Type>xs:string</v8:Type>".to_owned());
-    }
-    if kind == "Catalog" {
-        properties.insert("Owners", "<Item>Catalog.Sample</Item>".to_owned());
-    }
-    if kind != "Report" {
-        properties.insert(
-            "InputByString",
-            format!("<Field>{kind}.Sample.StandardAttribute.Ref</Field>"),
-        );
+        ]),
+        "Report" => {}
+        _ => panic!("unsupported slot fixture {kind}"),
     }
     let properties = properties
         .into_iter()

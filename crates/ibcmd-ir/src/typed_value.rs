@@ -25,8 +25,9 @@ use ibcmd_restructure::brace_list;
 
 use crate::brace_codec::InlineBrace;
 use crate::ir::{
-    CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, DbWriteCompat, InvalidWireValue,
-    LinkByTypeIr, LocalizedText, RefResolver, StandardAttributeIr, TypedValueIr,
+    CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, CommonAttributeContentItemIr,
+    DbWriteCompat, InvalidWireValue, LinkByTypeIr, LocalizedText, RefResolver, StandardAttributeIr,
+    TypedValueIr,
 };
 use crate::xml_codec::{XmlNode, escape_xml};
 
@@ -89,51 +90,22 @@ pub fn standard_attribute_codes(kind: &str) -> Option<&'static [(&'static str, i
     Some(match kind {
         "Catalog" => ibcmd_format_schema::catalog::STANDARD_ATTRIBUTES,
         "Document" => ibcmd_format_schema::document::STANDARD_ATTRIBUTES,
-        "ExchangePlan" => ibcmd_restructure::descriptor::EXCHANGE_PLAN_STANDARD,
-        "ChartOfCharacteristicTypes" => ibcmd_restructure::descriptor::CCT_STANDARD,
-        "ChartOfAccounts" => ibcmd_restructure::descriptor::COA_STANDARD,
-        "ChartOfCalculationTypes" => ibcmd_restructure::descriptor::CCALC_STANDARD,
-        "BusinessProcess" => ibcmd_restructure::descriptor::BUSINESS_PROCESS_STANDARD,
-        "Task" => ibcmd_restructure::descriptor::TASK_STANDARD,
-        "Enum" => ibcmd_restructure::descriptor::ENUM_STANDARD,
-        "InformationRegister" => ibcmd_restructure::descriptor::INFORMATION_REGISTER_STANDARD,
-        "AccumulationRegister" => &[
-            ("RecordType", -9),
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "AccountingRegister" => &[
-            ("PeriodAdjustment", -30),
-            ("Account", -10),
-            ("RecordType", -9),
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "CalculationRegister" => &[
-            ("RegistrationPeriod", -13),
-            ("ReversingEntry", -11),
-            ("Active", -10),
-            ("EndOfBasePeriod", -9),
-            ("BegOfBasePeriod", -8),
-            ("EndOfActionPeriod", -7),
-            ("BegOfActionPeriod", -6),
-            ("ActionPeriod", -5),
-            ("CalculationType", -4),
-            ("LineNumber", -3),
-            ("Recorder", -2),
-        ],
-        "DocumentJournal" => &[
-            ("Type", -60003),
-            ("Ref", -101),
-            ("Date", -100),
-            ("Posted", -7),
-            ("DeletionMark", -4),
-            ("Number", -2),
-        ],
+        "ExchangePlan" => ibcmd_format_schema::exchange_plan::STANDARD_ATTRIBUTES,
+        "ChartOfCharacteristicTypes" => {
+            ibcmd_format_schema::chart_of_characteristic_types::STANDARD_ATTRIBUTES
+        }
+        "ChartOfAccounts" => ibcmd_format_schema::chart_of_accounts::STANDARD_ATTRIBUTES,
+        "ChartOfCalculationTypes" => {
+            ibcmd_format_schema::chart_of_calculation_types::STANDARD_ATTRIBUTES
+        }
+        "BusinessProcess" => ibcmd_format_schema::business_process::STANDARD_ATTRIBUTES,
+        "Task" => ibcmd_format_schema::task::STANDARD_ATTRIBUTES,
+        "Enum" => ibcmd_format_schema::enum_object::STANDARD_ATTRIBUTES,
+        "InformationRegister" => ibcmd_format_schema::information_register::STANDARD_ATTRIBUTES,
+        "AccumulationRegister" => ibcmd_format_schema::accumulation_register::STANDARD_ATTRIBUTES,
+        "AccountingRegister" => ibcmd_format_schema::accounting_register::STANDARD_ATTRIBUTES,
+        "CalculationRegister" => ibcmd_format_schema::calculation_register::STANDARD_ATTRIBUTES,
+        "DocumentJournal" => ibcmd_format_schema::document_journal::STANDARD_ATTRIBUTES,
         _ => return None,
     })
 }
@@ -369,9 +341,13 @@ pub fn encode_field_ref_list_brace(fields: &[String], resolver: &dyn RefResolver
     Ok(brace_list![Brace::num(1), Brace::List(items)])
 }
 
+const EXT_DIMENSION_COUNT: i64 = 3;
+
 fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
-    const EXT_DIMENSION: &str = "91162600-3161-4326-89a0-4a7cecd5092a";
-    const EXT_DIMENSION_TYPE: &str = "b3b48b29-d652-47ab-9d21-7e06768c31b5";
+    use ibcmd_format_schema::accounting_register::{
+        EXT_DIMENSION_STANDARD_CLASS as EXT_DIMENSION,
+        EXT_DIMENSION_TYPE_STANDARD_CLASS as EXT_DIMENSION_TYPE,
+    };
     if owner_kind != "AccountingRegister" {
         return None;
     }
@@ -380,6 +356,9 @@ fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
         None => (EXT_DIMENSION, name.strip_prefix("ExtDimension")?),
     };
     let number: i64 = number.parse().ok()?;
+    if !(1..=EXT_DIMENSION_COUNT).contains(&number) {
+        return None;
+    }
     Some(brace_list![Brace::num(number - 1), Brace::uuid(class)])
 }
 
@@ -1197,8 +1176,8 @@ pub fn decode_standard_attributes_brace(
     if count == 0 {
         bail!("empty standard attributes block {}", node.format_inline());
     }
-    if count.checked_mul(3) != Some(entries.len() - 2) {
-        bail!("StandardAttributes count mismatch");
+    if count.checked_mul(3).and_then(|n| n.checked_add(2)) != Some(entries.len()) {
+        bail!("standard attribute count does not match its payload");
     }
     let mut out = Vec::with_capacity(count);
     let mut seen_markers = Vec::with_capacity(count);
@@ -1215,10 +1194,29 @@ pub fn decode_standard_attributes_brace(
         {
             bail!("unexpected standard attribute class");
         }
-        let name = codes
-            .iter()
-            .find_map(|(n, v)| (*v == code).then_some(*n))
-            .ok_or_else(|| anyhow!("no standard attribute {code} for {}", owner.kind))?;
+        let ext_name;
+        let name = if owner.kind == "AccountingRegister"
+            && let [_, class] = marker
+        {
+            use ibcmd_format_schema::accounting_register::{
+                EXT_DIMENSION_STANDARD_CLASS, EXT_DIMENSION_TYPE_STANDARD_CLASS,
+            };
+            if !(0..EXT_DIMENSION_COUNT).contains(&code) {
+                bail!("unsupported ext dimension {code}")
+            }
+            let prefix = match as_atom(class, "ext dimension class")? {
+                EXT_DIMENSION_STANDARD_CLASS => "ExtDimension",
+                EXT_DIMENSION_TYPE_STANDARD_CLASS => "ExtDimensionType",
+                other => bail!("unknown standard attribute class {other}"),
+            };
+            ext_name = format!("{prefix}{}", code + 1);
+            ext_name.as_str()
+        } else {
+            codes
+                .iter()
+                .find_map(|(n, v)| (*v == code).then_some(*n))
+                .ok_or_else(|| anyhow!("no standard attribute {code} for {}", owner.kind))?
+        };
         let bag_node = item(entries, 4 + 3 * idx, "std attr bag")?;
         out.push(decode_standard_attribute_bag(
             name, bag_node, owner, resolver,
@@ -1348,9 +1346,10 @@ pub fn encode_standard_attributes_brace(
     for attr in attrs {
         let marker = codes
             .iter()
-            .find_map(|(n, v)| (*n == attr.name).then_some(*v))
+            .find_map(|(n, v)| (*n == attr.name).then(|| brace_list![Brace::num(*v)]))
+            .or_else(|| ext_dimension_segment(owner_kind, &attr.name))
             .ok_or_else(|| anyhow!("no marker for standard attribute {}", attr.name))?;
-        items.push(brace_list![Brace::num(marker)]);
+        items.push(marker);
         items.push(Brace::uuid(STANDARD_ATTRIBUTE_CLASS_ID));
         items.push(encode_standard_attribute_bag(
             attr, owner_kind, compat, resolver,
@@ -1978,7 +1977,7 @@ pub fn write_characteristics_xml(
 // Small XML writing helpers
 // ---------------------------------------------------------------------------
 
-fn write_leaf(out: &mut String, indent: &str, tag: &str, text: &str) {
+pub(crate) fn write_leaf(out: &mut String, indent: &str, tag: &str, text: &str) {
     if text.is_empty() {
         out.push_str(&format!("{indent}<{tag}/>\r\n"));
     } else {
@@ -1993,7 +1992,12 @@ fn write_bool_leaf(out: &mut String, indent: &str, tag: &str, value: bool) {
     ));
 }
 
-fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(String, String)]) {
+pub(crate) fn write_localized_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    pairs: &[(String, String)],
+) {
     if pairs.is_empty() {
         out.push_str(&format!("{indent}<{tag}/>\r\n"));
         return;
@@ -2001,22 +2005,181 @@ fn write_localized_xml(out: &mut String, indent: &str, tag: &str, pairs: &[(Stri
     out.push_str(&format!("{indent}<{tag}>\r\n"));
     for (lang, text) in pairs {
         out.push_str(&format!("{indent}\t<v8:item>\r\n"));
-        out.push_str(&format!(
-            "{indent}\t\t<v8:lang>{}</v8:lang>\r\n",
-            escape_xml(lang)
-        ));
-        if text.is_empty() {
-            out.push_str(&format!("{indent}\t\t<v8:content/>\r\n"));
-        } else {
-            out.push_str(&format!(
-                "{indent}\t\t<v8:content>{}</v8:content>\r\n",
-                escape_xml(text)
-            ));
-        }
+        let inner = format!("{indent}\t\t");
+        write_leaf(out, &inner, "v8:lang", lang);
+        write_leaf(out, &inner, "v8:content", text);
         out.push_str(&format!("{indent}\t</v8:item>\r\n"));
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));
 }
+
+// ---------------------------------------------------------------------------
+// CommonAttribute.Content (Brace <-> Designer XML <-> EDT .mdo)
+// ---------------------------------------------------------------------------
+
+pub fn decode_common_attribute_content_brace(
+    node: &Brace,
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Vec<CommonAttributeContentItemIr>> {
+    use ibcmd_format_schema::common_attribute::CONTENT_USE_VALUES;
+    use ibcmd_schema::common_attribute as layout;
+    let fields = as_list(node, label)?;
+    let [tag, count, entries @ ..] = fields else {
+        bail!("{label}: missing content header")
+    };
+    let count = usize::try_from(as_i64(count, label)?)?;
+    if as_i64(tag, label)? != layout::CONTENT_VERSION
+        || count.checked_mul(layout::CONTENT_ITEM_WIDTH) != Some(entries.len())
+    {
+        bail!("{label}: invalid CommonAttribute content header or count");
+    }
+    let mut out = Vec::with_capacity(count);
+    for (idx, pair) in entries.chunks_exact(layout::CONTENT_ITEM_WIDTH).enumerate() {
+        let meta_uuid = as_atom(&pair[0], label)?.to_ascii_lowercase();
+        let metadata = resolve_name_or_raw(&meta_uuid, resolver)?;
+        let usage = as_list(&pair[1], label)?;
+        if usage.len() != layout::CONTENT_USE_FIELDS
+            || as_i64(&usage[0], label)? != layout::CONTENT_USE_VERSION
+        {
+            bail!("{label}: invalid CommonAttribute content item {idx}");
+        }
+        let use_mode = decode_enum_wire(
+            item(usage, layout::CONTENT_USE_SLOT, label)?,
+            &CONTENT_USE_VALUES,
+        )?
+        .ok_or_else(|| anyhow!("{label}: content item {idx} missing use mode"))?;
+        let cond_uuid = as_atom(item(usage, layout::CONTENT_CONDITION_SLOT, label)?, label)?
+            .to_ascii_lowercase();
+        let conditional_separation = resolve_name_or_raw(&cond_uuid, resolver)?;
+        out.push(CommonAttributeContentItemIr {
+            metadata,
+            use_mode,
+            conditional_separation,
+        });
+    }
+    Ok(out)
+}
+
+pub fn encode_common_attribute_content_brace(
+    items: &[CommonAttributeContentItemIr],
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Brace> {
+    use ibcmd_format_schema::common_attribute::CONTENT_USE_VALUES;
+    use ibcmd_schema::common_attribute as layout;
+    let mut out =
+        Vec::with_capacity(layout::CONTENT_ITEMS_START + items.len() * layout::CONTENT_ITEM_WIDTH);
+    out.push(Brace::num(layout::CONTENT_VERSION));
+    out.push(Brace::num(items.len() as i64));
+    for entry in items {
+        let meta_uuid = resolve_uuid_or_explicit(&entry.metadata, resolver)?;
+        let use_code = encode_enum_wire(&entry.use_mode, &CONTENT_USE_VALUES, label)?;
+        let cond_uuid = if entry.conditional_separation.trim().is_empty() {
+            NIL_UUID.to_owned()
+        } else {
+            resolve_uuid_or_explicit(&entry.conditional_separation, resolver)?
+        };
+        out.push(Brace::uuid(&meta_uuid));
+        out.push(brace_list![
+            Brace::num(layout::CONTENT_USE_VERSION),
+            use_code,
+            Brace::uuid(&cond_uuid),
+        ]);
+    }
+    Ok(Brace::List(out))
+}
+
+pub fn decode_common_attribute_content_xml(
+    node: &XmlNode,
+) -> Result<Vec<CommonAttributeContentItemIr>> {
+    let mut out = Vec::with_capacity(node.children.len());
+    for entry in &node.children {
+        if entry.local != "Item" {
+            bail!("CommonAttribute.Content unexpected child <{}>", entry.local);
+        }
+        let metadata = entry
+            .child_text("Metadata")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let use_mode = entry
+            .child_text("Use")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Auto")
+            .to_owned();
+        let conditional_separation = entry
+            .child_text("ConditionalSeparation")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        out.push(CommonAttributeContentItemIr {
+            metadata,
+            use_mode,
+            conditional_separation,
+        });
+    }
+    Ok(out)
+}
+
+pub fn write_common_attribute_content_xml(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    items: &[CommonAttributeContentItemIr],
+) {
+    if items.is_empty() {
+        out.push_str(&format!("{indent}<{tag}/>\r\n"));
+        return;
+    }
+    out.push_str(&format!("{indent}<{tag}>\r\n"));
+    let item_indent = format!("{indent}\t");
+    let field_indent = format!("{indent}\t\t");
+    for entry in items {
+        out.push_str(&format!("{item_indent}<xr:Item>\r\n"));
+        write_leaf(out, &field_indent, "xr:Metadata", &entry.metadata);
+        write_leaf(out, &field_indent, "xr:Use", &entry.use_mode);
+        write_leaf(
+            out,
+            &field_indent,
+            "xr:ConditionalSeparation",
+            &entry.conditional_separation,
+        );
+        out.push_str(&format!("{item_indent}</xr:Item>\r\n"));
+    }
+    out.push_str(&format!("{indent}</{tag}>\r\n"));
+}
+
+pub fn decode_common_attribute_content_item_edt(
+    node: &XmlNode,
+) -> Result<CommonAttributeContentItemIr> {
+    let metadata = node
+        .child_text("metadata")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let use_mode = node
+        .child_text("use")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Auto")
+        .to_owned();
+    let conditional_separation = node
+        .child_text("conditionalSeparation")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Ok(CommonAttributeContentItemIr {
+        metadata,
+        use_mode,
+        conditional_separation,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// EDT .mdo codecs for TypedValue / ChoiceParameterLinks / ChoiceParameters / LinkByType
+// ---------------------------------------------------------------------------
 
 pub fn decode_typed_value_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
     let mut xsi_type = node.attr("type");
@@ -2136,4 +2299,17 @@ pub fn decode_link_by_type_edt(node: &XmlNode) -> Result<Option<LinkByTypeIr>> {
         data_path: field.trim().to_owned(),
         link_item,
     }))
+}
+
+#[test]
+fn accounting_dimension_markers_match_the_readable_range() {
+    for prefix in ["ExtDimension", "ExtDimensionType"] {
+        for suffix in ["0", "1", "3", "4", "-9223372036854775808"] {
+            let name = format!("{prefix}{suffix}");
+            assert_eq!(
+                ext_dimension_segment("AccountingRegister", &name).is_some(),
+                matches!(suffix, "1" | "3")
+            );
+        }
+    }
 }

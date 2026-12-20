@@ -501,16 +501,50 @@ impl ModelNames for ibcmd_ir::ir::IrObject {
             && self.child_names.len() == self.child_uuids.len()
         {
             for (name, uuid) in self.child_names.iter().zip(&self.child_uuids) {
-                children.push((format!("{kind}.{}.{}", self.name(), name), uuid.clone()));
+                children.push((format!("{full_name}.{name}"), uuid.clone()));
             }
         }
+        // A rev-14 Constant omits ValueKey. Only complete type sets enter the index.
+        if self.kind == ibcmd_format_schema::ObjectKind::Constant
+            && types.len() != schema.produced_types.len()
+        {
+            types.clear();
+        }
+
+        let mut string_types = Vec::new();
+        let mut type_definition = None;
+        if self.kind == ibcmd_format_schema::ObjectKind::DefinedType
+            && let Some(pattern) = self
+                .get(ibcmd_format_schema::defined_type::F_TYPE)
+                .and_then(ibcmd_ir::IrValue::as_type_pattern)
+        {
+            if pattern.as_list().is_some_and(|entries| {
+                entries.iter().skip(1).any(|entry| {
+                    entry
+                        .as_list()
+                        .and_then(|fields| fields.first().and_then(Brace::as_str))
+                        == Some("S")
+                })
+            }) {
+                string_types.extend(types.iter().map(|g| g.type_id.clone()));
+            }
+            type_definition = Some(pattern.clone());
+        }
+
+        if self.kind == ibcmd_format_schema::ObjectKind::ChartOfCharacteristicTypes {
+            type_definition = self
+                .get(ibcmd_format_schema::chart_of_characteristic_types::F_TYPE)
+                .and_then(ibcmd_ir::IrValue::as_type_pattern)
+                .cloned();
+        }
+
         Ok(ObjectNames {
             uuid: self.uuid.clone(),
             full_name,
             children,
             types,
-            string_types: Vec::new(),
-            type_definition: None,
+            string_types,
+            type_definition,
         })
     }
 }
@@ -522,8 +556,8 @@ pub fn decode_object(kind: &str, row: &Brace, context: &ExportContext) -> Result
     }
     use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
     match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
-        Some(Group::Objects) => super::objects::export::decode(kind, row, context),
-        Some(Group::Registers) => super::registers::export::decode(kind, row, context),
+        Some(Group::Objects) => bail!("unregistered descriptor {kind}"),
+        Some(Group::Registers) => bail!("missing IR codec for {kind}"),
         Some(Group::Configuration) => super::root::export::decode(row, context),
         Some(Group::Simple) => super::simple::export::decode(kind, row, context),
         Some(Group::Common) => super::common::export::decode(kind, row, context),
@@ -567,8 +601,8 @@ pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     }
     use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
     match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
-        Some(Group::Objects) => super::objects::export::names(kind, row),
-        Some(Group::Registers) => super::registers::export::names(kind, row),
+        Some(Group::Objects) => bail!("unregistered descriptor {kind}"),
+        Some(Group::Registers) => bail!("missing IR codec for {kind}"),
         Some(Group::Configuration) => super::root::export::names(row),
         Some(Group::Simple) => super::simple::export::names(kind, row),
         Some(Group::Common) => super::common::export::names(kind, row),
@@ -1047,7 +1081,6 @@ mod tests {
     use super::super::brace::{Brace, parse_row};
     use super::super::objects::parts::compatibility;
     use super::super::{DescriptorContext, compile_descriptor};
-    use super::values::{Owner, data_path_text};
     use super::*;
     use ibcmd_restructure::brace_list;
 
@@ -1115,18 +1148,20 @@ mod tests {
         names
             .names
             .insert("b".repeat(36), "Document.Y.Attribute.B".to_string());
-        let owner = Owner {
+        use ibcmd_ir::typed_value::{OwnerContext, decode_data_path};
+        let resolver = super::super::ExportResolver(&names);
+        let owner = OwnerContext {
             kind: "Catalog",
             full_name: "Catalog.X",
         };
         let segment = |uuid: String| brace_list![Brace::num(0), Brace::atom(uuid)];
-        let inside = data_path_text(&[segment("a".repeat(36))], owner, &names).unwrap();
+        let inside = decode_data_path(&[segment("a".repeat(36))], owner, &resolver).unwrap();
         assert_eq!(inside, "Catalog.X.Attribute.A");
-        let outside = data_path_text(&[segment("b".repeat(36))], owner, &names).unwrap();
+        let outside = decode_data_path(&[segment("b".repeat(36))], owner, &resolver).unwrap();
         assert_eq!(outside, format!("0:{}", "b".repeat(36)));
-        let standard = data_path_text(&[brace_list![Brace::num(-5)]], owner, &names).unwrap();
+        let standard = decode_data_path(&[brace_list![Brace::num(-5)]], owner, &resolver).unwrap();
         assert_eq!(standard, "Catalog.X.StandardAttribute.Owner");
-        let foreign = data_path_text(&[brace_list![Brace::num(-99)]], owner, &names).unwrap();
+        let foreign = decode_data_path(&[brace_list![Brace::num(-99)]], owner, &resolver).unwrap();
         assert_eq!(foreign, "-99");
     }
 

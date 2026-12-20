@@ -14,32 +14,54 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounting_register;
+pub mod accumulation_register;
 pub mod basic_db_object;
 pub mod basic_feature;
 pub mod basic_form;
+pub mod basic_register;
 pub mod basic_tabular_section;
 pub mod basic_template;
 pub mod bot;
 pub mod builtin_types;
+pub mod business_process;
+pub mod calculation_register;
 pub mod catalog;
+pub mod chart_of_accounts;
+pub mod chart_of_calculation_types;
+pub mod chart_of_characteristic_types;
 pub mod command_group;
 pub mod command_interface;
 pub mod commands;
+pub mod common_attribute;
 pub mod common_command;
 pub mod common_module;
 pub mod common_picture;
 pub mod common_template;
 pub mod configuration;
 pub mod configuration_root;
+pub mod constant;
+pub mod data_processor;
+pub mod defined_type;
 pub mod document;
+pub mod document_journal;
+pub mod document_numerator;
 pub mod edt;
+pub mod enum_object;
+pub mod event_subscription;
+pub mod exchange_plan;
 pub mod extension_properties;
+pub mod external_data_source;
+pub mod filter_criterion;
 pub mod form;
 pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
 pub mod form_xml_order;
+pub mod functional_option;
+pub mod functional_options_parameter;
 pub mod http_service;
+pub mod information_register;
 pub mod integration_service;
 pub mod interface;
 pub mod language;
@@ -50,11 +72,17 @@ pub mod palette_color;
 pub mod picture;
 pub mod pictures;
 pub mod profiles;
+pub mod report;
 pub mod role;
 pub mod role_rights;
+pub mod scheduled_job;
+pub mod sequence;
+pub mod session_parameter;
+pub mod settings_storage;
 pub mod standard_attribute_bag;
 pub mod style_item;
 pub mod subsystem;
+pub mod task;
 pub mod web_service;
 pub mod websocket_client;
 pub mod ws_reference;
@@ -177,8 +205,62 @@ pub enum ObjectKind {
     DocumentTabularSection,
     DocumentCommand,
     DocumentForm,
+    InformationRegister,
+    InformationRegisterResource,
+    InformationRegisterAttribute,
+    InformationRegisterDimension,
+    AccumulationRegister,
+    AccumulationRegisterResource,
+    AccumulationRegisterAttribute,
+    AccumulationRegisterDimension,
+    AccountingRegister,
+    AccountingRegisterDimension,
+    AccountingRegisterResource,
+    AccountingRegisterAttribute,
+    CalculationRegister,
+    CalculationRegisterResource,
+    CalculationRegisterAttribute,
+    CalculationRegisterDimension,
+    Recalculation,
+    RecalculationDimension,
+    ExternalDataSource,
+    ExternalDataSourceFunction,
+    ExternalDataSourceTable,
+    ExternalDataSourceField,
+    ExternalDataSourceCube,
+    ExternalDataSourceCubeDimension,
+    ExternalDataSourceCubeResource,
+    ExternalDataSourceCubeDimensionTable,
+    InformationRegisterForm,
+    AccumulationRegisterForm,
+    AccountingRegisterForm,
+    CalculationRegisterForm,
+    ExternalDataSourceTableForm,
+    ExternalDataSourceCubeForm,
+    ExternalDataSourceDimensionTableForm,
+    InformationRegisterCommand,
+    AccumulationRegisterCommand,
+    AccountingRegisterCommand,
+    CalculationRegisterCommand,
+    ExternalDataSourceTableCommand,
+    ExternalDataSourceCubeCommand,
+    ExternalDataSourceDimensionTableCommand,
     TabularSectionAttribute,
     Template,
+    Constant,
+    DefinedType,
+    SessionParameter,
+    CommonAttribute,
+    FunctionalOption,
+    FunctionalOptionsParameter,
+    EventSubscription,
+    ScheduledJob,
+    DocumentNumerator,
+    Sequence,
+    SequenceDimension,
+    FilterCriterion,
+    FilterCriterionCommand,
+    SettingsStorage,
     Form,
     FormTable,
     FormInputField,
@@ -189,6 +271,61 @@ pub enum ObjectKind {
     FormField,
     FormCheckBoxField,
     FormPictureField,
+    ExchangePlan,
+    ExchangePlanAttribute,
+    ExchangePlanTabularSection,
+    ExchangePlanCommand,
+    ExchangePlanForm,
+    ChartOfCharacteristicTypes,
+    ChartOfCharacteristicTypesAttribute,
+    ChartOfCharacteristicTypesTabularSection,
+    ChartOfCharacteristicTypesCommand,
+    ChartOfCharacteristicTypesForm,
+    ChartOfAccounts,
+    ChartOfAccountsAttribute,
+    ChartOfAccountsTabularSection,
+    AccountingFlag,
+    ExtDimensionAccountingFlag,
+    ChartOfAccountsCommand,
+    ChartOfAccountsForm,
+    ChartOfCalculationTypes,
+    ChartOfCalculationTypesAttribute,
+    ChartOfCalculationTypesTabularSection,
+    ChartOfCalculationTypesCommand,
+    ChartOfCalculationTypesForm,
+    BusinessProcess,
+    BusinessProcessAttribute,
+    BusinessProcessTabularSection,
+    BusinessProcessCommand,
+    BusinessProcessForm,
+    Task,
+    TaskAttribute,
+    TaskTabularSection,
+    AddressingAttribute,
+    TaskCommand,
+    TaskForm,
+    Enum,
+    EnumValue,
+    EnumCommand,
+    EnumForm,
+    DocumentJournal,
+    DocumentJournalColumn,
+    DocumentJournalCommand,
+    DocumentJournalForm,
+    Report,
+    ReportAttribute,
+    ReportTabularSection,
+    ReportTabularSectionAttribute,
+    ReportCommand,
+    ReportForm,
+    ExternalReport,
+    DataProcessor,
+    DataProcessorAttribute,
+    DataProcessorTabularSection,
+    DataProcessorTabularSectionAttribute,
+    DataProcessorCommand,
+    DataProcessorForm,
+    ExternalDataProcessor,
 }
 
 impl ObjectKind {
@@ -228,8 +365,62 @@ impl ObjectKind {
         ObjectKind::DocumentTabularSection,
         ObjectKind::DocumentCommand,
         ObjectKind::DocumentForm,
+        ObjectKind::InformationRegister,
+        ObjectKind::InformationRegisterResource,
+        ObjectKind::InformationRegisterAttribute,
+        ObjectKind::InformationRegisterDimension,
+        ObjectKind::AccumulationRegister,
+        ObjectKind::AccumulationRegisterResource,
+        ObjectKind::AccumulationRegisterAttribute,
+        ObjectKind::AccumulationRegisterDimension,
+        ObjectKind::AccountingRegister,
+        ObjectKind::AccountingRegisterDimension,
+        ObjectKind::AccountingRegisterResource,
+        ObjectKind::AccountingRegisterAttribute,
+        ObjectKind::CalculationRegister,
+        ObjectKind::CalculationRegisterResource,
+        ObjectKind::CalculationRegisterAttribute,
+        ObjectKind::CalculationRegisterDimension,
+        ObjectKind::Recalculation,
+        ObjectKind::RecalculationDimension,
+        ObjectKind::ExternalDataSource,
+        ObjectKind::ExternalDataSourceFunction,
+        ObjectKind::ExternalDataSourceTable,
+        ObjectKind::ExternalDataSourceField,
+        ObjectKind::ExternalDataSourceCube,
+        ObjectKind::ExternalDataSourceCubeDimension,
+        ObjectKind::ExternalDataSourceCubeResource,
+        ObjectKind::ExternalDataSourceCubeDimensionTable,
+        ObjectKind::InformationRegisterForm,
+        ObjectKind::AccumulationRegisterForm,
+        ObjectKind::AccountingRegisterForm,
+        ObjectKind::CalculationRegisterForm,
+        ObjectKind::ExternalDataSourceTableForm,
+        ObjectKind::ExternalDataSourceCubeForm,
+        ObjectKind::ExternalDataSourceDimensionTableForm,
+        ObjectKind::InformationRegisterCommand,
+        ObjectKind::AccumulationRegisterCommand,
+        ObjectKind::AccountingRegisterCommand,
+        ObjectKind::CalculationRegisterCommand,
+        ObjectKind::ExternalDataSourceTableCommand,
+        ObjectKind::ExternalDataSourceCubeCommand,
+        ObjectKind::ExternalDataSourceDimensionTableCommand,
         ObjectKind::TabularSectionAttribute,
         ObjectKind::Template,
+        ObjectKind::Constant,
+        ObjectKind::DefinedType,
+        ObjectKind::SessionParameter,
+        ObjectKind::CommonAttribute,
+        ObjectKind::FunctionalOption,
+        ObjectKind::FunctionalOptionsParameter,
+        ObjectKind::EventSubscription,
+        ObjectKind::ScheduledJob,
+        ObjectKind::DocumentNumerator,
+        ObjectKind::Sequence,
+        ObjectKind::SequenceDimension,
+        ObjectKind::FilterCriterion,
+        ObjectKind::FilterCriterionCommand,
+        ObjectKind::SettingsStorage,
         ObjectKind::Form,
         ObjectKind::FormTable,
         ObjectKind::FormInputField,
@@ -240,6 +431,61 @@ impl ObjectKind {
         ObjectKind::FormField,
         ObjectKind::FormCheckBoxField,
         ObjectKind::FormPictureField,
+        ObjectKind::ExchangePlan,
+        ObjectKind::ExchangePlanAttribute,
+        ObjectKind::ExchangePlanTabularSection,
+        ObjectKind::ExchangePlanCommand,
+        ObjectKind::ExchangePlanForm,
+        ObjectKind::ChartOfCharacteristicTypes,
+        ObjectKind::ChartOfCharacteristicTypesAttribute,
+        ObjectKind::ChartOfCharacteristicTypesTabularSection,
+        ObjectKind::ChartOfCharacteristicTypesCommand,
+        ObjectKind::ChartOfCharacteristicTypesForm,
+        ObjectKind::ChartOfAccounts,
+        ObjectKind::ChartOfAccountsAttribute,
+        ObjectKind::ChartOfAccountsTabularSection,
+        ObjectKind::AccountingFlag,
+        ObjectKind::ExtDimensionAccountingFlag,
+        ObjectKind::ChartOfAccountsCommand,
+        ObjectKind::ChartOfAccountsForm,
+        ObjectKind::ChartOfCalculationTypes,
+        ObjectKind::ChartOfCalculationTypesAttribute,
+        ObjectKind::ChartOfCalculationTypesTabularSection,
+        ObjectKind::ChartOfCalculationTypesCommand,
+        ObjectKind::ChartOfCalculationTypesForm,
+        ObjectKind::BusinessProcess,
+        ObjectKind::BusinessProcessAttribute,
+        ObjectKind::BusinessProcessTabularSection,
+        ObjectKind::BusinessProcessCommand,
+        ObjectKind::BusinessProcessForm,
+        ObjectKind::Task,
+        ObjectKind::TaskAttribute,
+        ObjectKind::TaskTabularSection,
+        ObjectKind::AddressingAttribute,
+        ObjectKind::TaskCommand,
+        ObjectKind::TaskForm,
+        ObjectKind::Enum,
+        ObjectKind::EnumValue,
+        ObjectKind::EnumCommand,
+        ObjectKind::EnumForm,
+        ObjectKind::DocumentJournal,
+        ObjectKind::DocumentJournalColumn,
+        ObjectKind::DocumentJournalCommand,
+        ObjectKind::DocumentJournalForm,
+        ObjectKind::Report,
+        ObjectKind::ReportAttribute,
+        ObjectKind::ReportTabularSection,
+        ObjectKind::ReportTabularSectionAttribute,
+        ObjectKind::ReportCommand,
+        ObjectKind::ReportForm,
+        ObjectKind::ExternalReport,
+        ObjectKind::DataProcessor,
+        ObjectKind::DataProcessorAttribute,
+        ObjectKind::DataProcessorTabularSection,
+        ObjectKind::DataProcessorTabularSectionAttribute,
+        ObjectKind::DataProcessorCommand,
+        ObjectKind::DataProcessorForm,
+        ObjectKind::ExternalDataProcessor,
     ];
 
     /// Canonical Designer XML element name.
@@ -271,14 +517,127 @@ impl ObjectKind {
             Self::Bot => "Bot",
             Self::WebSocketClient => "WebSocketClient",
             Self::Catalog => "Catalog",
-            Self::CatalogAttribute | Self::DocumentAttribute | Self::TabularSectionAttribute => {
-                "Attribute"
-            }
-            Self::CatalogTabularSection | Self::DocumentTabularSection => "TabularSection",
-            Self::CatalogCommand | Self::DocumentCommand => "Command",
-            Self::CatalogForm | Self::DocumentForm | Self::Form => "Form",
             Self::Document => "Document",
+            Self::ExchangePlan => "ExchangePlan",
+            Self::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+            Self::ChartOfAccounts => "ChartOfAccounts",
+            Self::ChartOfCalculationTypes => "ChartOfCalculationTypes",
+            Self::BusinessProcess => "BusinessProcess",
+            Self::Task => "Task",
+            Self::Enum => "Enum",
+            Self::EnumValue => "EnumValue",
+            Self::DocumentJournal => "DocumentJournal",
+            Self::DocumentJournalColumn => "Column",
+            Self::Report => "Report",
+            Self::ExternalReport => "ExternalReport",
+            Self::DataProcessor => "DataProcessor",
+            Self::ExternalDataProcessor => "ExternalDataProcessor",
+            Self::AccountingFlag => "AccountingFlag",
+            Self::ExtDimensionAccountingFlag => "ExtDimensionAccountingFlag",
+            Self::AddressingAttribute => "AddressingAttribute",
+            Self::CatalogAttribute
+            | Self::DocumentAttribute
+            | Self::TabularSectionAttribute
+            | Self::ExchangePlanAttribute
+            | Self::ChartOfCharacteristicTypesAttribute
+            | Self::ChartOfAccountsAttribute
+            | Self::ChartOfCalculationTypesAttribute
+            | Self::BusinessProcessAttribute
+            | Self::TaskAttribute
+            | Self::ReportAttribute
+            | Self::ReportTabularSectionAttribute
+            | Self::DataProcessorAttribute
+            | Self::DataProcessorTabularSectionAttribute => "Attribute",
+            Self::CatalogTabularSection
+            | Self::DocumentTabularSection
+            | Self::ExchangePlanTabularSection
+            | Self::ChartOfCharacteristicTypesTabularSection
+            | Self::ChartOfAccountsTabularSection
+            | Self::ChartOfCalculationTypesTabularSection
+            | Self::BusinessProcessTabularSection
+            | Self::TaskTabularSection
+            | Self::ReportTabularSection
+            | Self::DataProcessorTabularSection => "TabularSection",
+            Self::CatalogCommand
+            | Self::DocumentCommand
+            | Self::ExchangePlanCommand
+            | Self::ChartOfCharacteristicTypesCommand
+            | Self::ChartOfAccountsCommand
+            | Self::ChartOfCalculationTypesCommand
+            | Self::BusinessProcessCommand
+            | Self::TaskCommand
+            | Self::EnumCommand
+            | Self::DocumentJournalCommand
+            | Self::ReportCommand
+            | Self::FilterCriterionCommand
+            | Self::DataProcessorCommand => "Command",
+            Self::CatalogForm
+            | Self::DocumentForm
+            | Self::ExchangePlanForm
+            | Self::ChartOfCharacteristicTypesForm
+            | Self::ChartOfAccountsForm
+            | Self::ChartOfCalculationTypesForm
+            | Self::BusinessProcessForm
+            | Self::TaskForm
+            | Self::EnumForm
+            | Self::DocumentJournalForm
+            | Self::ReportForm
+            | Self::DataProcessorForm
+            | Self::Form => "Form",
+            Self::InformationRegister => "InformationRegister",
+            Self::InformationRegisterResource => "Resource",
+            Self::InformationRegisterAttribute => "Attribute",
+            Self::InformationRegisterDimension => "Dimension",
+            Self::AccumulationRegister => "AccumulationRegister",
+            Self::AccumulationRegisterResource => "Resource",
+            Self::AccumulationRegisterAttribute => "Attribute",
+            Self::AccumulationRegisterDimension => "Dimension",
+            Self::AccountingRegister => "AccountingRegister",
+            Self::AccountingRegisterDimension => "Dimension",
+            Self::AccountingRegisterResource => "Resource",
+            Self::AccountingRegisterAttribute => "Attribute",
+            Self::CalculationRegister => "CalculationRegister",
+            Self::CalculationRegisterResource => "Resource",
+            Self::CalculationRegisterAttribute => "Attribute",
+            Self::CalculationRegisterDimension => "Dimension",
+            Self::Recalculation => "Recalculation",
+            Self::RecalculationDimension => "Dimension",
+            Self::ExternalDataSource => "ExternalDataSource",
+            Self::ExternalDataSourceFunction => "Function",
+            Self::ExternalDataSourceTable => "Table",
+            Self::ExternalDataSourceField => "Field",
+            Self::ExternalDataSourceCube => "Cube",
+            Self::ExternalDataSourceCubeDimension => "Dimension",
+            Self::ExternalDataSourceCubeResource => "Resource",
+            Self::ExternalDataSourceCubeDimensionTable => "DimensionTable",
+            Self::InformationRegisterForm => "Form",
+            Self::AccumulationRegisterForm => "Form",
+            Self::AccountingRegisterForm => "Form",
+            Self::CalculationRegisterForm => "Form",
+            Self::ExternalDataSourceTableForm => "Form",
+            Self::ExternalDataSourceCubeForm => "Form",
+            Self::ExternalDataSourceDimensionTableForm => "Form",
+            Self::InformationRegisterCommand => "Command",
+            Self::AccumulationRegisterCommand => "Command",
+            Self::AccountingRegisterCommand => "Command",
+            Self::CalculationRegisterCommand => "Command",
+            Self::ExternalDataSourceTableCommand => "Command",
+            Self::ExternalDataSourceCubeCommand => "Command",
+            Self::ExternalDataSourceDimensionTableCommand => "Command",
             Self::Template => "Template",
+            Self::Constant => "Constant",
+            Self::DefinedType => "DefinedType",
+            Self::SessionParameter => "SessionParameter",
+            Self::CommonAttribute => "CommonAttribute",
+            Self::FunctionalOption => "FunctionalOption",
+            Self::FunctionalOptionsParameter => "FunctionalOptionsParameter",
+            Self::EventSubscription => "EventSubscription",
+            Self::ScheduledJob => "ScheduledJob",
+            Self::DocumentNumerator => "DocumentNumerator",
+            Self::Sequence => "Sequence",
+            Self::SequenceDimension => "Dimension",
+            Self::FilterCriterion => "FilterCriterion",
+            Self::SettingsStorage => "SettingsStorage",
             Self::FormTable => "Table",
             Self::FormInputField => "InputField",
             Self::FormButton => "Button",
@@ -321,26 +680,39 @@ impl ObjectKind {
             Self::WebSocketClient => Some("mdclass:WebSocketClient"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Document => Some("mdclass:Document"),
-            Self::CatalogAttribute
-            | Self::CatalogTabularSection
-            | Self::CatalogCommand
-            | Self::CatalogForm
-            | Self::DocumentAttribute
-            | Self::DocumentTabularSection
-            | Self::DocumentCommand
-            | Self::DocumentForm
-            | Self::TabularSectionAttribute
-            | Self::Template
-            | Self::Form
-            | Self::FormTable
-            | Self::FormInputField
-            | Self::FormButton
-            | Self::FormPage
-            | Self::FormUsualGroup
-            | Self::FormPictureDecoration
-            | Self::FormField
-            | Self::FormCheckBoxField
-            | Self::FormPictureField => None,
+            Self::Constant => Some("mdclass:Constant"),
+            Self::DefinedType => Some("mdclass:DefinedType"),
+            Self::SessionParameter => Some("mdclass:SessionParameter"),
+            Self::CommonAttribute => Some("mdclass:CommonAttribute"),
+            Self::FunctionalOption => Some("mdclass:FunctionalOption"),
+            Self::FunctionalOptionsParameter => Some("mdclass:FunctionalOptionsParameter"),
+            Self::EventSubscription => Some("mdclass:EventSubscription"),
+            Self::ScheduledJob => Some("mdclass:ScheduledJob"),
+            Self::DocumentNumerator => Some("mdclass:DocumentNumerator"),
+            Self::Sequence => Some("mdclass:Sequence"),
+            Self::FilterCriterion => Some("mdclass:FilterCriterion"),
+            Self::SettingsStorage => Some("mdclass:SettingsStorage"),
+            Self::ExchangePlan => Some("mdclass:ExchangePlan"),
+            Self::ChartOfCharacteristicTypes => Some("mdclass:ChartOfCharacteristicTypes"),
+            Self::ChartOfAccounts => Some("mdclass:ChartOfAccounts"),
+            Self::ChartOfCalculationTypes => Some("mdclass:ChartOfCalculationTypes"),
+            Self::BusinessProcess => Some("mdclass:BusinessProcess"),
+            Self::Task => Some("mdclass:Task"),
+            Self::Enum => Some("mdclass:Enum"),
+            Self::DocumentJournal => Some("mdclass:DocumentJournal"),
+            Self::Report => Some("mdclass:Report"),
+            Self::ExternalReport => Some("mdclass:ExternalReport"),
+            Self::DataProcessor => Some("mdclass:DataProcessor"),
+            Self::ExternalDataProcessor => Some("mdclass:ExternalDataProcessor"),
+            Self::InformationRegister => Some("mdclass:InformationRegister"),
+            Self::AccumulationRegister => Some("mdclass:AccumulationRegister"),
+            Self::AccountingRegister => Some("mdclass:AccountingRegister"),
+            Self::CalculationRegister => Some("mdclass:CalculationRegister"),
+            Self::ExternalDataSource => Some("mdclass:ExternalDataSource"),
+            Self::ExternalDataSourceTable => Some("mdclass:Table"),
+            Self::ExternalDataSourceCube => Some("mdclass:Cube"),
+            Self::ExternalDataSourceCubeDimensionTable => Some("mdclass:DimensionTable"),
+            _ => None,
         }
     }
 }
@@ -400,9 +772,25 @@ pub enum ValueKind {
     DesignTimeRef {
         expected_kind: Option<&'static str>,
     },
+    /// Design-time UUID stored inside a 2-member wrapper `{1, <uuid>}` (`CommonAttribute` separation refs).
+    WrappedDesignTimeRef {
+        expected_kind: Option<&'static str>,
+    },
     DesignTimeRefList {
         expected_kind: Option<&'static str>,
     },
+    /// Reference list whose empty form omits the count atom (`{0}` instead of `{0,0}`).
+    CompactDesignTimeRefList {
+        expected_kind: Option<&'static str>,
+    },
+    /// `FunctionalOption.Content`: typed list `{1, N, {0, <ref_item>}, ...}`.
+    FunctionalOptionContent,
+    /// `CommonAttribute.Content`: `{3, N, <obj_uuid>, {2, <use>, <cond_uuid>}, ...}`.
+    CommonAttributeContent,
+    /// `CommonModule.<Module>.<Method>` stored across module UUID + method string slots.
+    Handler,
+    /// `EventSubscription.Event`: bilingual wire spelling `<English>_<Russian>`.
+    EventName,
     /// Qualified XDTO type `{"namespace", "name"}` rendered as `prefix:local` in XML and `<name>`/`<nsUri>` in EDT.
     XdtoQName {
         designer_depth: usize,
@@ -413,11 +801,13 @@ pub enum ValueKind {
     KeyValueStringList,
     FieldRefList,
     StandardAttributes,
+    StandardTabularSections,
     Characteristics,
     TypedValue,
     LinkByType,
     ChoiceParameterLinks,
     ChoiceParameters,
+    EnumValueColor,
     Picture,
     Color,
     StyleValue,
@@ -591,10 +981,22 @@ pub enum SlotAccounting {
     Header,
     /// Wrapped `{0, <header>}` metadata header used by DB metadata objects and tabular sections.
     WrappedHeader,
+    /// Typed `{2, <header>, <Type>}` header used by `SessionParameter`, `FilterCriterion`, `SequenceDimension`.
+    TypedHeader(FieldId),
+    /// Shared `{27, {2, <header>, <Type>}, ...}` attribute body (`Constant`, `CommonAttribute`).
+    AttributeBody,
     /// Generated type `TypeId` UUID for the named category (`"Object"`, `"Ref"`, `"Manager"`, ...).
     GeneratedTypeId(&'static str),
     /// Generated type `ValueId` UUID for the named category.
     GeneratedValueId(&'static str),
+    /// Module UUID half of a `ValueKind::Handler` field (`EventSubscription.Handler`, `ScheduledJob.MethodName`).
+    HandlerModule(FieldId),
+    /// Method string half of a `ValueKind::Handler` field.
+    HandlerMethod(FieldId),
+    /// Exchange plan `<InternalInfo><xr:ThisNode>` UUID slot.
+    ThisNode,
+    /// Dormant reserved UUID slot that encodes as nil UUID (e.g. `Task` slots 13 & 14).
+    NilUuidDefault,
     /// Decoded by the named [`FieldSpec`].
     Field(FieldId),
     /// Secondary coordinate of a [`BraceSlot::TuplePair`] or split field (primary slot holds `Field(id)`).
@@ -603,6 +1005,8 @@ pub enum SlotAccounting {
     FieldGroup(&'static [FieldId]),
     /// Proven constant default verified fail-closed on decode.
     ConstDefault(&'static str),
+    /// Ignored on decode; emitted with a canonical default atom/list on encode (e.g. `Constant` slot 11).
+    IgnoredWithDefault(&'static str),
     /// Field observed to vary without driving `<Properties>` output (explicitly audited).
     IgnoredWithoutOutput,
     /// Slot intentionally deferred to a later migration phase (never claimed as default-verified).
@@ -691,55 +1095,7 @@ const PROFILE_COUNT: usize = 3;
 const SCHEMA_REVISION_COUNT: usize = 2;
 
 fn kind_index(kind: ObjectKind) -> usize {
-    match kind {
-        ObjectKind::Configuration => 0,
-        ObjectKind::Language => 1,
-        ObjectKind::Role => 2,
-        ObjectKind::Style => 3,
-        ObjectKind::CommonModule => 4,
-        ObjectKind::CommonPicture => 5,
-        ObjectKind::CommonTemplate => 6,
-        ObjectKind::StyleItem => 7,
-        ObjectKind::PaletteColor => 8,
-        ObjectKind::Interface => 9,
-        ObjectKind::CommonCommand => 10,
-        ObjectKind::CommandGroup => 11,
-        ObjectKind::Subsystem => 12,
-        ObjectKind::XDTOPackage => 13,
-        ObjectKind::WebService => 14,
-        ObjectKind::WebServiceOperation => 15,
-        ObjectKind::WebServiceParameter => 16,
-        ObjectKind::HTTPService => 17,
-        ObjectKind::URLTemplate => 18,
-        ObjectKind::HTTPServiceMethod => 19,
-        ObjectKind::WSReference => 20,
-        ObjectKind::IntegrationService => 21,
-        ObjectKind::IntegrationServiceChannel => 22,
-        ObjectKind::Bot => 23,
-        ObjectKind::WebSocketClient => 24,
-        ObjectKind::Catalog => 25,
-        ObjectKind::CatalogAttribute => 26,
-        ObjectKind::CatalogTabularSection => 27,
-        ObjectKind::CatalogCommand => 28,
-        ObjectKind::CatalogForm => 29,
-        ObjectKind::Document => 30,
-        ObjectKind::DocumentAttribute => 31,
-        ObjectKind::DocumentTabularSection => 32,
-        ObjectKind::DocumentCommand => 33,
-        ObjectKind::DocumentForm => 34,
-        ObjectKind::TabularSectionAttribute => 35,
-        ObjectKind::Template => 36,
-        ObjectKind::Form => 37,
-        ObjectKind::FormTable => 38,
-        ObjectKind::FormInputField => 39,
-        ObjectKind::FormButton => 40,
-        ObjectKind::FormPage => 41,
-        ObjectKind::FormUsualGroup => 42,
-        ObjectKind::FormPictureDecoration => 43,
-        ObjectKind::FormField => 44,
-        ObjectKind::FormCheckBoxField => 45,
-        ObjectKind::FormPictureField => 46,
-    }
+    kind as usize
 }
 
 fn profile_index(profile: ProfileId) -> usize {
@@ -1053,6 +1409,16 @@ impl ResolvedSchema {
                         }
                     }
                 }
+                SlotAccounting::TypedHeader(id)
+                | SlotAccounting::HandlerModule(id)
+                | SlotAccounting::HandlerMethod(id)
+                    if self.field(*id).is_none() =>
+                {
+                    return Err(format!(
+                        "{:?}@{:?}: slot {index} references undeclared FieldId {}",
+                        self.kind, self.profile, id.0
+                    ));
+                }
                 SlotAccounting::GeneratedTypeId(category)
                 | SlotAccounting::GeneratedValueId(category)
                     if !self.produced_types.iter().any(|p| p.category == *category) =>
@@ -1156,8 +1522,203 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::DocumentTabularSection => Some(md_object::MdClass::DocumentTabularSection),
         ObjectKind::DocumentCommand => Some(md_object::MdClass::DocumentCommand),
         ObjectKind::DocumentForm => Some(md_object::MdClass::DocumentForm),
+        ObjectKind::ExchangePlan => Some(md_object::MdClass::ExchangePlan),
+        ObjectKind::ExchangePlanAttribute => Some(md_object::MdClass::ExchangePlanAttribute),
+        ObjectKind::ExchangePlanTabularSection => {
+            Some(md_object::MdClass::ExchangePlanTabularSection)
+        }
+        ObjectKind::ExchangePlanCommand => Some(md_object::MdClass::ExchangePlanCommand),
+        ObjectKind::ExchangePlanForm => Some(md_object::MdClass::ExchangePlanForm),
+        ObjectKind::ChartOfCharacteristicTypes => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypes)
+        }
+        ObjectKind::ChartOfCharacteristicTypesAttribute => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesAttribute)
+        }
+        ObjectKind::ChartOfCharacteristicTypesTabularSection => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesTabularSection)
+        }
+        ObjectKind::ChartOfCharacteristicTypesCommand => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesCommand)
+        }
+        ObjectKind::ChartOfCharacteristicTypesForm => {
+            Some(md_object::MdClass::ChartOfCharacteristicTypesForm)
+        }
+        ObjectKind::ChartOfAccounts => Some(md_object::MdClass::ChartOfAccounts),
+        ObjectKind::ChartOfAccountsAttribute => Some(md_object::MdClass::ChartOfAccountsAttribute),
+        ObjectKind::ChartOfAccountsTabularSection => {
+            Some(md_object::MdClass::ChartOfAccountsTabularSection)
+        }
+        ObjectKind::AccountingFlag => Some(md_object::MdClass::AccountingFlag),
+        ObjectKind::ExtDimensionAccountingFlag => {
+            Some(md_object::MdClass::ExtDimensionAccountingFlag)
+        }
+        ObjectKind::ChartOfAccountsCommand => Some(md_object::MdClass::ChartOfAccountsCommand),
+        ObjectKind::ChartOfAccountsForm => Some(md_object::MdClass::ChartOfAccountsForm),
+        ObjectKind::ChartOfCalculationTypes => Some(md_object::MdClass::ChartOfCalculationTypes),
+        ObjectKind::ChartOfCalculationTypesAttribute => {
+            Some(md_object::MdClass::ChartOfCalculationTypesAttribute)
+        }
+        ObjectKind::ChartOfCalculationTypesTabularSection => {
+            Some(md_object::MdClass::ChartOfCalculationTypesTabularSection)
+        }
+        ObjectKind::ChartOfCalculationTypesCommand => {
+            Some(md_object::MdClass::ChartOfCalculationTypesCommand)
+        }
+        ObjectKind::ChartOfCalculationTypesForm => {
+            Some(md_object::MdClass::ChartOfCalculationTypesForm)
+        }
+        ObjectKind::BusinessProcess => Some(md_object::MdClass::BusinessProcess),
+        ObjectKind::BusinessProcessAttribute => Some(md_object::MdClass::BusinessProcessAttribute),
+        ObjectKind::BusinessProcessTabularSection => {
+            Some(md_object::MdClass::BusinessProcessTabularSection)
+        }
+        ObjectKind::BusinessProcessCommand => Some(md_object::MdClass::BusinessProcessCommand),
+        ObjectKind::BusinessProcessForm => Some(md_object::MdClass::BusinessProcessForm),
+        ObjectKind::Task => Some(md_object::MdClass::Task),
+        ObjectKind::TaskAttribute => Some(md_object::MdClass::TaskAttribute),
+        ObjectKind::TaskTabularSection => Some(md_object::MdClass::TaskTabularSection),
+        ObjectKind::AddressingAttribute => Some(md_object::MdClass::AddressingAttribute),
+        ObjectKind::TaskCommand => Some(md_object::MdClass::TaskCommand),
+        ObjectKind::TaskForm => Some(md_object::MdClass::TaskForm),
+        ObjectKind::Enum => Some(md_object::MdClass::Enum),
+        ObjectKind::EnumValue => Some(md_object::MdClass::EnumValue),
+        ObjectKind::EnumCommand => Some(md_object::MdClass::EnumCommand),
+        ObjectKind::EnumForm => Some(md_object::MdClass::EnumForm),
+        ObjectKind::DocumentJournal => Some(md_object::MdClass::DocumentJournal),
+        ObjectKind::DocumentJournalColumn => Some(md_object::MdClass::DocumentJournalColumn),
+        ObjectKind::DocumentJournalCommand => Some(md_object::MdClass::DocumentJournalCommand),
+        ObjectKind::DocumentJournalForm => Some(md_object::MdClass::DocumentJournalForm),
+        ObjectKind::Report => Some(md_object::MdClass::Report),
+        ObjectKind::ReportAttribute => Some(md_object::MdClass::ReportAttribute),
+        ObjectKind::ReportTabularSection => Some(md_object::MdClass::ReportTabularSection),
+        ObjectKind::ReportTabularSectionAttribute => {
+            Some(md_object::MdClass::ReportTabularSectionAttribute)
+        }
+        ObjectKind::ReportCommand => Some(md_object::MdClass::ReportCommand),
+        ObjectKind::ReportForm => Some(md_object::MdClass::ReportForm),
+        ObjectKind::ExternalReport => Some(md_object::MdClass::ExternalReport),
+        ObjectKind::DataProcessor => Some(md_object::MdClass::DataProcessor),
+        ObjectKind::DataProcessorAttribute => Some(md_object::MdClass::DataProcessorAttribute),
+        ObjectKind::DataProcessorTabularSection => {
+            Some(md_object::MdClass::DataProcessorTabularSection)
+        }
+        ObjectKind::DataProcessorTabularSectionAttribute => {
+            Some(md_object::MdClass::DataProcessorTabularSectionAttribute)
+        }
+        ObjectKind::DataProcessorCommand => Some(md_object::MdClass::DataProcessorCommand),
+        ObjectKind::DataProcessorForm => Some(md_object::MdClass::DataProcessorForm),
+        ObjectKind::ExternalDataProcessor => Some(md_object::MdClass::ExternalDataProcessor),
+        ObjectKind::InformationRegister => Some(md_object::MdClass::InformationRegister),
+        ObjectKind::InformationRegisterResource => {
+            Some(md_object::MdClass::InformationRegisterResource)
+        }
+        ObjectKind::InformationRegisterAttribute => {
+            Some(md_object::MdClass::InformationRegisterAttribute)
+        }
+        ObjectKind::InformationRegisterDimension => {
+            Some(md_object::MdClass::InformationRegisterDimension)
+        }
+        ObjectKind::AccumulationRegister => Some(md_object::MdClass::AccumulationRegister),
+        ObjectKind::AccumulationRegisterResource => {
+            Some(md_object::MdClass::AccumulationRegisterResource)
+        }
+        ObjectKind::AccumulationRegisterAttribute => {
+            Some(md_object::MdClass::AccumulationRegisterAttribute)
+        }
+        ObjectKind::AccumulationRegisterDimension => {
+            Some(md_object::MdClass::AccumulationRegisterDimension)
+        }
+        ObjectKind::AccountingRegister => Some(md_object::MdClass::AccountingRegister),
+        ObjectKind::AccountingRegisterDimension => {
+            Some(md_object::MdClass::AccountingRegisterDimension)
+        }
+        ObjectKind::AccountingRegisterResource => {
+            Some(md_object::MdClass::AccountingRegisterResource)
+        }
+        ObjectKind::AccountingRegisterAttribute => {
+            Some(md_object::MdClass::AccountingRegisterAttribute)
+        }
+        ObjectKind::CalculationRegister => Some(md_object::MdClass::CalculationRegister),
+        ObjectKind::CalculationRegisterResource => {
+            Some(md_object::MdClass::CalculationRegisterResource)
+        }
+        ObjectKind::CalculationRegisterAttribute => {
+            Some(md_object::MdClass::CalculationRegisterAttribute)
+        }
+        ObjectKind::CalculationRegisterDimension => {
+            Some(md_object::MdClass::CalculationRegisterDimension)
+        }
+        ObjectKind::Recalculation => Some(md_object::MdClass::Recalculation),
+        ObjectKind::RecalculationDimension => Some(md_object::MdClass::RecalculationDimension),
+        ObjectKind::ExternalDataSource => Some(md_object::MdClass::ExternalDataSource),
+        ObjectKind::ExternalDataSourceFunction => {
+            Some(md_object::MdClass::ExternalDataSourceFunction)
+        }
+        ObjectKind::ExternalDataSourceTable => Some(md_object::MdClass::ExternalDataSourceTable),
+        ObjectKind::ExternalDataSourceField => Some(md_object::MdClass::ExternalDataSourceField),
+        ObjectKind::ExternalDataSourceCube => Some(md_object::MdClass::ExternalDataSourceCube),
+        ObjectKind::ExternalDataSourceCubeDimension => {
+            Some(md_object::MdClass::ExternalDataSourceCubeDimension)
+        }
+        ObjectKind::ExternalDataSourceCubeResource => {
+            Some(md_object::MdClass::ExternalDataSourceCubeResource)
+        }
+        ObjectKind::ExternalDataSourceCubeDimensionTable => {
+            Some(md_object::MdClass::ExternalDataSourceCubeDimensionTable)
+        }
+        ObjectKind::InformationRegisterForm => Some(md_object::MdClass::InformationRegisterForm),
+        ObjectKind::AccumulationRegisterForm => Some(md_object::MdClass::AccumulationRegisterForm),
+        ObjectKind::AccountingRegisterForm => Some(md_object::MdClass::AccountingRegisterForm),
+        ObjectKind::CalculationRegisterForm => Some(md_object::MdClass::CalculationRegisterForm),
+        ObjectKind::ExternalDataSourceTableForm => {
+            Some(md_object::MdClass::ExternalDataSourceTableForm)
+        }
+        ObjectKind::ExternalDataSourceCubeForm => {
+            Some(md_object::MdClass::ExternalDataSourceCubeForm)
+        }
+        ObjectKind::ExternalDataSourceDimensionTableForm => {
+            Some(md_object::MdClass::ExternalDataSourceDimensionTableForm)
+        }
+        ObjectKind::InformationRegisterCommand => {
+            Some(md_object::MdClass::InformationRegisterCommand)
+        }
+        ObjectKind::AccumulationRegisterCommand => {
+            Some(md_object::MdClass::AccumulationRegisterCommand)
+        }
+        ObjectKind::AccountingRegisterCommand => {
+            Some(md_object::MdClass::AccountingRegisterCommand)
+        }
+        ObjectKind::CalculationRegisterCommand => {
+            Some(md_object::MdClass::CalculationRegisterCommand)
+        }
+        ObjectKind::ExternalDataSourceTableCommand => {
+            Some(md_object::MdClass::ExternalDataSourceTableCommand)
+        }
+        ObjectKind::ExternalDataSourceCubeCommand => {
+            Some(md_object::MdClass::ExternalDataSourceCubeCommand)
+        }
+        ObjectKind::ExternalDataSourceDimensionTableCommand => {
+            Some(md_object::MdClass::ExternalDataSourceDimensionTableCommand)
+        }
         ObjectKind::TabularSectionAttribute => Some(md_object::MdClass::TabularSectionAttribute),
         ObjectKind::Template => Some(md_object::MdClass::Template),
+        ObjectKind::Constant => Some(md_object::MdClass::Constant),
+        ObjectKind::DefinedType => Some(md_object::MdClass::DefinedType),
+        ObjectKind::SessionParameter => Some(md_object::MdClass::SessionParameter),
+        ObjectKind::CommonAttribute => Some(md_object::MdClass::CommonAttribute),
+        ObjectKind::FunctionalOption => Some(md_object::MdClass::FunctionalOption),
+        ObjectKind::FunctionalOptionsParameter => {
+            Some(md_object::MdClass::FunctionalOptionsParameter)
+        }
+        ObjectKind::EventSubscription => Some(md_object::MdClass::EventSubscription),
+        ObjectKind::ScheduledJob => Some(md_object::MdClass::ScheduledJob),
+        ObjectKind::DocumentNumerator => Some(md_object::MdClass::DocumentNumerator),
+        ObjectKind::Sequence => Some(md_object::MdClass::Sequence),
+        ObjectKind::SequenceDimension => Some(md_object::MdClass::SequenceDimension),
+        ObjectKind::FilterCriterion => Some(md_object::MdClass::FilterCriterion),
+        ObjectKind::FilterCriterionCommand => Some(md_object::MdClass::FilterCriterionCommand),
+        ObjectKind::SettingsStorage => Some(md_object::MdClass::SettingsStorage),
         _ => None,
     }
 }
@@ -1227,11 +1788,350 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
             common_command::DELTAS,
         ),
         ObjectKind::DocumentForm => (&basic_form::DOCUMENT_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::ExchangePlan => (&exchange_plan::BASE, exchange_plan::DELTAS),
+        ObjectKind::ExchangePlanAttribute => (
+            &basic_feature::EXCHANGE_PLAN_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ExchangePlanTabularSection => (
+            &basic_tabular_section::EXCHANGE_PLAN_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ExchangePlanCommand => (
+            &common_command::EXCHANGE_PLAN_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExchangePlanForm => (&basic_form::EXCHANGE_PLAN_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::ChartOfCharacteristicTypes => (
+            &chart_of_characteristic_types::BASE,
+            chart_of_characteristic_types::DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesAttribute => (
+            &basic_feature::CHART_OF_CHARACTERISTIC_TYPES_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesTabularSection => (
+            &basic_tabular_section::CHART_OF_CHARACTERISTIC_TYPES_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesCommand => (
+            &common_command::CHART_OF_CHARACTERISTIC_TYPES_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ChartOfCharacteristicTypesForm => (
+            &basic_form::CHART_OF_CHARACTERISTIC_TYPES_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ChartOfAccounts => (&chart_of_accounts::BASE, chart_of_accounts::DELTAS),
+        ObjectKind::ChartOfAccountsAttribute => (
+            &basic_feature::CHART_OF_ACCOUNTS_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfAccountsTabularSection => (
+            &basic_tabular_section::CHART_OF_ACCOUNTS_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::AccountingFlag => (
+            &basic_feature::ACCOUNTING_FLAG_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ExtDimensionAccountingFlag => (
+            &basic_feature::EXT_DIMENSION_ACCOUNTING_FLAG_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfAccountsCommand => (
+            &common_command::CHART_OF_ACCOUNTS_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ChartOfAccountsForm => {
+            (&basic_form::CHART_OF_ACCOUNTS_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::ChartOfCalculationTypes => (
+            &chart_of_calculation_types::BASE,
+            chart_of_calculation_types::DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesAttribute => (
+            &basic_feature::CHART_OF_CALCULATION_TYPES_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesTabularSection => (
+            &basic_tabular_section::CHART_OF_CALCULATION_TYPES_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesCommand => (
+            &common_command::CHART_OF_CALCULATION_TYPES_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ChartOfCalculationTypesForm => (
+            &basic_form::CHART_OF_CALCULATION_TYPES_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::BusinessProcess => (&business_process::BASE, business_process::DELTAS),
+        ObjectKind::BusinessProcessAttribute => (
+            &basic_feature::BUSINESS_PROCESS_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::BusinessProcessTabularSection => (
+            &basic_tabular_section::BUSINESS_PROCESS_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::BusinessProcessCommand => (
+            &common_command::BUSINESS_PROCESS_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::BusinessProcessForm => {
+            (&basic_form::BUSINESS_PROCESS_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::Task => (&task::BASE, task::DELTAS),
+        ObjectKind::TaskAttribute => (
+            &basic_feature::TASK_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::TaskTabularSection => (
+            &basic_tabular_section::TASK_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::AddressingAttribute => (
+            &basic_feature::ADDRESSING_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::TaskCommand => (&common_command::TASK_COMMAND_BASE, common_command::DELTAS),
+        ObjectKind::TaskForm => (&basic_form::TASK_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::Enum => (&enum_object::BASE, enum_object::DELTAS),
+        ObjectKind::EnumValue => (
+            &enum_object::ENUM_VALUE_BASE,
+            enum_object::ENUM_VALUE_DELTAS,
+        ),
+        ObjectKind::EnumCommand => (&common_command::ENUM_COMMAND_BASE, common_command::DELTAS),
+        ObjectKind::EnumForm => (&basic_form::ENUM_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::DocumentJournal => (&document_journal::BASE, document_journal::DELTAS),
+        ObjectKind::DocumentJournalColumn => {
+            (&document_journal::COLUMN_BASE, document_journal::DELTAS)
+        }
+        ObjectKind::DocumentJournalCommand => (
+            &common_command::DOCUMENT_JOURNAL_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::DocumentJournalForm => {
+            (&basic_form::DOCUMENT_JOURNAL_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::Report => (&report::BASE, report::DELTAS),
+        ObjectKind::ReportAttribute => (
+            &basic_feature::REPORT_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ReportTabularSection => (
+            &basic_tabular_section::REPORT_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::ReportTabularSectionAttribute => (
+            &basic_feature::REPORT_TABULAR_SECTION_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::ReportCommand => (&common_command::REPORT_COMMAND_BASE, common_command::DELTAS),
+        ObjectKind::ReportForm => (&basic_form::REPORT_FORM_BASE, basic_form::DELTAS),
+        ObjectKind::ExternalReport => (&report::EXTERNAL_BASE, report::EXTERNAL_DELTAS),
+        ObjectKind::DataProcessor => (&data_processor::BASE, data_processor::DELTAS),
+        ObjectKind::DataProcessorAttribute => (
+            &basic_feature::DATA_PROCESSOR_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::DataProcessorTabularSection => (
+            &basic_tabular_section::DATA_PROCESSOR_TABULAR_SECTION_BASE,
+            basic_tabular_section::EMPTY_DELTAS,
+        ),
+        ObjectKind::DataProcessorTabularSectionAttribute => (
+            &basic_feature::DATA_PROCESSOR_TABULAR_SECTION_ATTRIBUTE_BASE,
+            basic_feature::EMPTY_DELTAS,
+        ),
+        ObjectKind::DataProcessorCommand => (
+            &common_command::DATA_PROCESSOR_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::DataProcessorForm => {
+            (&basic_form::DATA_PROCESSOR_FORM_BASE, basic_form::DELTAS)
+        }
+        ObjectKind::ExternalDataProcessor => {
+            (&data_processor::EXTERNAL_BASE, data_processor::DELTAS)
+        }
+        ObjectKind::InformationRegister => {
+            (&information_register::BASE, information_register::DELTAS)
+        }
+        ObjectKind::InformationRegisterResource => (
+            &information_register::RESOURCE_BASE,
+            information_register::DELTAS,
+        ),
+        ObjectKind::InformationRegisterAttribute => (
+            &information_register::ATTRIBUTE_BASE,
+            information_register::DELTAS,
+        ),
+        ObjectKind::InformationRegisterDimension => (
+            &information_register::DIMENSION_BASE,
+            information_register::DELTAS,
+        ),
+        ObjectKind::AccumulationRegister => {
+            (&accumulation_register::BASE, accumulation_register::DELTAS)
+        }
+        ObjectKind::AccumulationRegisterResource => (
+            &accumulation_register::RESOURCE_BASE,
+            accumulation_register::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterAttribute => (
+            &accumulation_register::ATTRIBUTE_BASE,
+            accumulation_register::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterDimension => (
+            &accumulation_register::DIMENSION_BASE,
+            accumulation_register::DELTAS,
+        ),
+        ObjectKind::AccountingRegister => (&accounting_register::BASE, accounting_register::DELTAS),
+        ObjectKind::AccountingRegisterDimension => (
+            &accounting_register::DIMENSION_BASE,
+            accounting_register::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterResource => (
+            &accounting_register::RESOURCE_BASE,
+            accounting_register::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterAttribute => (
+            &accounting_register::ATTRIBUTE_BASE,
+            accounting_register::DELTAS,
+        ),
+        ObjectKind::CalculationRegister => {
+            (&calculation_register::BASE, calculation_register::DELTAS)
+        }
+        ObjectKind::CalculationRegisterResource => (
+            &calculation_register::RESOURCE_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterAttribute => (
+            &calculation_register::ATTRIBUTE_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterDimension => (
+            &calculation_register::DIMENSION_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::Recalculation => (
+            &calculation_register::RECALCULATION_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::RecalculationDimension => (
+            &calculation_register::RECALCULATION_DIMENSION_BASE,
+            calculation_register::DELTAS,
+        ),
+        ObjectKind::ExternalDataSource => {
+            (&external_data_source::BASE, external_data_source::DELTAS)
+        }
+        ObjectKind::ExternalDataSourceFunction => (
+            &external_data_source::FUNCTION_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceTable => (
+            &external_data_source::TABLE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceField => (
+            &external_data_source::FIELD_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCube => (
+            &external_data_source::CUBE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeDimension => (
+            &external_data_source::CUBE_DIMENSION_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeResource => (
+            &external_data_source::CUBE_RESOURCE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeDimensionTable => (
+            &external_data_source::DIMENSION_TABLE_BASE,
+            external_data_source::DELTAS,
+        ),
+        ObjectKind::InformationRegisterForm => (
+            &basic_form::INFORMATION_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterForm => (
+            &basic_form::ACCUMULATION_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterForm => (
+            &basic_form::ACCOUNTING_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterForm => (
+            &basic_form::CALCULATION_REGISTER_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceTableForm => (
+            &basic_form::EXTERNAL_DATA_SOURCE_TABLE_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeForm => (
+            &basic_form::EXTERNAL_DATA_SOURCE_CUBE_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceDimensionTableForm => (
+            &basic_form::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM_BASE,
+            basic_form::DELTAS,
+        ),
+        ObjectKind::InformationRegisterCommand => (
+            &common_command::INFORMATION_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::AccumulationRegisterCommand => (
+            &common_command::ACCUMULATION_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::AccountingRegisterCommand => (
+            &common_command::ACCOUNTING_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::CalculationRegisterCommand => (
+            &common_command::CALCULATION_REGISTER_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceTableCommand => (
+            &common_command::EXTERNAL_DATA_SOURCE_TABLE_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceCubeCommand => (
+            &common_command::EXTERNAL_DATA_SOURCE_CUBE_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::ExternalDataSourceDimensionTableCommand => (
+            &common_command::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
         ObjectKind::TabularSectionAttribute => (
             &basic_feature::TABULAR_SECTION_ATTRIBUTE_BASE,
             basic_feature::EMPTY_DELTAS,
         ),
         ObjectKind::Template => (&basic_template::BASE, basic_template::DELTAS),
+        ObjectKind::Constant => (&constant::BASE, constant::DELTAS),
+        ObjectKind::DefinedType => (&defined_type::BASE, defined_type::DELTAS),
+        ObjectKind::SessionParameter => (&session_parameter::BASE, session_parameter::DELTAS),
+        ObjectKind::CommonAttribute => (&common_attribute::BASE, common_attribute::DELTAS),
+        ObjectKind::FunctionalOption => (&functional_option::BASE, functional_option::DELTAS),
+        ObjectKind::FunctionalOptionsParameter => (
+            &functional_options_parameter::BASE,
+            functional_options_parameter::DELTAS,
+        ),
+        ObjectKind::EventSubscription => (&event_subscription::BASE, event_subscription::DELTAS),
+        ObjectKind::ScheduledJob => (&scheduled_job::BASE, scheduled_job::DELTAS),
+        ObjectKind::DocumentNumerator => (&document_numerator::BASE, document_numerator::DELTAS),
+        ObjectKind::Sequence => (&sequence::BASE, sequence::DELTAS),
+        ObjectKind::SequenceDimension => (&sequence::DIMENSION_BASE, sequence::DIMENSION_DELTAS),
+        ObjectKind::FilterCriterion => (&filter_criterion::BASE, filter_criterion::DELTAS),
+        ObjectKind::FilterCriterionCommand => (
+            &common_command::FILTER_CRITERION_COMMAND_BASE,
+            common_command::DELTAS,
+        ),
+        ObjectKind::SettingsStorage => (&settings_storage::BASE, settings_storage::DELTAS),
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
         ObjectKind::FormTable => (&form::TABLE_BASE, form::TABLE_DELTAS),
         ObjectKind::FormInputField => (&form::INPUT_FIELD_BASE, form::INPUT_FIELD_DELTAS),

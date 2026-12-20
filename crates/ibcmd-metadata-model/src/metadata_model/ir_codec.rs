@@ -8,6 +8,7 @@ use std::borrow::Cow;
 
 use anyhow::{Result, anyhow};
 use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_ir::db_object_codec::{self, db_wire_spec};
 use ibcmd_ir::ir::{DbWriteCompat, IrObject, RefResolver};
 
 use super::brace::Brace;
@@ -36,8 +37,19 @@ pub(crate) enum IrCodec {
     IntegrationService,
     Bot,
     WebSocketClient,
-    Catalog,
-    Document,
+    Constant,
+    DefinedType,
+    SessionParameter,
+    CommonAttribute,
+    FunctionalOption,
+    FunctionalOptionsParameter,
+    EventSubscription,
+    ScheduledJob,
+    DocumentNumerator,
+    Sequence,
+    FilterCriterion,
+    SettingsStorage,
+    Db(ObjectKind),
 }
 
 impl IrCodec {
@@ -61,8 +73,19 @@ impl IrCodec {
             Self::IntegrationService => ObjectKind::IntegrationService,
             Self::Bot => ObjectKind::Bot,
             Self::WebSocketClient => ObjectKind::WebSocketClient,
-            Self::Catalog => ObjectKind::Catalog,
-            Self::Document => ObjectKind::Document,
+            Self::Constant => ObjectKind::Constant,
+            Self::DefinedType => ObjectKind::DefinedType,
+            Self::SessionParameter => ObjectKind::SessionParameter,
+            Self::CommonAttribute => ObjectKind::CommonAttribute,
+            Self::FunctionalOption => ObjectKind::FunctionalOption,
+            Self::FunctionalOptionsParameter => ObjectKind::FunctionalOptionsParameter,
+            Self::EventSubscription => ObjectKind::EventSubscription,
+            Self::ScheduledJob => ObjectKind::ScheduledJob,
+            Self::DocumentNumerator => ObjectKind::DocumentNumerator,
+            Self::Sequence => ObjectKind::Sequence,
+            Self::FilterCriterion => ObjectKind::FilterCriterion,
+            Self::SettingsStorage => ObjectKind::SettingsStorage,
+            Self::Db(kind) => kind,
         }
     }
 }
@@ -88,9 +111,29 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         ibcmd_format_schema::integration_service::KIND => Some(IrCodec::IntegrationService),
         ibcmd_format_schema::bot::KIND => Some(IrCodec::Bot),
         ibcmd_format_schema::websocket_client::KIND => Some(IrCodec::WebSocketClient),
-        ibcmd_schema::metadata_kind::CATALOG_KIND => Some(IrCodec::Catalog),
-        ibcmd_schema::metadata_kind::DOCUMENT_KIND => Some(IrCodec::Document),
-        _ => None,
+        ibcmd_schema::metadata_kind::CONSTANT_KIND => Some(IrCodec::Constant),
+        ibcmd_schema::metadata_kind::DEFINED_TYPE_KIND => Some(IrCodec::DefinedType),
+        ibcmd_format_schema::session_parameter::KIND => Some(IrCodec::SessionParameter),
+        ibcmd_format_schema::common_attribute::KIND => Some(IrCodec::CommonAttribute),
+        ibcmd_format_schema::functional_option::KIND => Some(IrCodec::FunctionalOption),
+        ibcmd_format_schema::functional_options_parameter::KIND => {
+            Some(IrCodec::FunctionalOptionsParameter)
+        }
+        ibcmd_format_schema::event_subscription::KIND => Some(IrCodec::EventSubscription),
+        ibcmd_schema::metadata_kind::SCHEDULED_JOB_KIND => Some(IrCodec::ScheduledJob),
+        ibcmd_format_schema::document_numerator::KIND => Some(IrCodec::DocumentNumerator),
+        ibcmd_format_schema::sequence::KIND => Some(IrCodec::Sequence),
+        ibcmd_schema::metadata_kind::FILTER_CRITERION_KIND => Some(IrCodec::FilterCriterion),
+        ibcmd_format_schema::settings_storage::KIND => Some(IrCodec::SettingsStorage),
+        // External sources need graph validation and the retained (or freshly
+        // allocated) member/parent IDs before their adapters can call the IR.
+        ibcmd_schema::external_data_source::KIND => None,
+        kind if ibcmd_schema::external_data_source_children::is_child_kind(kind) => None,
+        _ => ObjectKind::ALL
+            .iter()
+            .copied()
+            .find(|k| k.xml_name() == kind && db_wire_spec(*k).is_some())
+            .map(IrCodec::Db),
     }
 }
 
@@ -128,6 +171,13 @@ pub(crate) fn decode_element(
 }
 
 fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool) -> DbWriteCompat {
+    if ibcmd_ir::register_codec::register_spec(kind).is_some() {
+        return if super::registers::parts::Generation::of(context).is_modern() {
+            DbWriteCompat::Modern8_3_27
+        } else {
+            DbWriteCompat::Legacy8_3_24
+        };
+    }
     let mut compat = compatibility(context).for_descriptor(kind);
     if writer_layout {
         let [major, minor, patch] = context.platform().release();
@@ -138,6 +188,31 @@ fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool)
     } else {
         DbWriteCompat::Legacy8_3_24
     }
+}
+
+fn descriptor_profiles(
+    codec: IrCodec,
+    context: &DescriptorContext,
+    writer_layout: bool,
+) -> Result<(ProfileId, ProfileId)> {
+    let profile = profile_for_codec(codec, context)?;
+    let kind = codec.object_kind();
+    // Report and Enum use the configuration compatibility mode for their
+    // writer, even when the XML dialect exposes a newer optional field.
+    Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
+        (
+            profile.max(ProfileId::V8_5_1),
+            if writer_layout && kind == ObjectKind::Report {
+                profile
+            } else if compatibility(context).since_8_5_1() {
+                profile.max(ProfileId::V8_5_1)
+            } else {
+                ProfileId::V8_3_27
+            },
+        )
+    } else {
+        (profile, profile)
+    })
 }
 
 pub(crate) fn compile_row_from_xml(
@@ -153,20 +228,24 @@ pub(crate) fn compile_row_from_xml(
     if codec == IrCodec::Interface {
         super::interface::validate_source(xml, &context.version)?;
     }
-    let profile = profile_for_codec(codec, context)?;
-    let resolver = ContextResolver(context);
+    let (read_profile, profile) = descriptor_profiles(codec, context, writer_layout)?;
     let kind = codec.object_kind();
+    let resolver = ContextResolver(context);
     let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
-        xml, kind, profile, true, &resolver,
+        xml,
+        kind,
+        read_profile,
+        true,
+        &resolver,
     )?;
     let mut row = match codec {
-        IrCodec::Catalog | IrCodec::Document => {
+        IrCodec::Db(_) => {
             let compat = db_write_compat(kind.xml_name(), context, writer_layout);
             encode_db_row(codec, &object, profile, compat, &resolver)?
         }
         _ => encode_row_ir(codec, &object, profile, &resolver)?,
     };
-    if matches!(codec, IrCodec::Catalog | IrCodec::Document) {
+    if matches!(codec, IrCodec::Db(_)) {
         restore_crlf(&mut row);
     } else {
         super::common::crlf_strings(&mut row);
@@ -182,17 +261,22 @@ pub(crate) fn compile_row_from_object(
     if codec == IrCodec::Interface {
         super::interface::validate_object_xml(object)?;
     }
-    let profile = profile_for_codec(codec, context)?;
+    let (read_profile, profile) = descriptor_profiles(codec, context, false)?;
     let resolver = ContextResolver(context);
-    let ir = decode_element(codec, object.element, context)?;
+    let ir = decode_metadata_element_with_profile(
+        object.element,
+        codec.object_kind(),
+        read_profile,
+        context,
+    )?;
     let mut row = match codec {
-        IrCodec::Catalog | IrCodec::Document => {
+        IrCodec::Db(_) => {
             let compat = db_write_compat(object.kind, context, false);
             encode_db_row(codec, &ir, profile, compat, &resolver)?
         }
         _ => encode_row_ir(codec, &ir, profile, &resolver)?,
     };
-    if matches!(codec, IrCodec::Catalog | IrCodec::Document) {
+    if matches!(codec, IrCodec::Db(_)) {
         restore_crlf(&mut row);
     } else {
         super::common::crlf_strings(&mut row);
@@ -207,15 +291,8 @@ fn encode_db_row(
     compat: DbWriteCompat,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    match codec {
-        IrCodec::Catalog => {
-            ibcmd_ir::brace_codec::encode_catalog_row(object, profile, compat, resolver)
-        }
-        IrCodec::Document => {
-            ibcmd_ir::brace_codec::encode_document_row(object, profile, compat, resolver)
-        }
-        _ => unreachable!(),
-    }
+    let spec = db_wire_spec(codec.object_kind()).expect("registered DB descriptor");
+    db_object_codec::encode_db_object_row(object, spec, profile, compat, resolver)
 }
 
 /// Projects measured 8.5.4 rev-4 md headers (`{4, ..., 0, 3}`) inside a row
@@ -278,8 +355,44 @@ pub(crate) fn decode_row_ir(
         IrCodec::IntegrationService => bc::decode_integration_service_row(row, profile, resolver),
         IrCodec::Bot => bc::decode_bot_row(row, profile, resolver),
         IrCodec::WebSocketClient => bc::decode_websocket_client_row(row, profile, resolver),
-        IrCodec::Catalog => bc::decode_catalog_row(row, profile, resolver),
-        IrCodec::Document => bc::decode_document_row(row, profile, resolver),
+        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row(row, profile, resolver),
+        IrCodec::DefinedType => {
+            ibcmd_ir::brace_codec::decode_defined_type_row(row, profile, resolver)
+        }
+        IrCodec::SessionParameter => {
+            ibcmd_ir::brace_codec::decode_session_parameter_row(row, profile, resolver)
+        }
+        IrCodec::CommonAttribute => {
+            ibcmd_ir::brace_codec::decode_common_attribute_row(row, profile, resolver)
+        }
+        IrCodec::FunctionalOption => {
+            ibcmd_ir::brace_codec::decode_functional_option_row(row, profile, resolver)
+        }
+        IrCodec::FunctionalOptionsParameter => {
+            ibcmd_ir::brace_codec::decode_functional_options_parameter_row(row, profile, resolver)
+        }
+        IrCodec::EventSubscription => {
+            ibcmd_ir::brace_codec::decode_event_subscription_row(row, profile, resolver)
+        }
+        IrCodec::ScheduledJob => {
+            ibcmd_ir::brace_codec::decode_scheduled_job_row(row, profile, resolver)
+        }
+        IrCodec::DocumentNumerator => {
+            ibcmd_ir::brace_codec::decode_document_numerator_row(row, profile, resolver)
+        }
+        IrCodec::Sequence => ibcmd_ir::brace_codec::decode_sequence_row(row, profile, resolver),
+        IrCodec::FilterCriterion => {
+            ibcmd_ir::brace_codec::decode_filter_criterion_row(row, profile, resolver)
+        }
+        IrCodec::SettingsStorage => {
+            ibcmd_ir::brace_codec::decode_settings_storage_row(row, profile, resolver)
+        }
+        IrCodec::Db(kind) => db_object_codec::decode_db_object_row(
+            row,
+            db_wire_spec(kind).expect("registered DB descriptor"),
+            profile,
+            resolver,
+        ),
     }
 }
 
@@ -306,16 +419,29 @@ pub(crate) fn encode_row_ir(
         IrCodec::WebService => bc::encode_web_service_row(object, profile, resolver),
         IrCodec::HTTPService => bc::encode_http_service_row(object, profile, resolver),
         IrCodec::WSReference => bc::encode_ws_reference_row(object, profile, resolver),
+        IrCodec::Constant => ibcmd_ir::brace_codec::encode_constant_row(object, profile, resolver),
+        IrCodec::DefinedType => {
+            ibcmd_ir::brace_codec::encode_defined_type_row(object, profile, resolver)
+        }
+        IrCodec::SessionParameter => {
+            ibcmd_ir::brace_codec::encode_session_parameter_row(object, profile, resolver)
+        }
+        IrCodec::CommonAttribute => {
+            ibcmd_ir::brace_codec::encode_common_attribute_row(object, profile, resolver)
+        }
+        IrCodec::FunctionalOption => {
+            ibcmd_ir::brace_codec::encode_functional_option_row(object, profile, resolver)
+        }
+        IrCodec::FunctionalOptionsParameter => {
+            ibcmd_ir::brace_codec::encode_functional_options_parameter_row(
+                object, profile, resolver,
+            )
+        }
         IrCodec::IntegrationService => {
             bc::encode_integration_service_row(object, profile, resolver)
         }
-        IrCodec::Catalog => ibcmd_ir::brace_codec::encode_catalog_row(
-            object,
-            profile,
-            DbWriteCompat::Modern8_3_27,
-            resolver,
-        ),
-        IrCodec::Document => ibcmd_ir::brace_codec::encode_document_row(
+        IrCodec::Db(_) => encode_db_row(
+            codec,
             object,
             profile,
             DbWriteCompat::Modern8_3_27,
@@ -323,6 +449,22 @@ pub(crate) fn encode_row_ir(
         ),
         IrCodec::Bot => bc::encode_bot_row(object, profile, resolver),
         IrCodec::WebSocketClient => bc::encode_websocket_client_row(object, profile, resolver),
+        IrCodec::EventSubscription => {
+            ibcmd_ir::brace_codec::encode_event_subscription_row(object, profile, resolver)
+        }
+        IrCodec::ScheduledJob => {
+            ibcmd_ir::brace_codec::encode_scheduled_job_row(object, profile, resolver)
+        }
+        IrCodec::DocumentNumerator => {
+            ibcmd_ir::brace_codec::encode_document_numerator_row(object, profile, resolver)
+        }
+        IrCodec::Sequence => ibcmd_ir::brace_codec::encode_sequence_row(object, profile, resolver),
+        IrCodec::FilterCriterion => {
+            ibcmd_ir::brace_codec::encode_filter_criterion_row(object, profile, resolver)
+        }
+        IrCodec::SettingsStorage => {
+            ibcmd_ir::brace_codec::encode_settings_storage_row(object, profile, resolver)
+        }
     }
 }
 
@@ -375,7 +517,7 @@ impl RefResolver for NamesPassStyleResolver {
     }
 }
 
-struct RawUnresolvedResolver;
+pub(crate) struct RawUnresolvedResolver;
 
 impl RefResolver for RawUnresolvedResolver {
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
@@ -400,11 +542,28 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
                 ProfileId::V8_3_27,
             )?
         }
-        IrCodec::Catalog => ibcmd_ir::brace_codec::decode_catalog_names(row)?,
-        IrCodec::Document => ibcmd_ir::brace_codec::decode_document_names(row)?,
+        IrCodec::Db(kind) => db_object_codec::decode_db_object_names(
+            row,
+            db_wire_spec(kind).expect("registered DB descriptor"),
+        )?,
         IrCodec::StyleItem | IrCodec::PaletteColor => {
             decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver)?
         }
+        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
+            normalize_854_headers(row).as_ref(),
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver,
+        )?,
+        IrCodec::FilterCriterion => ibcmd_ir::brace_codec::decode_filter_criterion_names(
+            normalize_854_headers(row).as_ref(),
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver,
+        )?,
+        IrCodec::SettingsStorage => ibcmd_ir::brace_codec::decode_settings_storage_names(
+            normalize_854_headers(row).as_ref(),
+            ProfileId::V8_3_27,
+            &RawUnresolvedResolver,
+        )?,
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()
@@ -417,23 +576,94 @@ mod tests {
     use ibcmd_ir::{IrValue, MapResolver};
 
     #[test]
+    fn parsed_objects_and_source_bytes_use_the_same_compatibility() -> Result<()> {
+        use crate::metadata_model::{
+            ObjectXml, compile_descriptor, compile_object, root::ConfigurationShape,
+            xml::MetadataXml,
+        };
+        use std::{path::Path, sync::Arc};
+
+        let root = Path::new("virtual-descriptor-profiles");
+        for (kind, version, mode, expected) in [
+            (ObjectKind::Report, "2.21", "Version8_3_27", 19),
+            (ObjectKind::Enum, "2.20", "Version8_5_1", 20),
+        ] {
+            let config = format!(
+                r#"<MetaDataObject version="{version}"><Configuration uuid="11111111-0000-4000-8000-000000000001"><Properties><Name>Config</Name><CompatibilityMode>{mode}</CompatibilityMode></Properties></Configuration></MetaDataObject>"#
+            );
+            let context = DescriptorContext::with_closed_files(
+                root,
+                version,
+                &[(
+                    root.join("Configuration.xml"),
+                    Arc::new(config.into_bytes()),
+                )],
+                ConfigurationShape::V68,
+            )?;
+            let profile = ProfileId::V8_5_1;
+            let uuid = "22222222-0000-4000-8000-000000000002";
+            let mdo = format!(r#"<Object uuid="{uuid}"><name>Sample</name></Object>"#);
+            let mut object = ibcmd_ir::edt_codec::decode_edt_mdo(mdo.as_bytes(), kind, profile)?;
+            for (i, ty) in ResolvedSchema::resolve_cached(kind, profile)
+                .produced_types
+                .iter()
+                .enumerate()
+            {
+                let id = |n: usize| format!("33333333-0000-4000-8000-{n:012}");
+                object.set_generated_type(ty.category, id(2 * i), id(2 * i + 1));
+            }
+            if kind == ObjectKind::Enum {
+                let mut value = IrObject::new(
+                    ObjectKind::EnumValue,
+                    "44444444-0000-4000-8000-000000000004",
+                );
+                value.set(
+                    ibcmd_format_schema::md_object::F_NAME,
+                    IrValue::Str("Pending".into()),
+                );
+                value.set(
+                    ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR,
+                    IrValue::Str("pal:Red".into()),
+                );
+                object.children.push(value);
+            }
+            let xml = ibcmd_ir::xml_codec::encode_metadata_xml(&object, profile)?
+                .replace("version=\"2.21\"", &format!("version=\"{version}\""));
+            let path = root.join(format!("{}s/Sample.xml", kind.xml_name()));
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let parsed = ObjectXml {
+                element: doc.object()?,
+                kind: kind.xml_name(),
+                uuid: uuid.into(),
+                name: "Sample".into(),
+                path: &path,
+            };
+            let bytes = compile_descriptor(parsed.kind, &path, xml.as_bytes(), &context)?;
+            let row = compile_object(&parsed, &context)?;
+            assert_eq!(row.at(&[1, 0]), Some(&Brace::num(expected)));
+            assert_eq!(crate::metadata_model::brace::serialize_row(&row), bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn db_references_use_the_export_indexes_raw_uuid_policy() {
         let profile = ProfileId::V8_3_27;
         let uuid = "11111111-0000-4000-8000-000000000001";
         let missing = "22222222-0000-4000-8000-000000000002";
         for (codec, field, value) in [
             (
-                IrCodec::Catalog,
+                IrCodec::Db(ibcmd_format_schema::ObjectKind::Catalog),
                 catalog::F_OWNERS,
                 IrValue::RefList(vec![missing.into()]),
             ),
             (
-                IrCodec::Document,
+                IrCodec::Db(ibcmd_format_schema::ObjectKind::Document),
                 document::F_REGISTER_RECORDS,
                 IrValue::RefList(vec![missing.into()]),
             ),
             (
-                IrCodec::Catalog,
+                IrCodec::Db(ibcmd_format_schema::ObjectKind::Catalog),
                 basic_db_object::F_DEFAULT_OBJECT_FORM,
                 IrValue::Ref(missing.into()),
             ),

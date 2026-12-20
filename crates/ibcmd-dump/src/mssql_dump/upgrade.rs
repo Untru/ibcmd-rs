@@ -19,8 +19,7 @@
 //! it as before (fail closed).
 
 use ibcmd_schema::metadata_record_upgrades::{
-    ATTRIBUTE_WRAPPER_UPGRADES, LegacyMetadataRecordLayout, enum_owner_upgrade,
-    history_owner_upgrade, information_register_owner_upgrade,
+    ATTRIBUTE_WRAPPER_UPGRADES, LegacyMetadataRecordLayout,
 };
 use std::ops::Range;
 
@@ -44,108 +43,9 @@ pub(super) fn upgrade_metadata_text_rows(rows: &mut [MetadataTextRow]) {
 /// rule applies (current versions, unknown versions, other kinds).
 pub(super) fn upgrade_metadata_record(kind: &str, text: &str) -> Option<String> {
     match kind {
-        "ExchangePlan" => upgrade_exchange_plan(text),
         "Subsystem" => retag_owner(text, "20", 8, "21"),
-        LegacyMetadataRecordLayout::DATA_PROCESSOR_KIND => retag_owner(
-            text,
-            LegacyMetadataRecordLayout::DATA_PROCESSOR_V16_REVISION,
-            LegacyMetadataRecordLayout::DATA_PROCESSOR_V16_MEMBERS,
-            LegacyMetadataRecordLayout::DATA_PROCESSOR_TARGET_REVISION,
-        ),
-        LegacyMetadataRecordLayout::ENUM_KIND => upgrade_enum(text),
         _ => None,
     }
-}
-
-/// An enum owner `{19,…}` (20 members) or `{18,…}` (19) -> `{20,…}` (21).
-///
-/// Evidence: one 8.3.27 corpus stores enums in all three versions; member by
-/// member the older ones are the current one cut short -- version 19 lacks
-/// the trailing choice-history-on-input code (dumped `Auto`, `0`), version 18
-/// also the characteristics list before it (dumped empty, `{0,{0}}`). Their
-/// `{0}` standard-attribute slot dumps no `<StandardAttributes>`, as in a
-/// current enum.
-fn upgrade_enum(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if !LegacyMetadataRecordLayout::ordinary_root(member(text, root.first()?)) {
-        return None;
-    }
-    let (owner, owner_close) = members(text, list_open(text, root.get(1)?)?)?;
-    let upgrade = enum_owner_upgrade(member(text, owner.first()?), owner.len())?;
-    let target = upgrade.target_revision;
-    let appended = upgrade.appended_members;
-    let tag = trimmed(text, &owner[0]);
-    Some(format!(
-        "{}{target}{}{appended}{}",
-        &text[..tag.start],
-        &text[tag.end..owner_close],
-        &text[owner_close..]
-    ))
-}
-
-/// An information register owner of version 27, 29 or 30 -> 33.
-///
-/// Older owners stop before the slots later versions append: version 30
-/// lacks the last two data-history flags, version 29 also the data-history
-/// slot, version 27 also both totals-slice flags; two 8.3.27 corpora dump
-/// them as `false`, `false`, `DontUse`, `false`, `false` (`0` each). Kinds and
-/// generated-type schemas are told by the version, so the register is only
-/// read as one -- and its record-set types indexed -- once upgraded.
-fn upgrade_information_register_owner(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if !LegacyMetadataRecordLayout::information_register_root(
-        member(text, root.first()?),
-        root.len(),
-        member(text, root.get(2)?),
-    ) {
-        return None;
-    }
-    let collections = root[3..]
-        .iter()
-        .map(|range| {
-            let compact: String = member(text, range)
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .take(38)
-                .collect();
-            compact.get(1..37).map(str::to_owned)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if !collections
-        .iter()
-        .any(|id| id == LegacyMetadataRecordLayout::INFORMATION_REGISTER_RESOURCES)
-    {
-        return None;
-    }
-    let (owner, owner_close) = members(text, list_open(text, &root[1])?)?;
-    let upgrade = information_register_owner_upgrade(member(text, owner.first()?), owner.len())?;
-    let target = upgrade.target_revision;
-    let appended = upgrade.appended_members;
-    let tag = trimmed(text, &owner[0]);
-    Some(format!(
-        "{}{target}{}{appended}{}",
-        &text[..tag.start],
-        &text[tag.end..owner_close],
-        &text[owner_close..]
-    ))
-}
-
-fn upgrade_document_journal(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    let owner_open = list_open(text, root.get(1)?)?;
-    let (owner, _) = members(text, owner_open)?;
-    let attributes: String = member(text, owner.get(12)?)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .take(17)
-        .collect();
-    if !LegacyMetadataRecordLayout::document_journal_owner(owner.len(), &attributes) {
-        return None;
-    }
-    retag_owner(text, "25", 17, "26")
 }
 
 /// The owner record `{<from>,…}` of `members` members retagged `<to>`, all
@@ -175,17 +75,7 @@ fn retag_owner(text: &str, from: &str, count: usize, to: &str) -> Option<String>
 pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
     let upgraded = upgrade_root_section_identities(text, uuid);
     let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_legacy_history_owner(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
     let upgraded = upgrade_old_attribute_wrappers(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    // Kinds are told by record version, so these old versions are read by
-    // shape: a document journal of the same members
-    // with an older tag (one 8.3.27 corpus, 17 journals, revision-12
-    // standard attributes read as they are).
-    let upgraded = upgrade_document_journal(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_information_register_owner(text_now).or(upgraded);
     let text_now = upgraded.as_deref().unwrap_or(text);
     upgrade_form_record(text_now).or(upgraded)
 }
@@ -271,35 +161,6 @@ fn unquoted_list_offsets(text: &str, marker: &str) -> Vec<usize> {
     found
 }
 
-/// The two history processing flags were appended to these owner layouts.
-/// Native 8.3.27 XML of R6 publishes false for both absent flags; the old
-/// members occupy the same slots as the current readers, including DataHistory.
-fn upgrade_legacy_history_owner(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if !LegacyMetadataRecordLayout::history_root(
-        member(text, root.first()?),
-        root.len(),
-        member(text, root.get(2)?),
-    ) {
-        return None;
-    }
-    let owner_open = list_open(text, root.get(1)?)?;
-    let (owner, owner_close) = members(text, owner_open)?;
-    // Catalog versions 52 and 53 (58 members, one 8.3.27 corpus) also lack
-    // the data-history slot before the flags; 8.3.27.2214 dumps `DontUse`.
-    let upgrade = history_owner_upgrade(member(text, owner.first()?), owner.len())?;
-    let target = upgrade.target_revision;
-    let appended = upgrade.appended_members;
-    let tag = trimmed(text, &owner[0]);
-    Some(format!(
-        "{}{target}{}{appended}{}",
-        &text[..tag.start],
-        &text[tag.end..owner_close],
-        &text[owner_close..]
-    ))
-}
-
 /// A form's metadata record `{12,<header>,…}` (5 members; an owned form under
 /// `{0,…}`, a common form under `{4,…}`) -> `{13,…}`, members unchanged.
 ///
@@ -346,37 +207,6 @@ fn is_metadata_header_text(text: &str) -> bool {
     ibcmd_restructure::brace::parse_row(text.as_bytes())
         .ok()
         .is_some_and(|node| ibcmd_ir::md_header::MdObjectHeader::decode(&node).is_ok())
-}
-
-/// Exchange plan `{35,…}` (49 members) -> `{36,…}`
-/// (50), the oldest version the reader knows: member 49 is appended as `0`.
-///
-/// Evidence: in seven real configurations re-serialized by 8.3.27 every `{35,…}` plan (30)
-/// became `{37,…}` with members 49, 50 = `0`, `1` and the others unchanged;
-/// every `{36,…}` plan (21) kept member 49 = `0` and gained member 50 = `1`.
-/// The nested records (attributes `{3,…}`, standard attribute bags
-/// `{13,24,…}`) are the ones a `{36,…}` plan keeps in real
-/// configurations, which the reader already reads. The platform loads the fixture
-/// `upgrade/exchange_plan/v35.cf` to the XML of the original.
-fn upgrade_exchange_plan(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if root.len() != 8 || member(text, &root[0]) != "1" || member(text, &root[2]) != "5" {
-        return None;
-    }
-    let owner_open = list_open(text, &root[1])?;
-    let (owner, owner_close) = members(text, owner_open)?;
-    if member(text, &owner[0]) != "35" || owner.len() != 49 {
-        return None;
-    }
-    let tag = trimmed(text, &owner[0]);
-    let mut out = String::with_capacity(text.len() + 4);
-    out.push_str(&text[..tag.start]);
-    out.push_str("36");
-    out.push_str(&text[tag.end..owner_close]);
-    out.push_str(",0");
-    out.push_str(&text[owner_close..]);
-    Some(out)
 }
 
 fn is_uuid(value: &str) -> bool {
@@ -501,28 +331,15 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_old_wave2_attribute_wrappers_and_skips_catalog_document() {
+    fn skips_ir_register_catalog_and_document_wrappers() {
         let old = "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}";
         assert_eq!(
             upgrade_old_attribute_wrappers(old).unwrap(),
-            "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{8,{27,c},0,1,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{4,{27,d},1,0,1},0}}}"
+            "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{8,{27,c},0,1,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}"
         );
         // Catalog and Document attribute wrappers are decoded declaratively in `ibcmd-ir`.
         let cat_doc = "{x,{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{3,{27,c},0,0,1},0}},{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{{3,{27,d},2,1},0}}}";
         assert_eq!(upgrade_old_attribute_wrappers(cat_doc), None);
-    }
-
-    #[test]
-    fn upgrades_old_enums() {
-        let tail = "a,b,c,d,{h},1,e,f,n,n,2,1,n,n,{0},{0},{0},{0}";
-        assert_eq!(
-            upgrade_metadata_record("Enum", &format!("{{1,{{19,{tail},{{0,{{0}}}}}},x}}")).unwrap(),
-            format!("{{1,{{20,{tail},{{0,{{0}}}},0}},x}}")
-        );
-        assert_eq!(
-            upgrade_metadata_record("Enum", &format!("{{1,{{18,{tail}}},x}}")).unwrap(),
-            format!("{{1,{{20,{tail},{{0,{{0}}}},0}},x}}")
-        );
     }
 
     #[test]
@@ -545,15 +362,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",\r\n");
         format!("{{1,\r\n{{{owner}}},5,{{a}},{{b}},{{c}},{{d}},{{e}}}}")
-    }
-
-    #[test]
-    fn a_35_exchange_plan_gains_member_49() {
-        let upgraded = upgrade_metadata_record("ExchangePlan", &plan("35", 49)).unwrap();
-        let mut expected = plan("36", 49);
-        let close = expected.find("},5,").unwrap();
-        expected.insert_str(close, ",0");
-        assert_eq!(upgraded, expected);
     }
 
     const U: &str = "0133535f-082a-4e61-a891-4b939fd004a0";
@@ -613,7 +421,20 @@ mod tests {
     }
 
     #[test]
-    fn other_versions_and_kinds_are_left_as_stored() {
+    fn application_owners_are_left_as_stored_for_schema_decoding() {
+        for (kind, tag, size) in [
+            ("ExchangePlan", "35", 49),
+            ("DocumentJournal", "25", 17),
+            ("Enum", "19", 20),
+            ("Enum", "18", 19),
+            ("ChartOfCharacteristicTypes", "32", 56),
+            ("BusinessProcess", "29", 47),
+            ("DataProcessor", "16", 12),
+        ] {
+            let row = plan(tag, size);
+            assert_eq!(upgrade_metadata_record(kind, &row), None);
+            assert_eq!(upgrade_record_by_shape(&row, U), None);
+        }
         assert_eq!(
             upgrade_metadata_record("ExchangePlan", &plan("36", 50)),
             None
@@ -630,32 +451,6 @@ mod tests {
             upgrade_metadata_record("ChartOfCalculationTypes", &plan("35", 49)),
             None
         );
-    }
-
-    #[test]
-    fn upgrades_legacy_cct_32_56_owner_without_touching_chart_of_accounts() {
-        let cct_fields = std::iter::once("32".to_string())
-            .chain((1..56).map(|index| index.to_string()))
-            .collect::<Vec<_>>()
-            .join(",");
-        let cct_old = format!("{{1,{{{cct_fields}}},5,{{a}},{{b}},{{c}},{{d}},{{e}}}}");
-        let upgraded = upgrade_record_by_shape(&cct_old, U).unwrap();
-        let expected_fields = std::iter::once("34".to_string())
-            .chain((1..56).map(|index| index.to_string()))
-            .chain(["0", "0", "0"].into_iter().map(str::to_string))
-            .collect::<Vec<_>>()
-            .join(",");
-        assert_eq!(
-            upgraded,
-            format!("{{1,{{{expected_fields}}},5,{{a}},{{b}},{{c}},{{d}},{{e}}}}")
-        );
-
-        let coa_fields = std::iter::once("32".to_string())
-            .chain((1..57).map(|index| index.to_string()))
-            .collect::<Vec<_>>()
-            .join(",");
-        let coa = format!("{{1,{{{coa_fields}}},7,{{a}},{{b}},{{c}},{{d}},{{e}},{{f}},{{g}}}}");
-        assert_eq!(upgrade_record_by_shape(&coa, U), None);
     }
 
     #[test]

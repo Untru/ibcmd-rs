@@ -228,6 +228,36 @@ pub const PREDEFINED_DATA_UPDATE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+/// `DocumentNumberPeriodicity` / `BusinessProcessNumberPeriodicity`
+/// (`Nonperiodical` 0, `Year` 1, `Quarter` 2, `Month` 3, `Day` 4).
+pub const NUMBER_PERIODICITY_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Nonperiodical"),
+        edt: Some("Nonperiodical"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Year"),
+        edt: Some("Year"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Quarter"),
+        edt: Some("Quarter"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("Month"),
+        edt: Some("Month"),
+    },
+    EnumEntry {
+        brace: "4",
+        xml: Some("Day"),
+        edt: Some("Day"),
+    },
+]);
+
 // ---------------------------------------------------------------------------
 // `DataHistorySupport` interface (`MdClass.xcore`)
 // ---------------------------------------------------------------------------
@@ -326,11 +356,56 @@ pub const F_UPDATE_DATA_HISTORY_IMMEDIATELY_AFTER_WRITE: FieldId =
 pub const F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING: FieldId =
     FieldId("BasicDbObject.ExecuteAfterWriteDataHistoryVersionProcessing");
 pub const F_DEFAULT_OBJECT_FORM: FieldId = FieldId("BasicDbObject.DefaultObjectForm");
+pub const F_DEFAULT_FOLDER_FORM: FieldId = FieldId("BasicDbObject.DefaultFolderForm");
 pub const F_DEFAULT_LIST_FORM: FieldId = FieldId("BasicDbObject.DefaultListForm");
 pub const F_DEFAULT_CHOICE_FORM: FieldId = FieldId("BasicDbObject.DefaultChoiceForm");
+pub const F_DEFAULT_FOLDER_CHOICE_FORM: FieldId = FieldId("BasicDbObject.DefaultFolderChoiceForm");
 pub const F_AUXILIARY_OBJECT_FORM: FieldId = FieldId("BasicDbObject.AuxiliaryObjectForm");
+pub const F_AUXILIARY_FOLDER_FORM: FieldId = FieldId("BasicDbObject.AuxiliaryFolderForm");
 pub const F_AUXILIARY_LIST_FORM: FieldId = FieldId("BasicDbObject.AuxiliaryListForm");
 pub const F_AUXILIARY_CHOICE_FORM: FieldId = FieldId("BasicDbObject.AuxiliaryChoiceForm");
+pub const F_AUXILIARY_FOLDER_CHOICE_FORM: FieldId =
+    FieldId("BasicDbObject.AuxiliaryFolderChoiceForm");
+pub const F_DEFAULT_FORM: FieldId = FieldId("AppliedObject.DefaultForm");
+pub const F_AUXILIARY_FORM: FieldId = FieldId("AppliedObject.AuxiliaryForm");
+pub const F_EXTENDED_PRESENTATION: FieldId = FieldId("AppliedObject.ExtendedPresentation");
+pub const F_STANDARD_TABULAR_SECTIONS: FieldId =
+    FieldId("StandardTabularPartSource.StandardTabularSections");
+pub const F_EDIT_TYPE: FieldId = FieldId("BasicDbObject.EditType");
+pub const F_QUICK_CHOICE: FieldId = FieldId("BasicDbObject.QuickChoice");
+pub const F_CHOICE_MODE: FieldId = FieldId("BasicDbObject.ChoiceMode");
+pub const F_PREDEFINED_DATA_UPDATE: FieldId = FieldId("BasicDbObject.PredefinedDataUpdate");
+pub const F_CODE_ALLOWED_LENGTH: FieldId = FieldId("BasicDbObject.CodeAllowedLength");
+pub const F_NUMBER_LENGTH: FieldId = FieldId("BasicDbObject.NumberLength");
+pub const F_NUMBER_ALLOWED_LENGTH: FieldId = FieldId("BasicDbObject.NumberAllowedLength");
+
+pub const fn str_field(
+    id: FieldId,
+    property_id: &'static str,
+    xml_tag: &'static str,
+    edt_tag: &'static str,
+) -> FieldSpec {
+    FieldSpec {
+        id,
+        property_id: Some(property_id),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: xml_tag,
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: edt_tag,
+            implicit_default: Some(""),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    }
+}
 
 pub const fn bool_field(
     id: FieldId,
@@ -345,6 +420,36 @@ pub const fn bool_field(
         property_id: Some(property_id),
         since: SchemaRevision::V3,
         value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: xml_tag,
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: Some(default_xml),
+        },
+        edt: Some(EdtBinding {
+            tag: edt_tag,
+            implicit_default: Some(edt_default),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    }
+}
+
+pub const fn uint_field(
+    id: FieldId,
+    property_id: &'static str,
+    xml_tag: &'static str,
+    edt_tag: &'static str,
+    default_xml: &'static str,
+    edt_default: &'static str,
+) -> FieldSpec {
+    FieldSpec {
+        id,
+        property_id: Some(property_id),
+        since: SchemaRevision::V3,
+        value_kind: ValueKind::UInt,
         min_profile: ProfileId::V8_3_27,
         brace: BraceSlot::RecordField,
         xml: XmlBinding {
@@ -585,194 +690,374 @@ pub const AUXILIARY_CHOICE_FORM_FIELD: FieldSpec = ref_field(
     "auxiliaryChoiceForm",
 );
 
+pub const DEFAULT_FOLDER_FORM_FIELD: FieldSpec = ref_field(
+    F_DEFAULT_FOLDER_FORM,
+    "b69601f4-4cf6-11d4-9415-008048da11f9",
+    None,
+    "DefaultFolderForm",
+    "defaultFolderForm",
+);
+
+pub const DEFAULT_FOLDER_CHOICE_FORM_FIELD: FieldSpec = ref_field(
+    F_DEFAULT_FOLDER_CHOICE_FORM,
+    "2b191b80-4ada-11d6-a3c9-0050bae0a776",
+    None,
+    "DefaultFolderChoiceForm",
+    "defaultFolderChoiceForm",
+);
+
+pub const AUXILIARY_FOLDER_FORM_FIELD: FieldSpec = ref_field(
+    F_AUXILIARY_FOLDER_FORM,
+    "53c0f725-cc2e-4a43-a19b-3740401a996b",
+    None,
+    "AuxiliaryFolderForm",
+    "auxiliaryFolderForm",
+);
+
+pub const AUXILIARY_FOLDER_CHOICE_FORM_FIELD: FieldSpec = ref_field(
+    F_AUXILIARY_FOLDER_CHOICE_FORM,
+    "8c626437-9d8e-44dc-b70d-fc827b097643",
+    None,
+    "AuxiliaryFolderChoiceForm",
+    "auxiliaryFolderChoiceForm",
+);
+
+pub const DEFAULT_FORM_FIELD: FieldSpec = ref_field(
+    F_DEFAULT_FORM,
+    "3e8c558e-64b4-405d-8ad3-7faf63b866ba",
+    None,
+    "DefaultForm",
+    "defaultForm",
+);
+
+pub const AUXILIARY_FORM_FIELD: FieldSpec = ref_field(
+    F_AUXILIARY_FORM,
+    "2b017861-cb7f-449d-812a-3bd6a81b0177",
+    None,
+    "AuxiliaryForm",
+    "auxiliaryForm",
+);
+
+pub const EXTENDED_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_EXTENDED_PRESENTATION,
+    "c9ba86bf-a1e7-440f-9450-adb61f886f88",
+    "ExtendedPresentation",
+    "extendedPresentation",
+);
+
+pub const STANDARD_TABULAR_SECTIONS_FIELD: FieldSpec = FieldSpec {
+    id: F_STANDARD_TABULAR_SECTIONS,
+    property_id: Some("28db313d-dbc2-4b83-8c4a-d2aeee708062"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::StandardTabularSections,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "StandardTabularSections",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "standardTabularSections",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const USE_STANDARD_COMMANDS_FIELD: FieldSpec = bool_field(
+    F_USE_STANDARD_COMMANDS,
+    "d7be18bc-9899-48dd-8100-92dafc4dedea",
+    "UseStandardCommands",
+    "useStandardCommands",
+    "true",
+    "false",
+);
+
+pub const STANDARD_ATTRIBUTES_FIELD: FieldSpec = FieldSpec {
+    id: F_STANDARD_ATTRIBUTES,
+    property_id: Some("03f171e8-326f-41c6-9fa5-932a0b12cddf"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::StandardAttributes,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "StandardAttributes",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "standardAttributes",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const CHARACTERISTICS_FIELD: FieldSpec = FieldSpec {
+    id: F_CHARACTERISTICS,
+    property_id: Some("97fc573f-64e4-46df-b464-077a96d76122"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Characteristics,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "Characteristics",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "characteristics",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const INCLUDE_HELP_IN_CONTENTS_FIELD: FieldSpec = bool_field(
+    F_INCLUDE_HELP_IN_CONTENTS,
+    "1f2b167a-25fe-4f47-8710-933567dfa7d9",
+    "IncludeHelpInContents",
+    "includeHelpInContents",
+    "false",
+    "false",
+);
+
+pub const LIST_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_LIST_PRESENTATION,
+    "b894dce6-9f10-45d6-958f-45993525a044",
+    "ListPresentation",
+    "listPresentation",
+);
+
+pub const EXTENDED_LIST_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_EXTENDED_LIST_PRESENTATION,
+    "97f5ad64-29e4-410f-8ead-ec0dd5c5e58d",
+    "ExtendedListPresentation",
+    "extendedListPresentation",
+);
+
+pub const EXPLANATION_FIELD: FieldSpec = localized_field(
+    F_EXPLANATION,
+    "719346a1-02d5-4311-a141-4d22470a7ac3",
+    "Explanation",
+    "explanation",
+);
+
+pub const EDIT_TYPE_FIELD: FieldSpec = enum_field(
+    F_EDIT_TYPE,
+    "267add9b-837b-42d9-992d-374a808fd94d",
+    &EDIT_TYPE_VALUES,
+    "EditType",
+    "editType",
+    "InDialog",
+    "InDialog",
+);
+
+pub const QUICK_CHOICE_FIELD: FieldSpec = bool_field(
+    F_QUICK_CHOICE,
+    "1b3ecd33-43d7-45e4-a012-776d95785465",
+    "QuickChoice",
+    "quickChoice",
+    "true",
+    "false",
+);
+
+pub const CHOICE_MODE_FIELD: FieldSpec = enum_field(
+    F_CHOICE_MODE,
+    "cab319ad-716c-4d9e-9240-639aab7e9a0c",
+    &CHOICE_MODE_VALUES,
+    "ChoiceMode",
+    "choiceMode",
+    "BothWays",
+    "BothWays",
+);
+
+pub const PREDEFINED_DATA_UPDATE_FIELD: FieldSpec = enum_field(
+    F_PREDEFINED_DATA_UPDATE,
+    "e0f7a40c-d85a-468b-a598-d816bef1bb6c",
+    &PREDEFINED_DATA_UPDATE_VALUES,
+    "PredefinedDataUpdate",
+    "predefinedDataUpdate",
+    "Auto",
+    "Auto",
+);
+
+pub const CODE_ALLOWED_LENGTH_FIELD: FieldSpec = enum_field(
+    F_CODE_ALLOWED_LENGTH,
+    "bf9cc511-eb2a-48b6-a666-7afb78b83f36",
+    &ALLOWED_LENGTH_VALUES,
+    "CodeAllowedLength",
+    "codeAllowedLength",
+    "Variable",
+    "Variable",
+);
+
+pub const NUMBER_LENGTH_FIELD: FieldSpec = int_field(
+    F_NUMBER_LENGTH,
+    "490eb6bd-24c4-4943-82aa-d0c4b666861b",
+    "NumberLength",
+    "numberLength",
+    "9",
+    "9",
+);
+
+pub const NUMBER_ALLOWED_LENGTH_FIELD: FieldSpec = enum_field(
+    F_NUMBER_ALLOWED_LENGTH,
+    "c6c9689d-2978-42e8-863f-0280c6a85b56",
+    &ALLOWED_LENGTH_VALUES,
+    "NumberAllowedLength",
+    "numberAllowedLength",
+    "Variable",
+    "Variable",
+);
+
+pub const INPUT_BY_STRING_FIELD: FieldSpec = FieldSpec {
+    id: F_INPUT_BY_STRING,
+    property_id: Some("b28cb2f0-9b2a-4784-bd09-2cb60497027f"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::FieldRefList,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "InputByString",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "inputByString",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const SEARCH_STRING_MODE_FIELD: FieldSpec = enum_field(
+    F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING,
+    "5bd5743d-bf9a-43bc-b7a9-c1a0b5984f78",
+    &SEARCH_STRING_MODE_VALUES,
+    "SearchStringModeOnInputByString",
+    "searchStringModeOnInputByString",
+    "Begin",
+    "Begin",
+);
+
+pub const FULL_TEXT_SEARCH_ON_INPUT_FIELD: FieldSpec = enum_field(
+    F_FULL_TEXT_SEARCH_ON_INPUT_BY_STRING,
+    "9221cdfb-8935-49e7-9b1a-0b24d205297c",
+    &FULL_TEXT_SEARCH_ON_INPUT_VALUES,
+    "FullTextSearchOnInputByString",
+    "fullTextSearchOnInputByString",
+    "DontUse",
+    "DontUse",
+);
+
+pub const CHOICE_DATA_GET_MODE_FIELD: FieldSpec = enum_field(
+    F_CHOICE_DATA_GET_MODE_ON_INPUT_BY_STRING,
+    "d80df833-0fcb-49e6-91c9-dda7ea01c2a5",
+    &CHOICE_DATA_GET_MODE_VALUES,
+    "ChoiceDataGetModeOnInputByString",
+    "choiceDataGetModeOnInputByString",
+    "Directly",
+    "Directly",
+);
+
+pub const BASED_ON_FIELD: FieldSpec = ref_list_field(
+    F_BASED_ON,
+    "a1f564fd-c8e2-4aea-9e6e-2ee5fd5c2ed4",
+    None,
+    "BasedOn",
+    "basedOn",
+);
+
+pub const CREATE_ON_INPUT_FIELD: FieldSpec = enum_field(
+    F_CREATE_ON_INPUT,
+    "33c74a4d-561f-4bc0-9eaa-8d21c893c0a9",
+    &CREATE_ON_INPUT_VALUES,
+    "CreateOnInput",
+    "createOnInput",
+    "Use",
+    "Auto",
+);
+
+pub const DATA_LOCK_FIELDS_FIELD: FieldSpec = FieldSpec {
+    id: F_DATA_LOCK_FIELDS,
+    property_id: Some("130bff15-88ce-4f99-8610-abb4a300ebb0"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::FieldRefList,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "DataLockFields",
+        namespace: None,
+        empty_style: XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "dataLockFields",
+        implicit_default: None,
+        list_mode: EdtListMode::RepeatedSibling,
+    }),
+    si: None,
+};
+
+pub const DATA_LOCK_CONTROL_MODE_FIELD: FieldSpec = enum_field(
+    F_DATA_LOCK_CONTROL_MODE,
+    "09c14dad-bd23-4d30-9c09-20ca3e5cd9f0",
+    &DATA_LOCK_CONTROL_MODE_VALUES,
+    "DataLockControlMode",
+    "dataLockControlMode",
+    "Managed",
+    "Automatic",
+);
+
+pub const FULL_TEXT_SEARCH_FIELD: FieldSpec = enum_field(
+    F_FULL_TEXT_SEARCH,
+    "d4232326-022b-421e-b6d3-88e418f74327",
+    &USE_DONT_USE_VALUES,
+    "FullTextSearch",
+    "fullTextSearch",
+    "Use",
+    "DontUse",
+);
+
+pub const OBJECT_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_OBJECT_PRESENTATION,
+    "d79e10d1-ebb6-46c3-a053-55c3b7248b7e",
+    "ObjectPresentation",
+    "objectPresentation",
+);
+
+pub const EXTENDED_OBJECT_PRESENTATION_FIELD: FieldSpec = localized_field(
+    F_EXTENDED_OBJECT_PRESENTATION,
+    "3613fe2b-442b-4723-a0dd-4bad030dcfa5",
+    "ExtendedObjectPresentation",
+    "extendedObjectPresentation",
+);
+
 const BASIC_DB_OBJECT_FIELDS: &[FieldSpec] = &[
-    bool_field(
-        F_USE_STANDARD_COMMANDS,
-        "d7be18bc-9899-48dd-8100-92dafc4dedea",
-        "UseStandardCommands",
-        "useStandardCommands",
-        "true",
-        "false",
-    ),
-    FieldSpec {
-        id: F_INPUT_BY_STRING,
-        property_id: Some("b28cb2f0-9b2a-4784-bd09-2cb60497027f"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::FieldRefList,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "InputByString",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "inputByString",
-            implicit_default: None,
-            list_mode: EdtListMode::RepeatedSibling,
-        }),
-        si: None,
-    },
-    enum_field(
-        F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING,
-        "5bd5743d-bf9a-43bc-b7a9-c1a0b5984f78",
-        &SEARCH_STRING_MODE_VALUES,
-        "SearchStringModeOnInputByString",
-        "searchStringModeOnInputByString",
-        "Begin",
-        "Begin",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH_ON_INPUT_BY_STRING,
-        "9221cdfb-8935-49e7-9b1a-0b24d205297c",
-        &FULL_TEXT_SEARCH_ON_INPUT_VALUES,
-        "FullTextSearchOnInputByString",
-        "fullTextSearchOnInputByString",
-        "DontUse",
-        "DontUse",
-    ),
-    enum_field(
-        F_CHOICE_DATA_GET_MODE_ON_INPUT_BY_STRING,
-        "d80df833-0fcb-49e6-91c9-dda7ea01c2a5",
-        &CHOICE_DATA_GET_MODE_VALUES,
-        "ChoiceDataGetModeOnInputByString",
-        "choiceDataGetModeOnInputByString",
-        "Directly",
-        "Directly",
-    ),
-    FieldSpec {
-        id: F_STANDARD_ATTRIBUTES,
-        property_id: Some("03f171e8-326f-41c6-9fa5-932a0b12cddf"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::StandardAttributes,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "StandardAttributes",
-            namespace: None,
-            empty_style: XmlEmptyStyle::OmitWhenEmpty,
-            default_xml: None,
-        },
-        edt: Some(crate::EdtBinding {
-            tag: "standardAttributes",
-            implicit_default: None,
-            list_mode: crate::EdtListMode::RepeatedSibling,
-        }),
-        si: None,
-    },
-    FieldSpec {
-        id: F_CHARACTERISTICS,
-        property_id: Some("97fc573f-64e4-46df-b464-077a96d76122"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::Characteristics,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "Characteristics",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(crate::EdtBinding {
-            tag: "characteristics",
-            implicit_default: None,
-            list_mode: crate::EdtListMode::RepeatedSibling,
-        }),
-        si: None,
-    },
-    ref_list_field(
-        F_BASED_ON,
-        "a1f564fd-c8e2-4aea-9e6e-2ee5fd5c2ed4",
-        None,
-        "BasedOn",
-        "basedOn",
-    ),
-    enum_field(
-        F_CREATE_ON_INPUT,
-        "33c74a4d-561f-4bc0-9eaa-8d21c893c0a9",
-        &CREATE_ON_INPUT_VALUES,
-        "CreateOnInput",
-        "createOnInput",
-        "Use",
-        "Auto",
-    ),
-    bool_field(
-        F_INCLUDE_HELP_IN_CONTENTS,
-        "1f2b167a-25fe-4f47-8710-933567dfa7d9",
-        "IncludeHelpInContents",
-        "includeHelpInContents",
-        "false",
-        "false",
-    ),
-    FieldSpec {
-        id: F_DATA_LOCK_FIELDS,
-        property_id: Some("130bff15-88ce-4f99-8610-abb4a300ebb0"),
-        since: SchemaRevision::V3,
-        value_kind: ValueKind::FieldRefList,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::RecordField,
-        xml: XmlBinding {
-            tag: "DataLockFields",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "dataLockFields",
-            implicit_default: None,
-            list_mode: EdtListMode::RepeatedSibling,
-        }),
-        si: None,
-    },
-    enum_field(
-        F_DATA_LOCK_CONTROL_MODE,
-        "09c14dad-bd23-4d30-9c09-20ca3e5cd9f0",
-        &DATA_LOCK_CONTROL_MODE_VALUES,
-        "DataLockControlMode",
-        "dataLockControlMode",
-        "Managed",
-        "Automatic",
-    ),
-    enum_field(
-        F_FULL_TEXT_SEARCH,
-        "d4232326-022b-421e-b6d3-88e418f74327",
-        &USE_DONT_USE_VALUES,
-        "FullTextSearch",
-        "fullTextSearch",
-        "Use",
-        "DontUse",
-    ),
-    localized_field(
-        F_OBJECT_PRESENTATION,
-        "d79e10d1-ebb6-46c3-a053-55c3b7248b7e",
-        "ObjectPresentation",
-        "objectPresentation",
-    ),
-    localized_field(
-        F_EXTENDED_OBJECT_PRESENTATION,
-        "3613fe2b-442b-4723-a0dd-4bad030dcfa5",
-        "ExtendedObjectPresentation",
-        "extendedObjectPresentation",
-    ),
-    localized_field(
-        F_LIST_PRESENTATION,
-        "b894dce6-9f10-45d6-958f-45993525a044",
-        "ListPresentation",
-        "listPresentation",
-    ),
-    localized_field(
-        F_EXTENDED_LIST_PRESENTATION,
-        "97f5ad64-29e4-410f-8ead-ec0dd5c5e58d",
-        "ExtendedListPresentation",
-        "extendedListPresentation",
-    ),
-    localized_field(
-        F_EXPLANATION,
-        "719346a1-02d5-4311-a141-4d22470a7ac3",
-        "Explanation",
-        "explanation",
-    ),
+    USE_STANDARD_COMMANDS_FIELD,
+    INPUT_BY_STRING_FIELD,
+    SEARCH_STRING_MODE_FIELD,
+    FULL_TEXT_SEARCH_ON_INPUT_FIELD,
+    CHOICE_DATA_GET_MODE_FIELD,
+    STANDARD_ATTRIBUTES_FIELD,
+    CHARACTERISTICS_FIELD,
+    BASED_ON_FIELD,
+    CREATE_ON_INPUT_FIELD,
+    INCLUDE_HELP_IN_CONTENTS_FIELD,
+    DATA_LOCK_FIELDS_FIELD,
+    DATA_LOCK_CONTROL_MODE_FIELD,
+    FULL_TEXT_SEARCH_FIELD,
+    OBJECT_PRESENTATION_FIELD,
+    EXTENDED_OBJECT_PRESENTATION_FIELD,
+    LIST_PRESENTATION_FIELD,
+    EXTENDED_LIST_PRESENTATION_FIELD,
+    EXPLANATION_FIELD,
 ];
 
 /// `abstract class BasicDbObject extends MdObject` (`MdClass.xcore`).
@@ -818,13 +1103,22 @@ pub const BASIC_DB_OBJECT: ClassSchema = ClassSchema {
 // Reusable DB object collection descriptors
 // ---------------------------------------------------------------------------
 
+/// Declarative descriptor of one predefined standard tabular section on
+/// `ChartOfAccounts` or `ChartOfCalculationTypes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandardTabularSectionSpec {
+    pub name: &'static str,
+    pub marker: i64,
+    pub attribute_codes: &'static [(&'static str, i64)],
+}
+
 /// Role of one child collection `{<class_uuid>, <count>, <items>...}` on a
 /// heavy DB metadata object row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DbCollectionKind {
-    /// Inline attribute children (`CatalogAttribute`, `DocumentAttribute`, ...).
+    /// Inline attribute children (`CatalogAttribute`, `DocumentAttribute`, `AccountingFlag`, `AddressingAttribute`, ...).
     Attributes(crate::ObjectKind),
-    /// Inline tabular sections (`CatalogTabularSection`, `DocumentTabularSection`, ...).
+    /// Inline tabular sections (`CatalogTabularSection`, `ReportTabularSection`, ...).
     TabularSections(crate::ObjectKind),
     /// Inline owned commands (`CatalogCommand`, `DocumentCommand`, ...).
     Commands {
@@ -835,6 +1129,36 @@ pub enum DbCollectionKind {
     Forms(crate::ObjectKind),
     /// Separately stored owned template descriptors listed by UUID.
     Templates,
+    /// Inline simple child records `{<record>, 0}` (e.g. `RecalculationDimension`,
+    /// `ExternalDataSourceFunction`).
+    SimpleInline(crate::ObjectKind),
+    /// Separately stored owned child descriptors listed by UUID (e.g. `Recalculation`,
+    /// `ExternalDataSourceTable`, `ExternalDataSourceCube`, `ExternalDataSourceCubeDimensionTable`).
+    OwnedRefs {
+        kind: crate::ObjectKind,
+        xml_tag: &'static str,
+    },
+}
+
+impl DbCollectionKind {
+    pub const fn child_kind(self) -> crate::ObjectKind {
+        match self {
+            Self::Attributes(kind)
+            | Self::TabularSections(kind)
+            | Self::Forms(kind)
+            | Self::SimpleInline(kind)
+            | Self::OwnedRefs { kind, .. }
+            | Self::Commands { kind, .. } => kind,
+            Self::Templates => crate::ObjectKind::Template,
+        }
+    }
+
+    pub const fn is_owned_ref(self) -> bool {
+        matches!(
+            self,
+            Self::Forms(_) | Self::Templates | Self::OwnedRefs { .. }
+        )
+    }
 }
 
 /// One collection slot in `{1, <owner>, <N>, <collections>...}` (UUID-sorted).
@@ -863,30 +1187,69 @@ pub const STANDARD_ATTRIBUTE_CLASS_ID: &str = "510405d3-2a0c-4fea-960a-7fee59b32
 /// Platform class UUID for a localized string entry inside a property bag.
 pub const LOCALIZED_STRING_CLASS_ID: &str = "87024738-fc2a-4436-ada1-df79d395c424";
 
-/// Classifies a DB metadata owner record by its numeric revision code and
-/// slot count (`(kind_name, source_folder)`), covering both current and
-/// historical revisions (e.g. `Catalog` 46/47/52/53/54/55/56/57, `Document` 34/37/38/40).
-pub fn owner_kind_and_folder(
+/// Classifies a DB / applied metadata owner record by its numeric revision code
+/// and slot count (`(kind_name, source_folder)`), covering both current and
+/// historical revisions declared in `ibcmd-format-schema`.
+pub fn owner_kind_and_folder(code: u32, arity: usize) -> Option<(&'static str, &'static str)> {
+    owner_kind_and_folder_with_header(code, arity, None)
+}
+
+/// Like [`owner_kind_and_folder`], optionally disambiguating shared revision
+/// codes using the 0-based slot index of the `{3,{1,0,<uuid>},...}` header.
+pub fn owner_kind_and_folder_with_header(
     code: u32,
     arity: usize,
     header_index: Option<usize>,
 ) -> Option<(&'static str, &'static str)> {
     let tag = code.to_string();
-    // ExchangePlan and Document both use revision 37 with 50 slots.
-    if let Some(revision) = crate::document::owner_revision(&tag, arity)
-        && header_index
-            .and_then(|i| revision.slots.get(i))
-            .is_some_and(|slot| {
-                matches!(
-                    slot,
-                    crate::SlotAccounting::WrappedHeader | crate::SlotAccounting::Header
-                )
-            })
-    {
+    let header_matches = |revisions: &[crate::RevisionSpec]| -> bool {
+        revisions.iter().any(|rev| {
+            rev.revision_tag == tag
+                && rev.arity == arity
+                && match header_index {
+                    None => true,
+                    Some(idx) => matches!(
+                        rev.slots.get(idx),
+                        Some(crate::SlotAccounting::Header | crate::SlotAccounting::WrappedHeader)
+                    ),
+                }
+        })
+    };
+    if header_matches(crate::document::OWNER_REVISIONS) {
         return Some(("Document", "Documents"));
     }
-    if crate::catalog::is_known_owner_revision(&tag, arity) {
+    if header_matches(crate::catalog::OWNER_REVISIONS) {
         return Some(("Catalog", "Catalogs"));
+    }
+    if header_matches(crate::exchange_plan::OWNER_REVISIONS) {
+        return Some(("ExchangePlan", "ExchangePlans"));
+    }
+    if header_matches(crate::chart_of_characteristic_types::OWNER_REVISIONS) {
+        return Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes"));
+    }
+    if header_matches(crate::chart_of_accounts::OWNER_REVISIONS) {
+        return Some(("ChartOfAccounts", "ChartsOfAccounts"));
+    }
+    if header_matches(crate::chart_of_calculation_types::OWNER_REVISIONS) {
+        return Some(("ChartOfCalculationTypes", "ChartsOfCalculationTypes"));
+    }
+    if header_matches(crate::business_process::OWNER_REVISIONS) {
+        return Some(("BusinessProcess", "BusinessProcesses"));
+    }
+    if header_matches(crate::task::OWNER_REVISIONS) {
+        return Some(("Task", "Tasks"));
+    }
+    if header_matches(crate::enum_object::OWNER_REVISIONS) {
+        return Some(("Enum", "Enums"));
+    }
+    if header_matches(crate::document_journal::OWNER_REVISIONS) {
+        return Some(("DocumentJournal", "DocumentJournals"));
+    }
+    if header_matches(crate::report::OWNER_REVISIONS) {
+        return Some(("Report", "Reports"));
+    }
+    if header_matches(crate::data_processor::OWNER_REVISIONS) {
+        return Some(("DataProcessor", "DataProcessors"));
     }
     None
 }

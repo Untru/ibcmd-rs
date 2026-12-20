@@ -8,6 +8,21 @@ use ibcmd_restructure_engine::restructure::caches::{
 pub(super) const OWN_TEXT: u128 = 0x94_1000;
 const ROWS: u128 = 0x94_1100;
 
+// Data processor attributes have no storage properties. Only columns
+// carry the two fill properties from the document attribute template.
+fn processor_attribute(id: u128, name: &str, column: bool) -> String {
+    let xml = owner_members::attribute_xml(&Uuid::from_u128(id).to_string(), name, false)
+        .replace("<Indexing>DontIndex</Indexing>", "")
+        .replace("<FullTextSearch>Use</FullTextSearch>", "")
+        .replace("<DataHistory>Use</DataHistory>", "");
+    if column {
+        xml
+    } else {
+        xml.replace("<FillFromFillingValue>false</FillFromFillingValue>", "")
+            .replace(r#"<FillValue xsi:type="xs:string"/>"#, "")
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ProcessorSection {
     Empty,
@@ -20,14 +35,13 @@ impl ProcessorSection {
         let section = owner_members::section_xml("Documents", owner, ROWS, 5, false)
             .replace("DocumentTabularSection", "DataProcessorTabularSection")
             .replace("<LineNumberLength>5</LineNumberLength>", "");
+        let (header, _) = section.split_once("<ChildObjects>").unwrap();
         match self {
-            Self::Empty => {
-                let (header, _) = section.split_once("<ChildObjects>").unwrap();
-                format!("{header}<ChildObjects/></TabularSection>")
-            }
+            Self::Empty => format!("{header}<ChildObjects/></TabularSection>"),
             Self::WithAttributes => {
-                let id = Uuid::from_u128(OWN_TEXT).to_string();
-                owner_members::attribute_xml(&id, "OwnText", false) + &section
+                let own = processor_attribute(OWN_TEXT, "OwnText", false);
+                let column = processor_attribute(ROWS + 5, "LineText", true);
+                format!("{own}{header}<ChildObjects>{column}</ChildObjects></TabularSection>")
             }
             Self::DefinedAttributes => {
                 let members = Self::WithAttributes.children(owner);
@@ -97,8 +111,7 @@ pub(super) fn processor_pair(
     ] {
         let path = format!("DataProcessors/{owner}.xml");
         let xml = std::fs::read_to_string(public.join(&path)).unwrap();
-        let mut attribute =
-            owner_members::attribute_xml(&Uuid::from_u128(OWN_TEXT).to_string(), name, false);
+        let mut attribute = processor_attribute(OWN_TEXT, name, false);
         if owner == "CovTemplate" {
             if defined {
                 let start = attribute.find("<Type>").unwrap();
@@ -108,11 +121,7 @@ pub(super) fn processor_pair(
                     "<Type><v8:TypeSet>cfg:DefinedType.CovResourceType</v8:TypeSet></Type>",
                 );
             }
-            attribute.push_str(&owner_members::attribute_xml(
-                &Uuid::from_u128(OWN_TEXT + 1).to_string(),
-                "Flag",
-                false,
-            ));
+            attribute.push_str(&processor_attribute(OWN_TEXT + 1, "Flag", false));
         }
         let xml = owner_members::append_children(&xml, &attribute);
         files.push((source.join(path), Arc::new(xml.into_bytes())));

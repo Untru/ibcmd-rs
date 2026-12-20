@@ -534,6 +534,11 @@ pub(super) fn metadata_source_for_object_fields(
         );
     }
 
+    if let Some(family) =
+        ibcmd_format_schema::basic_register::owner_kind_and_folder(code, fields.len(), header_index)
+    {
+        return Some(family);
+    }
     match code {
         ibcmd_schema::interface::InterfaceLayout::RECORD_CODE
             if header_index == Some(ibcmd_schema::interface::InterfaceLayout::HEADER) =>
@@ -672,6 +677,23 @@ pub(super) fn metadata_source_for_object_fields(
         }
         16 => Some(("Constant", "Constants")),
         17 => Some(("DataProcessor", "DataProcessors")),
+        // Older owners share numeric codes with other families. Only the
+        // complete schema shape and matching object header select a reader.
+        18 | 19 | 25 | 29 | 31..=33 | 35
+            if header_index.is_some()
+                && ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
+                    code,
+                    fields.len(),
+                    header_index,
+                )
+                .is_some() =>
+        {
+            ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
+                code,
+                fields.len(),
+                header_index,
+            )
+        }
         19 => Some(("Report", "Reports")),
         20 if header_index == Some(5) => Some(("Enum", "Enums")),
         20 if header_index == Some(3) => Some(("Report", "Reports")),
@@ -702,14 +724,14 @@ pub(super) fn metadata_source_for_object_fields(
         33 if header_index == Some(1) => Some(("Task", "Tasks")),
         33 => Some(("InformationRegister", "InformationRegisters")),
         34 | 37
-            if ibcmd_format_schema::basic_db_object::owner_kind_and_folder(
+            if ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
                 code,
                 fields.len(),
                 header_index,
             )
             .is_some() =>
         {
-            ibcmd_format_schema::basic_db_object::owner_kind_and_folder(
+            ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
                 code,
                 fields.len(),
                 header_index,
