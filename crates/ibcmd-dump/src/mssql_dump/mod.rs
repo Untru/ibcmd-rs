@@ -10829,16 +10829,20 @@ fn parse_indexed_generated_types_from_text(
     let mut entries = Vec::new();
     let header_index = metadata_header_field_index(&fields, &row.file_name);
 
-    // Historical charts and registers keep their generated type pairs. Use
-    // the matching schema for both the slots and the DCS type-set policy.
+    // Historical owners keep their generated type pairs. The header position
+    // distinguishes shared revisions, e.g. Document and ExchangePlan at 37.
     use ibcmd_format_schema::{
-        basic_db_object, basic_register, chart_of_characteristic_types as chart, enum_object,
+        basic_db_object, basic_register, catalog, chart_of_characteristic_types as chart, document,
+        enum_object, exchange_plan,
     };
-    let schema_code = match basic_db_object::owner_kind_and_folder_with_header(
-        object_code,
-        fields.len(),
-        header_index,
-    ) {
+    use ibcmd_schema::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
+    let owner = header_index.and_then(|index| {
+        basic_db_object::owner_kind_and_folder_with_header(object_code, fields.len(), Some(index))
+    });
+    let schema_code = match owner {
+        Some((CATALOG_KIND, _)) => catalog::BASE.revision.revision_tag.parse().ok()?,
+        Some((DOCUMENT_KIND, _)) => document::BASE.revision.revision_tag.parse().ok()?,
+        Some((exchange_plan::KIND, _)) => exchange_plan::BASE.revision.revision_tag.parse().ok()?,
         Some((chart::KIND, _)) => chart::BASE.revision.revision_tag.parse().ok()?,
         Some((enum_object::KIND, _)) => enum_object::BASE.revision.revision_tag.parse().ok()?,
         _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
@@ -11351,7 +11355,12 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
     },
     RawGeneratedTypeSchema {
         object_codes: &[33],
-        conditions: &[RawGeneratedTypeCondition::FieldUuid(1)],
+        conditions: &[
+            RawGeneratedTypeCondition::FieldUuid(1),
+            RawGeneratedTypeCondition::HeaderIndex(
+                ibcmd_format_schema::basic_register::INFORMATION_REGISTER_HEADER_INDEX,
+            ),
+        ],
         slots: &[
             RawGeneratedTypeSlot {
                 field_index: 1,

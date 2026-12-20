@@ -1755,7 +1755,7 @@ fn document_metadata_text_for_test(uuid: &str, name: &str) -> String {
 /// every root collection empty except the caller-supplied owned form/template
 /// uuids. Field indexes follow `parse_strict_catalog_properties_from_text` /
 /// `OwnerGraphFamily::Catalog.layout()`.
-fn catalog_metadata_text_for_test(
+pub(super) fn catalog_metadata_text_for_test(
     owner_code: &str,
     uuid: &str,
     name: &str,

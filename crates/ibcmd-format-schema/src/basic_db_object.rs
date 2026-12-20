@@ -1221,8 +1221,19 @@ pub fn owner_kind_and_folder_with_header(
     if header_matches(crate::catalog::OWNER_REVISIONS) {
         return Some(("Catalog", "Catalogs"));
     }
-    if header_matches(crate::exchange_plan::OWNER_REVISIONS) {
-        return Some(("ExchangePlan", "ExchangePlans"));
+    if header_matches(crate::exchange_plan::OWNER_REVISIONS)
+        || header_index.is_some_and(|index| {
+            matches!(
+                crate::exchange_plan::identity_only_slots(&tag, arity)
+                    .and_then(|slots| slots.get(index)),
+                Some(crate::SlotAccounting::Header)
+            )
+        })
+    {
+        return Some((
+            crate::exchange_plan::KIND,
+            crate::exchange_plan::SOURCE_FOLDER,
+        ));
     }
     if header_matches(crate::chart_of_characteristic_types::OWNER_REVISIONS) {
         return Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes"));

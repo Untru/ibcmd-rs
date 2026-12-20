@@ -1940,11 +1940,14 @@ mod tests {
                 row(id, owner)?,
                 row(
                     form,
-                    format!("{{1,{{13,{},0,1,{{0}}}},0}}", owner_header(form, "Edit")),
+                    format!(
+                        "{{1,{{0,{{13,{},0,1,{{0}}}}}},0}}",
+                        owner_header(form, "Edit")
+                    ),
                 )?,
                 row(
                     template,
-                    format!("{{1,{{2,0,{},0}},0}}", owner_header(template, "Note")),
+                    format!("{{1,{{2,6,{}}},0}}", owner_header(template, "Note")),
                 )?,
             ];
             let (audit, inputs) = audit_for_model(&rows, true);
@@ -1957,16 +1960,63 @@ mod tests {
             );
             let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
             assert_eq!(model.names().name(id), Some("ExchangePlan.Sample"), "{tag}");
-            for (uuid, kind, child) in [
-                (form, "Form", "Forms/Edit.xml"),
-                (template, "Template", "Templates/Note.xml"),
+            if tag != "35" {
+                let stored = rows[0].binary_bytes()?;
+                assert!(matches!(
+                    model.export_row(&audit.rows[0], &stored),
+                    Some(Err(error)) if error.to_string().contains("unsupported owner revision")
+                ));
+            }
+            for (index, kind, name, child) in [
+                (1, "Form", "Edit", "Forms/Edit.xml"),
+                (2, "Template", "Note", "Templates/Note.xml"),
             ] {
+                let uuid = &rows[index].file_name;
+                let qualified = format!("ExchangePlan.Sample.{kind}.{name}");
+                assert_eq!(model.names().name(uuid), Some(qualified.as_str()), "{tag}");
+                let stored = rows[index].binary_bytes()?;
+                let output = model
+                    .export_row(&audit.rows[index], &stored)
+                    .expect("child declaration")?;
                 assert_eq!(
-                    model.relative_path(uuid, kind),
-                    Some(PathBuf::from("ExchangePlans/Sample").join(child)),
+                    output.relative_path,
+                    PathBuf::from("ExchangePlans/Sample").join(child),
                     "{tag}"
                 );
+                let xml = std::str::from_utf8(&output.xml)?;
+                assert!(
+                    xml.contains(&format!(r#"<{kind} uuid="{uuid}""#)),
+                    "{tag}: {xml}"
+                );
+                assert!(
+                    xml.contains(&format!("<Name>{name}</Name>")),
+                    "{tag}: {xml}"
+                );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn historical_owner_rejects_unrecognized_shapes() -> Result<()> {
+        let id = "11111111-1111-4111-8111-111111111111";
+        for (tag, arity, header, kind) in [
+            ("53", 57, 9, "Catalog"),
+            ("38", 51, 10, "Document"),
+            ("31", 46, 12, "ExchangePlan"),
+            ("32", 45, 11, "ExchangePlan"),
+            ("33", 45, 12, "ExchangePlan"),
+            ("34", 46, 12, "ExchangePlan"),
+        ] {
+            let fields = owner_fields(id, tag, arity, header);
+            let text = format!("{{1,{{{}}},0}}", fields.join(","));
+            assert!(
+                object_names(kind, &parse_row(text.as_bytes())?).is_err(),
+                "{tag}"
+            );
+            let row = metadata_text_row_from_text(id, text).unwrap();
+            let indexes = build_metadata_type_indexes_from_texts(&[row]);
+            assert!(!indexes.dcs.contains_key(&fields[3]), "{tag}");
         }
         Ok(())
     }
