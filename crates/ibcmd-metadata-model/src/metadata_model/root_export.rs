@@ -28,13 +28,13 @@ use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
 
 /// The row taken apart: its identity, the seven sections' contained objects
 /// and slots, and the properties tuple.
-struct RootRow<'a> {
+struct RootRow<T> {
     uuid: String,
     /// (section class id, contained object id), in stored order.
     contained: Vec<(&'static str, String)>,
     /// (kind, uuids) of every non-empty slot, in stored order.
     objects: Vec<(&'static str, Vec<String>)>,
-    tuple: &'a [Brace],
+    tuple: T,
     shape: ConfigurationShape,
     properties_header: Header,
 }
@@ -88,11 +88,11 @@ pub fn configuration_module_group(row: &Brace, configuration: &str) -> Result<St
         .ok_or_else(|| anyhow!("configuration descriptor lacks its module group"))
 }
 
-fn read_row(row: &Brace) -> Result<RootRow<'_>> {
+fn read_row(row: &Brace) -> Result<RootRow<&[Brace]>> {
     read_descriptor(row, false)
 }
 
-fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<'_>> {
+fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     let items = list(row)?;
     if atom(item(items, 0)?)? != "2" {
         bail!("the Configuration row does not open with 2");
@@ -712,15 +712,45 @@ pub fn configuration_version_and_comment(row: &Brace) -> Result<(String, String)
 /// lists are named by their own rows; `top_level_objects` says which rows
 /// those are.
 pub(crate) fn names(row: &Brace) -> Result<ObjectNames> {
-    let row = read_descriptor(row, true)?;
-    Ok(ObjectNames {
-        type_definition: None,
-        uuid: row.uuid,
+    Ok(configuration_names(read_descriptor(row, true)?.uuid))
+}
+
+fn configuration_names(uuid: String) -> ObjectNames {
+    ObjectNames {
+        uuid,
         full_name: "Configuration".to_string(),
-        children: Vec::new(),
-        types: Vec::new(),
-        string_types: Vec::new(),
-    })
+        ..ObjectNames::default()
+    }
+}
+
+/// Keep the validated roster, header and property tuple while the objects
+/// named by this configuration contribute their own names to the index.
+pub struct PreparedConfiguration(RootRow<Vec<Brace>>);
+
+impl PreparedConfiguration {
+    pub fn prepare(row: &Brace) -> Result<(ObjectNames, Self)> {
+        let parsed = read_descriptor(row, true)?;
+        let names = configuration_names(parsed.uuid.clone());
+        Ok((
+            names,
+            Self(RootRow {
+                tuple: parsed.tuple.to_vec(),
+                uuid: parsed.uuid,
+                contained: parsed.contained,
+                objects: parsed.objects,
+                shape: parsed.shape,
+                properties_header: parsed.properties_header,
+            }),
+        ))
+    }
+
+    pub fn render(&self, context: &ExportContext) -> Result<String> {
+        let element = decode_parts(&self.0, context)?;
+        Ok(crate::metadata_model::export::write_document(
+            &element,
+            &context.version,
+        ))
+    }
 }
 
 /// Fields 67 and 68 of an 8.5 `{76,...}` tuple: `0,0` where БСП 3.2.1.356
@@ -819,7 +849,7 @@ fn stored_compatibility(tuple: &[Brace]) -> Result<u32> {
 }
 
 /// The top-level objects by kind in `<ChildObjects>` order, as XML elements.
-fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> {
+fn child_objects<T>(row: &RootRow<T>, context: &ExportContext) -> Result<Element> {
     let mut groups = Vec::with_capacity(row.objects.len());
     let mut seen = BTreeSet::new();
     for (kind, uuids) in &row.objects {
@@ -863,9 +893,13 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
 
 /// Decodes the Configuration row into its `<Configuration>` element.
 pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
-    let parsed = read_descriptor(row, true)?;
-    let promoted = super::complete_export_prefix(parsed.tuple)?;
-    let t = promoted.as_deref().unwrap_or(parsed.tuple);
+    decode_parts(&read_descriptor(row, true)?, context)
+}
+
+fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) -> Result<Element> {
+    let tuple = parsed.tuple.as_ref();
+    let promoted = super::complete_export_prefix(tuple)?;
+    let t = promoted.as_deref().unwrap_or(tuple);
     let shape = parsed.shape;
     let xml_2_21 = context.is_xml_2_21();
     // The platform the tree is written for reads the tuple shapes up to the
@@ -1508,9 +1542,9 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
                 .child(leaf("xr:ObjectId", object_id.clone())),
         );
     }
-    let children = child_objects(&parsed, context)?;
+    let children = child_objects(parsed, context)?;
     Ok(el("Configuration")
-        .attr("uuid", parsed.uuid)
+        .attr("uuid", &parsed.uuid)
         .child(internal)
         .child(p)
         .child(children))

@@ -30,6 +30,87 @@ use coverage_compare::{
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
 #[test]
+fn indexed_attribute_wrappers_resolve_forward_references_like_direct_export() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        export::{ExportContext, IndexedDescriptor, NameIndex, try_export_descriptor_xml},
+        index::ConfigIndex,
+        objects::parts::Compat,
+    };
+    use ibcmd_restructure::brace::parse_row;
+
+    // The public donors have empty wrapper references. Populate the link in
+    // memory only, with a clean-room target contributed later to the index.
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let root = Path::new("tests/fixtures/1c-fixtures/coverage")
+            .join(build)
+            .join("combined/native");
+        let mut context = DescriptorContext::standalone(version);
+        context.index = ConfigIndex::build(&root).unwrap();
+        for (kind, file, field, target, uuid) in [
+            (
+                "AccountingRegister",
+                "AccountingRegisters/CovTemplate_Bk.xml",
+                "AccountingFlag",
+                "ChartOfAccounts.CovAccounts.AccountingFlag.Track",
+                "817f986a-c5e5-4dc1-80ea-6580fa170aa4",
+            ),
+            (
+                "AccountingRegister",
+                "AccountingRegisters/CovTemplate_Bk.xml",
+                "ExtDimensionAccountingFlag",
+                "ChartOfAccounts.CovAccounts.ExtDimensionAccountingFlag.Track",
+                "f63228d1-08e0-493f-946f-5e62c53486bc",
+            ),
+            (
+                "Task",
+                "Tasks/CovAddressedTask.xml",
+                "AddressingDimension",
+                "InformationRegister.CovAssignment.Dimension.Participant",
+                "c69a2260-3213-45bb-bf4a-af4fba24d13e",
+            ),
+        ] {
+            let path = root.join(file);
+            let value = format!("<{field}>{target}</{field}>");
+            let xml =
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .replacen(&format!("<{field}/>"), &value, 1);
+            assert!(xml.contains(&value));
+            context.index.children.insert(target.into(), uuid.into());
+            let bytes = compile_descriptor(kind, &path, xml.as_bytes(), &context).unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            let (names, prepared) = IndexedDescriptor::prepare(kind, &tree, version).unwrap();
+            let export = ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: version.to_owned(),
+                compat: Compat(8, 3, 27),
+            };
+            let expected = try_export_descriptor_xml(kind, &tree, &export)
+                .unwrap()
+                .unwrap();
+            assert!(expected.contains(&value), "{build}/{field}");
+            assert_eq!(names.uuid, context.index.uuid_of(&names.full_name).unwrap());
+            let actual = prepared.into_xml(&export).unwrap();
+            assert!(
+                actual.contains(&value),
+                "{build}/{field} lost its qualified name"
+            );
+            assert_eq!(actual, expected, "{build}/{field}");
+
+            context.index.children.remove(target);
+            let missing = ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                ..export
+            };
+            let (_, prepared) = IndexedDescriptor::prepare(kind, &tree, version).unwrap();
+            let error = prepared.into_xml(&missing).unwrap_err();
+            assert!(format!("{error:#}").contains(uuid), "{error:#}");
+        }
+    }
+}
+
+#[test]
 fn fixed_array_choice_parameter_uses_the_schema_type_in_both_directions() {
     use ibcmd_format_schema::builtin_types::{ARRAY_VALUE_TYPE, FIXED_ARRAY_TYPE};
     use ibcmd_metadata_model::metadata_model::{

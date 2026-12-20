@@ -7,6 +7,9 @@
 //! `BusinessProcess`, `Task`, `Report`, `DataProcessor`, `Enum`) reuse this
 //! engine directly.
 
+pub(crate) mod deferred;
+pub use deferred::{PendingField, resolve_indexed_fields};
+
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -474,6 +477,7 @@ pub fn decode_db_object_row(
                 let val = decode_db_field_value(
                     &owner_items[index],
                     field_spec,
+                    schema.profile,
                     spec.standard_attributes,
                     owner_ctx,
                     resolver,
@@ -1026,10 +1030,27 @@ fn encode_field_group(
 fn decode_db_field_value(
     node: &Brace,
     spec: &ibcmd_format_schema::FieldSpec,
+    profile: ProfileId,
     standard_codes: &[(&'static str, i64)],
     owner: OwnerContext<'_>,
     resolver: &dyn RefResolver,
 ) -> Result<IrValue> {
+    // Both owner fields and child wrapper fields can point to objects
+    // whose names have not yet been indexed.
+    if resolver.defer_indexed_fields()
+        && matches!(
+            spec.value_kind,
+            ValueKind::TypedValue
+                | ValueKind::DesignTimeRef { .. }
+                | ValueKind::DesignTimeRefList { .. }
+                | ValueKind::FieldRefList
+                | ValueKind::StandardTabularSections
+                | ValueKind::StandardAttributes
+                | ValueKind::Characteristics
+        )
+    {
+        return Ok(deferred::Source::Db(profile).retain(node));
+    }
     let label = spec.id.0;
     if matches!(
         spec.id,
@@ -1301,7 +1322,14 @@ pub fn decode_attribute_item(
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 object.set(
                     *field_id,
-                    decode_db_field_value(&wrapper[index], field_spec, &[], owner, resolver)?,
+                    decode_db_field_value(
+                        &wrapper[index],
+                        field_spec,
+                        profile,
+                        &[],
+                        owner,
+                        resolver,
+                    )?,
                 );
             }
             SlotAccounting::ConstDefault(expected)
@@ -1376,6 +1404,15 @@ pub(crate) fn decode_attribute_body(
         let field_spec = schema
             .field(*field_id)
             .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+        if resolver.defer_indexed_fields()
+            && deferred::attribute_needs_index(field_spec.value_kind, &body[index])
+        {
+            object.set(
+                *field_id,
+                deferred::Source::Attribute(schema.profile).retain(&body[index]),
+            );
+            continue;
+        }
         // Nested typed values and data paths need the completed index. A
         // raw string cannot distinguish literal text from a stored identity.
         if matches!(kind, ObjectKind::Constant | ObjectKind::CommonAttribute)
@@ -1762,18 +1799,21 @@ pub fn decode_tabular_section_item(
             &basic_feature::FILL_CHECKING_VALUES,
         )?),
     );
-    let line_codes = [("LineNumber", line_number_marker(owner.kind))];
-    let std_attrs = decode_standard_attributes_brace(
-        item(record, 7, "TS StandardAttributes")?,
-        &line_codes,
-        owner,
-        resolver,
-    )?;
-    if !std_attrs.is_empty() {
+    let standard = item(record, 7, "TS StandardAttributes")?;
+    if resolver.defer_indexed_fields() {
         object.set(
             F_TS_STANDARD_ATTRIBUTES,
-            IrValue::StandardAttributes(std_attrs),
+            deferred::Source::SectionAttributes.retain(standard),
         );
+    } else {
+        let line_codes = [("LineNumber", line_number_marker(owner.kind))];
+        let std_attrs = decode_standard_attributes_brace(standard, &line_codes, owner, resolver)?;
+        if !std_attrs.is_empty() {
+            object.set(
+                F_TS_STANDARD_ATTRIBUTES,
+                IrValue::StandardAttributes(std_attrs),
+            );
+        }
     }
     object.set(
         basic_tabular_section::F_TOOL_TIP,
@@ -2384,6 +2424,10 @@ pub(crate) fn owned_short_name(
     owner_full_name: &str,
     resolver: &dyn RefResolver,
 ) -> Result<String> {
+    if resolver.defer_indexed_fields() {
+        // The reference keeps its UUID. The child's name is indexed separately.
+        return Ok(String::new());
+    }
     let Some(full) = resolver.name_of(uuid) else {
         bail!("no name for {tag} {uuid}");
     };

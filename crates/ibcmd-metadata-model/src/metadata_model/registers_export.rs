@@ -69,18 +69,11 @@ pub fn matches_native_information_register_projection(
     Ok(projected == *rebuilt)
 }
 
-pub(crate) fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> {
-    if kind != "Recalculation" {
-        bail!("{kind} is not an owned register kind");
-    }
+pub(crate) fn qualify_recalculation(mut out: ObjectNames, owner: &str) -> Result<ObjectNames> {
     let register = owner
         .strip_prefix("CalculationRegister.")
         .filter(|name| !name.contains('.'))
         .ok_or_else(|| anyhow!("a recalculation's owner is a calculation register, not {owner}"))?;
-    let mut out = super::super::ir_codec::names(
-        super::super::ir_codec::IrCodec::Db(ibcmd_format_schema::ObjectKind::Recalculation),
-        row,
-    )?;
     out.full_name = format!("{owner}.{}", out.full_name);
     for (name, _) in &mut out.children {
         *name = format!("{owner}.{name}");
