@@ -1,4 +1,6 @@
 use super::*;
+use ibcmd_metadata_model::metadata_model::index::kind_of_collection;
+use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
     use ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout;
@@ -110,8 +112,8 @@ pub(super) fn metadata_kind_uses_simple_form_template_child_objects(kind: &str) 
 pub(super) fn form_source_reference_name(form_ref: &FormSourceReference) -> Option<String> {
     let path = &form_ref.relative_path;
     let name = path.file_stem()?.to_str()?;
-    if path.parent()? == Path::new("CommonForms") {
-        return Some(format!("CommonForm.{name}"));
+    if kind_of_collection(path.parent()?.to_str()?) == Some(COMMON_FORM_KIND) {
+        return Some(format!("{COMMON_FORM_KIND}.{name}"));
     }
     let owner = form_owner_reference_name(form_ref)?;
     Some(format!("{owner}.Form.{name}"))
@@ -119,22 +121,21 @@ pub(super) fn form_source_reference_name(form_ref: &FormSourceReference) -> Opti
 
 pub(super) fn form_owner_reference_name(form_ref: &FormSourceReference) -> Option<String> {
     let forms = form_ref.relative_path.parent()?;
-    if !forms.ends_with("Forms") {
+    if kind_of_collection(forms.file_name()?.to_str()?) != Some(FORM_KIND) {
         return None;
     }
     let mut parts = forms.parent()?.iter();
     let folder = parts.next()?.to_str()?;
     let name = parts.next()?.to_str()?;
-    if folder != "ExternalDataSources" {
+    if folder != ibcmd_schema::external_data_source::COLLECTION {
         let kind = metadata_kind_for_source_folder(folder)?;
         return parts.next().is_none().then(|| format!("{kind}.{name}"));
     }
 
     // EDS forms keep the same owner chain as the descriptor directory.
-    let mut owner = format!("ExternalDataSource.{name}");
+    let mut owner = format!("{}.{name}", ibcmd_schema::external_data_source::KIND);
     while let Some(child) = parts.next() {
-        let kind =
-            ibcmd_metadata_model::metadata_model::index::kind_of_collection(child.to_str()?)?;
+        let kind = kind_of_collection(child.to_str()?)?;
         if !ibcmd_schema::external_data_source_children::is_child_kind(kind) {
             return None;
         }

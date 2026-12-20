@@ -155,6 +155,11 @@ struct BraceJumps {
     header_markers: std::cell::OnceCell<HeaderMarkers>,
 }
 
+/// Lexical prefixes shared by the jump table and the ordered nested-header scan.
+/// The header codec decides which spelling is valid for a particular revision.
+pub const CURRENT_HEADER_PREFIX: &str = "{1,0,";
+pub const LEGACY_HEADER_PREFIX: &str = "{0,0,";
+
 /// The first offset of `{1,0,<uuid>},` and of `{0,0,<uuid>},` in a text, by
 /// the 36 characters between (whatever they are).
 #[derive(Default)]
@@ -166,8 +171,8 @@ struct HeaderMarkers {
 fn header_markers(text: &str) -> HeaderMarkers {
     let mut markers = HeaderMarkers::default();
     for (prefix, map) in [
-        ("{1,0,", &mut markers.modern),
-        ("{0,0,", &mut markers.legacy),
+        (CURRENT_HEADER_PREFIX, &mut markers.modern),
+        (LEGACY_HEADER_PREFIX, &mut markers.legacy),
     ] {
         // The prefix cannot overlap itself, so every occurrence is found.
         for (start, _) in text.match_indices(prefix) {
@@ -198,7 +203,7 @@ pub fn registered_header_marker(text: &str, uuid: &str) -> Option<Option<usize>>
             .iter()
             .find(|table| table.base == base && table.len == text.len())?;
         let markers = table.header_markers.get_or_init(|| header_markers(text));
-        let marker_len = "{1,0,".len() + 36 + "},".len();
+        let marker_len = CURRENT_HEADER_PREFIX.len() + 36 + "},".len();
         Some(
             markers
                 .modern

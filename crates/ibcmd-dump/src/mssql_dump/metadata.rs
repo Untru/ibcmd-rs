@@ -823,13 +823,14 @@ pub(super) fn is_metadata_header_text(text: &str) -> bool {
 pub(super) fn metadata_header_identities(
     text: &str,
 ) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    use ibcmd_1c_text::{CURRENT_HEADER_PREFIX, LEGACY_HEADER_PREFIX};
     text.match_indices('{').filter_map(move |(start, _)| {
         let rest = &text[start..];
-        let legacy = rest.starts_with("{0,0,");
-        if !legacy && !rest.starts_with("{1,0,") {
+        let legacy = rest.starts_with(LEGACY_HEADER_PREFIX);
+        if !legacy && !rest.starts_with(CURRENT_HEADER_PREFIX) {
             return None;
         }
-        let uuid_start = start + "{1,0,".len();
+        let uuid_start = start + CURRENT_HEADER_PREFIX.len();
         let uuid_end = uuid_start + 36;
         let uuid = text.get(uuid_start..uuid_end)?;
         if !is_metadata_header_marker(text, uuid_end) || !is_uuid_text(uuid) {
