@@ -385,7 +385,7 @@ fn encode_version_token(token: &str, label: &str) -> Result<Brace> {
     Ok(Brace::num(parts[0] * 10_000 + parts[1] * 100 + parts[2]))
 }
 
-fn decode_field_value(
+pub(crate) fn decode_field_value(
     node: &Brace,
     kind: ValueKind,
     resolver: &dyn RefResolver,
@@ -795,6 +795,18 @@ pub fn decode_tuple_with_revision(
                         combined.extend(refs.into_iter().map(XdtoPackageRef::Reference));
                         combined.extend(namespaces.into_iter().map(XdtoPackageRef::Namespace));
                         IrValue::XdtoPackages(combined)
+                    }
+                    (
+                        _,
+                        ValueKind::DesignTimeRef { .. }
+                        | ValueKind::WrappedDesignTimeRef { .. }
+                        | ValueKind::DesignTimeRefList { .. }
+                        | ValueKind::Picture
+                        | ValueKind::CommandGroup
+                        | ValueKind::EnumValueColor,
+                    ) if resolver.defer_indexed_fields() => {
+                        crate::db_object_codec::deferred::Source::Tuple(schema.profile)
+                            .retain(&items[index])
                     }
                     _ => decode_field_value(&items[index], spec.value_kind, resolver, &label)?,
                 };

@@ -468,15 +468,23 @@ pub fn verify_staged_root(
     Ok(())
 }
 
+pub(super) fn validate_descriptor(row: &Brace) -> Result<()> {
+    Record::from_brace(row).map(drop)
+}
+
 #[doc(hidden)]
 pub fn decode(row: &Brace, names: &NameIndex) -> Result<Element> {
-    Record::from_brace(row)?;
+    validate_descriptor(row)?;
     let xml = ir_codec::encode_xml(
         IrCodec::Db(ObjectKind::ExternalDataSource),
         row,
         ibcmd_format_schema::ProfileId::V8_3_27,
         names,
     )?;
+    xml_object(&xml)
+}
+
+pub(super) fn xml_object(xml: &str) -> Result<Element> {
     let root = ibcmd_metadata_blob::xml::parse_element_tree_raw_line_breaks(xml.as_bytes())?;
     root.children
         .into_iter()
@@ -486,7 +494,7 @@ pub fn decode(row: &Brace, names: &NameIndex) -> Result<Element> {
 
 #[doc(hidden)]
 pub fn names(row: &Brace) -> Result<ObjectNames> {
-    Record::from_brace(row)?;
+    validate_descriptor(row)?;
     ir_codec::names(IrCodec::Db(ObjectKind::ExternalDataSource), row)
 }
 

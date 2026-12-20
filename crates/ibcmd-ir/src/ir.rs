@@ -279,6 +279,9 @@ pub enum StyleValueIr {
 /// Typed semantic value stored in [`IrObject::fields`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IrValue {
+    /// A reference-bearing slot waiting for the exporter's completed index.
+    #[doc(hidden)]
+    Pending(std::sync::Arc<crate::db_object_codec::PendingField>),
     Bool(bool),
     Int(i64),
     UInt(u64),
@@ -843,6 +846,12 @@ pub trait RefResolver {
     /// keep their spelling even if they look like a raw UUID reference.
     fn picture_name_of(&self, uuid: &str) -> Option<&str> {
         self.name_of(uuid)
+    }
+
+    /// Prepare database descriptors for a later resolve_indexed_fields call.
+    /// Direct codecs resolve each field immediately.
+    fn defer_indexed_fields(&self) -> bool {
+        false
     }
 
     /// A names-first decoder may retain a structured attribute field until the

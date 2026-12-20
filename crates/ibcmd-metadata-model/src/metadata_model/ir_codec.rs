@@ -542,12 +542,17 @@ impl RefResolver for RawUnresolvedResolver {
 
 #[derive(Default)]
 struct DeferredResolver {
+    indexed: bool,
     handler: bool,
     module: std::cell::OnceCell<String>,
     picture_lookup: std::cell::Cell<bool>,
     attribute_fields: std::cell::RefCell<Vec<(FieldId, Brace)>>,
 }
 impl RefResolver for DeferredResolver {
+    fn defer_indexed_fields(&self) -> bool {
+        self.indexed
+    }
+
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
         None
     }
@@ -570,7 +575,7 @@ impl RefResolver for DeferredResolver {
     }
 
     fn allow_raw_unresolved_refs(&self) -> bool {
-        true
+        !self.indexed
     }
 }
 
@@ -611,6 +616,71 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()
+}
+
+/// Database objects contribute their inline names and generated types before
+/// the fields which depend on those names can be resolved.
+pub struct IndexedDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl IndexedDescriptor {
+    pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
+        let capture = DeferredResolver {
+            indexed: true,
+            ..Default::default()
+        };
+        let (object, profile) = if kind == ibcmd_schema::external_data_source::KIND {
+            // Keep the adapter's graph checks and fixed IR profile. Share the
+            // validated header with the IR reader.
+            let (valid, headers) = ibcmd_ir::md_header::IndexedHeaders::capture(|| {
+                super::external_data_source::validate_descriptor(row)
+            });
+            valid.ok()?;
+            let profile = ProfileId::V8_3_27;
+            let (object, _) = headers.reuse(|| {
+                decode_row_ir(
+                    IrCodec::Db(ObjectKind::ExternalDataSource),
+                    row,
+                    profile,
+                    &capture,
+                )
+            });
+            (object.ok()?, profile)
+        } else {
+            let codec = for_kind(kind)?;
+            if !matches!(
+                codec,
+                IrCodec::Db(_)
+                    | IrCodec::Sequence
+                    | IrCodec::SettingsStorage
+                    | IrCodec::FilterCriterion
+            ) {
+                return None;
+            }
+            let profile = super::profile_for_version(version).ok()?;
+            (decode_row_ir(codec, row, profile, &capture).ok()?, profile)
+        };
+        Some((object.names().ok()?, Self { object, profile }))
+    }
+
+    /// Complete the row under one index. No partly resolved object may
+    /// escape, be retried against a different index, or be written to XML.
+    pub fn into_xml(mut self, context: &export::ExportContext) -> Result<String> {
+        let resolver = super::ExportResolver(&context.names);
+        db_object_codec::resolve_indexed_fields(&mut self.object, &resolver)?;
+        let xml = ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &resolver,
+        )?;
+        if self.object.kind == ObjectKind::ExternalDataSource {
+            let element = super::external_data_source::xml_object(&xml)?;
+            return Ok(export::write_document(&element, &context.version));
+        }
+        Ok(xml)
+    }
 }
 
 /// A decoded descriptor whose outgoing references still use stored identities.

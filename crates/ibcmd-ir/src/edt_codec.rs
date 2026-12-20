@@ -250,6 +250,7 @@ fn write_edt_object_body(
             continue;
         }
         match (value, edt.list_mode) {
+            (IrValue::Pending(_), _) => anyhow::bail!("cannot encode unresolved metadata field"),
             (IrValue::Bool(b), _) => {
                 out.push_str(&format!(
                     "{field_indent}<{}>{}</{}>{eol}",
