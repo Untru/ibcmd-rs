@@ -96,20 +96,6 @@ pub(crate) fn picture_from_xml(element: Option<&Element>) -> Result<PictureIr> {
     ibcmd_ir::picture_codec::decode_designer_xml(&node)
 }
 
-/// Renders a canonical picture into a legacy XML `<Picture>` element.
-pub(crate) fn picture_to_xml(picture: &PictureIr) -> Element {
-    super::element_from_xml_node(&ibcmd_ir::picture_codec::encode_designer_xml(picture))
-}
-
-/// Decodes a brace picture record with the export name index.
-pub(crate) fn picture_from_brace(
-    node: &Brace,
-    names: &super::export::NameIndex,
-) -> Result<PictureIr> {
-    let resolver = super::ExportResolver(names);
-    ibcmd_ir::picture_codec::decode_brace(node, &resolver, "picture")
-}
-
 /// Encodes a canonical picture to the current brace revision using the
 /// compile-time metadata index for name resolution.
 pub(crate) fn picture_brace_for_context(

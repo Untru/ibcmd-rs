@@ -662,6 +662,10 @@ pub(crate) fn profile_for_version(version: &str) -> Result<ibcmd_format_schema::
 pub struct ContextResolver<'a>(pub &'a DescriptorContext);
 
 impl ibcmd_ir::RefResolver for ContextResolver<'_> {
+    fn palette_index(&self, name: &str) -> Option<u8> {
+        ibcmd_1c_vocab::palette::index_of(name)
+    }
+
     fn uuid_of(&self, full_name: &str) -> Option<&str> {
         self.0.index.uuid_of(full_name)
     }
@@ -681,12 +685,24 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
         types::predefined_item_id(kind, name, item, self.0).map(Some)
     }
+
+    fn external_constant_pattern(&self, extended_object_uuid: &str) -> Option<Brace> {
+        self.0
+            .index
+            .external_constant_patterns
+            .get(&extended_object_uuid.to_ascii_lowercase())
+            .cloned()
+    }
 }
 
 /// Resolver over the export-time name index.
 pub(crate) struct ExportResolver<'a>(pub(crate) &'a export::NameIndex);
 
 impl ibcmd_ir::RefResolver for ExportResolver<'_> {
+    fn palette_name(&self, index: u8) -> Option<String> {
+        ibcmd_1c_vocab::spellings::palette(index)
+    }
+
     fn uuid_of(&self, _full_name: &str) -> Option<&str> {
         None
     }
@@ -748,18 +764,6 @@ pub(crate) fn xml_node_from_element(element: &Element) -> ibcmd_ir::xml_codec::X
         children: element.children.iter().map(xml_node_from_element).collect(),
         namespaces: element.namespaces.clone(),
         type_name_namespace: element.type_name_namespace.clone(),
-    }
-}
-
-pub(crate) fn element_from_xml_node(node: &ibcmd_ir::xml_codec::XmlNode) -> Element {
-    Element {
-        name: node.local.clone(),
-        prefix: node.prefix.clone(),
-        attrs: node.attrs.clone(),
-        children: node.children.iter().map(element_from_xml_node).collect(),
-        text: node.text.clone(),
-        namespaces: node.namespaces.clone(),
-        type_name_namespace: node.type_name_namespace.clone(),
     }
 }
 
@@ -1036,8 +1040,6 @@ fn compile_descriptor_with_layout(
             )?,
             _ => bail!("unsupported initial external-source child"),
         }
-    } else if matches!(layout, Layout::Writer) {
-        objects::compile_in_writer_layout(&object, context)?
     } else {
         compile_object(&object, context)?
     };

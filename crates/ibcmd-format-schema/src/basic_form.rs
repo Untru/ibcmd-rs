@@ -21,6 +21,28 @@ pub const CATALOG_FORM_CLASS: &str = "fdf816d2-1ead-11d5-b975-0050bae0a95d";
 /// Platform class UUID of `DocumentForm` collection.
 pub const DOCUMENT_FORM_CLASS: &str = "fb880e93-47d7-4127-9357-a20e69c17545";
 
+/// Platform class UUID of `InformationRegisterForm` collection.
+pub const INFORMATION_REGISTER_FORM_CLASS: &str = "13134204-f60b-11d5-a3c7-0050bae0a776";
+
+/// Platform class UUID of `AccumulationRegisterForm` collection.
+pub const ACCUMULATION_REGISTER_FORM_CLASS: &str = "b64d9a44-1642-11d6-a3c7-0050bae0a776";
+
+/// Platform class UUID of `AccountingRegisterForm` collection.
+pub const ACCOUNTING_REGISTER_FORM_CLASS: &str = "d3b5d6eb-4ea2-4610-a3e2-624d4e815934";
+
+/// Platform class UUID of `CalculationRegisterForm` collection.
+pub const CALCULATION_REGISTER_FORM_CLASS: &str = "a2cb086c-db98-43e4-a1a9-0760ab048f8d";
+
+/// Platform class UUID of `TableForm` (`ExternalDataSourceTableForm`) collection.
+pub const EXTERNAL_DATA_SOURCE_TABLE_FORM_CLASS: &str = "17816ebc-4068-496e-adc4-8879945a832f";
+
+/// Platform class UUID of `CubeForm` (`ExternalDataSourceCubeForm`) collection.
+pub const EXTERNAL_DATA_SOURCE_CUBE_FORM_CLASS: &str = "3448e506-5add-4fce-a604-7305466b2d8e";
+
+/// Platform class UUID of `DimensionTableForm` collection.
+pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM_CLASS: &str =
+    "2367cec0-5648-49d7-95f0-76d387653517";
+
 /// Typed-value class UUID for `ApplicationUsePurpose` entries in `{N,{"#",<class>,<code>}...}`.
 pub const USE_PURPOSE_CLASS: &str = "36a8e346-9aaa-4af9-bdbd-83be3c177977";
 
@@ -189,18 +211,63 @@ pub const CATALOG_FORM: ClassSchema = ClassSchema {
 };
 
 /// `class DocumentForm extends BasicForm` (descriptor only).
-pub const DOCUMENT_FORM: ClassSchema = ClassSchema {
-    class: MdClass::DocumentForm,
-    parents: &[MdClass::BasicForm],
-    is_abstract: false,
-    header: None,
-    fields: &[],
-    transient: &[],
-    produced_types: &[],
-    inline_children: &[],
-    xml_order: None,
-    edt_order: None,
-};
+pub const DOCUMENT_FORM: ClassSchema = form_subclass(MdClass::DocumentForm);
+pub const EXCHANGE_PLAN_FORM: ClassSchema = form_subclass(MdClass::ExchangePlanForm);
+pub const CHART_OF_CHARACTERISTIC_TYPES_FORM: ClassSchema =
+    form_subclass(MdClass::ChartOfCharacteristicTypesForm);
+pub const CHART_OF_ACCOUNTS_FORM: ClassSchema = form_subclass(MdClass::ChartOfAccountsForm);
+pub const CHART_OF_CALCULATION_TYPES_FORM: ClassSchema =
+    form_subclass(MdClass::ChartOfCalculationTypesForm);
+pub const BUSINESS_PROCESS_FORM: ClassSchema = form_subclass(MdClass::BusinessProcessForm);
+pub const TASK_FORM: ClassSchema = form_subclass(MdClass::TaskForm);
+pub const ENUM_FORM: ClassSchema = form_subclass(MdClass::EnumForm);
+pub const DOCUMENT_JOURNAL_FORM: ClassSchema = form_subclass(MdClass::DocumentJournalForm);
+pub const REPORT_FORM: ClassSchema = form_subclass(MdClass::ReportForm);
+pub const DATA_PROCESSOR_FORM: ClassSchema = form_subclass(MdClass::DataProcessorForm);
+
+const fn form_subclass(class: MdClass) -> ClassSchema {
+    ClassSchema {
+        class,
+        parents: &[MdClass::BasicForm],
+        is_abstract: false,
+        header: None,
+        fields: &[],
+        transient: &[],
+        produced_types: &[],
+        inline_children: &[],
+        xml_order: None,
+        edt_order: None,
+    }
+}
+
+const fn owned_form_class(class: MdClass) -> ClassSchema {
+    ClassSchema {
+        class,
+        parents: &[MdClass::BasicForm],
+        is_abstract: false,
+        header: None,
+        fields: &[],
+        transient: &[],
+        produced_types: &[],
+        inline_children: &[],
+        xml_order: None,
+        edt_order: None,
+    }
+}
+
+pub const INFORMATION_REGISTER_FORM: ClassSchema =
+    owned_form_class(MdClass::InformationRegisterForm);
+pub const ACCUMULATION_REGISTER_FORM: ClassSchema =
+    owned_form_class(MdClass::AccumulationRegisterForm);
+pub const ACCOUNTING_REGISTER_FORM: ClassSchema = owned_form_class(MdClass::AccountingRegisterForm);
+pub const CALCULATION_REGISTER_FORM: ClassSchema =
+    owned_form_class(MdClass::CalculationRegisterForm);
+pub const EXTERNAL_DATA_SOURCE_TABLE_FORM: ClassSchema =
+    owned_form_class(MdClass::ExternalDataSourceTableForm);
+pub const EXTERNAL_DATA_SOURCE_CUBE_FORM: ClassSchema =
+    owned_form_class(MdClass::ExternalDataSourceCubeForm);
+pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM: ClassSchema =
+    owned_form_class(MdClass::ExternalDataSourceDimensionTableForm);
 
 const REV_13_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
@@ -276,30 +343,48 @@ pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
     compatibility_rules: &[],
 }];
 
-pub const CATALOG_FORM_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::CatalogForm,
-    base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "13",
-        arity: 5,
-        slots: REV_13_SLOTS,
-    },
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
+    BaseObjectSchema {
+        kind,
+        base_profile: ProfileId::V8_3_27,
+        revision: RevisionSpec {
+            revision_tag: "13",
+            arity: 5,
+            slots: REV_13_SLOTS,
+        },
+        fields: &[],
+        child_collection_class: None,
+        child_xml_tag: None,
+        child_edt_tag: None,
+    }
+}
 
-pub const DOCUMENT_FORM_BASE: BaseObjectSchema = BaseObjectSchema {
-    kind: ObjectKind::DocumentForm,
-    base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "13",
-        arity: 5,
-        slots: REV_13_SLOTS,
-    },
-    fields: &[],
-    child_collection_class: None,
-    child_xml_tag: None,
-    child_edt_tag: None,
-};
+pub const CATALOG_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::CatalogForm);
+pub const DOCUMENT_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DocumentForm);
+pub const EXCHANGE_PLAN_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::ExchangePlanForm);
+pub const CHART_OF_CHARACTERISTIC_TYPES_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ChartOfCharacteristicTypesForm);
+pub const CHART_OF_ACCOUNTS_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ChartOfAccountsForm);
+pub const CHART_OF_CALCULATION_TYPES_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ChartOfCalculationTypesForm);
+pub const BUSINESS_PROCESS_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::BusinessProcessForm);
+pub const TASK_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::TaskForm);
+pub const ENUM_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::EnumForm);
+pub const DOCUMENT_JOURNAL_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DocumentJournalForm);
+pub const REPORT_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::ReportForm);
+pub const DATA_PROCESSOR_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DataProcessorForm);
+pub const INFORMATION_REGISTER_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::InformationRegisterForm);
+pub const ACCUMULATION_REGISTER_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::AccumulationRegisterForm);
+pub const ACCOUNTING_REGISTER_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::AccountingRegisterForm);
+pub const CALCULATION_REGISTER_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::CalculationRegisterForm);
+pub const EXTERNAL_DATA_SOURCE_TABLE_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ExternalDataSourceTableForm);
+pub const EXTERNAL_DATA_SOURCE_CUBE_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ExternalDataSourceCubeForm);
+pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM_BASE: BaseObjectSchema =
+    form_base(ObjectKind::ExternalDataSourceDimensionTableForm);

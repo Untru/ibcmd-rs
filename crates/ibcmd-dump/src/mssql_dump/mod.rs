@@ -10916,18 +10916,55 @@ fn parse_indexed_generated_types_from_text(
     let mut entries = Vec::new();
     let header_index = metadata_header_field_index(&fields, &row.file_name);
 
+    // Historical charts and registers keep their generated type pairs. Use
+    // the matching schema for both the slots and the DCS type-set policy.
+    use ibcmd_format_schema::{
+        basic_db_object, basic_register, chart_of_characteristic_types as chart, enum_object,
+    };
+    let schema_code = match basic_db_object::owner_kind_and_folder_with_header(
+        object_code,
+        fields.len(),
+        header_index,
+    ) {
+        Some((chart::KIND, _)) => chart::BASE.revision.revision_tag.parse().ok()?,
+        Some((enum_object::KIND, _)) => enum_object::BASE.revision.revision_tag.parse().ok()?,
+        _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
+    };
     for schema in raw_generated_type_schemas() {
-        if schema.matches(object_code, header_index, &fields) {
+        if schema.matches(schema_code, header_index, &fields) {
             push_indexed_generated_type_slots(
                 &mut entries,
                 &fields,
                 schema.slots,
-                object_code,
+                schema_code,
                 &header.name,
             );
         }
     }
 
+    // Accounting revision 20 shares the type prefix of 21 but the numeric
+    // code of modern Enum and Report. Only the register header disambiguates it.
+    if object_code == 20
+        && matches!(
+            basic_register::owner_kind_and_folder(object_code, fields.len(), header_index),
+            Some((ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND, _))
+        )
+    {
+        let start_index = ibcmd_format_schema::accounting_register::REV_21_SLOTS
+            .iter()
+            .position(|slot| {
+                matches!(
+                    slot,
+                    ibcmd_format_schema::SlotAccounting::GeneratedTypeId(_)
+                )
+            })?;
+        push_indexed_accounting_register_generated_type_entries(
+            &mut entries,
+            &fields,
+            start_index,
+            &header.name,
+        );
+    }
     if object_code == 21 {
         let register_kind = if is_code21_accounting_register_fields(&fields, &row.file_name) {
             "AccountingRegister"

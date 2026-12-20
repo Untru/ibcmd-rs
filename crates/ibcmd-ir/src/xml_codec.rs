@@ -200,19 +200,10 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
                 }
             }
             Event::Text(e) => {
-                if let Some(top) = stack.last_mut() {
-                    let s = e.decode()?.into_owned();
-                    let unescaped = quick_xml::escape::unescape(&s)?.into_owned();
-                    // Typed strings preserve a literal CR before the stored line break.
-                    // Scalar fields normalize their own text when required.
-                    top.text.push_str(&unescaped);
-                }
+                let s = e.decode()?;
+                push_xml_text(&mut stack, &quick_xml::escape::unescape(&s)?);
             }
-            Event::CData(e) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&e.decode()?);
-                }
-            }
+            Event::CData(e) => push_xml_text(&mut stack, &e.decode()?),
             Event::GeneralRef(e) => {
                 if let Some(top) = stack.last_mut() {
                     if let Some(ch) = e.resolve_char_ref()? {
@@ -332,6 +323,29 @@ fn xsi_type_attr(node: &XmlNode) -> Option<&str> {
     })
 }
 
+// Common metadata expands logical LF on write. Normalize physical line
+// endings before appending character references: &#xD; is data. DB objects
+// and nested typed values retain their literal CRLF.
+fn push_xml_text(stack: &mut [XmlNode], text: &str) {
+    if let Some((node, parents)) = stack.split_last_mut() {
+        if text.contains('\r')
+            && node.local == "content"
+            && let [root, owner, props, _, item] = parents
+            && root.local == "MetaDataObject"
+            && props.local == "Properties"
+            && item.local == "item"
+            && ObjectKind::ALL.iter().any(|kind| {
+                kind.xml_name() == owner.local
+                    && crate::db_object_codec::db_wire_spec(*kind).is_none()
+            })
+        {
+            node.text.push_str(&normalize_lf(text));
+        } else {
+            node.text.push_str(text);
+        }
+    }
+}
+
 fn normalize_lf(text: &str) -> String {
     if text.contains('\r') {
         text.replace("\r\n", "\n")
@@ -367,6 +381,27 @@ pub fn decode_metadata_xml_node(
     Ok(object)
 }
 
+/// A sparse XML patch keeps the generated type identities of its active row.
+/// The ordinary XML decoder still requires a complete InternalInfo section.
+pub fn decode_xml_patch(
+    node: &XmlNode,
+    active: &IrObject,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    let object = decode_xml_object_node_with_types(
+        node,
+        active.kind,
+        profile,
+        true,
+        resolver,
+        &[],
+        Some(&active.generated_types),
+    )?;
+    validate_profile_compatibility(&object, profile)?;
+    Ok(object)
+}
+
 fn decode_xml_object_node(
     obj_node: &XmlNode,
     kind: ObjectKind,
@@ -374,6 +409,26 @@ fn decode_xml_object_node(
     strict_unknown: bool,
     resolver: &dyn RefResolver,
     ancestor_namespaces: &[&[(String, String)]],
+) -> Result<IrObject> {
+    decode_xml_object_node_with_types(
+        obj_node,
+        kind,
+        profile,
+        strict_unknown,
+        resolver,
+        ancestor_namespaces,
+        None,
+    )
+}
+
+fn decode_xml_object_node_with_types(
+    obj_node: &XmlNode,
+    kind: ObjectKind,
+    profile: ProfileId,
+    strict_unknown: bool,
+    resolver: &dyn RefResolver,
+    ancestor_namespaces: &[&[(String, String)]],
+    active_types: Option<&[crate::ir::GeneratedTypeIr]>,
 ) -> Result<IrObject> {
     let schema = ResolvedSchema::resolve_cached(kind, profile);
     let uuid = obj_node
@@ -392,10 +447,20 @@ fn decode_xml_object_node(
     obj_namespaces.extend_from_slice(ancestor_namespaces);
     obj_namespaces.push(&obj_node.namespaces);
 
-    if !schema.produced_types.is_empty() {
+    if let Some(types) = active_types {
+        object.generated_types = types.to_vec();
+    } else if !schema.produced_types.is_empty() {
         let internal = obj_node
             .child("InternalInfo")
             .ok_or_else(|| anyhow!("<{}> missing <InternalInfo>", kind.xml_name()))?;
+        if kind == ObjectKind::ExchangePlan {
+            let id = internal
+                .child_text("ThisNode")
+                .map(str::trim)
+                .filter(|id| is_uuid(id))
+                .ok_or_else(|| anyhow!("missing or invalid ExchangePlan ThisNode"))?;
+            object.this_node = Some(id.to_ascii_lowercase());
+        }
         for child in &internal.children {
             if child.local != "GeneratedType" {
                 continue;
@@ -484,7 +549,25 @@ fn decode_xml_object_node(
             resolver,
             &prop_namespaces,
         )?;
+        // A cube resource inherits BasicFeature but its wire projection
+        // omits LinkByType. Do not silently discard an explicit link.
+        if kind == ObjectKind::ExternalDataSourceCubeResource
+            && matches!(value, IrValue::LinkByType(Some(_)))
+        {
+            bail!("ExternalDataSourceCubeResource cannot store LinkByType");
+        }
         object.set(spec.id, value);
+    }
+
+    // The versioned EnumValue tuple always carries a colour, even when
+    // the optional Designer property is absent.
+    if let Some(spec) = schema.field(ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR)
+        && object.get(spec.id).is_none()
+    {
+        object.set(
+            spec.id,
+            IrValue::parse_text(spec.value_kind, spec.xml.default_xml)?,
+        );
     }
 
     if is_strict_ws_client {
@@ -505,6 +588,23 @@ fn decode_xml_object_node(
         }
     }
 
+    // Adopted `Constant` omitting `<Type>` inherits its base configuration's `Type` if available.
+    if kind == ObjectKind::Constant
+        && object.is_adopted()
+        && object
+            .get(ibcmd_format_schema::basic_feature::F_TYPE)
+            .is_none()
+        && let Some(base_id) = object
+            .get(ibcmd_format_schema::md_object::F_EXTENDED_OBJECT)
+            .and_then(IrValue::as_str)
+        && let Some(inherited) = resolver.external_constant_pattern(base_id)
+    {
+        object.set(
+            ibcmd_format_schema::basic_feature::F_TYPE,
+            IrValue::TypePattern(inherited),
+        );
+    }
+
     if let Some(child_objects) = obj_node.child("ChildObjects") {
         let mut child_ns = obj_namespaces.clone();
         child_ns.push(&child_objects.namespaces);
@@ -518,10 +618,7 @@ fn decode_xml_object_node(
                 &child_ns,
                 &mut object,
             )?;
-        } else if matches!(
-            kind,
-            ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection
-        ) {
+        } else if ibcmd_format_schema::basic_tabular_section::is_tabular_section_kind(kind) {
             for child in &child_objects.children {
                 if child.local != "Attribute" {
                     if strict_unknown {
@@ -534,7 +631,9 @@ fn decode_xml_object_node(
                 }
                 object.children.push(decode_xml_object_node(
                     child,
-                    ObjectKind::TabularSectionAttribute,
+                    ibcmd_format_schema::basic_tabular_section::tabular_section_attribute_kind(
+                        kind,
+                    ),
                     profile,
                     strict_unknown,
                     resolver,
@@ -553,6 +652,58 @@ fn decode_xml_object_node(
                     continue;
                 }
                 object.child_names.push(child.text.trim().to_owned());
+            }
+        } else if kind == ObjectKind::FilterCriterion {
+            for child in &child_objects.children {
+                match child.local.as_str() {
+                    "Form" => {
+                        object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                            kind: ObjectKind::Form,
+                            xml_tag: "Form".to_owned(),
+                            short_name: child.text.trim().to_owned(),
+                            uuid: String::new(),
+                        });
+                    }
+                    "Command" => {
+                        object.children.push(decode_xml_object_node(
+                            child,
+                            ObjectKind::FilterCriterionCommand,
+                            profile,
+                            strict_unknown,
+                            resolver,
+                            &child_ns,
+                        )?);
+                    }
+                    other if strict_unknown => {
+                        bail!("{kind:?}@{profile:?}: unexpected child <{other}> in <ChildObjects>");
+                    }
+                    _ => {}
+                }
+            }
+        } else if kind == ObjectKind::SettingsStorage {
+            for child in &child_objects.children {
+                match child.local.as_str() {
+                    "Form" => {
+                        object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                            kind: ObjectKind::Form,
+                            xml_tag: "Form".to_owned(),
+                            short_name: child.text.trim().to_owned(),
+                            uuid: String::new(),
+                        });
+                    }
+                    "Template" => {
+                        object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                            kind: ObjectKind::Template,
+                            xml_tag: "Template".to_owned(),
+                            short_name: child.text.trim().to_owned(),
+                            uuid: String::new(),
+                        });
+                    }
+                    other if strict_unknown => {
+                        bail!("{kind:?}@{profile:?}: unexpected child <{other}> in <ChildObjects>");
+                    }
+                    _ => {}
+                }
             }
         } else if !schema.inline_children.is_empty() {
             for child in &child_objects.children {
@@ -582,11 +733,24 @@ fn decode_xml_object_node(
         }
     }
 
-    object.header = Some(crate::ir::header_from_fields(
-        &object,
-        schema,
-        &object.uuid.clone(),
-    ));
+    let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
+    if kind == ObjectKind::Enum
+        && object.is_adopted()
+        && obj_node.child("InternalInfo").is_some_and(|internal| {
+            internal.children.iter().any(|field| {
+                field.local == "PropertyState"
+                    && field.child_text("Property") == Some("ManagerModule")
+                    && field.child_text("State") == Some("Extended")
+            })
+        })
+    {
+        let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")
+            .expect("Enum manager module");
+        header
+            .property_states
+            .push((guid.into(), crate::PropertyState::Extended));
+    }
+    object.header = Some(header);
     Ok(object)
 }
 
@@ -806,7 +970,6 @@ fn decode_db_child_objects(
     ancestor_namespaces: &[&[(String, String)]],
     object: &mut IrObject,
 ) -> Result<()> {
-    use ibcmd_format_schema::basic_db_object::DbCollectionKind;
     for child in &child_objects.children {
         let matched = db_spec
             .collections
@@ -822,53 +985,23 @@ fn decode_db_child_objects(
             }
             continue;
         };
-        match coll.kind {
-            DbCollectionKind::Attributes(attr_kind) => {
-                object.children.push(decode_xml_object_node(
-                    child,
-                    attr_kind,
-                    profile,
-                    strict_unknown,
-                    resolver,
-                    ancestor_namespaces,
-                )?);
-            }
-            DbCollectionKind::TabularSections(ts_kind) => {
-                object.children.push(decode_xml_object_node(
-                    child,
-                    ts_kind,
-                    profile,
-                    strict_unknown,
-                    resolver,
-                    ancestor_namespaces,
-                )?);
-            }
-            DbCollectionKind::Commands { kind: cmd_kind, .. } => {
-                object.children.push(decode_xml_object_node(
-                    child,
-                    cmd_kind,
-                    profile,
-                    strict_unknown,
-                    resolver,
-                    ancestor_namespaces,
-                )?);
-            }
-            DbCollectionKind::Forms(form_kind) => {
-                object.owned_refs.push(crate::ir::OwnedChildRefIr {
-                    kind: form_kind,
-                    xml_tag: "Form".to_owned(),
-                    short_name: child.text.trim().to_owned(),
-                    uuid: String::new(),
-                });
-            }
-            DbCollectionKind::Templates => {
-                object.owned_refs.push(crate::ir::OwnedChildRefIr {
-                    kind: ObjectKind::Template,
-                    xml_tag: "Template".to_owned(),
-                    short_name: child.text.trim().to_owned(),
-                    uuid: String::new(),
-                });
-            }
+        let kind = coll.kind.child_kind();
+        if coll.kind.is_owned_ref() {
+            object.owned_refs.push(crate::ir::OwnedChildRefIr {
+                kind,
+                xml_tag: coll.xml_tag.to_owned(),
+                short_name: child.text.trim().to_owned(),
+                uuid: String::new(),
+            });
+        } else {
+            object.children.push(decode_xml_object_node(
+                child,
+                kind,
+                profile,
+                strict_unknown,
+                resolver,
+                ancestor_namespaces,
+            )?);
         }
     }
     Ok(())
@@ -903,31 +1036,9 @@ fn decode_xml_field(
     ancestor_namespaces: &[&[(String, String)]],
 ) -> Result<IrValue> {
     match kind {
-        ValueKind::Localized => {
-            let mut pairs = decode_localized_xml(node)?;
-            // DB descriptors distinguish literal CRLF from LF. Common
-            // metadata serializers expand each logical LF to CRLF on write.
-            if !matches!(
-                owner_kind,
-                ObjectKind::Catalog
-                    | ObjectKind::Document
-                    | ObjectKind::CatalogAttribute
-                    | ObjectKind::DocumentAttribute
-                    | ObjectKind::CatalogCommand
-                    | ObjectKind::DocumentCommand
-                    | ObjectKind::CatalogTabularSection
-                    | ObjectKind::DocumentTabularSection
-                    | ObjectKind::TabularSectionAttribute
-            ) {
-                for (_, text) in &mut pairs {
-                    if text.contains('\r') {
-                        *text = normalize_lf(text);
-                    }
-                }
-            }
-            Ok(IrValue::Localized(pairs))
-        }
-        ValueKind::DesignTimeRefList { expected_kind } => {
+        ValueKind::Localized => Ok(IrValue::Localized(decode_localized_xml(node)?)),
+        ValueKind::DesignTimeRefList { expected_kind }
+        | ValueKind::CompactDesignTimeRefList { expected_kind } => {
             if !node.text.trim().is_empty() {
                 bail!("<{}> holds unexpected direct text", node.local);
             }
@@ -946,6 +1057,22 @@ fn decode_xml_field(
             }
             Ok(IrValue::RefList(refs))
         }
+        ValueKind::FunctionalOptionContent => {
+            let mut refs = Vec::with_capacity(node.children.len());
+            for item in &node.children {
+                if item.local != "Object" {
+                    bail!("<{}> holds unexpected child <{}>", node.local, item.local);
+                }
+                let text = item.text.trim();
+                if !text.is_empty() {
+                    refs.push(text.to_owned());
+                }
+            }
+            Ok(IrValue::RefList(refs))
+        }
+        ValueKind::CommonAttributeContent => Ok(IrValue::CommonAttributeContent(
+            crate::typed_value::decode_common_attribute_content_xml(node)?,
+        )),
         ValueKind::XdtoQName { .. } => decode_xml_xdto_qname(node, ancestor_namespaces),
         ValueKind::XdtoPackageList => decode_xml_xdto_packages(node),
         ValueKind::KeyValueStringList => decode_xml_key_value_strings(node, ancestor_namespaces),
@@ -958,6 +1085,41 @@ fn decode_xml_field(
                 fields.push(item.text.trim().to_owned());
             }
             Ok(IrValue::FieldRefList(fields))
+        }
+        ValueKind::StandardTabularSections => {
+            let mut sections = Vec::new();
+            for item in &node.children {
+                if item.local != "StandardTabularSection" {
+                    bail!("invalid StandardTabularSections child {}", item.local);
+                }
+                let loc = |name: &str| {
+                    item.child(name)
+                        .map(decode_localized_xml)
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                };
+                sections.push(crate::ir::StandardSectionIr {
+                    name: item
+                        .attr("name")
+                        .ok_or_else(|| anyhow!("missing standard section name"))?
+                        .to_owned(),
+                    synonym: loc("Synonym")?,
+                    comment: item.child_text("Comment").unwrap_or_default().to_owned(),
+                    tool_tip: loc("ToolTip")?,
+                    fill_checking: item
+                        .child_text("FillChecking")
+                        .ok_or_else(|| anyhow!("missing standard section FillChecking"))?
+                        .to_owned(),
+                    attributes: item
+                        .child("StandardAttributes")
+                        .map(|attrs| {
+                            crate::typed_value::decode_standard_attributes_xml(attrs, resolver)
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
+                });
+            }
+            Ok(IrValue::StandardTabularSections(sections))
         }
         ValueKind::StandardAttributes => Ok(IrValue::StandardAttributes(
             crate::typed_value::decode_standard_attributes_xml(node, resolver)?,
@@ -1021,7 +1183,8 @@ fn decode_xml_field(
                 normalize_lf(&node.text)
             }))
         }
-        other => IrValue::parse_text(other, Some(&node.text)),
+        other => IrValue::parse_text(other, Some(&node.text))
+            .map_err(|error| anyhow!("{owner_kind:?}.{}: {error:#}", node.local)),
     }
 }
 
@@ -1082,7 +1245,37 @@ fn encode_metadata_xml_with_schema(
         out.push_str(XML_HEADER_2_20);
     }
 
-    encode_xml_object_node(&mut out, object, profile, schema, resolver, "\t", "")?;
+    let path;
+    let parent = if matches!(
+        object.kind,
+        ObjectKind::ExternalDataSourceTable
+            | ObjectKind::ExternalDataSourceCube
+            | ObjectKind::ExternalDataSourceCubeDimensionTable
+    ) {
+        let full = resolver
+            .name_of(&object.uuid)
+            .ok_or_else(|| anyhow!("missing external source owner"))?;
+        let (owner, _) = full
+            .rsplit_once(&format!(".{}.", object.kind.xml_name()))
+            .ok_or_else(|| anyhow!("invalid external source owner"))?;
+        path = owner
+            .split('.')
+            .skip(1)
+            .step_by(2)
+            .collect::<Vec<_>>()
+            .join(".");
+        path.as_str()
+    } else if object.kind == ObjectKind::Recalculation {
+        resolver
+            .name_of(&object.uuid)
+            .and_then(|name| name.strip_prefix("CalculationRegister."))
+            .and_then(|s| s.split_once(".Recalculation."))
+            .map(|(register, _)| register)
+            .ok_or_else(|| anyhow!("missing calculation register owner for {}", object.uuid))?
+    } else {
+        ""
+    };
+    encode_xml_object_node(&mut out, object, profile, schema, resolver, "\t", parent)?;
     out.push_str("</MetaDataObject>");
     Ok(out)
 }
@@ -1111,6 +1304,12 @@ fn encode_xml_object_node(
             out.push_str(&format!("{inner_indent}<InternalInfo/>\r\n"));
         } else {
             out.push_str(&format!("{inner_indent}<InternalInfo>\r\n"));
+            if let Some(node) = &object.this_node {
+                out.push_str(&format!(
+                    "{prop_indent}<xr:ThisNode>{}</xr:ThisNode>\r\n",
+                    escape_xml(node)
+                ));
+            }
             for produced in schema.produced_types {
                 let gt = object.generated_type(produced.category).ok_or_else(|| {
                     anyhow!(
@@ -1143,11 +1342,17 @@ fn encode_xml_object_node(
                 ));
                 out.push_str(&format!("{prop_indent}</xr:GeneratedType>\r\n"));
             }
+            if object.enum_manager_extended() {
+                out.push_str(&format!("{prop_indent}<xr:PropertyState>\r\n{prop_indent}\t<xr:Property>ManagerModule</xr:Property>\r\n{prop_indent}\t<xr:State>Extended</xr:State>\r\n{prop_indent}</xr:PropertyState>\r\n"));
+            }
             out.push_str(&format!("{inner_indent}</InternalInfo>\r\n"));
         }
     }
 
     let adopted_db = object.checked_db_extension(schema)?.is_some();
+    if adopted_db && object.kind == ObjectKind::EnumValue {
+        out.push_str(&format!("{inner_indent}<InternalInfo/>\r\n"));
+    }
     out.push_str(&format!("{inner_indent}<Properties>\r\n"));
     for spec in schema.xml_fields_iter() {
         if adopted_db && object.inherited_db_field(spec) {
@@ -1175,7 +1380,13 @@ fn encode_xml_object_node(
                         | ValueKind::Uuid
                         | ValueKind::Localized
                         | ValueKind::DesignTimeRef { .. }
+                        | ValueKind::WrappedDesignTimeRef { .. }
                         | ValueKind::DesignTimeRefList { .. }
+                        | ValueKind::CompactDesignTimeRefList { .. }
+                        | ValueKind::FunctionalOptionContent
+                        | ValueKind::CommonAttributeContent
+                        | ValueKind::Handler
+                        | ValueKind::EventName
                         | ValueKind::XdtoQName { .. }
                         | ValueKind::XdtoPackageList
                         | ValueKind::FieldRefList
@@ -1206,6 +1417,8 @@ fn encode_xml_object_node(
                         | ValueKind::StyleValue
                         | ValueKind::Enum(_)
                         | ValueKind::VersionToken
+                        | ValueKind::StandardTabularSections
+                        | ValueKind::EnumValueColor
                         | ValueKind::StandardAttributes => {
                             bail!(
                                 "{:?}@{profile:?}: missing required field `{}` (no XML default)",
@@ -1218,6 +1431,15 @@ fn encode_xml_object_node(
             }
             continue;
         };
+        if object.kind == ObjectKind::FilterCriterion
+            && spec.id == ibcmd_format_schema::filter_criterion::F_TYPE
+            && let IrValue::TypePattern(pattern) = value
+        {
+            let nodes = crate::type_pattern::encode_designer(pattern, resolver)?;
+            if nodes.iter().any(|n| n.tag == "TypeId") {
+                bail!("FilterCriterion type contains an unresolved type id");
+            }
+        }
         write_xml_field(out, &prop_indent, object.kind, spec, value, resolver)?;
     }
     out.push_str(&format!("{inner_indent}</Properties>\r\n"));
@@ -1237,10 +1459,7 @@ fn encode_xml_object_node(
             &next_parent,
             resolver,
         )?;
-    } else if matches!(
-        object.kind,
-        ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection
-    ) {
+    } else if ibcmd_format_schema::basic_tabular_section::is_tabular_section_kind(object.kind) {
         if object.children.is_empty() {
             out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
         } else {
@@ -1269,6 +1488,51 @@ fn encode_xml_object_node(
                     "{prop_indent}<{child_tag}>{}</{child_tag}>\r\n",
                     escape_xml(child_name)
                 ));
+            }
+            out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
+        }
+    } else if object.kind == ObjectKind::FilterCriterion {
+        if object.owned_refs.is_empty() && object.children.is_empty() {
+            out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
+        } else {
+            out.push_str(&format!("{inner_indent}<ChildObjects>\r\n"));
+            for owned in object.owned_refs.iter().filter(|r| r.xml_tag == "Form") {
+                out.push_str(&format!(
+                    "{prop_indent}<Form>{}</Form>\r\n",
+                    escape_xml(&owned.short_name)
+                ));
+            }
+            let cmd_schema =
+                ResolvedSchema::resolve_cached(ObjectKind::FilterCriterionCommand, profile);
+            for child in object
+                .children
+                .iter()
+                .filter(|c| c.kind == ObjectKind::FilterCriterionCommand)
+            {
+                encode_xml_object_node(
+                    out,
+                    child,
+                    profile,
+                    cmd_schema,
+                    resolver,
+                    &prop_indent,
+                    &next_parent,
+                )?;
+            }
+            out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
+        }
+    } else if object.kind == ObjectKind::SettingsStorage {
+        if object.owned_refs.is_empty() {
+            out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
+        } else {
+            out.push_str(&format!("{inner_indent}<ChildObjects>\r\n"));
+            for tag in ["Form", "Template"] {
+                for owned in object.owned_refs.iter().filter(|r| r.xml_tag == tag) {
+                    out.push_str(&format!(
+                        "{prop_indent}<{tag}>{}</{tag}>\r\n",
+                        escape_xml(&owned.short_name)
+                    ));
+                }
             }
             out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
         }
@@ -1318,6 +1582,21 @@ fn write_db_child_objects(
     let child_indent = format!("{indent}\t");
     out.push_str(&format!("{indent}<ChildObjects>\r\n"));
     for &tag in db_spec.child_xml_order {
+        // EDT embeds recalculations. Designer stores the body separately,
+        // so its owner contains only the reference, as in a DB descriptor.
+        if db_spec
+            .collections
+            .iter()
+            .any(|c| c.xml_tag == tag && c.kind.is_owned_ref())
+        {
+            for owned in object.owned_refs.iter().filter(|r| r.xml_tag == tag) {
+                out.push_str(&format!(
+                    "{child_indent}<{tag}>{}</{tag}>\r\n",
+                    escape_xml(&owned.short_name)
+                ));
+            }
+            continue;
+        }
         for child in object.children.iter().filter(|c| c.kind.xml_name() == tag) {
             let child_schema = ResolvedSchema::resolve_cached(child.kind, profile);
             encode_xml_object_node(
@@ -1329,12 +1608,6 @@ fn write_db_child_objects(
                 &child_indent,
                 parent_name_path,
             )?;
-        }
-        for owned in object.owned_refs.iter().filter(|r| r.xml_tag == tag) {
-            out.push_str(&format!(
-                "{child_indent}<{tag}>{}</{tag}>\r\n",
-                escape_xml(&owned.short_name)
-            ));
         }
     }
     out.push_str(&format!("{indent}</ChildObjects>\r\n"));
@@ -1483,14 +1756,26 @@ fn write_xml_field(
                 }
             } else {
                 out.push_str(&format!("{indent}<{tag}>\r\n"));
-                for r in refs {
-                    out.push_str(&format!(
-                        "{indent}\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
-                        escape_xml(r)
-                    ));
+                if value_kind == ValueKind::FunctionalOptionContent {
+                    for r in refs {
+                        out.push_str(&format!(
+                            "{indent}\t<xr:Object>{}</xr:Object>\r\n",
+                            escape_xml(r)
+                        ));
+                    }
+                } else {
+                    for r in refs {
+                        out.push_str(&format!(
+                            "{indent}\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
+                            escape_xml(r)
+                        ));
+                    }
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
+        }
+        IrValue::CommonAttributeContent(items) => {
+            crate::typed_value::write_common_attribute_content_xml(out, indent, tag, items);
         }
         IrValue::XdtoQName { namespace, name } => {
             if namespace.is_empty() && name.is_empty() {
@@ -1597,6 +1882,38 @@ fn write_xml_field(
                         "{indent}\t<xr:Field>{}</xr:Field>\r\n",
                         escape_xml(f)
                     ));
+                }
+                out.push_str(&format!("{indent}</{tag}>\r\n"));
+            }
+        }
+        IrValue::StandardTabularSections(sections) => {
+            use crate::typed_value::{
+                write_leaf, write_localized_xml, write_standard_attributes_xml,
+            };
+            if !sections.is_empty() {
+                out.push_str(&format!("{indent}<{tag}>\r\n"));
+                let inner = format!("{indent}\t\t");
+                for section in sections {
+                    out.push_str(&format!(
+                        "{indent}\t<xr:StandardTabularSection name=\"{}\">\r\n",
+                        escape_xml_attr(&section.name)
+                    ));
+                    write_localized_xml(out, &inner, "xr:Synonym", &section.synonym);
+                    write_leaf(out, &inner, "xr:Comment", &section.comment);
+                    write_localized_xml(out, &inner, "xr:ToolTip", &section.tool_tip);
+                    write_leaf(out, &inner, "xr:FillChecking", &section.fill_checking);
+                    if section.attributes.is_empty() {
+                        write_leaf(out, &inner, "xr:StandardAttributes", "");
+                    } else {
+                        write_standard_attributes_xml(
+                            out,
+                            &inner,
+                            "xr:StandardAttributes",
+                            &section.attributes,
+                            resolver,
+                        )?;
+                    }
+                    out.push_str(&format!("{indent}\t</xr:StandardTabularSection>\r\n"));
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
@@ -1823,6 +2140,36 @@ mod tests {
     use super::*;
     use ibcmd_format_schema::language as lang_schema;
     use ibcmd_format_schema::{FieldId, SchemaRevision};
+
+    #[test]
+    fn module_synonym_distinguishes_physical_newline_from_explicit_cr() -> Result<()> {
+        use crate::brace_codec::{decode_common_module_row, encode_common_module_row};
+        use ibcmd_format_schema::md_object::F_SYNONYM;
+
+        let xml = concat!(
+            "<MetaDataObject xmlns:v8=\"http://v8.1c.ru/8.1/data/core\">",
+            "<CommonModule uuid=\"11111111-1111-4111-8111-111111111111\">",
+            "<Properties><Name>Library</Name><Synonym><v8:item><v8:lang>en</v8:lang>",
+            "<v8:content>A\r\nB&#xD;\nC</v8:content></v8:item></Synonym><Comment/>",
+            "<Global>false</Global><ClientManagedApplication>false</ClientManagedApplication>",
+            "<Server>true</Server><ExternalConnection>false</ExternalConnection>",
+            "<ClientOrdinaryApplication>false</ClientOrdinaryApplication><ServerCall>false</ServerCall>",
+            "<Privileged>false</Privileged><ReturnValuesReuse>DontUse</ReturnValuesReuse>",
+            "</Properties></CommonModule></MetaDataObject>"
+        );
+        let resolver = MapResolver::default();
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+            let object =
+                decode_metadata_xml(xml.as_bytes(), ObjectKind::CommonModule, profile, true)?;
+            let row = encode_common_module_row(&object, profile, &resolver)?;
+            let restored = decode_common_module_row(&row, profile, &resolver)?;
+            assert_eq!(
+                restored.get(F_SYNONYM),
+                Some(&IrValue::Localized(vec![("en".into(), "A\nB\r\nC".into())]))
+            );
+        }
+        Ok(())
+    }
 
     fn schema_with_v4_field() -> (ResolvedSchema, FieldId) {
         let mut schema = ResolvedSchema::resolve(ObjectKind::Language, ProfileId::V8_3_27);

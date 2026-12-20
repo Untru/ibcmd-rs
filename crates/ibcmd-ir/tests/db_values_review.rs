@@ -81,6 +81,13 @@ fn common_command_tooltip_crlf_is_encoded_once() -> Result<()> {
         object.get(common_command::F_TOOLTIP),
         Some(&IrValue::Localized(vec![("en".into(), "A\nB".into())]))
     );
+    let escaped = xml.replace("A\r\nB", "A&#xD;\nB");
+    let explicit =
+        decode_metadata_xml(escaped.as_bytes(), ObjectKind::CommonCommand, PROFILE, true)?;
+    assert_eq!(
+        explicit.get(common_command::F_TOOLTIP),
+        Some(&IrValue::Localized(vec![("en".into(), "A\r\nB".into())]))
+    );
     let row = encode_common_command_row(&object, PROFILE, &MapResolver::default())?;
     fn contains_tooltip(node: &ibcmd_restructure::brace::Brace) -> bool {
         node.as_str() == Some("A\r\nB")

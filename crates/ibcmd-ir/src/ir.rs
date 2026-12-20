@@ -145,6 +145,17 @@ pub struct ChoiceParameterIr {
     pub value: TypedValueIr,
 }
 
+/// Predefined chart tabular section with its own standard attributes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardSectionIr {
+    pub name: String,
+    pub synonym: LocalizedText,
+    pub comment: String,
+    pub tool_tip: LocalizedText,
+    pub fill_checking: String,
+    pub attributes: Vec<StandardAttributeIr>,
+}
+
 /// Canonical `<xr:StandardAttribute>` property bag entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandardAttributeIr {
@@ -174,6 +185,21 @@ pub struct StandardAttributeIr {
     pub fill_value: TypedValueIr,
     pub mask: String,
     pub choice_parameters: Vec<ChoiceParameterIr>,
+}
+
+/// One authored EDT entry. Omission of `autoRecord` differs from explicit `Allow`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangePlanContentItemIr {
+    pub md_object: String,
+    pub auto_record: Option<String>,
+}
+
+/// Canonical `<xr:Item>` entry inside `CommonAttribute.Content`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonAttributeContentItemIr {
+    pub metadata: String,
+    pub use_mode: String,
+    pub conditional_separation: String,
 }
 
 /// Canonical `<xr:Characteristic>` entry inside `<Characteristics>`.
@@ -271,8 +297,11 @@ pub enum IrValue {
     XdtoPackages(Vec<XdtoPackageRef>),
     /// Ordered `(key, value)` string list (e.g. `WebSocketClient.Headers`).
     KeyValueStrings(Vec<(String, String)>),
+    /// `CommonAttribute.Content` items.
+    CommonAttributeContent(Vec<CommonAttributeContentItemIr>),
     FieldRefList(Vec<String>),
     StandardAttributes(Vec<StandardAttributeIr>),
+    StandardTabularSections(Vec<StandardSectionIr>),
     Characteristics(Vec<CharacteristicIr>),
     TypedValue(TypedValueIr),
     LinkByType(Option<LinkByTypeIr>),
@@ -398,6 +427,8 @@ impl IrValue {
             (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
             (Self::XdtoPackages(v), None) => v.is_empty(),
             (Self::KeyValueStrings(v), None) => v.is_empty(),
+            (Self::CommonAttributeContent(v), None) => v.is_empty(),
+            (Self::StandardTabularSections(v), None) => v.is_empty(),
             (Self::StandardAttributes(v), None) => v.is_empty(),
             (Self::Characteristics(v), None) => v.is_empty(),
             (Self::TypedValue(v), None) => v.is_undefined(),
@@ -432,11 +463,14 @@ impl IrValue {
                     .map_err(|_| anyhow::anyhow!("invalid unsigned integer value `{raw}`"))?;
                 Ok(Self::UInt(value))
             }
-            ValueKind::Str | ValueKind::WrappedStr { .. } => {
-                Ok(Self::Str(text.unwrap_or("").to_owned()))
-            }
+            ValueKind::Str
+            | ValueKind::EnumValueColor
+            | ValueKind::WrappedStr { .. }
+            | ValueKind::Handler
+            | ValueKind::EventName => Ok(Self::Str(text.unwrap_or("").to_owned())),
             ValueKind::Uuid => Ok(Self::Uuid(text.unwrap_or("").trim().to_ascii_lowercase())),
-            ValueKind::DesignTimeRef { expected_kind } => {
+            ValueKind::DesignTimeRef { expected_kind }
+            | ValueKind::WrappedDesignTimeRef { expected_kind } => {
                 let trimmed = text.unwrap_or("").trim();
                 if !trimmed.is_empty()
                     && let Some(expected) = expected_kind
@@ -465,10 +499,14 @@ impl IrValue {
             }
             ValueKind::Localized
             | ValueKind::DesignTimeRefList { .. }
+            | ValueKind::CompactDesignTimeRefList { .. }
+            | ValueKind::FunctionalOptionContent
+            | ValueKind::CommonAttributeContent
             | ValueKind::XdtoQName { .. }
             | ValueKind::XdtoPackageList
             | ValueKind::KeyValueStringList
             | ValueKind::FieldRefList
+            | ValueKind::StandardTabularSections
             | ValueKind::StandardAttributes
             | ValueKind::Characteristics
             | ValueKind::TypedValue
@@ -500,6 +538,10 @@ pub struct IrObject {
     pub header: Option<crate::md_header::MdObjectHeader>,
     /// Generated runtime types (`<InternalInfo><xr:GeneratedType>` / `<producedTypes>`).
     pub generated_types: Vec<GeneratedTypeIr>,
+    /// Exchange-plan node identity (Designer InternalInfo, EDT root attribute).
+    pub this_node: Option<String>,
+    /// Ordered EDT content. In storage this belongs to a separate asset.
+    pub exchange_plan_content: Vec<ExchangePlanContentItemIr>,
     /// A raw adopted section used 0 for an inherited line length. Sparse
     /// XML/EDT lacks this storage detail and writes the platform default 9.
     pub inherited_line_length_zero: bool,
@@ -578,9 +620,14 @@ pub(crate) fn header_from_fields(
             if object.get(field.id).is_some()
                 && let Some(guid) = db_control_id(object.kind, field)
             {
-                header
-                    .property_states
-                    .push((guid.into(), PropertyState::Recorded));
+                let state = if matches!(object.kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                    && field.id == ibcmd_format_schema::md_object::F_SYNONYM
+                {
+                    PropertyState::Extended
+                } else {
+                    PropertyState::Recorded
+                };
+                header.property_states.push((guid.into(), state));
             }
         }
     }
@@ -595,6 +642,8 @@ impl IrObject {
             fields: BTreeMap::new(),
             header: None,
             generated_types: Vec::new(),
+            this_node: None,
+            exchange_plan_content: Vec::new(),
             children: Vec::new(),
             owned_refs: Vec::new(),
             inherited_line_length_zero: false,
@@ -661,9 +710,27 @@ impl IrObject {
 
     pub(crate) fn adopted_db_extension(&self) -> Option<&'static str> {
         let class = match self.kind {
+            ObjectKind::InformationRegister => "InformationRegisterExtension",
+            ObjectKind::AccumulationRegister => "AccumulationRegisterExtension",
+            ObjectKind::AccountingRegister => "AccountingRegisterExtension",
+            ObjectKind::CalculationRegister => "CalculationRegisterExtension",
+            ObjectKind::Enum => "EnumExtension",
+            ObjectKind::EnumValue => "MdObjectExtension",
             ObjectKind::Catalog => "CatalogExtension",
             ObjectKind::Document => "DocumentExtension",
-            ObjectKind::CatalogAttribute
+            ObjectKind::InformationRegisterDimension
+            | ObjectKind::InformationRegisterResource
+            | ObjectKind::InformationRegisterAttribute
+            | ObjectKind::AccumulationRegisterDimension
+            | ObjectKind::AccumulationRegisterResource
+            | ObjectKind::AccumulationRegisterAttribute
+            | ObjectKind::AccountingRegisterDimension
+            | ObjectKind::AccountingRegisterResource
+            | ObjectKind::AccountingRegisterAttribute
+            | ObjectKind::CalculationRegisterDimension
+            | ObjectKind::CalculationRegisterResource
+            | ObjectKind::CalculationRegisterAttribute
+            | ObjectKind::CatalogAttribute
             | ObjectKind::DocumentAttribute
             | ObjectKind::TabularSectionAttribute => "BasicFeatureExtension",
             ObjectKind::CatalogTabularSection | ObjectKind::DocumentTabularSection => {
@@ -672,6 +739,18 @@ impl IrObject {
             _ => return None,
         };
         self.is_adopted().then_some(class)
+    }
+
+    pub(crate) fn enum_manager_extended(&self) -> bool {
+        self.kind == ObjectKind::Enum
+            && self.is_adopted()
+            && self.header.as_ref().is_some_and(|header| {
+                header.property_states.iter().any(|(id, state)| {
+                    *state == PropertyState::Extended
+                        && Some(id.as_str())
+                            == extension_properties::guid_for("Enum", "ManagerModule")
+                })
+            })
     }
 
     /// The direct codecs project ordinary checked fields. The CFE wrappers
@@ -688,6 +767,15 @@ impl IrObject {
                 bail!("{:?}: added values require the CFE projection", self.kind);
             }
             for (guid, state) in &header.property_states {
+                if *state == PropertyState::Extended
+                    && ((matches!(self.kind, ObjectKind::Enum | ObjectKind::EnumValue)
+                        && guid == extension_properties::SYNONYM_PROPERTY)
+                        || (self.kind == ObjectKind::Enum
+                            && Some(guid.as_str())
+                                == extension_properties::guid_for("Enum", "ManagerModule")))
+                {
+                    continue;
+                }
                 if *state != PropertyState::NotControlled
                     && (*state != PropertyState::Recorded
                         || schema.field_by_property_id(guid).is_none())
@@ -740,6 +828,14 @@ impl FormIr {
 
 /// Bidirectional metadata reference resolver (`UUID <-> FullName`).
 pub trait RefResolver {
+    /// Palette names are supplied by the metadata vocabulary at the adapter boundary.
+    fn palette_name(&self, _index: u8) -> Option<String> {
+        None
+    }
+    fn palette_index(&self, _name: &str) -> Option<u8> {
+        None
+    }
+
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
 
@@ -810,6 +906,12 @@ pub trait RefResolver {
     /// Returns `Some(true)` when a declared `Type` pattern is known to exclude `xs:string`
     /// (used to normalize empty-string `FillValue` to `<FillValue xsi:nil="true"/>`).
     fn type_excludes_string(&self, _pattern: &Brace) -> Option<bool> {
+        None
+    }
+
+    /// Returns the inherited `Type` pattern of an extended `Constant` when an
+    /// adopted `Constant` omits `<Type>` in its XML.
+    fn external_constant_pattern(&self, _base_id: &str) -> Option<Brace> {
         None
     }
 }
@@ -904,6 +1006,8 @@ fn check_palette_representability(object: &IrObject, target_profile: ProfileId) 
 /// Fail-closed check: verifies every non-default property stored in `object`
 /// can be losslessly represented in `target_profile`.
 pub fn check_profile_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    use ibcmd_format_schema::enum_object::ENUM_VALUE_COLOR_FIELD;
+
     check_palette_representability(object, target_profile)?;
     let target_schema = ResolvedSchema::resolve_cached(object.kind, target_profile);
     for (&field_id, value) in &object.fields {
@@ -930,6 +1034,14 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
             }
             continue;
         }
+        // XML 2.20 has no EnumValue.Color. Only the implicit automatic
+        // colour can be omitted without losing a palette selection.
+        if object.kind == ObjectKind::EnumValue
+            && field_id == ENUM_VALUE_COLOR_FIELD.id
+            && value.as_str() == ENUM_VALUE_COLOR_FIELD.xml.default_xml
+        {
+            continue;
+        }
         let is_empty_default = matches!(value, IrValue::Enum(None))
             || matches!(value, IrValue::Localized(v) if v.is_empty())
             || matches!(value, IrValue::Str(s) | IrValue::Ref(s) if s.is_empty())
@@ -943,6 +1055,7 @@ pub fn check_profile_representability(object: &IrObject, target_profile: Profile
             )
             || matches!(value, IrValue::XdtoPackages(v) if v.is_empty())
             || matches!(value, IrValue::KeyValueStrings(v) if v.is_empty())
+            || matches!(value, IrValue::CommonAttributeContent(v) if v.is_empty())
             || matches!(value, IrValue::StandardAttributes(v) if v.is_empty())
             || matches!(value, IrValue::Characteristics(v) if v.is_empty())
             || matches!(value, IrValue::TypedValue(v) if v.is_undefined())

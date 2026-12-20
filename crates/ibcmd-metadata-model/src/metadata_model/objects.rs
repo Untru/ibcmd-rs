@@ -1,34 +1,14 @@
-//! Reference objects: Catalog, Document, ExchangePlan, the three charts,
-//! BusinessProcess, Task, Report, DataProcessor, Enum.
-//!
-//! Every kind is `{1,<owner record>,<n>,<collection>...}`: the owner record
-//! is a flat list of slots (generated types, the md header, properties) and
-//! each collection is `{<class uuid>,<count>,<item>...}`, the collections in
-//! uuid order. A kind is a [`Layout`]: its slots named by the XML property
-//! each carries, and its collections -- the model a row is compiled from and,
-//! read the other way, decoded into. The parts every kind composes live in
-//! `objects_parts.rs`: standard attributes, commands, tabular sections,
-//! attribute wrappers, characteristics, field and metadata references.
-//!
-//! Record versions normally follow the configuration's compatibility mode.
-//! The 2.20 patch importer uses the writer layout for catalogs and documents.
-//! 8.3.24 stores the older versions; 8.3.27 adds
-//! `LineNumberLength` to tabular sections, `TypeReductionMode` to standard
-//! attributes and a constant tail to attributes; 8.5.1 adds
-//! `AuxiliaryVariantForm` to reports and colours to enum values.
+//! Shared identity and body references for schema-driven application descriptors.
 
-#[path = "objects_export.rs"]
-pub(crate) mod export;
 #[path = "objects_parts.rs"]
 #[doc(hidden)]
 pub mod parts;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_schema::business_task as task_layout;
 use ibcmd_schema::metadata_kind as kind_name;
 use uuid::Uuid;
 
-use self::parts::{Compat, Obj, restore_crlf};
 use super::brace::Brace;
 use super::{DescriptorContext, ObjectXml};
 pub(crate) use ibcmd_restructure::descriptor::*;
@@ -93,25 +73,8 @@ pub fn matches_native_task_projection(stored: &Brace, rebuilt: &Brace) -> Result
 }
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    compile_record(Obj::new(object, context)?)
-}
-
-pub(super) fn compile_in_writer_layout(
-    object: &ObjectXml<'_>,
-    context: &DescriptorContext,
-) -> Result<Brace> {
-    let mut source = Obj::new(object, context)?;
-    let [major, minor, patch] = context.platform().release();
-    source.compat = source.compat.max(Compat(major, minor, patch));
-    compile_record(source)
-}
-
-fn compile_record(source: Obj<'_>) -> Result<Brace> {
-    let kind = source.xml.kind;
-    let layout = layout(kind).ok_or_else(|| anyhow!("{kind} is not a reference object"))?;
-    let mut tree = source.compile(layout)?;
-    restore_crlf(&mut tree);
-    Ok(tree)
+    let codec = super::ir_codec::for_kind(object.kind).context("unregistered object descriptor")?;
+    super::ir_codec::compile_row_from_object(codec, object, context)
 }
 
 /// Body-owning collection identities from the existing typed layouts.
@@ -209,6 +172,36 @@ mod tests {
 
     const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#;
+
+    #[test]
+    fn report_writer_layout_on_a_legacy_compatibility_configuration() -> anyhow::Result<()> {
+        use super::super::{matches_report_writer_layout, root::ConfigurationShape};
+        use std::{path::Path, sync::Arc};
+        let dir = Path::new("report-writer-layout");
+        let path = dir.join("Reports/CovUseStandardCommands_false.xml");
+        let xml=fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1150/combined-stored-command-panels/native/Reports/CovUseStandardCommands_false.xml"))?;
+        let xml = xml.as_slice();
+        let configuration=format!(r#"{HEAD}<Configuration uuid="11111111-1111-1111-1111-111111111111"><Properties><Name>C</Name><CompatibilityMode>Version8_3_27</CompatibilityMode></Properties></Configuration></MetaDataObject>"#).replace("2.20","2.21");
+        let files = [
+            (
+                dir.join("Configuration.xml"),
+                Arc::new(configuration.into_bytes()),
+            ),
+            (path.clone(), Arc::new(xml.to_vec())),
+        ];
+        let cx =
+            DescriptorContext::with_closed_files(dir, "2.21", &files, ConfigurationShape::V76)?;
+        let compatibility = parse_row(&compile_descriptor("Report", &path, xml, &cx)?)?;
+        assert_eq!(
+            compatibility.at(&[1, 0]).and_then(|n| n.as_atom()),
+            Some("19")
+        );
+        let writer = DescriptorContext::standalone("2.21");
+        let stored = parse_row(&compile_descriptor("Report", &path, xml, &writer)?)?;
+        assert_eq!(stored.at(&[1, 0]).and_then(|n| n.as_atom()), Some("20"));
+        assert!(matches_report_writer_layout(&stored, &path, xml, &cx)?);
+        Ok(())
+    }
 
     #[test]
     fn patch_catalog_uses_writer_layout_in_older_compatibility() -> anyhow::Result<()> {

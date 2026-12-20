@@ -10,15 +10,10 @@
 use anyhow::{Result, anyhow, bail};
 use ibcmd_schema::external_data_source_children as schema;
 
-use super::attribute::{CHOICE_HISTORY_ON_INPUT, CREATE_ON_INPUT, FILL_CHECKING, QUICK_CHOICE};
 use super::brace::{Brace, parse_row};
-use super::export::values::{
-    Header, Owner, attribute_properties, bool_text, code_text, header, header_elements,
-    localized_element, reference_name, type_element, value_element,
-};
+use super::export::values::{Header, header};
 use super::export::{
-    Build, ExportContext, GeneratedTypeName, NameIndex, ObjectNames, atom, el, item, leaf, list,
-    string, xml_text,
+    ExportContext, GeneratedTypeName, NameIndex, ObjectNames, atom, item, list, string,
 };
 use super::xml::Element;
 
@@ -178,478 +173,6 @@ fn full_name(names: &NameIndex, uuid: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("no name for EDS child {uuid}"))
 }
 
-fn short_name(names: &NameIndex, uuid: &str) -> Result<String> {
-    let full = full_name(names, uuid)?;
-    full.rsplit('.')
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("empty name"))
-}
-
-fn generated_type(name: String, category: &str, type_id: &str, value_id: &str) -> Element {
-    el("xr:GeneratedType")
-        .attr("name", name)
-        .attr("category", category)
-        .child(leaf("xr:TypeId", type_id))
-        .child(leaf("xr:ValueId", value_id))
-}
-
-fn internal_info(kind: &str, path: &Path, payload: &[Brace]) -> Result<Element> {
-    let mut info = el("InternalInfo");
-    for category in schema::categories(kind) {
-        let type_id = atom(item(payload, category.body_slot)?)?;
-        let value_id = atom(item(payload, category.body_slot + 1)?)?;
-        info.children.push(generated_type(
-            path.generated_name(kind, category.name_stem)?,
-            category.category,
-            type_id,
-            value_id,
-        ));
-    }
-    Ok(info)
-}
-
-fn bool_element(name: &str, node: &Brace) -> Result<Element> {
-    Ok(leaf(name, bool_text(node)?))
-}
-
-/// Cube properties, in Designer order, from the slots measured on the matrix.
-fn cube_properties(row: &Row<'_>, head: &Header, context: &ExportContext) -> Result<Element> {
-    let p = row.payload;
-    let [name, synonym, comment] = header_elements(head)?;
-    check_row_shape(row, "Cube")?;
-    Ok(el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(leaf(
-            "NameInDataSource",
-            xml_text(string(item(p, schema::CUBE_NAME_IN_DATA_SOURCE_SLOT)?)?),
-        ))
-        .child(characteristics(
-            p,
-            schema::CUBE_CHARACTERISTICS_SLOT,
-            &context.names,
-        )?)
-        .child(bool_element(
-            "UseStandardCommands",
-            item(p, schema::CUBE_USE_STANDARD_COMMANDS_SLOT)?,
-        )?)
-        .child(form_reference(
-            p,
-            schema::CUBE_DEFAULT_RECORD_FORM_SLOT,
-            "DefaultRecordForm",
-            &context.names,
-        )?)
-        .child(form_reference(
-            p,
-            schema::CUBE_DEFAULT_LIST_FORM_SLOT,
-            "DefaultListForm",
-            &context.names,
-        )?)
-        .child(localized(
-            p,
-            schema::CUBE_RECORD_PRESENTATION_SLOT,
-            "RecordPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::CUBE_EXTENDED_RECORD_PRESENTATION_SLOT,
-            "ExtendedRecordPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::CUBE_LIST_PRESENTATION_SLOT,
-            "ListPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::CUBE_EXTENDED_LIST_PRESENTATION_SLOT,
-            "ExtendedListPresentation",
-        )?)
-        .child(localized(p, schema::CUBE_EXPLANATION_SLOT, "Explanation")?)
-        .child(bool_element(
-            "IncludeHelpInContents",
-            item(p, schema::CUBE_INCLUDE_HELP_IN_CONTENTS_SLOT)?,
-        )?))
-}
-
-/// Table properties, in Designer order, from the slots measured on the matrix.
-fn table_properties(
-    row: &Row<'_>,
-    head: &Header,
-    full: &str,
-    context: &ExportContext,
-) -> Result<Element> {
-    let p = row.payload;
-    let [name, synonym, comment] = header_elements(head)?;
-    check_row_shape(row, "Table")?;
-    let table_type = code_text(
-        item(p, schema::TABLE_TYPE_SLOT)?,
-        &[("Table", 0), ("Expression", 1)],
-    )?;
-    // The stored code is the *inverse* of the published name: `1` is the plain
-    // table, `0` the object-data one (the matrix measures `1`; the stepwise
-    // corpus and the branch row carry it the same way).
-    let table_data_type = code_text(
-        item(p, schema::TABLE_TABLE_DATA_TYPE_SLOT)?,
-        &[("NonobjectData", 1), ("ObjectData", 0)],
-    )?;
-    let (key_fields, input_by_string) = table_ref_lists(row)?;
-    let modes = list(item(p, schema::TABLE_SEARCH_MODES_SLOT)?)?;
-    if modes.len() != 3 || atom(item(modes, 1)?)? != "2" {
-        bail!("Table: invalid input-by-string mode bag");
-    }
-    let search_mode = code_text(item(modes, 0)?, &[("Begin", 1), ("AnyPart", 2)])?;
-    let choice_data_mode = code_text(item(modes, 2)?, &[("Directly", 0), ("Background", 1)])?;
-    Ok(el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(leaf("TableType", table_type))
-        .child(leaf(
-            "NameInDataSource",
-            xml_text(string(item(p, schema::TABLE_NAME_IN_DATA_SOURCE_SLOT)?)?),
-        ))
-        .child(expression_in_data_source(
-            p,
-            schema::TABLE_EXPRESSION_IN_DATA_SOURCE_SLOT,
-        )?)
-        .child(leaf("TableDataType", table_data_type))
-        .child(el("KeyFields").children(key_field_elements(full, &key_fields)))
-        .child(leaf(
-            "PresentationField",
-            reference_name(
-                atom(item(p, schema::TABLE_PRESENTATION_FIELD_SLOT)?)?,
-                &context.names,
-            )?,
-        ))
-        .child(leaf(
-            "ParentField",
-            reference_name(
-                atom(item(p, schema::TABLE_PARENT_FIELD_SLOT)?)?,
-                &context.names,
-            )?,
-        ))
-        .child(unfilled_parent_value(item(
-            p,
-            schema::TABLE_UNFILLED_PARENT_VALUE_SLOT,
-        )?)?)
-        .child(characteristics(
-            p,
-            schema::TABLE_CHARACTERISTICS_SLOT,
-            &context.names,
-        )?)
-        .child(bool_element(
-            "UseStandardCommands",
-            item(p, schema::TABLE_USE_STANDARD_COMMANDS_SLOT)?,
-        )?)
-        .child(bool_element(
-            "QuickChoice",
-            item(p, schema::TABLE_QUICK_CHOICE_SLOT)?,
-        )?)
-        .child(el("InputByString").children(key_field_elements(full, &input_by_string)))
-        .child(leaf(
-            "CreateOnInput",
-            code_text(
-                item(p, schema::TABLE_CREATE_ON_INPUT_SLOT)?,
-                &[("Auto", 0), ("DontUse", 1), ("Use", 2)],
-            )?,
-        ))
-        .child(leaf("SearchStringModeOnInputByString", search_mode))
-        .child(leaf("ChoiceDataGetModeOnInputByString", choice_data_mode))
-        .child(leaf(
-            "ChoiceHistoryOnInput",
-            code_text(
-                item(p, schema::TABLE_CHOICE_HISTORY_ON_INPUT_SLOT)?,
-                &[("Auto", 0), ("DontUse", 1)],
-            )?,
-        ))
-        .child(form_reference(
-            p,
-            schema::TABLE_DEFAULT_OBJECT_FORM_SLOT,
-            "DefaultObjectForm",
-            &context.names,
-        )?)
-        .child(form_reference(
-            p,
-            schema::TABLE_DEFAULT_RECORD_FORM_SLOT,
-            "DefaultRecordForm",
-            &context.names,
-        )?)
-        .child(form_reference(
-            p,
-            schema::TABLE_DEFAULT_LIST_FORM_SLOT,
-            "DefaultListForm",
-            &context.names,
-        )?)
-        .child(form_reference(
-            p,
-            schema::TABLE_DEFAULT_CHOICE_FORM_SLOT,
-            "DefaultChoiceForm",
-            &context.names,
-        )?)
-        .child(localized(
-            p,
-            schema::TABLE_OBJECT_PRESENTATION_SLOT,
-            "ObjectPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::TABLE_EXTENDED_OBJECT_PRESENTATION_SLOT,
-            "ExtendedObjectPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::TABLE_RECORD_PRESENTATION_SLOT,
-            "RecordPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::TABLE_EXTENDED_RECORD_PRESENTATION_SLOT,
-            "ExtendedRecordPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::TABLE_LIST_PRESENTATION_SLOT,
-            "ListPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::TABLE_EXTENDED_LIST_PRESENTATION_SLOT,
-            "ExtendedListPresentation",
-        )?)
-        .child(localized(p, schema::TABLE_EXPLANATION_SLOT, "Explanation")?)
-        .child(bool_element(
-            "IncludeHelpInContents",
-            item(p, schema::TABLE_INCLUDE_HELP_IN_CONTENTS_SLOT)?,
-        )?)
-        .child(bool_element(
-            "ReadOnly",
-            item(p, schema::TABLE_READ_ONLY_SLOT)?,
-        )?)
-        .child(leaf(
-            "TransactionsIsolationLevel",
-            code_text(
-                item(p, schema::TABLE_TRANSACTIONS_ISOLATION_LEVEL_SLOT)?,
-                &[
-                    ("Auto", 0),
-                    ("ReadUncommitted", 1),
-                    ("ReadCommitted", 2),
-                    ("RepeatableRead", 3),
-                    ("Serializable", 4),
-                ],
-            )?,
-        ))
-        .child(leaf(
-            "DataVersionField",
-            reference_name(
-                atom(item(p, schema::TABLE_DATA_VERSION_FIELD_SLOT)?)?,
-                &context.names,
-            )?,
-        ))
-        .child(leaf(
-            "EditType",
-            code_text(
-                item(p, schema::TABLE_EDIT_TYPE_SLOT)?,
-                &[("InList", 0), ("InDialog", 1), ("BothWays", 2)],
-            )?,
-        ))
-        .child(based_on(p, schema::TABLE_BASED_ON_SLOT, &context.names)?)
-        .child(el("DataLockFields").children(key_field_elements(
-            full,
-            &field_list_names(row, schema::TABLE_DATA_LOCK_FIELDS_SLOT)?,
-        )))
-        .child(leaf(
-            "DataLockControlMode",
-            code_text(
-                item(p, schema::TABLE_DATA_LOCK_CONTROL_MODE_SLOT)?,
-                &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)],
-            )?,
-        )))
-}
-
-/// `{0,source,presentation,{0,0,0}}` -> `<ExpressionInDataSource>`.
-fn expression_in_data_source(p: &[Brace], slot: usize) -> Result<Element> {
-    let bag = list(item(p, slot)?)?;
-    if bag.len() != 4 || atom(item(bag, 0)?)? != "0" {
-        bail!("Table: invalid ExpressionInDataSource bag");
-    }
-    Ok(leaf(
-        "ExpressionInDataSource",
-        xml_text(string(item(bag, 1)?)?),
-    ))
-}
-
-/// `{0,N,{"#",<ref>,{1,<uuid>}}...}` -> `<BasedOn>` with object references.
-fn based_on(p: &[Brace], slot: usize, names: &NameIndex) -> Result<Element> {
-    let outer = list(item(p, slot)?)?;
-    if atom(item(outer, 0)?)? != "0" {
-        bail!("BasedOn: unexpected wrapper");
-    }
-    let count = usize::try_from(super::export::number(item(outer, 1)?)?)
-        .map_err(|_| anyhow!("BasedOn: count does not fit"))?;
-    if outer.len() != count + 2 {
-        bail!("BasedOn: count does not match its members");
-    }
-    let mut element = el("BasedOn");
-    for entry in &outer[2..] {
-        let fields = list(entry)?;
-        if string(item(fields, 0)?)? != "#" {
-            bail!("BasedOn: not an object reference");
-        }
-        let typed = list(item(fields, 2)?)?;
-        if typed.len() != 2 || atom(item(typed, 0)?)? != "1" {
-            bail!("BasedOn: not a typed reference");
-        }
-        element.children.push(
-            leaf("xr:Item", reference_name(atom(item(typed, 1)?)?, names)?)
-                .attr("type", "xr:MDObjectRef"),
-        );
-    }
-    Ok(element)
-}
-
-/// `{0,{1,{"#",<class>,{4,<types from>,<values from>,...}}}}` -> `<Characteristics>`.
-///
-/// The matrix measures the all-unset characteristic; its field order beyond the
-/// two `from` references is only partly recovered, so any assigned field is
-/// refused rather than written into the wrong element.
-fn characteristics(p: &[Brace], slot: usize, names: &NameIndex) -> Result<Element> {
-    let outer = list(item(p, slot)?)?;
-    if atom(item(outer, 0)?)? != "0" {
-        bail!("Characteristics: unexpected wrapper");
-    }
-    let items = list(item(outer, 1)?)?;
-    let count = usize::try_from(super::export::number(item(items, 0)?)?)
-        .map_err(|_| anyhow!("Characteristics: count does not fit"))?;
-    if items.len() != count + 1 {
-        bail!("Characteristics: count does not match its members");
-    }
-    let mut element = el("Characteristics");
-    for entry in &items[1..] {
-        let fields = list(entry)?;
-        if string(item(fields, 0)?)? != "#" {
-            bail!("Characteristics: not a characteristic record");
-        }
-        let record = list(item(fields, 2)?)?;
-        if record.len() != 13 || atom(item(record, 0)?)? != "4" {
-            bail!("Characteristics: unmeasured characteristic layout");
-        }
-        let reference = |index: usize| -> Result<String> {
-            let wrapper = list(item(record, index)?)?;
-            if wrapper.len() != 2 || atom(item(wrapper, 0)?)? != "1" {
-                bail!("Characteristics: not a reference wrapper");
-            }
-            reference_name(atom(item(wrapper, 1)?)?, names)
-        };
-        let number = |index: usize| -> Result<i64> {
-            let wrapper = list(item(record, index)?)?;
-            if wrapper.len() != 3 || atom(item(wrapper, 0)?)? != "1" {
-                bail!("Characteristics: not a field-reference wrapper");
-            }
-            super::export::number(item(list(item(wrapper, 1)?)?, 0)?)
-        };
-        let undefined = |index: usize| -> Result<bool> {
-            let wrapper = list(item(record, index)?)?;
-            Ok(wrapper.len() == 1
-                && (wrapper[0].as_atom() == Some("U") || wrapper[0].as_str() == Some("U")))
-        };
-        // Field references the matrix leaves unset. A set one would need the
-        // stored order of these slots, which no corpus has measured yet.
-        let key_field = number(3)?;
-        let types_filter_field = number(4)?;
-        let data_path_field = number(5)?;
-        let multiple_values_use_field = number(6)?;
-        let types_filter_value_unset = undefined(7)?;
-        let object_field = number(8)?;
-        let type_field = number(9)?;
-        let value_field = number(10)?;
-        let multiple_values_key_field = number(11)?;
-        let multiple_values_order_field = number(12)?;
-        for assigned in [
-            key_field,
-            types_filter_field,
-            data_path_field,
-            multiple_values_use_field,
-            object_field,
-            type_field,
-            value_field,
-            multiple_values_key_field,
-            multiple_values_order_field,
-        ] {
-            if assigned != -1 {
-                bail!("Characteristics: assigned field reference {assigned} is not measured");
-            }
-        }
-        if !types_filter_value_unset {
-            bail!("Characteristics: assigned types filter value is not measured");
-        }
-        element.children.push(
-            el("xr:Characteristic")
-                .child(
-                    el("xr:CharacteristicTypes")
-                        .attr("from", reference(1)?)
-                        .child(leaf("xr:KeyField", key_field.to_string()))
-                        .child(leaf("xr:TypesFilterField", types_filter_field.to_string()))
-                        .child(el("xr:TypesFilterValue").attr("nil", "true"))
-                        .child(leaf("xr:DataPathField", data_path_field.to_string()))
-                        .child(leaf(
-                            "xr:MultipleValuesUseField",
-                            multiple_values_use_field.to_string(),
-                        )),
-                )
-                .child(
-                    el("xr:CharacteristicValues")
-                        .attr("from", reference(2)?)
-                        .child(leaf("xr:ObjectField", object_field.to_string()))
-                        .child(leaf("xr:TypeField", type_field.to_string()))
-                        .child(leaf("xr:ValueField", value_field.to_string()))
-                        .child(leaf(
-                            "xr:MultipleValuesKeyField",
-                            multiple_values_key_field.to_string(),
-                        ))
-                        .child(leaf(
-                            "xr:MultipleValuesOrderField",
-                            multiple_values_order_field.to_string(),
-                        )),
-                ),
-        );
-    }
-    Ok(element)
-}
-
-/// A localized string property (`{N,"lang","text",...}`).
-fn localized(p: &[Brace], slot: usize, name: &str) -> Result<Element> {
-    localized_element(name, item(p, slot)?)
-}
-
-/// A form reference property: nil uuid becomes an empty element.
-fn form_reference(p: &[Brace], slot: usize, name: &str, names: &NameIndex) -> Result<Element> {
-    Ok(leaf(name, reference_name(atom(item(p, slot)?)?, names)?))
-}
-
-/// `{"U"}` -> `xsi:nil`; `{"S","A"}` -> `xsi:type="xs:string"` with the text.
-/// Any other member count is refused: a wrapper the platform does not write
-/// must not lose its surplus members silently.
-fn unfilled_parent_value(node: &Brace) -> Result<Element> {
-    let wrapper = list(node)?;
-    match wrapper {
-        [flag] if flag.as_str() == Some("U") => Ok(el("UnfilledParentValue").attr("nil", "true")),
-        [flag, text] if flag.as_str() == Some("S") => {
-            Ok(leaf("UnfilledParentValue", xml_text(string(text)?)).attr("type", "xs:string"))
-        }
-        _ => bail!("unfilled parent value: unmeasured layout"),
-    }
-}
-
-fn key_field_elements(full: &str, fields: &[String]) -> Vec<Element> {
-    fields
-        .iter()
-        .map(|name| leaf("xr:Field", format!("{full}.Field.{name}")))
-        .collect()
-}
-
 /// `KeyFields` and `InputByString` as field names, in stored order.
 fn table_ref_lists(row: &Row<'_>) -> Result<(Vec<String>, Vec<String>)> {
     let names = field_names(row)?;
@@ -756,107 +279,6 @@ fn typed_ref_list(node: &Brace, type_id: &str, reference_kind: &str) -> Result<V
 
 /// DimensionTable properties, in Designer order, from the slots measured on
 /// the matrix.
-fn dimension_properties(row: &Row<'_>, head: &Header, context: &ExportContext) -> Result<Element> {
-    let p = row.payload;
-    let [name, synonym, comment] = header_elements(head)?;
-    check_row_shape(row, "DimensionTable")?;
-    // The stored text is what the platform publishes: `-1` is kept as the
-    // unsigned maximum rather than rescaled in the XML.
-    let level_text = atom(item(p, schema::DIMENSION_LEVEL_NUMBER_SLOT)?)?;
-    if level_text.parse::<u64>().is_err() {
-        bail!("DimensionTable: unmeasured LevelNumber {level_text}");
-    }
-    Ok(el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(leaf(
-            "NameInDataSource",
-            xml_text(string(item(
-                p,
-                schema::DIMENSION_NAME_IN_DATA_SOURCE_SLOT,
-            )?)?),
-        ))
-        .child(leaf(
-            "PresentationField",
-            reference_name(
-                atom(item(p, schema::DIMENSION_PRESENTATION_FIELD_SLOT)?)?,
-                &context.names,
-            )?,
-        ))
-        .child(leaf(
-            "HierarchyNameInDataSource",
-            xml_text(string(item(
-                p,
-                schema::DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT,
-            )?)?),
-        ))
-        .child(leaf("LevelNumber", level_text.to_string()))
-        .child(bool_element(
-            "Hierarchical",
-            item(p, schema::DIMENSION_HIERARCHICAL_SLOT)?,
-        )?)
-        .child(unfilled_parent_value(item(
-            p,
-            schema::DIMENSION_UNFILLED_PARENT_VALUE_SLOT,
-        )?)?)
-        .child(bool_element(
-            "UseStandardCommands",
-            item(p, schema::DIMENSION_USE_STANDARD_COMMANDS_SLOT)?,
-        )?)
-        .child(bool_element(
-            "QuickChoice",
-            item(p, schema::DIMENSION_QUICK_CHOICE_SLOT)?,
-        )?)
-        .child(form_reference(
-            p,
-            schema::DIMENSION_DEFAULT_OBJECT_FORM_SLOT,
-            "DefaultObjectForm",
-            &context.names,
-        )?)
-        .child(form_reference(
-            p,
-            schema::DIMENSION_DEFAULT_LIST_FORM_SLOT,
-            "DefaultListForm",
-            &context.names,
-        )?)
-        .child(form_reference(
-            p,
-            schema::DIMENSION_DEFAULT_CHOICE_FORM_SLOT,
-            "DefaultChoiceForm",
-            &context.names,
-        )?)
-        .child(localized(
-            p,
-            schema::DIMENSION_OBJECT_PRESENTATION_SLOT,
-            "ObjectPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::DIMENSION_EXTENDED_OBJECT_PRESENTATION_SLOT,
-            "ExtendedObjectPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::DIMENSION_LIST_PRESENTATION_SLOT,
-            "ListPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::DIMENSION_EXTENDED_LIST_PRESENTATION_SLOT,
-            "ExtendedListPresentation",
-        )?)
-        .child(localized(
-            p,
-            schema::DIMENSION_EXPLANATION_SLOT,
-            "Explanation",
-        )?)
-        .child(bool_element(
-            "IncludeHelpInContents",
-            item(p, schema::DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT)?,
-        )?))
-}
-
 /// Refuse a row whose un-decoded property slots are not the measured defaults.
 /// This keeps the exporter from silently publishing a default where the source
 /// held something else until the slot is evidenced. A kind with every property
@@ -877,162 +299,26 @@ fn check_row_shape(row: &Row<'_>, kind: &str) -> Result<()> {
     Ok(())
 }
 
-/// `{27,{2,<header>,<pattern>},...}` -> `<Properties>` for an inline Dimension.
-fn inline_dimension_properties(
-    record: &[Brace],
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<Element> {
-    let body = item(record, 1)?;
-    attribute_properties(body, true, Vec::new(), owner, context)
-}
-
-/// Cube `resources` collection item: `{0,{27,...},"<NameInDataSource>"}`,
-/// written as the platform's inline `<Resource>`.
-fn inline_resource_properties(
-    record: &[Brace],
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<Element> {
-    let body = item(record, 1)?;
-    let slots = list(body)?;
-    if atom(item(slots, 0)?)? != "27" || slots.len() != 23 {
-        bail!("Resource: not an attribute body");
-    }
-    let typed = list(item(slots, 1)?)?;
-    let head = header(item(typed, 1)?)?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let names = &context.names;
-    Ok(el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(type_element("Type", item(typed, 2)?, names)?)
-        .child(bool_element("PasswordMode", item(slots, 2)?)?)
-        .child(localized_element("Format", item(slots, 3)?)?)
-        .child(localized_element("EditFormat", item(slots, 18)?)?)
-        .child(localized_element("ToolTip", item(slots, 4)?)?)
-        .child(bool_element("MarkNegatives", item(slots, 5)?)?)
-        .child(leaf("Mask", xml_text(string(item(slots, 6)?)?)))
-        .child(bool_element("MultiLine", item(slots, 7)?)?)
-        .child(super::export::values::choice_parameter_links_element(
-            "ChoiceParameterLinks",
-            item(slots, 14)?,
-            owner,
-            names,
-        )?)
-        .child(super::export::values::choice_parameters_element(
-            "ChoiceParameters",
-            item(slots, 16)?,
-            names,
-        )?)
-        .child(leaf(
-            "QuickChoice",
-            code_text(item(slots, 12)?, QUICK_CHOICE)?,
-        ))
-        .child(leaf(
-            "ChoiceForm",
-            reference_name(atom(item(slots, 11)?)?, names)?,
-        ))
-        .child(bool_element("ExtendedEdit", item(slots, 17)?)?)
-        .child(leaf(
-            "NameInDataSource",
-            xml_text(string(item(record, 2)?)?),
-        )))
-}
-
-/// Table/DimensionTable `fields` collection item:
-/// `{1,{27,...},"<NameInDataSource>",<ReadOnly>,<AllowNull>}`.
-fn field_properties(
-    record: &[Brace],
-    owner: Owner<'_>,
-    context: &ExportContext,
-) -> Result<Element> {
-    let body = item(record, 1)?;
-    let slots = list(body)?;
-    if atom(item(slots, 0)?)? != "27" || slots.len() != 23 {
-        bail!("Field: not an attribute body");
-    }
-    let typed = list(item(slots, 1)?)?;
-    let head = header(item(typed, 1)?)?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let names = &context.names;
-    Ok(el("Properties")
-        .child(name)
-        .child(synonym)
-        .child(comment)
-        .child(type_element("Type", item(typed, 2)?, names)?)
-        .child(bool_element("PasswordMode", item(slots, 2)?)?)
-        .child(localized_element("Format", item(slots, 3)?)?)
-        .child(localized_element("EditFormat", item(slots, 18)?)?)
-        .child(localized_element("ToolTip", item(slots, 4)?)?)
-        .child(bool_element("MarkNegatives", item(slots, 5)?)?)
-        .child(leaf("Mask", xml_text(string(item(slots, 6)?)?)))
-        .child(bool_element("MultiLine", item(slots, 7)?)?)
-        .child(bool_element("ExtendedEdit", item(slots, 17)?)?)
-        .child(value_element("MinValue", item(slots, 8)?, names)?)
-        .child(value_element("MaxValue", item(slots, 9)?, names)?)
-        .child(bool_element("FillFromFillingValue", item(slots, 20)?)?)
-        .child(value_element("FillValue", item(slots, 19)?, names)?)
-        .child(leaf(
-            "FillChecking",
-            code_text(item(slots, 13)?, FILL_CHECKING)?,
-        ))
-        .child(super::export::values::choice_parameter_links_element(
-            "ChoiceParameterLinks",
-            item(slots, 14)?,
-            owner,
-            names,
-        )?)
-        .child(super::export::values::choice_parameters_element(
-            "ChoiceParameters",
-            item(slots, 16)?,
-            names,
-        )?)
-        .child(leaf(
-            "QuickChoice",
-            code_text(item(slots, 12)?, QUICK_CHOICE)?,
-        ))
-        .child(leaf(
-            "CreateOnInput",
-            code_text(item(slots, 21)?, CREATE_ON_INPUT)?,
-        ))
-        .child(leaf(
-            "ChoiceHistoryOnInput",
-            code_text(item(slots, 22)?, CHOICE_HISTORY_ON_INPUT)?,
-        ))
-        .child(leaf(
-            "ChoiceForm",
-            reference_name(atom(item(slots, 11)?)?, names)?,
-        ))
-        .child(leaf(
-            "NameInDataSource",
-            xml_text(string(item(record, 2)?)?),
-        ))
-        .child(bool_element("ReadOnly", item(record, 3)?)?)
-        .child(bool_element("AllowNull", item(record, 4)?)?))
-}
-
 /// Decode one child row into its XML element.
 #[doc(hidden)]
 pub fn decode_row(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
     let parsed = Row::parse(row, kind)?;
     let head = parsed.header(kind)?;
     let full = full_name(&context.names, &head.uuid)?;
-    let path = Path::from_full(kind, &full)?;
-    let internal = internal_info(kind, &path, parsed.payload)?;
-    let properties = match kind {
-        schema::CUBE_KIND => cube_properties(&parsed, &head, context)?,
-        schema::TABLE_KIND => table_properties(&parsed, &head, &full, context)?,
-        schema::DIMENSION_TABLE_KIND => dimension_properties(&parsed, &head, context)?,
+    Path::from_full(kind, &full)?;
+    check_row_shape(&parsed, kind)?;
+    use ibcmd_format_schema::ObjectKind;
+    let object_kind = match kind {
+        schema::CUBE_KIND => ObjectKind::ExternalDataSourceCube,
+        schema::TABLE_KIND => {
+            table_ref_lists(&parsed)?;
+            field_list_names(&parsed, schema::TABLE_DATA_LOCK_FIELDS_SLOT)?;
+            ObjectKind::ExternalDataSourceTable
+        }
+        schema::DIMENSION_TABLE_KIND => ObjectKind::ExternalDataSourceCubeDimensionTable,
         other => bail!("unknown EDS child kind {other}"),
     };
-    let children = child_objects(kind, &parsed, &head, &full, context)?;
-    Ok(el(kind)
-        .attr("uuid", &head.uuid)
-        .child(internal)
-        .child(properties)
-        .child(children))
+    super::ir_codec::export_element(super::ir_codec::IrCodec::Db(object_kind), row, context)
 }
 
 /// Reconstruct one retained child from its full typed projection and compare
@@ -1129,108 +415,6 @@ pub fn compile_retained_table_field(
     let field = retained_table_field_change(stored, &compiled, &table.uuid)?
         .ok_or_else(|| anyhow!("selected EDS Table is not one measured retained Field change"))?;
     Ok(Some((field, compiled)))
-}
-
-fn child_objects(
-    kind: &str,
-    row: &Row<'_>,
-    head: &Header,
-    full: &str,
-    context: &ExportContext,
-) -> Result<Element> {
-    let mut objects = el("ChildObjects");
-    let owner = Owner {
-        kind,
-        full_name: full,
-    };
-    match kind {
-        schema::CUBE_KIND => {
-            if let Some(entries) = row.optional_items(schema::CUBE_DIMENSION_TABLES_COLLECTION)? {
-                for entry in entries {
-                    objects.children.push(leaf(
-                        "DimensionTable",
-                        short_name(&context.names, atom(entry)?)?,
-                    ));
-                }
-            }
-            if let Some(entries) = row.optional_items(schema::CUBE_INLINE_DIMENSIONS_COLLECTION)? {
-                for entry in entries {
-                    let wrapper = list(entry)?;
-                    let record = list(item(wrapper, 0)?)?;
-                    let body = item(record, 1)?;
-                    let typed = list(item(list(body)?, 1)?)?;
-                    let head = header(item(typed, 1)?)?;
-                    objects.children.push(
-                        el("Dimension")
-                            .attr("uuid", &head.uuid)
-                            .child(inline_dimension_properties(record, owner, context)?),
-                    );
-                }
-            }
-            if let Some(entries) = row.optional_items(schema::CUBE_INLINE_RESOURCES_COLLECTION)? {
-                for entry in entries {
-                    let wrapper = list(entry)?;
-                    let record = list(item(wrapper, 0)?)?;
-                    let body = item(record, 1)?;
-                    let typed = list(item(list(body)?, 1)?)?;
-                    let head = header(item(typed, 1)?)?;
-                    objects.children.push(
-                        el("Resource")
-                            .attr("uuid", &head.uuid)
-                            .child(inline_resource_properties(record, owner, context)?),
-                    );
-                }
-            }
-        }
-        schema::TABLE_KIND | schema::DIMENSION_TABLE_KIND => {
-            if let Some(entries) = row.optional_items(schema::FIELDS_COLLECTION)? {
-                for entry in entries {
-                    let wrapper = list(entry)?;
-                    let record = list(item(wrapper, 0)?)?;
-                    let body = item(record, 1)?;
-                    let typed = list(item(list(body)?, 1)?)?;
-                    let head = header(item(typed, 1)?)?;
-                    objects.children.push(
-                        el("Field")
-                            .attr("uuid", &head.uuid)
-                            .child(field_properties(record, owner, context)?),
-                    );
-                }
-            }
-        }
-        other => bail!("unknown EDS child kind {other}"),
-    }
-    // Forms and templates are separate descriptor rows named by full name;
-    // commands are inline records of this row. Both follow the fields.
-    for member in row
-        .optional_items(schema::forms_collection(kind))?
-        .unwrap_or_default()
-    {
-        objects
-            .children
-            .push(leaf("Form", short_name(&context.names, atom(member)?)?));
-    }
-    for member in row
-        .optional_items(schema::commands_collection(kind))?
-        .unwrap_or_default()
-    {
-        let wrapper = list(member)?;
-        let record = list(item(wrapper, 0)?)?;
-        let command = item(list(item(record, 1)?)?, 3)?;
-        objects
-            .children
-            .push(super::objects::export::command(command, context)?);
-    }
-    for member in row
-        .optional_items(schema::TEMPLATES_COLLECTION)?
-        .unwrap_or_default()
-    {
-        objects
-            .children
-            .push(leaf("Template", short_name(&context.names, atom(member)?)?));
-    }
-    let _ = head;
-    Ok(objects)
 }
 
 /// The separate-file child rows of one EDS child descriptor, as
@@ -1760,14 +944,21 @@ mod tests {
     #[test]
     #[ignore = "requires the independently captured compact child descriptors on both profiles"]
     fn captured_children_reconstruct_with_the_held_dimension_fields() -> Result<()> {
+        let captures = std::env::var_os("IBCMD_TEST_EDS_CHILDREN_CAPTURE")
+            .ok_or_else(|| anyhow!("missing compact child fixture path"))?;
+        reconstruct_children(Some(std::path::Path::new(&captures)))
+    }
+
+    #[test]
+    fn external_data_source_matrix_reconstructs_both_profiles() -> Result<()> {
+        reconstruct_children(None)
+    }
+
+    fn reconstruct_children(captures: Option<&std::path::Path>) -> Result<()> {
         use super::super::{DescriptorContext, export::write_document, external_data_source};
         use super::super::{objects::parts::Compat, root::ConfigurationShape};
         use std::{path::PathBuf, sync::Arc};
 
-        let captures = PathBuf::from(
-            std::env::var_os("IBCMD_TEST_EDS_CHILDREN_CAPTURE")
-                .ok_or_else(|| anyhow!("missing compact child fixture path"))?,
-        );
         for (profile, dialect, compat, shape, fixture_folder) in [
             (
                 "27",
@@ -1785,7 +976,13 @@ mod tests {
             ),
         ] {
             let read = |part: &str| -> Result<Brace> {
-                let bytes = std::fs::read(captures.join(profile).join(format!("eds-{part}.row")))?;
+                let file = match captures {
+                    Some(dir) => dir.join(profile).join(format!("eds-{part}.row")),
+                    None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../tests/fixtures/eds-matrix")
+                        .join(format!("{part}.txt")),
+                };
+                let bytes = std::fs::read(file)?;
                 ibcmd_restructure::brace::parse_row_strict(&bytes)
             };
             let root = read("root")?;
@@ -1866,6 +1063,30 @@ mod tests {
             }
             let context =
                 DescriptorContext::with_closed_files(&virtual_root, dialect, &files, shape)?;
+            // The initial import has no stored row from which the generic
+            // descriptor writer could infer the hidden member/parent IDs.
+            let ids =
+                dimension_table_builtin_field_ids(&super::super::brace::serialize(&dimension))?;
+            let initial = super::super::compile_initial_external_source(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension_path,
+                &files[4].1,
+                &context,
+                Some(ids),
+            )?;
+            assert_eq!(super::super::brace::parse_row(&initial)?, dimension);
+            let (source_path, source) = &files[1];
+            let canonical = external_data_source::validate_initial_graph(source, dialect)?;
+            let root_object = super::super::ObjectXml {
+                element: &root_xml,
+                kind: ibcmd_schema::external_data_source::KIND,
+                uuid: root_names.uuid.clone(),
+                name: eds_name.to_string(),
+                path: source_path,
+            };
+            let rebuilt =
+                external_data_source::compile_admitted(&root_object, &canonical, &context)?;
+            assert!(rebuilt == root, "{profile}: external source graph changed");
             for (kind, path, stored) in &children {
                 verify_staged_child(kind, path, stored, &export, &context)
                     .map_err(|error| anyhow!("{profile} {kind}: {error:#}"))?;
@@ -1962,22 +1183,82 @@ mod eds_guard_regressions {
     }
 
     #[test]
+    fn external_data_source_matrix_matches_designer() -> Result<()> {
+        use super::super::{export::write_document, external_data_source as eds};
+        let mut context = export_context();
+        let root = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/root.txt"
+        ))?;
+        let cube = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/cube.txt"
+        ))?;
+        let table = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))?;
+        let dimension = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/dimension.txt"
+        ))?;
+        let root_names = eds::names(&root)?;
+        let cube_names = owned_names(schema::CUBE_KIND, &cube, &root_names.full_name)?;
+        let table_names = owned_names(schema::TABLE_KIND, &table, &root_names.full_name)?;
+        let dim_names = owned_names(
+            schema::DIMENSION_TABLE_KIND,
+            &dimension,
+            &cube_names.full_name,
+        )?;
+        for names in [&root_names, &cube_names, &table_names, &dim_names] {
+            context.names.add(names);
+        }
+        let expected_root = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let version = super::super::xml::MetadataXml::parse(expected_root.as_bytes())?
+            .version()
+            .unwrap()
+            .to_owned();
+        context.version = version.clone();
+        for (element, expected) in [
+            (eds::decode(&root, &context.names)?, expected_root),
+            (
+                decode_row(schema::CUBE_KIND, &cube, &context)?,
+                include_str!("../../../../tests/fixtures/eds-matrix/cube.xml"),
+            ),
+            (
+                decode_row(schema::TABLE_KIND, &table, &context)?,
+                include_str!("../../../../tests/fixtures/eds-matrix/table.xml"),
+            ),
+            (
+                decode_row(schema::DIMENSION_TABLE_KIND, &dimension, &context)?,
+                include_str!("../../../../tests/fixtures/eds-matrix/dimension.xml"),
+            ),
+        ] {
+            let actual = write_document(&element, &version);
+            let mut lines = actual.lines().zip(expected.lines());
+            if let Some((left, right)) = lines.find(|(l, r)| l != r) {
+                bail!("{}: {left:?} vs {right:?}", element.name);
+            }
+            assert!(actual == expected, "{}", element.name);
+        }
+        let branch = parse_row(TABLE)?;
+        context.names.add(&owned_names(
+            schema::TABLE_KIND,
+            &branch,
+            "ExternalDataSource.Review",
+        )?);
+        let rendered = decode_row(schema::TABLE_KIND, &branch, &context)?;
+        assert!(write_document(&rendered, &version).contains(".Field.product_id"));
+        Ok(())
+    }
+
+    #[test]
     fn eds_guard_refuses_malformed_presentation() {
         let mut row = parse_row(TABLE).unwrap();
         row.as_list_mut().unwrap()[1].as_list_mut().unwrap()
             [schema::TABLE_OBJECT_PRESENTATION_SLOT] =
             parse_row(br#"{2,"ru","only one pair"}"#).unwrap();
-        let parsed = Row::parse(&row, schema::TABLE_KIND).unwrap();
-        let head = parsed.header(schema::TABLE_KIND).unwrap();
-        assert!(
-            table_properties(
-                &parsed,
-                &head,
-                "ExternalDataSource.Review.Table.T",
-                &export_context()
-            )
-            .is_err()
-        );
+        let mut context = export_context();
+        context
+            .names
+            .add(&owned_names(schema::TABLE_KIND, &row, "ExternalDataSource.Review").unwrap());
+        assert!(decode_row(schema::TABLE_KIND, &row, &context).is_err());
     }
 
     #[test]
@@ -1985,17 +1266,11 @@ mod eds_guard_regressions {
         let mut row = parse_row(TABLE).unwrap();
         row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[38] =
             parse_row(br#"{11111111-1111-4111-8111-111111111111}"#).unwrap();
-        let parsed = Row::parse(&row, schema::TABLE_KIND).unwrap();
-        let head = parsed.header(schema::TABLE_KIND).unwrap();
-        assert!(
-            table_properties(
-                &parsed,
-                &head,
-                "ExternalDataSource.Review.Table.T",
-                &export_context()
-            )
-            .is_err()
-        );
+        let mut context = export_context();
+        context
+            .names
+            .add(&owned_names(schema::TABLE_KIND, &row, "ExternalDataSource.Review").unwrap());
+        assert!(decode_row(schema::TABLE_KIND, &row, &context).is_err());
     }
 
     #[test]

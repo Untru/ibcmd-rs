@@ -208,6 +208,12 @@ def check_bindings(check, cases, platform, *, repeat=False):
     export = f"cf export --platform {platform} input.cf out"
     for key, source in cases:
         tree = source
+        # The pinned document_field probe puts a DbObjectTabularSection property
+        # on a processor section. Correct only the synthetic input, never a re-export.
+        length = b"<LineNumberLength>5</LineNumberLength>"
+        for path, xml in source.items():
+            if Path(path).parent == Path("DataProcessors") and length in xml:
+                tree = trials.replace(tree, path, length, b"")
         labels = (key, key + "-repeat") if repeat else (key,)
         for label in labels:
             body = check(label, boot, tree)
