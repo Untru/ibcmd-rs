@@ -5,10 +5,13 @@
 //! emits the requested target revision (canonical output is V3); sections
 //! absent from the target revision are simply dropped.
 
+mod indexed;
+
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
 use ibcmd_format_schema::md_object::{HeaderSection, MD_HEADER_REVISIONS, MdHeaderRevision};
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
+pub use indexed::IndexedHeaders;
 
 /// `ObjectBelonging` values from EDT `MdObject`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +170,11 @@ impl MdObjectHeader {
                 revision.tag()
             );
         }
-        let uuid = parse_uuid(atom(&identity[2])?)?;
+        let raw_uuid = atom(&identity[2])?;
+        if let Some(decoded) = indexed::lookup(raw_uuid, items) {
+            return Ok(decoded);
+        }
+        let uuid = parse_uuid(raw_uuid)?;
 
         let name = string(
             items
@@ -226,6 +233,7 @@ impl MdObjectHeader {
         }
         cursor.finish()?;
         header.validate()?;
+        indexed::remember(raw_uuid, items, revision, &header);
         Ok((revision, header))
     }
 

@@ -1681,7 +1681,8 @@ pub fn read_base_descriptor_sources(
     version: InfobaseConfigSourceVersion,
 ) -> Result<BaseDescriptorSources> {
     let rows = super::fetch::fetch_metadata_rows(sql, database, "Config")?;
-    let texts = super::build_metadata_text_rows(&rows);
+    let (audit, mut inputs) = super::audit_for_model(&rows, !ids.is_empty());
+    let texts = audit.rows;
     let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
     if ids.is_empty() {
         return Ok(BaseDescriptorSources {
@@ -1692,7 +1693,25 @@ pub fn read_base_descriptor_sources(
     let types = super::build_metadata_type_indexes_from_texts(&texts);
     let forms = super::build_complete_form_source_reference_index(&texts);
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
-    let plan = super::model_export::ModelPlan::new(&rows, &texts, version);
+    // The base reader deliberately renders upgraded text. Only unchanged
+    // text can use the prepared descriptor of the stored bytes.
+    for input in inputs.values_mut() {
+        input.selected = false;
+    }
+    let stored_by_name = rows
+        .iter()
+        .map(|row| (row.file_name.as_str(), row))
+        .collect::<BTreeMap<_, _>>();
+    let mut unchanged = BTreeMap::new();
+    for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
+        if let Some(input) = inputs.get_mut(&row.file_name)
+            && input.select_text(&row.text)
+            && let Some(source) = stored_by_name.get(row.file_name.as_str())
+        {
+            unchanged.insert(row.file_name.as_str(), source.binary_bytes()?);
+        }
+    }
+    let plan = super::model_export::ModelPlan::from_inputs(&rows, &texts, version, false, inputs);
     let model = if plan.has_root() {
         let predefined_names = plan.predefined_body_file_names();
         let predefined_rows = if predefined_names.is_empty() {
@@ -1719,15 +1738,42 @@ pub fn read_base_descriptor_sources(
     } else {
         None
     };
+    let descriptors = render_base_descriptors(model.as_ref(), &texts, ids, &unchanged)?;
+    Ok(BaseDescriptorSources {
+        references: objects.references,
+        descriptors,
+    })
+}
+
+pub(super) fn render_base_descriptors(
+    model: Option<&super::model_export::ModelExport>,
+    texts: &[super::MetadataTextRow],
+    ids: &std::collections::BTreeSet<String>,
+    unchanged: &BTreeMap<&str, std::borrow::Cow<'_, [u8]>>,
+) -> Result<BTreeMap<String, (PathBuf, Vec<u8>)>> {
+    use rayon::prelude::*;
+
+    // Resolve against the complete index in parallel, but report a duplicate
+    // or a failed conversion in exactly the order the storage supplied.
+    let rendered = ibcmd_parallel::install_memory_bound_or_inline(|| {
+        texts
+            .par_iter()
+            .filter(|row| ids.contains(&row.file_name))
+            .map(|row| {
+                let source =
+                    model.and_then(|exporter| match unchanged.get(row.file_name.as_str()) {
+                        Some(bytes) => exporter.export_row(row, bytes),
+                        None => exporter.export_text_row(row),
+                    });
+                (row, source)
+            })
+            .collect::<Vec<_>>()
+    });
     let mut descriptors = BTreeMap::new();
-    for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
-        let source = model
-            .as_ref()
-            .and_then(|exporter| exporter.export_text_row(row))
-            .transpose()?
-            .with_context(|| {
-                format!("cannot export the active base descriptor {}", row.file_name)
-            })?;
+    for (row, source) in rendered {
+        let source = source.transpose()?.with_context(|| {
+            format!("cannot export the active base descriptor {}", row.file_name)
+        })?;
         anyhow::ensure!(
             descriptors
                 .insert(row.file_name.clone(), (source.relative_path, source.xml))
@@ -1740,10 +1786,7 @@ pub fn read_base_descriptor_sources(
         ids.iter().all(|id| descriptors.contains_key(id)),
         "an active base descriptor is absent"
     );
-    Ok(BaseDescriptorSources {
-        references: objects.references,
-        descriptors,
-    })
+    Ok(descriptors)
 }
 
 /// The indexes of [`fetch_base_indexes`] over metadata rows already read.

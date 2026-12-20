@@ -23,7 +23,7 @@ pub const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
 pub const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";
 pub const REFERENCE_VALUE_TYPE: &str = "3031edd8-c3df-47b2-98ca-47f628d4ec18";
 pub const STRUCTURE_VALUE_TYPE: &str = "4238019d-7e49-4fc9-91db-b6b951d5cf8e";
-pub const ARRAY_VALUE_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+pub use crate::builtin_types::ARRAY_VALUE_TYPE;
 
 pub const CHART_DRAWING_TYPE: &str = "a8b97779-1a4b-4059-b09c-807f86d2a461";
 pub const GANTT_CHART_DRAWING_TYPE: &str = "e5fdc112-5c84-4a16-9728-72b85692b6e2";

@@ -1376,11 +1376,21 @@ pub(crate) fn decode_attribute_body(
         let field_spec = schema
             .field(*field_id)
             .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
-        let val = if *field_id == F_FILL_VALUE {
-            decode_fill_value_brace(&body[index], type_pattern, resolver)?
-        } else {
-            decode_feature_body_slot(&body[index], field_spec, owner, resolver)?
-        };
+        // Nested typed values and data paths need the completed index. A
+        // raw string cannot distinguish literal text from a stored identity.
+        if matches!(kind, ObjectKind::Constant | ObjectKind::CommonAttribute)
+            && matches!(
+                field_spec.value_kind,
+                ValueKind::TypedValue
+                    | ValueKind::LinkByType
+                    | ValueKind::ChoiceParameterLinks
+                    | ValueKind::ChoiceParameters
+            )
+            && resolver.defer_attribute_field(*field_id, &body[index])
+        {
+            continue;
+        }
+        let val = decode_attribute_field(&body[index], field_spec, owner, type_pattern, resolver)?;
         object.set(*field_id, val);
     }
 
@@ -1534,12 +1544,42 @@ fn decode_fill_value_brace(
     )?))
 }
 
-fn decode_feature_body_slot(
+/// Decode the structured fields retained by a names-first descriptor reader.
+/// This is the same owner context used for inline AttributeBody slots.
+pub fn finish_attribute_fields(
+    object: &mut IrObject,
+    profile: ProfileId,
+    fields: &[(FieldId, Brace)],
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    let schema = ResolvedSchema::resolve_cached(object.kind, profile);
+    let owner = OwnerContext {
+        kind: object.kind.xml_name(),
+        full_name: "",
+    };
+    for (id, node) in fields {
+        let spec = schema
+            .field(*id)
+            .ok_or_else(|| anyhow!("missing FieldSpec {}", id.0))?;
+        let Some(IrValue::TypePattern(pattern)) = object.get(F_TYPE) else {
+            bail!("missing attribute type for {}", id.0);
+        };
+        let value = decode_attribute_field(node, spec, owner, pattern, resolver)?;
+        object.set(*id, value);
+    }
+    Ok(())
+}
+
+fn decode_attribute_field(
     node: &Brace,
     spec: &ibcmd_format_schema::FieldSpec,
     owner: OwnerContext<'_>,
+    type_pattern: &Brace,
     resolver: &dyn RefResolver,
 ) -> Result<IrValue> {
+    if spec.id == F_FILL_VALUE {
+        return decode_fill_value_brace(node, type_pattern, resolver);
+    }
     let label = spec.id.0;
     match spec.value_kind {
         ValueKind::Bool => Ok(IrValue::Bool(decode_bool_wire(node)?)),

@@ -38,7 +38,7 @@ pub const TYPE_DESCRIPTION_TYPE: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
 /// `{"#",<this>,<0 active | 1 passive | 2 active-passive>}`: `ent:AccountType`.
 pub const ACCOUNT_TYPE_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
 /// `{"#",<this>,{<count>,<items>...}}`: `v8:FixedArray`.
-pub const FIXED_ARRAY_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+pub use ibcmd_format_schema::builtin_types::FIXED_ARRAY_TYPE;
 
 const REF_FAMILIES: &[(&str, &str)] = &[
     ("Catalog", "CatalogRef"),
@@ -242,7 +242,8 @@ pub(crate) fn resolve_uuid_or_explicit(
         .ok_or_else(|| anyhow!("unresolved reference {trimmed}"))
 }
 
-pub(crate) fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
+/// Resolve a stored metadata identity under the active database reference policy.
+pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
     let uuid = uuid.trim().to_ascii_lowercase();
     if uuid == NIL_UUID {
         return Ok(String::new());
@@ -653,7 +654,9 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
                     }
                     .to_owned(),
                 ),
-                FIXED_ARRAY_TYPE => {
+                // Older IR writers emitted the mutable array ID for FixedArray.
+                // Keep those rows readable and always write the schema's fixed ID.
+                FIXED_ARRAY_TYPE | ibcmd_format_schema::builtin_types::ARRAY_VALUE_TYPE => {
                     let members = as_list(payload, "fixed array")?;
                     let count = usize::try_from(as_i64(
                         item(members, 0, "fixed array count")?,

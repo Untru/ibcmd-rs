@@ -14,7 +14,7 @@ use super::export::{atom, list};
 
 #[doc(hidden)]
 pub struct Interface {
-    _ir: IrObject,
+    ir: IrObject,
 }
 
 /// Check expanded names, dialect, attributes, and strict property structure on
@@ -221,6 +221,16 @@ impl Interface {
             &MapResolver::default(),
         )
         .context("Interface descriptor")?;
-        Ok(Self { _ir: ir })
+        Ok(Self { ir })
+    }
+
+    /// Reuse the strict preflight result for the same physical descriptor.
+    pub fn names_and_xml(&self, version: &str) -> Result<(super::export::ObjectNames, String)> {
+        use super::export::ModelNames;
+        let xml = ibcmd_ir::xml_codec::encode_metadata_xml(
+            &self.ir,
+            super::profile_for_version(version)?,
+        )?;
+        Ok((self.ir.names()?, xml))
     }
 }

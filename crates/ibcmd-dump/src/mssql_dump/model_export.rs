@@ -13,6 +13,7 @@
 
 use super::*;
 
+use ibcmd_ir::md_header::IndexedHeaders;
 use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
 use ibcmd_metadata_model::metadata_model::export::names::{
     IndexComparison, compare, has_decoder, has_names, has_owned_names, may_own_objects,
@@ -20,9 +21,9 @@ use ibcmd_metadata_model::metadata_model::export::names::{
 };
 use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
-    ExportContext, NameIndex, ObjectNames, decode_object, has_ir_codec, is_independent_leaf,
-    object_names, owned_object_names, prepare_independent_xml, try_decode_descriptor_ir,
-    try_export_descriptor_xml, write_document,
+    DeferredDescriptor, ExportContext, NameIndex, ObjectNames, decode_object, has_ir_codec,
+    is_independent_leaf, object_names, owned_object_names, prepare_independent_xml,
+    try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -144,29 +145,78 @@ fn root_text_row(texts: &[MetadataTextRow]) -> Option<&MetadataTextRow> {
 // ---------------------------------------------------------------------------
 // The plan.
 
-/// Original inputs for independent leaves, released as soon as names and
-/// XML are ready. The initial audit already paid for inflation.
-pub(super) type IndependentInputs = HashMap<String, (Vec<u8>, String)>;
+/// The audit owns the inflation. Names, ownership and rendering share the
+/// original tree, even if the legacy text readers normalize their copy.
+pub(super) type DescriptorInputs = HashMap<String, DescriptorInput>;
 
-fn original_for_names<'a>(
-    inputs: &'a IndependentInputs,
-    file_name: &str,
-    kind: &str,
-    stored: &[u8],
-) -> Result<Cow<'a, [u8]>> {
-    if is_independent_leaf(kind)
-        && let Some((source, raw)) = inputs.get(file_name)
-        && source == stored
-    {
-        return Ok(Cow::Borrowed(raw.as_bytes()));
+pub(super) struct DescriptorInput {
+    stored: std::sync::Arc<[u8]>,
+    raw: String,
+    pub(super) selected: bool,
+    // Preflight can validate a descriptor before the name pass.
+    pub(super) validated_xml: Option<Box<(ObjectNames, String)>>,
+    tree: std::sync::OnceLock<Result<std::sync::Arc<Brace>, String>>,
+}
+
+impl DescriptorInput {
+    pub(super) fn new(stored: Vec<u8>, raw: String, selected: bool) -> Self {
+        Self {
+            stored: stored.into(),
+            raw,
+            selected,
+            validated_xml: None,
+            tree: Default::default(),
+        }
     }
-    raw_row_bytes(stored).map(Cow::Owned)
+
+    pub(super) fn matches(&self, stored: &[u8]) -> bool {
+        self.stored.as_ref() == stored
+    }
+
+    fn tree(&self) -> Result<std::sync::Arc<Brace>> {
+        self.tree
+            .get_or_init(|| {
+                parse_row(self.raw.as_bytes())
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .cloned()
+            .map_err(|error| anyhow!("{error}"))
+    }
+
+    pub(super) fn select_text(&mut self, text: &str) -> bool {
+        self.selected = self.raw.trim_start_matches('\u{feff}') == text;
+        self.selected
+    }
+
+    pub(super) fn normalized_tree(&self, text: &str) -> Option<Result<std::sync::Arc<Brace>>> {
+        (self.raw.trim_start_matches('\u{feff}') == text).then(|| self.tree())
+    }
+}
+
+fn raw_for_model<'a>(input: Option<&'a DescriptorInput>, stored: &[u8]) -> Result<Cow<'a, [u8]>> {
+    match input {
+        Some(input) if input.matches(stored) => Ok(Cow::Borrowed(input.raw.as_bytes())),
+        _ => raw_row_bytes(stored).map(Cow::Owned),
+    }
+}
+
+fn model_tree(
+    input: Option<&DescriptorInput>,
+    text: &[u8],
+    upgraded: bool,
+) -> Result<std::sync::Arc<Brace>> {
+    match input {
+        Some(input) if !upgraded && input.tree.get().is_some() => input.tree(),
+        _ => parse_row(text).map(std::sync::Arc::new),
+    }
 }
 
 /// What each metadata row is, from the rows alone.
 pub(super) struct ModelPlan {
-    /// Only selected descriptors are eligible for eager output.
-    pub(super) independent_inputs: IndependentInputs,
+    /// Includes dependencies for names. Only selected rows can render early.
+    inputs: DescriptorInputs,
     #[cfg(test)]
     descriptor_decodes: std::sync::atomic::AtomicUsize,
     version: String,
@@ -188,24 +238,23 @@ impl ModelPlan {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(super) fn new(
-        metadata_rows: &[ConfigRow],
-        texts: &[MetadataTextRow],
-        source_version: InfobaseConfigSourceVersion,
-    ) -> Self {
-        Self::new_with_options(metadata_rows, texts, source_version, false)
-    }
-
-    pub(super) fn new_with_options(
+    pub(super) fn from_inputs(
         metadata_rows: &[ConfigRow],
         texts: &[MetadataTextRow],
         source_version: InfobaseConfigSourceVersion,
         seed_external_roots: bool,
+        mut inputs: DescriptorInputs,
     ) -> Self {
         let raw_by_name = metadata_rows
             .iter()
             .map(|row| (row.file_name.as_str(), row))
             .collect::<HashMap<_, _>>();
+        inputs.retain(|uuid, input| {
+            raw_by_name
+                .get(uuid.as_str())
+                .and_then(|row| row.binary_bytes().ok())
+                .is_some_and(|bytes| input.matches(&bytes))
+        });
         let root = root_text_row(texts);
         let compatibility_mode = root.and_then(|row| {
             parse_configuration_properties_from_text(&row.text, &BTreeMap::new(), source_version)
@@ -223,9 +272,13 @@ impl ModelPlan {
                 Compat(major, minor, patch)
             });
         let mut kinds = root
-            .and_then(|row| raw_by_name.get(row.file_name.as_str()))
-            .and_then(|raw| raw_row_text(raw).ok())
-            .and_then(|text| parse_row(&text).ok())
+            .and_then(|row| {
+                if let Some(input) = inputs.get(&row.file_name) {
+                    return input.tree().ok();
+                }
+                let raw = raw_row_text(raw_by_name.get(row.file_name.as_str())?).ok()?;
+                model_tree(None, &raw, false).ok()
+            })
             .map(|tree| root_kinds(&tree))
             .unwrap_or_default();
         if root.is_none() && seed_external_roots {
@@ -250,18 +303,24 @@ impl ModelPlan {
             if kind.is_some_and(is_independent_leaf) {
                 return Vec::new();
             }
-            raw_by_name
-                .get(uuid)
-                .and_then(|raw| raw_row_text(raw).ok())
-                .and_then(|raw| {
-                    let text = upgrade_inflated_row(&raw, uuid, kind).unwrap_or(raw);
-                    std::str::from_utf8(&text)
-                        .ok()
-                        .filter(|s| may_own_objects(s))
-                        .and_then(|_| parse_row(&text).ok())
-                        .map(|tree| owned_objects(&tree))
-                })
-                .unwrap_or_default()
+            let input = inputs.get(uuid);
+            let read = || -> Option<_> {
+                let raw = match input {
+                    Some(input) => Cow::Borrowed(input.raw.as_bytes()),
+                    None => Cow::Owned(raw_row_text(raw_by_name.get(uuid)?).ok()?),
+                };
+                let upgraded = upgrade_inflated_row(&raw, uuid, kind);
+                let text = upgraded.as_deref().unwrap_or(&raw);
+                if !may_own_objects(std::str::from_utf8(text).ok()?) {
+                    return None;
+                }
+                let tree = match input {
+                    Some(input) if upgraded.is_none() => input.tree().ok()?,
+                    _ => std::sync::Arc::new(parse_row(text).ok()?),
+                };
+                Some(owned_objects(&tree))
+            };
+            read().unwrap_or_default()
         };
         let mut pending = parallel::install_memory_bound_or_inline(|| {
             texts
@@ -273,17 +332,36 @@ impl ModelPlan {
                 })
                 .collect::<Vec<_>>()
         });
+        // Without a configuration root, the initial scan also sees nested
+        // subsystems as roots. Defer their already parsed lists until the
+        // actual owner is visited, even for a child-first input stream.
+        let mut nested_lists = HashMap::new();
+        if root.is_none() && seed_external_roots {
+            let children = pending
+                .iter()
+                .flat_map(|(_, list)| list.iter().map(|(_, id)| id.clone()))
+                .collect::<std::collections::HashSet<_>>();
+            pending.sort_by_key(|(id, _)| children.contains(id));
+            for (id, list) in &mut pending {
+                if children.contains(id) {
+                    nested_lists.insert(id.clone(), std::mem::take(list));
+                }
+            }
+        }
         pending.reverse();
         let mut owned = Vec::new();
         let mut owned_kinds = HashMap::new();
         while let Some((owner, list)) = pending.pop() {
+            let list = nested_lists.remove(&owner).unwrap_or(list);
             for (kind, uuid) in list {
                 if !raw_by_name.contains_key(uuid.as_str()) || owned_kinds.contains_key(&uuid) {
                     continue;
                 }
                 owned_kinds.insert(uuid.clone(), kind);
                 owned.push((owner.clone(), kind, uuid.clone()));
-                let nested = owned_lists(&uuid, Some(kind));
+                let nested = nested_lists
+                    .remove(&uuid)
+                    .unwrap_or_else(|| owned_lists(&uuid, Some(kind)));
                 if !nested.is_empty() {
                     pending.push((uuid, nested));
                 }
@@ -297,7 +375,7 @@ impl ModelPlan {
             kinds.retain(|uuid, _| !owned_kinds.contains_key(uuid));
         }
         Self {
-            independent_inputs: IndependentInputs::new(),
+            inputs,
             #[cfg(test)]
             descriptor_decodes: Default::default(),
             version: source_version.as_str().to_string(),
@@ -403,13 +481,14 @@ pub(super) struct ModelIndexReport {
 
 /// Reuse a result only for the exact stored bytes seen by the name pass.
 struct PreparedRow {
-    stored: Vec<u8>,
+    stored: std::sync::Arc<[u8]>,
     descriptor: PreparedDescriptor,
 }
 
 enum PreparedDescriptor {
     Invalid(UnsupportedDescriptorValue),
-    Tree(Brace),
+    Deferred(Box<DeferredDescriptor>),
+    Tree(std::sync::Arc<Brace>, IndexedHeaders),
     Xml(String),
 }
 
@@ -425,6 +504,8 @@ pub(super) struct ModelExport {
     extension: bool,
     pub(super) report: ModelIndexReport,
     prepared_rows: HashMap<String, PreparedRow>,
+    #[cfg(test)]
+    rows_reusing_headers: std::sync::atomic::AtomicUsize,
 }
 
 /// The metadata root and owner graph already establish every path boundary.
@@ -503,68 +584,165 @@ impl ModelExport {
             ..ModelIndexReport::default()
         };
 
-        let independent = std::mem::take(&mut plan.independent_inputs);
+        let inputs = std::mem::take(&mut plan.inputs);
         // Every top-level object (and the root) of a kind with
         // `object_names`, in parallel.
-        let named = parallel::install_memory_bound_or_inline(|| {
-            texts
-                .par_iter()
-                .filter_map(|row| {
-                    let kind = plan
-                        .kinds
-                        .get(row.file_name.as_str())
-                        .copied()
-                        .or_else(|| {
-                            (plan.root.as_deref() == Some(row.file_name.as_str()))
-                                .then_some("Configuration")
-                        })?;
-                    if !has_names(kind) {
-                        return None;
-                    }
-                    let retain_row = has_ir_codec(kind);
-                    let result = (|| -> Result<(ObjectNames, Option<(String, PreparedRow)>)> {
-                        let stored = raw_by_name
-                            .get(row.file_name.as_str())
-                            .ok_or_else(|| anyhow!("no stored row"))?
-                            .binary_bytes()?
-                            .into_owned();
-                        let raw = original_for_names(&independent, &row.file_name, kind, &stored)?;
-                        let ((names, descriptor), upgraded) = decode_raw_or_upgraded_used(
-                            &raw,
-                            &row.file_name,
-                            Some(kind),
-                            |text, upgraded| {
-                                let tree = parse_row(text)?;
-                                if matches!(raw, Cow::Borrowed(_))
-                                    && !upgraded
-                                    && let Some((names, xml)) =
-                                        prepare_independent_xml(kind, &tree, &plan.version)
-                                {
-                                    #[cfg(test)]
-                                    plan.count_decode();
-                                    return Ok((names, Some(PreparedDescriptor::Xml(xml))));
-                                }
-                                #[cfg(test)]
-                                plan.count_decode();
-                                let names = object_names(kind, &tree)?;
-                                let retained = retain_row.then_some(PreparedDescriptor::Tree(tree));
-                                Ok((names, retained))
-                            },
-                        )?;
-                        let prepared = if upgraded {
-                            None
-                        } else {
-                            descriptor.map(|descriptor| {
-                                (row.file_name.clone(), PreparedRow { stored, descriptor })
-                            })
-                        };
-                        Ok((names, prepared))
-                    })();
-                    Some((kind, row.file_name.as_str(), result))
-                })
-                .collect::<Vec<_>>()
+        let (named, mut prepared_children) = parallel::install_memory_bound_or_inline(|| {
+            rayon::join(
+                || {
+                    texts
+                        .par_iter()
+                        .filter_map(|row| {
+                            let kind =
+                                plan.kinds
+                                    .get(row.file_name.as_str())
+                                    .copied()
+                                    .or_else(|| {
+                                        (plan.root.as_deref() == Some(row.file_name.as_str()))
+                                            .then_some("Configuration")
+                                    })?;
+                            if !has_names(kind) {
+                                return None;
+                            }
+                            let result =
+                                (|| -> Result<(ObjectNames, Option<(String, PreparedRow)>)> {
+                                    let stored = raw_by_name
+                                        .get(row.file_name.as_str())
+                                        .ok_or_else(|| anyhow!("no stored row"))?
+                                        .binary_bytes()?;
+                                    let input = inputs
+                                        .get(&row.file_name)
+                                        .filter(|input| input.matches(&stored));
+                                    let selected = input.is_some_and(|input| input.selected);
+                                    if kind == ibcmd_schema::interface::InterfaceLayout::KIND
+                                        && selected
+                                        && let Some(input) = input
+                                        && let Some((names, xml)) = input.validated_xml.as_deref()
+                                    {
+                                        #[cfg(test)]
+                                        plan.count_decode();
+                                        return Ok((
+                                            names.clone(),
+                                            Some((
+                                                row.file_name.clone(),
+                                                PreparedRow {
+                                                    stored: input.stored.clone(),
+                                                    descriptor: PreparedDescriptor::Xml(
+                                                        xml.clone(),
+                                                    ),
+                                                },
+                                            )),
+                                        ));
+                                    }
+                                    let raw = raw_for_model(input, &stored)?;
+                                    let ((names, descriptor), upgraded) =
+                                        decode_raw_or_upgraded_used(
+                                            &raw,
+                                            &row.file_name,
+                                            Some(kind),
+                                            |text, upgraded| {
+                                                let tree = model_tree(input, text, upgraded)?;
+                                                if selected
+                                                    && !upgraded
+                                                    && let Some((names, xml)) =
+                                                        prepare_independent_xml(
+                                                            kind,
+                                                            &tree,
+                                                            &plan.version,
+                                                        )
+                                                {
+                                                    #[cfg(test)]
+                                                    plan.count_decode();
+                                                    return Ok((
+                                                        names,
+                                                        Some(PreparedDescriptor::Xml(xml)),
+                                                    ));
+                                                }
+                                                if selected
+                                                    && !upgraded
+                                                    && let Some((names, object)) =
+                                                        DeferredDescriptor::prepare(
+                                                            kind,
+                                                            &tree,
+                                                            &plan.version,
+                                                        )
+                                                {
+                                                    #[cfg(test)]
+                                                    plan.count_decode();
+                                                    return Ok((
+                                                        names,
+                                                        Some(PreparedDescriptor::Deferred(
+                                                            Box::new(object),
+                                                        )),
+                                                    ));
+                                                }
+                                                #[cfg(test)]
+                                                plan.count_decode();
+                                                if upgraded
+                                                    || !(selected
+                                                        || (input.is_none() && has_ir_codec(kind)))
+                                                {
+                                                    return Ok((object_names(kind, &tree)?, None));
+                                                }
+                                                let (names, headers) =
+                                                    IndexedHeaders::capture(|| {
+                                                        object_names(kind, &tree)
+                                                    });
+                                                Ok((
+                                                    names?,
+                                                    Some(PreparedDescriptor::Tree(tree, headers)),
+                                                ))
+                                            },
+                                        )?;
+                                    let prepared = if upgraded {
+                                        None
+                                    } else {
+                                        descriptor.map(|descriptor| {
+                                            let stored = input.map_or_else(
+                                                || std::sync::Arc::from(stored.as_ref()),
+                                                |input| input.stored.clone(),
+                                            );
+                                            (
+                                                row.file_name.clone(),
+                                                PreparedRow { stored, descriptor },
+                                            )
+                                        })
+                                    };
+                                    Ok((names, prepared))
+                                })();
+                            Some((kind, row.file_name.as_str(), result))
+                        })
+                        .collect::<Vec<_>>()
+                },
+                || {
+                    // Only the qualified name needs the owner. Parse the stored child
+                    // while the other workers are preparing the top-level objects.
+                    plan.owned
+                        .par_iter()
+                        .filter_map(|(_, kind, id)| {
+                            let input = inputs.get(id).filter(|_| has_owned_names(kind))?;
+                            // Keep errors for the ordinary, ordered name pass.
+                            let tree = input.tree().ok()?;
+                            if !input.selected {
+                                return None;
+                            }
+                            // Only the output path of an owned form or template
+                            // needs the owner's name. Its XML does not.
+                            let prepared = prepare_independent_xml(kind, &tree, &plan.version)
+                                .map(|(names, xml)| (names, PreparedDescriptor::Xml(xml)))
+                                .or_else(|| {
+                                    DeferredDescriptor::prepare(kind, &tree, &plan.version).map(
+                                        |(names, object)| {
+                                            (names, PreparedDescriptor::Deferred(Box::new(object)))
+                                        },
+                                    )
+                                })?;
+                            Some((id.as_str(), prepared))
+                        })
+                        .collect::<HashMap<_, _>>()
+                },
+            )
         });
-        drop(independent);
         let mut index = NameIndex::default();
         let mut prepared_rows = HashMap::new();
         for (kind, file_name, result) in named {
@@ -585,7 +763,7 @@ impl ModelExport {
                         prepared_rows.insert(
                             file_name.to_owned(),
                             PreparedRow {
-                                stored: row.binary_bytes()?.into_owned(),
+                                stored: row.binary_bytes()?.into_owned().into(),
                                 descriptor: PreparedDescriptor::Invalid(invalid.clone()),
                             },
                         );
@@ -633,16 +811,48 @@ impl ModelExport {
             // A kind that reads its owned rows gives the object, its children
             // and its generated types; the others their own name.
             if has_owned_names(kind) {
-                let names = raw_by_name
-                    .get(uuid.as_str())
-                    .ok_or_else(|| anyhow!("no stored row"))
-                    .and_then(|raw| raw_row_text(raw))
-                    .and_then(|raw| {
-                        decode_raw_or_upgraded(&raw, uuid, Some(kind), |text, _| {
-                            let tree = parse_row(text)?;
-                            owned_object_names(kind, &tree, &owner_name)
-                        })
-                    });
+                let names = (|| -> Result<ObjectNames> {
+                    let stored = raw_by_name
+                        .get(uuid.as_str())
+                        .ok_or_else(|| anyhow!("no stored row"))?
+                        .binary_bytes()?;
+                    let input = inputs.get(uuid).filter(|input| input.matches(&stored));
+                    if let Some(input) = input
+                        && let Some((mut names, descriptor)) =
+                            prepared_children.remove(uuid.as_str())
+                    {
+                        names.full_name = format!("{owner_name}.{}", names.full_name);
+                        #[cfg(test)]
+                        plan.count_decode();
+                        prepared_rows.insert(
+                            uuid.clone(),
+                            PreparedRow {
+                                stored: input.stored.clone(),
+                                descriptor,
+                            },
+                        );
+                        return Ok(names);
+                    }
+                    let raw = raw_for_model(input, &stored)?;
+                    let ((names, tree, headers), upgraded) =
+                        decode_raw_or_upgraded_used(&raw, uuid, Some(kind), |text, upgraded| {
+                            let tree = model_tree(input, text, upgraded)?;
+                            let (names, headers) = IndexedHeaders::capture(|| {
+                                owned_object_names(kind, &tree, &owner_name)
+                            });
+                            Ok((names?, tree, headers))
+                        })?;
+                    if !upgraded && let Some(input) = input.filter(|input| input.selected) {
+                        prepared_rows.insert(
+                            uuid.clone(),
+                            PreparedRow {
+                                stored: input.stored.clone(),
+                                descriptor: PreparedDescriptor::Tree(tree, headers),
+                            },
+                        );
+                    }
+                    Ok(names)
+                })();
                 match names {
                     Ok(names) => {
                         index.set_name(&names.uuid, &names.full_name);
@@ -674,6 +884,7 @@ impl ModelExport {
         // lists did not name from the legacy path indexes, and the children
         // and generated types of those kinds from the legacy object
         // references and type index.
+        drop(inputs);
         if let Some(legacy) = legacy {
             report.used_legacy_indexes = true;
             for (uuid, form_ref) in legacy.form_refs {
@@ -807,6 +1018,8 @@ impl ModelExport {
             extension: extension_context.is_some(),
             report,
             prepared_rows,
+            #[cfg(test)]
+            rows_reusing_headers: Default::default(),
         })
     }
 
@@ -821,18 +1034,41 @@ impl ModelExport {
         file_name: &str,
         stored: &[u8],
         kind: &str,
-        ready: impl FnOnce(&str) -> T,
+        ready: impl FnOnce(Cow<'_, str>) -> T,
         mut op: impl FnMut(&Brace, bool) -> Result<T>,
     ) -> Result<T> {
         if let Some(prepared) = self
             .prepared_rows
             .get(file_name)
-            .filter(|prepared| prepared.stored.as_slice() == stored)
+            .filter(|prepared| prepared.stored.as_ref() == stored)
         {
             return match &prepared.descriptor {
                 PreparedDescriptor::Invalid(value) => Err(anyhow!(value.clone())),
-                PreparedDescriptor::Xml(xml) => Ok(ready(xml)),
-                PreparedDescriptor::Tree(tree) => op(tree, false),
+                PreparedDescriptor::Xml(xml) => Ok(ready(Cow::Borrowed(xml))),
+                PreparedDescriptor::Deferred(object) => {
+                    Ok(ready(Cow::Owned(object.render(&self.context.names)?)))
+                }
+                PreparedDescriptor::Tree(tree, headers) => {
+                    let (result, _hits) = headers.reuse(|| op(tree, false));
+                    #[cfg(test)]
+                    self.rows_reusing_headers
+                        .fetch_add(usize::from(_hits > 0), std::sync::atomic::Ordering::Relaxed);
+                    match result {
+                        Err(error)
+                            if !has_ir_codec(kind) && !error.is::<UnsupportedDescriptorValue>() =>
+                        {
+                            // A legacy descriptor can name itself in the original
+                            // layout but require an upgrade to render its values.
+                            let raw = raw_row_bytes(stored)?;
+                            let Some(upgraded) = upgrade_inflated_row(&raw, file_name, Some(kind))
+                            else {
+                                return Err(error);
+                            };
+                            op(&parse_row(&upgraded)?, true)
+                        }
+                        result => result,
+                    }
+                }
             };
         }
         let raw = raw_row_bytes(stored)?;
@@ -971,7 +1207,7 @@ impl ModelExport {
         }
         if let Some(prepared) = self.prepared_rows.get(&row.file_name)
             && let PreparedDescriptor::Invalid(value) = &prepared.descriptor
-            && prepared.stored.as_slice() == stored
+            && prepared.stored.as_ref() == stored
         {
             return Some(Err(anyhow!(value.clone())));
         }
@@ -981,7 +1217,7 @@ impl ModelExport {
                 &row.file_name,
                 stored,
                 kind,
-                |xml| RenderedRow::Xml(xml.to_owned()),
+                |xml| RenderedRow::Xml(xml.into_owned()),
                 |tree, upgraded| self.render_parsed_row(kind, &row.file_name, tree, upgraded),
             )?;
             let xml = match decoded {
@@ -1278,7 +1514,11 @@ pub fn audit_name_index(
     // The offline rows answer every read; nothing may reach a database.
     let sql = crate::sql::SqlExec::detached("the name-index audit reads a rows folder only");
     let metadata_rows = fetch_metadata_rows(&sql, "", "Config")?;
-    let texts = build_metadata_text_rows_audited(&metadata_rows).rows;
+    let (audit, mut inputs) = audit_for_model(&metadata_rows, true);
+    for input in inputs.values_mut() {
+        input.selected = false;
+    }
+    let texts = audit.rows;
     let fetch_ms = elapsed_ms(started);
     let legacy_started = Instant::now();
     let object_refs = build_metadata_object_reference_indexes_from_texts(&texts).references;
@@ -1287,7 +1527,7 @@ pub fn audit_name_index(
     let template_refs = build_template_source_reference_index_from_texts(&metadata_rows, &texts);
     let legacy_ms = elapsed_ms(legacy_started);
     let model_started = Instant::now();
-    let plan = ModelPlan::new(&metadata_rows, &texts, source_version);
+    let plan = ModelPlan::from_inputs(&metadata_rows, &texts, source_version, false, inputs);
     let predefined_rows =
         fetch_config_rows(&sql, "", "Config", &plan.predefined_body_file_names())?;
     let legacy = LegacyNames {
@@ -1418,6 +1658,132 @@ fn compare_legacy_map<'a>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml() {
+        use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+
+        for (platform, version) in [
+            ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
+            ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/1c-fixtures/coverage")
+                .join(platform)
+                .join("combined");
+            let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
+            let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
+            let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
+            let archive = ibcmd_cf::archive::decode_packed_archive(
+                std::io::Cursor::new(bytes),
+                limits,
+                StorageProfileId::parse("storage:cf-cli").unwrap(),
+            )
+            .unwrap();
+            let rows = archive
+                .entries()
+                .iter()
+                .map(|entry| {
+                    config_row_from_binary(BinaryConfigRow {
+                        file_name: entry.name().to_string(),
+                        part_no: 0,
+                        data_size: entry.payload().len() as i64,
+                        binary: entry.payload().to_vec(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let (audit, mut inputs) = audit_for_model(&rows, true);
+            let texts = audit.rows;
+            validate_interfaces_with_inputs(&texts, &mut inputs, version.as_str()).unwrap();
+            let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
+            let predefined = plan.predefined_body_file_names();
+            let items = rows
+                .iter()
+                .filter(|r| predefined.contains(&r.file_name))
+                .cloned()
+                .collect::<Vec<_>>();
+            let model = ModelExport::build(plan, &rows, &texts, &items, None, None, None).unwrap();
+            let raw = rows
+                .iter()
+                .map(|row| (row.file_name.as_str(), row))
+                .collect::<HashMap<_, _>>();
+            let mut compared = 0;
+            let mut expected_decodes = 0;
+            let mut indexed_trees = 0;
+            let mut ids = BTreeSet::new();
+            let mut unchanged = BTreeMap::new();
+            for text in &texts {
+                let id = text.file_name.as_str();
+                let Some(kind) = model.plan.kind_of(id) else {
+                    continue;
+                };
+                let stored = raw[id].binary_bytes().unwrap();
+                let prepared = &model.prepared_rows[id];
+                assert!(
+                    prepared.stored.as_ref() == stored.as_ref(),
+                    "{platform}/{kind}/{id}"
+                );
+                if is_independent_leaf(kind) {
+                    assert!(
+                        matches!(prepared.descriptor, PreparedDescriptor::Xml(_)),
+                        "{platform}/{kind}/{id}"
+                    );
+                }
+                if matches!(
+                    kind,
+                    "ScheduledJob"
+                        | "EventSubscription"
+                        | "DefinedType"
+                        | "SessionParameter"
+                        | "Constant"
+                        | "CommonAttribute"
+                        | "FunctionalOption"
+                        | "FunctionalOptionsParameter"
+                ) {
+                    assert!(
+                        matches!(prepared.descriptor, PreparedDescriptor::Deferred(_)),
+                        "{platform}/{kind}/{id}"
+                    );
+                }
+                // A legacy names reader still visits its prepared tree once
+                // before the descriptor renderer. Count these separately.
+                if matches!(prepared.descriptor, PreparedDescriptor::Tree(..)) {
+                    indexed_trees += 1;
+                    expected_decodes += 1;
+                }
+                expected_decodes += 1;
+                assert!(ids.insert(id.to_owned()));
+                unchanged.insert(id, stored);
+            }
+            let rendered =
+                extension::render_base_descriptors(Some(&model), &texts, &ids, &unchanged).unwrap();
+            for (_, (relative_path, xml)) in rendered {
+                let path = root.join("native").join(relative_path);
+                assert!(std::fs::read(&path).unwrap() == xml, "{}", path.display());
+                compared += 1;
+            }
+            assert!(compared > 0);
+            assert_eq!(compared, model.prepared_rows.len());
+            eprintln!(
+                "{platform}: {compared} descriptors, {indexed_trees} indexed trees, {expected_decodes} reader calls"
+            );
+            assert_eq!(
+                model
+                    .rows_reusing_headers
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                indexed_trees,
+                "{platform}"
+            );
+            assert_eq!(
+                model
+                    .plan
+                    .descriptor_decodes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                expected_decodes,
+                "{platform}"
+            );
+        }
+    }
+
     fn common_module_row(xml: &[u8], profile: ibcmd_format_schema::ProfileId) -> ConfigRow {
         let object = ibcmd_ir::xml_codec::decode_metadata_xml(
             xml,
@@ -1449,14 +1815,20 @@ mod tests {
         let selected = [common_module_row(xml.as_bytes(), profile)];
         let audited = build_metadata_text_rows(&selected);
         assert!(matches!(
-            metadata_for_index(&selected.clone(), &selected, &audited),
+            metadata_for_index(
+                &selected.clone(),
+                &selected,
+                &audited,
+                &mut DescriptorInputs::new()
+            ),
             Cow::Borrowed(_)
         ));
 
         let renamed = xml.replace("Модуль", "ДругоеИмя");
         let fetched = [common_module_row(renamed.as_bytes(), profile)];
         assert_eq!(selected[0].file_name, fetched[0].file_name);
-        let refreshed = metadata_for_index(&fetched, &selected, &audited);
+        let refreshed =
+            metadata_for_index(&fetched, &selected, &audited, &mut DescriptorInputs::new());
         assert_eq!(refreshed[0].header.as_ref().unwrap().name, "ДругоеИмя");
     }
 
@@ -1478,10 +1850,9 @@ mod tests {
             ),
         ] {
             let rows = [common_module_row(golden, profile)];
-            let (audit, independent_inputs) = audit_for_model(&rows, true);
+            let (audit, inputs) = audit_for_model(&rows, true);
             let texts = audit.rows;
-            let mut plan = ModelPlan::new_with_options(&rows, &texts, version, true);
-            plan.independent_inputs = independent_inputs;
+            let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
             let id = &rows[0].file_name;
             let commands = build_metadata_command_reference_index_from_texts(&texts);
             let command = &commands[id];
@@ -1491,8 +1862,9 @@ mod tests {
             assert!(eds_export::build(&texts, version.as_str()).is_none());
             assert!(eds_export::owner_names(&texts).is_empty());
             let stored = rows[0].binary_bytes().unwrap();
+            assert!(plan.inputs[id].matches(&stored));
             assert!(matches!(
-                original_for_names(&plan.independent_inputs, id, "CommonModule", &stored).unwrap(),
+                raw_for_model(plan.inputs.get(id), &stored).unwrap(),
                 Cow::Borrowed(_)
             ));
             let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
@@ -1519,13 +1891,271 @@ mod tests {
             let updated = common_module_row(changed.as_bytes(), profile);
             let bytes = updated.binary_bytes().unwrap();
             let (_, inputs) = audit_for_model(&rows, true);
-            let raw = original_for_names(&inputs, id, "CommonModule", &bytes).unwrap();
+            let raw = raw_for_model(inputs.get(id), &bytes).unwrap();
             assert!(matches!(raw, Cow::Owned(_)));
             assert_eq!(raw.as_ref(), raw_row_bytes(&bytes).unwrap());
             let fresh = model.export_row(&texts[0], &bytes).unwrap().unwrap();
             assert_ne!(fresh.xml, exported.xml);
             assert_eq!(fresh.xml, changed.as_bytes());
             assert_eq!(decodes(), 2);
+        }
+    }
+
+    #[test]
+    fn deferred_attribute_resolves_nested_choice_value_like_indexed_export() {
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let version = InfobaseConfigSourceVersion::V2_21.as_str();
+        let mut context = DescriptorContext::standalone(version);
+        context.index = ConfigIndex::build(&root).unwrap();
+        let path = root.join("Constants/CovExtendedEdit_true.xml");
+        let xml = std::fs::read_to_string(&path).unwrap().replace(
+            "<ChoiceParameters/>",
+            concat!(
+                r#"<ChoiceParameters><app:item name="Filter.Status">"#,
+                r#"<app:value xsi:type="xr:DesignTimeRef">Enum.CovPaletteEnum.EnumValue.Violet"#,
+                "</app:value></app:item></ChoiceParameters>",
+            ),
+        );
+        let bytes = compile_descriptor("Constant", &path, xml.as_bytes(), &context).unwrap();
+        let tree = parse_row(&bytes).unwrap();
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: version.to_owned(),
+            compat: Compat(8, 3, 27),
+        };
+        let expected = try_export_descriptor_xml("Constant", &tree, &export)
+            .unwrap()
+            .unwrap();
+        assert!(expected.contains("Enum.CovPaletteEnum.EnumValue.Violet"));
+        let (_, prepared) = DeferredDescriptor::prepare("Constant", &tree, version).unwrap();
+        assert_eq!(prepared.render(&export.names).unwrap(), expected);
+    }
+
+    #[test]
+    fn referenced_descriptors_use_one_decode_for_qualified_names_and_xml() {
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        let kinds = [
+            "CommonCommand",
+            "CommandGroup",
+            "Bot",
+            "WebService",
+            "Subsystem",
+            "StyleItem",
+            "PaletteColor",
+        ];
+        for (platform, version) in [
+            ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
+            ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/1c-fixtures/coverage")
+                .join(platform)
+                .join("combined/native");
+            let mut context = DescriptorContext::standalone(version.as_str());
+            context.index = ConfigIndex::build(&root).unwrap();
+            let mut foreign = ForeignReferences::default();
+            let mut objects = Vec::new();
+            for entry in context.index.objects.values() {
+                if kinds.contains(&entry.kind.as_str()) {
+                    objects.push(entry);
+                } else {
+                    foreign
+                        .objects
+                        .insert(entry.uuid.clone(), entry.full_name.clone());
+                }
+            }
+            for kind in kinds {
+                if kind == "PaletteColor" && version == InfobaseConfigSourceVersion::V2_20 {
+                    continue;
+                }
+                assert!(
+                    objects.iter().any(|entry| entry.kind == kind),
+                    "{platform}/{kind}"
+                );
+            }
+            // Put nested children before their owners and commands before groups.
+            objects.sort_by(|a, b| {
+                b.full_name
+                    .matches('.')
+                    .count()
+                    .cmp(&a.full_name.matches('.').count())
+                    .then_with(|| b.full_name.cmp(&a.full_name))
+            });
+            let mut rows = Vec::new();
+            for entry in &objects {
+                let xml = std::fs::read(&entry.path).unwrap();
+                let raw = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
+                let binary = ibcmd_module_blob::deflate_raw(&raw).unwrap();
+                rows.push(config_row_from_binary(BinaryConfigRow {
+                    file_name: entry.uuid.clone(),
+                    part_no: 0,
+                    data_size: binary.len() as i64,
+                    binary,
+                }));
+            }
+            let (audit, inputs) = audit_for_model(&rows, true);
+            let mut plan = ModelPlan::from_inputs(&rows, &audit.rows, version, true, inputs);
+            assert!(!plan.owned.is_empty());
+            for entry in &objects {
+                if !plan.owned_kinds.contains_key(&entry.uuid) {
+                    let kind = *kinds.iter().find(|kind| **kind == entry.kind).unwrap();
+                    plan.kinds.insert(entry.uuid.clone(), kind);
+                }
+            }
+            let model =
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, Some(&foreign), None)
+                    .unwrap();
+            assert_eq!(audit.rows.len(), rows.len());
+            for ((row, text), entry) in rows.iter().zip(&audit.rows).zip(&objects) {
+                let name = &entry.full_name;
+                assert_eq!(
+                    model.names().name(&row.file_name),
+                    Some(name.as_str()),
+                    "{platform}/{name}"
+                );
+                let stored = row.binary_bytes().unwrap();
+                let out = model.export_row(text, &stored).unwrap().unwrap();
+                assert_eq!(root.join(out.relative_path), entry.path);
+                assert_eq!(
+                    std::str::from_utf8(&out.xml).unwrap(),
+                    std::fs::read_to_string(&entry.path).unwrap(),
+                    "{platform}/{name}"
+                );
+            }
+            assert_eq!(
+                model
+                    .plan
+                    .descriptor_decodes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                rows.len(),
+                "{platform}"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_descriptors_publish_names_types_and_xml_in_one_decode() {
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        for (platform, version) in [
+            ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
+            ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/1c-fixtures/coverage")
+                .join(platform)
+                .join("combined/native");
+            let mut files = Vec::new();
+            for folder in [
+                "Interfaces",
+                "CommonModules",
+                "CommonForms",
+                "HTTPServices",
+                "IntegrationServices",
+                "WebSocketClients",
+                "WSReferences",
+                "XDTOPackages",
+                "CommonPictures",
+                "CommonTemplates",
+                "Styles",
+                "Roles",
+                "Languages",
+            ] {
+                let before = files.len();
+                for entry in std::fs::read_dir(root.join(folder)).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|ext| ext == "xml") {
+                        let xml = std::sync::Arc::new(std::fs::read(&path).unwrap());
+                        files.push((path, xml));
+                    }
+                }
+                assert!(files.len() > before, "{platform}/{folder}");
+            }
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut context = DescriptorContext::standalone(version.as_str());
+            context.index = ConfigIndex::build_from_files(&root, &files).unwrap();
+            let mut rows = Vec::new();
+            let mut names = Vec::new();
+            for (path, xml) in &files {
+                let folder = path
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                let kind = ibcmd_metadata_model::metadata_model::index::kind_of_collection(folder)
+                    .unwrap();
+                let full_name = format!("{kind}.{}", path.file_stem().unwrap().to_str().unwrap());
+                let entry = &context.index.objects[&full_name];
+                let raw = compile_descriptor(kind, path, xml, &context).unwrap();
+                let binary = ibcmd_module_blob::deflate_raw(&raw).unwrap();
+                rows.push(config_row_from_binary(BinaryConfigRow {
+                    file_name: entry.uuid.clone(),
+                    part_no: 0,
+                    data_size: binary.len() as i64,
+                    binary,
+                }));
+                names.push(full_name);
+            }
+            let (audit, inputs) = audit_for_model(&rows, true);
+            let texts = audit.rows;
+            let mut plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
+            // Real exports know the kinds from the configuration's lists.
+            for (row, name) in rows.iter().zip(&names) {
+                let kind = ibcmd_metadata_model::metadata_model::index::kind_of_collection(
+                    root_family_folder(root_kind(name)).unwrap(),
+                )
+                .unwrap();
+                plan.kinds.insert(row.file_name.clone(), kind);
+            }
+            let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
+            assert_eq!(texts.len(), rows.len());
+            assert!(!context.index.generated_types.is_empty());
+            for ty in context.index.generated_types.values() {
+                assert_eq!(
+                    model.names().type_name(&ty.type_id),
+                    Some(ty.name.as_str()),
+                    "{platform}"
+                );
+            }
+            for (name, id) in &context.index.children {
+                assert_eq!(model.names().name(id), Some(name.as_str()), "{platform}");
+            }
+            for (((row, text), (path, xml)), name) in
+                rows.iter().zip(&texts).zip(&files).zip(&names)
+            {
+                let id = &row.file_name;
+                assert_eq!(
+                    model.names().name(id),
+                    Some(name.as_str()),
+                    "{platform}/{name}"
+                );
+                assert!(
+                    matches!(
+                        model.prepared_rows[id].descriptor,
+                        PreparedDescriptor::Xml(_)
+                    ),
+                    "{platform}/{name}"
+                );
+                let stored = row.binary_bytes().unwrap();
+                model.validate_descriptor_values(id, &stored).unwrap();
+                let out = model.export_row(text, &stored).unwrap().unwrap();
+                assert_eq!(root.join(out.relative_path), *path);
+                assert_eq!(
+                    std::str::from_utf8(&out.xml).unwrap(),
+                    std::str::from_utf8(xml).unwrap(),
+                    "{platform}/{name}"
+                );
+            }
+            assert_eq!(
+                model
+                    .plan
+                    .descriptor_decodes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                rows.len()
+            );
         }
     }
 
@@ -1571,16 +2201,19 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-            let (audit, independent_inputs) = audit_for_model(&rows, true);
+            let (audit, inputs) = audit_for_model(&rows, true);
             let texts = audit.rows;
-            let mut plan = ModelPlan::new_with_options(&rows, &texts, version, true);
-            plan.independent_inputs = independent_inputs;
+            let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
             let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
             // Selecting just the job still needs the module name, but not its XML.
-            let (selected, inputs) = audit_for_model(&rows[..1], true);
-            let index = metadata_for_index(&rows, &rows[..1], &selected.rows);
-            let mut partial = ModelPlan::new_with_options(&rows, &index, version, true);
-            partial.independent_inputs = inputs;
+            let (selected, mut inputs) = audit_for_model(&rows[..1], true);
+            let selected_tree = inputs[&rows[0].file_name].tree().unwrap();
+            let index = metadata_for_index(&rows, &rows[..1], &selected.rows, &mut inputs);
+            assert!(Arc::ptr_eq(
+                &inputs[&rows[0].file_name].tree().unwrap(),
+                &selected_tree
+            ));
+            let partial = ModelPlan::from_inputs(&rows, &index, version, true, inputs);
             let partial =
                 ModelExport::build(partial, &rows, &index, &[], None, None, None).unwrap();
             let module = &rows[1].file_name;
@@ -1588,15 +2221,37 @@ mod tests {
                 model.prepared_rows[module].descriptor,
                 PreparedDescriptor::Xml(_)
             ));
+            assert!(!partial.prepared_rows.contains_key(module));
+            assert_eq!(
+                partial.names().name(module),
+                Some("CommonModule.CovHandlers")
+            );
             assert!(matches!(
-                partial.prepared_rows[module].descriptor,
-                PreparedDescriptor::Tree(_)
+                model
+                    .prepared_rows
+                    .get(&rows[0].file_name)
+                    .map(|r| &r.descriptor),
+                Some(PreparedDescriptor::Deferred(_))
+            ));
+            assert!(matches!(
+                partial
+                    .prepared_rows
+                    .get(&rows[0].file_name)
+                    .map(|r| &r.descriptor),
+                Some(PreparedDescriptor::Deferred(_))
             ));
             let job = partial
                 .export_row(&index[0], &rows[0].binary_bytes().unwrap())
                 .unwrap()
                 .unwrap();
             assert_eq!(job.xml, *files[0].1);
+            assert_eq!(
+                partial
+                    .plan
+                    .descriptor_decodes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
             for ((row, text), (path, xml)) in rows.iter().zip(&texts).zip(&files) {
                 let out = model
                     .export_row(text, &row.binary_bytes().unwrap())
@@ -1706,7 +2361,7 @@ mod tests {
         names.insert_name(catalog, "Catalog.Owner.2026");
         names.insert_name(form, "Catalog.Owner.2026.Form.Form.1");
         let plan = ModelPlan {
-            independent_inputs: IndependentInputs::new(),
+            inputs: DescriptorInputs::new(),
             descriptor_decodes: Default::default(),
             version: "2.20".into(),
             compatibility_mode: None,
@@ -1731,6 +2386,7 @@ mod tests {
             extension: false,
             report: ModelIndexReport::default(),
             prepared_rows: HashMap::new(),
+            rows_reusing_headers: Default::default(),
         };
         assert_eq!(
             export.relative_path(attribute, "CommonAttribute"),
@@ -1748,7 +2404,7 @@ mod tests {
         let mut names = NameIndex::default();
         names.insert_name(catalog, "Catalog.Owner.");
         let plan = ModelPlan {
-            independent_inputs: IndependentInputs::new(),
+            inputs: DescriptorInputs::new(),
             descriptor_decodes: Default::default(),
             version: "2.20".into(),
             compatibility_mode: None,
@@ -1771,7 +2427,7 @@ mod tests {
         names.insert_name(first, "Catalog.Owner.2026.Form.Form.1");
         names.insert_name(second, "Catalog.Owner.2026.Form.form.1");
         let plan = ModelPlan {
-            independent_inputs: IndependentInputs::new(),
+            inputs: DescriptorInputs::new(),
             descriptor_decodes: Default::default(),
             version: "2.20".into(),
             compatibility_mode: None,
