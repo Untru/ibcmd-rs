@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use ibcmd_metadata_model::metadata_model::brace::parse_row;
-use ibcmd_metadata_model::metadata_model::export::{ExportContext, NameIndex, write_document};
+use ibcmd_metadata_model::metadata_model::export::{
+    ExportContext, NameIndex, ObjectNames, write_document,
+};
 use ibcmd_metadata_model::metadata_model::external_data_source;
 use ibcmd_metadata_model::metadata_model::external_data_source_children;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -23,6 +25,18 @@ pub(crate) struct EdsExport {
     version: String,
 }
 
+/// A different known record code cannot be an EDS root. For a shared or
+/// unknown code keep the complete model check, including the row identity.
+fn root_names(row: &MetadataTextRow) -> Option<ObjectNames> {
+    if let Some(code) = row.object_code
+        && let Ok(eds) = ibcmd_schema::external_data_source::RECORD_CODE.parse::<u32>()
+        && code != eds
+    {
+        return None;
+    }
+    external_data_source::source_names(&row.text, &row.file_name)
+}
+
 pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport> {
     let by_name = rows
         .iter()
@@ -32,11 +46,9 @@ pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport
     let mut kinds = HashMap::new();
     let mut roots = Vec::new();
     for row in rows {
-        if external_data_source::source_family(&row.text, &row.file_name).is_none() {
+        let Some(root) = root_names(row) else {
             continue;
-        }
-        let tree = parse_row(row.text.as_bytes()).ok()?;
-        let root = external_data_source::names(&tree).ok()?;
+        };
         names.add(&root);
         kinds.insert(row.file_name.clone(), "ExternalDataSource");
         roots.push((row.file_name.clone(), root.full_name));
@@ -213,13 +225,7 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
         .collect::<HashMap<_, _>>();
     let mut names = BTreeMap::new();
     for row in rows {
-        if external_data_source::source_family(&row.text, &row.file_name).is_none() {
-            continue;
-        }
-        let Ok(tree) = parse_row(row.text.as_bytes()) else {
-            continue;
-        };
-        let Ok(root) = external_data_source::names(&tree) else {
+        let Some(root) = root_names(row) else {
             continue;
         };
         names.insert(row.file_name.clone(), root.full_name.clone());

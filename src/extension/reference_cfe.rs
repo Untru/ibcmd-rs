@@ -18,15 +18,13 @@ use ibcmd_cf::archive::decode_packed_archive;
 use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 use ibcmd_dump_readers::extension::adoption::{self, NIL_UUID};
 use ibcmd_metadata_model::metadata_model::{
-    brace::parse_row,
+    brace::{Brace, parse_row},
     export::{
-        ExportContext, NameIndex, export_descriptor, names, object_names, owned_object_names,
+        ExportContext, NameIndex, export_parsed_descriptor, names, object_names, owned_object_names,
     },
     objects::parts::Compat,
     xml::{Element, MetadataXml},
 };
-use ibcmd_restructure::descriptor::{Slot, layout};
-use ibcmd_restructure_engine::restructure::caches::slots::owner_record;
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
@@ -393,31 +391,8 @@ impl ReferenceCfe {
             "--source-cfe descriptor {kind} ({uuid_lc}) header UUID mismatch: {header_uuid}"
         );
 
-        if kind == ibcmd_schema::metadata_kind::CATALOG_KIND {
-            let (owner, tag) = owner_record(&tree)?;
-            ensure!(
-                ibcmd_format_schema::catalog::is_known_owner_revision(
-                    &tag.to_string(),
-                    owner.len()
-                ),
-                "--source-cfe {kind} ({uuid_lc}): unsupported record version {tag} with {} slots",
-                owner.len()
-            );
-            // A newer writer can promote a catalog in an older archive. The
-            // reverse would mix a legacy row with a modern source manifest.
-            let Some(Slot::Tag(legacy, modern, _)) = layout(kind).and_then(|l| l.slots.first())
-            else {
-                bail!("missing {kind} record version layout");
-            };
-            ensure!(
-                tag != *legacy
-                    || self.export_context.compat.for_descriptor(kind) < Compat(8, 3, 27),
-                "--source-cfe {kind} ({uuid_lc}): record version {tag}, the compatibility mode stores {modern}"
-            );
-        }
-
         let xml = self
-            .export_reference_descriptor(kind, normalized.as_bytes())
+            .export_reference_descriptor(kind, &tree)
             .with_context(|| {
                 format!("failed to decode --source-cfe descriptor {kind} ({uuid_lc})")
             })?;
@@ -430,13 +405,33 @@ impl ReferenceCfe {
         }))
     }
 
-    fn export_reference_descriptor(&self, kind: &str, normalized: &[u8]) -> Result<String> {
-        let first = export_descriptor(kind, normalized, &self.export_context);
+    fn export_reference_descriptor(&self, kind: &str, tree: &Brace) -> Result<String> {
+        // A newer platform may promote a row above the manifest's storage
+        // format. A modern manifest with an older catalog is inconsistent.
+        let catalog = ibcmd_format_schema::catalog::BASE;
+        if kind == catalog.kind.xml_name() {
+            let (record, stored) = crate::restructure::caches::slots::owner_record(tree)?;
+            ensure!(
+                ibcmd_format_schema::catalog::is_known_owner_revision(
+                    &stored.to_string(),
+                    record.len()
+                ),
+                "unsupported Catalog record version {stored} with {} slots",
+                record.len()
+            );
+            let expected = catalog.revision.revision_tag.parse::<i64>()?;
+            ensure!(
+                self.export_context.compat.for_descriptor(kind) < Compat(8, 3, 27)
+                    || stored >= expected,
+                "record version {stored}, the compatibility mode stores {expected}"
+            );
+        }
+        let first = export_parsed_descriptor(kind, tree, &self.export_context);
         if first.is_ok() {
             return first;
         }
         for promoted in &self.promoted_export_contexts {
-            if let Ok(xml) = export_descriptor(kind, normalized, promoted) {
+            if let Ok(xml) = export_parsed_descriptor(kind, tree, promoted) {
                 return Ok(xml);
             }
         }

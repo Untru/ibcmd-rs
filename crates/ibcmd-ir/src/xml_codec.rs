@@ -867,13 +867,48 @@ fn decode_xml_xdto_packages(node: &XmlNode) -> Result<IrValue> {
     Ok(IrValue::XdtoPackages(items))
 }
 
-fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
-    let type_attr = xsi_type_attr(node);
-    if type_attr.is_some_and(|ty| ty.rsplit(':').next() != Some("ValueList")) {
-        bail!("{} must be a ValueList", node.local);
+/// Resolve both the attribute and its QName value in the scope where
+/// they occur. A nearer binding shadows a declaration on the document.
+fn list_type_matches(
+    node: &XmlNode,
+    parents: &[&XmlNode],
+    ancestors: &[&[(String, String)]],
+    expected_prefix: &str,
+    expected_local: &str,
+) -> bool {
+    let [(key, value)] = node.attrs.as_slice() else {
+        return false;
+    };
+    let (value_prefix, local) = value.split_once(':').unwrap_or(("", value));
+    // MetadataXml stores attribute local names. The extension compiler and
+    // export audit pass its detached object, without the document bindings.
+    if key == "type" && ancestors.first().is_some_and(|root| root.is_empty()) {
+        return local == expected_local;
     }
-    if node.attrs.len() != usize::from(type_attr.is_some()) {
-        bail!("{} unsupported attribute", node.local);
+    let Some((attr_prefix, "type")) = key.split_once(':') else {
+        return false;
+    };
+    let namespace = |prefix: &str| {
+        node.namespaces
+            .iter()
+            .chain(parents.iter().flat_map(|parent| parent.namespaces.iter()))
+            .chain(ancestors.iter().rev().flat_map(|scope| scope.iter()))
+            .find(|(name, _)| name == prefix)
+            .map(|(_, uri)| uri.as_str())
+    };
+    local == expected_local
+        && namespace(attr_prefix) == standard_namespace("xsi")
+        && namespace(value_prefix) == standard_namespace(expected_prefix)
+}
+
+fn decode_xml_key_value_strings(
+    node: &XmlNode,
+    ancestors: &[&[(String, String)]],
+) -> Result<IrValue> {
+    if (!node.attrs.is_empty() || !node.children.is_empty())
+        && !list_type_matches(node, &[], ancestors, "xr", "ValueList")
+    {
+        bail!("{} must be a ValueList", node.local);
     }
     if !node.text.trim().is_empty() {
         bail!("{} has direct text", node.local);
@@ -905,10 +940,9 @@ fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
             bail!("{} check state cannot be stored", node.local);
         }
         if value.local != "Value"
-            || value.attrs.len() != 1
             || value.children.len() != 2
             || !value.text.trim().is_empty()
-            || xsi_type_attr(value).is_none_or(|ty| ty.rsplit(':').next() != Some("KeyAndValue"))
+            || !list_type_matches(value, &[entry, node], ancestors, "v8", "KeyAndValue")
         {
             bail!("{} must contain KeyAndValue", node.local);
         }
@@ -917,8 +951,7 @@ fn decode_xml_key_value_strings(node: &XmlNode) -> Result<IrValue> {
         for (element, name) in [(key, "Key"), (text, "Value")] {
             if element.local != name
                 || !element.children.is_empty()
-                || element.attrs.len() != 1
-                || xsi_type_attr(element).is_none_or(|ty| ty.rsplit(':').next() != Some("string"))
+                || !list_type_matches(element, &[value, entry, node], ancestors, "xs", "string")
             {
                 bail!("{} {name} must be a string", node.local);
             }
@@ -1042,7 +1075,7 @@ fn decode_xml_field(
         )),
         ValueKind::XdtoQName { .. } => decode_xml_xdto_qname(node, ancestor_namespaces),
         ValueKind::XdtoPackageList => decode_xml_xdto_packages(node),
-        ValueKind::KeyValueStringList => decode_xml_key_value_strings(node),
+        ValueKind::KeyValueStringList => decode_xml_key_value_strings(node, ancestor_namespaces),
         ValueKind::FieldRefList => {
             let mut fields = Vec::with_capacity(node.children.len());
             for item in &node.children {
@@ -1398,17 +1431,6 @@ fn encode_xml_object_node(
             }
             continue;
         };
-        // Interface comments retain the literal CRLF pair on read. Designer
-        // writes the same pair, while a standalone CR remains a reference.
-        if object.kind == ObjectKind::Interface
-            && spec.xml.tag == "Comment"
-            && let IrValue::Str(comment) = value
-            && comment.contains("\r\n")
-        {
-            let escaped = escape_xml(comment).replace("&#xD;\n", "\r\n");
-            out.push_str(&format!("{prop_indent}<Comment>{escaped}</Comment>\r\n"));
-            continue;
-        }
         if object.kind == ObjectKind::FilterCriterion
             && spec.id == ibcmd_format_schema::filter_criterion::F_TYPE
             && let IrValue::TypePattern(pattern) = value
@@ -1418,16 +1440,7 @@ fn encode_xml_object_node(
                 bail!("FilterCriterion type contains an unresolved type id");
             }
         }
-        write_xml_field(
-            out,
-            &prop_indent,
-            spec.xml.tag,
-            spec.value_kind,
-            spec.xml.empty_style,
-            spec.xml.default_xml,
-            value,
-            resolver,
-        )?;
+        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver)?;
     }
     out.push_str(&format!("{inner_indent}</Properties>\r\n"));
 
@@ -1616,10 +1629,8 @@ pub fn encode_form_element_properties_xml(
             write_xml_field(
                 &mut out,
                 indent,
-                spec.xml.tag,
-                spec.value_kind,
-                spec.xml.empty_style,
-                spec.xml.default_xml,
+                object.kind,
+                spec,
                 value,
                 &MapResolver::default(),
             )?;
@@ -1657,18 +1668,19 @@ pub fn decode_form_element_properties_xml(
     Ok(object)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_xml_field(
     out: &mut String,
     indent: &str,
-    tag: &str,
-    value_kind: ValueKind,
-    empty_style: XmlEmptyStyle,
-    default_xml: Option<&str>,
+    owner_kind: ObjectKind,
+    spec: &ibcmd_format_schema::FieldSpec,
     value: &IrValue,
     resolver: &dyn RefResolver,
 ) -> Result<()> {
-    if empty_style == XmlEmptyStyle::OmitWhenDefault && value.matches_default(default_xml) {
+    let tag = spec.xml.tag;
+    let empty_style = spec.xml.empty_style;
+    let value_kind = spec.value_kind;
+    if empty_style == XmlEmptyStyle::OmitWhenDefault && value.matches_default(spec.xml.default_xml)
+    {
         return Ok(());
     }
     match value {
@@ -1690,7 +1702,17 @@ fn write_xml_field(
                     out.push_str(&format!("{indent}<{tag}/>\r\n"));
                 }
             } else {
-                out.push_str(&format!("{indent}<{tag}>{}</{tag}>\r\n", escape_xml(s)));
+                // Interface strings keep their literal line endings on read.
+                // Preserve CRLF pairs while still escaping a standalone CR.
+                let text = if owner_kind == ObjectKind::Interface && s.contains("\r\n") {
+                    s.split("\r\n")
+                        .map(escape_xml)
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                } else {
+                    escape_xml(s)
+                };
+                out.push_str(&format!("{indent}<{tag}>{text}</{tag}>\r\n"));
             }
         }
         IrValue::Enum(None) => {

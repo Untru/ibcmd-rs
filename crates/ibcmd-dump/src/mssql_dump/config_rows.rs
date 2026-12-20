@@ -7,7 +7,7 @@ use ibcmd_core::storage::{
     StorageImage, StorageKey, StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConfigRow {
     pub(super) file_name: String,
     pub(super) part_no: i32,

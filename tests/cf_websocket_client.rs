@@ -18,7 +18,6 @@ use ibcmd_rs::{
         },
         index::{ConfigIndex, ObjectEntry},
         root::{ConfigurationFacts, ConfigurationShape, root_row, section_class_ids, version_row},
-        xml::MetadataXml,
     },
     module_blob::{pack_module_blob_bytes_base_free, unpack_module_blob_text},
 };
@@ -60,8 +59,9 @@ impl Drop for Scratch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WebSocketClient {
+// A cleanroom wire witness. The public descriptor codec reads the record,
+// so a change in the production writer cannot change the expected slots.
+struct SocketSample {
     header: Header,
     predefined: bool,
     auto_connect: bool,
@@ -74,199 +74,47 @@ struct WebSocketClient {
     timeout: u64,
 }
 
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-impl WebSocketClient {
-    fn to_xml_doc(&self, version: &str) -> String {
-        let mut out = String::new();
-        out.push_str("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n");
-        let pal = if version != "2.20" {
-            "xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" "
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" {pal}xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"{version}\">\r\n"
-        ));
-        out.push_str(&format!(
-            "\t<WebSocketClient uuid=\"{}\">\r\n",
-            self.header.uuid
-        ));
-        out.push_str("\t\t<Properties>\r\n");
-        out.push_str(&format!(
-            "\t\t\t<Name>{}</Name>\r\n",
-            escape_xml(&self.header.name)
-        ));
-        if self.header.synonym.is_empty() {
-            out.push_str("\t\t\t<Synonym/>\r\n");
-        } else {
-            out.push_str("\t\t\t<Synonym>\r\n");
-            for (lang, content) in &self.header.synonym {
-                out.push_str("\t\t\t\t<v8:item>\r\n");
-                out.push_str(&format!(
-                    "\t\t\t\t\t<v8:lang>{}</v8:lang>\r\n",
-                    escape_xml(lang)
-                ));
-                out.push_str(&format!(
-                    "\t\t\t\t\t<v8:content>{}</v8:content>\r\n",
-                    escape_xml(content)
-                ));
-                out.push_str("\t\t\t\t</v8:item>\r\n");
-            }
-            out.push_str("\t\t\t</Synonym>\r\n");
-        }
-        if self.header.comment.is_empty() {
-            out.push_str("\t\t\t<Comment/>\r\n");
-        } else {
-            out.push_str(&format!(
-                "\t\t\t<Comment>{}</Comment>\r\n",
-                escape_xml(&self.header.comment)
-            ));
-        }
-        out.push_str(&format!(
-            "\t\t\t<Predefined>{}</Predefined>\r\n",
-            self.predefined
-        ));
-        out.push_str(&format!(
-            "\t\t\t<AutoConnect>{}</AutoConnect>\r\n",
-            self.auto_connect
-        ));
-        out.push_str(&format!(
-            "\t\t\t<ServerURL>{}</ServerURL>\r\n",
-            escape_xml(&self.server_url)
-        ));
-        out.push_str(&format!(
-            "\t\t\t<User>{}</User>\r\n",
-            escape_xml(&self.user)
-        ));
-        out.push_str(&format!(
-            "\t\t\t<Password>{}</Password>\r\n",
-            escape_xml(&self.password)
-        ));
-        if self.headers.is_empty() {
-            out.push_str("\t\t\t<Headers xsi:type=\"xr:ValueList\"/>\r\n");
-        } else {
-            out.push_str("\t\t\t<Headers xsi:type=\"xr:ValueList\">\r\n");
-            for (key, value) in &self.headers {
-                out.push_str("\t\t\t\t<xr:Item>\r\n");
-                out.push_str("\t\t\t\t\t<xr:Presentation/>\r\n");
-                out.push_str("\t\t\t\t\t<xr:CheckState>0</xr:CheckState>\r\n");
-                out.push_str("\t\t\t\t\t<xr:Value xsi:type=\"v8:KeyAndValue\">\r\n");
-                out.push_str(&format!(
-                    "\t\t\t\t\t\t<v8:Key xsi:type=\"xs:string\">{}</v8:Key>\r\n",
-                    escape_xml(key)
-                ));
-                out.push_str(&format!(
-                    "\t\t\t\t\t\t<v8:Value xsi:type=\"xs:string\">{}</v8:Value>\r\n",
-                    escape_xml(value)
-                ));
-                out.push_str("\t\t\t\t\t</xr:Value>\r\n");
-                out.push_str("\t\t\t\t</xr:Item>\r\n");
-            }
-            out.push_str("\t\t\t</Headers>\r\n");
-        }
-        out.push_str(&format!(
-            "\t\t\t<UseOSProxy>{}</UseOSProxy>\r\n",
-            self.use_os_proxy
-        ));
-        out.push_str(&format!(
-            "\t\t\t<UseOSAuthentication>{}</UseOSAuthentication>\r\n",
-            self.use_os_authentication
-        ));
-        out.push_str(&format!("\t\t\t<Timeout>{}</Timeout>\r\n", self.timeout));
-        out.push_str("\t\t</Properties>\r\n");
-        out.push_str("\t</WebSocketClient>\r\n");
-        out.push_str("</MetaDataObject>");
-        out
-    }
-
+impl SocketSample {
     fn to_brace(&self) -> Brace {
-        let xml = self.to_xml_doc("2.20");
-        let context = DescriptorContext::standalone("2.20");
-        let bytes = compile_descriptor(
-            Layout::KIND,
-            Path::new("WebSocketClients/SocketWitness.xml"),
-            xml.as_bytes(),
-            &context,
-        )
-        .unwrap();
-        parse_row(&bytes).unwrap()
-    }
-
-    fn from_brace(row: &Brace) -> anyhow::Result<Self> {
-        let context = ExportContext {
-            names: NameIndex::default(),
-            version: "2.20".to_owned(),
-            compat: Compat(8, 3, 27),
-        };
-        let xml = export_descriptor(Layout::KIND, &serialize_row(row), &context)?;
-        let parsed = MetadataXml::parse(xml.as_bytes())?;
-        let obj = parsed.object()?;
-        let props = obj
-            .child("Properties")
-            .ok_or_else(|| anyhow::anyhow!("WebSocketClient missing Properties"))?;
-        let synonym = props
-            .child("Synonym")
-            .map(|syn| {
-                syn.children
-                    .iter()
-                    .filter(|c| c.name == "item")
-                    .map(|item| {
-                        (
-                            item.child_text("lang").unwrap_or_default().to_owned(),
-                            item.child_text("content").unwrap_or_default().to_owned(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let headers = props
-            .child("Headers")
-            .map(|h| {
-                h.children
-                    .iter()
-                    .filter(|c| c.name == "Item")
-                    .map(|item| {
-                        let kv = item.child("Value").expect("xr:Value");
-                        (
-                            kv.child_text("Key").unwrap_or_default().to_owned(),
-                            kv.child_text("Value").unwrap_or_default().to_owned(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Self {
-            header: Header {
-                uuid: obj.attr("uuid").unwrap_or_default().to_owned(),
-                name: props.child_text("Name").unwrap_or_default().to_owned(),
-                synonym,
-                comment: props.child_text("Comment").unwrap_or_default().to_owned(),
-            },
-            predefined: props.child_text("Predefined") == Some("true"),
-            auto_connect: props.child_text("AutoConnect") == Some("true"),
-            server_url: props.child_text("ServerURL").unwrap_or_default().to_owned(),
-            user: props.child_text("User").unwrap_or_default().to_owned(),
-            password: props.child_text("Password").unwrap_or_default().to_owned(),
-            headers,
-            use_os_proxy: props.child_text("UseOSProxy") == Some("true"),
-            use_os_authentication: props.child_text("UseOSAuthentication") == Some("true"),
-            timeout: props
-                .child_text("Timeout")
-                .unwrap_or("0")
-                .parse()
-                .unwrap_or(0),
-        })
+        let mut pairs = vec![Brace::atom(self.headers.len())];
+        for (key, value) in &self.headers {
+            pairs.extend([Brace::str(key), Brace::str(value)]);
+        }
+        Brace::list(vec![
+            Brace::num(1),
+            Brace::list(vec![
+                Brace::atom(ibcmd_format_schema::websocket_client::RECORD_REVISION_TAG),
+                self.header.to_brace(),
+                Brace::flag(self.predefined),
+                Brace::str(&self.server_url),
+                Brace::str(&self.user),
+                Brace::str(&self.password),
+                Brace::list(pairs),
+                Brace::flag(self.use_os_proxy),
+                Brace::flag(self.use_os_authentication),
+                Brace::atom(self.timeout),
+                Brace::flag(self.auto_connect),
+            ]),
+            Brace::num(0),
+        ])
     }
 }
 
-fn client() -> WebSocketClient {
-    WebSocketClient {
+fn decode(row: &Brace, version: &str) -> anyhow::Result<String> {
+    let context = ExportContext {
+        names: NameIndex::default(),
+        version: version.into(),
+        compat: if version == "2.20" {
+            Compat(8, 3, 27)
+        } else {
+            Compat(8, 5, 1)
+        },
+    };
+    export_descriptor(Layout::KIND, &serialize_row(row), &context)
+}
+
+fn client() -> SocketSample {
+    SocketSample {
         header: Header {
             uuid: CLIENT.into(),
             name: "SocketWitness".into(),
@@ -325,8 +173,7 @@ fn websocket_all_boolean_slots_and_authored_pairs_roundtrip_both_profiles() {
             assert_eq!(fields[4], Brace::str("public-user"));
             assert_eq!(fields[5], Brace::str("PUBLIC-NONSECRET"));
             assert_eq!(fields[9], Brace::num(47));
-            assert_eq!(WebSocketClient::from_brace(&row).unwrap(), value);
-            let xml = value.to_xml_doc(version);
+            let xml = decode(&row, version).unwrap();
             assert!(xml.contains("<xr:Item>"));
             assert!(xml.contains("xsi:type=\"v8:KeyAndValue\""));
             assert!(xml.contains("A&amp;B&lt;typed&gt;"));
@@ -355,7 +202,7 @@ fn websocket_empty_pairs_duplicate_keys_and_integer_range_are_not_capped() {
                 value.headers = headers;
                 value.timeout = timeout;
                 let row = value.to_brace();
-                let xml = value.to_xml_doc(version);
+                let xml = decode(&row, version).unwrap();
                 assert_eq!(recompile(&xml, version).unwrap(), row);
             }
         }
@@ -381,25 +228,25 @@ fn websocket_malformed_native_shapes_counts_and_flags_are_refused() {
             node = &mut node.as_list_mut().unwrap()[*index];
         }
         node.as_list_mut().unwrap()[*path.last().unwrap()] = Brace::num(9);
-        let error = WebSocketClient::from_brace(&bad).unwrap_err();
+        let error = decode(&bad, "2.20").unwrap_err();
         assert!(format!("{error:#}").contains("WebSocketClient"));
     }
     let mut bad = good.clone();
     bad.as_list_mut().unwrap().push(Brace::num(0));
-    assert!(WebSocketClient::from_brace(&bad).is_err());
+    assert!(decode(&bad, "2.20").is_err());
     let mut bad = good.clone();
     bad.as_list_mut().unwrap()[1].as_list_mut().unwrap().pop();
-    assert!(WebSocketClient::from_brace(&bad).is_err());
+    assert!(decode(&bad, "2.20").is_err());
     let mut bad = good;
     bad.as_list_mut().unwrap()[1].as_list_mut().unwrap()[6]
         .as_list_mut()
         .unwrap()[1] = Brace::num(1);
-    assert!(WebSocketClient::from_brace(&bad).is_err());
+    assert!(decode(&bad, "2.20").is_err());
 }
 
 #[test]
 fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
-    let xml = client().to_xml_doc("2.20");
+    let xml = decode(&client().to_brace(), "2.20").unwrap();
     for bad in [
         xml.replace(
             "<xr:CheckState>0</xr:CheckState>",
@@ -421,9 +268,43 @@ fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
 }
 
 #[test]
+fn websocket_parsed_object_retains_headers_during_extension_build_and_audit() {
+    use ibcmd_metadata_model::metadata_model::{
+        ObjectXml, compile_object, export::decode_object, xml::MetadataXml,
+    };
+
+    for version in ["2.20", "2.21"] {
+        let expected = client().to_brace();
+        let xml = decode(&expected, version).unwrap();
+        let parsed = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let export = ExportContext {
+            names: NameIndex::default(),
+            version: version.into(),
+            compat: if version == "2.20" {
+                Compat(8, 3, 27)
+            } else {
+                Compat(8, 5, 1)
+            },
+        };
+        let decoded = decode_object(Layout::KIND, &expected, &export).unwrap();
+        let context = DescriptorContext::standalone(version);
+        for element in [parsed.object().unwrap(), &decoded] {
+            let object = ObjectXml {
+                element,
+                kind: Layout::KIND,
+                uuid: CLIENT.into(),
+                name: client().header.name,
+                path: Path::new("WebSocketClients/SocketWitness.xml"),
+            };
+            assert_eq!(compile_object(&object, &context).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compilation() {
     for version in ["2.20", "2.21"] {
-        let xml = client().to_xml_doc(version);
+        let xml = decode(&client().to_brace(), version).unwrap();
         let aliases = xml
             .replace("xr:", "r:")
             .replace("xmlns:xr=", "xmlns:r=")
@@ -461,7 +342,7 @@ fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compila
     }
 }
 
-fn archive(value: &WebSocketClient, with_module: bool) -> Vec<u8> {
+fn archive(value: &SocketSample, with_module: bool) -> Vec<u8> {
     archive_with_row(value.to_brace(), with_module)
 }
 
@@ -582,7 +463,7 @@ fn report(output: Output) -> Value {
 fn export(cf: &Path, target: &Path, version: &str) -> Value {
     let result = report(
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["cf", "export"])
+            .args(["--telemetry", "cf", "export"])
             .arg(cf)
             .arg(target)
             .args(["--source-version", version])
@@ -651,7 +532,7 @@ fn websocket_public_base_free_cf_routes_keep_owner_headers_and_module_both_profi
             let rebuilt = scratch.0.join("rebuilt.cf");
             report(
                 Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                    .args(["cf", "bootstrap"])
+                    .args(["--telemetry", "cf", "bootstrap"])
                     .arg(&source)
                     .arg(&rebuilt)
                     .args(["--base-free", "--source-version", version])
@@ -755,7 +636,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         current.headers.push(("X-C".into(), "edited&value".into()));
         fs::write(
             source.join("WebSocketClients/SocketWitness.xml"),
-            current.to_xml_doc(version),
+            decode(&current.to_brace(), version).unwrap(),
         )
         .unwrap();
         let edited_module = b"\xef\xbb\xbf// Edited cleanroom module.\r\nProcedure CurrentSocket() Export\r\nEndProcedure\r\n";
@@ -767,7 +648,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         let rebuilt = scratch.0.join("rebuilt.cf");
         report(
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                .args(["cf", "bootstrap"])
+                .args(["--telemetry", "cf", "bootstrap"])
                 .arg(&source)
                 .arg(&rebuilt)
                 .args(["--base-free", "--source-version", version])
@@ -792,7 +673,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         let extracted = scratch.0.join("module-entry");
         report(
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                .args(["cf", "extract"])
+                .args(["--telemetry", "cf", "extract"])
                 .arg(&rebuilt)
                 .arg(format!("{CLIENT}.0"))
                 .arg(&extracted)
@@ -819,7 +700,7 @@ fn websocket_declared_malformed_descriptor_does_not_become_form_or_partial_xml()
         fs::write(&cf, archive_with_row(row, false)).unwrap();
         let output = scratch.0.join("output");
         let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["cf", "export"])
+            .args(["--telemetry", "cf", "export"])
             .arg(&cf)
             .arg(&output)
             .args(["--source-version", version, "--fail-on-opaque"])
