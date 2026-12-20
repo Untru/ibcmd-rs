@@ -7334,13 +7334,13 @@ struct FlowchartLineRecord {
     gap: bool,
 }
 
-/// The picture slot of an item. `Ref` is a platform standard picture named
+/// The picture slot of an item. `Ref` is a standard or common picture named
 /// by UUID; `Embedded` carries the image bytes inline and is published as a
 /// sidecar file next to the scheme.
 enum FlowchartPicture {
     Empty,
     Ref {
-        reference: &'static str,
+        reference: String,
         load_transparent: bool,
     },
     Embedded {
@@ -8316,7 +8316,10 @@ fn parse_flowchart_picture_size(value: &str) -> Option<&'static str> {
 /// names a standard platform picture by UUID; kind `3` carries the image inline as
 /// base64 and is published beside the scheme as `Items/<item>/Picture.<ext>`.
 /// Any other kind, version, or length refuses the whole scheme rather than dropping the picture.
-fn parse_flowchart_picture(text: &str) -> Result<FlowchartPicture> {
+fn parse_flowchart_picture(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Result<FlowchartPicture> {
     use ibcmd_schema::graphical_scheme as layout;
     let fields = split_1c_braced_fields(text, 0)
         .ok_or_else(|| anyhow!("invalid flowchart picture tuple"))?;
@@ -8373,12 +8376,15 @@ fn parse_flowchart_picture(text: &str) -> Result<FlowchartPicture> {
             }
             let payload = split_1c_braced_fields(fields[2], 0)
                 .ok_or_else(|| anyhow!("invalid reference flowchart picture payload"))?;
-            if payload.len() != 2 || parse_canonical_i64(payload[0]) != Some(0) {
+            let [mask, uuid] = payload.as_slice() else {
+                bail!("invalid reference flowchart picture payload");
+            };
+            if parse_canonical_i64(mask) != Some(0) {
                 bail!("invalid reference flowchart picture payload");
             }
             Ok(FlowchartPicture::Ref {
-                reference: standard_picture_name(payload[1].trim())
-                    .ok_or_else(|| anyhow!("unknown standard flowchart picture"))?,
+                reference: resolve_picture_reference(uuid.trim(), object_refs)
+                    .ok_or_else(|| anyhow!("unknown flowchart picture {uuid}"))?,
                 load_transparent: parse_1c_bool_field(Some(fields[6]))
                     .ok_or_else(|| anyhow!("invalid flowchart picture transparency flag"))?,
             })
@@ -8549,7 +8555,7 @@ fn parse_flowchart_shape_graphics_with_tail<'a>(
             geometry[rest].trim()
         )
     })?;
-    properties.picture = parse_flowchart_picture(geometry[rest + 1])?;
+    properties.picture = parse_flowchart_picture(geometry[rest + 1], object_refs)?;
     properties.border = Some(
         parse_flowchart_line_record(geometry[rest + 2])
             .ok_or_else(|| anyhow!("invalid flowchart shape border"))?,
@@ -8612,7 +8618,7 @@ fn parse_flowchart_decoration_graphics(
     });
     properties.picture_size = parse_flowchart_picture_size(geometry[6])
         .ok_or_else(|| anyhow!("unsupported decoration picture size {}", geometry[6].trim()))?;
-    properties.picture = parse_flowchart_picture(geometry[7])?;
+    properties.picture = parse_flowchart_picture(geometry[7], object_refs)?;
     properties.shape = Some(
         ibcmd_metadata_model::metadata_model::bodies_flowchart::decoration_shape_name(
             geometry[9].trim(),

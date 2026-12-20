@@ -477,8 +477,12 @@ impl<'a> Flowchart<'a> {
                 Brace::str(""),
             ]);
         }
-        let uuid = ibcmd_1c_vocab::standard_picture_uuid(reference)
-            .ok_or_else(|| anyhow!("unsupported flowchart picture {reference}"))?;
+        let uuid = if reference.starts_with(ibcmd_format_schema::pictures::COMMON_PICTURE_PREFIX) {
+            self.context.index.uuid_of(reference)
+        } else {
+            ibcmd_1c_vocab::standard_picture_uuid(reference)
+        }
+        .ok_or_else(|| anyhow!("unsupported flowchart picture {reference}"))?;
         Ok(brace_list![
             Brace::num(4),
             Brace::num(1),
@@ -986,6 +990,39 @@ fn base64_lines(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphical_schema_stores_a_common_picture_by_identity() {
+        let root = std::env::temp_dir().join(format!("ibcmd-flowchart-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let template = root.join("CommonTemplates/T.xml");
+        let body = template_body_path(&template);
+        fs::create_dir_all(body.parent().unwrap()).unwrap();
+        let seed = include_str!(
+            "../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
+        );
+        let uuid = "11111111-2222-4222-8222-444444444444";
+        let mut context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
+        let write = |reference: &str| {
+            fs::write(&body, seed.replace("<Picture/>", &format!(
+                r#"<Picture><Ref xmlns="http://v8.1c.ru/8.3/xcf/readable">{reference}</Ref></Picture>"#
+            ))).unwrap();
+        };
+        write("CommonPicture.Icon");
+        assert!(graphical_schema_row(&template, &context).is_err());
+        context
+            .index
+            .external_objects
+            .insert("CommonPicture.Icon".into(), uuid.into());
+        let row = graphical_schema_row(&template, &context).unwrap().unwrap();
+        assert_eq!(row.at(&[4, 2, 0, 7, 2, 1]).unwrap(), &Brace::uuid(uuid));
+        write("Catalog.Icon");
+        context
+            .index
+            .external_objects
+            .insert("Catalog.Icon".into(), uuid.into());
+        assert!(graphical_schema_row(&template, &context).is_err());
+    }
 
     #[test]
     fn graphical_schema_decoration_shape_matches_native_codes() {

@@ -4173,9 +4173,17 @@ fn resolve_help_picture_reference(token: &str, refs: &BTreeMap<String, String>) 
         return help_standard_picture_by_negative_index(index).map(str::to_string);
     }
     let uuid = token.strip_prefix("id")?.split('/').next()?;
+    resolve_picture_reference(uuid, refs)
+}
+
+/// Help pages and graphical schemes both store standard and common pictures by UUID.
+pub(super) fn resolve_picture_reference(
+    uuid: &str,
+    refs: &BTreeMap<String, String>,
+) -> Option<String> {
     parse_non_zero_uuid(uuid)?;
     if let Some(reference) = refs.get(uuid)
-        && reference.starts_with("CommonPicture.")
+        && reference.starts_with(ibcmd_format_schema::pictures::COMMON_PICTURE_PREFIX)
     {
         return Some(reference.clone());
     }
