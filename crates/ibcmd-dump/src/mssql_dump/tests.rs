@@ -3730,7 +3730,7 @@ fn filter_criterion_owned_forms_resolve_to_owner_paths_not_common_forms_collisio
         rows[0].kind.as_deref().unwrap()
     ));
 
-    let index = build_form_source_reference_index_from_texts(&rows);
+    let index = build_complete_form_source_reference_index(&rows);
 
     // A verified root declaration establishes the zero-owner case only.
     // Unlisted ownerless forms and root-declared forms with subordinate

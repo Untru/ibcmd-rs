@@ -117,6 +117,7 @@ fn same_named_forms_keep_help_pages_under_their_own_processors() {
 
     let forms = build_complete_form_source_reference_index(&rows);
     let objects = build_metadata_object_reference_index_from_texts(&rows);
+    assert!(!objects.values().any(|name| name == "Bot.Edit"));
     let names = build_help_reference_index(&objects, &forms, &BTreeMap::new(), &BTreeMap::new());
     let by_id = help
         .iter()
@@ -163,6 +164,7 @@ fn direct_table_form_keeps_the_external_source_directory() {
         FORM,
         "ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1/Forms/Edit",
     );
+    assert!(build_complete_form_source_reference_index(&rows[2..]).is_empty());
     let forms = build_complete_form_source_reference_index(&rows);
     assert_eq!(
         form_source_reference_name(&forms[FORM]).as_deref(),

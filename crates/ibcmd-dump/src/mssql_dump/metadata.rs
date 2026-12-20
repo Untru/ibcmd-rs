@@ -257,6 +257,9 @@ pub(super) fn metadata_text_row_audit_from_text(
     let header = parse_metadata_header_from_text(&text, file_name);
     let common_module_code = common_module_record_code();
     let (kind, folder) = match object_code {
+        // A processor's wrapped form shares a bot's code. Leave its owner
+        // to the form index so the generic asset path never claims its help.
+        Some(1) if is_form_metadata_text(&text, file_name) => (Some("Form".to_string()), None),
         Some(code)
             if Some(code) == common_module_code
                 && is_direct_code14_form_metadata_text(&text, file_name) =>
@@ -809,18 +812,56 @@ pub(super) fn is_code21_accounting_register_fields(fields: &[&str], uuid: &str) 
         && field_starts_with(fields.get(header_index + 9), "{")
 }
 
+/// The identity range includes the comma before the name. Keep the match
+/// position: a bare UUID reference earlier in this record is not the header.
+pub(super) fn metadata_header_identities(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    text.match_indices('{').filter_map(move |(start, _)| {
+        let rest = &text[start..];
+        let legacy = rest.starts_with("{0,0,");
+        if !legacy && !rest.starts_with("{1,0,") {
+            return None;
+        }
+        let uuid_start = start + "{1,0,".len();
+        let uuid_end = uuid_start + 36;
+        let uuid = text.get(uuid_start..uuid_end)?;
+        if !is_metadata_header_marker(text, uuid_end) || !is_uuid_text(uuid) {
+            return None;
+        }
+        // Ordinary references also use {0,0,uuid}. Only the header codec
+        // can admit this identity for the surrounding record revision.
+        if legacy {
+            let header = enclosing_counted_block_start(text, start)?;
+            let end = scan_1c_braced_value(text, header)?;
+            if !upgrade::is_metadata_header_text(&text[header..end]) {
+                return None;
+            }
+        }
+        Some((start..uuid_end + "},".len(), uuid))
+    })
+}
+
 pub(super) fn parse_metadata_header_from_text(text: &str, uuid: &str) -> Option<MetadataHeader> {
     // `Name`, `Synonym` and `Comment` follow the object's own header tuple in
     // both header-block layouts the platform writes; only the tuple's own
     // first member differs. See `metadata_header_field_index` for the two
     // spellings and where each was observed.
-    let mut offset = match super::registered_header_marker(text, uuid) {
+    let offset = match super::registered_header_marker(text, uuid) {
         Some(found) => found?,
         None => [format!("{{1,0,{uuid}}},"), format!("{{0,0,{uuid}}},")]
             .into_iter()
             .find_map(|marker| text.find(&marker).map(|start| start + marker.len()))?,
     };
-    offset = skip_ascii_ws_at(text, offset);
+    parse_metadata_header_after_identity(text, uuid, offset)
+}
+
+pub(super) fn parse_metadata_header_after_identity(
+    text: &str,
+    uuid: &str,
+    offset: usize,
+) -> Option<MetadataHeader> {
+    let mut offset = skip_ascii_ws_at(text, offset);
     let (name, consumed) = parse_1c_quoted_string_with_len(&text[offset..])?;
     offset += consumed;
     offset = expect_comma_at(text, offset)?;

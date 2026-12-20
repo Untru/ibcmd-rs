@@ -6542,80 +6542,6 @@ fn direct_form_application_purposes_are_valid(value: &str) -> bool {
     })
 }
 
-fn build_direct_code14_form_source_reference_index(
-    rows: &[MetadataTextRow],
-) -> BTreeMap<String, FormSourceReference> {
-    let forms = rows
-        .iter()
-        .filter(|row| is_direct_code14_form_metadata_text(&row.text, &row.file_name))
-        .filter_map(|row| row.header.clone())
-        .collect::<Vec<_>>();
-    let form_uuids = forms
-        .iter()
-        .map(|form| form.uuid.clone())
-        .collect::<BTreeSet<_>>();
-    if form_uuids.is_empty() {
-        return BTreeMap::new();
-    }
-
-    let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
-    for row in rows {
-        if is_form_metadata_text(&row.text, &row.file_name)
-            || is_direct_code14_form_metadata_text(&row.text, &row.file_name)
-        {
-            continue;
-        }
-        let (Some(kind), Some(folder), Some(header)) =
-            (row.kind.as_deref(), row.folder, row.header.as_ref())
-        else {
-            continue;
-        };
-        if !metadata_kind_can_own_forms(kind) {
-            continue;
-        }
-        let Some(references) = owned_form_uuid_values_matching(&row.text, &form_uuids) else {
-            continue;
-        };
-        let owner_path = PathBuf::from(folder).join(sanitize_source_path_segment(&header.name));
-        for reference in references {
-            owner_paths_by_ref
-                .entry(reference)
-                .or_default()
-                .insert(owner_path.clone());
-        }
-    }
-
-    forms
-        .into_iter()
-        .filter_map(|form| {
-            let owner_paths = owner_paths_by_ref.get(&form.uuid)?;
-            let mut owners = owner_paths.iter();
-            let owner = owners.next()?;
-            if owners.next().is_some() {
-                return None;
-            }
-            Some((
-                form.uuid,
-                FormSourceReference {
-                    relative_path: owner
-                        .join("Forms")
-                        .join(sanitize_source_path_segment(&form.name))
-                        .with_extension("xml"),
-                    kind: "Form",
-                },
-            ))
-        })
-        .collect()
-}
-
-fn build_complete_form_source_reference_index(
-    rows: &[MetadataTextRow],
-) -> BTreeMap<String, FormSourceReference> {
-    let mut refs = build_form_source_reference_index_from_texts(rows);
-    refs.extend(build_direct_code14_form_source_reference_index(rows));
-    refs
-}
-
 fn selected_form_owner_metadata_rows(
     rows: &[ConfigRow],
     form_file_names: &BTreeSet<String>,
@@ -10168,34 +10094,24 @@ fn nested_headers_with_offsets_from_text(
     owner_uuid: &str,
     accepts_marker: impl Fn(usize) -> bool,
 ) -> Vec<(MetadataHeader, usize)> {
+    nested_headers_matching(text, owner_uuid, |_, offset| accepts_marker(offset))
+}
+
+fn nested_headers_matching(
+    text: &str,
+    owner_uuid: &str,
+    accepts: impl Fn(&str, usize) -> bool,
+) -> Vec<(MetadataHeader, usize)> {
     let mut headers = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut offset = 0usize;
-    let marker = "{1,0,";
-
-    while let Some(relative) = text[offset..].find(marker) {
-        let marker_start = offset + relative;
-        let uuid_start = marker_start + marker.len();
-        let uuid_end = uuid_start + 36;
-        offset = uuid_start;
-
-        let Some(uuid) = text.get(uuid_start..uuid_end) else {
-            continue;
-        };
-        if uuid == owner_uuid || !is_uuid_text(uuid) || !is_metadata_header_marker(text, uuid_end) {
+    for (identity, uuid) in metadata_header_identities(text) {
+        if uuid == owner_uuid || !accepts(uuid, identity.start) || !seen.insert(uuid) {
             continue;
         }
-        if !accepts_marker(marker_start) {
-            continue;
-        }
-        if !seen.insert(uuid.to_string()) {
-            continue;
-        }
-        if let Some(header) = parse_metadata_header_from_text(text, uuid) {
-            headers.push((header, marker_start));
+        if let Some(header) = parse_metadata_header_after_identity(text, uuid, identity.end) {
+            headers.push((header, identity.start));
         }
     }
-
     headers
 }
 

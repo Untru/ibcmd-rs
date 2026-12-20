@@ -160,7 +160,7 @@ fn upgrade_form_record(text: &str) -> Option<String> {
     Some(format!("{}13{}", &text[..tag.start], &text[tag.end..]))
 }
 
-fn is_metadata_header_text(text: &str) -> bool {
+pub(super) fn is_metadata_header_text(text: &str) -> bool {
     ibcmd_restructure::brace::parse_row(text.as_bytes())
         .ok()
         .is_some_and(|node| ibcmd_ir::md_header::MdObjectHeader::decode(&node).is_ok())
