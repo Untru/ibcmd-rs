@@ -537,6 +537,8 @@ impl RefResolver for RawUnresolvedResolver {
 
 #[derive(Default)]
 struct DeferredResolver {
+    handler: bool,
+    module: std::cell::OnceCell<String>,
     picture_lookup: std::cell::Cell<bool>,
 }
 impl RefResolver for DeferredResolver {
@@ -544,7 +546,10 @@ impl RefResolver for DeferredResolver {
         None
     }
 
-    fn name_of(&self, _uuid: &str) -> Option<&str> {
+    fn name_of(&self, uuid: &str) -> Option<&str> {
+        if self.handler {
+            self.module.get_or_init(|| uuid.to_owned());
+        }
         None
     }
 
@@ -571,9 +576,12 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             row,
             db_wire_spec(kind).expect("registered DB descriptor"),
         )?,
-        IrCodec::StyleItem | IrCodec::PaletteColor => {
-            decode_row_ir(codec, row, ProfileId::V8_5_1, &NamesPassStyleResolver::default())?
-        }
+        IrCodec::StyleItem | IrCodec::PaletteColor => decode_row_ir(
+            codec,
+            row,
+            ProfileId::V8_5_1,
+            &NamesPassStyleResolver::default(),
+        )?,
         IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
             normalize_854_headers(row).as_ref(),
             ProfileId::V8_3_27,
@@ -598,6 +606,7 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
 /// No brace tree or rendered XML is retained alongside it.
 pub struct DeferredDescriptor {
     object: IrObject,
+    handler_module: Option<String>,
     picture_lookup: bool,
     style_uuid: Option<String>,
     profile: ProfileId,
@@ -609,7 +618,12 @@ impl DeferredDescriptor {
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
         let codec = for_kind(kind)?;
         let profile = super::profile_for_version(version).ok()?;
-        let capture = DeferredResolver::default();
+        let capture = DeferredResolver {
+            // Both classes have one handler. Its module is their only
+            // name lookup. Type patterns retain their original type ids.
+            handler: matches!(codec, IrCodec::ScheduledJob | IrCodec::EventSubscription),
+            ..Default::default()
+        };
         let style = NamesPassStyleResolver::default();
         let object = match codec {
             IrCodec::StyleItem | IrCodec::PaletteColor => {
@@ -620,9 +634,18 @@ impl DeferredDescriptor {
                 profile,
                 &capture,
             ),
-            IrCodec::CommonCommand | IrCodec::CommandGroup | IrCodec::Bot | IrCodec::WebService => {
-                decode_row_ir(codec, row, profile, &capture)
-            }
+            IrCodec::CommonCommand
+            | IrCodec::CommandGroup
+            | IrCodec::Bot
+            | IrCodec::WebService
+            | IrCodec::DefinedType
+            | IrCodec::SessionParameter
+            | IrCodec::ScheduledJob
+            | IrCodec::EventSubscription
+            | IrCodec::Constant
+            | IrCodec::CommonAttribute
+            | IrCodec::FunctionalOption
+            | IrCodec::FunctionalOptionsParameter => decode_row_ir(codec, row, profile, &capture),
             _ => return None,
         }
         .ok()?;
@@ -632,6 +655,7 @@ impl DeferredDescriptor {
             Self {
                 object,
                 style_uuid: style.0.into_inner(),
+                handler_module: capture.module.into_inner(),
                 picture_lookup: capture.picture_lookup.get(),
                 profile,
             },
@@ -669,14 +693,55 @@ impl DeferredDescriptor {
             let children = ibcmd_ir::brace_codec::subsystem_child_names(&object, &resolver)?;
             object.to_mut().child_names = children;
         }
-        // Lists here are Subsystem.Content and WebService.XDTOPackages.
-        // Both allow raw unresolved UUIDs in the ordinary export resolver.
+        // Scalar database references use the same refusal policy as the
+        // ordinary brace codec. Empty strings already represent nil UUIDs.
+        let resolve = |identity: &str| {
+            if identity.is_empty() {
+                Ok(String::new())
+            } else {
+                ibcmd_ir::typed_value::resolve_name_or_raw(identity, &resolver)
+            }
+        };
         for (id, value) in &self.object.fields {
             let resolved = match value {
                 IrValue::Ref(reference) if object.kind == ObjectKind::CommonCommand => reference
                     .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
                     .and_then(|uuid| names.name(uuid))
                     .map(|name| IrValue::Ref(name.to_owned())),
+                IrValue::Ref(identity)
+                    if matches!(
+                        object.kind,
+                        ObjectKind::Constant
+                            | ObjectKind::CommonAttribute
+                            | ObjectKind::FunctionalOption
+                    ) =>
+                {
+                    Some(IrValue::Ref(resolve(identity)?))
+                }
+                IrValue::CommonAttributeContent(entries) => {
+                    let mut entries = entries.clone();
+                    for entry in &mut entries {
+                        entry.metadata = resolve(&entry.metadata)?;
+                        entry.conditional_separation = resolve(&entry.conditional_separation)?;
+                    }
+                    Some(IrValue::CommonAttributeContent(entries))
+                }
+                IrValue::Str(handler)
+                    if matches!(
+                        *id,
+                        ibcmd_format_schema::scheduled_job::F_METHOD_NAME
+                            | ibcmd_format_schema::event_subscription::F_HANDLER
+                    ) =>
+                {
+                    if let Some(module) = &self.handler_module {
+                        let method = handler
+                            .strip_prefix(module)
+                            .ok_or_else(|| anyhow!("handler module and method disagree"))?;
+                        Some(IrValue::Str(format!("{}{method}", resolve(module)?)))
+                    } else {
+                        None
+                    }
+                }
                 IrValue::Picture(PictureIr::Ref {
                     reference,
                     load_transparent,

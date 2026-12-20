@@ -242,7 +242,8 @@ pub(crate) fn resolve_uuid_or_explicit(
         .ok_or_else(|| anyhow!("unresolved reference {trimmed}"))
 }
 
-pub(crate) fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
+/// Resolve a stored metadata identity under the active database reference policy.
+pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
     let uuid = uuid.trim().to_ascii_lowercase();
     if uuid == NIL_UUID {
         return Ok(String::new());

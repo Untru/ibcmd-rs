@@ -1728,6 +1728,22 @@ mod tests {
                         "{platform}/{kind}/{id}"
                     );
                 }
+                if matches!(
+                    kind,
+                    "ScheduledJob"
+                        | "EventSubscription"
+                        | "DefinedType"
+                        | "SessionParameter"
+                        | "Constant"
+                        | "CommonAttribute"
+                        | "FunctionalOption"
+                        | "FunctionalOptionsParameter"
+                ) {
+                    assert!(
+                        matches!(prepared.descriptor, PreparedDescriptor::Deferred(_)),
+                        "{platform}/{kind}/{id}"
+                    );
+                }
                 // A legacy names reader still visits its prepared tree once
                 // before the descriptor renderer. Count these separately.
                 if matches!(prepared.descriptor, PreparedDescriptor::Tree(..)) {
@@ -1747,6 +1763,9 @@ mod tests {
             }
             assert!(compared > 0);
             assert_eq!(compared, model.prepared_rows.len());
+            eprintln!(
+                "{platform}: {compared} descriptors, {indexed_trees} indexed trees, {expected_decodes} reader calls"
+            );
             assert_eq!(
                 model
                     .rows_reusing_headers
@@ -2158,13 +2177,14 @@ mod tests {
             let (selected, mut inputs) = audit_for_model(&rows[..1], true);
             let selected_tree = inputs[&rows[0].file_name].tree().unwrap();
             let index = metadata_for_index(&rows, &rows[..1], &selected.rows, &mut inputs);
+            assert!(Arc::ptr_eq(
+                &inputs[&rows[0].file_name].tree().unwrap(),
+                &selected_tree
+            ));
             let partial = ModelPlan::from_inputs(&rows, &index, version, true, inputs);
             let partial =
                 ModelExport::build(partial, &rows, &index, &[], None, None, None).unwrap();
             let module = &rows[1].file_name;
-            assert!(
-                matches!(&partial.prepared_rows[&rows[0].file_name].descriptor, PreparedDescriptor::Tree(tree, _) if Arc::ptr_eq(tree,&selected_tree))
-            );
             assert!(matches!(
                 model.prepared_rows[module].descriptor,
                 PreparedDescriptor::Xml(_)
@@ -2179,20 +2199,27 @@ mod tests {
                     .prepared_rows
                     .get(&rows[0].file_name)
                     .map(|r| &r.descriptor),
-                Some(PreparedDescriptor::Tree(..))
+                Some(PreparedDescriptor::Deferred(_))
             ));
             assert!(matches!(
                 partial
                     .prepared_rows
                     .get(&rows[0].file_name)
                     .map(|r| &r.descriptor),
-                Some(PreparedDescriptor::Tree(..))
+                Some(PreparedDescriptor::Deferred(_))
             ));
             let job = partial
                 .export_row(&index[0], &rows[0].binary_bytes().unwrap())
                 .unwrap()
                 .unwrap();
             assert_eq!(job.xml, *files[0].1);
+            assert_eq!(
+                partial
+                    .plan
+                    .descriptor_decodes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
             for ((row, text), (path, xml)) in rows.iter().zip(&texts).zip(&files) {
                 let out = model
                     .export_row(text, &row.binary_bytes().unwrap())

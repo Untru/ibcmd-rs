@@ -720,6 +720,7 @@ pub fn is_independent_leaf(kind: &str) -> bool {
         super::ir_codec::for_kind(kind),
         Some(
             IrCodec::CommonModule
+                | IrCodec::DocumentNumerator
                 | IrCodec::HTTPService
                 | IrCodec::IntegrationService
                 | IrCodec::WebSocketClient
