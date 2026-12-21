@@ -3175,6 +3175,52 @@ fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
+#[test]
+fn import_files_report_preserves_a_selected_module_behind_nested_links() {
+    let root = TempDir::new("import-files-nested-links");
+    let tree = root.path().join("src");
+    let shared = root.path().join("shared");
+    let defs = root.path().join("defs");
+    fs::create_dir(&tree).unwrap();
+    fs::create_dir(&shared).unwrap();
+    fs::create_dir_all(defs.join("Ext")).unwrap();
+    link_dir(&shared, &tree.join("Catalogs")).unwrap();
+    link_dir(&defs, &shared.join("X")).unwrap();
+    let module = defs.join("Ext/ManagerModule.bsl");
+    let original = b"// original module";
+    fs::write(&module, original).unwrap();
+
+    let source = format!("--base-dir={}", tree.display());
+    let output = import_files_with_report(&source, &module);
+    assert_eq!(fs::read(&module).unwrap(), original);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("report overlaps"));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn import_files_report_cannot_create_a_skipped_module_in_a_linked_directory() {
+    let root = TempDir::new("import-files-linked-skip");
+    let tree = root.path().join("src");
+    let shared = root.path().join("shared");
+    fs::create_dir(&tree).unwrap();
+    fs::create_dir_all(shared.join("X/Ext")).unwrap();
+    link_dir(&shared, &tree.join("Catalogs")).unwrap();
+    let missing = shared.join("X/Ext/ManagerModule.bsl");
+    let source = format!("--base-dir={}", tree.display());
+
+    let output = import_files_with_report(&source, &missing);
+    assert!(!missing.try_exists().unwrap());
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("report overlaps"));
+
+    assert_import_files_report_can_be_reused(&source, &root.path().join("result.json"));
+    assert!(!missing.try_exists().unwrap());
+}
+
+#[cfg(any(unix, windows))]
 fn assert_import_protects_link_target(root: &Path, target: &Path) {
     let tree = root.join("src");
     let import = |report: &Path| {
