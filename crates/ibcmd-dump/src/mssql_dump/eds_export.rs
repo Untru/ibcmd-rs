@@ -90,12 +90,25 @@ impl<'a> EdsDescriptor<'a> {
     }
 }
 
-/// A different known record code cannot be an EDS root. For a shared or
-/// unknown code keep the complete model check, including the row identity.
+/// Exclude impossible roots before parsing. Candidates still pass the
+/// complete model check, including the row identity.
 fn root_tree(row: &MetadataTextRow, input: Option<&DescriptorInput>) -> Option<Arc<Brace>> {
     if let Some(code) = row.object_code
         && let Ok(eds) = ibcmd_schema::external_data_source::RECORD_CODE.parse::<u32>()
         && code != eds
+    {
+        return None;
+    }
+    // Scheduled jobs share the EDS record code. A valid root must contain
+    // all three distinct collection classes, even when it has zero cubes
+    // (external_data_source::admit_root). A kind hint alone can be stale.
+    if row
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind != ibcmd_schema::external_data_source::KIND)
+        && !row
+            .text
+            .contains(ibcmd_format_schema::external_data_source::CUBE_CLASS)
     {
         return None;
     }
@@ -465,6 +478,23 @@ mod tests {
     fn stored_row(id: &str, text: &str) -> MetadataTextRow {
         let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
         metadata::metadata_text_row_from_blob(id, &stored).unwrap()
+    }
+
+    #[test]
+    fn eds_root_discovery_skips_a_scheduled_job_with_the_same_record_code() {
+        use ibcmd_format_schema::scheduled_job;
+        use ibcmd_schema::external_data_source::RECORD_CODE;
+
+        // The stored LoadRates job from writes_scheduled_job_schedule_to_source_layout.
+        let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let module = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let text = format!(
+            r#"{{1,{{2,{{3,{{1,0,{id}}},"LoadRates",{{1,"en","Load rates"}},"",0,0,00000000-0000-0000-0000-000000000000,0}},"","Load rates",1,1,{module},"LoadRates",3,10}},0}}"#
+        );
+        let job = stored_row(id, &text);
+        assert_eq!(job.kind.as_deref(), Some(scheduled_job::KIND));
+        assert_eq!(job.object_code, RECORD_CODE.parse::<u32>().ok());
+        assert!(root_tree(&job, None).is_none());
     }
 
     fn audited_inputs(rows: &[MetadataTextRow]) -> DescriptorInputs {
