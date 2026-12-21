@@ -60,11 +60,11 @@ EDT `MdObject` fields and their brace binding:
 
 | Field | XML / EDT | Wire representation |
 |---|---|---|
-| `uuid` | root `uuid` attribute | identity tuple `{1,0,<uuid>}` |
+| `uuid` | root `uuid` attribute | `{0,0,<uuid>}` in V0, `{1,0,<uuid>}` in V2, V3 and the fixed layout with tag `4`. V1 accepts both. |
 | `name` | `<Name>` / `<name>` | header member 2, quoted string |
 | `synonym` | `<Synonym>` / `<synonym>` | member 3, localized string |
 | `comment` | `<Comment>` / `<comment>` | member 4, quoted string |
-| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | V2/V3 tail member `belonging` (`0`/`1`) |
+| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | Tail member `belonging` (`0` for native, `1` for adopted) in V1–V3 and the fixed layout with tag `4`. |
 | `extendedConfigurationObject` | `<ExtendedConfigurationObject>` / `<extendedConfigurationObject>` | V2/V3 tail `extendedUuid` (`NIL` means identity mapping) |
 
 In the class archive `MdClass.xcore` (versions 2020.1 through 2026.1 were
