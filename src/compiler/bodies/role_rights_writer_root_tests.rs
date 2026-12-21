@@ -25,6 +25,36 @@ mod tests {
     }
 
     #[test]
+    fn mixed_standard_restriction_fields_pack_without_a_readback_change() {
+        use crate::module_blob::{MetadataSourceContext, pack_role_rights_blob_base_free};
+        use ibcmd_dump::mssql_dump::role_rights_xml_from_blob;
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::Arc;
+
+        let id = "11111111-1111-4111-8111-111111111111";
+        let read = ibcmd_1c_vocab::role_right_uuid("Read").unwrap();
+        let block = r#"{1,"WHERE FALSE",2,"Ref",{{0},{-2}}}"#;
+        let table = format!("{{1,1,{read},1,1,{{{read},{{1,{block}}}}}}}");
+        let plain = format!(
+            "\u{feff}{{10,{{1,{{{{1,{id},0,0}},{table}}}}},{{0}},4294967295,1,0,4294967295}}"
+        );
+        let blob = ibcmd_module_blob::deflate_raw(plain.as_bytes()).unwrap();
+        let objects = BTreeMap::from([(id.to_owned(), "Document.Test".to_owned())]);
+        let xml = role_rights_xml_from_blob(&blob, &objects, &BTreeMap::new()).unwrap();
+        let root = std::path::PathBuf::from("source");
+        let descriptor = format!(
+            r#"<MetaDataObject><Document uuid="{id}"><Properties><Name>Test</Name></Properties></Document></MetaDataObject>"#
+        );
+        let files = HashMap::from([(
+            root.join("Documents/Test.xml"),
+            Arc::new(descriptor.into_bytes()),
+        )]);
+        let source = MetadataSourceContext::with_preloaded(root, Arc::new(files));
+        // The packer checks the complete document after writing it.
+        pack_role_rights_blob_base_free(xml.as_bytes(), &source).unwrap();
+    }
+
+    #[test]
     fn adopted_standard_attribute_rights_keep_grants_against_attribute_default() {
         use crate::module_blob::{
             MetadataSourceContext, inflate_raw, pack_role_rights_blob_base_free,

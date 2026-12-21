@@ -1,4 +1,7 @@
 use super::*;
+use ibcmd_format_schema::role_rights::{
+    restriction_standard_attribute, restriction_standard_attribute_slot,
+};
 use ibcmd_schema::configuration_rights::{
     CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
     EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
@@ -66,7 +69,7 @@ pub(super) struct RoleRight {
 
 #[derive(Clone)]
 pub(super) struct RoleRightRestriction {
-    pub(super) field: Option<String>,
+    pub(super) fields: Vec<String>,
     pub(super) condition: String,
 }
 
@@ -821,12 +824,12 @@ pub(super) fn parse_role_right_restrictions(
 /// second block's field payload was a standard-attribute slot rather than a
 /// uuid, which is why those two roles produced no `Ext/Rights.xml` at all.
 ///
-/// A block whose condition text is empty is not printed. `{1,"",0}` occurs as
+/// A block without fields or condition text is omitted. `{1,"",0}` occurs as
 /// the first block of the `InformationRegister.ВерсииОбъектов` `Read`
 /// restriction in `Roles/ЧтениеИнформацииОВерсияхОбъектов` -- present in four
 /// corpora (ERP УХ, УТ, БСП демо, БСП базовая), and in all four native prints
-/// a single block, the second one. No `<restrictionByCondition>` anywhere on
-/// the stand carries an empty `<condition>`.
+/// a single block, the second one. With fields, Designer 8.3.27.2342 keeps
+/// the block and emits `<condition/>` (#1419).
 pub(super) fn parse_role_restriction_condition(
     value: &str,
     field_refs: &BTreeMap<String, String>,
@@ -847,7 +850,7 @@ pub(super) fn parse_role_restriction_condition(
     let mut blocks = Vec::with_capacity(count);
     for block in wrapper.iter().skip(1) {
         let restriction = parse_role_restriction_block(block, field_refs, object_name)?;
-        if restriction.condition.is_empty() {
+        if restriction.condition.is_empty() && restriction.fields.is_empty() {
             continue;
         }
         blocks.push(restriction);
@@ -855,50 +858,77 @@ pub(super) fn parse_role_restriction_condition(
     Some(RoleRestrictionEntry::Conditions(blocks))
 }
 
-/// One `<restrictionByCondition>` block: `{1, "<condition>"[, 0]}` without a
-/// field, `{1, "<condition>", 1, <field payload>}` with one.
+/// One `<restrictionByCondition>` block: `{1, "<condition>"[, N, field_1, …, field_N]}`.
+/// A standard field carries its owner's slot (`{{0},{<slot>}}`). On ERP УХ
+/// 3.2.12.6 (2026-08-25) the four Document {-5} and two Catalog {-8}
+/// payloads all print `<field>Ref</field>`.
 pub(super) fn parse_role_restriction_block(
     value: &str,
     field_refs: &BTreeMap<String, String>,
     object_name: &str,
 ) -> Option<RoleRightRestriction> {
-    let fields = split_1c_braced_fields(value, 0)?;
-    if fields.first()?.trim() != "1" {
+    let block = split_1c_braced_fields(value, 0)?;
+    let [marker, condition, tail @ ..] = block.as_slice() else {
+        return None;
+    };
+    if marker.trim() != RoleRightsLayout::ONE {
         return None;
     }
-    let (condition, _) = parse_1c_quoted_string_with_len(fields.get(1)?.trim())?;
-    let field = match fields.get(2).map(|field| field.trim()) {
-        None | Some("0") => None,
-        Some("1") => Some(parse_role_restriction_field(
-            fields.get(3)?,
-            field_refs,
-            object_name,
-        )?),
-        Some(_) => return None,
+    let condition = parse_1c_quoted_string(condition.trim())?;
+    let payloads = match tail {
+        [] => tail,
+        [count, payloads @ ..] if count.trim() == payloads.len().to_string() => payloads,
+        _ => return None,
     };
-    Some(RoleRightRestriction { field, condition })
+    let mut fields = Vec::with_capacity(payloads.len());
+    let mut all_standard = true;
+    for payload in payloads {
+        let reference = split_1c_braced_fields(payload, 0).and_then(|parts| {
+            let [_, field, ..] = parts.as_slice() else {
+                return None;
+            };
+            split_1c_braced_fields(field, 0)
+        });
+        if let Some([slot]) = reference.as_deref()
+            && let Ok(slot) = slot.trim().parse::<isize>()
+            && slot < 0
+        {
+            let (kind, _) = object_name.split_once('.')?;
+            fields.push(restriction_standard_attribute(kind, slot)?.to_owned());
+        } else {
+            let name = parse_role_restriction_field(
+                payload,
+                reference.as_deref(),
+                field_refs,
+                object_name,
+            )?;
+            // Compilation encodes a literal standard name as its numeric slot.
+            // A declared field identified by UUID must keep its original order.
+            all_standard = all_standard
+                && reference.is_none()
+                && object_name.split_once('.').is_some_and(|(kind, _)| {
+                    restriction_standard_attribute_slot(kind, &name).is_some()
+                });
+            fields.push(name);
+        }
+    }
+    // Designer 8.3.27.2342 prints standard fields in name order (#1419):
+    // Ref moves from first to last, while DataVersion stays first. Keep
+    // serialized order for lists containing declared fields.
+    if all_standard {
+        fields.sort_unstable();
+    }
+    Some(RoleRightRestriction { fields, condition })
 }
 
-/// Resolves a restriction block's field payload to the field's name.
-///
-/// The payload names either a declared field by uuid (`{{0},{0,<uuid>}}`,
-/// resolved through `field_refs`) or one of the owner's standard attributes
-/// by slot (`{{0},{<slot>}}`). The slot form is read through the same
-/// per-kind table the nested-object names use: measured on ERP УХ 3.2.12.6
-/// (2026-08-25), the six slot-form payloads on the stand are `{-5}` on four
-/// `Document` owners and `{-8}` on two `Catalog` owners, and native prints
-/// `<field>Ref</field>` for all six -- which is what those two slots carry in
-/// the tables (see `role_standard_attribute_descriptor`).
-pub(super) fn parse_role_restriction_field(
+/// Resolves a declared field by uuid (`{{0},{0,<uuid>}}`) or a literal name.
+fn parse_role_restriction_field(
     value: &str,
+    reference: Option<&[&str]>,
     field_refs: &BTreeMap<String, String>,
     object_name: &str,
 ) -> Option<String> {
-    if let Some(fields) = split_1c_braced_fields(value, 0)
-        && let Some(reference) = fields
-            .get(1)
-            .and_then(|field| split_1c_braced_fields(field, 0))
-        && let [kind, uuid] = reference.as_slice()
+    if let Some([kind, uuid]) = reference
         && kind.trim() == DECLARED_FIELD_MARKER
     {
         let id = uuid.trim().to_ascii_lowercase();
@@ -928,29 +958,7 @@ pub(super) fn parse_role_restriction_field(
     {
         return Some(name.clone());
     }
-    if let Some(name) = role_restriction_standard_attribute_field(value, object_name) {
-        return Some(name);
-    }
     parse_role_restriction_field_payload(value)
-}
-
-/// The `{{0},{<slot>}}` payload form: a standard attribute of the restricted
-/// object, named by its slot.
-fn role_restriction_standard_attribute_field(value: &str, object_name: &str) -> Option<String> {
-    let (kind, _) = object_name.split_once('.')?;
-    let fields = split_1c_braced_fields(value, 0)?;
-    let slot_field = fields.iter().rev().find_map(|field| {
-        let inner = split_1c_braced_fields(field.trim(), 0)?;
-        if inner.len() != 1 {
-            return None;
-        }
-        inner.first()?.trim().parse::<isize>().ok()
-    })?;
-    if slot_field >= 0 {
-        return None;
-    }
-    let (attribute, _) = role_standard_attribute_descriptor(kind, slot_field, None)?;
-    Some(attribute.to_string())
 }
 
 pub(super) fn parse_role_restriction_field_payload(value: &str) -> Option<String> {
@@ -1026,30 +1034,14 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
             xml.push_str("</value>\r\n");
             for restriction in &right.restrictions {
                 xml.push_str("\t\t\t<restrictionByCondition>\r\n");
-                if let Some(field) = &restriction.field {
+                for field in &restriction.fields {
                     xml.push_str("\t\t\t\t<field>");
                     xml.push_str(&escape_xml_element_text(field));
                     xml.push_str("</field>\r\n");
                 }
-                xml.push_str("\t\t\t\t<condition>");
-                // Condition text is handed to `escape_xml_element_text`
-                // verbatim, and that escaper's single `\r\n` -> `\n`
-                // replacement is the platform's whole rule for it: once, not
-                // twice, and never a bare-`\r` pass. Measured on ERP УХ
-                // 3.2.12.6 (2026-08-25) by extracting role Rights elements
-                // (`<role uuid>.0`) and comparing their inflated bytes with
-                // the native `Ext/Rights.xml`. `Roles/ЧтениеПеремещенийОС`
-                // stores every condition line break as `\r\n` (3,196 of them,
-                // no `\r\r\n`) and native prints a bare `\n`;
-                // `Roles/ПросмотрТрансляции` stores 3,219 of its breaks as
-                // `\r\r\n` and native prints `\r\n` for each -- dropping one
-                // `\r`, keeping the other. One replacement maps both
-                // (`"\r\r\n"` -> `"\r\n"`); a second collapse, or a lone-`\r`
-                // pass, flattens the second case to `\n`. Four roles in the
-                // 2,118-role corpus carry `\r` in a native condition, all as
-                // `\r\n`; no native condition prints a lone `\r`.
-                xml.push_str(&escape_xml_element_text(&restriction.condition));
-                xml.push_str("</condition>\r\n\t\t\t</restrictionByCondition>\r\n");
+                xml.push_str("\t\t\t\t");
+                push_role_condition_xml(&mut xml, &restriction.condition);
+                xml.push_str("\r\n\t\t\t</restrictionByCondition>\r\n");
             }
             xml.push_str("\t\t</right>\r\n");
         }
@@ -1059,28 +1051,37 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
         xml.push_str("\t<restrictionTemplate>\r\n\t\t<name>");
         xml.push_str(&escape_xml_element_text(&template.name));
         xml.push_str("</name>\r\n\t\t");
-        if template.condition.is_empty() {
-            // An empty restriction-template condition is written as an empty
-            // element, not as an open/close pair. One occurrence in the whole
-            // stand -- `Roles/ЧтениеКовенантов`, template
-            // `ПоЗначениямРасширенный` -- and zero counterexamples: across the
-            // role trees of all seven configurations, `<condition/>` appears
-            // once and `<condition></condition>` never. The
-            // `restrictionByCondition` condition below is never empty in any
-            // of them, so nothing measures its empty form and it is left as
-            // it was.
-            xml.push_str("<condition/>");
-        } else {
-            xml.push_str("<condition>");
-            // Verbatim, for the reason spelled out at the
-            // `restrictionByCondition` condition above.
-            xml.push_str(&escape_xml_element_text(&template.condition));
-            xml.push_str("</condition>");
-        }
+        push_role_condition_xml(&mut xml, &template.condition);
         xml.push_str("\r\n\t</restrictionTemplate>\r\n");
     }
     xml.push_str("</Rights>");
     xml
+}
+
+fn push_role_condition_xml(xml: &mut String, condition: &str) {
+    if condition.is_empty() {
+        xml.push_str("<condition/>");
+        return;
+    }
+    xml.push_str("<condition>");
+    // Condition text is handed to `escape_xml_element_text`
+    // verbatim, and that escaper's single `\r\n` -> `\n`
+    // replacement is the platform's whole rule for it: once, not
+    // twice, and never a bare-`\r` pass. Measured on ERP УХ
+    // 3.2.12.6 (2026-08-25) by extracting role Rights elements
+    // (`<role uuid>.0`) and comparing their inflated bytes with
+    // the native `Ext/Rights.xml`. `Roles/ЧтениеПеремещенийОС`
+    // stores every condition line break as `\r\n` (3,196 of them,
+    // no `\r\r\n`) and native prints a bare `\n`;
+    // `Roles/ПросмотрТрансляции` stores 3,219 of its breaks as
+    // `\r\r\n` and native prints `\r\n` for each -- dropping one
+    // `\r`, keeping the other. One replacement maps both
+    // (`"\r\r\n"` -> `"\r\n"`); a second collapse, or a lone-`\r`
+    // pass, flattens the second case to `\n`. Four roles in the
+    // 2,118-role corpus carry `\r` in a native condition, all as
+    // `\r\n`; no native condition prints a lone `\r`.
+    xml.push_str(&escape_xml_element_text(condition));
+    xml.push_str("</condition>");
 }
 
 fn order_top_level_role_rights(object: &RoleObjectRights, rights: &mut [&RoleRight]) {

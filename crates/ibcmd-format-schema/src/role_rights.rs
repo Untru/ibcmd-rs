@@ -23,6 +23,23 @@ pub fn role_standard_attribute_slot(kind: &str, name: &str) -> Option<(isize, us
     })
 }
 
+/// Restriction fields can name DataVersion without assigning it a position
+/// among the document's nested standard-attribute rights.
+pub fn restriction_standard_attribute(kind: &str, slot: isize) -> Option<&'static str> {
+    match (kind, slot) {
+        ("Document", -6) => Some("DataVersion"),
+        (_, 0..) => None,
+        _ => role_standard_attribute_descriptor(kind, slot, None).map(|(name, _)| name),
+    }
+}
+
+pub fn restriction_standard_attribute_slot(kind: &str, name: &str) -> Option<isize> {
+    unique_slot(role_rights_slot_candidates(), |slot| {
+        restriction_standard_attribute(kind, slot).filter(|candidate| *candidate == name)
+    })
+    .map(|(slot, _)| slot)
+}
+
 pub fn role_standard_tabular_section_slot(kind: &str, name: &str) -> Option<(isize, usize)> {
     unique_slot(role_rights_slot_candidates(), |slot| {
         role_standard_tabular_section(kind, slot)
@@ -42,17 +59,17 @@ pub fn role_standard_tabular_section_attribute_slot(
     })
 }
 
-fn unique_slot(
+fn unique_slot<T>(
     candidates: impl Iterator<Item = isize>,
-    matches: impl Fn(isize) -> Option<usize>,
-) -> Option<(isize, usize)> {
+    matches: impl Fn(isize) -> Option<T>,
+) -> Option<(isize, T)> {
     let mut found = None;
     for slot in candidates {
-        if let Some(order) = matches(slot) {
+        if let Some(value) = matches(slot) {
             if found.is_some() {
                 return None;
             }
-            found = Some((slot, order));
+            found = Some((slot, value));
         }
     }
     found
@@ -410,7 +427,19 @@ pub const ROLE_RIGHT_NAMES: &[(&str, &str)] = &[
         "ReadDataHistoryOfMissingData",
     ),
     ("d8682bbb-7800-4aa0-8590-d3cb11fe2a29", "SaveUserData"),
+    (
+        "963624dc-9b02-4c20-a3f0-015ac64c6d81",
+        "SessionOSAuthenticationChange",
+    ),
+    (
+        "669fef9d-9d4c-4333-8237-66351429d935",
+        "SessionStandardAuthenticationChange",
+    ),
     ("1d306db2-d97e-4b57-9b28-5d21e838cd9e", "Set"),
+    (
+        "aad14f33-8a70-48dd-acd1-a661fe5b4263",
+        "StandardAuthenticationChange",
+    ),
     ("65b6855f-85d5-4d33-ab75-be4485326dd5", "Start"),
     ("84487e82-eb6c-4c51-ae16-3a6db17e886d", "InteractiveStart"),
     (
@@ -474,6 +503,26 @@ mod tests {
             None
         );
         assert_eq!(core_role_right_uuid("NoSuchRight"), None);
+    }
+
+    #[test]
+    fn document_data_version_is_a_restriction_field_only() {
+        assert_eq!(
+            restriction_standard_attribute("Document", -6),
+            Some("DataVersion")
+        );
+        assert_eq!(
+            restriction_standard_attribute_slot("Document", "DataVersion"),
+            Some(-6)
+        );
+        assert!(role_standard_attribute_descriptor("Document", -6, None).is_none());
+        assert!(role_standard_attribute_slot("Document", "DataVersion").is_none());
+        assert_eq!(
+            restriction_standard_attribute("Catalog", -6),
+            Some("IsFolder")
+        );
+        assert!(restriction_standard_attribute_slot("Catalog", "DataVersion").is_none());
+        assert!(restriction_standard_attribute("AccumulationRegister", 0).is_none());
     }
 
     #[test]

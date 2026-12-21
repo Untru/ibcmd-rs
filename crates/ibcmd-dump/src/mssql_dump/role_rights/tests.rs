@@ -133,6 +133,15 @@ fn top_level_right_order_covers_partial_lists_without_synthesizing_rights() {
 }
 
 #[test]
+fn a_declared_field_uuid_keeps_its_position_even_with_a_standard_name() {
+    let field = "bbbbbbbb-0000-4000-8000-000000000002";
+    let names = BTreeMap::from([(field.to_string(), "Ref".to_string())]);
+    let block = format!(r#"{{1,"WHERE FALSE",2,{{{{0}},{{0,{field}}}}},{{{{0}},{{-2}}}}}}"#);
+    let parsed = parse_role_restriction_block(&block, &names, "Document.Test").unwrap();
+    assert_eq!(parsed.fields, ["Ref", "Number"]);
+}
+
+#[test]
 fn top_level_right_order_preserves_unknown_positions_duplicate_records_and_conditions() {
     let mut sample = object(
         "Catalog.Sample",
@@ -154,7 +163,7 @@ fn top_level_right_order_preserves_unknown_positions_duplicate_records_and_condi
         sample.rights[index]
             .restrictions
             .push(RoleRightRestriction {
-                field: Some(format!("Field{index}")),
+                fields: vec![format!("Field{index}")],
                 condition: condition.to_owned(),
             });
     }
