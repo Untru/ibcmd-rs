@@ -302,6 +302,35 @@ fn older_single_coordinate_modes_keep_their_original_mapping_both_editions() {
 }
 
 #[test]
+fn interface_export_keeps_the_stored_root_restrictions_on_schema_modes() {
+    // The shared enum also describes Version8_2EnableTaxi. Neither stored
+    // layout admits it in a complete configuration.
+    for (dialect, paired) in [("2.20", false), ("2.21", true)] {
+        let (mut row, context) = fixture(dialect, "Taxi", paired);
+        assert!(canonical(&row, &context, dialect).is_ok());
+        let fields = tuple_mut(&mut row);
+        fields[38] = Brace::num(1);
+        if paired {
+            fields[62] = Brace::num(1);
+        }
+        assert!(canonical(&row, &context, dialect).is_err());
+    }
+
+    // The same 0/0 pair under 8.3.27 compatibility has a measured 8.5.4
+    // projection. The 8.5.1 reader still refuses it.
+    let (mut row, context) = fixture("2.21", "Taxi", true);
+    let fields = tuple_mut(&mut row);
+    fields[38] = Brace::num(0);
+    fields[62] = Brace::num(0);
+    assert!(canonical(&row, &context, "2.21").is_err());
+    let exported = canonical(&row, &context, "2.22").unwrap();
+    assert!(
+        exported.contains("<InterfaceCompatibilityMode>Version8_2</InterfaceCompatibilityMode>")
+    );
+    assert!(exported.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+}
+
+#[test]
 fn all_known_v76_modes_keep_whole_root_profile_refusal_without_partial_publication() {
     for mode in ["Taxi", "TaxiEnableVersion8_2", "Version8_5EnableTaxi"] {
         let (row, context) = fixture("2.21", mode, true);
