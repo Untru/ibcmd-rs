@@ -19865,6 +19865,66 @@ fn selected_configuration_source_assets_request_only_required_indexes() {
 }
 
 #[test]
+fn template_index_matches_ir_for_owned_and_common_descriptors() {
+    use ibcmd_format_schema::{ProfileId, basic_template};
+    use ibcmd_ir::brace_codec::{decode_common_template_row, decode_template_descriptor_row};
+    use ibcmd_ir::ir::{IrValue, MapResolver};
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let legacy = format!("{{0,{{0,0,{uuid}}},\"Sheet\",{{0}},\"\"}}");
+    let header = format!("{{3,{{1,0,{uuid}}},\"Sheet\",{{0}},\"\",0,0,{nil},0}}");
+    let v4 = format!("{{4,{{1,0,{uuid}}},\"Sheet\",{{0}},\"\",0,0,{nil},0,0,3}}");
+    for entry in basic_template::TEMPLATE_TYPE_VALUES.entries {
+        let code = entry.brace;
+        for (payload, profile, common) in [
+            (format!("{{2,{code},{legacy}}}"), ProfileId::V8_3_27, false),
+            (format!("{{4,{header},{code}}}"), ProfileId::V8_3_27, true),
+            (format!("{{5,{v4},{code},1}}"), ProfileId::V8_5_4, true),
+        ] {
+            let text = format!("{{1,{payload},0}}");
+            let tree = ibcmd_restructure::brace::parse_row_strict(text.as_bytes()).unwrap();
+            let object = if common {
+                decode_common_template_row(&tree, profile, &MapResolver::default()).unwrap()
+            } else {
+                decode_template_descriptor_row(&tree, profile).unwrap()
+            };
+            let row = metadata_text_row_from_text(uuid, text).unwrap();
+            if common {
+                assert_eq!(row.kind.as_deref(), Some("CommonTemplate"), "{payload}");
+                assert_eq!(row.folder, Some("CommonTemplates"));
+            }
+            let refs = build_template_source_reference_index_from_texts(&[], &[row]);
+            assert_eq!(refs.len(), 1);
+            let reference = &refs[&object.uuid];
+            assert_eq!(
+                Some(reference.template_type),
+                object.get(basic_template::F_TEMPLATE_TYPE).and_then(IrValue::as_str)
+            );
+        }
+    }
+}
+
+#[test]
+fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let other = "11111111-2222-4333-8444-555555555556";
+    let header = format!("{{0,{{0,0,{uuid}}},\"Sheet\",{{0}},\"\"}}");
+    for (id, payload) in [
+        (other, format!("{{2,4,{header}}}")),
+        (uuid, format!("{{2,\"4\",{header}}}")),
+        (uuid, format!("{{4,4,{header}}}")),
+        (uuid, format!("{{4,{header},4,1}}")),
+        (uuid, format!("{{5,{header},4,0}}")),
+        (uuid, format!("{{5,{header},4}}")),
+    ] {
+        let row = metadata_text_row_from_text(id, format!("{{1,{payload},0}}")).unwrap();
+        let refs = build_template_source_reference_index_from_texts(&[], &[row]);
+        assert!(refs.is_empty(), "{payload}");
+    }
+}
+
+#[test]
 fn selected_dcs_body_requests_metadata_object_references() {
     let template_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let file_names = BTreeSet::from([format!("{template_uuid}.0")]);
