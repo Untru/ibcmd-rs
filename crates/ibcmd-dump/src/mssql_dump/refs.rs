@@ -239,6 +239,50 @@ fn compact_catalog_indexes_follow_the_owner_graph_shape() {
 
 #[cfg(test)]
 #[test]
+fn catalog_owner_chain_requires_one_resolved_catalog_reference() {
+    use super::{metadata_text_row_from_text, tests::catalog_metadata_text_for_test};
+    let child = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let owner = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let class = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID.to_uppercase();
+    let member = format!(r##"{{"#",{class},{{1,{}}}}}"##, owner.to_uppercase());
+    let valid = format!("{{0,1,{member}}}");
+    let read = |list: &str| {
+        let parent = catalog_metadata_text_for_test("57", owner, "Products", &[], &[]);
+        let text = catalog_metadata_text_for_test("57", child, "Prices", &[], &[]);
+        let mut fields = metadata_object_fields(&text).unwrap();
+        fields[12] = list;
+        let root = split_1c_braced_fields(&text, 0).unwrap();
+        let text = text.replacen(root[1], &format!("{{{}}}", fields.join(",")), 1);
+        catalog_single_owner_type_entries(&[
+            metadata_text_row_from_text(owner, parent).unwrap(),
+            metadata_text_row_from_text(child, text).unwrap(),
+        ])
+    };
+    assert_eq!(
+        read(&valid),
+        vec![(
+            "owner-of:cfg:CatalogRef.Prices".to_owned(),
+            "cfg:CatalogRef.Products".to_owned()
+        )]
+    );
+    for invalid in [
+        "{0,0}".to_owned(),
+        format!("{{0,2,{member},{member}}}"),
+        valid.replace(&class, child),
+        valid.replace("{1,", "{0,"),
+        valid.replace("{0,1,", "{0,2,"),
+        valid.replace("{0,1,", "{0,+1,"),
+        valid.replace(
+            &owner.to_uppercase(),
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        ),
+    ] {
+        assert!(read(&invalid).is_empty(), "{invalid}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn catalog_indexes_share_code_length_and_check_owner_identity() {
     use super::{catalog_string_code_length, tests::catalog_metadata_text_for_test};
     let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
@@ -2526,6 +2570,17 @@ pub(super) fn build_metadata_field_type_reference_index_from_texts(
     index
 }
 
+fn single_catalog_owner_uuid(value: &str) -> Option<String> {
+    let list = ibcmd_restructure::brace::parse_row_strict(value.trim().as_bytes()).ok()?;
+    let mut ids =
+        ibcmd_ir::db_object_codec::checked_reference_ids(&list, catalog::F_OWNERS).ok()?;
+    let owner = ids.next()?.ok()?;
+    if ids.next().is_some() {
+        return None;
+    }
+    parse_information_register_non_zero_uuid(owner)
+}
+
 /// `owner-of:cfg:CatalogRef.<catalogue>` -> `cfg:CatalogRef.<owner>` for every
 /// catalogue whose `<Owners>` names exactly one catalogue: the type a chain
 /// reaches through the catalogue's `Owner`, so that a further member of the
@@ -2542,18 +2597,10 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
         let Some(header) = row.header.as_ref() else {
             continue;
         };
-        let Some(owners) = indexed_owner_fields("Catalog", &row.text, header)
+        let Some(owner_uuid) = indexed_owner_fields("Catalog", &row.text, header)
             .and_then(|fields| fields.get(catalog::F_OWNERS))
-            .filter(|field| metadata_reference_collection_len(field) == Some(1))
-            .and_then(split_information_register_braced_fields)
+            .and_then(single_catalog_owner_uuid)
         else {
-            continue;
-        };
-        let Some(owner_uuid) = owners.get(2).and_then(|owner| {
-            let typed = split_information_register_braced_fields(owner)?;
-            let payload = split_information_register_braced_fields(typed.get(2)?)?;
-            parse_information_register_non_zero_uuid(payload.get(1)?)
-        }) else {
             continue;
         };
         let Some(owner) = catalogs
