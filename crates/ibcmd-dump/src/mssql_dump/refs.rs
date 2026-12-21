@@ -25,7 +25,6 @@ use super::{
     nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
     owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
     parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
-    parse_common_attribute_content, parse_common_attribute_declared_auto_use,
     parse_document_journal_registered_documents, parse_enum_values_from_text,
     parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
     parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
@@ -639,6 +638,51 @@ fn common_attribute_field_index_applies_auto_use_and_content_overrides() {
 
 #[cfg(test)]
 #[test]
+fn common_attribute_field_index_refuses_unknown_declarations() {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, md_object};
+    use ibcmd_ir::{IrObject, IrValue, MapResolver};
+    use ibcmd_restructure::brace::{Brace, serialize};
+    use ibcmd_schema::common_attribute as layout;
+
+    let mut object = IrObject::new(
+        ObjectKind::CommonAttribute,
+        "10000000-0000-4000-8000-000000000001",
+    );
+    object.set(md_object::F_NAME, IrValue::Str("Shared".into()));
+    let row = ibcmd_ir::brace_codec::encode_common_attribute_row(
+        &object,
+        ProfileId::V8_3_27,
+        &MapResolver::default(),
+    )
+    .unwrap();
+    let read = |row: &Brace| common_attribute_declared_content(&serialize(row), &BTreeMap::new());
+    assert!(read(&row).is_some());
+
+    // Neither the content revision nor another separation switch can stand
+    // in for an unknown AutoUse. A short record is not a known revision.
+    for (slot, value) in [
+        (layout::AutoUse::SLOT, Brace::num(99)),
+        (
+            layout::CONTENT_SLOT,
+            Brace::list(vec![Brace::num(1), Brace::num(0)]),
+        ),
+    ] {
+        let mut invalid = row.clone();
+        invalid.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+            .as_list_mut()
+            .unwrap()[slot] = value;
+        assert!(read(&invalid).is_none());
+    }
+    let mut short = row;
+    short.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+        .as_list_mut()
+        .unwrap()
+        .pop();
+    assert!(read(&short).is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn adopted_register_period_uses_base_only_when_uncontrolled() {
     use super::extension::{AdoptedHeader, ExtensionContext, ResolvedIndexes, properties};
     use super::tests::{
@@ -860,30 +904,50 @@ fn constant_declared_pattern_type_uuid(detail: Option<&str>) -> Option<String> {
     parse_uuid_field(entry.get(1)?.trim())
 }
 
-/// `<AutoUse>` and `<Content>` off the same record
-/// `parse_common_attribute_properties_from_text` writes them from.
+/// Read just the two fields used by form declarations. An unreadable declaration
+/// must not hide the attribute on any table.
 fn common_attribute_declared_content(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<MetadataCommonAttributeContent> {
+    use ibcmd_format_schema::{SlotAccounting, common_attribute as attribute};
+    use ibcmd_metadata_model::metadata_model::simple::export::common_attribute_content_by_id;
+
     let fields = metadata_object_fields(text)?;
-    if fields.first().map(|field| field.trim()) != Some("5") {
+    let revision = attribute::BASE.revision;
+    if fields.len() != revision.arity || fields.first()?.trim() != revision.revision_tag {
         return None;
     }
-    let use_fields = fields
-        .get(2)
-        .and_then(|field| split_1c_braced_fields(field, 0));
-    let auto_use = match parse_common_attribute_declared_auto_use(&fields, use_fields.as_deref())? {
+    let field = |id| {
+        let index = revision
+            .slots
+            .iter()
+            .position(|slot| *slot == SlotAccounting::Field(id))?;
+        Some(fields.get(index)?.trim())
+    };
+    let auto_use = match attribute::AUTO_USE_VALUES
+        .from_brace(field(attribute::F_AUTO_USE)?)?
+        .xml?
+    {
         "Use" => true,
         "DontUse" => false,
-        // `AutoUse` itself is unobserved on the stand and its meaning for a
-        // table the content does not name is unevidenced: refused, not guessed.
         _ => return None,
     };
-    let content = parse_common_attribute_content(use_fields.as_deref()?, object_refs)
-        .into_iter()
-        .map(|item| (item.metadata, item.use_mode == "Use"))
-        .collect();
+    let node =
+        ibcmd_restructure::brace::parse_row_strict(field(attribute::F_CONTENT)?.as_bytes()).ok()?;
+    let mut content = BTreeMap::new();
+    for item in common_attribute_content_by_id(&node).ok()? {
+        let Some(table) = object_refs.get(&item.metadata) else {
+            continue;
+        };
+        let used = match item.use_mode.as_str() {
+            "Auto" => auto_use,
+            "Use" => true,
+            "DontUse" => false,
+            _ => return None,
+        };
+        content.insert(table.clone(), used);
+    }
     Some(MetadataCommonAttributeContent { auto_use, content })
 }
 
