@@ -1190,6 +1190,23 @@ pub fn decode_standard_attributes_brace(
     Ok(out)
 }
 
+fn is_undefined_sentinel(node: &Brace) -> bool {
+    matches!(
+        node,
+        Brace::List(items) if matches!(items.as_slice(), [Brace::Str(tag)] if tag == "U")
+    )
+}
+
+/// Standard attributes whose value type can hold `xs:string` (including
+/// `Code`/`Number` when the owner's code/number type is String).
+fn standard_attribute_allows_string(kind: &str, name: &str) -> bool {
+    matches!(
+        (kind, name),
+        (_, "Description" | "PredefinedDataName" | "Code" | "Number")
+            | ("ChartOfAccounts", "Order")
+    )
+}
+
 fn decode_standard_attribute_bag(
     name: &str,
     bag_node: &Brace,
@@ -1197,6 +1214,7 @@ fn decode_standard_attribute_bag(
     resolver: &dyn RefResolver,
 ) -> Result<StandardAttributeIr> {
     let fields = as_list(bag_node, "standard attribute bag")?;
+    let revision = as_i64(item(fields, 0, "bag revision")?, "bag revision")?;
     let declared = usize::try_from(as_i64(item(fields, 1, "bag count")?, "bag count")?)
         .map_err(|_| anyhow!("negative bag count"))?;
     if declared.checked_mul(2) != Some(fields.len() - 2) {
@@ -1226,13 +1244,72 @@ fn decode_standard_attribute_bag(
         resolver,
     )?;
 
+    let default_type_reduction_mode = if name == "Owner" {
+        "Deny"
+    } else {
+        "TransformValues"
+    };
     let type_reduction_mode = match values.get(bag::KEY_TYPE_REDUCTION_MODE) {
-        None if name == "Owner" => Some("Deny".to_owned()),
-        None => Some("TransformValues".to_owned()),
+        None => Some(default_type_reduction_mode.to_owned()),
+        Some(node) if is_undefined_sentinel(node) => Some(default_type_reduction_mode.to_owned()),
         Some(_) => Some(decode_enum_xml_str(
             nested(bag::KEY_TYPE_REDUCTION_MODE)?,
             &TYPE_REDUCTION_MODE_VALUES,
         )?),
+    };
+    let fill_from_filling_value = match values.get(bag::KEY_FILL_FROM_FILLING_VALUE) {
+        None => false,
+        Some(node) if is_undefined_sentinel(node) => false,
+        Some(node) => decode_bool_wire(item(
+            as_list(node, bag::KEY_FILL_FROM_FILLING_VALUE)?,
+            1,
+            bag::KEY_FILL_FROM_FILLING_VALUE,
+        )?)?,
+    };
+    let create_on_input = match values.get(bag::KEY_CREATE_ON_INPUT) {
+        None => "Auto".to_owned(),
+        Some(node) if is_undefined_sentinel(node) => "Auto".to_owned(),
+        Some(_) => decode_enum_xml_str(nested(bag::KEY_CREATE_ON_INPUT)?, &CREATE_ON_INPUT_VALUES)?,
+    };
+    let choice_history_on_input = match values.get(bag::KEY_CHOICE_HISTORY_ON_INPUT) {
+        None => "Auto".to_owned(),
+        Some(node) if is_undefined_sentinel(node) => "Auto".to_owned(),
+        Some(_) => decode_enum_xml_str(
+            payload(bag::KEY_CHOICE_HISTORY_ON_INPUT)?,
+            &CHOICE_HISTORY_ON_INPUT_VALUES,
+        )?,
+    };
+    let data_history = match values.get(bag::KEY_DATA_HISTORY) {
+        None => "Use".to_owned(),
+        Some(node) if is_undefined_sentinel(node) => "Use".to_owned(),
+        Some(_) => {
+            let decoded =
+                decode_enum_xml_str(nested(bag::KEY_DATA_HISTORY)?, &USE_DONT_USE_VALUES)?;
+            // Before revision 13 the platform projects a present DataHistory
+            // entry to Use regardless of its stored 0/1 enum value; revision
+            // 13+ keeps the ordinary enum meaning (0 = DontUse, 1 = Use).
+            if revision < 13 {
+                "Use".to_owned()
+            } else {
+                decoded
+            }
+        }
+    };
+    let fill_value = match values.get(bag::KEY_FILL_VALUE) {
+        Some(node) => decode_typed_value_brace(node, resolver)?,
+        None => TypedValueIr::Undefined,
+    };
+    // An empty-string StandardAttribute FillValue is normalized to the
+    // undefined/nil value only for attributes whose value domain excludes
+    // strings. String-valued attributes (Description, Number, Code, ...)
+    // keep the explicit empty string.
+    let fill_value = match fill_value {
+        TypedValueIr::String(ref text)
+            if text.is_empty() && !standard_attribute_allows_string(owner.kind, name) =>
+        {
+            TypedValueIr::Undefined
+        }
+        other => other,
     };
 
     Ok(StandardAttributeIr {
@@ -1243,11 +1320,8 @@ fn decode_standard_attribute_bag(
             &FILL_CHECKING_VALUES,
         )?,
         multi_line: flag(bag::KEY_MULTI_LINE)?,
-        fill_from_filling_value: flag(bag::KEY_FILL_FROM_FILLING_VALUE)?,
-        create_on_input: decode_enum_xml_str(
-            nested(bag::KEY_CREATE_ON_INPUT)?,
-            &CREATE_ON_INPUT_VALUES,
-        )?,
+        fill_from_filling_value,
+        create_on_input,
         type_reduction_mode,
         max_value: decode_typed_value_brace(get(bag::KEY_MAX_VALUE)?, resolver)?,
         tool_tip: decode_localized_brace(payload(bag::KEY_TOOL_TIP)?, "ToolTip")?,
@@ -1255,13 +1329,10 @@ fn decode_standard_attribute_bag(
         format: decode_localized_brace(payload(bag::KEY_FORMAT)?, "Format")?,
         choice_form,
         quick_choice: decode_enum_xml_str(nested(bag::KEY_QUICK_CHOICE)?, &QUICK_CHOICE_VALUES)?,
-        choice_history_on_input: decode_enum_xml_str(
-            payload(bag::KEY_CHOICE_HISTORY_ON_INPUT)?,
-            &CHOICE_HISTORY_ON_INPUT_VALUES,
-        )?,
+        choice_history_on_input,
         edit_format: decode_localized_brace(payload(bag::KEY_EDIT_FORMAT)?, "EditFormat")?,
         password_mode: flag(bag::KEY_PASSWORD_MODE)?,
-        data_history: decode_enum_xml_str(nested(bag::KEY_DATA_HISTORY)?, &USE_DONT_USE_VALUES)?,
+        data_history,
         mark_negatives: flag(bag::KEY_MARK_NEGATIVES)?,
         min_value: decode_typed_value_brace(get(bag::KEY_MIN_VALUE)?, resolver)?,
         synonym: decode_localized_brace(payload(bag::KEY_SYNONYM)?, "Synonym")?,
@@ -1275,7 +1346,7 @@ fn decode_standard_attribute_bag(
             owner,
             resolver,
         )?,
-        fill_value: decode_typed_value_brace(get(bag::KEY_FILL_VALUE)?, resolver)?,
+        fill_value,
         mask: text(bag::KEY_MASK)?,
         choice_parameters: decode_choice_parameters_brace(
             payload(bag::KEY_CHOICE_PARAMETERS)?,
