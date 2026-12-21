@@ -1387,6 +1387,76 @@ mod tests {
     }
 
     #[test]
+    fn cfe_readback_checks_base_predefined_choice_identity() -> Result<()> {
+        use crate::mssql_dump::extension::ResolvedIndexes;
+        use std::fs;
+
+        let root = source_fixture();
+        let mut context = DescriptorContext::new(&root.0, "2.20")?;
+        let main = crate::test_scratch::TestScratch::new("cfe-predefined-main");
+        let folder = main.join("ChartsOfCharacteristicTypes");
+        fs::create_dir_all(folder.join("Dimensions/Ext"))?;
+        let owner = "10000000-0000-4000-8000-000000000001";
+        let type_id = "10000000-0000-4000-8000-000000000002";
+        let item = "10000000-0000-4000-8000-000000000003";
+        fs::write(
+            folder.join("Dimensions.xml"),
+            format!(
+                r#"<ChartOfCharacteristicTypes uuid="{owner}"><Properties><Name>Dimensions</Name></Properties></ChartOfCharacteristicTypes>"#
+            ),
+        )?;
+        fs::write(
+            folder.join("Dimensions/Ext/Predefined.xml"),
+            format!(
+                r#"<PredefinedData><Item id="{item}"><Name>Bank</Name><Code/><Description/><IsFolder>false</IsFolder></Item></PredefinedData>"#
+            ),
+        )?;
+        let base = ResolvedIndexes {
+            object_refs: [(owner.into(), "ChartOfCharacteristicTypes.Dimensions".into())].into(),
+            type_index: [(
+                type_id.into(),
+                "cfg:ChartOfCharacteristicTypesRef.Dimensions".into(),
+            )]
+            .into(),
+            main_source_root: Some(main.to_path_buf()),
+            ..Default::default()
+        };
+        crate::extension::base_context::install_descriptor(&mut context, &base)?;
+        let form = |value: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"
+                xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"
+                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                <ChildItems><InputField name="Dimension" id="1"><ChoiceList>
+                <xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState>
+                <xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>
+                <Value xsi:type="xr:DesignTimeRef">{value}</Value></xr:Value></xr:Item>
+                </ChoiceList></InputField></ChildItems></Form>"#
+            )
+        };
+        // The CFE has no local predefined row, so export retains both UUIDs.
+        let compare = |name: &str, ty: &str, id: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                form(name).as_bytes(),
+                form(&format!("{ty}.{id}")).as_bytes(),
+                &context,
+            )
+        };
+        let name = "ChartOfCharacteristicTypes.Dimensions.Bank";
+        assert!(compare(name, type_id, item)?);
+        assert!(!compare(name, owner, item)?);
+        assert!(!compare(name, type_id, owner)?);
+        assert!(!compare(
+            "ChartOfCharacteristicTypes.Dimensions.Unknown",
+            type_id,
+            item
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn cfe_readback_locates_changed_order_behind_unused_namespace() {
         let root = source_fixture();
         let context = DescriptorContext::new(&root.0, "2.20").unwrap();
