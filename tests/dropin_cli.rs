@@ -2119,7 +2119,8 @@ fn named_extension_import_report_cannot_overwrite_a_hard_link() {
     let xml = b"<MetaDataObject/>";
     fs::write(&descriptor, xml).unwrap();
     fs::hard_link(&descriptor, &alias).unwrap();
-    named_import_failure(&tree, &alias);
+    let error = named_import_failure(&tree, &alias);
+    assert!(error.contains("extension report already exists"), "{error}");
     assert_eq!(fs::read(descriptor).unwrap(), xml);
     assert_eq!(fs::read(alias).unwrap(), xml);
 }

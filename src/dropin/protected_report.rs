@@ -157,7 +157,7 @@ fn absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-        Ok(_) => anyhow::bail!("extension export report already exists: {}", path.display()),
+        Ok(_) => anyhow::bail!("extension report already exists: {}", path.display()),
     }
 }
 
@@ -207,11 +207,11 @@ impl ProtectedReport {
         check_report_paths(&report, &self.protected_paths)?;
         ensure!(
             same_path(&report, &self.projected),
-            "extension export report destination changed"
+            "extension report destination changed"
         );
         ensure!(
             file_identity(&open_parent_guard(&self.ancestor)?)? == self.ancestor_identity,
-            "extension export report ancestor changed"
+            "extension report ancestor changed"
         );
         absent(&self.projected)
     }
@@ -230,7 +230,7 @@ impl ProtectedReport {
         parents.require_owned()?;
         ensure!(
             &identity == parents.final_identity(&self.ancestor_identity),
-            "extension export report parent identity changed"
+            "extension report parent identity changed"
         );
         self.verify()?;
         // Write through the held directory rather than resolving the full
@@ -255,7 +255,7 @@ impl ProtectedReport {
             .open(&self.projected)?;
         ensure!(
             file_identity(&open_parent_guard(parent)?)? == identity,
-            "extension export report parent changed"
+            "extension report parent changed"
         );
         parents.require_owned()?;
         file.write_all(&json)?;
@@ -263,7 +263,7 @@ impl ProtectedReport {
         ensure!(
             file_identity(&open_parent_guard(parent)?)? == identity
                 && file_identity(&File::open(&self.projected)?)? == file_identity(&file)?,
-            "extension export report identity changed"
+            "extension report identity changed"
         );
         parents.require_owned()?;
         parents.retain();
