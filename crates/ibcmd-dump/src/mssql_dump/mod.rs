@@ -5256,6 +5256,7 @@ fn dump_table_rows_streamed(
         &form_refs,
         &template_refs,
     );
+    drop(selected_sources);
     detail_ms(
         &mut timings,
         "source_assets.discovery_misses",

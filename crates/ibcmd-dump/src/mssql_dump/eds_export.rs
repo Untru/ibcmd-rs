@@ -678,6 +678,7 @@ mod tests {
         assert!(sources.partial.get().is_some());
         sources.finish_owner_index();
         assert!(sources.partial.get().is_none());
+        assert!(sources.dirs.get().is_some());
         assert_eq!(sources.owner_dirs()[CUBE_ID], cube_dir);
         assert!(!sources.owner_dirs().contains_key(DIM_ID));
 
