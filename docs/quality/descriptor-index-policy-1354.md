@@ -202,3 +202,49 @@ mapping still rejects unknown kinds. No project-specific names were added.
 | `refs.rs` | `856c1063bebc83443320763dcd7a3a18dfbc9348685b783682e8853b95b3ced8` | 1 | 0 |
 | `refs.rs` | `9ec992007c635a2d1cd8410fba1d99666949538fecf351c9611dd41b0d9306ab` | 1 | 0 |
 | `refs.rs` | `d8ea13777180b17cfe246269969eafc43f4130a570f7f5ec9dad74a0bd3a0130` | 1 | 0 |
+
+## IR property projection and shared type decoding
+
+Against #1412 the reviewed inventory decreases from 7,161 to 7,129.
+All 29 fingerprint changes are reductions. The configuration writer projects
+both compatibility properties from their IR fields and still validates the
+target edition and layout. The shared DesignTimeRef resolver preserves UUID
+spelling on named lookups and uses canonical case for wire values.
+
+The register bootstrap comparison already requires a dormant, empty string
+before querying its declared type. It now checks the type directly. It still
+propagates a malformed pattern and leaves an unresolved type unresolved.
+The old local XML value decoder had no remaining production consumers.
+No allowances were added to the policy.
+
+| File | SHA-256 fingerprint | Before | After |
+|---|---|---:|---:|
+| `root_export.rs` | `8c31401d7e19fcea85692e05d6532d6fc4500e017e9abdbdc806487792ce8316` | 1 | 0 |
+| `types.rs` | `4c572bd39fad43a835d0f5a5cd541971492a2951fb9ba5ddb1e5a0db4f7be8d3` | 1 | 0 |
+| `types_export.rs` | `04b8aaea9862aab1e3d8ef40f4130ac02f8e891da889a3a9bfb1ca69d6db0da9` | 1 | 0 |
+| `types_export.rs` | `069e6aa4fc318f41a5c472938e1e12ccf23ded5dc30a1d784b8b07a8cd9eb832` | 1 | 0 |
+| `types_export.rs` | `1d5f70be139e76062c0f479e10eb7ee20a3e92995ae58516ddda29226d494a1c` | 1 | 0 |
+| `types_export.rs` | `3330a22a88809bc87d6dae31f2e27559c49df066f6eff12cb01fcf12ca8d9a1d` | 1 | 0 |
+| `types_export.rs` | `4943aa36784f6192c9d0ee1228641392f3f08f734b2441b5317bd1bb8bd92330` | 1 | 0 |
+| `types_export.rs` | `5d740e1851088809d7d6d9769ae739198289ab0549c8bb169e78e9254a9b459a` | 1 | 0 |
+| `types_export.rs` | `65ae5b1ab719d9ae5e79eb82a201063ddd7c8c98015f1234012984e647416d45` | 1 | 0 |
+| `types_export.rs` | `66f922a596927fd26109f46839ffc6fe1cf567712cfd7bbc5808a7003e6d4f54` | 1 | 0 |
+| `types_export.rs` | `7b050afca51303a13847904503940c48f221b2ca21e172425b247035271f9355` | 1 | 0 |
+| `types_export.rs` | `7b9cda2c5de40cb4ff896a24dcfa0a27cccf39c102df5140940ba1678eea547c` | 1 | 0 |
+| `types_export.rs` | `841070acf7ce66f7d1ee04fe605427310ad581ca11df3a7f3cb000ef1abada22` | 1 | 0 |
+| `types_export.rs` | `8f452a5a8370177530ec5646de55eabedda2621b338bd5779e2cdd4e2b879814` | 1 | 0 |
+| `types_export.rs` | `914b2878dc911237811f106ab58b4c1f1c8fcf0ce94e5d52fa3e7cf0ab8ff58e` | 1 | 0 |
+| `types_export.rs` | `9fd7dac5e765dc30dca188d2626eb1dc7817a919bc94dad0d690ca10a6431c48` | 1 | 0 |
+| `types_export.rs` | `a126aa715dab7c7551ee301b13d5f051d484cbddd7ef6546081f30d60fb33611` | 1 | 0 |
+| `types_export.rs` | `a3dfee830e0319ea6e68f4a5275a0d733331ae1253f2f2155f0fff479ba83b57` | 1 | 0 |
+| `types_export.rs` | `ab51346206fa2b552da11e43870e4ced0cd208bc12b550d0bf21bd353f1036f1` | 1 | 0 |
+| `types_export.rs` | `ba01f2de3563623cdd0e71e213ebe75789102215bf57527cfa832dc940688528` | 1 | 0 |
+| `types_export.rs` | `cb42e94fa141e558b0b569e0d6c32cdc6a4de4355732620d9aa43bc4f8ad33e6` | 4 | 0 |
+| `types_export.rs` | `d2ab5e2d8dd35a4ffb29d571eca9a84ac42f2f322339fbca9145399ecdfaf7e7` | 1 | 0 |
+| `types_export.rs` | `d2de901840c9db5ebb0f3c3708d42b621c394ada541dc66cd41373e39a3a8f1f` | 1 | 0 |
+| `types_export.rs` | `d8a1c5bd97de880ed24bff88f17e1d57f2682e8e7e0e7845bf3f017837941472` | 1 | 0 |
+| `types_export.rs` | `db26353279a099c2c97f32c4bedc3f6be8bea2469c16c562535de1ce6c882aeb` | 1 | 0 |
+| `types_export.rs` | `ecf339f3d868cfaa722cb5fc128f1a8ef8f8f00d11d88fa23d9348b0714e657b` | 1 | 0 |
+| `types_export.rs` | `ee3fc9b43a0cb0a7a3e4d1e5de01ea2885d7531d3409892bbb9d409922bf28b7` | 1 | 0 |
+| `types_export.rs` | `f23a21015ad465f5e702ea7110fa901e4fbc95a1baebad7cda15df46a8bd36d2` | 1 | 0 |
+| `types_export.rs` | `f31512f93b3c398cb4fae0a915fbd4e53b463ff26e84311b95552e6a4b201130` | 1 | 0 |
