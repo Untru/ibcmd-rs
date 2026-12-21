@@ -1541,6 +1541,28 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+/// The optional upload invitation follows the command's diagnostics.
+/// Only a contiguous report suffix can follow the final operation line.
+fn operation_stderr(stderr: &str) -> &str {
+    let mut output = stderr.trim_end();
+    while let Some((previous, last)) = output.rsplit_once('\n')
+        && last.starts_with("[REPORT] ")
+    {
+        output = previous.trim_end_matches('\r');
+    }
+    output
+}
+
+#[test]
+fn only_trailing_report_lines_are_outside_operation_stderr() {
+    let message = "[ERROR] detail\r\n[ERROR] failed";
+    assert_eq!(operation_stderr(message), message);
+    let reported = format!("{message}\r\n[REPORT] help\r\n[REPORT] upload\r\n");
+    assert_eq!(operation_stderr(&reported), message);
+    let unexpected = format!("{reported}[ERROR] another failure");
+    assert_eq!(operation_stderr(&unexpected), unexpected);
+}
+
 /// What ibcmd-rs does not serve.
 const UNSUPPORTED: i32 = 1;
 /// A malformed or incomplete command line, as the platform's.
@@ -1921,7 +1943,7 @@ fn export_refuses_a_non_empty_directory_as_the_platform_does() {
         "[INFO] Экспорт конфигурации в XML...\n"
     );
     assert_eq!(
-        text(&output.stderr).trim_end(),
+        operation_stderr(&text(&output.stderr)),
         format!(
             "[ERROR] Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не пуст.",
             out.arg()
@@ -2034,10 +2056,9 @@ fn import_reports_a_missing_tree_in_the_platforms_words() {
         stderr.contains("каталог файлов конфигурации не найден"),
         "{stderr}"
     );
-    assert!(
-        stderr
-            .trim_end()
-            .ends_with("[ERROR] Импорт конфигурации из XML завершен с ошибкой"),
+    assert_eq!(
+        operation_stderr(&stderr).lines().next_back(),
+        Some("[ERROR] Импорт конфигурации из XML завершен с ошибкой"),
         "{stderr}"
     );
 }
@@ -2356,10 +2377,9 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
         stderr.contains("не указан пароль пользователя сервера СУБД"),
         "{stderr}"
     );
-    assert!(
-        stderr
-            .trim_end()
-            .ends_with("[ERROR] Сохранение конфигурации в файл завершено с ошибкой"),
+    assert_eq!(
+        operation_stderr(&stderr).lines().next_back(),
+        Some("[ERROR] Сохранение конфигурации в файл завершено с ошибкой"),
         "{stderr}"
     );
     assert!(!file.exists());
@@ -3032,7 +3052,7 @@ fn import_files_checks_the_files_before_the_connection() {
         );
         let stderr = text(&output.stderr);
         assert_eq!(
-            stderr.lines().rfind(|line| !line.starts_with("[REPORT] ")),
+            operation_stderr(&stderr).lines().next_back(),
             Some("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
             "{stderr}"
         );
