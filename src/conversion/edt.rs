@@ -621,7 +621,14 @@ mod tests {
     }
 
     #[test]
-    fn series_and_legacy_profiles_resolve_to_independent_axes() {
+    fn series_and_legacy_profiles_resolve_to_independent_axes_and_round_trip_xml() {
+        let fixture = |relative: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+            ibcmd_edt::read_xml_source(path, ReaderLimits::default()).unwrap()
+        };
+        let xml_220 = fixture("tests/fixtures/file-infobase/empty-xml-8.3.27");
+        let xml_221 = fixture("crates/ibcmd-edt/tests/fixtures/subsystem-ci/src");
+
         for (profile_id, expected_edt, expected_xml, expected_runtime, expected_source) in [
             (
                 "edt-2025.1-xml-2.20",
@@ -689,6 +696,18 @@ mod tests {
                 "{profile_id}"
             );
             assert_eq!(source_version, expected_source, "{profile_id}");
+
+            let source = match expected_xml {
+                "2.20" => &xml_220,
+                "2.21" => &xml_221,
+                _ => panic!("missing XML fixture for {profile_id}"),
+            };
+            let project = ibcmd_edt::xml_to_edt(source, &options)
+                .and_then(|converted| ibcmd_edt::Project::from_tree(converted.tree))
+                .unwrap_or_else(|error| panic!("{profile_id}: {error}"));
+            let returned = ibcmd_edt::edt_to_xml(&project, &options)
+                .unwrap_or_else(|error| panic!("{profile_id}: {error}"));
+            assert_eq!(&returned.tree, source, "{profile_id}");
         }
     }
 
