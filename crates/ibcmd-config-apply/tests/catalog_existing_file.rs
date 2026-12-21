@@ -240,9 +240,58 @@ fn names(db: &mut FileDb) -> DbNames {
     .unwrap()
 }
 
+const READER_PATH: &str = "IBCMD_TEST_EXISTING_CATALOG_READER";
+const READER_READY: &str = "catalog reader ready";
+
 #[test]
 fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
+    if let Some(path) = std::env::var_os(READER_PATH) {
+        let _reader = FileDb::open(Path::new(&path)).unwrap();
+        eprintln!("{READER_READY}");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
     verify_catalog_addition(None);
+}
+
+fn assert_reader_blocks_apply(path: &Path, profile: BootstrapProfile) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    // POSIX record locks belong to a process, so the reader must be a separate one.
+    let mut reader = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "existing_catalog_adds_ordinary_string_preserving_population_and_repeat",
+            "--nocapture",
+        ])
+        .env(READER_PATH, path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    let signal = BufReader::new(reader.stderr.as_mut().unwrap()).read_line(&mut ready);
+    let attempt = (ready.trim() == READER_READY).then(|| apply_exact(path, profile));
+    // Closing stdin releases the reader before retry or assertion failure.
+    let output = reader.wait_with_output().unwrap();
+    signal.unwrap();
+    assert!(
+        output.status.success(),
+        "reader failed: {ready}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = attempt
+        .expect("reader did not signal readiness")
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<ibcmd_filedb::Error>(),
+            Some(ibcmd_filedb::Error::Busy(_))
+        ),
+        "{profile:?}: {error:#}"
+    );
 }
 
 #[test]
@@ -324,6 +373,16 @@ fn verify_catalog_addition(reference: Option<&str>) {
         let backup = ibcmd_filedb::backup_file(&scratch.0);
         let before = fs::read(&image).unwrap();
         let prior_backup = fs::read(&backup).unwrap();
+        if reference.is_none() {
+            assert_reader_blocks_apply(&scratch.0, profile);
+            assert_eq!(fs::read(&image).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+            let mut reopened = FileDb::open(&scratch.0).unwrap();
+            assert!(!reopened.config_rows("CONFIGSAVE").unwrap().is_empty());
+            assert_eq!(reopened.table(&table).unwrap().fields, original_def.fields);
+            assert_eq!(reopened.rows(&table).unwrap(), old);
+            reopened.verify_table_indexes(&table).unwrap();
+        }
         let result = apply_exact(&scratch.0, profile);
         if result.is_err() {
             assert_eq!(fs::read(&image).unwrap(), before);

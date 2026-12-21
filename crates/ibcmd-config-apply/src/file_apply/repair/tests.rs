@@ -659,19 +659,22 @@ fn populated_predefined_scheduled_job_repair_preserves_stage_and_refuses_text_or
         );
         std::io::copy(&mut seed, &mut fs::File::create(&base).unwrap()).unwrap();
         let clock = Timestamp::new(2026, 12, 11, 10, 0, 0).unwrap();
-        let stage = scheduled_job_stage_profile(modern, true)
-            .staged
-            .into_iter()
-            .map(|r| ConfigRow {
-                file_name: r.name,
-                part_no: r.part,
-                creation: clock,
-                modified: clock,
-                attributes: r.attributes,
-                data_size: r.data_size,
-                binary: r.bytes,
-            })
-            .collect::<Vec<_>>();
+        let job_stage = |predefined| {
+            scheduled_job_stage_profile(modern, predefined)
+                .staged
+                .into_iter()
+                .map(|r| ConfigRow {
+                    file_name: r.name,
+                    part_no: r.part,
+                    creation: clock,
+                    modified: clock,
+                    attributes: r.attributes,
+                    data_size: r.data_size,
+                    binary: r.bytes,
+                })
+                .collect::<Vec<_>>()
+        };
+        let stage = job_stage(true);
         open_for_write(&base)
             .unwrap()
             .mutate(&[Mutation::Config {
@@ -737,14 +740,16 @@ fn populated_predefined_scheduled_job_repair_preserves_stage_and_refuses_text_or
         files.push(mobile);
         drop(donor_session);
 
-        let clones = stage
-            .iter()
-            .cloned()
-            .map(|mut row| {
-                row.file_name.push_str(".new");
-                row
-            })
-            .collect::<Vec<_>>();
+        let copies = |rows: &[ConfigRow]| {
+            rows.iter()
+                .cloned()
+                .map(|mut row| {
+                    row.file_name.push_str(".new");
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        let clones = copies(&stage);
         let mut session = open_for_write(&base).unwrap();
         let table = session.table("SCHEMASTORAGE").unwrap();
         let status = table
@@ -781,57 +786,87 @@ fn populated_predefined_scheduled_job_repair_preserves_stage_and_refuses_text_or
             ])
             .unwrap();
 
-        // Negative controls: text drift, binary drift, flag drift, extra row must all refuse.
-        let mut text_drift = seed_rows.clone();
-        text_drift[0][1] = Cell::String("Drifted description".into());
-        let mut key_drift = seed_rows.clone();
-        key_drift[0][2] = Cell::String("DriftedKey".into());
-        let mut id_drift = seed_rows.clone();
-        if let Cell::Binary(bytes) = &mut id_drift[0][0] {
-            bytes[0] ^= 0xff;
-        }
-        let mut activation_drift = seed_rows.clone();
-        if let Cell::Binary(bytes) = &mut activation_drift[0][7] {
-            let last = bytes.len() - 1;
-            bytes[last] ^= 0xff;
-        }
-        let mut extra_row = seed_rows.clone();
-        let mut second = seed_rows[0].clone();
-        if let Cell::Binary(bytes) = &mut second[0] {
-            bytes[15] ^= 0x01;
-        }
-        extra_row.push(second);
-
-        for (label, mutated) in [
-            ("text-description", text_drift),
-            ("text-key", key_drift),
-            ("binary-id", id_drift),
-            ("binary-activation", activation_drift),
-            ("extra-row", extra_row),
-        ] {
-            let drifted = dir.join(format!("drifted-{label}.1CD"));
-            fs::copy(&base, &drifted).unwrap();
-            mutate_rows(&drifted, &definition.name, &mutated);
-            let before = fs::read(&drifted).unwrap();
-            let prior_backup = fs::read(backup_file(&drifted)).unwrap();
-            let err = repair(&drifted, Some(profile)).unwrap_err();
-            assert!(
-                format!("{err:#}").contains("ScheduledJob generated records differ"),
-                "{label}: {err:#}"
-            );
-            assert_eq!(fs::read(&drifted).unwrap(), before, "{label} mutated image");
+        let assert_refused = |path: &Path, label: &str, diagnostic: &str| {
+            let before = fs::read(path).unwrap();
+            let prior_backup = fs::read(backup_file(path)).unwrap();
+            let err = repair(path, Some(profile)).unwrap_err();
+            assert!(format!("{err:#}").contains(diagnostic), "{label}: {err:#}");
+            assert_eq!(fs::read(path).unwrap(), before, "{label} mutated image");
             assert_eq!(
-                fs::read(backup_file(&drifted)).unwrap(),
+                fs::read(backup_file(path)).unwrap(),
                 prior_backup,
                 "{label} modified backup"
             );
-        }
+        };
 
-        // Positive control: repair drops the pending table, preserves stage, and resumes cleanly.
+        // Each edit keeps the donor's physical type and changes exactly one cell.
+        let drifted = dir.join("drifted.1CD");
+        fs::copy(&base, &drifted).unwrap();
+        let mismatch = "ScheduledJob generated records differ";
+        for (index, field) in definition.fields.iter().enumerate() {
+            let mut row = seed_rows[0].clone();
+            match &mut row[index] {
+                Cell::Binary(bytes) => *bytes.last_mut().unwrap() ^= 1,
+                Cell::String(text) => text.push('X'),
+                Cell::Bool(flag) => *flag = !*flag,
+                Cell::Number(value) => *value = (value.parse::<u32>().unwrap() + 1).to_string(),
+                Cell::DateTime(value) => *value = clock,
+                other => panic!("unexpected scheduled-job cell {}: {other:?}", field.name),
+            }
+            assert_ne!(row, seed_rows[0], "unchanged field {}", field.name);
+            mutate_rows(&drifted, &definition.name, &[row]);
+            assert_refused(&drifted, &field.name, mismatch);
+        }
+        let mut second = seed_rows[0].clone();
+        let Cell::Binary(id) = &mut second[0] else {
+            panic!("expected a binary scheduled-job ID");
+        };
+        id[15] ^= 1;
+        mutate_rows(&drifted, &definition.name, &[seed_rows[0].clone(), second]);
+        assert_refused(&drifted, "extra row", mismatch);
+
+        // The same physical table for an ordinary job must have no initial row.
+        let ordinary = dir.join("ordinary.1CD");
+        fs::copy(&base, &ordinary).unwrap();
+        let ordinary_stage = job_stage(false);
+        open_for_write(&ordinary)
+            .unwrap()
+            .mutate(&[
+                Mutation::Config {
+                    table: "CONFIG",
+                    rows: &copies(&ordinary_stage),
+                },
+                Mutation::Config {
+                    table: "CONFIGSAVE",
+                    rows: &ordinary_stage,
+                },
+            ])
+            .unwrap();
+        assert_refused(
+            &ordinary,
+            "ordinary job with a predefined row",
+            "contains unrepresented initial/application rows",
+        );
+        mutate_rows(&ordinary, &definition.name, &[]);
+        assert_eq!(
+            repair(&ordinary, Some(profile)).unwrap().rolled_back_tables,
+            1
+        );
+        super::super::apply(&ordinary, Some(profile)).unwrap();
+        assert!(
+            open_for_write(&ordinary)
+                .unwrap()
+                .rows(&live_table_name)
+                .unwrap()
+                .is_empty()
+        );
+
+        let before_repair = fs::read(&base).unwrap();
         let report = repair(&base, Some(profile)).unwrap();
         assert!(!report.nothing_to_repair);
         assert_eq!(report.rolled_back_tables, 1);
-        assert!(report.backup.as_deref().is_some_and(Path::exists));
+        let backup = report.backup.unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), before_repair);
         let mut session = open_for_write(&base).unwrap();
         assert!(session.table(&definition.name).is_none());
         assert_eq!(session.rows("DBSCHEMA").unwrap(), old_schema_rows);
@@ -844,8 +879,10 @@ fn populated_predefined_scheduled_job_repair_preserves_stage_and_refuses_text_or
         let after_repair = fs::read(&base).unwrap();
         assert!(repair(&base, Some(profile)).unwrap().nothing_to_repair);
         assert_eq!(fs::read(&base).unwrap(), after_repair);
+        assert_eq!(fs::read(&backup).unwrap(), before_repair);
 
         super::super::apply(&base, Some(profile)).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), after_repair);
         let mut resumed = open_for_write(&base).unwrap();
         let resumed_snapshot = file::read_physical(&mut resumed).unwrap().configuration;
         assert!(resumed_snapshot.staged.is_empty());
@@ -865,5 +902,6 @@ fn populated_predefined_scheduled_job_repair_preserves_stage_and_refuses_text_or
         );
         assert!(repair(&base, Some(profile)).unwrap().nothing_to_repair);
         assert_eq!(fs::read(&base).unwrap(), settled);
+        assert_eq!(fs::read(&backup).unwrap(), after_repair);
     }
 }
