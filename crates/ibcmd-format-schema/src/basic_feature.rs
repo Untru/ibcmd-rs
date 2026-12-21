@@ -1006,10 +1006,21 @@ pub const DATA_PROCESSOR_TABULAR_SECTION_ATTRIBUTE: ClassSchema = ClassSchema {
 // Shared attribute body revisions (`{27, {2, header, Type}, ...}` / `{25, ...}`)
 // ---------------------------------------------------------------------------
 
+/// Both stored attribute body revisions use the same typed header.
+pub const TYPED_HEADER: RevisionSpec = RevisionSpec {
+    revision_tag: "2",
+    arity: 3,
+    slots: &[
+        SlotAccounting::RevisionTag,
+        SlotAccounting::Header,
+        SlotAccounting::Field(F_TYPE),
+    ],
+};
+
 /// Shared `{27, {2, header, Type}, ...}` body (23 slots).
 pub const BODY_REV_27_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
-    SlotAccounting::IgnoredWithoutOutput, // `{2, <header>, <Type>}` decoded as header + F_TYPE
+    SlotAccounting::TypedHeader(F_TYPE),
     SlotAccounting::Field(F_PASSWORD_MODE),
     SlotAccounting::Field(F_FORMAT),
     SlotAccounting::Field(F_TOOL_TIP),

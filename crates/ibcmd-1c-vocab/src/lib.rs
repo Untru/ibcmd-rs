@@ -64,7 +64,7 @@ pub use commands::{
 };
 pub use patterns::{
     metadata_type_pattern_field_type_id, parse_form_metadata_type_pattern,
-    parse_metadata_type_pattern_element_with_builtin,
+    parse_metadata_type_pattern_element_with_builtin, parse_register_type_pattern,
 };
 pub use pictures::{
     COMMAND_GROUP_PICTURE_CODES, COMMAND_PICTURE_CODES, PICTURE_CODES, command_code,

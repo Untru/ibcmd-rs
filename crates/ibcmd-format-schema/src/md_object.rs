@@ -101,6 +101,13 @@ pub struct MdHeaderRevisionSpec {
     pub writable: bool,
 }
 
+impl MdHeaderRevisionSpec {
+    /// Tag, identity, name, synonym, comment and the tail with all counted lists empty.
+    pub const fn fixed_arity(&self) -> usize {
+        5 + self.tail.len()
+    }
+}
+
 pub const MD_HEADER_REVISIONS: &[MdHeaderRevisionSpec] = &[
     MdHeaderRevisionSpec {
         revision: MdHeaderRevision::V0,

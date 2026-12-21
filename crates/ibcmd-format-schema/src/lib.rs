@@ -1025,6 +1025,13 @@ pub struct RevisionSpec {
     pub slots: &'static [SlotAccounting],
 }
 
+impl RevisionSpec {
+    /// Read a named slot from either the original text fields or the parsed brace tree.
+    pub fn slot<'a, T>(&self, fields: &'a [T], slot: SlotAccounting) -> Option<&'a T> {
+        fields.get(self.slots.iter().position(|stored| *stored == slot)?)
+    }
+}
+
 /// Anchor for inserting a delta field into an inherited XML or EDT order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderAnchor {
