@@ -9,24 +9,34 @@ use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{bool_text, localized_element};
-use crate::metadata_model::export::{ExportContext, ObjectNames, leaf, list, short};
+use crate::metadata_model::export::{ExportContext, ObjectNames, leaf};
 use crate::metadata_model::xml::Element;
 use crate::metadata_model::{ir_codec, profile_for_version};
 
-fn payload(row: &Brace) -> Result<&Brace> {
-    match list(row)? {
-        [one, body, zero] if one.as_atom() == Some("1") && zero.as_atom() == Some("0") => Ok(body),
-        _ => bail!("not a form descriptor row: {}", short(row)),
+fn payload<'a>(kind: &str, row: &'a Brace) -> Result<&'a Brace> {
+    // Owned forms project the body. Bootstrap checks the entire row against
+    // the recompiled descriptor, including any unrepresented tail.
+    match row.as_list() {
+        Some([one, body, tail])
+            if one.as_atom() == Some("1") && (kind == FORM_KIND || tail.as_atom() == Some("0")) =>
+        {
+            Ok(body)
+        }
+        _ => bail!("{kind}: not a descriptor row"),
     }
 }
 
 fn common_form_fields(row: &Brace) -> Result<(&Brace, &Brace, &Brace, &Brace)> {
-    match list(payload(row)?)? {
-        [tag, record, presentation, explanation, commands] if tag.as_atom() == Some("4") => {
+    match payload(COMMON_FORM_KIND, row)?.as_list() {
+        Some([tag, record, presentation, explanation, commands]) if tag.as_atom() == Some("4") => {
             Ok((record, presentation, explanation, commands))
         }
-        _ => bail!("not a CommonForm record: {}", short(row)),
+        _ => bail!("not a CommonForm record"),
     }
+}
+
+fn wrapper_fields(node: &Brace) -> Result<&[Brace]> {
+    node.as_list().context("expected a list in form wrapper")
 }
 
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
@@ -44,15 +54,15 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
             record
         }
         FORM_KIND => {
-            let body = payload(row)?;
-            match list(body)? {
+            let body = payload(kind, row)?;
+            match wrapper_fields(body)? {
                 [zero, record] if zero.as_atom() == Some("0") => record,
                 [one, inner] if one.as_atom() == Some("1") => {
-                    let [zero, record, presentation] = list(inner)? else {
-                        bail!("bad form wrapper {}", short(body));
+                    let [zero, record, presentation] = wrapper_fields(inner)? else {
+                        bail!("bad form wrapper");
                     };
                     if zero.as_atom() != Some("0") {
-                        bail!("bad form wrapper {}", short(body));
+                        bail!("bad form wrapper");
                     }
                     extra.push(localized_element("ExtendedPresentation", presentation)?);
                     record
@@ -60,17 +70,19 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
                 // The older processor wrapper stores the empty presentation
                 // one level higher. The observed 12 -> 13 rewrite retains it.
                 [one, inner, presentation] if one.as_atom() == Some("1") => {
-                    let ([zero, record], [empty]) = (list(inner)?, list(presentation)?) else {
-                        bail!("bad form wrapper {}", short(body));
+                    let ([zero, record], [empty]) =
+                        (wrapper_fields(inner)?, wrapper_fields(presentation)?)
+                    else {
+                        bail!("bad form wrapper");
                     };
                     if zero.as_atom() != Some("0")
                         || empty.as_atom() != Some("0")
                         || !matches!(
-                            list(record)?.first().and_then(Brace::as_atom),
+                            wrapper_fields(record)?.first().and_then(Brace::as_atom),
                             Some(LEGACY_FORM_TAG | BASE_FORM_TAG)
                         )
                     {
-                        bail!("bad form wrapper {}", short(body));
+                        bail!("bad form wrapper");
                     }
                     extra.push(localized_element("ExtendedPresentation", presentation)?);
                     record

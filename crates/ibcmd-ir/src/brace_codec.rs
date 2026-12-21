@@ -396,7 +396,9 @@ fn decode_use_purposes(
     let [count, entries @ ..] = as_list(node, label)? else {
         bail!("{label}: missing count");
     };
-    if usize::try_from(as_i64(count, label)?)? != entries.len() {
+    let count = usize::try_from(as_i64(count, label)?)
+        .map_err(|_| anyhow!("{label}: invalid use purposes count"))?;
+    if count != entries.len() {
         bail!("{label}: count mismatch");
     }
     let mut values = Vec::with_capacity(entries.len());
