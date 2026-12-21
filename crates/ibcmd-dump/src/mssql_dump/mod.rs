@@ -37,8 +37,8 @@ use ibcmd_1c_vocab::{
     format_type_description_value_types_xml, inflate_raw_deflate,
     information_register_decimal_is_valid, metadata_reference_is_type_set,
     metadata_type_pattern_field_type_id, metadata_type_xml_name, metadata_type_xml_namespace_attr,
-    number_allowed_sign_xml, parse_design_time_reference, push_binary_data_qualifiers_xml,
-    scoped_value_type, string_allowed_length_xml, style_item, unique_metadata_type_reference,
+    number_allowed_sign_xml, push_binary_data_qualifiers_xml, scoped_value_type,
+    string_allowed_length_xml, style_item, unique_metadata_type_reference,
 };
 pub(super) use ibcmd_1c_vocab::{
     ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
@@ -10457,13 +10457,6 @@ struct ConfigurationRootChildObject {
     name: String,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct CommonAttributeContentItem {
-    metadata: String,
-    use_mode: &'static str,
-    conditional_separation: Option<String>,
-}
-
 #[allow(dead_code)]
 fn build_metadata_type_index(rows: &[ConfigRow]) -> BTreeMap<String, String> {
     let metadata_texts = build_metadata_text_rows(rows);
@@ -14649,116 +14642,6 @@ fn parse_typed_bound_member(fields: &[&str]) -> Option<String> {
         r#""D""# => format_1c_date_time(text).map(|date| typed_bound("xs:dateTime", &date)),
         r#""B""# => parse_1c_bool_flag(text)
             .map(|flag| typed_bound("xs:boolean", if flag { "true" } else { "false" })),
-        _ => None,
-    }
-}
-
-/// `<AutoUse>` as the common attribute's own record declares it, or `None` when
-/// neither shape of the record names it.
-///
-/// The writer below defaults an unreadable declaration to `DontUse`; the
-/// field-declaration index refuses it instead, because there a missing
-/// declaration must withhold nothing -- see
-/// [`refs::MetadataCommonAttributeContent`].
-fn parse_common_attribute_declared_auto_use(
-    fields: &[&str],
-    use_fields: Option<&[&str]>,
-) -> Option<&'static str> {
-    if let Some(auto_use) = use_fields.and_then(parse_common_attribute_auto_use) {
-        return Some(auto_use);
-    }
-    if fields.len() != 15
-        || use_fields
-            .and_then(|content_fields| content_fields.first())
-            .map(|field| field.trim())
-            != Some("3")
-    {
-        return None;
-    }
-    fields
-        .get(11)
-        .and_then(|field| common_attribute_auto_use_xml(field.trim()))
-}
-
-fn parse_common_attribute_auto_use(fields: &[&str]) -> Option<&'static str> {
-    fields
-        .first()
-        .and_then(|field| common_attribute_auto_use_xml(field.trim()))
-}
-
-fn common_attribute_auto_use_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "0" => Some("DontUse"),
-        "1" => Some("Use"),
-        "2" => Some("AutoUse"),
-        _ => None,
-    }
-}
-
-fn parse_common_attribute_content(
-    fields: &[&str],
-    object_refs: &BTreeMap<String, String>,
-) -> Vec<CommonAttributeContentItem> {
-    let Some(count) = fields
-        .get(1)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return Vec::new();
-    };
-    let mut content = Vec::new();
-    let mut index = 2usize;
-    while content.len() < count && index < fields.len() {
-        let field = fields[index];
-        if let Some(metadata) = parse_design_time_reference(field, object_refs) {
-            let settings = fields
-                .get(index + 1)
-                .filter(|field| is_common_attribute_content_settings(field));
-            content.push(CommonAttributeContentItem {
-                metadata,
-                use_mode: settings
-                    .and_then(|field| parse_common_attribute_content_use(field))
-                    .unwrap_or_else(|| parse_common_attribute_content_use(field).unwrap_or("Use")),
-                conditional_separation: settings.and_then(|field| {
-                    parse_common_attribute_content_conditional_separation(field, object_refs)
-                }),
-            });
-            index += if settings.is_some() { 2 } else { 1 };
-        } else {
-            index += 1;
-        }
-    }
-    content
-}
-
-fn is_common_attribute_content_settings(field: &str) -> bool {
-    split_1c_braced_fields(field, 0)
-        .and_then(|fields| fields.first().map(|field| field.trim() == "2"))
-        .unwrap_or(false)
-}
-
-fn parse_common_attribute_content_use(field: &str) -> Option<&'static str> {
-    let fields = split_1c_braced_fields(field, 0)?;
-    fields
-        .get(1)
-        .and_then(|field| common_attribute_content_use_xml(field.trim()))
-}
-
-fn parse_common_attribute_content_conditional_separation(
-    field: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    let fields = split_1c_braced_fields(field, 0)?;
-    let uuid = fields
-        .get(2)
-        .and_then(|field| parse_non_zero_uuid(field.trim()))?;
-    object_refs.get(&uuid).cloned()
-}
-
-fn common_attribute_content_use_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "0" => Some("DontUse"),
-        "1" => Some("Use"),
-        "2" => Some("DontUse"),
         _ => None,
     }
 }
