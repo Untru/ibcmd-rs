@@ -1512,6 +1512,29 @@ mod tests {
     }
 
     #[test]
+    fn adopted_owned_command_uses_only_its_own_schema_defaults() -> Result<()> {
+        let xml = include_str!("../../tests/fixtures/external/adopted/orphan_no_base/Catalogs/OrphanByUuid.xml").replace(
+            "<ChildObjects/>",
+            r#"<ChildObjects><Command uuid="10000000-0000-4000-8000-000000000002">
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Print</Name>
+                  <ExtendedConfigurationObject>20000000-0000-4000-8000-000000000002</ExtendedConfigurationObject>
+                </Properties>
+              </Command></ChildObjects>"#,
+        );
+        let ctx = DescriptorContext::standalone("2.20");
+        let bytes = compile_descriptor(
+            "Catalog",
+            Path::new("Catalogs/OrphanByUuid.xml"),
+            xml.as_bytes(),
+            &ctx,
+        )?;
+        let row = String::from_utf8(bytes)?;
+        assert!(row.contains("Print"));
+        assert!(row.contains("20000000-0000-4000-8000-000000000002"));
+        Ok(())
+    }
+
+    #[test]
     fn adopted_property_states_from_xml_restore_the_native_header() -> Result<()> {
         const ID: &str = "e3000000-0000-4000-8000-000000000012";
         use ibcmd_format_schema::extension_properties::guid_for;

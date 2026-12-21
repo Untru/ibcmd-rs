@@ -819,7 +819,9 @@ pub fn adopted_omitted_properties(element: &str) -> &'static [&'static str] {
 pub fn adopted_default_properties(element: &str) -> &'static [(&'static str, &'static str)] {
     match element {
         "CommonModule" => crate::common_module::ADOPTED_DEFAULT_PROPERTIES,
-        "Command" | "CommonCommand" => crate::common_command::ADOPTED_DEFAULT_PROPERTIES,
+        // Owned commands get their defaults in encode_owned_command_item.
+        // Only a CommonCommand has its own IncludeHelpInContents property.
+        "CommonCommand" => crate::common_command::ADOPTED_DEFAULT_PROPERTIES,
         "CommandGroup" => crate::command_group::ADOPTED_DEFAULT_PROPERTIES,
         _ => &[],
     }
