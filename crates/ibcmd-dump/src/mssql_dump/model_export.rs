@@ -156,6 +156,16 @@ impl DescriptorInput {
         self.stored.as_ref() == stored
     }
 
+    /// Rewritten audit text has its own tree. The stored bytes only identify
+    /// the original tree and must not authorize reuse of a different one.
+    pub(super) fn stored_for_tree(
+        &self,
+        tree: &std::sync::Arc<Brace>,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        let original = self.tree.get()?.as_ref().ok()?;
+        std::sync::Arc::ptr_eq(original, tree).then(|| self.stored.clone())
+    }
+
     fn tree(&self) -> Result<std::sync::Arc<Brace>> {
         self.tree
             .get_or_init(|| {

@@ -3098,7 +3098,7 @@ struct DumpRowContext<'a> {
     /// `--model-export`: descriptors of the modelled kinds go through it.
     model_export: Option<&'a model_export::ModelExport>,
     /// ExternalDataSource root/child rows, which carry their own owner chain.
-    eds_export: Option<&'a eds_export::EdsExport>,
+    eds_export: Option<&'a eds_export::EdsExport<'a>>,
     output_dir: &'a Path,
     /// Every file of the row goes through it.
     output: &'a OutputWriter,
@@ -3356,6 +3356,9 @@ fn dump_table_rows_with_options_mode(
     let eds_export = extract_metadata_xml
         .then(|| eds_export::build(metadata_texts, source_version.as_str(), &descriptor_inputs))
         .flatten();
+    if let Some(eds) = &eds_export {
+        eds.take_rendering_from(&mut descriptor_inputs);
+    }
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     let (
@@ -4842,7 +4845,7 @@ fn dump_table_rows_streamed(
     // a run that fetched part of it stays legacy.
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
-    let model_plan =
+    let mut model_plan =
         (!inventory_only && extract_metadata_xml && broad_metadata_indexes).then(|| {
             model_export::ModelPlan::from_inputs(
                 &metadata_rows,
@@ -5012,7 +5015,13 @@ fn dump_table_rows_streamed(
     } else {
         MetadataObjectReferenceIndexes::default()
     };
-    // A partial export without a model plan needs no more audited trees.
+    if !selected_object_export
+        && requested_descriptor.is_none()
+        && let (Some(eds), Some(plan)) = (&eds_export, &mut model_plan)
+    {
+        eds.take_rendering_from(&mut plan.inputs);
+    }
+    // EDS retains only its selected rows. Other partial-export inputs can go.
     drop(descriptor_inputs);
     detail_ms(&mut timings, "object_refs.index", detail_started);
     let detail_started = PartClock::start();
@@ -6764,9 +6773,18 @@ fn dump_table_row_bytes(
     let mut model_fallback = None;
     let metadata_xml_relative = if context.extract_metadata_xml {
         let started = Instant::now();
+        let eds = context
+            .eds_export
+            .and_then(|eds| eds.export_row(file_name, bytes));
         let modelled = context
             .metadata_texts_by_file_name
             .get(file_name)
+            // Preserve explicit validation of selected and requested rows.
+            .filter(|_| {
+                eds.is_none()
+                    || context.selected_metadata_validator.is_some()
+                    || context.requested_descriptor.is_some()
+            })
             .and_then(|row| {
                 context
                     .selected_metadata_validator
@@ -6808,10 +6826,7 @@ fn dump_table_row_bytes(
             validator.validate_descriptor_values(file_name, bytes)?;
         }
         let modelled = context.model_export.and(modelled);
-        let extracted = if let Some(eds) = context.eds_export
-            && let Some(row) = context.metadata_texts_by_file_name.get(file_name)
-            && let Some(result) = eds.export_row(file_name, row)
-        {
+        let extracted = if let Some(result) = eds {
             result.map_err(|_message| {
                 MetadataSourceExtractionDiagnostic::legacy_option_none(
                     MetadataSourceFailureClass::Unknown,
