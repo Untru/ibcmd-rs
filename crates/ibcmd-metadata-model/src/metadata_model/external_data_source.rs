@@ -7,34 +7,27 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_format_schema::{ObjectKind, ProfileId as WireProfile, external_data_source as eds};
+use ibcmd_ir::db_object_codec::{db_wire_spec, decode_db_object_row};
+use ibcmd_ir::xml_codec::{decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver};
+use ibcmd_ir::{GeneratedTypeIr, IrObject, IrValue};
 use ibcmd_schema::external_data_source as schema;
+use ibcmd_schema::external_data_source_children as child_schema;
 use ibcmd_xml::{
     XmlReader, decode_external_data_source_graph, decode_external_data_source_with_functions,
     metadata::MetadataEnvelope,
 };
 
-use super::brace::{Brace, NIL_UUID, parse_row};
+use super::brace::{Brace, parse_row};
 use super::common::Header;
-use super::export::values::{attribute_header, header, header_elements, type_element};
-use super::export::{
-    Build, NameIndex, ObjectNames, atom, el, item, leaf, list, string, write_document,
-};
+use super::export::values::header_layout;
+use super::export::{NameIndex, ObjectNames, write_document};
 use super::ir_codec::{self, IrCodec};
 use super::xml::Element;
-use super::{DescriptorContext, ObjectXml};
-use ibcmd_format_schema::ObjectKind;
-use ibcmd_restructure::brace_list;
-use ibcmd_schema::external_data_source_children as child_schema;
+use super::{ContextResolver, DescriptorContext, ExportResolver, ObjectXml};
 
-#[derive(Debug)]
-struct Record {
-    head: Header,
-    generated: [(String, String); 3],
-    lock_mode: i64,
-    cubes: Vec<String>,
-    tables: Vec<String>,
-    functions: Vec<Brace>,
-}
+const CODEC: IrCodec = IrCodec::Db(ObjectKind::ExternalDataSource);
+pub(super) const PROFILE: WireProfile = WireProfile::V8_3_27;
 
 /// Exact original source admission precedes the legacy local-name DOM.
 pub(crate) fn validate_source(xml: &[u8], version: &str) -> Result<MetadataEnvelope> {
@@ -88,28 +81,27 @@ pub(crate) fn compile_admitted(
     if head.uuid != canonical.root().identity().uuid().to_string() || head.name != object.name {
         bail!("ExternalDataSource descriptor identity differs");
     }
-    let mut generated: [(String, String); 3] = Default::default();
-    for (ordinal, category) in schema::GENERATED_CATEGORIES.iter().enumerate() {
+    let mut generated = Vec::with_capacity(eds::PRODUCED_TYPES.len());
+    for category in eds::PRODUCED_TYPES {
         let item = canonical
             .root()
             .generated_types()
             .iter()
             .find(|item| item.kind().as_str() == category.category)
             .ok_or_else(|| anyhow!("ExternalDataSource missing generated category"))?;
-        generated[ordinal] = (
-            item.uuid().to_string(),
-            item.value_id()
+        generated.push(GeneratedTypeIr {
+            category: category.category.to_owned(),
+            type_id: item.uuid().to_string(),
+            value_id: item
+                .value_id()
                 .ok_or_else(|| anyhow!("ExternalDataSource missing generated ValueId"))?
                 .to_string(),
-        );
+        });
     }
-    let properties = object.properties()?;
-    let lock_mode = schema::data_lock_code(
-        properties
-            .child_text("DataLockControlMode")
-            .unwrap_or_default(),
-    )
-    .ok_or_else(|| anyhow!("ExternalDataSource unknown DataLockControlMode"))?;
+    let lock_mode = object
+        .properties()?
+        .child_text("DataLockControlMode")
+        .context("ExternalDataSource missing DataLockControlMode")?;
     let mut unclaimed: BTreeSet<_> = canonical
         .descendants()
         .iter()
@@ -117,9 +109,9 @@ pub(crate) fn compile_admitted(
         .collect();
     let mut reserved = unclaimed.clone();
     reserved.insert(head.uuid.clone());
-    for (type_id, value_id) in &generated {
-        reserved.insert(type_id.clone());
-        reserved.insert(value_id.clone());
+    for ty in &generated {
+        reserved.insert(ty.type_id.clone());
+        reserved.insert(ty.value_id.clone());
     }
 
     if let Some(children) = object.child_objects() {
@@ -177,226 +169,95 @@ pub(crate) fn compile_admitted(
         unclaimed.is_empty(),
         "ExternalDataSource Function inventory differs from the source envelope"
     );
-    let row = ir_codec::compile_row_from_object(
-        IrCodec::Db(ObjectKind::ExternalDataSource),
-        object,
-        context,
-    )?;
-    let actual = Record::from_brace(&row)?;
+    let row = ir_codec::compile_row_from_object(CODEC, object, context)?;
+    let actual = decode_owner(&row)?;
     ensure!(
-        actual.generated == generated && actual.lock_mode == lock_mode,
+        actual.generated_types == generated
+            && actual
+                .get(eds::F_EDS_DATA_LOCK_CONTROL_MODE)
+                .and_then(IrValue::as_str)
+                == Some(lock_mode),
         "ExternalDataSource envelope differs"
     );
     Ok(row)
 }
 
-impl Record {
-    fn to_brace(&self) -> Brace {
-        let mut body = vec![
-            Brace::atom(schema::RECORD_CODE),
-            brace_list![Brace::num(0), self.head.to_brace()],
-        ];
-        for (type_id, value_id) in &self.generated {
-            body.push(Brace::uuid(type_id));
-            body.push(Brace::uuid(value_id));
-        }
-        body.push(Brace::num(0));
-        body.push(Brace::num(self.lock_mode));
-        let mut outer = vec![Brace::num(1), Brace::List(body), Brace::num(3)];
-        outer.push(collection(
-            child_schema::ROOT_CUBES_COLLECTION,
-            self.cubes.iter().map(|id| Brace::uuid(id)),
-        ));
-        outer.push(collection(
-            child_schema::ROOT_FORMULAS_COLLECTION,
-            self.functions.iter().cloned(),
-        ));
-        outer.push(collection(
-            child_schema::ROOT_TABLES_COLLECTION,
-            self.tables.iter().map(|id| Brace::uuid(id)),
-        ));
-        Brace::List(outer)
-    }
+/// Check what is stricter about an EDS root than a general DB descriptor.
+/// The IR reader has already checked the revision, fields, collection counts
+/// and duplicate classes. EDS also requires exactly the declared classes,
+/// unsigned member counts and a wrapped native header with the literal tail.
+fn admit_root(row: &Brace, object: &IrObject) -> Result<()> {
+    use ibcmd_schema::metadata_record_upgrades::file_854::HEADER_MEMBERS;
 
-    fn from_brace(row: &Brace) -> Result<Self> {
-        let outer = list(row)?;
-        if outer.len() != schema::OUTER_ARITY || atom(&outer[0])? != "1" || atom(&outer[2])? != "3"
-        {
-            bail!("ExternalDataSource invalid outer layout");
-        }
-        let body = list(&outer[1])?;
-        if body.len() != schema::BODY_ARITY
-            || atom(&body[0])? != schema::RECORD_CODE
-            || atom(&body[8])? != "0"
-        {
-            bail!("ExternalDataSource invalid body layout");
-        }
-        let identity = list(&body[1])?;
-        if identity.len() != 2 || atom(&identity[0])? != "0" {
-            bail!("ExternalDataSource invalid identity wrapper");
-        }
-        let stored_head = list(&identity[1])?;
-        let decoded_head = header(&identity[1])?;
-        let own_identity = list(&stored_head[1])?;
-        if own_identity.len() != 3
-            || atom(&own_identity[0])? != "1"
-            || atom(&own_identity[1])? != "0"
-            || [5, 6, 8]
-                .iter()
-                .any(|slot| stored_head[*slot].as_atom() != Some("0"))
-            || atom(&stored_head[7])? != NIL_UUID
-        {
-            bail!("ExternalDataSource invalid header identity/tail");
-        }
-        uuid(&decoded_head.uuid)?;
-        if decoded_head.name.is_empty() {
-            bail!("ExternalDataSource empty name");
-        }
-        let [name, synonym, comment] = header_elements(&decoded_head)?;
-        let properties = el("Properties").child(name).child(synonym).child(comment);
-        let head = Header::from_properties(&decoded_head.uuid, &properties);
-        let mut languages = BTreeSet::new();
-        if head
-            .synonym
-            .iter()
-            .any(|(language, _)| language.is_empty() || !languages.insert(language))
-        {
-            bail!("ExternalDataSource invalid synonym languages");
-        }
-        let mut generated: [(String, String); 3] = Default::default();
-        let mut seen = BTreeSet::from([head.uuid.clone()]);
-        for (index, category) in schema::GENERATED_CATEGORIES.iter().enumerate() {
-            let type_id = uuid(atom(&body[category.type_slot])?)?;
-            let value_id = uuid(atom(&body[category.value_slot])?)?;
-            if !seen.insert(type_id.clone()) || !seen.insert(value_id.clone()) {
-                bail!("ExternalDataSource duplicate generated identity");
-            }
-            generated[index] = (type_id, value_id);
-        }
-        let mode = schema::data_lock_name(atom(&body[9])?)
-            .ok_or_else(|| anyhow!("ExternalDataSource unknown lock mode"))?;
-        let lock_mode = schema::data_lock_code(mode).expect("schema inverse");
-        let mut cubes = Vec::new();
-        let mut tables = Vec::new();
-        let mut functions = Vec::new();
-        let mut seen_collections = BTreeSet::new();
-        for collection in &outer[3..] {
-            let fields = list(collection)?;
-            if fields.len() < 2 {
-                bail!("ExternalDataSource short child collection");
-            }
-            if !seen_collections.insert(atom(&fields[0])?) {
-                bail!("ExternalDataSource duplicate child collection");
-            }
-            let count = atom(&fields[1])?
-                .parse::<usize>()
-                .map_err(|_| anyhow!("ExternalDataSource child count"))?;
-            let end = 2usize
-                .checked_add(count)
-                .ok_or_else(|| anyhow!("ExternalDataSource child count overflows"))?;
-            if fields.len() != end {
-                bail!("ExternalDataSource child count does not match members");
-            }
-            let members = &fields[2..];
-            match atom(&fields[0])? {
-                id if id == child_schema::ROOT_CUBES_COLLECTION => {
-                    cubes = uuid_members(members)?;
-                }
-                id if id == child_schema::ROOT_TABLES_COLLECTION => {
-                    tables = uuid_members(members)?;
-                }
-                id if id == child_schema::ROOT_FORMULAS_COLLECTION => {
-                    functions = members.to_vec();
-                }
-                other => bail!("ExternalDataSource unknown child collection {other}"),
-            }
-        }
-        Ok(Self {
-            head,
-            generated,
-            lock_mode,
-            cubes,
-            tables,
-            functions,
-        })
-    }
-}
-
-fn collection(id: &str, items: impl ExactSizeIterator<Item = Brace>) -> Brace {
-    let mut fields = vec![Brace::uuid(id), Brace::atom(items.len())];
-    fields.extend(items);
-    Brace::List(fields)
-}
-
-fn uuid_members(members: &[Brace]) -> Result<Vec<String>> {
-    members
-        .iter()
-        .map(|member| Ok(atom(member)?.to_string()))
-        .collect()
-}
-
-fn function_record(node: &Brace) -> Result<&[Brace]> {
-    let wrapper = list(node)?;
-    if wrapper.len() != 2 || atom(item(wrapper, 1)?)? != "0" {
-        bail!("ExternalDataSource invalid Function collection item");
-    }
-    let record = list(item(wrapper, 0)?)?;
-    if record.len() != 4 || atom(item(record, 0)?)? != "0" {
-        bail!("ExternalDataSource invalid Function wrapper");
-    }
-    Ok(record)
-}
-
-fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
-    let record = function_record(node)?;
-    let body = item(record, 1)?;
-    let head = attribute_header(body)?;
-    let typed = list(item(list(body)?, 1)?)?;
-    let [name, synonym, comment] = header_elements(&head)?;
-    let tail = list(item(record, 3)?)?;
-    if tail.first().and_then(Brace::as_atom) != Some("0") {
-        bail!("ExternalDataSource invalid Function expression wrapper");
-    }
-    // `{0,<expression>,<presentation>,{0,0,0}}`: the stored expression is what
-    // the platform writes as `<ExpressionInDataSource>`. A tail without the
-    // expression, or with something that is not a string there, is refused
-    // rather than exported as an empty expression.
-    let expression = match tail.get(1) {
-        Some(text) => string(text)?,
-        None => bail!("ExternalDataSource Function has no expression"),
+    let Some([_, _, count, collections @ ..]) = row.as_list() else {
+        bail!("ExternalDataSource invalid outer layout");
     };
-    Ok(el(schema::function::KIND).attr("uuid", &head.uuid).child(
-        el("Properties")
-            .child(name)
-            .child(synonym)
-            .child(comment)
-            .child(leaf(
-                "ReturnValue",
-                super::export::values::bool_text(item(record, 2)?)?,
-            ))
-            .child(type_element("Type", item(typed, 2)?, names)?)
-            .child(leaf(
-                "ExpressionInDataSource",
-                super::export::xml_text(expression),
-            )),
-    ))
+    ensure!(
+        *count == Brace::atom(eds::COLLECTIONS.len())
+            && collections.iter().all(|collection| {
+                matches!(collection.as_list(), Some([class, count, ..])
+                    if eds::COLLECTIONS.iter().any(|c| class.as_atom() == Some(c.class_uuid))
+                    && count.as_atom().is_some_and(|n| n.parse::<usize>().is_ok()))
+            }),
+        "ExternalDataSource invalid child collection"
+    );
+    let header = row
+        .at(&schema::HEADER_PATH)
+        .and_then(Brace::as_list)
+        .filter(|fields| header_layout(fields))
+        .context("ExternalDataSource invalid identity wrapper")?;
+    ensure!(
+        header[..HEADER_MEMBERS].ends_with(&[
+            Brace::num(0),
+            Brace::num(0),
+            Brace::nil_uuid(),
+            Brace::num(0),
+        ]),
+        "ExternalDataSource invalid header identity/tail"
+    );
+    let head = object.header.as_ref().context("missing EDS header")?;
+    ensure!(!head.name.is_empty(), "ExternalDataSource empty name");
+    let mut languages = BTreeSet::new();
+    ensure!(
+        head.synonym
+            .iter()
+            .all(|(language, _)| !language.is_empty() && languages.insert(language)),
+        "ExternalDataSource invalid synonym languages"
+    );
+    let mut identities = BTreeSet::new();
+    for id in root_identities(object) {
+        ensure!(
+            identities.insert(uuid(id)?),
+            "ExternalDataSource duplicate generated identity"
+        );
+    }
+    Ok(())
 }
 
-fn compile_inline_function(
-    descriptor: &Element,
-    context: &DescriptorContext,
-) -> Result<(String, Brace)> {
-    let id = uuid(
-        descriptor
-            .attr("uuid")
-            .context("external-source Function identity is absent")?,
-    )?;
-    let function = super::attribute::compile_inline_item(
-        descriptor,
-        ObjectKind::ExternalDataSourceFunction,
-        context,
-    )?;
-    Ok((id, function))
+fn root_identities(object: &IrObject) -> impl Iterator<Item = &str> {
+    std::iter::once(object.uuid.as_str()).chain(
+        object
+            .generated_types
+            .iter()
+            .flat_map(|ty| [ty.type_id.as_str(), ty.value_id.as_str()]),
+    )
+}
+
+/// Classification and graph discovery must not require inline function
+/// values. The names reader can index their headers even on a partial row.
+pub(super) fn decode_owner(row: &Brace) -> Result<IrObject> {
+    let mut spec = *db_wire_spec(ObjectKind::ExternalDataSource).expect("registered EDS");
+    spec.child_xml_order = &[child_schema::TABLE_KIND, child_schema::CUBE_KIND];
+    let object = decode_db_object_row(row, &spec, PROFILE, &ir_codec::indexed_resolver())?;
+    admit_root(row, &object)?;
+    Ok(object)
+}
+
+/// Keep separate-file children as UUIDs until their names are indexed.
+pub(super) fn decode_indexed(row: &Brace) -> Result<IrObject> {
+    let object = ir_codec::decode_row_ir(CODEC, row, PROFILE, &ir_codec::indexed_resolver())?;
+    admit_root(row, &object)?;
+    Ok(object)
 }
 
 /// Reconstruct the complete retained root, including inline functions.
@@ -408,53 +269,51 @@ pub fn verify_staged_root(
     names: &NameIndex,
     context: &DescriptorContext,
 ) -> Result<()> {
-    let mut record = Record::from_brace(stored)?;
-    let mut identities = BTreeSet::new();
-    for id in std::iter::once(&record.head.uuid)
-        .chain(
-            record
-                .generated
-                .iter()
-                .flat_map(|(type_id, value_id)| [type_id, value_id]),
-        )
-        .chain(&record.cubes)
-        .chain(&record.tables)
-    {
+    let mut object = decode_indexed(stored)?;
+    let mut identities: BTreeSet<_> = root_identities(&object).map(str::to_owned).collect();
+    for child in &object.owned_refs {
         ensure!(
-            identities.insert(uuid(id)?),
+            identities.insert(uuid(&child.uuid)?),
             "aliased external-source root identity"
         );
     }
-    for item in &mut record.functions {
-        let (id, reconstructed) =
-            compile_inline_function(&function_element(item, names)?, context)?;
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = ContextResolver(context);
+    for function in &mut object.children {
         ensure!(
-            identities.insert(id),
+            identities.insert(uuid(&function.uuid)?),
             "aliased external-source Function identity"
         );
-        *item = reconstructed;
+        ensure!(!function.is_adopted(), "adopted external-source Function");
+        // A stored type pattern is opaque to the row codec. Project it through
+        // the same XML type resolver as export, then bind it under the staged
+        // compiler index before comparing the entire reconstructed row.
+        let xml = encode_metadata_xml_with_resolver(function, profile, &ExportResolver(names))?;
+        *function = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            function.kind,
+            profile,
+            true,
+            &resolver,
+        )?;
     }
+    let mut reconstructed = ir_codec::encode_row_ir(CODEC, &object, profile, &resolver)?;
+    super::objects::parts::restore_crlf(&mut reconstructed);
     ensure!(
-        record.to_brace() == *stored,
+        reconstructed == *stored,
         "stored external-source root differs from the complete staged projection"
     );
     Ok(())
 }
 
-pub(super) fn validate_descriptor(row: &Brace) -> Result<()> {
-    Record::from_brace(row).map(drop)
-}
-
 #[doc(hidden)]
 pub fn decode(row: &Brace, names: &NameIndex) -> Result<Element> {
-    validate_descriptor(row)?;
-    let xml = ir_codec::encode_xml(
-        IrCodec::Db(ObjectKind::ExternalDataSource),
-        row,
-        ibcmd_format_schema::ProfileId::V8_3_27,
-        names,
-    )?;
-    xml_object(&xml)
+    let resolver = ExportResolver(names);
+    let object = ir_codec::decode_row_ir(CODEC, row, PROFILE, &resolver)?;
+    admit_root(row, &object)?;
+    xml_object(&encode_metadata_xml_with_resolver(
+        &object, PROFILE, &resolver,
+    )?)
 }
 
 pub(super) fn xml_object(xml: &str) -> Result<Element> {
@@ -467,19 +326,23 @@ pub(super) fn xml_object(xml: &str) -> Result<Element> {
 
 #[doc(hidden)]
 pub fn names(row: &Brace) -> Result<ObjectNames> {
-    validate_descriptor(row)?;
-    ir_codec::names(IrCodec::Db(ObjectKind::ExternalDataSource), row)
+    decode_owner(row)?;
+    ir_codec::names(CODEC, row)
 }
 
 #[doc(hidden)]
 pub fn parse(text: &str) -> Result<Brace> {
+    let row = parse_bounded(text)?;
+    decode_owner(&row)?;
+    Ok(row)
+}
+
+fn parse_bounded(text: &str) -> Result<Brace> {
     ibcmd_compiler_families::compiler::families::native::validate_descriptor_layout(
         text.as_bytes(),
         schema::MAX_VALUE_DEPTH,
     )?;
-    let row = parse_row(text.as_bytes())?;
-    Record::from_brace(&row)?;
-    Ok(row)
+    parse_row(text.as_bytes())
 }
 
 /// A complete, validated EDS never enters code2's SettingsStorage or
@@ -506,7 +369,7 @@ pub fn source_names(text: &str, expected_uuid: &str) -> Option<ObjectNames> {
 #[doc(hidden)]
 pub fn source_names_from_row(row: &Brace, expected_uuid: &str) -> Option<ObjectNames> {
     // A non-empty root carries an inline function body deeper than the empty
-    // family's `MAX_VALUE_DEPTH`; `from_brace` is the admission here.
+    // family's `MAX_VALUE_DEPTH`; `names` checks the owner before indexing.
     let found = names(row).ok()?;
     (found.uuid == expected_uuid).then_some(found)
 }
@@ -514,17 +377,20 @@ pub fn source_names_from_row(row: &Brace, expected_uuid: &str) -> Option<ObjectN
 /// The exact object name and complete canonical XML, from one parsed row.
 #[doc(hidden)]
 pub fn export_source(text: &str, expected_uuid: &str, version: &str) -> Result<(String, String)> {
-    let row = parse(text)?;
-    let record = Record::from_brace(&row)?;
-    if record.head.uuid != expected_uuid {
+    let row = parse_bounded(text)?;
+    let object = decode_indexed(&row)?;
+    if object.uuid != expected_uuid {
         bail!("ExternalDataSource row identity differs");
     }
-    if !record.cubes.is_empty() || !record.tables.is_empty() || !record.functions.is_empty() {
+    if !object.owned_refs.is_empty() || !object.children.is_empty() {
         bail!("ExternalDataSource children require the model exporter");
     }
-    let result = write_document(&decode(&row, &NameIndex::default())?, version);
+    let result = write_document(
+        &xml_object(&ibcmd_ir::xml_codec::encode_metadata_xml(&object, PROFILE)?)?,
+        version,
+    );
     validate_source(result.as_bytes(), version)?;
-    Ok((record.head.name, result))
+    Ok((object.name().to_owned(), result))
 }
 
 #[cfg(test)]
@@ -553,36 +419,35 @@ mod tests {
         )
     }
 
-    fn change_function_presentation(record: &mut Record) {
-        let Brace::List(item) = &mut record.functions[0] else {
-            unreachable!()
-        };
-        let Brace::List(function) = &mut item[0] else {
-            unreachable!()
-        };
-        let Brace::List(tail) = &mut function[3] else {
-            unreachable!()
-        };
-        tail[2] = Brace::str("changed presentation");
+    fn root_fixture() -> Result<Brace> {
+        parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/root.txt"
+        ))
+    }
+
+    fn field_mut<'a>(mut row: &'a mut Brace, path: &[usize]) -> &'a mut Brace {
+        for &slot in path {
+            row = &mut row.as_list_mut().unwrap()[slot];
+        }
+        row
+    }
+
+    fn change_function_presentation(row: &mut Brace) {
+        *field_mut(row, &[4, 2, 0, 3, 2]) = Brace::str("changed presentation");
     }
 
     #[test]
     fn generated_source_comment_preserves_one_explicit_cr() -> Result<()> {
-        let id = |number| uuid::Uuid::from_u128(number).to_string();
-        let record = Record {
-            head: Header {
-                uuid: id(1),
-                name: "GeneratedSource".to_owned(),
-                synonym: Default::default(),
-                comment: "A\r\r\nB".into(),
-            },
-            generated: [(id(2), id(3)), (id(4), id(5)), (id(6), id(7))],
-            lock_mode: schema::data_lock_code("Managed").unwrap(),
-            cubes: Vec::new(),
-            tables: Vec::new(),
-            functions: Vec::new(),
-        };
-        let element = decode(&record.to_brace(), &NameIndex::default())?;
+        let mut object = decode_owner(&root_fixture()?)?;
+        object.owned_refs.clear();
+        object.set(
+            ibcmd_format_schema::md_object::F_COMMENT,
+            IrValue::Str("A\r\nB".into()),
+        );
+        let row =
+            ir_codec::encode_row_ir(CODEC, &object, PROFILE, &ibcmd_ir::MapResolver::default())?;
+        assert_eq!(row.at(&[1, 1, 1, 4]), Some(&Brace::str("A\r\r\nB")));
+        let element = decode(&row, &NameIndex::default())?;
         for version in ["2.20", "2.21"] {
             let xml = write_document(&element, version);
             assert!(xml.contains("<Comment>A&#xD;\nB</Comment>"), "{xml}");
@@ -591,39 +456,66 @@ mod tests {
     }
 
     #[test]
+    fn partial_function_keeps_its_index_entry_but_cannot_be_published() -> Result<()> {
+        let mut row = root_fixture()?;
+        let indexed = names(&row)?;
+        field_mut(&mut row, &[4, 2, 0]).as_list_mut().unwrap().pop();
+        assert_eq!(names(&row)?.children, indexed.children);
+        assert!(decode_indexed(&row).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admission_keeps_the_native_header_and_class_inventory_closed() -> Result<()> {
+        let valid = root_fixture()?;
+        for (path, value) in [
+            (vec![1, 1], valid.at(&schema::HEADER_PATH).unwrap().clone()),
+            (vec![1, 1, 1, 1, 0], Brace::num(0)),
+            (vec![1, 1, 1, 5], Brace::num(1)),
+            (
+                vec![1, 1, 1, 3],
+                ibcmd_restructure::brace_list![
+                    Brace::num(2),
+                    Brace::str("en"),
+                    Brace::str("A"),
+                    Brace::str("en"),
+                    Brace::str("B")
+                ],
+            ),
+            (vec![1, 2], Brace::nil_uuid()),
+            (vec![1, 3], valid.at(&[1, 2]).unwrap().clone()),
+            (vec![1, 8], Brace::num(1)),
+            (vec![1, 9], Brace::num(99)),
+            (vec![4, 0], Brace::nil_uuid()),
+            (vec![4, 1], Brace::num(0)),
+        ] {
+            let mut row = valid.clone();
+            *field_mut(&mut row, &path) = value;
+            assert!(names(&row).is_err(), "{path:?}");
+            assert!(decode_indexed(&row).is_err(), "{path:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn staged_root_refuses_a_changed_function_tail_and_aliased_owners() -> Result<()> {
         let context = closed_context("2.20", ConfigurationShape::V68, "empty-xml-8.3.27")?;
         let names = NameIndex::default();
-        let id = |number| uuid::Uuid::from_u128(number).to_string();
-        let function = el(schema::function::KIND).attr("uuid", id(12)).child(
-            el("Properties")
-                .child(leaf("Name", "MeasuredFunction"))
-                .child(el("Type").child(leaf("v8:Type", "xs:string")))
-                .child(leaf("ReturnValue", "true"))
-                .child(leaf("ExpressionInDataSource", "1")),
-        );
-        let (_, function) = compile_inline_function(&function, &context)?;
-        let mut record = Record {
-            head: Header {
-                uuid: id(1),
-                name: "GeneratedSource".to_owned(),
-                synonym: Default::default(),
-                comment: String::new(),
-            },
-            generated: [(id(2), id(3)), (id(4), id(5)), (id(6), id(7))],
-            lock_mode: schema::data_lock_code("Managed").unwrap(),
-            cubes: vec![id(10)],
-            tables: vec![id(11)],
-            functions: vec![function],
-        };
-        let stored = record.to_brace();
+        let mut stored = root_fixture()?;
+        *field_mut(&mut stored, &[4, 2, 0, 3, 1]) = Brace::str("1");
+        *field_mut(&mut stored, &[4, 2, 0, 3, 2]) = Brace::str("1");
         verify_staged_root(&stored, &names, &context)?;
 
-        record.tables[0] = record.cubes[0].clone();
-        assert!(verify_staged_root(&record.to_brace(), &names, &context).is_err());
-        let mut record = Record::from_brace(&stored)?;
-        change_function_presentation(&mut record);
-        assert!(verify_staged_root(&record.to_brace(), &names, &context).is_err());
+        let mut aliased = stored.clone();
+        *field_mut(&mut aliased, &[5, 2]) = stored.at(&[3, 2]).unwrap().clone();
+        assert!(verify_staged_root(&aliased, &names, &context).is_err());
+        let mut function_alias = stored.clone();
+        *field_mut(&mut function_alias, &[3, 2]) =
+            stored.at(&[4, 2, 0, 1, 1, 1, 1, 2]).unwrap().clone();
+        assert!(verify_staged_root(&function_alias, &names, &context).is_err());
+        let mut changed = stored;
+        change_function_presentation(&mut changed);
+        assert!(verify_staged_root(&changed, &names, &context).is_err());
         Ok(())
     }
 
@@ -633,14 +525,21 @@ mod tests {
         let path = std::env::var_os("IBCMD_TEST_EDS_ROOT_CAPTURE")
             .ok_or_else(|| anyhow!("missing compact root fixture path"))?;
         let original = ibcmd_restructure::brace::parse_row_strict(&std::fs::read(path)?)?;
-        let parsed = Record::from_brace(&original)?;
-        assert_eq!(parsed.cubes.len(), 1);
-        assert_eq!(parsed.tables.len(), 1);
-        assert_eq!(parsed.functions.len(), 1);
-        assert!(
-            parsed.to_brace() == original,
-            "complete retained external-source root reconstruction differs"
-        );
+        let parsed = decode_indexed(&original)?;
+        for kind in [
+            ObjectKind::ExternalDataSourceCube,
+            ObjectKind::ExternalDataSourceTable,
+        ] {
+            assert_eq!(
+                parsed
+                    .owned_refs
+                    .iter()
+                    .filter(|child| child.kind == kind)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(parsed.children.len(), 1);
         for (dialect, shape, fixture_folder) in [
             ("2.20", ConfigurationShape::V68, "empty-xml-8.3.27"),
             ("2.21", ConfigurationShape::V76, "empty-xml-8.5.1"),
@@ -649,9 +548,9 @@ mod tests {
             let names = NameIndex::default();
             verify_staged_root(&original, &names, &context)?;
 
-            let mut changed = Record::from_brace(&original)?;
+            let mut changed = original.clone();
             change_function_presentation(&mut changed);
-            assert!(verify_staged_root(&changed.to_brace(), &names, &context).is_err());
+            assert!(verify_staged_root(&changed, &names, &context).is_err());
         }
         Ok(())
     }
