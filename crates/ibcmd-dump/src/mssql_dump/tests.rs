@@ -576,7 +576,6 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
             name: "Stock".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("AccumulationRegister".to_string()),
         folder: Some("AccumulationRegisters"),
@@ -678,7 +677,6 @@ fn owner_bound_source_assets_share_canonical_indexed_and_dynamic_routes() {
                 name: name.to_owned(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some(family.to_owned()),
             folder: Some(match role {
@@ -1240,7 +1238,6 @@ fn root_metadata_inventory_reports_typed_extraction_miss_and_strict_gate() {
             name: "Products".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Catalog".to_string()),
         folder: Some("Catalogs"),
@@ -1518,7 +1515,6 @@ fn scoped_inventory_ignores_broad_dependency_rows() {
             name: name.to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Catalog".to_string()),
         folder: Some("Catalogs"),
@@ -8643,9 +8639,6 @@ fn writes_graphical_scheme_template_body_to_ext_template_xml() {
         catalog_metadata_text_for_test("57", catalog_uuid, "Products", &[], &[template_uuid])
             .as_bytes(),
     );
-    // The `template_type_code` slot (the "5" below) is deliberately a value
-    // `template_type_from_code` does not map (`refs.rs`'s only mapped codes
-    // are 0/1/3/4/6/7/9): this test is about body-content sniffing picking
     // The brace-tuple body is written as `GraphicalSchema`, which is the
     // type the stored code states outright.
     let template_metadata = deflate_for_test(
@@ -8779,7 +8772,6 @@ fn builds_data_processor_object_generated_type_index() {
             name: "Loader".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("DataProcessor".to_string()),
         folder: Some("DataProcessors"),
@@ -8947,7 +8939,7 @@ fn detects_graphical_schema_template_body() {
 /// shape defaulting to `TextDocument` because none of `infer_template_type_
 /// from_body`'s three XML markers matched non-XML content. This is the
 /// positive-marker regression test for that default: a body with no
-/// `template_type_code` hint and no XML markers, but that does structurally
+/// `TemplateType` hint and no XML markers, but that does structurally
 /// match the flowchart grammar (declared item count implies the record's
 /// own length), must be recognized as `GraphicalSchema`, not fall through
 /// to `TextDocument`.
@@ -16670,7 +16662,6 @@ fn role_rights_blob_resolves_nested_subsystem_refs_from_index() {
                 name: "Admin".to_string(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some("Subsystem".to_string()),
             folder: Some("Subsystems"),
@@ -16684,7 +16675,6 @@ fn role_rights_blob_resolves_nested_subsystem_refs_from_index() {
                 name: "SuppliedData".to_string(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some("Subsystem".to_string()),
             folder: Some("Subsystems"),
@@ -16719,7 +16709,6 @@ fn role_rights_blob_resolves_integration_service_channel_refs_from_index() {
             name: "MessageExchange".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("IntegrationService".to_string()),
         folder: Some("IntegrationServices"),
@@ -16754,7 +16743,6 @@ fn role_rights_blob_resolves_http_service_method_refs_from_index() {
             name: "Api".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("HTTPService".to_string()),
         folder: Some("HTTPServices"),
@@ -16789,7 +16777,6 @@ fn role_rights_blob_resolves_http_service_method_refs_from_real_layout_index() {
             name: "Api".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("HTTPService".to_string()),
         folder: Some("HTTPServices"),
@@ -16953,7 +16940,6 @@ fn role_rights_resolve_same_named_chart_attributes_from_metadata_structure() {
             name: "Properties".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("ChartOfCharacteristicTypes".to_string()),
         folder: Some("ChartsOfCharacteristicTypes"),
@@ -18403,7 +18389,6 @@ fn information_register_child_header_for_test(child_uuid: &str) -> MetadataHeade
         name: "Value".to_string(),
         synonyms: vec![("en".to_string(), "Value".to_string())],
         comment: "comment".to_string(),
-        template_type_code: None,
     }
 }
 
@@ -19297,7 +19282,6 @@ fn resolves_code27_tabular_section_attribute_reference() {
         name: "Amount".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19331,7 +19315,6 @@ fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute
         name: "Value".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19381,7 +19364,6 @@ fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
             name: "AdditionalProperties".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Catalog".to_string()),
         folder: Some("Catalogs"),
@@ -19424,7 +19406,6 @@ fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
                 name: "Value".to_string(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             },
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -19456,7 +19437,6 @@ fn resolves_register_resource_reference_from_resource_list_marker() {
         name: "Amount".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19486,7 +19466,6 @@ fn resolves_register_code8_reference_as_dimension() {
         name: "Contract".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19516,7 +19495,6 @@ fn resolves_dataprocessor_code27_attribute_reference() {
         name: "Warehouse".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19552,7 +19530,6 @@ fn resolves_dataprocessor_code27_attribute_after_tabular_section_as_attribute() 
         name: "Warehouse".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19585,7 +19562,6 @@ fn resolves_task_code27_attribute_reference() {
         name: "StartDate".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19615,7 +19591,6 @@ fn resolves_task_code4_code27_addressing_attribute_reference() {
         name: "Assignee".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19645,7 +19620,6 @@ fn resolves_exchange_plan_code4_code27_attribute_reference() {
         name: "ExchangeOrders".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19678,7 +19652,6 @@ fn resolves_register_code4_code27_attribute_reference() {
         name: "PaymentRequest".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19711,7 +19684,6 @@ fn resolves_report_code27_attribute_reference() {
         name: "Organization".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19741,7 +19713,6 @@ fn resolves_business_process_code3_code27_attribute_reference() {
         name: "Subject".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19775,7 +19746,6 @@ fn resolves_business_process_code8_tabular_attribute_reference() {
         name: "Reviewer".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -20074,6 +20044,31 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
 }
 
 #[test]
+fn template_index_preserves_unknown_type_for_body_routing_and_ir_diagnostics() {
+    use ibcmd_format_schema::ProfileId;
+    use ibcmd_ir::brace_codec::decode_template_descriptor_row;
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let text = format!("{{1,{{2,99,{{0,{{0,0,{uuid}}},\"Sheet\",{{0}},\"\"}}}},0}}");
+    let tree = ibcmd_restructure::brace::parse_row_strict(text.as_bytes()).unwrap();
+    let error = decode_template_descriptor_row(&tree, ProfileId::V8_3_27).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+            Some(ibcmd_ir::InvalidWireValue::Enumeration(99))
+        ),
+        "{error:#}"
+    );
+
+    let row = metadata_text_row_from_text(uuid, text).unwrap();
+    assert_eq!(row.template_declaration().unwrap().template_type, None);
+    let files = BTreeSet::from([format!("{uuid}.0")]);
+    let needs =
+        selected_configuration_source_asset_index_needs_with_metadata(&files, &[row]).unwrap();
+    assert!(needs.field_refs && needs.object_refs);
+}
+
+#[test]
 fn selected_dcs_body_requests_metadata_object_references() {
     let template_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let file_names = BTreeSet::from([format!("{template_uuid}.0")]);
@@ -20121,7 +20116,6 @@ fn command_interface_reference_index_preserves_row_order_overwrites() {
             name: "OpenOld".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("CommonCommand".to_string()),
         folder: Some("CommonCommands"),
@@ -20135,7 +20129,6 @@ fn command_interface_reference_index_preserves_row_order_overwrites() {
             name: "OpenNew".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("CommonCommand".to_string()),
         folder: Some("CommonCommands"),
@@ -20324,7 +20317,6 @@ fn selected_enum_metadata_requests_child_and_type_indexes() {
             name: "Status".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Enum".to_string()),
         folder: Some("Enums"),
@@ -20354,7 +20346,6 @@ fn selected_data_processor_metadata_requests_broad_type_index() {
             name: "Loader".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("DataProcessor".to_string()),
         folder: Some("DataProcessors"),
@@ -20380,7 +20371,6 @@ fn selected_simple_template_owner_metadata_requests_type_index_for_dcs_template_
             name: "Stock".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("AccumulationRegister".to_string()),
         folder: Some("AccumulationRegisters"),
@@ -20405,7 +20395,6 @@ fn selected_task_metadata_requests_child_and_type_indexes() {
             name: "ExecutorTask".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Task".to_string()),
         folder: Some("Tasks"),
@@ -20435,7 +20424,6 @@ fn selected_exchange_plan_metadata_requests_child_and_type_indexes() {
             name: "Sync".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("ExchangePlan".to_string()),
         folder: Some("ExchangePlans"),
@@ -20465,7 +20453,6 @@ fn selected_document_journal_metadata_requests_child_and_type_indexes() {
             name: "Interactions".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("DocumentJournal".to_string()),
         folder: Some("DocumentJournals"),
@@ -21887,7 +21874,6 @@ fn selected_calculation_metadata_requests_object_reference_index() {
             name: "Payroll".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("CalculationRegister".to_string()),
         folder: Some("CalculationRegisters"),

@@ -16,8 +16,8 @@ use super::{
     decode_owner_graph_for_family_parser, enclosing_metadata_header_for_code,
     form_source_reference_name, inflate_raw_deflate, information_register_periodicity_xml,
     information_register_uuid_is_zero, information_register_write_mode_xml, is_form_metadata_text,
-    is_metadata_header_marker, is_offset_inside_metadata_object_code, is_template_metadata_text,
-    is_uuid_text, looks_like_graphical_scheme_blob_text, metadata_header_field_index,
+    is_metadata_header_marker, is_offset_inside_metadata_object_code, is_uuid_text,
+    looks_like_graphical_scheme_blob_text, metadata_header_field_index,
     metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
     metadata_object_field_candidates_around_header, metadata_object_fields,
     metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
@@ -3106,19 +3106,15 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     enum TemplateRow<'a> {
         /// The template row and whether it is a row of its own family (a
         /// `CommonTemplate`) rather than a child of some owner.
-        Template(MetadataHeader, bool),
+        Template(MetadataHeader, super::TemplateDeclaration),
         Owner(&'a MetadataTextRow, PathBuf),
     }
     let classify = |row: &'a MetadataTextRow| -> Option<TemplateRow<'a>> {
-        if is_template_metadata_text(&row.text, &row.file_name) {
-            let common = row
-                .kind
-                .as_deref()
-                .is_some_and(ibcmd_schema::metadata_kind::is_common_template_kind);
+        if let Some(declaration) = row.template_declaration() {
             return row
                 .header
                 .clone()
-                .map(|header| TemplateRow::Template(header, common));
+                .map(|header| TemplateRow::Template(header, declaration));
         }
         let (Some(kind), Some(folder), Some(header)) =
             (row.kind.as_deref(), row.folder, row.header.as_ref())
@@ -3136,11 +3132,11 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     let classified =
         parallel::install(|| metadata_texts.par_iter().map(classify).collect::<Vec<_>>())
             .unwrap_or_else(|_| metadata_texts.iter().map(classify).collect());
-    let mut templates = Vec::<(MetadataHeader, bool)>::new();
+    let mut templates = Vec::new();
     let mut owners = Vec::new();
     for row in classified.into_iter().flatten() {
         match row {
-            TemplateRow::Template(header, common) => templates.push((header, common)),
+            TemplateRow::Template(header, declaration) => templates.push((header, declaration)),
             TemplateRow::Owner(row, owner_path) => owners.push((row, owner_path)),
         }
     }
@@ -3170,12 +3166,14 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     // The root inventory decides which common templates exist at all; an
     // unlisted row is a stale store record the platform never exports.
     let root_order = super::build_configuration_root_child_order_from_texts(metadata_texts);
-    for (template, common) in templates {
+    for (template, declaration) in templates {
         let owner_matches = owner_paths_by_ref
             .get(&template.uuid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let orphaned = common && !root_order.is_empty() && !root_order.contains_key(&template.uuid);
+        let orphaned = declaration.common
+            && !root_order.is_empty()
+            && !root_order.contains_key(&template.uuid);
         let relative_path = if let [owner_path] = owner_matches {
             owner_path
                 .join("Templates")
@@ -3187,7 +3185,8 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
                 .with_extension("xml")
         };
         let body_id = format!("{}.0", template.uuid);
-        let template_type = template_template_type_from_metadata(&template)
+        let template_type = declaration
+            .template_type
             .or_else(|| {
                 rows_by_file_name
                     .get(body_id.as_str())
@@ -3353,41 +3352,6 @@ pub(super) fn infer_template_type_from_body(bytes: &[u8]) -> Option<&'static str
         Some("GraphicalSchema")
     } else {
         Some("TextDocument")
-    }
-}
-
-pub(super) fn template_template_type_from_metadata(
-    header: &MetadataHeader,
-) -> Option<&'static str> {
-    template_type_from_code(header.template_type_code?)
-}
-
-pub(super) fn template_type_from_code(code: u32) -> Option<&'static str> {
-    match code {
-        0 => Some("SpreadsheetDocument"),
-        1 => Some("BinaryData"),
-        2 => Some("ActiveDocument"),
-        3 => Some("HTMLDocument"),
-        4 => Some("TextDocument"),
-        5 => Some("GeographicalSchema"),
-        6 => Some("DataCompositionSchema"),
-        7 => Some("DataCompositionAppearanceTemplate"),
-        // Confirmed on real ERP УХ 3.2.12.6 raw metadata via `cf extract` on
-        // two owned templates whose native XML declares
-        // `<TemplateType>GraphicalSchema</TemplateType>`:
-        // `DataProcessors/ВыполнениеМаршрутныхЛистов/Templates/МетодикаББВ`
-        // (uuid b882ff8c-b85a-4c2a-bcd9-4321c2dbb154) and
-        // `Reports/АнализСостоянияНалоговогоУчетаПоНДС/Templates/УчетНДС`
-        // (uuid 325ac0f9-1bc2-49d9-8a62-c9fe1a988830) both carry raw code 8
-        // (`{2,8,{3,{1,0,<uuid>},...}}`). Neither БСП demo/base nor УТ
-        // 11.5.27.75 ever writes this code among their owned templates, so it
-        // was previously unmapped and every such template fell back through
-        // body content-sniffing to `BinaryData` -- wrong, since a
-        // GraphicalSchema body is not always distinguishable as such by
-        // sniffing raw bytes.
-        8 => Some("GraphicalSchema"),
-        9 => Some("AddIn"),
-        _ => None,
     }
 }
 

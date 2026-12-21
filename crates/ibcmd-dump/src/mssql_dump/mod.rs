@@ -11721,25 +11721,66 @@ fn contains_wrapped_metadata_object_code(text: &str, code: u32, uuid: &str) -> b
     text.contains(&marker) && text.contains(&code_marker)
 }
 
-fn is_template_metadata_text(text: &str, uuid: &str) -> bool {
-    let Some(fields) = metadata_object_fields(text) else {
-        return false;
-    };
-    match parse_metadata_object_code(text) {
-        Some(2) => {
-            metadata_header_field_index(&fields, uuid) == Some(2)
-                && field_is_unsigned_integer(fields.get(1))
-                && !contains_wrapped_metadata_object_code(text, 9, uuid)
+/// Read the routing fields from the same revisions as the IR, without building
+/// a second descriptor tree. An unknown numeric type still identifies a
+/// template, so its existing body-based fallback remains available.
+struct TemplateDeclaration {
+    common: bool,
+    template_type: Option<&'static str>,
+}
+
+impl MetadataTextRow {
+    fn template_declaration(&self) -> Option<TemplateDeclaration> {
+        self.object_code?;
+        let fields = metadata_object_fields(&self.text)?;
+        let declaration = template_fields(&fields, &self.file_name)?;
+        if !declaration.common
+            && contains_wrapped_metadata_object_code(&self.text, 9, &self.file_name)
+        {
+            return None;
         }
-        Some(4 | 5) => is_common_template_metadata_fields(&fields, uuid),
-        _ => false,
+        Some(declaration)
     }
 }
 
-fn is_common_template_metadata_fields(fields: &[&str], uuid: &str) -> bool {
-    ibcmd_schema::metadata_child_storage_facts::common_template_record(fields)
-        && metadata_header_field_index(fields, uuid) == Some(1)
-        && field_is_unsigned_integer(fields.get(2))
+fn template_fields(fields: &[&str], uuid: &str) -> Option<TemplateDeclaration> {
+    use ibcmd_format_schema::SlotAccounting::{ConstDefault, Field, Header};
+    use ibcmd_format_schema::{basic_template, common_template};
+
+    let tag = fields.first()?.trim();
+    let common = tag != basic_template::BASE.revision.revision_tag;
+    let revision = if common {
+        common_template::record_revision(tag)?
+    } else {
+        &basic_template::BASE.revision
+    };
+    // The owned index also sees rows with a trailing zero inside the
+    // payload. The full IR decoder validates the enclosing record on export.
+    if fields.len() < revision.arity || (common && fields.len() != revision.arity) {
+        return None;
+    }
+    let header_index = metadata_header_field_index(fields, uuid)?;
+    let mut template_type = None;
+    for (index, (&slot, field)) in revision.slots.iter().zip(fields).enumerate() {
+        let value = field.trim();
+        match slot {
+            Header if index != header_index => return None,
+            Field(basic_template::F_TEMPLATE_TYPE) => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                template_type = basic_template::TEMPLATE_TYPE_VALUES
+                    .from_brace(value)
+                    .and_then(|entry| entry.xml);
+            }
+            ConstDefault(expected) if value != expected => return None,
+            _ => {}
+        }
+    }
+    Some(TemplateDeclaration {
+        common,
+        template_type,
+    })
 }
 
 /// Index consumers see partial records as well as complete descriptors. Use
@@ -12465,7 +12506,6 @@ fn parse_information_register_owner_header(value: &str) -> Option<MetadataHeader
         name: parse_information_register_quoted_string(fields.get(2)?)?,
         synonyms: parse_information_register_owner_localized_value(fields.get(3)?)?,
         comment: parse_information_register_quoted_string(fields.get(4)?)?,
-        template_type_code: None,
     })
 }
 
@@ -15414,28 +15454,6 @@ fn parse_metadata_type_pattern_element_with_builtin(
 /// an id names a type of the extended configuration.
 fn extension_export_keeps_unresolved_type_id() -> bool {
     extension::active().is_some()
-}
-
-fn template_type_code_from_metadata_text(text: &str, uuid: &str) -> Option<u32> {
-    // Most callers parse nested headers from large metadata records.  Only
-    // the two template layouts can carry this field, so reject every other
-    // family before splitting the complete outer record.  Doing the split
-    // first made every nested child rescan its owner's full text even though
-    // the answer was necessarily `None`.
-    let object_code = parse_metadata_object_code(text)?;
-    if !matches!(object_code, 2 | 4 | 5) {
-        return None;
-    }
-    let fields = metadata_object_fields(text)?;
-    match object_code {
-        2 if metadata_header_field_index(&fields, uuid) == Some(2) => {
-            fields.get(1)?.trim().parse().ok()
-        }
-        4 | 5 if is_common_template_metadata_fields(&fields, uuid) => {
-            fields.get(2)?.trim().parse().ok()
-        }
-        _ => None,
-    }
 }
 
 fn format_full_metadata_source_xml(
