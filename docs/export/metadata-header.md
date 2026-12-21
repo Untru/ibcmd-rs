@@ -431,6 +431,10 @@ two-member `{0,{...}}` is a wrapper; a V0 header has at least five members.
   `MD_HEADER_REVISIONS`, `MD_OBJECT`, `STYLE`).
 - Canonical codec: `crates/ibcmd-ir/src/md_header.rs`
   (`MdObjectHeader::decode`, `decode_with_revision`, `encode_to`).
+- `MdHeaderRevisionSpec::fixed_arity` in `ibcmd-format-schema` counts the
+  fields when all counted lists are empty. Nonempty lists carry additional
+  entries according to their counts. The attribute body schema locates
+  the header of a register field.
 - `crates/ibcmd-ir/tests/md_object_revisions.rs` covers these cases.
   - V0 raw form header and Configuration wrapper;
   - V0 inside a schema-driven tuple round-trip;

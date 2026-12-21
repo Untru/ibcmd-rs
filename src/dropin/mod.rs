@@ -971,10 +971,19 @@ fn run_import(mut request: ImportRequest) -> i32 {
     } else {
         IMPORT
     };
-    let report = request.common.report.clone();
+    // Protect the original input before any failure can write a report or
+    // ZIP extraction replaces request.path with a private directory.
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.common.extension.is_some(),
+    ) {
+        Ok(report) => report,
+        Err(error) => return operation.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
-        return operation.fail_with(&message, report.as_deref());
+        return report.fail(operation, &message);
     }
     if let Some(threads) = request.threads {
         crate::parallel::request_workers(threads);
@@ -987,14 +996,14 @@ fn run_import(mut request: ImportRequest) -> i32 {
             Ok(dir) => dir,
             Err(error) => {
                 operation.start();
-                return operation.fail_with(&format!("{error:#}"), report.as_deref());
+                return report.fail(operation, &format!("{error:#}"));
             }
         };
         if let Err(error) =
             xml_archive::extract_zip_to_directory(Path::new(&request.path), dir.path())
         {
             operation.start();
-            return operation.fail_with(&format!("{error:#}"), report.as_deref());
+            return report.fail(operation, &format!("{error:#}"));
         }
         request.path = dir.path().as_os_str().to_os_string();
         Some(dir)
@@ -1002,13 +1011,13 @@ fn run_import(mut request: ImportRequest) -> i32 {
         None
     };
     if request.common.extension.is_some() {
-        return extension::run_import(&request);
+        return extension::run_import(&request, &report);
     }
     let args = import_args(&request);
     operation.start();
     match crate::infobase::import_config(&args) {
-        Ok(value) => operation.succeed(report.as_deref(), &value),
-        Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
+        Ok(value) => report.succeed(operation, &value),
+        Err(error) => report.fail(operation, &format!("{error:#}")),
     }
 }
 

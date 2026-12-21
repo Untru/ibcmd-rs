@@ -165,3 +165,40 @@ individual configuration name or UUID.
 | `lib.rs` | `42bb9153b552fd88e372fa153f09672faea79d257e01a48efe0bab200c09bd6d` | 1 | 0 |
 | `lib.rs` | `944e345a91da9b06e750d16b781dbcb64c152ed1cbd804c0d9068c9b17be057e` | 1 | 0 |
 | `lib.rs` | `c90d01d5a0286bd8bbf407fb3bb59606af47ff33b145855e180fb43af65b367b` | 1 | 0 |
+
+## Configuration families, registers and EDS emission
+
+The reviewed limit falls from 7,178 to 7,161 occurrences against #1409.
+Seven UUID literals in `refs.rs` were copies of the configuration section
+IDs. The root layout now reads those IDs from the format schema. The register
+and enum readers also lose local matches. The four replacement fingerprints
+in `eds_export.rs` describe the unchanged directory mapping in `dir_from_full`.
+The four keys are ExternalDataSource, Cube, Table and DimensionTable. The
+mapping still rejects unknown kinds. No project-specific names were added.
+
+| File | SHA-256 fingerprint | Before | After |
+|---|---|---:|---:|
+| `patterns.rs` | `0a2a3879dedcdb4da0817a1774a14f2d26884463bb20589503435facd5eedfeb` | 1 | 0 |
+| `patterns.rs` | `157aedd1b50258a940a6489d05d9021ffc18859df3a9d46a6b9a1f83eb2f7b78` | 1 | 0 |
+| `eds_export.rs` | `3ca21c29112d57d1508c273f606345842010a3faab4859c2f27f5f4a066790ea` | 1 | 0 |
+| `eds_export.rs` | `8997b346e9b5ccf96463d39a3682e3a62b51d4a4520a7dd8be607803a4bed3b8` | 0 | 1 |
+| `eds_export.rs` | `8c01cd7185f8c63ae33248a261277524be478908710a0aaefc81d6cc595d675e` | 0 | 1 |
+| `eds_export.rs` | `93ea956337c0a0a64a20a387e6c5145f0b076438dee9659cfa92797d8e9953af` | 1 | 0 |
+| `eds_export.rs` | `94abdf825b1eac978ef1b358f337c6353fd8e797f38e42f6cf1cb0df0fa9479e` | 0 | 1 |
+| `eds_export.rs` | `9692aad1b201cfb27356f6b1e2482067736d2e3c3f1567e806019f765296e709` | 1 | 0 |
+| `eds_export.rs` | `a6201b688abef2f9e216831478134d22bdc596f97e2fda308a5194f286452ff7` | 0 | 1 |
+| `eds_export.rs` | `cb422257e1ca4f80602198bd4c22dfe404e8052a68ea523e961734deef8eafc8` | 1 | 0 |
+| `eds_export.rs` | `db118db2574db91a47404d45cb546f1603cbaa3e18cca9bdf21d2e9ec611df8a` | 1 | 0 |
+| `mod.rs` | `576ac94909ae8f323841019f28a70883ea980d09e3f63b6478d078a5db53b30a` | 3 | 2 |
+| `mod.rs` | `7e1410ae3096235b5c69b85689130b3c7d864c1dcd3620e4927d52283e28bd9c` | 1 | 0 |
+| `mod.rs` | `9984058f52355707f4124455128494cc61a234bbcc3574fe45ee127b5db91fb7` | 1 | 0 |
+| `mod.rs` | `bcebe1f0e7f8b0b3ee2e728bc6bc25e3c29990228b7f5a18bfae6718a3072e47` | 1 | 0 |
+| `mod.rs` | `c9b26599262073a0035964532efb01e4bc5be8d83f4fed7ee4aa1905e540397d` | 1 | 0 |
+| `refs.rs` | `0c793bdceb6bf484118f3c5f5d1f65fa9a96dd146e003b4fc12e2821e6eb27c1` | 1 | 0 |
+| `refs.rs` | `5aa6c0679b16a3c6c8318449a0c423bd2ad0af7aa0f691a4898d8d1830e4acba` | 1 | 0 |
+| `refs.rs` | `62ee104d17a02fddae422e096c437f29d86ca9afcfc0cec1592f1cba0c19a00b` | 2 | 0 |
+| `refs.rs` | `67714ecf825998dd4092930eb2799fcba41301817acb0f7c558a1e6639859812` | 1 | 0 |
+| `refs.rs` | `7f72e8ffad03cf2386e8ca23272828bcccaedfffc6d916ed018fa8eee7caba8d` | 1 | 0 |
+| `refs.rs` | `856c1063bebc83443320763dcd7a3a18dfbc9348685b783682e8853b95b3ced8` | 1 | 0 |
+| `refs.rs` | `9ec992007c635a2d1cd8410fba1d99666949538fecf351c9611dd41b0d9306ab` | 1 | 0 |
+| `refs.rs` | `d8ea13777180b17cfe246269969eafc43f4130a570f7f5ec9dad74a0bd3a0130` | 1 | 0 |

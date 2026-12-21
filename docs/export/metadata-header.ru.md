@@ -446,6 +446,10 @@ V3 и возвращает ревизию V3. Оба счётчика при т�
   `MD_HEADER_REVISIONS`, `MD_OBJECT`, `STYLE`).
 - Канонический кодек: `crates/ibcmd-ir/src/md_header.rs`
   (`MdObjectHeader::decode`, `decode_with_revision`, `encode_to`).
+- `MdHeaderRevisionSpec::fixed_arity` в `ibcmd-format-schema` задаёт число
+  полей при пустых списках. Заголовок с непустым списком проверяется
+  с учётом его счётчика. Положение заголовка реквизита регистра задаёт
+  схема тела реквизита.
 - Тесты `crates/ibcmd-ir/tests/md_object_revisions.rs` охватывают эти случаи.
   - V0 сырой заголовок формы и обёртка Configuration;
   - V0 внутри schema-driven round-trip кортежа;

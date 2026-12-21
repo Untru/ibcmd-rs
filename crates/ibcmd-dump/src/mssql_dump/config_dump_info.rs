@@ -130,7 +130,7 @@ use ibcmd_xml::config_dump_info::{
 pub(super) struct ConfigDumpInfoInventory<'a> {
     pub(super) file_names: &'a BTreeSet<String>,
     pub(super) metadata_texts: &'a [MetadataTextRow],
-    pub(super) eds_export: Option<&'a super::eds_export::EdsExport>,
+    pub(super) eds_export: Option<&'a super::eds_export::EdsExport<'a>>,
     pub(super) object_refs: &'a BTreeMap<String, String>,
     pub(super) form_refs: &'a BTreeMap<String, FormSourceReference>,
     pub(super) template_refs: &'a BTreeMap<String, TemplateSourceReference>,
@@ -1013,7 +1013,7 @@ fn build_config_dump_children(
     canonical_refs: &BTreeMap<String, String>,
     version_ids: &BTreeSet<&str>,
     configuration_module_groups: &BTreeSet<String>,
-    eds_export: Option<&super::eds_export::EdsExport>,
+    eds_export: Option<&super::eds_export::EdsExport<'_>>,
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
 ) -> Result<Option<BTreeMap<String, BTreeMap<String, String>>>> {
     let indexed_child_ids = object_refs

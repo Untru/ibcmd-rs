@@ -256,15 +256,7 @@ pub(super) fn metadata_text_row_audit_from_text(
     audit_metadata_text(file_name, text, None)
 }
 
-fn audit_metadata_text(
-    file_name: &str,
-    text: String,
-    input: Option<&model_export::DescriptorInput>,
-) -> MetadataTextRowAudit {
-    // Keep the legacy row builder deliberately permissive. Index consumers
-    // have historically received textual rows even when their structure was
-    // only partially understood; the audit path records that loss of
-    // confidence without changing those successful callers.
+pub(super) fn normalized_metadata_text(file_name: &str, text: String) -> String {
     // An 8.5 metadata text spells its colour and font tuples one revision
     // later; every reader below knows the 8.3.27 spelling.
     let text = match super::form::layout_8_5_1::rewrite_primitives_8_5_1_in_place(&text) {
@@ -277,7 +269,19 @@ fn audit_metadata_text(
     };
     // Header blocks in an older platform's spelling read in the current one
     // (decoded by the shared `MdObjectHeader` codec; older revisions stay stored).
-    let text = super::upgrade::upgrade_record_by_shape(&text, file_name).unwrap_or(text);
+    super::upgrade::upgrade_record_by_shape(&text, file_name).unwrap_or(text)
+}
+
+fn audit_metadata_text(
+    file_name: &str,
+    text: String,
+    input: Option<&model_export::DescriptorInput>,
+) -> MetadataTextRowAudit {
+    // Keep the legacy row builder deliberately permissive. Index consumers
+    // have historically received textual rows even when their structure was
+    // only partially understood; the audit path records that loss of
+    // confidence without changing those successful callers.
+    let text = normalized_metadata_text(file_name, text);
     let object_code = parse_metadata_object_code(&text);
     let fields = metadata_object_fields(&text);
     let fields_missing = fields.is_none();

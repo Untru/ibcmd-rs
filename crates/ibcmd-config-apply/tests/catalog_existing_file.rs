@@ -251,7 +251,7 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
         std::io::stdin().read_line(&mut String::new()).unwrap();
         return;
     }
-    verify_catalog_addition(None, Backup::Available);
+    verify_catalog_addition(None, Attempt::RejectFirst(assert_reader_blocks_apply));
 }
 
 fn assert_reader_blocks_apply(path: &Path, profile: BootstrapProfile) {
@@ -295,22 +295,78 @@ fn assert_reader_blocks_apply(path: &Path, profile: BootstrapProfile) {
 }
 
 #[test]
+fn existing_catalog_cancellation_after_planning_preserves_stage_and_retries() {
+    const CHILD: &str = "IBCMD_TEST_EXISTING_CATALOG_CANCEL";
+    const DONE: &str = "catalog cancellation checked";
+
+    // The cancellation flag is process-wide. Run the two profiles alone.
+    if std::env::var_os(CHILD).is_some() {
+        verify_catalog_addition(None, Attempt::RejectFirst(assert_cancelled_after_planning));
+        eprintln!("{DONE}");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "existing_catalog_cancellation_after_planning_preserves_stage_and_retries",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.lines().any(|line| line == DONE),
+        "catalog cancellation child failed: {}{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn assert_cancelled_after_planning(path: &Path, profile: BootstrapProfile) {
+    use ibcmd_config_apply::{portable::plan_change, snapshot::StoredTimestamp};
+    use std::sync::atomic::AtomicBool;
+
+    let mut session = open_for_write(path).unwrap();
+    let source = file::read(&mut session).unwrap();
+    let context = file_apply::read_change_context_with_build(
+        &mut session,
+        &source,
+        profile,
+        Some(exact_build(profile)),
+    )
+    .unwrap();
+    let plan = plan_change(
+        &source.configuration,
+        &context,
+        &StoredTimestamp::File(Timestamp::now_local().unwrap().0),
+    )
+    .unwrap();
+    assert!(plan.structural_plan().is_some());
+    let error = {
+        let _scope = ibcmd_cancel::scope(Arc::new(AtomicBool::new(true)));
+        file_apply::apply_plan(session, &source, &plan).unwrap_err()
+    };
+    assert!(ibcmd_cancel::is_cancelled(&error), "{profile:?}: {error:#}");
+}
+
+#[test]
 fn existing_catalog_adds_direct_reference_preserving_population_and_repeat() {
     for target in ["CovTemplate", "OtherCatalog"] {
-        verify_catalog_addition(Some(target), Backup::Available);
+        verify_catalog_addition(Some(target), Attempt::Direct);
     }
 }
 
 #[cfg(windows)]
 #[test]
 fn existing_catalog_preserves_both_backups_when_backup_rename_fails() {
-    verify_catalog_addition(None, Backup::Locked);
+    verify_catalog_addition(None, Attempt::LockedBackup);
 }
 
-enum Backup {
-    Available,
+enum Attempt {
+    Direct,
+    RejectFirst(fn(&Path, BootstrapProfile)),
     #[cfg(windows)]
-    Locked,
+    LockedBackup,
 }
 
 #[cfg(windows)]
@@ -337,7 +393,7 @@ fn apply_with_locked_backup(path: &Path, profile: BootstrapProfile, backup: &Pat
     recovery.clone()
 }
 
-fn verify_catalog_addition(reference: Option<&str>, backup_state: Backup) {
+fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let other = reference == Some("OtherCatalog");
         let scratch = fixture();
@@ -409,8 +465,10 @@ fn verify_catalog_addition(reference: Option<&str>, backup_state: Backup) {
         let backup = ibcmd_filedb::backup_file(&scratch.0);
         let before = fs::read(&image).unwrap();
         let prior_backup = fs::read(&backup).unwrap();
-        if reference.is_none() && matches!(backup_state, Backup::Available) {
-            assert_reader_blocks_apply(&scratch.0, profile);
+        if let Attempt::RejectFirst(reject) = attempt {
+            reject(&scratch.0, profile);
+            assert!(!backup.with_extension("tmp").try_exists().unwrap());
+            assert!(!backup.with_extension("bak.new").try_exists().unwrap());
             assert_eq!(fs::read(&image).unwrap(), before);
             assert_eq!(fs::read(&backup).unwrap(), prior_backup);
             let mut reopened = FileDb::open(&scratch.0).unwrap();
@@ -419,8 +477,8 @@ fn verify_catalog_addition(reference: Option<&str>, backup_state: Backup) {
             assert_eq!(reopened.rows(&table).unwrap(), old);
             reopened.verify_table_indexes(&table).unwrap();
         }
-        let recovery = match backup_state {
-            Backup::Available => {
+        let recovery = match attempt {
+            Attempt::Direct | Attempt::RejectFirst(_) => {
                 let result = apply_exact(&scratch.0, profile);
                 if result.is_err() {
                     assert_eq!(fs::read(&image).unwrap(), before);
@@ -432,7 +490,7 @@ fn verify_catalog_addition(reference: Option<&str>, backup_state: Backup) {
                 backup.clone()
             }
             #[cfg(windows)]
-            Backup::Locked => {
+            Attempt::LockedBackup => {
                 assert_ne!(prior_backup, before);
                 let recovery = apply_with_locked_backup(&scratch.0, profile, &backup);
                 assert_eq!(fs::read(&backup).unwrap(), prior_backup);

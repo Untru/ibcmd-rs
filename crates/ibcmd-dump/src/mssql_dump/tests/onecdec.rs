@@ -157,21 +157,123 @@ fn unidentified_items_are_numbered_but_the_navigator_is_not() {
     );
 }
 
-#[test]
-fn enum_values_under_the_older_header_spelling_are_read() {
-    // A real configuration keeps enum values whose header tuple opens with
-    // `0` (`{0,0,<uuid>}`), the older spelling the object header reader
-    // already accepts; the values were dropped and the enum written empty.
-    let text = "\u{feff}{1,\r\n{20,dee62b97-84de-42d8-a934-d6f60c35d806,\r\n{0,\r\n{1,\r\n{0,0,aaaaaaaa-0000-4000-8000-000000000001},\"Перечисление\",\r\n{1,\"ru\",\"Перечисление\"},\"\",0,0}\r\n},0},4,\r\n{bee0a08c-07eb-40c0-8544-5c364c171465,2,\r\n{\r\n{0,\r\n{1,\r\n{0,0,aaaaaaaa-0000-4000-8000-000000000002},\"Первое\",\r\n{1,\"ru\",\"Первое\"},\"\",0,0}\r\n},0},\r\n{\r\n{0,\r\n{1,\r\n{0,0,aaaaaaaa-0000-4000-8000-000000000003},\"Второе\",\r\n{1,\"ru\",\"Второе значение\"},\"\",0,0}\r\n},0}\r\n}\r\n}";
-    let values = parse_enum_values_from_text(text);
-    assert_eq!(
-        values
-            .iter()
-            .map(|value| value.name.as_str())
-            .collect::<Vec<_>>(),
-        ["Первое", "Второе"]
-    );
-    assert_eq!(values[1].uuid, "aaaaaaaa-0000-4000-8000-000000000003");
+mod enum_values {
+    use super::*;
+    use ibcmd_format_schema::enum_object::{
+        COMMANDS_COLLECTION_CLASS, ENUM_VALUES_COLLECTION_CLASS,
+    };
+
+    const OWNER: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const FIRST: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    const SECOND: &str = "aaaaaaaa-0000-4000-8000-000000000003";
+    const COMMAND: &str = "aaaaaaaa-0000-4000-8000-000000000004";
+
+    fn descriptor(commands_last: bool) -> String {
+        let nil = ibcmd_restructure::brace::NIL_UUID;
+        // Revision 20 owner, V1 headers with the {0,0,uuid} identity spelling.
+        let owner = format!(
+            "{{20,aaaaaaaa-0000-4000-8000-000000000011,aaaaaaaa-0000-4000-8000-000000000012,\
+             aaaaaaaa-0000-4000-8000-000000000013,aaaaaaaa-0000-4000-8000-000000000014,\
+             {{0,{{1,{{0,0,{OWNER}}},\"Статусы\",{{0}},\"\",0,0}}}},0,\
+             aaaaaaaa-0000-4000-8000-000000000015,aaaaaaaa-0000-4000-8000-000000000016,\
+             {nil},{nil},2,1,{nil},{nil},{{0}},{{0}},{{0}},{{0}},{{0,{{0}}}},0}}"
+        );
+        let values = format!(
+            "{{{ENUM_VALUES_COLLECTION_CLASS},2,\
+             {{{{0,{{1,{{0,0,{FIRST}}},\"Первое\",{{0}},\"\",0,0}}}},0}},\
+             {{{{0,{{1,{{0,0,{SECOND}}},\"Второе\",{{1,\"ru\",\"Второе значение\"}},\"\",0,0}}}},0}}}}"
+        );
+        let commands = format!(
+            "{{{COMMANDS_COLLECTION_CLASS},1,{{{{0,{{0,0,0,\
+             {{1,{{2,{COMMAND},078a6af8-d22c-4248-9c33-7e90075a3d2c}},\
+             {{9,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},3,{{0}},1,{{0,0,0}},0,{{0,{nil}}},{{\"Pattern\"}},\
+             {{3,{{1,0,{COMMAND}}},\"Открыть\",{{0}},\"\",0,0,{nil},0}},0,0,0}}}}}}}},0}}}}"
+        );
+        let groups = if commands_last {
+            [values, commands]
+        } else {
+            [commands, values]
+        };
+        format!(
+            "{{1,{owner},4,{{33f2e54b-37ce-4a7a-a569-b648d7aa4634,0}},\
+             {{3daea016-69b7-4ed4-9453-127911372fe6,0}},{}}}",
+            groups.join(",\r\n")
+        )
+    }
+
+    fn row(text: String) -> MetadataTextRow {
+        let MetadataTextRowAudit::Extracted(row) = metadata_text_row_audit_from_text(OWNER, text)
+        else {
+            panic!("expected an enum descriptor");
+        };
+        assert_eq!(row.kind.as_deref(), Some("Enum"));
+        row
+    }
+
+    fn standalone(row: &MetadataTextRow) -> BTreeMap<String, String> {
+        build_standalone_object_reference_index_from_texts(
+            std::slice::from_ref(row),
+            &BTreeSet::from([SECOND.to_owned(), COMMAND.to_owned()]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn full_index_uses_the_value_collection_in_either_order() {
+        for last in [false, true] {
+            let index = build_metadata_object_reference_index_from_texts(&[row(descriptor(last))]);
+            assert_eq!(index[FIRST], "Enum.Статусы.EnumValue.Первое");
+            assert_eq!(index[SECOND], "Enum.Статусы.EnumValue.Второе");
+            assert_eq!(index[COMMAND], "Enum.Статусы.Command.Открыть");
+        }
+    }
+
+    #[test]
+    fn standalone_index_only_returns_requested_children_in_either_order() {
+        for last in [false, true] {
+            let index = standalone(&row(descriptor(last)));
+            assert!(!index.contains_key(FIRST));
+            assert_eq!(index[SECOND], "Enum.Статусы.EnumValue.Второе");
+            assert_eq!(index[COMMAND], "Enum.Статусы.Command.Открыть");
+        }
+    }
+
+    #[test]
+    fn both_indexes_use_canonical_child_uuids() {
+        let text = descriptor(false)
+            .replace(SECOND, &SECOND.to_ascii_uppercase())
+            .replace(COMMAND, &COMMAND.to_ascii_uppercase());
+        let row = row(text);
+        let full = build_metadata_object_reference_index_from_texts(std::slice::from_ref(&row));
+        for index in [full, standalone(&row)] {
+            assert_eq!(index[SECOND], "Enum.Статусы.EnumValue.Второе");
+            assert_eq!(index[COMMAND], "Enum.Статусы.Command.Открыть");
+        }
+    }
+
+    #[test]
+    fn neither_index_publishes_misclassified_or_partial_values() {
+        let text = descriptor(false);
+        for invalid in [
+            text.replace(
+                ENUM_VALUES_COLLECTION_CLASS,
+                ibcmd_format_schema::enum_object::FORMS_COLLECTION_CLASS,
+            ),
+            text.replace(
+                &format!("{ENUM_VALUES_COLLECTION_CLASS},2"),
+                &format!("{ENUM_VALUES_COLLECTION_CLASS},1"),
+            ),
+            text.replace(SECOND, "invalid-uuid"),
+        ] {
+            let row = row(invalid);
+            let index =
+                build_metadata_object_reference_index_from_texts(std::slice::from_ref(&row));
+            assert!(!index.contains_key(FIRST) && !index.contains_key(SECOND));
+            assert!(!standalone(&row).contains_key(SECOND));
+        }
+    }
 }
 
 #[test]

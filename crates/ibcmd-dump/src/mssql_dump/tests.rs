@@ -18698,6 +18698,70 @@ fn information_register_collection_counts_fail_closed_on_overflow() {
 }
 
 #[test]
+fn information_register_type_index_checks_the_stored_header_and_pattern() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let type_id = "33333333-3333-4333-8333-333333333333";
+    let types = BTreeMap::from([(type_id.to_owned(), "cfg:DefinedType.Kind".to_owned())]);
+    let header = information_register_child_header_for_test(uuid);
+    let read = |body: &str| {
+        let record = format!("{{9,{body},1,0,0,1,1,1}}");
+        let marker = record.find(&format!("{{1,0,{uuid}}}")).unwrap();
+        parse_information_register_child_value_types(&record, marker, &header, "Dimension", &types)
+    };
+    let v3 = information_register_common_child_for_test(uuid).replace(
+        r#"{"B"}"#,
+        &format!(r##"{{"#",{type_id}}},{{"S",12,2}},{{"D","T"}}"##),
+    );
+    let v2 = v3
+        .replacen("{3,{1,0,", "{2,{1,0,", 1)
+        .replacen("000000000000,0}", "000000000000}", 1);
+    let expected = Some(vec![
+        ConstantValueType::String {
+            length: Some(12),
+            allowed_length_flag: 2,
+        },
+        ConstantValueType::DateTime {
+            date_fractions: "Time",
+        },
+        ConstantValueType::ReferenceTypeSet {
+            reference: "cfg:DefinedType.Kind".to_owned(),
+        },
+    ]);
+    assert_eq!(read(&v3), expected);
+    assert_eq!(read(&v2), expected);
+    for invalid in [
+        v3.replacen("{2,{3,", "{1,{3,", 1),
+        v3.replacen("{2,{3,", "{2,{2,", 1),
+        v2.replacen("{2,{2,", "{2,{3,", 1),
+        v3.replacen(r#""T"}}}"#, r#""T"}},0}"#, 1),
+        v3.replace("comment", "other"),
+        v3.replace("Pattern", "Unknown"),
+    ] {
+        assert!(read(&invalid).is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn information_register_type_index_rejects_unverified_members() {
+    let types = BTreeMap::new();
+    let parse = |pattern: &str| parse_information_register_type_pattern(pattern, &types);
+    assert_eq!(parse(r#"{"Pattern"}"#), Some(vec![]));
+    for invalid in [
+        r#"{"B",1}"#,
+        r#"{"S",8,3}"#,
+        r#"{"N",8,0,2}"#,
+        r#"{"R",4,2}"#,
+        r#"{"D","?"}"#,
+        r#"{"D","D",0}"#,
+        r#"{"L"}"#,
+        r##"{"#",474c3bf6-08b5-4ddc-a2ad-989cedf11583,0}"##,
+    ] {
+        let pattern = format!(r#"{{"Pattern",{{"B"}},{invalid}}}"#);
+        assert!(parse(&pattern).is_none(), "{pattern}");
+    }
+}
+
+#[test]
 fn information_register_type_index_retains_its_attribute_boundary() {
     let uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(uuid);
@@ -18718,7 +18782,7 @@ fn information_register_type_index_retains_its_attribute_boundary() {
 
 fn dimension_for_test(record: &str, uuid: &str) -> Option<ibcmd_ir::IrObject> {
     decode_information_register_dimension(
-        record,
+        (record, &split_1c_braced_fields(record, 0)?),
         &information_register_child_header_for_test(uuid),
         "Rates",
         &BTreeMap::new(),
@@ -19112,6 +19176,45 @@ fn flat_configuration_fixture() -> (String, String, BTreeMap<String, String>) {
         (language.to_string(), "Language.English".to_string()),
     ]);
     (uuid.to_string(), text, object_refs)
+}
+
+#[test]
+fn root_audit_corrects_only_known_families_from_valid_sections() {
+    use ibcmd_format_schema::configuration_root::DOCUMENT_CLASS_ID;
+    let (uuid, text, refs) = flat_configuration_fixture();
+    let text = text.replace(
+        "30000000-0000-4000-8000-000000000001",
+        &DOCUMENT_CLASS_ID.to_ascii_uppercase(),
+    );
+    let row = |file_name, text| MetadataTextRow {
+        file_name,
+        text,
+        object_code: None,
+        header: None,
+        kind: None,
+        folder: None,
+    };
+    let mut audit = MetadataTextRowsAudit::default();
+    audit.rows.push(row(uuid, text.replacen("},7,", "},6,", 1)));
+    for id in refs.keys() {
+        audit.rows.push(row(id.clone(), String::new()));
+        audit
+            .misses
+            .insert(id.clone(), MetadataExtractionMissReason::Family);
+    }
+    // An incomplete section list cannot repair a missing family classification.
+    assert_ne!(audit.rows[0].text, text);
+    correct_metadata_kinds_from_root(&mut audit);
+    assert_eq!(audit.misses.len(), refs.len());
+
+    audit.rows[0].text = text;
+    correct_metadata_kinds_from_root(&mut audit);
+    for row in &audit.rows[1..] {
+        let known = refs[&row.file_name].starts_with("Document.");
+        assert_eq!(row.kind.as_deref(), known.then_some("Document"));
+        assert_eq!(row.folder, known.then_some("Documents"));
+        assert_eq!(audit.misses.contains_key(&row.file_name), !known);
+    }
 }
 
 #[test]

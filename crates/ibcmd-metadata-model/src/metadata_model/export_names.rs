@@ -192,80 +192,42 @@ pub use ibcmd_format_schema::configuration_root::root_class_kind;
 /// The root row (the configuration's own row) -> the kind of every
 /// top-level object it lists, by uuid.
 pub fn root_kinds(root: &Brace) -> HashMap<String, &'static str> {
-    let classes = ROOT_CLASSES.iter().copied().collect::<HashMap<_, _>>();
     let mut out = HashMap::new();
-    collect_root_kinds(root, &classes, &mut out);
+    visit_root_members(root, &mut |kind, uuid| {
+        out.insert(uuid.to_ascii_lowercase(), kind);
+    });
     out
 }
 
-/// The top-level objects the configuration's own row lists, as (kind, uuid),
-/// in the row's order (the configurator's order of each kind's objects).
-/// The same lists [`root_kinds`] reads.
+/// The top-level objects in stored order, with the first occurrence of each UUID.
 pub fn root_members(root: &Brace) -> Vec<(&'static str, String)> {
-    let classes = ROOT_CLASSES.iter().copied().collect::<HashMap<_, _>>();
-    let mut kinds = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    collect_root_members(root, &classes, &mut kinds, &mut out);
+    visit_root_members(root, &mut |kind, uuid| {
+        let uuid = uuid.to_ascii_lowercase();
+        if seen.insert(uuid.clone()) {
+            out.push((kind, uuid));
+        }
+    });
     out
 }
 
-fn collect_root_members(
-    node: &Brace,
-    classes: &HashMap<&str, &'static str>,
-    seen: &mut HashMap<String, &'static str>,
-    out: &mut Vec<(&'static str, String)>,
-) {
+fn visit_root_members(node: &Brace, visit: &mut impl FnMut(&'static str, &str)) {
     let Some(members) = node.as_list() else {
         return;
     };
-    if let (Some(class), Some(count)) = (
-        members.first().and_then(Brace::as_atom),
-        members.get(1).and_then(Brace::as_atom),
-    ) && let Some(kind) = classes.get(class)
-        && let Ok(count) = count.parse::<usize>()
-        && members.len() == count + 2
-        && members[2..].iter().all(|member| member.as_atom().is_some())
+    if let [Brace::Atom(class), Brace::Atom(count), children @ ..] = members
+        && count.parse::<usize>().ok() == Some(children.len())
+        && let Some(kind) = root_class_kind(class)
+        && children.iter().all(|member| member.as_atom().is_some())
     {
-        for member in &members[2..] {
-            if let Some(uuid) = member.as_atom() {
-                let uuid = uuid.to_ascii_lowercase();
-                if seen.insert(uuid.clone(), kind).is_none() {
-                    out.push((*kind, uuid));
-                }
-            }
+        for uuid in children.iter().filter_map(Brace::as_atom) {
+            visit(kind, uuid);
         }
         return;
     }
     for member in members {
-        collect_root_members(member, classes, seen, out);
-    }
-}
-
-fn collect_root_kinds(
-    node: &Brace,
-    classes: &HashMap<&str, &'static str>,
-    out: &mut HashMap<String, &'static str>,
-) {
-    let Some(members) = node.as_list() else {
-        return;
-    };
-    if let (Some(class), Some(count)) = (
-        members.first().and_then(Brace::as_atom),
-        members.get(1).and_then(Brace::as_atom),
-    ) && let Some(kind) = classes.get(class)
-        && let Ok(count) = count.parse::<usize>()
-        && members.len() == count + 2
-        && members[2..].iter().all(|member| member.as_atom().is_some())
-    {
-        for member in &members[2..] {
-            if let Some(uuid) = member.as_atom() {
-                out.insert(uuid.to_ascii_lowercase(), *kind);
-            }
-        }
-        return;
-    }
-    for member in members {
-        collect_root_kinds(member, classes, out);
+        visit_root_members(member, visit);
     }
 }
 
@@ -849,6 +811,23 @@ mod tests {
             ],
             "root_members keeps the row's order"
         );
+    }
+
+    #[test]
+    fn root_indexes_share_class_identity_and_preserve_order() {
+        use ibcmd_format_schema::configuration_root::CATALOG_CLASS_ID;
+
+        let id = "aaaaaaaa-0000-0000-0000-000000000001";
+        let family = CATALOG_CLASS_ID.to_ascii_uppercase();
+        let text = format!("{{2,{{{family},2,{id},{id}}}}}");
+        let row = parse_row(text.as_bytes()).unwrap();
+        assert_eq!(root_kinds(&row).get(id), Some(&"Catalog"));
+        assert_eq!(root_members(&row), vec![("Catalog", id.to_owned())]);
+
+        let truncated = format!("{{{family},2,{id}}}");
+        let row = parse_row(truncated.as_bytes()).unwrap();
+        assert!(root_kinds(&row).is_empty());
+        assert!(root_members(&row).is_empty());
     }
 
     #[test]

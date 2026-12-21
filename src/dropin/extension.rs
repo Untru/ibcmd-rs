@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use super::parse::{
     ApplyRequest, Common, DynamicMode, ExclusivityMode, ImportRequest, SessionTerminate,
 };
-use super::{APPLY, IMPORT};
+use super::{APPLY, IMPORT, OutputReport};
 use crate::cli::{
     MssqlActivateStagedExtensionArgs, MssqlLoadExtensionArgs, MssqlMainActivationModeArg,
 };
@@ -170,11 +170,11 @@ fn apply_args(request: &ApplyRequest) -> Result<MssqlActivateStagedExtensionArgs
     })
 }
 
-pub(super) fn run_import(request: &ImportRequest) -> i32 {
+pub(super) fn run_import(request: &ImportRequest, report: &OutputReport) -> i32 {
     IMPORT.start();
     match load_args(request).and_then(|args| crate::mssql_extension_load::load_extensions(&args)) {
-        Ok(value) => IMPORT.succeed(request.common.report.as_deref(), &value),
-        Err(error) => IMPORT.fail_with(&format!("{error:#}"), request.common.report.as_deref()),
+        Ok(value) => report.succeed(IMPORT, &value),
+        Err(error) => report.fail(IMPORT, &format!("{error:#}")),
     }
 }
 

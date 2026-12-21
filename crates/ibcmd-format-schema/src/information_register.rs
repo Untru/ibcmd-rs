@@ -593,7 +593,7 @@ pub const INFORMATION_REGISTER_DIMENSION: ClassSchema = ClassSchema {
 
 const IR_PLAIN_MODERN_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
-    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::AttributeBody,
     SlotAccounting::Field(F_INDEXING),
     SlotAccounting::Field(F_FEATURE_FULL_TEXT_SEARCH),
     SlotAccounting::Field(F_DATA_HISTORY),
@@ -603,7 +603,7 @@ const IR_PLAIN_MODERN_SLOTS: &[SlotAccounting] = &[
 
 const IR_PLAIN_LEGACY_5_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
-    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::AttributeBody,
     SlotAccounting::Field(F_INDEXING),
     SlotAccounting::Field(F_FEATURE_FULL_TEXT_SEARCH),
     SlotAccounting::Field(F_DATA_HISTORY),
@@ -611,7 +611,7 @@ const IR_PLAIN_LEGACY_5_SLOTS: &[SlotAccounting] = &[
 
 const IR_PLAIN_LEGACY_4_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
-    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::AttributeBody,
     SlotAccounting::Field(F_INDEXING),
     SlotAccounting::Field(F_FEATURE_FULL_TEXT_SEARCH),
 ];
@@ -668,7 +668,7 @@ pub const ATTRIBUTE_REVISIONS: &[RevisionSpec] = &[
 
 const IR_DIM_REV_10_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
-    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::AttributeBody,
     SlotAccounting::Field(F_MASTER),
     SlotAccounting::Field(F_DENY_INCOMPLETE_VALUES),
     SlotAccounting::Field(F_INDEXING),

@@ -1,13 +1,15 @@
 //! Targeted exporter for ExternalDataSource descriptors and their child files.
 //!
-//! The legacy descriptor path has no owner chain for EDS children, and the
-//! model exporter is not part of `cf export`. This index carries only the EDS
-//! names and generated types the child writers need; every other kind keeps
-//! its existing path.
+//! The EDS writers use the owner chain, names and generated types collected
+//! here. Keep only selected descriptors alive after the model plan consumes
+//! the audited inputs.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use anyhow::Context;
+use ibcmd_ir::md_header::IndexedHeaders;
 use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
 use ibcmd_metadata_model::metadata_model::export::{
     ExportContext, NameIndex, ObjectNames, write_document,
@@ -16,66 +18,136 @@ use ibcmd_metadata_model::metadata_model::external_data_source;
 use ibcmd_metadata_model::metadata_model::external_data_source_children;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 
-use super::model_export::DescriptorInputs;
-use super::{ExtractedMetadataSourceXml, MetadataTextRow, metadata};
+use super::model_export::{DescriptorInput, DescriptorInputs};
+use super::{
+    ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic, MetadataSourceFailureClass,
+    MetadataTextRow, inflate_raw_deflate, metadata,
+};
 
-pub(crate) struct EdsExport {
-    names: NameIndex,
+pub(crate) struct EdsExport<'a> {
+    context: ExportContext,
     eds_names: NameIndex,
-    kinds: HashMap<String, &'static str>,
-    version: String,
+    descriptors: HashMap<&'a str, EdsDescriptor<'a>>,
+    #[cfg(test)]
+    rows_reusing_headers: std::sync::atomic::AtomicUsize,
+}
+
+struct EdsDescriptor<'a> {
+    kind: &'static str,
+    text: &'a str,
+    prepared: Option<PreparedEds>,
+}
+
+struct PreparedEds {
+    stored: Option<Arc<[u8]>>,
+    tree: Arc<Brace>,
+    headers: IndexedHeaders,
+}
+
+impl<'a> EdsDescriptor<'a> {
+    fn index(
+        row: &'a MetadataTextRow,
+        input: Option<&DescriptorInput>,
+        tree: &Arc<Brace>,
+        names: impl FnOnce() -> Option<(&'static str, ObjectNames)>,
+    ) -> Option<(Self, ObjectNames)> {
+        let ((kind, object), prepared) = if let Some(input) = input.filter(|input| input.selected) {
+            let (names, headers) = IndexedHeaders::capture(names);
+            let names = names?;
+            let prepared = PreparedEds {
+                stored: input.stored_for_tree(tree),
+                tree: tree.clone(),
+                headers,
+            };
+            (names, Some(prepared))
+        } else {
+            (names()?, None)
+        };
+        Some((
+            Self {
+                kind,
+                text: &row.text,
+                prepared,
+            },
+            object,
+        ))
+    }
+
+    /// SQL fetches the output batch after indexing. Recompression is harmless,
+    /// but a different descriptor invalidates the indexed owner graph.
+    fn matches(&self, file_name: &str, stored: &[u8]) -> anyhow::Result<bool> {
+        if let Some(original) = self.prepared.as_ref().and_then(|row| row.stored.as_deref()) {
+            return Ok(original == stored
+                || inflate_raw_deflate(original)? == inflate_raw_deflate(stored)?);
+        }
+        // Incremental exports and rewritten descriptors do not carry original
+        // bytes. Compare the same representation that the audit indexed.
+        let raw = inflate_raw_deflate(stored)?;
+        let text = std::str::from_utf8(&raw)?.trim_start_matches('\u{feff}');
+        let indexed = self.text.trim_start_matches('\u{feff}');
+        Ok(text == indexed
+            || metadata::normalized_metadata_text(file_name, text.to_owned()) == indexed)
+    }
 }
 
 /// A different known record code cannot be an EDS root. For a shared or
 /// unknown code keep the complete model check, including the row identity.
-fn root_names(row: &MetadataTextRow, inputs: Option<&DescriptorInputs>) -> Option<ObjectNames> {
+fn root_tree(row: &MetadataTextRow, input: Option<&DescriptorInput>) -> Option<Arc<Brace>> {
     if let Some(code) = row.object_code
         && let Ok(eds) = ibcmd_schema::external_data_source::RECORD_CODE.parse::<u32>()
         && code != eds
     {
         return None;
     }
-    // Only audited EDS roots need a retained tree. A shared code alone
-    // must not populate the descriptor cache for every scheduled job.
-    if row.kind.as_deref() == Some(ibcmd_schema::external_data_source::KIND)
-        && let Some(input) = inputs.and_then(|inputs| inputs.get(&row.file_name))
-        && let Some(tree) = input.normalized_tree(&row.text)
-    {
-        return external_data_source::source_names_from_row(tree.ok()?.as_ref(), &row.file_name);
-    }
-    external_data_source::source_names(&row.text, &row.file_name)
+    metadata::descriptor_tree(&row.text, input).ok()
 }
 
-pub(super) fn build(
-    rows: &[MetadataTextRow],
+pub(super) fn build<'a>(
+    rows: &'a [MetadataTextRow],
     version: &str,
     inputs: &DescriptorInputs,
-) -> Option<EdsExport> {
+) -> Option<EdsExport<'a>> {
     let by_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<HashMap<_, _>>();
     let mut names = NameIndex::default();
-    let mut kinds = HashMap::new();
+    let mut descriptors = HashMap::new();
     let mut roots = Vec::new();
     for row in rows {
-        let Some(root) = root_names(row, Some(inputs)) else {
+        // Only audited EDS roots need a retained tree. A shared code alone
+        // must not populate the descriptor cache for every scheduled job.
+        let input = if row.kind.as_deref() == Some(ibcmd_schema::external_data_source::KIND) {
+            inputs.get(&row.file_name)
+        } else {
+            None
+        };
+        let Some(tree) = root_tree(row, input) else {
+            continue;
+        };
+        let Some((descriptor, root)) = EdsDescriptor::index(row, input, &tree, || {
+            let root = external_data_source::source_names_from_row(&tree, &row.file_name)?;
+            Some((ibcmd_schema::external_data_source::KIND, root))
+        }) else {
             continue;
         };
         names.add(&root);
-        kinds.insert(row.file_name.clone(), "ExternalDataSource");
-        roots.push((row.file_name.clone(), root.full_name));
+        descriptors.insert(row.file_name.as_str(), descriptor);
+        roots.push((tree, root.full_name));
     }
     if roots.is_empty() {
         return None;
     }
     let mut source_members = Vec::new();
     let mut add_child = |uuid: &str, owner: &str| {
-        let row = by_name.get(uuid)?;
-        let tree = metadata::descriptor_tree(&row.text, inputs.get(uuid)).ok()?;
-        let (kind, object) = child_names(&tree, uuid, owner)?;
+        let row = *by_name.get(uuid)?;
+        let input = inputs.get(uuid);
+        let tree = metadata::descriptor_tree(&row.text, input).ok()?;
+        let (descriptor, object) =
+            EdsDescriptor::index(row, input, &tree, || child_names(&tree, uuid, owner))?;
+        let kind = descriptor.kind;
         names.add(&object);
-        kinds.insert(uuid.to_string(), kind);
+        descriptors.insert(row.file_name.as_str(), descriptor);
         if let Ok(members) =
             external_data_source_children::owned_source_members_from_row(kind, &tree)
             && !members.is_empty()
@@ -84,15 +156,13 @@ pub(super) fn build(
         }
         Some((object.full_name, tree))
     };
-    for (file_name, root_full) in &roots {
-        let row = by_name.get(file_name.as_str())?;
-        let tree = metadata::descriptor_tree(&row.text, inputs.get(file_name)).ok()?;
+    for (tree, root_full) in roots {
         let (cubes, tables) = external_data_source_children::root_children_from_row(&tree).ok()?;
         for uuid in tables {
-            add_child(&uuid, root_full)?;
+            add_child(&uuid, &root_full)?;
         }
         for uuid in cubes {
-            let (cube_full, cube) = add_child(&uuid, root_full)?;
+            let (cube_full, cube) = add_child(&uuid, &root_full)?;
             let dimensions =
                 external_data_source_children::dimension_table_refs_from_row(&cube).ok()?;
             for dimension in dimensions {
@@ -126,10 +196,15 @@ pub(super) fn build(
         names.add_named_child(format!("{kind}.{}", header.name), header.uuid.clone());
     }
     Some(EdsExport {
-        names,
+        context: ExportContext {
+            names,
+            version: version.to_string(),
+            compat: Compat(8, 3, 27),
+        },
         eds_names,
-        kinds,
-        version: version.to_string(),
+        descriptors,
+        #[cfg(test)]
+        rows_reusing_headers: Default::default(),
     })
 }
 
@@ -139,47 +214,89 @@ fn child_names(tree: &Brace, uuid: &str, owner: &str) -> Option<(&'static str, O
     Some((kind, object))
 }
 
-impl EdsExport {
+type ExtractedEds = Result<ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic>;
+
+/// The dump can collect individual codec diagnostics, but a changed SQL row
+/// invalidates the entire owner index, including the names in ConfigDumpInfo.
+pub(super) fn extract_eds_row(
+    export: Option<&EdsExport<'_>>,
+    file_name: &str,
+    bytes: &[u8],
+) -> anyhow::Result<Option<ExtractedEds>> {
+    let Some(export) = export else {
+        return Ok(None);
+    };
+    let Some(descriptor) = export.descriptors.get(file_name) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        descriptor
+            .matches(file_name, bytes)
+            .with_context(|| format!("cannot verify indexed EDS descriptor {file_name}"))?,
+        "EDS descriptor changed after indexing: {file_name}"
+    );
+    Ok(Some(export.render(file_name, descriptor).map_err(|_| {
+        MetadataSourceExtractionDiagnostic::legacy_option_none(
+            MetadataSourceFailureClass::Unknown,
+            ibcmd_schema::external_data_source::KIND,
+            "eds_export_failed",
+        )
+    })))
+}
+
+impl EdsExport<'_> {
     pub(super) fn reference_name(&self, uuid: &str) -> Option<&str> {
         self.eds_names.name(uuid)
     }
 
-    pub(crate) fn export_row(
+    /// Unlike ConfigDumpInfo the object index handles forms, commands and
+    /// templates separately, so it needs only the four descriptor families.
+    pub(super) fn descriptor_name(&self, uuid: &str) -> Option<&str> {
+        self.descriptors.get(uuid)?;
+        self.reference_name(uuid)
+    }
+
+    /// The model still needs these rows for names and path collision checks.
+    /// It need not prepare a second XML document for the ordinary writer.
+    pub(super) fn take_rendering_from(&self, inputs: &mut DescriptorInputs) {
+        for &id in self.descriptors.keys() {
+            if let Some(input) = inputs.get_mut(id) {
+                input.selected = false;
+            }
+        }
+    }
+
+    fn render(
         &self,
         file_name: &str,
-        row: &MetadataTextRow,
-    ) -> Option<Result<ExtractedMetadataSourceXml, String>> {
-        let kind = *self.kinds.get(file_name)?;
-        let tree = match parse_row(row.text.as_bytes()) {
-            Ok(tree) => tree,
-            Err(error) => return Some(Err(format!("{error:#}"))),
-        };
-        let context = ExportContext {
-            names: self.names.clone(),
-            version: self.version.clone(),
-            compat: Compat(8, 3, 27),
-        };
-        let element = if kind == "ExternalDataSource" {
-            external_data_source::decode(&tree, &self.names)
-        } else {
-            external_data_source_children::decode_row(kind, &tree, &context)
-        };
-        Some(match element {
-            Ok(element) => {
-                let xml = write_document(&element, &self.version);
-                let full = match self.names.name(file_name) {
-                    Some(full) => full,
-                    None => return Some(Err(format!("no EDS name for {file_name}"))),
-                };
-                match path_from_full(full) {
-                    Some(relative_path) => Ok(ExtractedMetadataSourceXml {
-                        relative_path,
-                        xml: xml.into_bytes(),
-                    }),
-                    None => Err(format!("unexpected EDS full name {full}")),
-                }
+        descriptor: &EdsDescriptor<'_>,
+    ) -> anyhow::Result<ExtractedMetadataSourceXml> {
+        let decode = |tree: &Brace| {
+            if descriptor.kind == ibcmd_schema::external_data_source::KIND {
+                external_data_source::decode(tree, &self.context.names)
+            } else {
+                external_data_source_children::decode_row(descriptor.kind, tree, &self.context)
             }
-            Err(error) => Err(format!("{error:#}")),
+        };
+        let element = if let Some(prepared) = &descriptor.prepared {
+            let (element, _hits) = prepared.headers.reuse(|| decode(&prepared.tree));
+            #[cfg(test)]
+            self.rows_reusing_headers
+                .fetch_add(usize::from(_hits > 0), std::sync::atomic::Ordering::Relaxed);
+            element?
+        } else {
+            decode(&parse_row(descriptor.text.as_bytes())?)?
+        };
+        let full = self
+            .context
+            .names
+            .name(file_name)
+            .ok_or_else(|| anyhow::anyhow!("no EDS name for {file_name}"))?;
+        let relative_path = path_from_full(full)
+            .ok_or_else(|| anyhow::anyhow!("unexpected EDS full name {full}"))?;
+        Ok(ExtractedMetadataSourceXml {
+            relative_path,
+            xml: write_document(&element, &self.context.version).into_bytes(),
         })
     }
 }
@@ -236,11 +353,15 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
         .collect::<HashMap<_, _>>();
     let mut names = BTreeMap::new();
     for row in rows {
-        let Some(root) = root_names(row, None) else {
+        let Some(tree) = root_tree(row, None) else {
+            continue;
+        };
+        let Some(root) = external_data_source::source_names_from_row(&tree, &row.file_name) else {
             continue;
         };
         names.insert(row.file_name.clone(), root.full_name.clone());
-        let Ok((cubes, tables)) = external_data_source_children::root_children(&row.text) else {
+        let Ok((cubes, tables)) = external_data_source_children::root_children_from_row(&tree)
+        else {
             continue;
         };
         for uuid in tables {
@@ -313,14 +434,46 @@ mod tests {
     }
 
     fn assert_case(directory: &str, rows: Vec<MetadataTextRow>, fixtures: &[(&str, &str, &str)]) {
-        let inputs = audited_inputs(&rows);
-        let export = build(&rows, "2.20", &inputs).expect("EDS index");
+        use super::super::{BinaryConfigRow, audit_for_model, config_row_from_binary};
+
+        let stored = rows
+            .into_iter()
+            .map(|row| {
+                let binary = ibcmd_module_blob::deflate_raw(row.text.as_bytes()).unwrap();
+                config_row_from_binary(BinaryConfigRow {
+                    file_name: row.file_name,
+                    part_no: 0,
+                    data_size: binary.len() as i64,
+                    binary,
+                })
+            })
+            .collect::<Vec<_>>();
+        let (audit, mut inputs) = audit_for_model(&stored, true);
+        let export = build(&audit.rows, "2.20", &inputs).expect("EDS index");
+        export.take_rendering_from(&mut inputs);
+        for row in &audit.rows {
+            let input = &inputs[&row.file_name];
+            assert!(!input.selected, "model must not prepare a second XML");
+            let tree = input.normalized_tree(&row.text).unwrap().unwrap();
+            let prepared = export.descriptors[row.file_name.as_str()]
+                .prepared
+                .as_ref()
+                .unwrap();
+            assert!(Arc::ptr_eq(&tree, &prepared.tree));
+            assert!(Arc::ptr_eq(
+                &input.stored_for_tree(&tree).unwrap(),
+                prepared.stored.as_ref().unwrap()
+            ));
+        }
+        drop(inputs);
         for (uuid, fixture, expected_path) in fixtures {
-            let row = rows.iter().find(|row| row.file_name == *uuid).unwrap();
-            let out = export
-                .export_row(uuid, row)
-                .unwrap_or_else(|| panic!("{uuid} was not exported"))
-                .unwrap_or_else(|error| panic!("{uuid}: {error}"));
+            let row = stored.iter().find(|row| row.file_name == *uuid).unwrap();
+            let Some(result) =
+                extract_eds_row(Some(&export), uuid, &row.binary_bytes().unwrap()).unwrap()
+            else {
+                panic!("{uuid} was not exported");
+            };
+            let out = result.unwrap();
             let expected = std::fs::read(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
@@ -333,17 +486,107 @@ mod tests {
             assert_eq!(out.xml, expected, "{uuid} differs from the platform");
             assert_eq!(out.relative_path, PathBuf::from(expected_path), "{uuid}");
         }
+        assert_eq!(
+            export
+                .rows_reusing_headers
+                .load(std::sync::atomic::Ordering::Relaxed),
+            fixtures.len()
+        );
+    }
+
+    #[test]
+    fn selected_cube_reuses_its_tree_only_for_the_same_content() {
+        use flate2::{Compression, read::DeflateEncoder};
+        use std::io::Read;
+
+        let cube = "959bb0a7-39af-49f7-97cd-b9702bcf6cf0";
+        let rows = [
+            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            row(cube, CUBE),
+            row("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
+            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+        ];
+        let mut inputs = audited_inputs(&rows);
+        for (id, input) in &mut inputs {
+            input.selected = id == cube;
+        }
+        let export = build(&rows, "2.20", &inputs).unwrap();
+        assert_eq!(
+            export
+                .descriptors
+                .values()
+                .filter(|row| row.prepared.is_some())
+                .count(),
+            1
+        );
+        let original = ibcmd_module_blob::deflate_raw(CUBE.as_bytes()).unwrap();
+        drop(inputs);
+        let xml = extract_eds_row(Some(&export), cube, &original)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .xml;
+        let mut repacked = Vec::new();
+        DeflateEncoder::new(CUBE.as_bytes(), Compression::none())
+            .read_to_end(&mut repacked)
+            .unwrap();
+        assert_ne!(repacked, original);
+        assert_eq!(
+            extract_eds_row(Some(&export), cube, &repacked)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .xml,
+            xml
+        );
+        let changed = CUBE.replace("Куб1", "Renamed");
+        let changed = ibcmd_module_blob::deflate_raw(changed.as_bytes()).unwrap();
+        for bytes in [changed.as_slice(), b"invalid"] {
+            let result = extract_eds_row(Some(&export), cube, bytes);
+            let error = result.err().expect("a stale index must abort the dump");
+            assert!(error.to_string().contains(cube));
+        }
     }
 
     #[test]
     fn owner_names_carry_the_whole_external_data_source_chain() {
-        let rows = vec![
-            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
-            row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
-            row("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
-            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
-        ];
+        let rows = [
+            ("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            ("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
+            ("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
+            ("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+        ]
+        .map(|(id, text)| {
+            let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+            metadata::metadata_text_row_from_blob(id, &stored).unwrap()
+        });
+        let export = build(&rows, "2.20", &DescriptorInputs::default()).unwrap();
         let names = owner_names(&rows);
+        let full = super::super::build_metadata_object_reference_indexes_with_children(
+            &rows,
+            &super::super::child_references_by_row(&rows),
+            &DescriptorInputs::default(),
+            Some(&export),
+        );
+        for row in &rows {
+            assert_eq!(
+                full.references.get(&row.file_name),
+                Some(&names[&row.file_name])
+            );
+            assert_eq!(
+                export.descriptor_name(&row.file_name),
+                Some(names[&row.file_name].as_str())
+            );
+        }
+        let partial = &rows[..3];
+        assert!(build(partial, "2.20", &DescriptorInputs::default()).is_none());
+        let indexes = super::super::build_metadata_object_reference_indexes_from_texts(partial);
+        for child in &partial[1..] {
+            assert_eq!(
+                indexes.references.get(&child.file_name),
+                Some(&names[&child.file_name])
+            );
+        }
         assert_eq!(
             names
                 .get("959bb0a7-39af-49f7-97cd-b9702bcf6cf0")
@@ -417,9 +660,20 @@ mod tests {
             export.reference_name(FORM),
             Some("ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.Form.Edit")
         );
+        assert_eq!(export.descriptor_name(FORM), None);
         rows[1].text = cube.to_string();
         let changed = build(&rows, "2.20", &inputs).unwrap();
         assert_eq!(changed.reference_name(FORM), None);
+        let current = ibcmd_module_blob::deflate_raw(cube.as_bytes()).unwrap();
+        let previous = ibcmd_module_blob::deflate_raw(with_form.as_bytes()).unwrap();
+        let id = &rows[1].file_name;
+        assert!(
+            extract_eds_row(Some(&changed), id, &current)
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(extract_eds_row(Some(&changed), id, &previous).is_err());
     }
 
     #[test]

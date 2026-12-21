@@ -78,19 +78,19 @@ fn extract_with_current_refs(
         )
     })?;
     if kind == "ExternalDataSource" {
-        if let Some(eds) = eds_export::build(
+        let eds = eds_export::build(
             std::slice::from_ref(&row),
             version.as_str(),
             &Default::default(),
-        ) && let Some(result) = eds.export_row(uuid, &row)
+        );
+        if let Some(result) = eds_export::extract_eds_row(
+            eds.as_ref(),
+            uuid,
+            &ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap(),
+        )
+        .unwrap()
         {
-            return result.map_err(|_| {
-                MetadataSourceExtractionDiagnostic::legacy_option_none(
-                    MetadataSourceFailureClass::Unknown,
-                    "ExternalDataSource",
-                    "eds_export_failed",
-                )
-            });
+            return result;
         }
         return Err(MetadataSourceExtractionDiagnostic::legacy_option_none(
             MetadataSourceFailureClass::Malformed,

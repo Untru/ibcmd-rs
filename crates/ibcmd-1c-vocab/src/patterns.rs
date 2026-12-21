@@ -9,6 +9,14 @@ use crate::types::{ConstantValueType, form_builtin_type_reference};
 // Platform `Null` type, serialized in type patterns as the bare element `{"L"}`.
 const NULL_TYPE_REFERENCE: &str = "v8:Null";
 
+fn pattern_members(value: &str) -> Option<impl Iterator<Item = &str>> {
+    let fields = split_1c_braced_fields(value, 0)?;
+    if fields.first()?.trim() != r#""Pattern""# {
+        return None;
+    }
+    Some(fields.into_iter().skip(1))
+}
+
 /// A form attribute's stored type pattern. `keeps_unresolved_type_id` is
 /// asked for an element whose type id neither `type_index` nor the form's
 /// platform table resolves: `true` keeps the id as
@@ -19,13 +27,7 @@ pub fn parse_form_metadata_type_pattern(
     type_index: &BTreeMap<String, String>,
     keeps_unresolved_type_id: fn() -> bool,
 ) -> Option<Vec<ConstantValueType>> {
-    let fields = split_1c_braced_fields(value, 0)?;
-    if fields.first()?.trim() != r#""Pattern""# {
-        return None;
-    }
-    fields
-        .iter()
-        .skip(1)
+    pattern_members(value)?
         .map(|field| {
             parse_metadata_type_pattern_element_with_builtin(
                 field,
@@ -52,6 +54,32 @@ pub fn parse_form_metadata_type_pattern(
         .collect()
 }
 
+/// The register indexes require exact member shapes and a resolved type
+/// for every reference outside of an extension.
+pub fn parse_register_type_pattern(
+    value: &str,
+    type_index: &BTreeMap<String, String>,
+    builtin_reference: fn(&str) -> Option<&'static str>,
+    keeps_unresolved_type_id: fn() -> bool,
+) -> Option<Vec<ConstantValueType>> {
+    pattern_members(value)?
+        .map(|field| {
+            parse_member(
+                field,
+                type_index,
+                builtin_reference,
+                keeps_unresolved_type_id,
+                PatternSource::Register,
+            )
+        })
+        .collect()
+}
+
+enum PatternSource {
+    Metadata,
+    Register,
+}
+
 /// One element of a type pattern. `keeps_unresolved_type_id` is asked for a
 /// `{"#",<id>}` element that neither `type_index` nor `builtin_reference`
 /// resolves: `true` answers [`ConstantValueType::TypeId`], `false` `None`.
@@ -61,20 +89,39 @@ pub fn parse_metadata_type_pattern_element_with_builtin(
     builtin_reference: fn(&str) -> Option<&'static str>,
     keeps_unresolved_type_id: fn() -> bool,
 ) -> Option<ConstantValueType> {
+    parse_member(
+        value,
+        type_index,
+        builtin_reference,
+        keeps_unresolved_type_id,
+        PatternSource::Metadata,
+    )
+}
+
+fn parse_member(
+    value: &str,
+    type_index: &BTreeMap<String, String>,
+    builtin_reference: fn(&str) -> Option<&'static str>,
+    keeps_unresolved_type_id: fn() -> bool,
+    source: PatternSource,
+) -> Option<ConstantValueType> {
+    let register = matches!(source, PatternSource::Register);
     let element = split_1c_braced_fields(value, 0)?;
     match element.first()?.trim() {
-        r#""B""# => Some(ConstantValueType::Boolean),
+        r#""B""# if !register || element.len() == 1 => Some(ConstantValueType::Boolean),
         r#""S""# if element.len() == 1 => Some(ConstantValueType::String {
             length: None,
-            // Same reasoning as `parse_information_register_type_pattern_element`
-            // (mod.rs:~16260): the serializer already forces "Variable" when
-            // `length` is `None`, so `1` is the value that matches actual
-            // emitted output.
+            // An unbounded string is always written as Variable.
             allowed_length_flag: 1,
         }),
         r#""S""# if element.len() == 3 => Some(ConstantValueType::String {
             length: Some(element.get(1)?.trim().parse().ok()?),
-            allowed_length_flag: element.get(2)?.trim().parse().ok()?,
+            allowed_length_flag: element
+                .get(2)?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|flag| !register || *flag <= 2)?,
         }),
         r#""N""# if element.len() == 1 => Some(ConstantValueType::Number {
             digits: 0,
@@ -84,7 +131,12 @@ pub fn parse_metadata_type_pattern_element_with_builtin(
         r#""N""# if element.len() == 4 => Some(ConstantValueType::Number {
             digits: element.get(1)?.trim().parse().ok()?,
             fraction_digits: element.get(2)?.trim().parse().ok()?,
-            allowed_sign_flag: element.get(3)?.trim().parse().ok()?,
+            allowed_sign_flag: element
+                .get(3)?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|flag| !register || *flag <= 1)?,
         }),
         r#""R""# if element.len() == 1 => Some(ConstantValueType::BinaryData {
             length: 0,
@@ -99,10 +151,11 @@ pub fn parse_metadata_type_pattern_element_with_builtin(
                 .ok()
                 .filter(|flag| *flag <= 1)?,
         }),
-        r#""D""# => Some(ConstantValueType::DateTime {
+        r#""D""# if !register || element.len() <= 2 => Some(ConstantValueType::DateTime {
             date_fractions: match element.get(1).map(|field| field.trim()) {
                 Some(r#""D""#) => "Date",
                 Some(r#""T""#) => "Time",
+                Some(_) if register => return None,
                 _ => "DateTime",
             },
         }),
@@ -112,10 +165,10 @@ pub fn parse_metadata_type_pattern_element_with_builtin(
         // `<v8:Type>v8:Null</v8:Type>` with no qualifier of its own and with
         // its pattern position preserved, so it parses as an ordinary
         // reference-shaped leaf.
-        r#""L""# if element.len() == 1 => Some(ConstantValueType::Reference {
+        r#""L""# if !register && element.len() == 1 => Some(ConstantValueType::Reference {
             reference: NULL_TYPE_REFERENCE.to_string(),
         }),
-        r##""#""## if element.len() >= 2 => {
+        r##""#""## if element.len() == 2 || (!register && element.len() > 2) => {
             let type_id = parse_uuid_field(element.get(1)?.trim())?;
             let Some(reference) = type_index
                 .get(&type_id)
@@ -140,5 +193,24 @@ pub fn metadata_type_pattern_field_type_id(value: &str) -> Option<String> {
         parse_uuid_field(element.get(1)?.trim())
     } else {
         Some(String::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_pattern_retains_unknown_type_ids_only_for_extensions() {
+        let id = "33333333-3333-4333-8333-333333333333";
+        let pattern = format!(r##"{{"Pattern",{{"#",{id}}}}}"##);
+        let read = |keep: fn() -> bool| {
+            parse_register_type_pattern(&pattern, &BTreeMap::new(), |_| None, keep)
+        };
+        assert!(read(|| false).is_none());
+        assert_eq!(
+            read(|| true),
+            Some(vec![ConstantValueType::TypeId { type_id: id.into() }])
+        );
     }
 }

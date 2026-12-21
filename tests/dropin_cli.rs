@@ -2063,6 +2063,98 @@ fn import_reports_a_missing_tree_in_the_platforms_words() {
     );
 }
 
+fn named_import_failure(input: &Path, report: &Path) -> String {
+    // Omit the RAS binding so even a valid input fails before connecting.
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "import",
+        "-e",
+        "Example",
+        "--db-name=b",
+        &format!("--report={}", report.display()),
+        input.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED));
+    text(&output.stderr)
+}
+
+#[test]
+fn named_extension_import_report_preserves_the_xml_tree() {
+    let root = TempDir::new("extension-import-report");
+    let tree = root.path().join("source");
+    fs::create_dir(&tree).unwrap();
+    let descriptor = tree.join("Configuration.xml");
+    let xml = b"<MetaDataObject/>";
+    fs::write(&descriptor, xml).unwrap();
+    let error = named_import_failure(&tree, &descriptor);
+    assert_eq!(fs::read(&descriptor).unwrap(), xml);
+    assert!(error.contains("extension report overlaps"), "{error}");
+
+    let nested = tree.join("reports/error.json");
+    let error = named_import_failure(&tree, &nested);
+    assert!(error.contains("extension report overlaps"), "{error}");
+    assert!(!tree.join("reports").exists());
+
+    let separate = root.path().join("reports/error.json");
+    let error = named_import_failure(&tree, &separate);
+    assert!(
+        error.contains("extension writes require --cluster-id"),
+        "{error}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+    assert_eq!(report["operation"], "infobase config import");
+    assert_eq!(report["ok"], false);
+    assert_eq!(fs::read(descriptor).unwrap(), xml);
+}
+
+#[test]
+fn named_extension_import_report_cannot_overwrite_a_hard_link() {
+    let root = TempDir::new("extension-import-hardlink");
+    let tree = root.path().join("source");
+    fs::create_dir(&tree).unwrap();
+    let descriptor = tree.join("Configuration.xml");
+    let alias = root.path().join("report.json");
+    let xml = b"<MetaDataObject/>";
+    fs::write(&descriptor, xml).unwrap();
+    fs::hard_link(&descriptor, &alias).unwrap();
+    let error = named_import_failure(&tree, &alias);
+    assert!(error.contains("extension report already exists"), "{error}");
+    assert_eq!(fs::read(descriptor).unwrap(), xml);
+    assert_eq!(fs::read(alias).unwrap(), xml);
+}
+
+#[test]
+fn named_extension_import_report_preserves_the_zip_before_and_after_extraction() {
+    let root = TempDir::new("extension-import-zip");
+    let archive = root.path().join("source.zip");
+    // A truncated ZIP fails during extraction. An empty ZIP reaches the binding check.
+    let mut empty_zip = [0u8; 22];
+    empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+    for (bytes, reason) in [
+        (b"PK".as_slice(), "file is not a valid ZIP archive"),
+        (
+            empty_zip.as_slice(),
+            "extension writes require --cluster-id",
+        ),
+    ] {
+        fs::write(&archive, bytes).unwrap();
+        let error = named_import_failure(&archive, &archive);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert!(error.contains("extension report overlaps"), "{error}");
+
+        let separate = root.path().join(format!("error-{}.json", bytes.len()));
+        let error = named_import_failure(&archive, &separate);
+        assert!(error.contains(reason), "{error}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(report["error"].as_str().unwrap().contains(reason));
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn named_extension_report_cannot_alias_or_create_the_source_destination() {
     let root = TempDir::new("extension-report-custody");
