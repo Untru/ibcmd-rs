@@ -1044,7 +1044,10 @@ pub fn encode_tuple(
         object,
         schema,
         resolver,
-        ibcmd_format_schema::md_object::WriteTarget::V3,
+        ibcmd_format_schema::md_object::WriteTarget {
+            schema: ibcmd_format_schema::SchemaRevision::V3,
+            header: ibcmd_format_schema::md_object::MdHeaderRevision::for_profile(schema.profile),
+        },
     )
 }
 
@@ -1081,7 +1084,10 @@ pub fn encode_configuration_storage(
         object,
         schema,
         resolver,
-        ibcmd_format_schema::md_object::WriteTarget::V3,
+        ibcmd_format_schema::md_object::WriteTarget {
+            schema: ibcmd_format_schema::SchemaRevision::V3,
+            header: ibcmd_format_schema::md_object::MdHeaderRevision::for_profile(schema.profile),
+        },
         deferred,
     )
 }
@@ -1448,7 +1454,15 @@ pub fn encode_language_row(
     encode_standard_row(object, profile, resolver)
 }
 
-/// Decodes a complete `Role` descriptor row `{1, {6, <header>, 1, 0, 0|1}, 0}`.
+/// Trailing `Role` revision-6 boolean slots: canonical defaults and hidden
+/// IR field IDs used to preserve non-default stored values on rewrite.
+const ROLE_INTERNAL_FLAGS: [(ibcmd_format_schema::FieldId, bool); 3] = [
+    (ibcmd_format_schema::role::F_ROLE_INTERNAL_FLAG_1, true),
+    (ibcmd_format_schema::role::F_ROLE_INTERNAL_FLAG_2, false),
+    (ibcmd_format_schema::role::F_ROLE_INTERNAL_FLAG_3, false),
+];
+
+/// Decodes a complete `Role` descriptor row `{1, {6, <header>, b1, b2, b3}, 0}`.
 pub fn decode_role_row(
     row: &Brace,
     profile: ProfileId,
@@ -1464,21 +1478,53 @@ pub fn decode_role_row(
     }
     let schema = ResolvedSchema::resolve_cached(ObjectKind::Role, profile);
     let payload = as_list(&root[1], "Role payload")?;
-    let rev = if payload.get(4).and_then(Brace::as_atom) == Some("1") {
-        &ibcmd_format_schema::role::REV_6_ALT_SPEC
-    } else {
-        &ibcmd_format_schema::role::REV_6_SPEC
-    };
-    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+    if payload.len() != 5 {
+        bail!("Role payload must have 5 members");
+    }
+    let mut decoded = decode_tuple_with_revision(
+        &root[1],
+        schema,
+        &ibcmd_format_schema::role::REV_6_SPEC,
+        resolver,
+    )?;
+    for (offset, (field, default)) in ROLE_INTERNAL_FLAGS.into_iter().enumerate() {
+        let value = crate::typed_value::decode_bool_wire(&payload[2 + offset])
+            .with_context(|| format!("Role internal flag {}", offset + 1))?;
+        if value != default {
+            decoded.set(field, IrValue::Bool(value));
+        }
+    }
+    Ok(decoded)
 }
 
-/// Encodes an `IrObject` as the canonical `Role` descriptor row `{1, {6, <header>, 1, 0, 0}, 0}`.
+/// Encodes an `IrObject` as a `Role` descriptor row
+/// `{1, {6, <header>, b1, b2, b3}, 0}`. Missing internal flags emit the
+/// canonical `1,0,0` defaults; flags decoded from a stored row are preserved.
 pub fn encode_role_row(
     object: &IrObject,
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    encode_standard_row(object, profile, resolver)
+    let mut row = encode_standard_row(object, profile, resolver)?;
+    let root = row
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("Role row must be a list"))?;
+    let payload = root
+        .get_mut(1)
+        .and_then(Brace::as_list_mut)
+        .ok_or_else(|| anyhow!("Role payload must be a list"))?;
+    if payload.len() != 5 {
+        bail!("Role payload must have 5 members");
+    }
+    for (offset, (field, default)) in ROLE_INTERNAL_FLAGS.into_iter().enumerate() {
+        let value = match object.get(field) {
+            Some(IrValue::Bool(value)) => *value,
+            Some(other) => bail!("Role.{} must be a boolean, got {:?}", field.0, other),
+            None => default,
+        };
+        payload[2 + offset] = Brace::flag(value);
+    }
+    Ok(row)
 }
 
 /// Decodes a historical rev `3` or current rev `4` `CommonPicture` descriptor row
@@ -2267,6 +2313,19 @@ fn populate_md_header_fields(
                     object.set(spec.id, IrValue::Uuid(base.clone()));
                 }
             }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing
+                if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
+            {
+                object.set(
+                    spec.id,
+                    IrValue::Enum(Some(
+                        header
+                            .action_on_configuration_object_missing
+                            .xml_name()
+                            .to_owned(),
+                    )),
+                );
+            }
             _ => {}
         }
     }
@@ -2321,6 +2380,17 @@ fn build_md_header_from_ir(
                     && !value.is_empty()
                 {
                     header.extended_configuration_object = Some(value.to_owned());
+                }
+            }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing => {
+                if let Some(value) = object.get(spec.id).and_then(IrValue::as_str) {
+                    header.action_on_configuration_object_missing =
+                        crate::md_header::ActionOnConfigurationObjectMissing::from_xml(value)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown ActionOnConfigurationObjectMissing {value:?}"
+                                )
+                            })?;
                 }
             }
             _ => {}
@@ -3105,7 +3175,7 @@ fn patch_header_field(
     };
     if !matches!(
         inner.first(),
-        Some(Brace::Atom(a)) if matches!(a.as_str(), "0" | "1" | "2" | "3")
+        Some(Brace::Atom(a)) if matches!(a.as_str(), "0" | "1" | "2" | "3" | "4")
     ) || inner.len() < 5
     {
         bail!("{label}: malformed metadata header");

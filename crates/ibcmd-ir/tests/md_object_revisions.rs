@@ -5,7 +5,10 @@ use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, language as lan
 use ibcmd_ir::brace_codec::{decode_tuple, encode_tuple, encode_tuple_to};
 use ibcmd_ir::edt_codec::encode_edt_mdo_to;
 use ibcmd_ir::ir::{IrObject, IrValue, MapResolver};
-use ibcmd_ir::md_header::{MdObjectHeader, ObjectBelonging, PropertyState};
+use ibcmd_ir::md_header::{
+    ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing, MdObjectHeader,
+    ObjectBelonging, PropertyState,
+};
 use ibcmd_ir::xml_codec::encode_metadata_xml_to;
 use ibcmd_restructure::brace::{Brace, parse_row};
 
@@ -171,10 +174,89 @@ fn nil_extended_uuid_means_identity_mapping() {
 }
 
 #[test]
+fn v4_native_and_adopted_headers_round_trip_preserving_tail() {
+    let native = format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",0,0,{NIL},0,0,3}}");
+    let node = parse(&native);
+    let (revision, header) = MdObjectHeader::decode_with_revision(&node).unwrap();
+    assert_eq!(revision, MdHeaderRevision::V4);
+    assert_eq!(header.belonging, ObjectBelonging::Native);
+    assert!(header.manual_check_properties.is_empty());
+    assert_eq!(
+        header.action_on_configuration_object_missing,
+        ActionOnConfigurationObjectMissing::Auto
+    );
+    assert_eq!(header.encode_to(MdHeaderRevision::V4).unwrap(), node);
+    assert_eq!(
+        header.encode().unwrap(),
+        parse(&format!("{{3,{{1,0,{U}}},\"Имя\",{{0}},\"\",0,0,{NIL},0}}"))
+    );
+
+    let adopted = format!(
+        "{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,2,{P1},2,{P2},3,{BASE},1,{P2},3,{{\"Pattern\"}},2,{P1},{P2},1}}"
+    );
+    let node = parse(&adopted);
+    let (revision, header) = MdObjectHeader::decode_with_revision(&node).unwrap();
+    assert_eq!(revision, MdHeaderRevision::V4);
+    assert_eq!(header.belonging, ObjectBelonging::Adopted);
+    assert_eq!(header.extended_configuration_object.as_deref(), Some(BASE));
+    assert_eq!(
+        header.manual_check_properties,
+        vec![P1.to_owned(), P2.to_owned()]
+    );
+    assert_eq!(
+        header.action_on_configuration_object_missing,
+        ActionOnConfigurationObjectMissing::Warning
+    );
+    assert_eq!(header.encode_to(MdHeaderRevision::V4).unwrap(), node);
+    let v3 = header.encode().unwrap();
+    assert_eq!(
+        v3,
+        parse(&format!(
+            "{{3,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,2,{P1},2,{P2},3,{BASE},1,{P2},3,{{\"Pattern\"}}}}"
+        ))
+    );
+    let back = MdObjectHeader::decode(&v3).unwrap();
+    assert!(back.manual_check_properties.is_empty());
+    assert_eq!(
+        back.action_on_configuration_object_missing,
+        ActionOnConfigurationObjectMissing::Auto
+    );
+
+    let minimal_adopted =
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,2,{P1},2,{P2},2,{BASE},0,0,0}}");
+    let header = MdObjectHeader::decode(&parse(&minimal_adopted)).unwrap();
+    assert_eq!(
+        header.action_on_configuration_object_missing,
+        ActionOnConfigurationObjectMissing::Error
+    );
+    assert_eq!(
+        header.encode_to(MdHeaderRevision::V4).unwrap(),
+        parse(&minimal_adopted)
+    );
+    assert_eq!(
+        ActionOnConfigurationObjectMissing::from_xml("Ignore"),
+        Some(ActionOnConfigurationObjectMissing::Ignore)
+    );
+    assert_eq!(
+        ActionOnConfigurationExtensionChangeError::parse("2"),
+        Some(ActionOnConfigurationExtensionChangeError::Ignore)
+    );
+}
+
+#[test]
 fn malformed_and_unknown_headers_fail_closed() {
     let invalid = [
         // Unknown revision.
-        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",0,0,{NIL},0}}"),
+        format!("{{9,{{1,0,{U}}},\"Имя\",{{0}},\"\"}}"),
+        // V4 native object cannot carry manual checks or non-default action.
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",0,0,{NIL},0,1,{P1},3}}"),
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",0,0,{NIL},0,0,2}}"),
+        // V4 adopted with truncated, invalid or trailing fields.
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,0,{NIL},0,0}}"),
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,0,{NIL},0,1,not-a-uuid,3}}"),
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,0,{NIL},0,0,4}}"),
+        format!("{{4,{{1,0,{U}}},\"Имя\",{{0}},\"\",1,0,{NIL},0,0,3,0}}"),
+        format!("{{4,{{0,0,{U}}},\"Имя\",{{0}},\"\",1,0,{NIL},0,0,3}}"),
         // V0 cannot use the current identity.
         format!("{{0,{{1,0,{U}}},\"Имя\",{{0}},\"\"}}"),
         // Trailing field after V0 header.
@@ -212,7 +294,10 @@ fn legacy_revisions_are_decode_only() {
         )
         .unwrap();
         let items = brace.as_list().unwrap();
-        assert!(items[1].as_list().unwrap()[0].as_atom() == Some("3"));
+        assert_eq!(
+            items[1].as_list().unwrap()[0].as_atom(),
+            Some(if target == WriteTarget::V3 { "3" } else { "4" })
+        );
     }
 }
 

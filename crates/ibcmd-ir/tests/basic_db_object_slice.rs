@@ -1768,7 +1768,7 @@ fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() 
         (format!(r##"{{1,{{"!",{class},1}}}}"##), "1"),
         (format!(r##"{{1,{{"#",{class},1,2}}}}"##), "1"),
         (format!(r##"{{0,{{"#",{class},1}}}}"##), "1"),
-        ("{0}".to_string(), "0"),
+        ("{0}".to_string(), "3"),
     ] {
         let raw = format!("{{15,{header},0,1,{purposes},2,{suffix}}}");
         let row = parse_row(raw.as_bytes()).unwrap();

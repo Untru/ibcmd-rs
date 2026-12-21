@@ -215,6 +215,13 @@ pub(crate) fn extension_root_xml(
         "extension_root_invalid_purpose",
     )?;
     push_optional_simple_property_xml(&mut insert, "ConfigurationExtensionPurpose", Some(purpose));
+    if source_version == InfobaseConfigSourceVersion::V2_22 {
+        push_optional_simple_property_xml(
+            &mut insert,
+            "ActionOnConfigurationObjectMissing",
+            Some(adopted.action_on_configuration_object_missing.xml_name()),
+        );
+    }
     let keep_mapping_raw = property(cfg::F_KEEP_MAPPING)?;
     let keep_mapping = match keep_mapping_raw {
         "0" => "false",
@@ -755,6 +762,10 @@ mod tests {
             .expect("compiled extension root");
             let exported = MetadataXml::parse(out.as_bytes())?;
             let properties = exported.object()?.child("Properties").unwrap();
+            assert_eq!(
+                properties.child_text("ActionOnConfigurationObjectMissing"),
+                Some("Auto")
+            );
             assert_eq!(
                 properties.child_text("ConfigurationExtensionCompatibilityMode"),
                 Some(compatibility)

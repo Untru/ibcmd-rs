@@ -480,6 +480,7 @@ pub(crate) fn compile_descriptor_with_reference(
         }
     }
     replace_headers(&mut row, &headers)?;
+    let row = crate::metadata_model::descriptor_for_dialect(row, &context.version);
     Ok((serialize_row(&row), warnings))
 }
 
@@ -502,7 +503,7 @@ fn collect_headers(
     e: &Element,
     ctx: &DescriptorContext,
     inherited: &BTreeMap<String, InheritedHeader>,
-    out: &mut BTreeMap<String, Vec<Brace>>,
+    out: &mut BTreeMap<String, (bool, Vec<Brace>)>,
 ) -> Result<()> {
     if let Some(p) = e.child("Properties") {
         if p.child_text("ObjectBelonging") == Some("Adopted") {
@@ -510,6 +511,21 @@ fn collect_headers(
                 .attr("uuid")
                 .context("adopted object uuid")?
                 .to_ascii_lowercase();
+            let v4 = ctx.version == ibcmd_platform::XmlFormat::V2_22.as_str();
+            let action_on_missing = match p.child_text("ActionOnConfigurationObjectMissing") {
+                Some(value) => {
+                    ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::from_xml(
+                        value,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "adopted {} {uuid}: invalid ActionOnConfigurationObjectMissing `{value}`",
+                            e.name
+                        )
+                    })?
+                }
+                None => ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::Auto,
+            };
             let hidden = inherited.get(&uuid);
             let mut states = BTreeMap::<String, u8>::new();
             // Explicit XML controls below replace any inherited state for the same GUID.
@@ -542,8 +558,14 @@ fn collect_headers(
                 "ConfigurationInformationAddress",
             ];
             for prop in &p.children {
-                if matches!(prop.name.as_str(), "ObjectBelonging" | "Name" | "Comment")
-                    || (e.name == "Document" && prop.name == "RegisterRecords")
+                if matches!(
+                    prop.name.as_str(),
+                    "ObjectBelonging"
+                        | "Name"
+                        | "Comment"
+                        | "ActionOnConfigurationObjectMissing"
+                        | "ActionOnConfigurationExtensionChangeError"
+                ) || (e.name == "Document" && prop.name == "RegisterRecords")
                     || (matches!(e.name.as_str(), "Template" | "CommonTemplate")
                         && prop.name == "TemplateType")
                     || ibcmd_format_schema::extension_properties::adopted_omitted_properties(
@@ -558,6 +580,7 @@ fn collect_headers(
                 states.insert(id.to_owned(), state);
             }
             let mut widened = Vec::new();
+            let mut manual_checks = Vec::new();
             if let Some(info) = e.child("InternalInfo") {
                 for s in info.children_named("PropertyState") {
                     let name = s.child_text("Property").context("property state name")?;
@@ -574,6 +597,12 @@ fn collect_headers(
                             }
                         }
                         "Controlled" | "Checked" => 2,
+                        "CheckedManual" => {
+                            if !manual_checks.iter().any(|known: &String| known == id) {
+                                manual_checks.push(id.to_owned());
+                            }
+                            2
+                        }
                         "Notify"
                             if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
                         {
@@ -628,7 +657,14 @@ fn collect_headers(
             for (id, value) in widened {
                 tail.extend([Brace::uuid(id), Brace::num(3), value]);
             }
-            out.insert(uuid, tail);
+            if v4 {
+                tail.push(Brace::num(manual_checks.len() as i64));
+                for id in &manual_checks {
+                    tail.push(Brace::uuid(id));
+                }
+                tail.push(Brace::atom(action_on_missing.brace_code()));
+            }
+            out.insert(uuid, (v4, tail));
         }
     }
     for c in &e.children {
@@ -640,11 +676,11 @@ fn collect_headers(
     }
     Ok(())
 }
-fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> Result<()> {
+fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, (bool, Vec<Brace>)>) -> Result<()> {
     let Some(fields) = row.as_list_mut() else {
         return Ok(());
     };
-    if fields.first().and_then(Brace::as_atom) == Some("3")
+    if matches!(fields.first().and_then(Brace::as_atom), Some("3" | "4"))
         && fields
             .get(1)
             .and_then(|n| n.at(&[0]))
@@ -656,8 +692,11 @@ fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> R
             .and_then(|n| n.at(&[2]))
             .and_then(Brace::as_atom)
         {
-            if let Some(tail) = headers.get(uuid) {
+            if let Some((v4, tail)) = headers.get(uuid) {
                 fields.truncate(5);
+                if *v4 {
+                    fields[0] = Brace::atom("4");
+                }
                 fields.extend(tail.clone());
                 return Ok(());
             }
@@ -1616,6 +1655,94 @@ mod tests {
     }
 
     #[test]
+    fn adopted_v4_xml_records_action_and_manual_checks() -> Result<()> {
+        const ID: &str = "e3000000-0000-4000-8000-0000000000a1";
+        const BASE: &str = "e3000000-0000-4000-8000-0000000000a2";
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let ctx = DescriptorContext::standalone("2.22");
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><Catalog uuid="{ID}">
+              <InternalInfo>
+                <xr:PropertyState><xr:Property>Type</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+              </InternalInfo>
+              <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Example</Name>
+                <Comment/>
+                <ExtendedConfigurationObject>{BASE}</ExtendedConfigurationObject>
+                <ActionOnConfigurationObjectMissing>Ignore</ActionOnConfigurationObjectMissing>
+                <Type><v8:Type>xs:string</v8:Type></Type>
+              </Properties>
+              <ChildObjects/>
+            </Catalog></MetaDataObject>"#
+        );
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        let (v4, tail) = &headers[ID];
+        let type_guid = guid_for("Catalog", "Type").unwrap();
+        let extended_guid = ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
+        assert!(*v4);
+        assert_eq!(
+            tail,
+            &vec![
+                Brace::num(1),
+                Brace::num(2),
+                Brace::uuid(extended_guid),
+                Brace::num(2),
+                Brace::uuid(type_guid),
+                Brace::num(2),
+                Brace::uuid(BASE),
+                Brace::num(0),
+                Brace::num(1),
+                Brace::uuid(type_guid),
+                Brace::num(2),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_common_template_222_compiles_trailing_change_action() -> Result<()> {
+        const ID: &str = "e3000000-0000-4000-8000-0000000000b1";
+        const BASE: &str = "e3000000-0000-4000-8000-0000000000b2";
+        let ctx = DescriptorContext::standalone("2.22");
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><CommonTemplate uuid="{ID}">
+              <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Sample</Name>
+                <Comment/>
+                <ExtendedConfigurationObject>{BASE}</ExtendedConfigurationObject>
+                <ActionOnConfigurationObjectMissing>Warning</ActionOnConfigurationObjectMissing>
+                <TemplateType>SpreadsheetDocument</TemplateType>
+                <ActionOnConfigurationExtensionChangeError>Ignore</ActionOnConfigurationExtensionChangeError>
+              </Properties>
+            </CommonTemplate></MetaDataObject>"#
+        );
+        let bytes = compile_descriptor(
+            "CommonTemplate",
+            Path::new("CommonTemplates/Sample.xml"),
+            xml.as_bytes(),
+            &ctx,
+        )?;
+        let text = std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))?;
+        let tree = crate::metadata_model::brace::parse_row(text.as_bytes())?;
+        let payload = tree.at(&[1]).and_then(|n| n.as_list()).unwrap();
+        assert_eq!(payload[0].as_atom(), Some("5"));
+        assert_eq!(payload[3].as_atom(), Some("2"));
+        let header = payload[1].as_list().unwrap();
+        assert_eq!(header[0].as_atom(), Some("4"));
+        assert_eq!(header.last().and_then(|n| n.as_atom()), Some("1"));
+        assert!(
+            header[5..]
+                .iter()
+                .any(|field| field.as_atom() == Some(BASE))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn adopted_property_states_from_xml_restore_the_native_header() -> Result<()> {
         const ID: &str = "e3000000-0000-4000-8000-000000000012";
         use ibcmd_format_schema::extension_properties::guid_for;
@@ -1634,8 +1761,9 @@ mod tests {
             let doc = MetadataXml::parse(xml.as_bytes())?;
             let mut headers = BTreeMap::new();
             collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            assert_eq!(headers[ID].0, false);
             assert_eq!(
-                headers[ID],
+                headers[ID].1,
                 [
                     Brace::num(1),
                     Brace::num(1),

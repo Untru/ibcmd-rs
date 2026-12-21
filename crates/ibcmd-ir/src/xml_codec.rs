@@ -583,6 +583,7 @@ fn decode_xml_object_node_with_types(
                 spec.brace,
                 ibcmd_format_schema::BraceSlot::HeaderBelonging
                     | ibcmd_format_schema::BraceSlot::HeaderExtendedObject
+                    | ibcmd_format_schema::BraceSlot::HeaderActionOnConfigurationObjectMissing
             ) {
                 continue;
             }
@@ -1380,6 +1381,15 @@ fn encode_xml_object_node(
     out.push_str(&format!("{inner_indent}<Properties>\r\n"));
     for spec in schema.xml_fields_iter() {
         if adopted_db && object.inherited_db_field(spec) {
+            continue;
+        }
+        if !object.is_adopted()
+            && matches!(
+                spec.id,
+                ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_OBJECT_MISSING
+                    | ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR
+            )
+        {
             continue;
         }
         let Some(value) = object.get(spec.id) else {

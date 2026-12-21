@@ -3712,7 +3712,7 @@ fn form_routing_distinguishes_direct_records_from_other_kinds() {
     for invalid in [
         form(14, ""),
         form(14, ",3"),
-        form(15, ",0,0"),
+        form(15, ",0,3"),
         form(12, "").replace(USE_PURPOSE_CLASS, id),
         form(12, "").replace(&purposes, "{1}"),
         form(12, "").replace(&purposes, &purposes.replace(",1}", ",3}")),
@@ -20211,7 +20211,7 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
         (uuid, format!("{{2,\"4\",{header}}}")),
         (uuid, format!("{{4,4,{header}}}")),
         (uuid, format!("{{4,{header},4,1}}")),
-        (uuid, format!("{{5,{header},4,0}}")),
+        (uuid, format!("{{5,{header},4,3}}")),
         (uuid, format!("{{5,{header},4}}")),
     ] {
         let row = metadata_text_row_from_text(id, format!("{{1,{payload},0}}")).unwrap();
@@ -23892,6 +23892,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
             properties: Vec::new(),
             extended_object: None,
             added_values: Vec::new(),
+            ..Default::default()
         },
     ]))
     .unwrap();

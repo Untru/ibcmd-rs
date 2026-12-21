@@ -1,4 +1,4 @@
-//! Declarative schema and class model for `CommonTemplate` metadata objects.
+﻿//! Declarative schema and class model for `CommonTemplate` metadata objects.
 //!
 //! EDT class hierarchy (`MdClass.xcore`):
 //! `BasicTemplate extends MdObject` -> `CommonTemplate extends BasicTemplate`.
@@ -13,7 +13,10 @@ pub use crate::basic_template::{
     BASIC_TEMPLATE, F_SUPPRESS_OBJECT, F_TEMPLATE, F_TEMPLATE_TYPE, TEMPLATE_TYPE_VALUES,
 };
 use crate::md_object::{ClassSchema, MdClass};
-use crate::{BaseObjectSchema, ObjectKind, ProfileDelta, ProfileId, RevisionSpec, SlotAccounting};
+use crate::{
+    BaseObjectSchema, DeltaField, ObjectKind, OrderAnchor, ProfileDelta, ProfileId, RevisionSpec,
+    SlotAccounting,
+};
 pub const KIND: &str = "CommonTemplate";
 pub const SOURCE_FOLDER: &str = "CommonTemplates";
 
@@ -46,7 +49,7 @@ const REV_5_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
     SlotAccounting::Header,
     SlotAccounting::Field(F_TEMPLATE_TYPE),
-    SlotAccounting::ConstDefault("1"),
+    SlotAccounting::Field(crate::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR),
 ];
 
 pub const REV_4_SPEC: RevisionSpec = RevisionSpec {
@@ -80,7 +83,17 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
     child_edt_tag: None,
 };
 
-pub const DELTAS: &[ProfileDelta] = &[];
+pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
+    profile: ProfileId::V8_5_4,
+    revision_override: Some(REV_5_SPEC),
+    added_fields: &[DeltaField {
+        spec: crate::md_object::ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_FIELD,
+        xml_anchor: OrderAnchor::After("TemplateType"),
+        edt_anchor: None,
+    }],
+    override_fields: &[],
+    compatibility_rules: &[],
+}];
 
 #[cfg(test)]
 mod tests {

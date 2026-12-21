@@ -1,6 +1,6 @@
 # Metadata header (`MdObject`): wire specification and revisions
 
-Status: **confirmed by platform samples and tests** for revisions V0–V3.
+Status: **confirmed by platform samples and tests** for revisions V0–V4.
 Scope: the `MdObject` metadata header in CF/1CD/SQL metadata descriptor rows.
 This document is a format specification, not a description of the current
 production migration state.
@@ -53,6 +53,8 @@ struct MdObjectHeader {
     extended_configuration_object: Option<Uuid>, // None == NIL UUID
     property_states: Vec<(Uuid, PropertyState)>,
     added_values: Vec<(Uuid, PropertyState, Brace)>,
+    manual_check_properties: Vec<Uuid>,      // V4 CheckedManual GUIDs
+    action_on_configuration_object_missing: ActionOnConfigurationObjectMissing,
 }
 ```
 
@@ -60,12 +62,19 @@ EDT `MdObject` fields and their brace binding:
 
 | Field | XML / EDT | Wire representation |
 |---|---|---|
-| `uuid` | root `uuid` attribute | `{0,0,<uuid>}` in V0, `{1,0,<uuid>}` in V2, V3 and the fixed layout with tag `4`. V1 accepts both. |
+| `uuid` | root `uuid` attribute | `{0,0,<uuid>}` in V0, `{1,0,<uuid>}` in V1–V4. V1 accepts both. |
 | `name` | `<Name>` / `<name>` | header member 2, quoted string |
 | `synonym` | `<Synonym>` / `<synonym>` | member 3, localized string |
 | `comment` | `<Comment>` / `<comment>` | member 4, quoted string |
-| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | Tail member `belonging` (`0` for native, `1` for adopted) in V1–V3 and the fixed layout with tag `4`. |
-| `extendedConfigurationObject` | `<ExtendedConfigurationObject>` / `<extendedConfigurationObject>` | V2/V3 tail `extendedUuid` (`NIL` means identity mapping) |
+| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | Tail member `belonging` (`0` for native, `1` for adopted) in V1–V4. |
+| `extendedConfigurationObject` | `<ExtendedConfigurationObject>` / `<extendedConfigurationObject>` | V2–V4 tail `extendedUuid` (`NIL` means identity mapping) |
+| `manual_check_properties` | `<xr:PropertyState>` with `<xr:State>CheckedManual</xr:State>` | V4 tail `K, (propertyGUID) * K` |
+| `actionOnConfigurationObjectMissing` | `<ActionOnConfigurationObjectMissing>` | V4 trailing enum code: `Error=0`, `Warning=1`, `Ignore=2`, `Auto=3` |
+
+`ActionOnConfigurationExtensionChangeError` is not part of the header: it is
+the trailing enum field of `CommonTemplate` revision 5 and `BasicForm`
+revision 15 (`Error=0`, `Warning=1`, `Ignore=2`), projected to XML 2.22 as
+`<ActionOnConfigurationExtensionChangeError>`.
 
 In the class archive `MdClass.xcore` (versions 2020.1 through 2026.1 were
 compared):
@@ -98,27 +107,28 @@ Identity policy by revision:
 | Identity | Shape | Allowed in |
 |---|---|---|
 | legacy | `{0,0,<uuid>}` | V0, V1 |
-| current | `{1,0,<uuid>}` | V1, V2, V3, fixed 8.5.4 layout |
+| current | `{1,0,<uuid>}` | V1, V2, V3, V4 |
 
 Writer canonicalizes the identity to `{1,0,<uuid>}`. Legacy identity is
 accepted for reading only.
 
 ## 4. Revision table
 
-`MD_HEADER_REVISIONS` defines V0 through V3. The 8.5.4 adapter maps one
-fixed layout with tag `4` to V3. Unknown layouts fail closed.
+`MD_HEADER_REVISIONS` defines V0 through V4. V4 is the variable-length 8.5.4
+layout; every counted section may be non-empty. Unknown revisions or malformed
+lengths fail closed.
 
 | Revision | Tag | Identity policy | Tail after `comment` | Write |
 |---|---:|---|---|---|
 | V0 | `0` | legacy only | none | decode-only |
 | V1 | `1` | legacy or current | `belonging, N, (guid, state) * N` | decode-only |
 | V2 | `2` | current only | `belonging, N, (guid, state) * N, extendedUuid` | V2/V3 |
-| V3 | `3` | current only | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M` | V3 (canonical) |
-| V4 (8.5.4) | `4` | current only | `belonging, 0, extendedUuid, 0, 0, 3` | XML 2.22 descriptor adapter |
+| V3 | `3` | current only | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M` | V3 (older profiles) |
+| V4 (8.5.4) | `4` | current only | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M, K, (guid) * K, action` | V4 (`V8_5_4`) |
 
 Writer support is deliberately narrower than reader support: legacy V0/V1 are
-never emitted; canonical output is V3; V2 can be emitted when the target
-requires it and has no representation for added values.
+never emitted. `MdHeaderRevision::for_profile` selects V4 for `V8_5_4` and V3
+for earlier profiles; `WriteTarget::V4` also selects V4 directly.
 
 ## 5. Revision V0
 
@@ -336,8 +346,7 @@ meanings:
 
 ### Reader
 
-The reader uses the section order in the revision table. It applies the
-rule for tag `4` below before looking up the revision.
+The reader uses the section order in the revision table.
 
 1. unwrap a two-member configuration wrapper `{0,{...}}`;
 2. read the revision tag and dispatch to the revision spec;
@@ -349,6 +358,8 @@ rule for tag `4` below before looking up the revision.
      validate and drop legacy pairs;
    - `ExtendedObject` — decode UUID, NIL → `None`;
    - `AddedValues` — read `M` triples;
+   - `ManualCheckProperties` — read `K` UUIDs;
+   - `ActionOnConfigurationObjectMissing` — decode one of `0..=3`;
 5. reject any unconsumed trailing fields;
 6. validate canonical invariants (uuid shapes, state conflicts, notify GUIDs,
    native object has no extension tail fields).
@@ -367,17 +378,27 @@ The writer takes a target `MdHeaderRevision`:
   projection (for example added values when targeting V2); no private
   downgrade logic is needed.
 
-### Tag `4` in 8.5.4 descriptors
+### V4 variable layout in 8.5.4 descriptors
 
-`decode_with_revision` accepts exactly 11 members for tag `4`. It checks the
-final `0,3`, validates the first nine members under V3 rules and reports V3.
-Both counts must be zero, so this layout cannot carry property states or
-added values.
+V4 is not a fixed 11-member layout. Its length is:
 
-Both `WriteTarget` presets V3 and V4 emit a V3 header. V4 selects a different
-schema revision for field projection. When compiling XML 2.22 descriptors,
-`descriptor_for_dialect` changes the tag of matching nine-member V3 headers
-to `4` and appends `0,3`. Longer adoption tails stay in V3.
+```text
+fixed fields 5 + 2 (belonging, N) + 2*N + 1 (extendedUuid) + 1 (M) + 3*M
+             + 1 (K) + K + 1 (action)
+           = 11 + 2*N + 3*M + K
+```
+
+Observed extension samples include 11-member native headers (`N=M=K=0`),
+15-member adopted `CommonTemplate`/`Language` headers (`N=2`), 21-member
+`Configuration` headers (`N=5`), and a 30-member adopted `CommonModule` header
+with `K=1` (`ManualCheckProperties`).
+
+The writer emits V4 for profile `V8_5_4` (or when `WriteTarget::V4` is
+requested), carrying the manual-check list and the action enum in the tail.
+When compiling XML 2.22 descriptors, `descriptor_for_dialect` maps XML
+`CheckedManual` property states to the `K` list and maps
+`<ActionOnConfigurationObjectMissing>` to the trailing code. Older targets use
+V3 and drop the V4-only fields by target projection.
 
 ## 11. Platform behavior during revision upgrades
 
@@ -405,7 +426,7 @@ Observed platform (8.3.27.2170) behavior:
 
 The following are rejected:
 
-- an unknown tag or a tag `4` header with the wrong length or suffix.
+- an unknown tag, an unknown V4 action code, or malformed counted lists;
 - V0 with current identity `{1,0,U}` or any tail fields;
 - V1/V2/V3 with an identity forbidden by that revision;
 - malformed identity (wrong arity, member 1 not `0`, bad UUID);
@@ -445,13 +466,16 @@ two-member `{0,{...}}` is a wrapper; a V0 header has at least five members.
   - malformed/unknown headers fail closed;
   - legacy revisions are decode-only;
   - Style pilot fields and transient `style`/`suppressObject`;
-  - V3 header output for both `WriteTarget` presets.
-- `crates/ibcmd-schema/src/metadata_record_upgrades.rs` defines the `file_854`
-  layout used by `crates/ibcmd-metadata-model/src/metadata_model/mod.rs`.
-- `crates/ibcmd-ir/tests/simple_flat_mdobjects.rs` constructs a `CommonTemplate`
-  row with record tag `5` and header tag `4`. The XML and EDT codec tests use
-  synthetic V4 fields to check projection. The platform samples below cover
-  V0 through V3.
+  - V4 variable headers: native, adopted with `N`, `M`, and `K` lists,
+    action enum round-trip, V3 projection, and profile-selected write target.
+- `crates/ibcmd-ir/tests/simple_flat_mdobjects.rs` constructs `CommonTemplate`
+  rows with record tag `5` and header tag `4`, and exercises 8.5.4 Role
+  revision 6 with a V4 header. The XML and EDT codec tests use synthetic V4
+  fields to check projection.
+- Extension CFE samples in `crates/ibcmd-dump/src/mssql_dump/extension/` and
+  `src/extension/build.rs` tests cover XML 2.22 `ActionOnConfigurationObjectMissing`,
+  `ActionOnConfigurationExtensionChangeError`, `CheckedManual`, and V4 header
+  round-trips.
 - Unit tests in `crates/ibcmd-format-schema/src/md_object.rs`:
   revision table completeness, Style inheritance/transients, schema revision
   projection.
@@ -469,6 +493,7 @@ checks):
 | V2 sample A | `{2,{1,0,U},Name,Syn,Comment,0,N,pairs,<nil>}` | 85 headers (79 empty, 6 pairs) | all decode; 85/85 compare with platform rebuild; 0 mismatches |
 | V2 sample B | same V2 layout, newer record versions | 85 headers | same result; 0 mismatches |
 | V3 sample | `{3,{1,0,U},Name,Syn,Comment,0,0,<nil>,0}` | 85 headers | all canonical; 0 mismatches |
+| V4 sample (8.5.4) | `{4,{1,0,U},Name,Syn,Comment,0,0,<nil>,0,0,3}` plus variable adopted tails with `K` and action | 6-role configuration and extension CFE samples | all decode/export; 6/6 CommonTemplate XML identical to reference, Role revision 6 retained |
 
 Platform XML round-trip evidence (StyleItem; private UUIDs omitted):
 

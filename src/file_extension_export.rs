@@ -238,6 +238,7 @@ fn infer_dialect(db: &mut FileDb, name: &str) -> Result<InfobaseConfigSourceVers
             InfobaseConfigSourceVersion::V2_20
         }
         80501 => InfobaseConfigSourceVersion::V2_21,
+        80504 => InfobaseConfigSourceVersion::V2_22,
         _ => bail!("unclassified File extension CAS storage profile"),
     };
     if version == InfobaseConfigSourceVersion::V2_21 && selected.name != name {

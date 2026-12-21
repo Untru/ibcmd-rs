@@ -37,7 +37,8 @@ use ibcmd_format_schema::common_command::{
 use ibcmd_format_schema::extension_properties::tabular_section_inherits_line_number_length;
 use ibcmd_format_schema::external_data_source as eds;
 use ibcmd_format_schema::md_object::{
-    F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdHeaderRevision,
+    F_ACTION_ON_CONFIGURATION_OBJECT_MISSING, F_COMMENT, F_EXTENDED_OBJECT, F_NAME,
+    F_OBJECT_BELONGING, F_SYNONYM, MdHeaderRevision,
 };
 use ibcmd_format_schema::{
     BraceSlot, DESIGN_TIME_REFERENCE_CLASS_ID, FieldId, ObjectKind, ProducedTypeSpec, ProfileId,
@@ -790,12 +791,14 @@ pub fn encode_db_object_row_with_builtins(
                 owner_items.push(Brace::atom(revision.revision_tag));
             }
             SlotAccounting::Header => {
-                owner_items
-                    .push(build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?);
+                owner_items.push(
+                    build_header_from_ir(object, schema)?
+                        .encode_to(MdHeaderRevision::for_profile(profile))?,
+                );
             }
             SlotAccounting::WrappedHeader => {
-                let header =
-                    build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?;
+                let header = build_header_from_ir(object, schema)?
+                    .encode_to(MdHeaderRevision::for_profile(profile))?;
                 owner_items.push(brace_list![Brace::num(0), header]);
             }
             SlotAccounting::GeneratedTypeId(category) => {
@@ -1481,7 +1484,8 @@ pub fn encode_attribute_body(
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    let header = build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?;
+    let header = build_header_from_ir(object, schema)?
+        .encode_to(MdHeaderRevision::for_profile(schema.profile))?;
     let pattern = match object.get(F_TYPE).and_then(IrValue::as_type_pattern) {
         Some(p) => p.clone(),
         None if object.kind == ObjectKind::Constant && object.is_adopted() => {
@@ -1946,7 +1950,10 @@ pub fn encode_tabular_section_item(
         Brace::uuid(&ts_gen.value_id),
         Brace::uuid(&row_gen.type_id),
         Brace::uuid(&row_gen.value_id),
-        brace_list![Brace::num(0), header.encode_to(MdHeaderRevision::V3)?],
+        brace_list![
+            Brace::num(0),
+            header.encode_to(MdHeaderRevision::for_profile(profile))?
+        ],
         fill_checking,
         std_attrs,
         tool_tip,
@@ -2257,6 +2264,19 @@ fn populate_header_fields(object: &mut IrObject, header: &MdObjectHeader, schema
                     object.set(spec.id, IrValue::Uuid(base.clone()));
                 }
             }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing
+                if header.belonging == ObjectBelonging::Adopted =>
+            {
+                object.set(
+                    spec.id,
+                    IrValue::Enum(Some(
+                        header
+                            .action_on_configuration_object_missing
+                            .xml_name()
+                            .to_owned(),
+                    )),
+                );
+            }
             _ => {}
         }
     }
@@ -2301,6 +2321,18 @@ fn build_header_from_ir(object: &IrObject, schema: &ResolvedSchema) -> Result<Md
                     && !value.eq_ignore_ascii_case(NIL_UUID)
                 {
                     header.extended_configuration_object = Some(value.to_ascii_lowercase());
+                }
+            }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing => {
+                if let Some(value) = object
+                    .get(F_ACTION_ON_CONFIGURATION_OBJECT_MISSING)
+                    .and_then(IrValue::as_str)
+                {
+                    header.action_on_configuration_object_missing =
+                        crate::md_header::ActionOnConfigurationObjectMissing::from_xml(value)
+                            .ok_or_else(|| {
+                                anyhow!("unknown ActionOnConfigurationObjectMissing {value:?}")
+                            })?;
                 }
             }
             _ => {}

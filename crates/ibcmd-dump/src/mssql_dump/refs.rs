@@ -796,6 +796,7 @@ fn adopted_register_period_uses_base_only_when_uncontrolled() {
                 .collect(),
             extended_object: Some(base_id.into()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let mut context = ExtensionContext::new([header]);
         if let Some(periodical) = periodical {
@@ -863,6 +864,7 @@ fn adopted_catalogue_without_base_distinguishes_inherited_and_explicit_zero_leng
             properties: state.into_iter().map(|s| (guid.to_owned(), s)).collect(),
             extended_object: None,
             added_values: Vec::new(),
+            ..Default::default()
         }]);
         let fields =
             field_declarations_of_row(&row, &BTreeMap::new(), &BTreeMap::new(), Some(&context));
@@ -3728,19 +3730,54 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
     // root counts two (its command interfaces, state 3) under a `{2,…}`
     // header; 8.3.27.2214 prints no trace of them for a configuration (its
     // native Configuration.xml, and the root it saves back is `…,0,0,<nil>,0`).
+    let tag = header.first().map(|field| field.trim());
     let Some(pairs) = header
         .get(6)
         .and_then(|field| field.trim().parse::<usize>().ok())
     else {
         return false;
     };
-    let Some(nil_at) = pairs.checked_mul(2).and_then(|len| len.checked_add(7)) else {
+    let Some(extended_at) = pairs.checked_mul(2).and_then(|len| len.checked_add(7)) else {
         return false;
     };
-    let header_has_trailing_default = match header.len().checked_sub(nil_at) {
-        Some(2) => true,
-        Some(1) => false,
-        _ => return false,
+    if header.get(extended_at).map(|field| field.trim())
+        != Some("00000000-0000-0000-0000-000000000000")
+    {
+        return false;
+    }
+    let tail_valid = match tag {
+        Some("2") => header.len() == extended_at + 1,
+        Some("3") => header
+            .get(extended_at + 1)
+            .and_then(|field| field.trim().parse::<usize>().ok())
+            .and_then(|added| {
+                added
+                    .checked_mul(3)
+                    .and_then(|len| len.checked_add(extended_at + 2))
+            })
+            .is_some_and(|end| header.len() == end),
+        Some("4") => (|| {
+            let added = header.get(extended_at + 1)?.trim().parse::<usize>().ok()?;
+            let manual_at = extended_at
+                .checked_add(2)?
+                .checked_add(added.checked_mul(3)?)?;
+            let manual = header.get(manual_at)?.trim().parse::<usize>().ok()?;
+            let action_at = manual_at.checked_add(1)?.checked_add(manual)?;
+            let action = header.get(action_at)?.trim();
+            if header.len() != action_at + 1 || !matches!(action, "0" | "1" | "2" | "3") {
+                return None;
+            }
+            if !header
+                .get(manual_at + 1..action_at)?
+                .iter()
+                .all(|field| parse_non_zero_uuid(field.trim()).is_some())
+            {
+                return None;
+            }
+            Some(header.len())
+        })()
+        .is_some(),
+        _ => false,
     };
     let pairs_are_states = (0..pairs).all(|index| {
         header
@@ -3750,12 +3787,7 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
                 .get(8 + 2 * index)
                 .is_some_and(|field| matches!(field.trim(), "2" | "3"))
     });
-    if header.first().map(|field| field.trim())
-        != Some(if header_has_trailing_default {
-            "3"
-        } else {
-            "2"
-        })
+    if !tail_valid
         || header
             .get(2)
             .and_then(|field| parse_1c_quoted_string(field.trim()))
@@ -3767,10 +3799,6 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
             .is_none()
         || header.get(5).map(|field| field.trim()) != Some("0")
         || !pairs_are_states
-        || header.get(nil_at).map(|field| field.trim())
-            != Some("00000000-0000-0000-0000-000000000000")
-        || (header_has_trailing_default
-            && header.get(nil_at + 1).map(|field| field.trim()) != Some("0"))
     {
         return false;
     }

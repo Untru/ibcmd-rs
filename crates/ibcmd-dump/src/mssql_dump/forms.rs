@@ -94,6 +94,12 @@ fn form_declaration(fields: &[&str], direct: bool) -> Option<FormDeclaration> {
             Field(form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE) if direct => {
                 form::INTERFACE_COMPATIBILITY_MODE_VALUES.from_brace(value)?;
             }
+            Field(
+                ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
+            ) => {
+                ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_VALUES
+                    .from_brace(value)?;
+            }
             ConstDefault(expected) if value != expected => return None,
             _ => {}
         }

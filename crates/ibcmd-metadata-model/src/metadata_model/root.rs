@@ -1370,7 +1370,15 @@ mod tests {
                 assert_eq!(model.get(field).and_then(IrValue::as_str), Some(value));
             }
             if tag == "76" {
-                assert_eq!(decode_tuple(&row, shape.schema(true), &names)?, model);
+                let mut expected_model = model.clone();
+                expected_model.set(
+                    ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_OBJECT_MISSING,
+                    IrValue::Enum(Some("Auto".into())),
+                );
+                assert_eq!(
+                    decode_tuple(&row, shape.schema(true), &names)?,
+                    expected_model
+                );
                 let mut patch = IrObject::new(ObjectKind::Configuration, module);
                 patch.set(cfg::F_VERSION, IrValue::Str("1.1".into()));
                 let updated = patch_tuple_fields(&row, &patch, ProfileId::V8_5_4, &names)?;
