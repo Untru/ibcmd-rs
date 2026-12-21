@@ -7485,7 +7485,7 @@ mod tests {
 
     #[test]
     fn sparse_version_patch_preserves_neighbors_and_revision_scope() -> anyhow::Result<()> {
-        use ibcmd_restructure::brace::parse_row;
+        use ibcmd_restructure::brace::{parse_row_strict, serialize_row};
 
         let xml = br#"<MetaDataObject><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
             <Properties><Name>App</Name><Version>new</Version></Properties>
@@ -7494,16 +7494,18 @@ mod tests {
             {9cd510cd-abfc-11d4-9434-004095e12fc7,{1,{TAG,
             {0,{3,{1,0,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},"App",{0},""}},
             0,0,0,0,0,0,0,0,0,0,0,0,"vendor","old","url"}}}}"#;
+        // Feed the patcher the actual stored row (BOM and CRLF, no indentation).
+        let stored = |tag: &str, version: &str| -> anyhow::Result<Vec<u8>> {
+            let text = row.replace("TAG", tag).replace("old", version);
+            Ok(serialize_row(&parse_row_strict(text.as_bytes())?))
+        };
         for tag in ["63", "67", "68", "76"] {
-            let base = row.replace("TAG", tag);
-            let packed = super::patch_metadata_header_blob(&deflate_raw(base.as_bytes())?, xml)?;
-            assert_eq!(
-                parse_row(&inflate_raw(&packed.blob)?)?,
-                parse_row(base.replace("old", "new").as_bytes())?
-            );
+            let base = deflate_raw(&stored(tag, "old")?)?;
+            let packed = super::patch_metadata_header_blob(&base, xml)?;
+            assert_eq!(inflate_raw(&packed.blob)?, stored(tag, "new")?);
         }
-        let unknown = row.replace("TAG", "79");
-        let result = super::patch_metadata_header_blob(&deflate_raw(unknown.as_bytes())?, xml);
+        let unknown = deflate_raw(&stored("79", "old")?)?;
+        let result = super::patch_metadata_header_blob(&unknown, xml);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no evidenced Version slot"));
         Ok(())
