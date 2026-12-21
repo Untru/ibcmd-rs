@@ -83,8 +83,10 @@ or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
 - **Historical records.** The IR reads form descriptor revision 12 and the
   stored wrappers of tabular section attributes and task addressing
   attributes. The index uses the parent collection to distinguish
-  ambiguous tags. `ibcmd-dump` retains adapters for root section identities
-  in `upgrade.rs` and for the shared child record 25 in `legacy_child.rs`.
+  ambiguous tags. Both the IR and the reference index read attribute
+  bodies 25 and 27 as stored, using the revisions in `basic_feature`.
+  Register owner projections use the named slots in `information_register`.
+  `ibcmd-dump` retains root section identity adapters in `upgrade.rs`.
 
 ## Lossless and opaque data
 

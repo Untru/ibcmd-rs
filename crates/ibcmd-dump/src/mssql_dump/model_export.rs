@@ -1901,6 +1901,25 @@ mod tests {
             r#"{{2,{head},{{"Pattern",{{"B"}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,{nil},2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"U"}},0"#
         );
         let resolver = MapResolver::default();
+        // Exercise the retired layout guard through the actual IR decoder.
+        for malformed in [
+            format!("{body},0"),
+            body.replacen("{2,", "{3,", 1),
+            body.replacen(r#",{"Pattern",{"B"}}"#, "", 1),
+        ] {
+            let item = format!("{{{{6,{{25,{malformed}}},0,1}},0}}");
+            let stored = parse_row(item.as_bytes())?;
+            assert!(
+                decode_attribute_item(
+                    &stored,
+                    TabularSectionAttribute,
+                    ProfileId::V8_3_27,
+                    owner,
+                    &resolver,
+                )
+                .is_err()
+            );
+        }
         for raw_body in [format!("{{25,{body}}}"), format!("{{27,{body},0,0}}")] {
             for (kind, tag, tail, history) in [
                 (TabularSectionAttribute, "6", "0,1", Some("Use")),

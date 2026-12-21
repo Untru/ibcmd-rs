@@ -19250,20 +19250,6 @@ pub mod metadata_storage_facts {
         }
     }
 
-    /// Information register periodicity code to XML spelling.
-    pub fn information_register_periodicity_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("Nonperiodical"),
-            "1" => Some("Year"),
-            "2" => Some("Quarter"),
-            "3" => Some("Month"),
-            "4" => Some("Day"),
-            "5" => Some("Second"),
-            "6" => Some("RecorderPosition"),
-            _ => None,
-        }
-    }
-
     /// Calculation register periodicity code to XML spelling.
     pub fn calculation_register_periodicity_xml(value: &str) -> Option<&'static str> {
         match value.trim() {
@@ -19665,37 +19651,6 @@ pub mod metadata_child_storage_facts {
         }
     }
 
-    /// Common typed-child revision 25 is the 21-member predecessor of revision
-    /// 27. The latter appends Auto create-on-input and choice-history codes.
-    #[derive(Clone, Copy, Debug)]
-    pub struct LegacyTypedMetadataChildLayout {
-        pub typed_payload_slot: usize,
-        pub following_members_slot: usize,
-        pub current_revision: &'static str,
-        pub appended_defaults: &'static [&'static str],
-    }
-
-    impl LegacyTypedMetadataChildLayout {
-        pub const RECORD_START: &'static [u8] = b"{25,";
-
-        pub fn from_fields(fields: &[&str]) -> Option<Self> {
-            if fields.len() != 21 || fields.first()?.trim() != "25" {
-                return None;
-            }
-            Some(Self {
-                typed_payload_slot: 1,
-                following_members_slot: 2,
-                current_revision: "27",
-                appended_defaults: &["0", "0"],
-            })
-        }
-
-        /// The typed payload still requires the adapter to parse its nested header.
-        pub fn typed_payload_is_valid(fields: &[&str]) -> bool {
-            fields.len() == 3 && fields[0].trim() == "2"
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -19741,25 +19696,6 @@ pub mod metadata_child_storage_facts {
                     assert_eq!(family.field_name(&code.to_string()), Some(*name));
                 }
             }
-        }
-
-        #[test]
-        fn legacy_typed_child_layout_refuses_incomplete_records() {
-            let mut fields = vec![""; 21];
-            fields[0] = "25";
-            let layout = LegacyTypedMetadataChildLayout::from_fields(&fields).unwrap();
-            assert_eq!(fields.len() + layout.appended_defaults.len(), 23);
-            fields.push("");
-            assert!(LegacyTypedMetadataChildLayout::from_fields(&fields).is_none());
-            assert!(LegacyTypedMetadataChildLayout::typed_payload_is_valid(&[
-                "2", "{header}", "pattern"
-            ]));
-            assert!(!LegacyTypedMetadataChildLayout::typed_payload_is_valid(&[
-                "2", "{header}"
-            ]));
-            assert!(!LegacyTypedMetadataChildLayout::typed_payload_is_valid(&[
-                "3", "{header}", "pattern"
-            ]));
         }
     }
 }
