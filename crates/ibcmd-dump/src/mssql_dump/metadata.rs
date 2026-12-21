@@ -510,7 +510,6 @@ pub(super) struct MetadataHeader {
     pub(super) name: String,
     pub(super) synonyms: Vec<(String, String)>,
     pub(super) comment: String,
-    pub(super) template_type_code: Option<u32>,
 }
 
 pub(super) fn parse_metadata_object_code(text: &str) -> Option<u32> {
@@ -735,8 +734,9 @@ fn classify_object_fields(
             Some(("ScheduledJob", "ScheduledJobs"))
         }
         4 if is_form_metadata_text(text, uuid) => Some(("CommonForm", "CommonForms")),
-        4 if is_common_template_metadata_fields(fields, uuid) => {
-            Some(("CommonTemplate", "CommonTemplates"))
+        _ if template_fields(fields, uuid).is_some_and(|template| template.common) => {
+            use ibcmd_format_schema::common_template;
+            Some((common_template::KIND, common_template::SOURCE_FOLDER))
         }
         4 if header_index == Some(1) => Some(("CommonPicture", "CommonPictures")),
         5 => Some(("CommonAttribute", "CommonAttributes")),
@@ -920,7 +920,6 @@ pub(super) fn parse_metadata_header_after_identity(
         name,
         synonyms,
         comment,
-        template_type_code: template_type_code_from_metadata_text(text, uuid),
     })
 }
 

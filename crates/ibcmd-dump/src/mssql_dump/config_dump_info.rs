@@ -1287,7 +1287,6 @@ mod tests {
                 name: owner.to_owned(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some("AccumulationRegister".to_owned()),
             folder: None,

@@ -19665,11 +19665,6 @@ pub mod metadata_child_storage_facts {
         }
     }
 
-    pub fn common_template_record(fields: &[&str]) -> bool {
-        matches!(fields, [version, _, _] if version.trim() == "4")
-            || matches!(fields, [version, _, _, flag] if version.trim() == "5" && flag.trim() == "1")
-    }
-
     /// Common typed-child revision 25 is the 21-member predecessor of revision
     /// 27. The latter appends Auto create-on-input and choice-history codes.
     #[derive(Clone, Copy, Debug)]

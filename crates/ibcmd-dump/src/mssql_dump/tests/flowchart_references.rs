@@ -24,7 +24,6 @@ fn task_identity_markers_preserve_both_addressing_values() {
                 name: "Example".into(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some("Task".into()),
             folder: Some("Tasks"),
