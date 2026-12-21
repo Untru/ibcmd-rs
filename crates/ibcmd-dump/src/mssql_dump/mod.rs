@@ -335,7 +335,6 @@ const STD_PICTURE_CUSTOMIZE_LIST_UUID: &str = "f04794cb-c198-4172-86c3-649386013
 // Platform serialized-value type IDs, independent of metadata in any infobase.
 const DESIGN_TIME_REF_TYPE_UUID: &str = "5c14e26f-099b-4d37-84a6-b433d87400da";
 const FIXED_ARRAY_TYPE_UUID: &str = "4500381b-db30-4a10-9db4-990038032acf";
-const METADATA_OBJECT_REF_TYPE_UUID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
 // Platform types serialized in DataProcessor Attribute patterns. Only the one
 // name whose prefix the metadata-root document fixes stays here: `Chart` at
 // depth 7. SettingsComposer stays on its stricter owner-wide admission path
@@ -11931,7 +11930,7 @@ fn parse_exchange_plan_u32(value: &str) -> Option<u32> {
     u32::try_from(parse_information_register_usize(value)?).ok()
 }
 
-fn resolve_exchange_plan_index_reference(
+fn resolve_journal_document_reference(
     uuid: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
@@ -12631,10 +12630,6 @@ fn parse_information_register_owner_fields<'a>(
     }
 
     Some(OwnerFields { revision, owner })
-}
-
-fn information_register_uuid_matches(value: &str, expected: &str) -> bool {
-    parse_information_register_uuid(value).is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
 /// The standard attributes every information register root declares, in the
@@ -14363,19 +14358,16 @@ fn parse_document_journal_registered_documents(
     value: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
-    let fields = split_information_register_braced_fields(value)?;
-    if fields.first()?.trim() != "0" {
-        return None;
-    }
-    let count = parse_information_register_usize(fields.get(1)?)?;
-    if fields.len() != count.checked_add(2)? {
-        return None;
-    }
+    use ibcmd_format_schema::document_journal::F_REGISTERED_DOCUMENTS;
+    use ibcmd_ir::db_object_codec::checked_reference_ids;
 
+    let list = ibcmd_restructure::brace::parse_row_strict(value.trim().as_bytes()).ok()?;
+    let ids = checked_reference_ids(&list, F_REGISTERED_DOCUMENTS).ok()?;
     let mut seen = BTreeSet::new();
-    let mut documents = Vec::with_capacity(count);
-    for field in fields.iter().skip(2) {
-        let reference = parse_document_journal_typed_reference(field, object_refs)?;
+    let mut documents = Vec::new();
+    for id in ids {
+        let uuid = parse_information_register_non_zero_uuid(id.ok()?)?;
+        let reference = resolve_journal_document_reference(&uuid, object_refs)?;
         let name = reference.strip_prefix("Document.")?;
         if name.is_empty() || name.contains('.') || !seen.insert(reference.to_lowercase()) {
             return None;
@@ -14383,25 +14375,6 @@ fn parse_document_journal_registered_documents(
         documents.push(reference);
     }
     Some(documents)
-}
-
-fn parse_document_journal_typed_reference(
-    value: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    let typed = split_information_register_braced_fields(value)?;
-    if typed.len() != 3
-        || parse_information_register_quoted_string(typed.first()?)? != "#"
-        || !information_register_uuid_matches(typed.get(1)?, METADATA_OBJECT_REF_TYPE_UUID)
-    {
-        return None;
-    }
-    let target = split_information_register_braced_fields(typed.get(2)?)?;
-    if target.len() != 2 || target.first()?.trim() != "1" {
-        return None;
-    }
-    let uuid = parse_information_register_non_zero_uuid(target.get(1)?)?;
-    resolve_exchange_plan_index_reference(&uuid, object_refs)
 }
 
 /// The enumeration's standard attributes are the fixed pair `Order`, `Ref`.

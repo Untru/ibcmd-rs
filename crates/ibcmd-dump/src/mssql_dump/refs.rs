@@ -542,21 +542,29 @@ fn document_journal_registered_documents_from_text(
     header: &MetadataHeader,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
+    use ibcmd_format_schema::{SlotAccounting, document_journal};
     let root_fields = split_information_register_braced_fields(text)?;
-    if root_fields.len() != 7
+    let collections = document_journal::COLLECTIONS.len();
+    if root_fields.len() != collections + 3
         || root_fields.first()?.trim() != "1"
-        || root_fields.get(2)?.trim() != "4"
+        || root_fields.get(2)?.trim() != collections.to_string()
     {
         return None;
     }
     let owner_fields = split_information_register_braced_fields(root_fields.get(1)?)?;
-    if owner_fields.len() != 17
-        || owner_fields.first()?.trim() != "26"
-        || metadata_header_field_index(&owner_fields, &header.uuid) != Some(3)
+    // The declaration index admits the canonical revision only.
+    let revision = &document_journal::BASE.revision;
+    let identity = revision
+        .slots
+        .iter()
+        .position(|slot| *slot == SlotAccounting::WrappedHeader)?;
+    if owner_fields.len() != revision.arity
+        || owner_fields.first()?.trim() != revision.revision_tag
+        || metadata_header_field_index(&owner_fields, &header.uuid) != Some(identity)
     {
         return None;
     }
-    let header_wrapper = split_information_register_braced_fields(owner_fields.get(3)?)?;
+    let header_wrapper = split_information_register_braced_fields(owner_fields.get(identity)?)?;
     if header_wrapper.len() != 2 || header_wrapper.first()?.trim() != "0" {
         return None;
     }
@@ -568,7 +576,48 @@ fn document_journal_registered_documents_from_text(
     {
         return None;
     }
-    parse_document_journal_registered_documents(owner_fields.get(6)?, object_refs)
+    let fields = super::OwnerFields {
+        revision,
+        owner: owner_fields,
+    };
+    parse_document_journal_registered_documents(
+        fields.get(document_journal::F_REGISTERED_DOCUMENTS)?,
+        object_refs,
+    )
+}
+
+#[test]
+fn journal_index_checks_typed_document_references_before_expanding_names() {
+    let own = "10000000-0000-4000-8000-000000000001";
+    let doc = "20000000-0000-4000-8000-000000000002";
+    let class = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID.to_uppercase();
+    let reference = format!(r##"{{"#",{class},{{1,{doc}}}}}"##);
+    let head =
+        format!(r#"{{3,{{1,0,{own}}},"Log",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#);
+    let header = parse_information_register_owner_header(&head).unwrap();
+    let read = |version: &str, list: &str, name: &str| {
+        let entries = BTreeMap::from([(doc.to_owned(), name.to_owned())]);
+        let row = format!(
+            "{{1,{{{version},0,0,{{0,{head}}},0,0,{list},0,0,0,0,0,0,0,0,0,0}},4,{{0}},{{0}},{{0}},{{0}}}}"
+        );
+        document_journal_registered_documents_from_text(&row, &header, &entries)
+    };
+    let valid = format!("{{0,1,{reference}}}");
+    assert_eq!(
+        read("26", &valid, "Document.Sale"),
+        Some(vec!["Document.Sale".to_owned()])
+    );
+    assert_eq!(read("26", "{0,0}", ""), Some(Vec::new()));
+    assert_eq!(read("25", &valid, "Document.Sale"), None);
+    assert_eq!(read("26", &valid, "Catalog.Sale"), None);
+    for invalid in [
+        format!("{{0,2,{reference},{reference}}}"),
+        valid.replace(&class, own),
+        valid.replace("{1,", "{0,"),
+        valid.replace("{0,1,", "{0,2,"),
+    ] {
+        assert_eq!(read("26", &invalid, "Document.Sale"), None);
+    }
 }
 
 /// Reads the common metadata-child `PasswordMode` member without interpreting
