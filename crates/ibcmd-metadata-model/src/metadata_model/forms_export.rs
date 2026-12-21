@@ -439,6 +439,30 @@ mod tests {
     }
 
     #[test]
+    fn bare_forms_export_all_schema_revisions_without_losing_interface_mode() {
+        let header = r#"{3,{1,0,5f0bd9b1-0000-4000-8000-000000000040},"F",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}"#;
+        for (rev, tail, version, mode) in [
+            (12, "", "2.20", None),
+            (13, "", "2.21", Some("Any")),
+            (14, ",1", "2.21", Some("Taxi")),
+            (15, ",2,1", "2.22", Some("Version85")),
+        ] {
+            let raw = format!("{{1,{{{rev},{header},1,0,{{0}}{tail}}},0}}");
+            let row = crate::metadata_model::brace::parse_row(raw.as_bytes()).unwrap();
+            let export = ExportContext {
+                names: NameIndex::default(),
+                version: version.to_string(),
+                compat: Compat(8, 3, 27),
+            };
+            let decoded = decode("Form", &row, &export).unwrap();
+            let p = Element::child(&decoded, "Properties").unwrap();
+            assert_eq!(p.child_text("FormType"), Some("Ordinary"));
+            assert_eq!(p.child_text("IncludeHelpInContents"), Some("true"));
+            assert_eq!(p.child_text("UseInInterfaceCompatibilityMode"), mode);
+        }
+    }
+
+    #[test]
     fn an_8_3_form_record_exports_to_2_21_with_the_default_mode() {
         // ERP УХ 8.5 (compatibility 8.3.27) keeps record 13 under a 2.21 file.
         let row = crate::metadata_model::brace::parse_row(

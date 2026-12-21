@@ -23517,6 +23517,48 @@ fn type_spelling_rebases_form_filter_without_named_aliases() {
 }
 
 #[test]
+fn root_index_reads_compatibility_from_each_configuration_revision() {
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+    for (tag, arity, dialect, stored, expected) in [
+        (67, 60, V2_20, "80321", "Version8_3_21"),
+        (68, 61, V2_21, "80327", "Version8_3_27"),
+        (76, 77, V2_21, "80501", "Version8_5_1"),
+        (79, 81, V2_22, "80504", "Version8_5_4"),
+    ] {
+        let (uuid, text) =
+            flat_configuration_properties_text(tag, arity, &[(26, stored), (43, "80324")]);
+        let row = metadata::metadata_text_row_from_text(&uuid, text).unwrap();
+        assert_eq!(
+            configuration_compatibility_mode_from_texts(&[row], dialect).as_deref(),
+            Some(expected),
+            "revision {tag}"
+        );
+    }
+}
+
+#[test]
+fn root_index_uses_the_extension_mode_of_an_adopted_configuration() {
+    let header = r#"{0,{3,{1,0,20000000-0000-4000-8000-000000000001},"DemoApp",{0},"",1,0,00000000-0000-0000-0000-000000000000,0}}"#;
+    for (tag, arity) in [(67, 60), (68, 61), (76, 77), (79, 81)] {
+        let (uuid, text) = flat_configuration_properties_text(tag, arity, &[(1, header), (43, "80314")]);
+        let text = text.replace(
+            "10000000-0000-4000-8000-000000000001",
+            ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID,
+        );
+        let row = metadata::metadata_text_row_from_text(&uuid, text).unwrap();
+        assert_eq!(
+            configuration_compatibility_mode_from_texts(
+                &[row],
+                InfobaseConfigSourceVersion::V2_22
+            )
+            .as_deref(),
+            Some("Version8_3_14"),
+            "adopted revision {tag}"
+        );
+    }
+}
+
+#[test]
 fn eds_guard_compatibility_alias_does_not_pollute_foreign_types() {
     let (uuid, text) = flat_configuration_properties_text(68, 61, &[(26, "80320")]);
     let row = metadata::metadata_text_row_from_text(&uuid, text).unwrap();

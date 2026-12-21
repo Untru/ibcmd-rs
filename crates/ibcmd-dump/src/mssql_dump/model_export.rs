@@ -1894,6 +1894,71 @@ mod tests {
     }
 
     #[test]
+    fn historical_attribute_wrappers_reach_the_ir_and_name_index_as_stored() -> Result<()> {
+        use ibcmd_format_schema::{
+            ObjectKind::{AddressingAttribute, TabularSectionAttribute},
+            ProfileId, basic_db_object, task,
+        };
+        use ibcmd_ir::{db_object_codec::decode_attribute_item, ir::MapResolver, typed_value::OwnerContext};
+
+        let owner = OwnerContext { kind: "Task", full_name: "Task.Sample" };
+        let owner_id = "11111111-1111-4111-8111-111111111111";
+        let id = "22222222-2222-4222-8222-222222222222";
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let head = owner_header(id, "Item");
+        let body = format!(
+            r#"{{2,{head},{{"Pattern",{{"B"}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,{nil},2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"U"}},0"#
+        );
+        let resolver = MapResolver::default();
+        for raw_body in [format!("{{25,{body}}}"), format!("{{27,{body},0,0}}")] {
+            for (kind, tag, tail, history) in [
+                (TabularSectionAttribute, "6", "0,1", Some("Use")),
+                (TabularSectionAttribute, "7", "0,1,0", Some("DontUse")),
+                (TabularSectionAttribute, "7", "0,1", None),
+                (AddressingAttribute, "3", "0,00000000-0000-0000-0000-000000000000,1", Some("Use")),
+                (AddressingAttribute, "3", "0,00000000-0000-0000-0000-000000000000", None),
+            ] {
+                let class = if kind == AddressingAttribute {
+                    task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS
+                } else {
+                    basic_db_object::TS_ATTRIBUTES_COLLECTION_CLASS
+                };
+                let item = format!("{{{{{tag},{raw_body},{tail}}},0}}");
+                let collection = format!("{{{class},1,{item}}}");
+                let audited = metadata_text_row_from_text(owner_id, collection.clone()).unwrap();
+                let upgraded = upgrade_inflated_row(collection.as_bytes(), owner_id);
+                let indexed = upgraded.as_deref().unwrap_or(collection.as_bytes());
+                assert_eq!(audited.text.as_bytes(), indexed);
+                assert!(audited.text.contains(&format!("{{{tag},{{27,")));
+                let decode = |row| decode_attribute_item(row, kind, ProfileId::V8_3_27, owner, &resolver);
+                let stored = parse_row(item.as_bytes())?;
+                let Some(expected) = history else {
+                    assert!(decode(&stored).is_err());
+                    continue;
+                };
+                let raw = decode(&stored)?;
+                let adapted = parse_row(indexed)?;
+                let indexed_item = adapted.at(&[2]).unwrap();
+                assert_eq!(raw, decode(indexed_item)?);
+                assert_eq!(
+                    raw.get(basic_db_object::F_DATA_HISTORY).and_then(|v| v.as_str()),
+                    Some(expected)
+                );
+                if kind == AddressingAttribute {
+                    let child = parse_metadata_header_from_text(&audited.text, id).unwrap();
+                    let offset = audited.text.find(&format!("{{1,0,{id}}}")).unwrap();
+                    let name = standalone_child_reference(
+                        owner.kind, "Sample", owner_id, &audited.text, offset,
+                        &child, &BTreeMap::new(), &BTreeMap::new(),
+                    );
+                    assert_eq!(name.as_deref(), Some("Task.Sample.AddressingAttribute.Item"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn historical_owner_references_reach_the_dcs_index() {
         let id = "11111111-1111-4111-8111-111111111111";
         for (tag, arity, header, kind) in [
