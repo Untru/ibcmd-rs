@@ -891,7 +891,13 @@ fn automatic_register_list_marks_only_missing_fields_with_an_indexed_base() -> R
     for (table, path, periodical, period_path) in [
         (register, "~List.OldKey", Some(true), "List.Period"),
         (register, "~List.OldKey", None, "List.Period"),
-        (register, "~List.OldKey", Some(false), "~List.Period"),
+        // For an unresolved standard field the platform spells both aliases.
+        (
+            register,
+            "~List.OldKey",
+            Some(false),
+            "~List.Period~List.Период",
+        ),
         (
             "InformationRegister.Other",
             "List.OldKey",

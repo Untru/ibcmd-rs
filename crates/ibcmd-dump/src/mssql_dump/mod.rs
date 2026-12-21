@@ -3479,7 +3479,8 @@ fn dump_table_rows_with_options_mode(
     } else {
         MetadataObjectReferenceIndexes::default()
     };
-    if let Some(extension) = extension::active() {
+    let field_extension = extension::active();
+    if let Some(extension) = field_extension.as_deref() {
         extension.note_indexes(&type_index, &object_refs);
     }
     let (
@@ -3582,6 +3583,7 @@ fn dump_table_rows_with_options_mode(
                                                 metadata_texts,
                                                 &object_refs,
                                                 &type_index,
+                                                field_extension.as_deref(),
                                             )
                                             .written_as(source_version)
                                             .withholding_register_dimensions(
@@ -3634,8 +3636,8 @@ fn dump_table_rows_with_options_mode(
         externalize_help_references(&mut help_refs, owner);
     }
     let mut metadata_field_declarations = metadata_field_declarations;
-    if let Some(extension) = extension::active() {
-        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    if let Some(extension) = field_extension {
+        extension.inherit_table_fields(&mut metadata_field_declarations, &object_refs)?;
     }
     let information_register_field_refs = if extract_metadata_xml {
         build_information_register_field_reference_index_from_texts(
@@ -5118,11 +5120,13 @@ fn dump_table_rows_streamed(
     );
     let field_part_started = Instant::now();
     let field_part_cpu = process_cpu_ms();
+    let field_extension = extension::active();
     let mut metadata_field_declarations = if build_field_conversion_indexes {
         build_metadata_field_declaration_index_from_texts(
             &index_metadata_texts,
             &object_refs,
             &type_index,
+            field_extension.as_deref(),
         )
         .written_as(source_version)
         .withholding_register_dimensions(
@@ -5132,8 +5136,8 @@ fn dump_table_rows_streamed(
     } else {
         MetadataFieldDeclarationIndex::default()
     };
-    if let Some(extension) = extension::active() {
-        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    if let Some(extension) = field_extension {
+        extension.inherit_table_fields(&mut metadata_field_declarations, &object_refs)?;
     }
     timings.prepare_field_declarations_ms += elapsed_ms(field_part_started);
     cpu_add(

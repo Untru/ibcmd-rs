@@ -18094,12 +18094,18 @@ pub(super) fn exact_information_register_root_for_test(register_uuid: &str, tail
     )
 }
 
-pub(super) fn information_register_default_owner_tail_for_test() -> &'static str {
-    "00000000-0000-0000-0000-000000000000,\
-00000000-0000-0000-0000-000000000000,0,0,1,1,0,0,1,0,\
-{0},00000000-0000-0000-0000-000000000000,\
-00000000-0000-0000-0000-000000000000,\
-{0},{0},{0},{0},{0},0,0,0,0,0"
+pub(super) fn information_register_owner_tail_for_test(periodicity: &str) -> String {
+    let code = ibcmd_format_schema::information_register::PERIODICITY_VALUES
+        .from_xml(Some(periodicity))
+        .unwrap()
+        .brace;
+    format!(
+        "00000000-0000-0000-0000-000000000000,\
+         00000000-0000-0000-0000-000000000000,{code},0,1,1,0,0,1,0,\
+         {{0}},00000000-0000-0000-0000-000000000000,\
+         00000000-0000-0000-0000-000000000000,\
+         {{0}},{{0}},{{0}},{{0}},{{0}},0,0,0,0,0"
+    )
 }
 
 /// Owner version 32 has the 37 fields of version 30. ЗУП 3.1.18 stores 73
@@ -18108,7 +18114,7 @@ pub(super) fn information_register_default_owner_tail_for_test() -> &'static str
 #[test]
 fn reads_information_register_owner_version_32_like_version_30() {
     let register_uuid = "11111111-1111-4111-8111-111111111111";
-    let full_tail = information_register_default_owner_tail_for_test();
+    let full_tail = information_register_owner_tail_for_test("Nonperiodical");
     let short_tail = full_tail.strip_suffix(",0,0").unwrap();
     for version in ["30", "32"] {
         let raw = exact_information_register_root_for_test(register_uuid, short_tail).replacen(
@@ -18127,7 +18133,7 @@ fn parses_only_exact_information_register_physical_owner_shape() {
     let register_uuid = "11111111-1111-4111-8111-111111111111";
     let raw = exact_information_register_root_for_test(
         register_uuid,
-        information_register_default_owner_tail_for_test(),
+        &information_register_owner_tail_for_test("Nonperiodical"),
     );
     let header = parse_metadata_header_from_text(&raw, register_uuid).unwrap();
     let owner = parse_information_register_owner_fields(&raw, &header).unwrap();
@@ -18161,7 +18167,7 @@ aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb}",
         "{{1,{}}}",
         information_register_owner_object_for_test(
             register_uuid,
-            information_register_default_owner_tail_for_test(),
+            &information_register_owner_tail_for_test("Nonperiodical"),
         )
     );
     assert!(parse_information_register_owner_fields(&short_root, &header).is_none());

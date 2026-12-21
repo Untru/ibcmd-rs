@@ -427,9 +427,9 @@ pub struct ResolvedIndexes {
     /// FormType of each readable main CommonForm descriptor, indexed by UUID.
     pub common_form_types: BTreeMap<String, super::DeclaredFormType>,
     pub main_source_root: Option<PathBuf>,
-    /// Standard fields declared by main-configuration catalogues, keyed by
-    /// the catalogue object UUID (not its mutable name).
-    pub catalog_fields: BTreeMap<String, ibcmd_form_body::MetadataTableStandardAttributes>,
+    /// Standard table fields declared by the main configuration, keyed by
+    /// the object UUID so an adopted table can have a different name.
+    pub table_fields: BTreeMap<String, ibcmd_form_body::MetadataTableStandardAttributes>,
     /// The type patterns of main-configuration constants, by object UUID.
     /// Used only when compiling a constant adopted by an extension without
     /// a controlled Type element.
@@ -582,11 +582,13 @@ impl ExtensionContext {
         })
     }
 
-    pub(crate) fn inherit_catalog_fields(
+    pub(crate) fn inherit_table_fields(
         &self,
         declarations: &mut ibcmd_form_body::MetadataFieldDeclarationIndex,
         object_refs: &BTreeMap<String, String>,
     ) -> Result<()> {
+        use ibcmd_schema::GeneratedMetadataOwnerFamily::{Catalog, InformationRegister};
+
         let Some(base) = self.base_indexes() else {
             let needs_base = self.adopted.keys().any(|uuid| {
                 object_refs.get(uuid).is_some_and(|name| {
@@ -602,9 +604,11 @@ impl ExtensionContext {
             let Some(name) = object_refs.get(uuid) else {
                 continue;
             };
-            if !is_catalog_reference(name) {
+            let Some(family @ (Catalog | InformationRegister)) =
+                ibcmd_schema::form_metadata_owner_family(name)
+            else {
                 continue;
-            }
+            };
             let Some(extended) = declarations.tables.get_mut(name) else {
                 continue;
             };
@@ -614,15 +618,20 @@ impl ExtensionContext {
                 .unwrap_or(uuid)
                 .to_ascii_lowercase();
             let Some(base_name) = base.object_refs.get(&base_uuid) else {
-                // An adopted catalogue without a matching base object in the
-                // current base configuration keeps its own declarations without
-                // guessing a base object by name.
+                // Never guess the base object by name.
                 continue;
             };
-            if !is_catalog_reference(base_name) {
-                bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
+            if ibcmd_schema::form_metadata_owner_family(base_name) != Some(family) {
+                bail!("adopted table {uuid} has a different base metadata kind");
             }
-            let fields = base.catalog_fields.get(&base_uuid).with_context(|| {
+            let fields = base.table_fields.get(&base_uuid);
+            if family == InformationRegister {
+                extended.periodical = extended
+                    .periodical
+                    .or_else(|| fields.and_then(|f| f.periodical));
+                continue;
+            }
+            let fields = fields.with_context(|| {
                 format!("base catalogue {base_uuid} has no readable field declarations")
             })?;
             *extended = effective_catalog_fields(fields, extended, header)?;
@@ -1028,7 +1037,7 @@ mod effective_catalog_fields_regression {
         };
         let base = ResolvedIndexes {
             object_refs: [(base_id.to_owned(), "Catalog.Original".to_owned())].into(),
-            catalog_fields: [(base_id.to_owned(), fields)].into(),
+            table_fields: [(base_id.to_owned(), fields)].into(),
             ..Default::default()
         };
         let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
@@ -1045,7 +1054,7 @@ mod effective_catalog_fields_regression {
         );
 
         context
-            .inherit_catalog_fields(&mut declarations, &names)
+            .inherit_table_fields(&mut declarations, &names)
             .unwrap();
         assert_eq!(declarations.tables["Catalog.Renamed"].code_length, Some(36));
         assert_eq!(
@@ -1067,7 +1076,7 @@ mod effective_catalog_fields_regression {
         };
         let base = ResolvedIndexes {
             object_refs: [(other.to_owned(), "Catalog.Renamed".to_owned())].into(),
-            catalog_fields: [(other.to_owned(), MetadataTableStandardAttributes::default())].into(),
+            table_fields: [(other.to_owned(), MetadataTableStandardAttributes::default())].into(),
             ..Default::default()
         };
         let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
@@ -1081,7 +1090,7 @@ mod effective_catalog_fields_regression {
         let original = declarations.clone();
 
         context
-            .inherit_catalog_fields(&mut declarations, &names)
+            .inherit_table_fields(&mut declarations, &names)
             .unwrap();
         assert_eq!(declarations, original);
     }
@@ -1132,7 +1141,7 @@ mod effective_catalog_fields_regression {
         let original_names = names.clone();
 
         context
-            .inherit_catalog_fields(&mut declarations, &names)
+            .inherit_table_fields(&mut declarations, &names)
             .unwrap();
         assert_eq!(declarations, original_declarations);
 
@@ -1164,7 +1173,7 @@ mod effective_catalog_fields_regression {
 
         assert!(
             context
-                .inherit_catalog_fields(&mut declarations, &names)
+                .inherit_table_fields(&mut declarations, &names)
                 .is_err()
         );
     }
@@ -1826,14 +1835,13 @@ fn base_indexes_from_texts(
         texts,
         &objects.references,
         &types.references,
+        // Base rows are independent of the active extension, even for a shared UUID.
+        None,
     );
-    let catalog_fields = objects
+    let table_fields = objects
         .references
         .iter()
         .filter_map(|(uuid, name)| {
-            if !is_catalog_reference(name) {
-                return None;
-            }
             declarations
                 .tables
                 .get(name)
@@ -1873,7 +1881,7 @@ fn base_indexes_from_texts(
         type_index: types.references,
         object_refs: objects.references,
         role_field_refs: super::refs::build_metadata_field_reference_index_from_texts(texts),
-        catalog_fields,
+        table_fields,
         constant_type_patterns,
         common_form_types,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(

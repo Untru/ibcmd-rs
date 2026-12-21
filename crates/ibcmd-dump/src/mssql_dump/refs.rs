@@ -271,6 +271,7 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
     rows: &[MetadataTextRow],
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
+    extension: Option<&super::extension::ExtensionContext>,
 ) -> MetadataFieldDeclarationIndex {
     let mut index = MetadataFieldDeclarationIndex::default();
     // Only the configuration's own root row is parsed: it carries the class
@@ -302,10 +303,8 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
     // Every row is read on its own, in parallel; the index is filled in row
     // order, so a later row still wins a shared key exactly as the
     // sequential walk had it.
-    let extension = super::extension::active();
-    let per_row = |row: &MetadataTextRow| {
-        field_declarations_of_row(row, object_refs, type_index, extension.as_deref())
-    };
+    let per_row =
+        |row: &MetadataTextRow| field_declarations_of_row(row, object_refs, type_index, extension);
     let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
         .unwrap_or_else(|_| rows.iter().map(per_row).collect());
     // The type sides of all rows first, then the declarations: the two
@@ -460,9 +459,19 @@ fn field_declarations_of_row(
             RowFieldDeclaration::Table(format!("Catalog.{}", header.name), declared)
         }),
         "InformationRegister" => {
-            information_register_declared_standard_attributes(&row.text, header).map(|declared| {
-                RowFieldDeclaration::Table(format!("InformationRegister.{}", header.name), declared)
-            })
+            information_register_declared_standard_attributes(&row.text, header).map(
+                |mut declared| {
+                    // Both the writer's default and a saved CFE's prior value
+                    // occupy this member. Only a controlled value is authoritative.
+                    if !controls("InformationRegisterPeriodicity") {
+                        declared.periodical = None;
+                    }
+                    RowFieldDeclaration::Table(
+                        format!("InformationRegister.{}", header.name),
+                        declared,
+                    )
+                },
+            )
         }
         "CommonAttribute" => common_attribute_declared_content(&row.text, object_refs)
             .map(|content| RowFieldDeclaration::CommonAttribute(header.name.clone(), content)),
@@ -571,28 +580,30 @@ fn metadata_child_declares_password_mode(
 fn adopted_register_period_uses_base_only_when_uncontrolled() {
     use super::extension::{AdoptedHeader, ExtensionContext, ResolvedIndexes, properties};
     use super::tests::{
-        exact_information_register_root_for_test, information_register_default_owner_tail_for_test,
+        exact_information_register_root_for_test, information_register_owner_tail_for_test,
     };
     use std::sync::Arc;
 
     let own = "10000000-0000-4000-8000-000000000001";
     let base_id = "10000000-0000-4000-8000-000000000002";
-    let text = exact_information_register_root_for_test(
-        own,
-        information_register_default_owner_tail_for_test(),
-    );
-    let row = MetadataTextRow {
-        file_name: own.into(),
-        header: Some(super::parse_metadata_header_from_text(&text, own).unwrap()),
-        text,
-        kind: Some("InformationRegister".into()),
-        object_code: None,
-        folder: Some("InformationRegisters"),
+    let row = |periodicity: &str| {
+        let text = exact_information_register_root_for_test(
+            own,
+            &information_register_owner_tail_for_test(periodicity),
+        );
+        MetadataTextRow {
+            file_name: own.into(),
+            header: Some(super::parse_metadata_header_from_text(&text, own).unwrap()),
+            text,
+            kind: Some("InformationRegister".into()),
+            object_code: None,
+            folder: Some("InformationRegisters"),
+        }
     };
     let property =
         properties::guid_for("InformationRegister", "InformationRegisterPeriodicity").unwrap();
     let names = BTreeMap::from([(own.to_owned(), "InformationRegister.Prices".to_owned())]);
-    let effective = |state: Option<u8>, periodical: Option<bool>| {
+    let effective = |row: &MetadataTextRow, state: Option<u8>, periodical: Option<bool>| {
         let header = AdoptedHeader {
             uuid: own.into(),
             properties: state
@@ -602,37 +613,51 @@ fn adopted_register_period_uses_base_only_when_uncontrolled() {
             extended_object: Some(base_id.into()),
             added_values: Vec::new(),
         };
-        let base = ResolvedIndexes {
-            object_refs: [(base_id.into(), "InformationRegister.Original".into())].into(),
-            main_source_root: Some("base".into()),
-            catalog_fields: [(
-                base_id.into(),
-                MetadataTableStandardAttributes {
-                    periodical,
-                    ..Default::default()
-                },
-            )]
-            .into(),
-            ..Default::default()
-        };
-        let context = ExtensionContext::new([header])
-            .with_base_provider(Some(Arc::new(move || Some(base.clone()))));
-        let fields = field_declarations_of_row(&row, &names, &BTreeMap::new(), Some(&context));
-        let Some(RowFieldDeclaration::Table(name, fields)) = fields.declared else {
-            panic!("missing information register declarations");
-        };
-        let mut declarations = MetadataFieldDeclarationIndex::default();
-        declarations.tables.insert(name, fields);
+        let mut context = ExtensionContext::new([header]);
+        if let Some(periodical) = periodical {
+            let base = ResolvedIndexes {
+                object_refs: [(base_id.into(), "InformationRegister.Original".into())].into(),
+                main_source_root: Some("base".into()),
+                table_fields: [(
+                    base_id.into(),
+                    MetadataTableStandardAttributes {
+                        periodical: Some(periodical),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            };
+            context = context.with_base_provider(Some(Arc::new(move || Some(base.clone()))));
+        }
+        let mut declarations = build_metadata_field_declaration_index_from_texts(
+            std::slice::from_ref(row),
+            &names,
+            &BTreeMap::new(),
+            Some(&context),
+        );
         context
-            .inherit_catalog_fields(&mut declarations, &names)
+            .inherit_table_fields(&mut declarations, &names)
             .unwrap();
         declarations.tables["InformationRegister.Prices"].periodical
     };
     // The extension owner stores Nonperiodical even when the base declares Day.
-    assert_eq!(effective(None, Some(true)), Some(true));
-    assert_eq!(effective(Some(0), Some(false)), Some(false));
-    assert_eq!(effective(None, None), None);
-    assert_eq!(effective(Some(2), Some(true)), Some(false));
+    let placeholder = row("Nonperiodical");
+    assert_eq!(effective(&placeholder, None, Some(true)), Some(true));
+    assert_eq!(effective(&placeholder, None, None), None);
+    assert_eq!(effective(&placeholder, Some(2), Some(true)), Some(false));
+    // A reference CFE can carry a previously stored Day value. Whether that
+    // value declares a field depends on control, not the physical value alone.
+    let day = row("Day");
+    assert_eq!(effective(&day, Some(0), Some(false)), Some(false));
+    assert_eq!(effective(&day, Some(3), Some(false)), Some(true));
+    assert_eq!(effective(&day, None, None), None);
+    assert_eq!(
+        build_metadata_field_declaration_index_from_texts(&[day], &names, &BTreeMap::new(), None)
+            .tables["InformationRegister.Prices"]
+            .periodical,
+        Some(true)
+    );
 }
 
 #[cfg(test)]

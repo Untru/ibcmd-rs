@@ -170,6 +170,7 @@ mod reference_alias_tests {
                 &[root],
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                None,
             );
             assert_eq!(declarations.english_script(), script_code == "0");
             let query = format!("SELECT P.{reference} AS SelectedRef FROM Catalog.Products AS P");
