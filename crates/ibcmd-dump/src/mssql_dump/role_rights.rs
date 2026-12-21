@@ -1,5 +1,7 @@
 use super::*;
-use ibcmd_format_schema::role_rights::restriction_standard_attribute;
+use ibcmd_format_schema::role_rights::{
+    restriction_standard_attribute, restriction_standard_attribute_slot,
+};
 use ibcmd_schema::configuration_rights::{
     CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
     EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
@@ -891,18 +893,25 @@ pub(super) fn parse_role_restriction_block(
             let (kind, _) = object_name.split_once('.')?;
             fields.push(restriction_standard_attribute(kind, slot)?.to_owned());
         } else {
-            all_standard = false;
-            fields.push(parse_role_restriction_field(
+            let name = parse_role_restriction_field(
                 payload,
                 reference.as_deref(),
                 field_refs,
                 object_name,
-            )?);
+            )?;
+            // Compilation encodes a literal standard name as its numeric slot.
+            // A declared field identified by UUID must keep its original order.
+            all_standard = all_standard
+                && reference.is_none()
+                && object_name.split_once('.').is_some_and(|(kind, _)| {
+                    restriction_standard_attribute_slot(kind, &name).is_some()
+                });
+            fields.push(name);
         }
     }
     // Designer 8.3.27.2342 prints standard fields in name order (#1419):
     // Ref moves from first to last, while DataVersion stays first. Keep
-    // serialized order for lists containing declared or literal fields.
+    // serialized order for lists containing declared fields.
     if all_standard {
         fields.sort_unstable();
     }

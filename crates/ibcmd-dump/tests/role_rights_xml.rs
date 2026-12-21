@@ -136,6 +136,18 @@ fn multiple_fields_include_ref_in_xml_order() {
 }
 
 #[test]
+fn standard_field_names_and_slots_keep_the_same_order_after_compilation() {
+    for fields in [r#"2,"Ref",{{0},{-2}}"#, r#"2,{1,"Ref"},{{0},{-2}}"#] {
+        validate_plaintext(
+            stream(&restricted(fields)).as_bytes(),
+            &inventory("Document", "Документ1"),
+        )
+        .unwrap();
+        check_fields(fields, &["Number", "Ref"]);
+    }
+}
+
+#[test]
 fn multiple_fields_include_document_data_version() {
     check_fields(
         "5,{{0},{-6}},{{0},{-3}},{{0},{-4}},{{0},{-2}},{{0},{-7}}",
