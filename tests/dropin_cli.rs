@@ -3082,6 +3082,10 @@ fn named_extension_load_refuses_a_report_without_writing_either_path() {
 }
 
 fn import_files_with_report(source: &str, report: &Path) -> Output {
+    import_selected_with_report(source, report, "Catalogs/X/Ext/ManagerModule.bsl")
+}
+
+fn import_selected_with_report(source: &str, report: &Path, selected: &str) -> Output {
     run(&[
         "--telemetry",
         "infobase",
@@ -3092,7 +3096,7 @@ fn import_files_with_report(source: &str, report: &Path) -> Output {
         "--partial",
         source,
         &format!("--report={}", report.display()),
-        "Catalogs/X/Ext/ManagerModule.bsl",
+        selected,
     ])
 }
 
@@ -3176,7 +3180,7 @@ fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(any(unix, windows))]
 #[test]
-fn import_files_report_preserves_a_selected_module_behind_nested_links() {
+fn import_files_report_preserves_selected_and_unselected_modules_behind_nested_links() {
     let root = TempDir::new("import-files-nested-links");
     let tree = root.path().join("src");
     let shared = root.path().join("shared");
@@ -3191,11 +3195,34 @@ fn import_files_report_preserves_a_selected_module_behind_nested_links() {
     fs::write(&module, original).unwrap();
 
     let source = format!("--base-dir={}", tree.display());
-    let output = import_files_with_report(&source, &module);
+    let other = "Catalogs/Y/Ext/ManagerModule.bsl";
+    for selected in ["Catalogs/X/Ext/ManagerModule.bsl", other] {
+        let output = import_selected_with_report(&source, &module, selected);
+        assert_eq!(fs::read(&module).unwrap(), original, "{selected}");
+        assert_eq!(output.status.code(), Some(FAILED));
+        assert!(output.stdout.is_empty());
+        assert!(text(&output.stderr).contains("report overlaps"));
+    }
+    let receipt = root.path().join("result.json");
+    fs::write(&receipt, b"previous").unwrap();
+    let output = import_selected_with_report(&source, &receipt, other);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(fs::read(&module).unwrap(), original);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn import_files_report_refuses_an_input_link_cycle_before_overwrite() {
+    let root = TempDir::new("import-files-link-cycle");
+    let tree = root.path().join("src");
+    fs::create_dir(&tree).unwrap();
+    link_dir(&tree, &tree.join("loop")).unwrap();
+    let report = root.path().join("result.json");
+    fs::write(&report, b"previous").unwrap();
+    let output = import_files_with_report(&format!("--base-dir={}", tree.display()), &report);
     assert_eq!(output.status.code(), Some(FAILED));
     assert!(output.stdout.is_empty());
-    assert!(text(&output.stderr).contains("report overlaps"));
+    assert_eq!(fs::read(&report).unwrap(), b"previous");
 }
 
 #[cfg(any(unix, windows))]
