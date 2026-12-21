@@ -1171,6 +1171,18 @@ pub(crate) fn verify_source(
         .into_iter()
         .filter(|n| match (expected.get(*n), actual.get(*n)) {
             (Some(expected), Some(actual)) if expected == actual => false,
+            // The managed form stores module text and exports no file for an
+            // empty string. Both XML files still undergo their own comparisons.
+            (Some(module), None)
+                if complete_export
+                    && (module.is_empty() || module.as_slice() == b"\xef\xbb\xbf") =>
+            {
+                !n.strip_suffix("/Ext/Form/Module.bsl").is_some_and(|owner| {
+                    [format!("{owner}.xml"), format!("{owner}/Ext/Form.xml")]
+                        .iter()
+                        .all(|path| expected.contains_key(path) && actual.contains_key(path))
+                })
+            }
             // The filesystem writer publishes BSL with a BOM and CRLF. Project
             // only the source, so any other change to the returned bytes fails.
             (Some(expected), Some(actual)) if n.ends_with(".bsl") => {
