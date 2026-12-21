@@ -1,21 +1,24 @@
 //! Declarative schema for `Configuration` (`V8_3_27` rev `68` / 61 fields,
-//! `V8_5_1` delta rev `76` / 77 fields, `V8_5_4` compatibility delta).
+//! `V8_5_1` delta rev `76` / 77 fields, `V8_5_4` rev `79` / 81 fields).
 //!
 //! Unifies the proven slot coordinates from `ibcmd-schema`, `ibcmd-metadata-model`,
 //! and `ibcmd-edt` (`morph1c`) into a single declarative table.
 
+use crate::md_object::{ClassSchema, MdClass, TransientField};
+pub use crate::md_object::{F_COMMENT, F_NAME, F_SYNONYM};
 use crate::{
     BaseObjectSchema, BraceSlot, CompatibilityRule, DeltaField, EdtBinding, EdtListMode, EnumEntry,
     FieldId, FieldSpec, ObjectKind, OrderAnchor, ProfileDelta, ProfileId, RevisionSpec,
     SlotAccounting, ValueKind, ValueMap, XmlBinding, XmlEmptyStyle,
 };
 
-pub const F_NAME: FieldId = FieldId("Name");
-pub const F_SYNONYM: FieldId = FieldId("Synonym");
-pub const F_COMMENT: FieldId = FieldId("Comment");
+pub const F_EXTENSION_PURPOSE: FieldId = FieldId("ConfigurationExtensionPurpose");
+pub const F_KEEP_MAPPING: FieldId = FieldId("KeepMappingToExtendedConfigurationObjectsByIDs");
 pub const F_NAME_PREFIX: FieldId = FieldId("NamePrefix");
 pub const F_CONFIG_EXT_COMPAT_MODE: FieldId = FieldId("ConfigurationExtensionCompatibilityMode");
 pub const F_DEFAULT_RUN_MODE: FieldId = FieldId("DefaultRunMode");
+pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
+pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
 pub const F_SCRIPT_VARIANT: FieldId = FieldId("ScriptVariant");
 pub const F_DEFAULT_ROLES: FieldId = FieldId("DefaultRoles");
 pub const F_VENDOR: FieldId = FieldId("Vendor");
@@ -24,7 +27,17 @@ pub const F_UPDATE_CATALOG_ADDRESS: FieldId = FieldId("UpdateCatalogAddress");
 pub const F_INCLUDE_HELP_IN_CONTENTS: FieldId = FieldId("IncludeHelpInContents");
 pub const F_USE_MANAGED_IN_ORDINARY: FieldId = FieldId("UseManagedFormInOrdinaryApplication");
 pub const F_USE_ORDINARY_IN_MANAGED: FieldId = FieldId("UseOrdinaryFormInManagedApplication");
+pub const F_COMMON_SETTINGS_STORAGE: FieldId = FieldId("CommonSettingsStorage");
+pub const F_REPORTS_USER_SETTINGS_STORAGE: FieldId = FieldId("ReportsUserSettingsStorage");
+pub const F_REPORTS_VARIANTS_STORAGE: FieldId = FieldId("ReportsVariantsStorage");
+pub const F_FORM_DATA_SETTINGS_STORAGE: FieldId = FieldId("FormDataSettingsStorage");
+pub const F_DEFAULT_REPORT_FORM: FieldId = FieldId("DefaultReportForm");
+pub const F_DEFAULT_REPORT_VARIANT_FORM: FieldId = FieldId("DefaultReportVariantForm");
+pub const F_DEFAULT_REPORT_SETTINGS_FORM: FieldId = FieldId("DefaultReportSettingsForm");
+pub const DEFAULT_SEARCH_FORM_GUID: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
+pub const F_DEFAULT_SEARCH_FORM: FieldId = FieldId("DefaultSearchForm");
 pub const F_CONTENT: FieldId = FieldId("Content");
+pub const DEFAULT_STYLE_GUID: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
 pub const F_DEFAULT_STYLE: FieldId = FieldId("DefaultStyle");
 pub const F_DEFAULT_LANGUAGE: FieldId = FieldId("DefaultLanguage");
 pub const F_BRIEF_INFORMATION: FieldId = FieldId("BriefInformation");
@@ -179,16 +192,49 @@ pub static INTERFACE_COMPAT_MODE_VALUES_V8_5_1: ValueMap = ValueMap::new(&[
     },
 ]);
 
-pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
+pub static EXTENSION_PURPOSE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
-        xml: Some("OrdinaryApplication"),
-        edt: Some("OrdinaryApplication"),
+        xml: Some("Patch"),
+        edt: Some("Patch"),
     },
     EnumEntry {
         brace: "1",
-        xml: Some("ManagedApplication"),
-        edt: Some("ManagedApplication"),
+        xml: Some("Customization"),
+        edt: Some("Customization"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("AddOn"),
+        edt: Some("AddOn"),
+    },
+]);
+
+// Ordinary roots have two measured modes. Extensions also store Auto.
+const ORDINARY: EnumEntry = EnumEntry {
+    brace: "0",
+    xml: Some("OrdinaryApplication"),
+    edt: Some("OrdinaryApplication"),
+};
+const MANAGED: EnumEntry = EnumEntry {
+    brace: "1",
+    xml: Some("ManagedApplication"),
+    edt: Some("ManagedApplication"),
+};
+pub const MAIN_RUN_MODES: ValueMap = ValueMap::new(&[ORDINARY, MANAGED]);
+
+// The mobile value is evidenced only on extension reads. The ordinary
+// reader and the descriptor writer both require this smaller vocabulary.
+pub const ROOT_STORED_PURPOSES: ValueMap =
+    ValueMap::new(&[crate::basic_form::PLATFORM_APPLICATION]);
+
+pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
+    ORDINARY,
+    MANAGED,
+    EnumEntry {
+        brace: "2",
+        xml: Some("Auto"),
+        edt: Some("Auto"),
     },
 ]);
 
@@ -205,220 +251,287 @@ pub static SCRIPT_VARIANT_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
 /// Complete 61-slot accounting for `Configuration` rev `68` (`8.3.27`).
 const SLOTS_V68: &[SlotAccounting] = &[
-    SlotAccounting::RevisionTag,                         // 0: 68
-    SlotAccounting::Header,                              // 1: header
-    SlotAccounting::Field(F_NAME_PREFIX),                // 2
-    SlotAccounting::Field(F_SCRIPT_VARIANT),             // 3
-    SlotAccounting::Field(F_DETAILED_INFORMATION),       // 4
-    SlotAccounting::Field(F_BRIEF_INFORMATION),          // 5
-    SlotAccounting::Field(F_COPYRIGHT),                  // 6
-    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),        // 7
-    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),        // 8
-    SlotAccounting::Field(F_DEFAULT_STYLE),              // 9
-    SlotAccounting::Field(F_DEFAULT_LANGUAGE),           // 10
-    SlotAccounting::DeferredUnmodeled,                   // 11
-    SlotAccounting::IgnoredWithoutOutput,                // 12: first default role mirror
-    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),   // 13
-    SlotAccounting::Field(F_VENDOR),                     // 14
-    SlotAccounting::Field(F_VERSION),                    // 15
-    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),     // 16
-    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),     // 17
-    SlotAccounting::DeferredUnmodeled,                   // 18
-    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE), // 19
-    SlotAccounting::DeferredUnmodeled,                   // 20
-    SlotAccounting::Field(F_DEFAULT_RUN_MODE),           // 21
-    SlotAccounting::DeferredUnmodeled,                   // 22: CommonSettingsStorage
-    SlotAccounting::DeferredUnmodeled,                   // 23: ReportsUserSettingsStorage
-    SlotAccounting::DeferredUnmodeled,                   // 24: ReportsVariantsStorage
-    SlotAccounting::DeferredUnmodeled,                   // 25: FormDataSettingsStorage
-    SlotAccounting::Field(F_COMPATIBILITY_MODE),         // 26
-    SlotAccounting::Field(F_CONTENT),                    // 27
-    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),    // 28
-    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),    // 29
-    SlotAccounting::DeferredUnmodeled,                   // 30: DefaultReportForm
-    SlotAccounting::DeferredUnmodeled,                   // 31: DefaultReportVariantForm
-    SlotAccounting::DeferredUnmodeled,                   // 32: DefaultReportSettingsForm
-    SlotAccounting::DeferredUnmodeled,                   // 33: UsePurposes
-    SlotAccounting::DeferredUnmodeled,                   // 34
-    SlotAccounting::DeferredUnmodeled,                   // 35
-    SlotAccounting::Field(F_MODALITY_USE_MODE),          // 36
-    SlotAccounting::DeferredUnmodeled,                   // 37: DefaultSearchForm
-    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),      // 38
-    SlotAccounting::Field(F_DEFAULT_ROLES),              // 39
-    SlotAccounting::IgnoredWithoutOutput,                // 40
-    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),         // 41
-    SlotAccounting::DeferredUnmodeled,                   // 42
-    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),     // 43
-    SlotAccounting::DeferredUnmodeled,                   // 44
-    SlotAccounting::DeferredUnmodeled,                   // 45
-    SlotAccounting::DeferredUnmodeled,                   // 46
-    SlotAccounting::DeferredUnmodeled,                   // 47
-    SlotAccounting::DeferredUnmodeled,                   // 48
-    SlotAccounting::DeferredUnmodeled,                   // 49
-    SlotAccounting::DeferredUnmodeled,                   // 50
-    SlotAccounting::IgnoredWithoutOutput,                // 51
-    SlotAccounting::DeferredUnmodeled,                   // 52
-    SlotAccounting::DeferredUnmodeled,                   // 53: UsedMobileApplicationFunctionalities
-    SlotAccounting::DeferredUnmodeled,                   // 54
-    SlotAccounting::DeferredUnmodeled,                   // 55
-    SlotAccounting::DeferredUnmodeled,                   // 56
-    SlotAccounting::DeferredUnmodeled,                   // 57
-    SlotAccounting::DeferredUnmodeled,                   // 58
-    SlotAccounting::DeferredUnmodeled,                   // 59: AllowedIncomingShareRequestTypes
-    SlotAccounting::DeferredUnmodeled,                   // 60
+    SlotAccounting::RevisionTag,                            // 0: 68
+    SlotAccounting::WrappedHeader,                          // 1: header
+    SlotAccounting::Field(F_NAME_PREFIX),                   // 2
+    SlotAccounting::Field(F_SCRIPT_VARIANT),                // 3
+    SlotAccounting::Field(F_DETAILED_INFORMATION),          // 4
+    SlotAccounting::Field(F_BRIEF_INFORMATION),             // 5
+    SlotAccounting::Field(F_COPYRIGHT),                     // 6
+    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),           // 7
+    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),           // 8
+    SlotAccounting::Field(F_DEFAULT_STYLE),                 // 9
+    SlotAccounting::Field(F_DEFAULT_LANGUAGE),              // 10
+    SlotAccounting::IgnoredWithDefault(NIL),                // 11
+    SlotAccounting::DeferredUnmodeled,                      // 12: first default role mirror
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),      // 13
+    SlotAccounting::Field(F_VENDOR),                        // 14
+    SlotAccounting::Field(F_VERSION),                       // 15
+    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),        // 16
+    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),        // 17
+    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 18
+    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),    // 19
+    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 20
+    SlotAccounting::Field(F_DEFAULT_RUN_MODE),              // 21
+    SlotAccounting::Field(F_COMMON_SETTINGS_STORAGE),       // 22
+    SlotAccounting::Field(F_REPORTS_USER_SETTINGS_STORAGE), // 23
+    SlotAccounting::Field(F_REPORTS_VARIANTS_STORAGE),      // 24
+    SlotAccounting::Field(F_FORM_DATA_SETTINGS_STORAGE),    // 25
+    SlotAccounting::Field(F_COMPATIBILITY_MODE),            // 26
+    SlotAccounting::Field(F_CONTENT),                       // 27
+    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),       // 28
+    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),       // 29
+    SlotAccounting::Field(F_DEFAULT_REPORT_FORM),           // 30
+    SlotAccounting::Field(F_DEFAULT_REPORT_VARIANT_FORM),   // 31
+    SlotAccounting::Field(F_DEFAULT_REPORT_SETTINGS_FORM),  // 32
+    SlotAccounting::Field(F_USE_PURPOSES),                  // 33
+    SlotAccounting::IgnoredWithDefault(NIL),                // 34
+    SlotAccounting::IgnoredWithDefault(NIL),                // 35
+    SlotAccounting::Field(F_MODALITY_USE_MODE),             // 36
+    SlotAccounting::Field(F_DEFAULT_SEARCH_FORM),           // 37
+    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),         // 38
+    SlotAccounting::Field(F_DEFAULT_ROLES),                 // 39
+    SlotAccounting::DeferredUnmodeled,                      // 40
+    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),            // 41
+    SlotAccounting::DeferredUnmodeled,                      // 42
+    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),        // 43
+    SlotAccounting::Field(F_EXTENSION_PURPOSE),             // 44
+    SlotAccounting::IgnoredWithDefault("0"),                // 45
+    SlotAccounting::IgnoredWithDefault(NIL),                // 46
+    SlotAccounting::IgnoredWithDefault(NIL),                // 47
+    SlotAccounting::IgnoredWithDefault(NIL),                // 48
+    SlotAccounting::Field(F_KEEP_MAPPING),                  // 49
+    SlotAccounting::IgnoredWithDefault(NIL),                // 50
+    SlotAccounting::DeferredUnmodeled,                      // 51
+    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 52
+    SlotAccounting::DeferredUnmodeled, // 53: UsedMobileApplicationFunctionalities
+    SlotAccounting::IgnoredWithDefault("{0}"), // 54
+    SlotAccounting::IgnoredWithDefault(NIL), // 55
+    SlotAccounting::IgnoredWithDefault("\"\""), // 56
+    SlotAccounting::IgnoredWithDefault("0"), // 57
+    SlotAccounting::IgnoredWithDefault("1"), // 58
+    SlotAccounting::DeferredUnmodeled, // 59: AllowedIncomingShareRequestTypes
+    SlotAccounting::IgnoredWithDefault("1"), // 60
 ];
 
-/// Complete 77-slot accounting for `Configuration` rev `76` (`8.5.1`).
-const SLOTS_V76: &[SlotAccounting] = &[
-    SlotAccounting::RevisionTag,                              // 0: 76
-    SlotAccounting::Header,                                   // 1
-    SlotAccounting::Field(F_NAME_PREFIX),                     // 2
-    SlotAccounting::Field(F_SCRIPT_VARIANT),                  // 3
-    SlotAccounting::Field(F_DETAILED_INFORMATION),            // 4
-    SlotAccounting::Field(F_BRIEF_INFORMATION),               // 5
-    SlotAccounting::Field(F_COPYRIGHT),                       // 6
-    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),             // 7
-    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),             // 8
-    SlotAccounting::Field(F_DEFAULT_STYLE),                   // 9
-    SlotAccounting::Field(F_DEFAULT_LANGUAGE),                // 10
-    SlotAccounting::DeferredUnmodeled,                        // 11
-    SlotAccounting::IgnoredWithoutOutput,                     // 12
-    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),        // 13
-    SlotAccounting::Field(F_VENDOR),                          // 14
-    SlotAccounting::Field(F_VERSION),                         // 15
-    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),          // 16
-    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),          // 17
-    SlotAccounting::DeferredUnmodeled,                        // 18
-    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),      // 19
-    SlotAccounting::DeferredUnmodeled,                        // 20
-    SlotAccounting::Field(F_DEFAULT_RUN_MODE),                // 21
-    SlotAccounting::DeferredUnmodeled,                        // 22
-    SlotAccounting::DeferredUnmodeled,                        // 23
-    SlotAccounting::DeferredUnmodeled,                        // 24
-    SlotAccounting::DeferredUnmodeled,                        // 25
-    SlotAccounting::Field(F_COMPATIBILITY_MODE),              // 26
-    SlotAccounting::Field(F_CONTENT),                         // 27
-    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),         // 28
-    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),         // 29
-    SlotAccounting::DeferredUnmodeled,                        // 30
-    SlotAccounting::DeferredUnmodeled,                        // 31
-    SlotAccounting::DeferredUnmodeled,                        // 32
-    SlotAccounting::DeferredUnmodeled,                        // 33
-    SlotAccounting::DeferredUnmodeled,                        // 34
-    SlotAccounting::DeferredUnmodeled,                        // 35
-    SlotAccounting::Field(F_MODALITY_USE_MODE),               // 36
-    SlotAccounting::DeferredUnmodeled,                        // 37
-    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),           // 38
-    SlotAccounting::Field(F_DEFAULT_ROLES),                   // 39
-    SlotAccounting::IgnoredWithoutOutput,                     // 40
-    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),              // 41
-    SlotAccounting::DeferredUnmodeled,                        // 42
-    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),          // 43
-    SlotAccounting::DeferredUnmodeled,                        // 44
-    SlotAccounting::DeferredUnmodeled,                        // 45
-    SlotAccounting::DeferredUnmodeled,                        // 46
-    SlotAccounting::DeferredUnmodeled,                        // 47
-    SlotAccounting::DeferredUnmodeled,                        // 48
-    SlotAccounting::DeferredUnmodeled,                        // 49
-    SlotAccounting::DeferredUnmodeled,                        // 50
-    SlotAccounting::IgnoredWithoutOutput,                     // 51
-    SlotAccounting::DeferredUnmodeled,                        // 52
-    SlotAccounting::DeferredUnmodeled,                        // 53
-    SlotAccounting::DeferredUnmodeled,                        // 54
-    SlotAccounting::DeferredUnmodeled,                        // 55
-    SlotAccounting::DeferredUnmodeled,                        // 56
-    SlotAccounting::DeferredUnmodeled,                        // 57
-    SlotAccounting::DeferredUnmodeled,                        // 58
-    SlotAccounting::DeferredUnmodeled,                        // 59
-    SlotAccounting::DeferredUnmodeled,                        // 60
-    SlotAccounting::DeferredUnmodeled,                        // 61
-    SlotAccounting::FieldPairSecond(F_INTERFACE_COMPAT_MODE), // 62
-    SlotAccounting::DeferredUnmodeled,                        // 63
-    SlotAccounting::Field(F_CAPTION),                         // 64
-    SlotAccounting::Field(F_SHORT_CAPTION),                   // 65
-    SlotAccounting::DeferredUnmodeled,                        // 66
-    SlotAccounting::DeferredUnmodeled,                        // 67
-    SlotAccounting::DeferredUnmodeled,                        // 68
-    SlotAccounting::DeferredUnmodeled,                        // 69
-    SlotAccounting::DeferredUnmodeled,                        // 70
-    SlotAccounting::DeferredUnmodeled,                        // 71
-    SlotAccounting::DeferredUnmodeled,                        // 72
-    SlotAccounting::DeferredUnmodeled,                        // 73
-    SlotAccounting::DeferredUnmodeled,                        // 74
-    SlotAccounting::DeferredUnmodeled,                        // 75
-    SlotAccounting::DeferredUnmodeled,                        // 76
-];
+/// Older compatibility on 8.3.27 omits the terminal V68 flag.
+pub const V67: RevisionSpec = RevisionSpec {
+    revision_tag: "67",
+    arity: 60,
+    slots: SLOTS_V68.split_at(60).0,
+};
+
+// All newer layouts share the complete V68 prefix. The interface
+// mode gains a second coordinate in V76, with no change to the first.
+const SLOTS_V76: &[SlotAccounting] = &{
+    let mut slots = [SlotAccounting::DeferredUnmodeled; 77];
+    slots
+        .split_at_mut(SLOTS_V68.len())
+        .0
+        .copy_from_slice(SLOTS_V68);
+    slots[61] = SlotAccounting::IgnoredWithDefault("0");
+    slots[63] = SlotAccounting::IgnoredWithDefault("0");
+    slots[66] = SlotAccounting::IgnoredWithDefault("0");
+    let mut index = 69;
+    while index < slots.len() {
+        slots[index] = SlotAccounting::IgnoredWithDefault(NIL);
+        index += 1;
+    }
+    slots[62] = SlotAccounting::FieldPairSecond(F_INTERFACE_COMPAT_MODE);
+    slots[64] = SlotAccounting::Field(F_CAPTION);
+    slots[65] = SlotAccounting::Field(F_SHORT_CAPTION);
+    slots
+};
+
+// 8.5.4.2072 adds four physical option fields, verified by the root
+// envelope codec. They have no additional Designer XML properties.
+const SLOTS_V79: &[SlotAccounting] = &{
+    let mut slots = [SlotAccounting::DeferredUnmodeled; 81];
+    slots
+        .split_at_mut(SLOTS_V76.len())
+        .0
+        .copy_from_slice(SLOTS_V76);
+    slots
+};
+
+pub const V76: RevisionSpec = RevisionSpec {
+    revision_tag: "76",
+    arity: SLOTS_V76.len(),
+    slots: SLOTS_V76,
+};
+
+pub const V79: RevisionSpec = RevisionSpec {
+    revision_tag: "79",
+    arity: SLOTS_V79.len(),
+    slots: SLOTS_V79,
+};
+
+/// The primary prefix lives in slot 2. Extension descriptors also store
+/// the effective prefix in the dedicated extension portion of the tuple.
+pub const EXTENSION_NAME_PREFIX_SLOT: usize = 42;
+
+/// Primary coordinate in the shared layout. A caller reading an older
+/// revision must still check for presence of the requested member.
+pub fn property_slot(id: FieldId) -> Option<usize> {
+    SLOTS_V79
+        .iter()
+        .position(|s| *s == SlotAccounting::Field(id))
+}
+
+const fn configuration_block(
+    xml: &'static str,
+    edt: &'static str,
+    guid: &'static str,
+) -> TransientField {
+    TransientField {
+        id: FieldId(xml),
+        property_id: Some(guid),
+        edt_tag: edt,
+        xml_tag: Some(xml),
+    }
+}
+
+/// Concrete class and inherited header from EDT `MdClass.xcore`.
+pub const CONFIGURATION: ClassSchema = ClassSchema {
+    class: MdClass::Configuration,
+    parents: &[MdClass::MdObject],
+    is_abstract: false,
+    header: None,
+    fields: FIELDS_V8_3_27,
+    transient: &[
+        configuration_block(
+            "CommandInterface",
+            "commandInterface",
+            "7f676314-716a-4d54-8335-a71a3857b21c",
+        ),
+        configuration_block(
+            "MainSectionCommandInterface",
+            "mainSectionCommandInterface",
+            "9dfcabbf-6a7a-48aa-8721-df5e78b367c6",
+        ),
+        configuration_block(
+            "ClientApplicationInterface",
+            "clientApplicationInterface",
+            "e90d4b34-b805-46bb-8468-3e247df53c38",
+        ),
+        configuration_block(
+            "ManagedApplicationModule",
+            "managedApplicationModule",
+            "d22e852a-cf8a-4f77-8ccb-3548e7792bea",
+        ),
+        configuration_block(
+            "SessionModule",
+            "sessionModule",
+            "9b7bbbae-9771-46f2-9e4d-2489e0ffc702",
+        ),
+        configuration_block(
+            "ExternalConnectionModule",
+            "externalConnectionModule",
+            "a4a9c1e2-1e54-4c7f-af06-4ca341198fac",
+        ),
+        configuration_block(
+            "OrdinaryApplicationModule",
+            "ordinaryApplicationModule",
+            "a78d9ce3-4e0c-48d5-9863-ae7342eedf94",
+        ),
+        configuration_block("Splash", "splash", "d98a8e01-7219-41ce-9f23-dada0860b9bf"),
+        configuration_block(
+            "HomePageWorkArea",
+            "homePageWorkArea",
+            "740eb5f6-e214-4e30-aefa-f15bab91c688",
+        ),
+        configuration_block("Logo", "logo", "3035a9db-d6b2-450e-8b22-4430577f8dab"),
+    ],
+    produced_types: &[],
+    // Root classes live in the seven section rosters in `configuration_root`.
+    // The entries refer to separate rows, so there are no inline children.
+    inline_children: &[],
+    xml_order: None,
+    edt_order: None,
+};
+
+const fn reference(
+    id: FieldId,
+    guid: &'static str,
+    edt: &'static str,
+    kind: &'static str,
+) -> FieldSpec {
+    FieldSpec {
+        id,
+        property_id: Some(guid),
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::DesignTimeRef {
+            expected_kind: Some(kind),
+        },
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: id.0,
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: edt,
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    }
+}
 
 const FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
-        id: F_NAME,
-        property_id: None,
+        id: F_EXTENSION_PURPOSE,
+        property_id: Some("67363886-e95e-403b-9127-82cf64183fab"),
         since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::Str,
+        value_kind: ValueKind::Enum(&EXTENSION_PURPOSE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::HeaderName,
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
-            tag: "Name",
+            tag: "ConfigurationExtensionPurpose",
             namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
+            empty_style: XmlEmptyStyle::OmitWhenEmpty,
             default_xml: None,
         },
         edt: Some(EdtBinding {
-            tag: "name",
+            tag: "configurationExtensionPurpose",
             implicit_default: None,
             list_mode: EdtListMode::None,
         }),
         si: None,
     },
     FieldSpec {
-        id: F_SYNONYM,
-        property_id: None,
+        id: F_KEEP_MAPPING,
+        property_id: Some("47f509d7-3ba3-46c8-8fd8-fbeb3662c0d9"),
         since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::Localized,
+        value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::HeaderSynonym,
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
-            tag: "Synonym",
+            tag: "KeepMappingToExtendedConfigurationObjectsByIDs",
             namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
+            empty_style: XmlEmptyStyle::OmitWhenEmpty,
             default_xml: None,
         },
         edt: Some(EdtBinding {
-            tag: "synonym",
+            tag: "keepMappingToExtendedConfigurationObjectsByIDs",
             implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
-    },
-    FieldSpec {
-        id: F_COMMENT,
-        property_id: None,
-        since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::Str,
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::HeaderComment,
-        xml: XmlBinding {
-            tag: "Comment",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "comment",
-            implicit_default: Some(""),
             list_mode: EdtListMode::None,
         }),
         si: None,
     },
     FieldSpec {
         id: F_NAME_PREFIX,
-        property_id: None,
+        property_id: Some("52547ac3-1dff-4930-88b8-7419997945ba"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(2),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "NamePrefix",
             namespace: None,
@@ -434,11 +547,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_CONFIG_EXT_COMPAT_MODE,
-        property_id: None,
+        property_id: Some("c79cb2e3-6fa1-446a-97f6-68b4742480b5"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::VersionToken,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(43),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "ConfigurationExtensionCompatibilityMode",
             namespace: None,
@@ -454,11 +567,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DEFAULT_RUN_MODE,
-        property_id: None,
+        property_id: Some("c6c6cdec-9de1-431f-b17a-e442eebf86c1"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&DEFAULT_RUN_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(21),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "DefaultRunMode",
             namespace: None,
@@ -473,12 +586,32 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         si: None,
     },
     FieldSpec {
+        id: F_USE_PURPOSES,
+        property_id: Some(USE_PURPOSES_GUID),
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::EnumList(&USE_PURPOSE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "UsePurposes",
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "usePurposes",
+            implicit_default: None,
+            list_mode: EdtListMode::RepeatedSibling,
+        }),
+        si: None,
+    },
+    FieldSpec {
         id: F_SCRIPT_VARIANT,
-        property_id: None,
+        property_id: Some("2b144fd9-4ab7-4f9e-a5a9-753d43a9840e"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&SCRIPT_VARIANT_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(3),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "ScriptVariant",
             namespace: None,
@@ -494,13 +627,13 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DEFAULT_ROLES,
-        property_id: None,
+        property_id: Some("6a447e3f-d9d7-4c97-a239-87e3fe6d8055"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRefList {
             expected_kind: Some("Role"),
         },
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(39),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "DefaultRoles",
             namespace: None,
@@ -516,11 +649,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_VENDOR,
-        property_id: None,
+        property_id: Some("c5f8bc62-5534-499e-ac1a-d7d043df2a9e"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(14),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "Vendor",
             namespace: None,
@@ -536,11 +669,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_VERSION,
-        property_id: None,
+        property_id: Some("b8c86b25-2e11-4be1-9cd3-9a9cd6ae0f7a"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(15),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "Version",
             namespace: None,
@@ -556,11 +689,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_UPDATE_CATALOG_ADDRESS,
-        property_id: None,
+        property_id: Some("b95a55fd-5334-45a9-8189-fdcbb6d71ade"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Str,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(16),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "UpdateCatalogAddress",
             namespace: None,
@@ -576,11 +709,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_INCLUDE_HELP_IN_CONTENTS,
-        property_id: None,
+        property_id: Some("1f2b167a-25fe-4f47-8710-933567dfa7d9"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(13),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "IncludeHelpInContents",
             namespace: None,
@@ -596,11 +729,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USE_MANAGED_IN_ORDINARY,
-        property_id: None,
+        property_id: Some("da451f2d-2b84-4c22-a1b4-f3ff02bc87a7"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(28),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "UseManagedFormInOrdinaryApplication",
             namespace: None,
@@ -616,11 +749,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_USE_ORDINARY_IN_MANAGED,
-        property_id: None,
+        property_id: Some("fe4e2ec0-716b-42ab-a1c4-dfa8dd242b3d"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Bool,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(29),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "UseOrdinaryFormInManagedApplication",
             namespace: None,
@@ -634,15 +767,39 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
+    reference(
+        F_COMMON_SETTINGS_STORAGE,
+        "982ff47a-aba8-41b2-aedb-cde5e10291a2",
+        "commonSettingsStorage",
+        "SettingsStorage",
+    ),
+    reference(
+        F_REPORTS_USER_SETTINGS_STORAGE,
+        "932a87cf-144c-449f-970f-19835d547068",
+        "reportsUserSettingsStorage",
+        "SettingsStorage",
+    ),
+    reference(
+        F_REPORTS_VARIANTS_STORAGE,
+        "ce176ad6-af25-4ec7-a660-750772e493ff",
+        "reportsVariantsStorage",
+        "SettingsStorage",
+    ),
+    reference(
+        F_FORM_DATA_SETTINGS_STORAGE,
+        "7afdfce2-d83a-4762-b863-06f720de2d86",
+        "formDataSettingsStorage",
+        "SettingsStorage",
+    ),
     FieldSpec {
         id: F_CONTENT,
-        property_id: None,
+        property_id: Some("c6690627-40cf-4741-8719-4e7feb832b84"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::DesignTimeRefList {
             expected_kind: None,
         },
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(27),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "Content",
             namespace: None,
@@ -656,57 +813,44 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
-    FieldSpec {
-        id: F_DEFAULT_STYLE,
-        property_id: None,
-        since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::DesignTimeRef {
-            expected_kind: Some("Style"),
-        },
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(9),
-        xml: XmlBinding {
-            tag: "DefaultStyle",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "defaultStyle",
-            implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
-    },
-    FieldSpec {
-        id: F_DEFAULT_LANGUAGE,
-        property_id: None,
-        since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::DesignTimeRef {
-            expected_kind: Some("Language"),
-        },
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(10),
-        xml: XmlBinding {
-            tag: "DefaultLanguage",
-            namespace: None,
-            empty_style: XmlEmptyStyle::SelfClosing,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "defaultLanguage",
-            implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
-    },
+    reference(
+        F_DEFAULT_REPORT_FORM,
+        "3858755b-07b8-4c0b-a7b1-b013192a5863",
+        "defaultReportForm",
+        "CommonForm",
+    ),
+    reference(
+        F_DEFAULT_REPORT_VARIANT_FORM,
+        "700a5dda-3341-45c2-974e-3c8bfb318228",
+        "defaultReportVariantForm",
+        "CommonForm",
+    ),
+    reference(
+        F_DEFAULT_REPORT_SETTINGS_FORM,
+        "a78774fa-ae3b-4450-a0d1-22d5654af1bb",
+        "defaultReportSettingsForm",
+        "CommonForm",
+    ),
+    reference(
+        F_DEFAULT_SEARCH_FORM,
+        DEFAULT_SEARCH_FORM_GUID,
+        "defaultSearchForm",
+        "CommonForm",
+    ),
+    reference(F_DEFAULT_STYLE, DEFAULT_STYLE_GUID, "defaultStyle", "Style"),
+    reference(
+        F_DEFAULT_LANGUAGE,
+        "15e3462b-bc9b-40cd-9d9f-dc0922f84560",
+        "defaultLanguage",
+        "Language",
+    ),
     FieldSpec {
         id: F_BRIEF_INFORMATION,
-        property_id: None,
+        property_id: Some("12fce844-eac7-4413-8235-19256a766f21"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(5),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "BriefInformation",
             namespace: None,
@@ -722,11 +866,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DETAILED_INFORMATION,
-        property_id: None,
+        property_id: Some("a91a4a6e-0268-4ee2-b48c-9986c8c1dbd9"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(4),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "DetailedInformation",
             namespace: None,
@@ -742,11 +886,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COPYRIGHT,
-        property_id: None,
+        property_id: Some("876bcf1c-e28d-4749-8619-6138739eb433"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(6),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "Copyright",
             namespace: None,
@@ -762,11 +906,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_VENDOR_INFO_ADDRESS,
-        property_id: None,
+        property_id: Some("cc298508-6a00-422b-a1a0-e2fb933fb408"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(7),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "VendorInformationAddress",
             namespace: None,
@@ -782,11 +926,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_CONFIG_INFO_ADDRESS,
-        property_id: None,
+        property_id: Some("2efeb7da-4876-464e-9b46-fe7fd5554a8e"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Localized,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(8),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "ConfigurationInformationAddress",
             namespace: None,
@@ -802,11 +946,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_DATA_LOCK_CONTROL_MODE,
-        property_id: None,
+        property_id: Some("eb610a9d-686b-4e90-8629-8713c914aa2d"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&DATA_LOCK_CONTROL_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(17),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "DataLockControlMode",
             namespace: None,
@@ -822,11 +966,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_OBJECT_AUTONUMERATION_MODE,
-        property_id: None,
+        property_id: Some("74fc3305-e7f0-4389-918e-f74a105d316c"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&OBJECT_AUTONUMERATION_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(19),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "ObjectAutonumerationMode",
             namespace: None,
@@ -842,11 +986,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_MODALITY_USE_MODE,
-        property_id: None,
+        property_id: Some("3a5cca5c-0675-43df-80ca-2cf5163335f2"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&MODALITY_USE_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(36),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "ModalityUseMode",
             namespace: None,
@@ -862,11 +1006,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_SYNC_CALL_USE_MODE,
-        property_id: None,
+        property_id: Some("94f2cd02-0fa8-4468-9bba-69e6ef9c4245"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&SYNC_CALL_USE_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(41),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "SynchronousPlatformExtensionAndAddInCallUseMode",
             namespace: None,
@@ -882,11 +1026,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_INTERFACE_COMPAT_MODE,
-        property_id: None,
+        property_id: Some("cbd1f1ed-72d3-4da3-bd02-c643d9595b7d"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::Enum(&INTERFACE_COMPAT_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(38),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "InterfaceCompatibilityMode",
             namespace: None,
@@ -902,11 +1046,11 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     },
     FieldSpec {
         id: F_COMPATIBILITY_MODE,
-        property_id: None,
+        property_id: Some("161bc4c0-4cc0-4382-a045-f58f25e24783"),
         since: crate::SchemaRevision::V3,
         value_kind: ValueKind::VersionToken,
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Tuple(26),
+        brace: BraceSlot::RecordField,
         xml: XmlBinding {
             tag: "CompatibilityMode",
             namespace: None,
@@ -930,7 +1074,7 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
         arity: 61,
         slots: SLOTS_V68,
     },
-    fields: FIELDS_V8_3_27,
+    fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
     child_edt_tag: None,
@@ -940,11 +1084,11 @@ const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_CAPTION,
-            property_id: None,
+            property_id: Some("4d8ee908-bd04-4026-8060-55223e2e7743"),
             since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Localized,
             min_profile: ProfileId::V8_5_1,
-            brace: BraceSlot::Tuple(64),
+            brace: BraceSlot::RecordField,
             xml: XmlBinding {
                 tag: "Caption",
                 namespace: None,
@@ -964,11 +1108,11 @@ const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
     DeltaField {
         spec: FieldSpec {
             id: F_SHORT_CAPTION,
-            property_id: None,
+            property_id: Some("f514ae41-2bf3-4c6b-b1d1-ca69450facbc"),
             since: crate::SchemaRevision::V3,
             value_kind: ValueKind::Localized,
             min_profile: ProfileId::V8_5_1,
-            brace: BraceSlot::Tuple(65),
+            brace: BraceSlot::RecordField,
             xml: XmlBinding {
                 tag: "ShortCaption",
                 namespace: None,
@@ -989,7 +1133,7 @@ const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
 
 const DELTA_V8_5_1_OVERRIDES: &[FieldSpec] = &[FieldSpec {
     id: F_INTERFACE_COMPAT_MODE,
-    property_id: None,
+    property_id: Some("cbd1f1ed-72d3-4da3-bd02-c643d9595b7d"),
     since: crate::SchemaRevision::V3,
     value_kind: ValueKind::Enum(&INTERFACE_COMPAT_MODE_VALUES_V8_5_1),
     min_profile: ProfileId::V8_3_27,
@@ -998,7 +1142,7 @@ const DELTA_V8_5_1_OVERRIDES: &[FieldSpec] = &[FieldSpec {
         tag: "InterfaceCompatibilityMode",
         namespace: None,
         empty_style: XmlEmptyStyle::SelfClosing,
-        default_xml: None,
+        default_xml: Some("TaxiEnableVersion8_2"),
     },
     edt: Some(EdtBinding {
         tag: "interfaceCompatibilityMode",
@@ -1017,18 +1161,14 @@ const DELTA_V8_5_4_RULES: &[CompatibilityRule] = &[CompatibilityRule::ForbidFiel
 pub const DELTAS: &[ProfileDelta] = &[
     ProfileDelta {
         profile: ProfileId::V8_5_1,
-        revision_override: Some(RevisionSpec {
-            revision_tag: "76",
-            arity: 77,
-            slots: SLOTS_V76,
-        }),
+        revision_override: Some(V76),
         added_fields: DELTA_V8_5_1_FIELDS,
         override_fields: DELTA_V8_5_1_OVERRIDES,
         compatibility_rules: &[],
     },
     ProfileDelta {
         profile: ProfileId::V8_5_4,
-        revision_override: None,
+        revision_override: Some(V79),
         added_fields: &[],
         override_fields: &[],
         compatibility_rules: DELTA_V8_5_4_RULES,

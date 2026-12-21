@@ -60,13 +60,15 @@ pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+pub(crate) const PLATFORM_APPLICATION: EnumEntry = EnumEntry {
+    brace: "1",
+    xml: Some("PlatformApplication"),
+    edt: Some("PersonalComputer"),
+};
+
 /// `ApplicationUsePurpose` (`PlatformApplication` 1, `MobilePlatformApplication` 2).
 pub const USE_PURPOSE_VALUES: ValueMap = ValueMap::new(&[
-    EnumEntry {
-        brace: "1",
-        xml: Some("PlatformApplication"),
-        edt: Some("PersonalComputer"),
-    },
+    PLATFORM_APPLICATION,
     EnumEntry {
         brace: "2",
         xml: Some("MobilePlatformApplication"),
@@ -96,6 +98,7 @@ pub const INTERFACE_COMPATIBILITY_MODE_VALUES: ValueMap = ValueMap::new(&[
 pub const F_FORM_TYPE: FieldId = FieldId("BasicForm.FormType");
 pub const F_INCLUDE_HELP_IN_CONTENTS: FieldId = FieldId("BasicForm.IncludeHelpInContents");
 pub const F_USE_PURPOSES: FieldId = FieldId("BasicForm.UsePurposes");
+pub const USE_PURPOSES_GUID: &str = "da648ef9-2f12-418f-8e2f-8956bc10a66f";
 pub const F_USE_IN_INTERFACE_COMPATIBILITY_MODE: FieldId =
     FieldId("BasicForm.UseInInterfaceCompatibilityMode");
 
@@ -119,7 +122,7 @@ const BASIC_FORM_FIELDS: &[FieldSpec] = &[
     ),
     FieldSpec {
         id: F_USE_PURPOSES,
-        property_id: Some("da648ef9-2f12-418f-8e2f-8956bc10a66f"),
+        property_id: Some(USE_PURPOSES_GUID),
         since: SchemaRevision::V3,
         value_kind: ValueKind::EnumList(&USE_PURPOSE_VALUES),
         min_profile: ProfileId::V8_3_27,

@@ -580,6 +580,7 @@ pub const STYLE_DELTAS: &[ProfileDelta] = &[];
 pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
     match class {
         MdClass::MdObject => Some(&MD_OBJECT),
+        MdClass::Configuration => Some(&crate::configuration::CONFIGURATION),
         MdClass::DataHistorySupport => Some(&crate::basic_db_object::DATA_HISTORY_SUPPORT),
         MdClass::AdditionalIndexesContainer => {
             Some(&crate::basic_db_object::ADDITIONAL_INDEXES_CONTAINER)
@@ -857,7 +858,6 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         MdClass::ExternalDataSourceDimensionTableCommand => {
             Some(&crate::common_command::EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND)
         }
-        _ => None,
     }
 }
 
