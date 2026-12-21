@@ -913,6 +913,7 @@ fn common_attribute_declared_content(
 ) -> Option<MetadataCommonAttributeContent> {
     use ibcmd_format_schema::{SlotAccounting, common_attribute as attribute};
     use ibcmd_metadata_model::metadata_model::simple::export::common_attribute_content_by_id;
+    use ibcmd_schema::common_attribute::{AutoUse, ContentUse};
 
     let fields = metadata_object_fields(text)?;
     let revision = attribute::BASE.revision;
@@ -926,14 +927,8 @@ fn common_attribute_declared_content(
             .position(|slot| *slot == SlotAccounting::Field(id))?;
         Some(fields.get(index)?.trim())
     };
-    let auto_use = match attribute::AUTO_USE_VALUES
-        .from_brace(field(attribute::F_AUTO_USE)?)?
-        .xml?
-    {
-        "Use" => true,
-        "DontUse" => false,
-        _ => return None,
-    };
+    let declared = attribute::AUTO_USE_VALUES.from_brace(field(attribute::F_AUTO_USE)?)?;
+    let auto_use = AutoUse::from_code(declared.brace.parse().ok()?)? == AutoUse::Use;
     let node =
         ibcmd_restructure::brace::parse_row_strict(field(attribute::F_CONTENT)?.as_bytes()).ok()?;
     let mut content = BTreeMap::new();
@@ -941,11 +936,11 @@ fn common_attribute_declared_content(
         let Some(table) = object_refs.get(&item.metadata) else {
             continue;
         };
-        let used = match item.use_mode.as_str() {
-            "Auto" => auto_use,
-            "Use" => true,
-            "DontUse" => false,
-            _ => return None,
+        let mode = attribute::CONTENT_USE_VALUES.from_xml(Some(&item.use_mode))?;
+        let used = match ContentUse::from_code(mode.brace.parse().ok()?)? {
+            ContentUse::Auto => auto_use,
+            ContentUse::Use => true,
+            ContentUse::DontUse => false,
         };
         content.insert(table.clone(), used);
     }
