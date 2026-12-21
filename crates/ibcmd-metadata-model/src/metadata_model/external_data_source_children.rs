@@ -234,7 +234,7 @@ pub fn verify_staged_child(
             xml.as_bytes(),
             context,
             export,
-            dimension_field_ids(stored)?,
+            dimension_table_builtin_field_ids_from_row(stored)?,
         )?,
         _ => bail!("unrepresented staged external-source child kind {kind}"),
     };
@@ -480,7 +480,7 @@ pub fn dimension_builtin_regeneration(before: &Brace, after: &Brace, owner: &str
             "DimensionTable identity differs from its bound row"
         );
         row.collections()?;
-        let [member, parent] = dimension_field_ids(tree)?;
+        let [member, parent] = dimension_table_builtin_field_ids_from_row(tree)?;
         let ids = [
             uuid::Uuid::parse_str(&member)?,
             uuid::Uuid::parse_str(&parent)?,
@@ -547,10 +547,11 @@ pub fn dimension_builtin_regeneration(before: &Brace, after: &Brace, owner: &str
 /// IDs of the two built-in fields stored inside a dimension table payload.
 #[doc(hidden)]
 pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
-    dimension_field_ids(&parse_row(text.as_bytes())?)
+    dimension_table_builtin_field_ids_from_row(&parse_row(text.as_bytes())?)
 }
 
-fn dimension_field_ids(stored: &Brace) -> Result<[String; 2]> {
+#[doc(hidden)]
+pub fn dimension_table_builtin_field_ids_from_row(stored: &Brace) -> Result<[String; 2]> {
     let row = Row::parse(stored, schema::DIMENSION_TABLE_KIND)?;
     let field_id = |slot| -> Result<String> {
         let wrapper = list(item(row.payload, slot)?)?;

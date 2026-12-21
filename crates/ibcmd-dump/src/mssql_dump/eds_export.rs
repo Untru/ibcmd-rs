@@ -256,6 +256,15 @@ impl EdsExport<'_> {
         self.reference_name(uuid)
     }
 
+    /// Inventory reads the audited spelling, which may differ from the stored row.
+    pub(super) fn prepared_tree(&self, row: &MetadataTextRow) -> Option<&Brace> {
+        let descriptor = self.descriptors.get(row.file_name.as_str())?;
+        if descriptor.text != row.text {
+            return None;
+        }
+        Some(descriptor.prepared.as_ref()?.tree.as_ref())
+    }
+
     /// The model still needs these rows for names and path collision checks.
     /// It need not prepare a second XML document for the ordinary writer.
     pub(super) fn take_rendering_from(&self, inputs: &mut DescriptorInputs) {

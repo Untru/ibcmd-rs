@@ -1047,11 +1047,15 @@ fn build_config_dump_children(
         // taken for an unnameable child, and ConfigDumpInfo.xml is skipped
         // whole. Reading it from the record that states it holds either way.
         let configuration_identity = parse_configuration_header_uuid(&row.text);
-        let dimension_builtin_fields = (row.kind.as_deref() == Some(
-            ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND,
-        ))
+        let dimension_builtin_fields = (row.kind.as_deref()
+            == Some(ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND))
         .then(|| {
-            ibcmd_metadata_model::metadata_model::external_data_source_children::dimension_table_builtin_field_ids(&row.text).ok()
+            use ibcmd_metadata_model::metadata_model::external_data_source_children as eds;
+            match eds_export.and_then(|index| index.prepared_tree(row)) {
+                Some(tree) => eds::dimension_table_builtin_field_ids_from_row(tree),
+                None => eds::dimension_table_builtin_field_ids(&row.text),
+            }
+            .ok()
         })
         .flatten();
         for (header, offset) in
@@ -1223,6 +1227,73 @@ fn format_config_dump_info_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eds_dimension_inventory_reuses_only_the_current_tree_and_omits_builtin_fields() {
+        const DIMENSION: &str = "79581bb0-b72d-43bb-b988-8f45c602139a";
+        const FIELD: &str = "14f0fede-eb01-4d95-926e-81ae880d946d";
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/eds-matrix");
+        let rows = [
+            ("35f0f3eb-6bc6-455e-8200-2a8c1664122b", "root.txt"),
+            ("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", "cube.txt"),
+            ("87f7ae12-3120-4257-92a1-11beacd7b790", "table.txt"),
+            (DIMENSION, "dimension.txt"),
+        ]
+        .map(|(id, file)| {
+            let raw = std::fs::read(fixtures.join(file)).unwrap();
+            let binary = ibcmd_module_blob::deflate_raw(&raw).unwrap();
+            config_row_from_binary(BinaryConfigRow {
+                file_name: id.to_owned(),
+                part_no: 0,
+                data_size: binary.len() as i64,
+                binary,
+            })
+        });
+        let (audit, inputs) = audit_for_model(&rows, true);
+        let export = eds_export::build(&audit.rows, "2.20", &inputs).unwrap();
+        let dimension = audit
+            .rows
+            .iter()
+            .find(|r| r.file_name == DIMENSION)
+            .unwrap();
+        let tree = inputs[DIMENSION]
+            .normalized_tree(&dimension.text)
+            .unwrap()
+            .unwrap();
+        assert!(std::ptr::eq(
+            export.prepared_tree(dimension).unwrap(),
+            tree.as_ref()
+        ));
+
+        let mut changed = dimension.clone();
+        changed.text = dimension.text.replace(
+            "38445275-c44f-4653-85a0-c7488ac3c6bd",
+            "11111111-1111-4111-8111-111111111111",
+        );
+        assert!(export.prepared_tree(&changed).is_none());
+        let name = export.descriptor_name(DIMENSION).unwrap();
+        let canonical = BTreeMap::from([(DIMENSION.to_owned(), name.to_owned())]);
+        let fields = BTreeMap::from([(FIELD.to_owned(), format!("{name}.Field.Поле1"))]);
+        for (row, index) in [
+            (dimension, Some(&export)),
+            (dimension, None),
+            (&changed, Some(&export)),
+        ] {
+            let children = build_config_dump_children(
+                std::slice::from_ref(row),
+                &fields,
+                &canonical,
+                &BTreeSet::from([DIMENSION]),
+                &BTreeSet::new(),
+                index,
+                ConfigDumpInfoPartialInventoryPolicy::Fail,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(children[DIMENSION], fields);
+        }
+    }
 
     #[test]
     fn ordinary_selected_inventory_rejects_dynamic_alias_before_decoding_payload() {
