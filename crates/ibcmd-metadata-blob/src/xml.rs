@@ -226,14 +226,10 @@ fn append_text(stack: &mut [Element], value: &str, breaks: LineBreaks) {
                 }
                 // Owned templates use the direct IR localized-text reader
                 // outside CFE. Keep the parsed CFE path byte-equivalent.
-                [_, owner, props, prop, item] => {
-                    owner.name == ibcmd_schema::metadata_kind::TEMPLATE_KIND
-                        && props.name == "Properties"
-                        && prop.name == "Synonym"
-                        && item.name == "item"
-                        && field.name == "content"
+                _ => {
+                    ibcmd_ir::xml_codec::localized_text_owner(parents, &field.name, |p| &p.name)
+                        == Some(ibcmd_schema::metadata_kind::TEMPLATE_KIND)
                 }
-                _ => false,
             }
         {
             field.text.push_str(&value.replace("\r\n", "\n"));
