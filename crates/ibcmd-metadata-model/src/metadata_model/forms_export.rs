@@ -344,6 +344,33 @@ mod tests {
     }
 
     #[test]
+    fn common_form_index_requires_a_valid_header_but_not_a_known_body() {
+        use crate::metadata_model::brace::parse_row;
+
+        // The root still references a common form when only the form's
+        // descriptor revision is unknown (export_notes/wrong_kind.cf).
+        let id = "5f0bd9b1-0000-4000-8000-000000000020";
+        let record = |name: &str| {
+            let header = format!(
+                r#"{{3,{{1,0,{id}}},{name},{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+            );
+            let raw = format!("{{1,{{4,{{99,{header},1,0,{{0}}}},{{0}},{{0}},1}},0}}");
+            parse_row(raw.as_bytes()).unwrap()
+        };
+        let row = record(r#""Sample""#);
+        let index = names(COMMON_FORM_KIND, &row).unwrap();
+        assert_eq!(index.full_name, "CommonForm.Sample");
+        assert_eq!(index.uuid, id);
+        let export = ExportContext {
+            names: NameIndex::default(),
+            version: "2.20".to_string(),
+            compat: Compat(8, 3, 27),
+        };
+        assert!(decode(COMMON_FORM_KIND, &row, &export).is_err());
+        assert!(names(COMMON_FORM_KIND, &record("Sample")).is_err());
+    }
+
+    #[test]
     fn common_forms_round_trip_in_all_dialects() {
         for (version, mode) in [
             ("2.20", ""),
