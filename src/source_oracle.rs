@@ -578,7 +578,7 @@ fn open_input_file(path: &Path) -> Result<File> {
     File::open(path).with_context(|| format!("failed to open {}", path.display()))
 }
 
-fn is_reparse_point(entry: &walkdir::DirEntry) -> Result<bool> {
+pub(crate) fn is_reparse_point(entry: &walkdir::DirEntry) -> Result<bool> {
     let metadata = entry
         .metadata()
         .with_context(|| format!("failed to stat {}", entry.path().display()))?;

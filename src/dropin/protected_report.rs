@@ -139,6 +139,21 @@ mod tests {
         assert_eq!(fs::read(&alias).unwrap(), b"previous");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn report_refresh_checks_input_links_again_before_truncating() {
+        let scratch = crate::test_scratch::TestScratch::new("report-late-link");
+        let source = scratch.join("src");
+        fs::create_dir(&source).unwrap();
+        let report = scratch.join("report.json");
+        fs::write(&report, b"previous").unwrap();
+        let pending = ProtectedReport::replace_input_report(&source, &report).unwrap();
+        std::os::unix::fs::symlink(&report, source.join("Configuration.xml")).unwrap();
+
+        assert!(pending.write_json(&1).is_err());
+        assert_eq!(fs::read(&report).unwrap(), b"previous");
+    }
+
     #[test]
     fn report_refresh_refuses_a_changed_destination() {
         let scratch = crate::test_scratch::TestScratch::new("import-report-replaced");
@@ -283,6 +298,42 @@ fn aliases_input(report: &Path, protected: &Path) -> Result<bool> {
     Ok(false)
 }
 
+// A source inside the tree can itself point out of it. A report at the
+// target then has just one hard link. Inspect the links without descending
+// into arbitrary directories outside the input. Only retries can truncate.
+fn check_linked_inputs(source: &Path, report: &Path) -> Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let report_inode = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(report)?.ino()
+    };
+    for entry in walkdir::WalkDir::new(source)
+        .follow_links(false)
+        .min_depth(1)
+    {
+        let entry = entry?;
+        #[cfg(windows)]
+        let linked = crate::source_oracle::is_reparse_point(&entry)?;
+        #[cfg(unix)]
+        let linked = {
+            // A bind-mounted subdirectory may expose the same file under
+            // another name. Filter by d_ino before checking device and inode.
+            use walkdir::DirEntryExt;
+            entry.path_is_symlink() || entry.ino() == report_inode
+        };
+        #[cfg(not(any(unix, windows)))]
+        let linked = entry.path_is_symlink();
+        ensure!(
+            !linked || !aliases_input(report, entry.path())?,
+            "configuration report overlaps a linked input"
+        );
+    }
+    Ok(())
+}
+
 fn check_report_paths(projected: &Path, paths: &[PathBuf]) -> Result<()> {
     for path in paths {
         let (protected, _) = project(path)?;
@@ -341,7 +392,7 @@ impl ProtectedReport {
         let existing = if reuse {
             // Hold the original file without truncating it. Replacing its
             // directory entry would lose the owner's access policy.
-            let file = File::options().read(true).write(true).open(&projected)?;
+            let file = File::options().write(true).open(&projected)?;
             ensure!(file.metadata()?.is_file(), "expected a regular report file");
             ancestor = projected
                 .parent()
@@ -369,8 +420,18 @@ impl ProtectedReport {
         };
         if reuse {
             pending.verify()?;
+            pending.check_linked_inputs()?;
         }
         Ok(pending)
+    }
+
+    fn check_linked_inputs(&self) -> Result<()> {
+        if self.existing.is_some() {
+            for source in &self.protected_paths {
+                check_linked_inputs(source, &self.projected)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verify(&self) -> Result<()> {
@@ -388,7 +449,7 @@ impl ProtectedReport {
             let (identity, links) = file_identity_and_links(file)?;
             ensure!(links == 1, "report has hard-link aliases");
             ensure!(
-                file_identity(&File::open(&self.projected)?)? == identity,
+                file_identity(&File::options().write(true).open(&self.projected)?)? == identity,
                 "report destination changed"
             );
             Ok(())
@@ -399,6 +460,7 @@ impl ProtectedReport {
 
     pub(super) fn write_json(&self, value: &impl Serialize) -> Result<()> {
         let json = serde_json::to_vec_pretty(value)?;
+        self.check_linked_inputs()?;
         self.verify()?;
         if let Some(mut file) = self.existing.as_ref() {
             file.rewind()?;
