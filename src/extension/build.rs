@@ -1402,7 +1402,9 @@ mod tests {
         fs::write(
             folder.join("Dimensions.xml"),
             format!(
-                r#"<ChartOfCharacteristicTypes uuid="{owner}"><Properties><Name>Dimensions</Name></Properties></ChartOfCharacteristicTypes>"#
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+                <ChartOfCharacteristicTypes uuid="{owner}"><Properties><Name>Dimensions</Name></Properties></ChartOfCharacteristicTypes>
+                </MetaDataObject>"#
             ),
         )?;
         fs::write(
