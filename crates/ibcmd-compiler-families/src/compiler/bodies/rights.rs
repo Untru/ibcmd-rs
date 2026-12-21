@@ -354,7 +354,7 @@ fn validate_layout(
     for entry in &objects[1..] {
         let entry = exact_list(entry, 2, "Role Rights object entry")?;
         validate_object_reference(&entry[0])?;
-        validate_rights_table(&entry[1])?;
+        validate_rights_table(&entry[1], plain_export)?;
         if plain_export {
             let [_, _, kind, member] = required_list(&entry[0], "Role Rights object reference")?
             else {
@@ -362,10 +362,6 @@ fn validate_layout(
             };
             exact_token(kind, Layout::ZERO, "plain Role owner")?;
             exact_token(member, Layout::ZERO, "plain Role owner")?;
-            let values = required_list(&entry[1], "Role Rights values")?;
-            if values.first().and_then(NativeValue::as_token) != Some(Layout::ZERO) {
-                return Err(RightsCodecError::InvalidShape("plain Role values"));
-            }
         }
     }
     let templates = required_list(&fields[2], "Role Rights restriction template table")?;
@@ -453,7 +449,7 @@ fn validate_object_reference(value: &NativeValue) -> Result<(), RightsCodecError
     Ok(())
 }
 
-fn validate_rights_table(value: &NativeValue) -> Result<(), RightsCodecError> {
+fn validate_rights_table(value: &NativeValue, plain_export: bool) -> Result<(), RightsCodecError> {
     let fields = required_list(value, "Role Rights values")?;
     let marker = required_token(
         fields.first().ok_or(RightsCodecError::InvalidShape(
@@ -461,6 +457,9 @@ fn validate_rights_table(value: &NativeValue) -> Result<(), RightsCodecError> {
         ))?,
         "Role Rights values marker",
     )?;
+    if plain_export && (marker != Layout::ZERO || fields.len() == 1) {
+        return Err(RightsCodecError::InvalidShape("plain Role values"));
+    }
     let (count, pair_start, restrictions_index): (usize, usize, Option<usize>) = match marker {
         "0" if (fields.len() - 1).is_multiple_of(2) => ((fields.len() - 1) / 2, 1, None),
         "1" => {
@@ -502,7 +501,7 @@ fn validate_rights_table(value: &NativeValue) -> Result<(), RightsCodecError> {
                 "Role right UUID is duplicated within an object",
             ));
         }
-        parse_role_bool(&pair[1])?;
+        parse_role_bool(&pair[1], plain_export)?;
     }
     if let Some(index) = restrictions_index {
         let restriction_count = parse_count(fields.get(index), "Role restriction count")?;
@@ -607,10 +606,11 @@ fn parse_root_bool(
     }
 }
 
-fn parse_role_bool(value: &NativeValue) -> Result<bool, RightsCodecError> {
+fn parse_role_bool(value: &NativeValue, plain_export: bool) -> Result<bool, RightsCodecError> {
     match required_token(value, "Role right value")? {
         // `2`: a right an adopted role leaves unset (fixture `adopted/role`).
-        "-1" | "0" | "2" => Ok(false),
+        "2" if !plain_export => Ok(false),
+        "-1" | "0" => Ok(false),
         "1" => Ok(true),
         _ => Err(RightsCodecError::InvalidShape("Role right value")),
     }
@@ -705,6 +705,8 @@ mod tests {
         for changed in [
             plain.replacen("{9,", "{8,", 1),
             plain.replacen(",0,0}", ",0,3}", 1),
+            plain.replacen("b65,1}", "b65,2}", 1),
+            plain.replace(",aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}", "}"),
             plain
                 .replacen("{0,aa6448", "{1,1,aa6448", 1)
                 .replace("b65,1}", "b65,1,0}"),

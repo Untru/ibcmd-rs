@@ -3,8 +3,9 @@ use super::*;
 #[test]
 fn marker_nine_needs_a_resolved_configuration_owner() {
     let owner = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+    let save = ibcmd_1c_vocab::role_right_uuid(CONFIGURATION_MODE_GROUP_ANCHOR).unwrap();
     let text = format!(
-        "{{9,{{1,{{{{1,{owner},0,0}},{{0,{EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID},1}}}}}},{{0}},4294967295,1,0,4294967295}}"
+        "{{9,{{1,{{{{1,{owner},0,0}},{{0,{save},0,{EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID},1}}}}}},{{0}},4294967295,1,0,4294967295}}"
     );
     let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
     let fields = BTreeMap::new();
