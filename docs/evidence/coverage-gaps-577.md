@@ -46,6 +46,19 @@
 присутствия каждого варианта в baseline. Полное сравнение выполняет Rust-тест
 `coverage_sets_hold_their_baseline`.
 
+### Почему важно указывать сборку 8.5.1
+
+В отдельной проверке трёх архивов 8.5.1.1150 выбор только `--source-version 2.21`
+дал по одному отличию в `CovCompositionStandardPictures`. У 1150 и 1529 разное
+представление пустой картинки СКД при одной версии XML. Без указания сборки
+[используется профиль 1529](../../openspec/changes/select-dcs-empty-picture-profile/evidence/verified-import.md).
+С `--platform 8.5.1.1150` совпали все 3 088 файлов `combined`, все 3 088 файлов
+`combined-stored-command-panels` и 37 файлов `corpus-nested-composition-contexts`.
+Во всех трёх случаях размер макета равен 2 420 байтам.
+Проверка `empty_composition_picture_values_follow_the_explicit_build` сравнивает
+полный макет для каждого из этих архивов и для `combined` на 1529. Общая проверка
+без явной сборки сохранена. В этих выборках возможны повторы с таблицей выше.
+
 ## Что осталось от исходного стенда
 
 [Исходная сводка #570](https://github.com/Untru/ibcmd-rs/issues/570) упоминает 16 платформенных
