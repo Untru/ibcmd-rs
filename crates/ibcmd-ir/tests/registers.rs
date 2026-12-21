@@ -367,6 +367,28 @@ fn external_data_source_with_table_cube_and_inline_function() -> Result<()> {
         let other = "ExternalDataSource.Example1.Table.Other.Field.Example5";
         resolver.insert(other, id(50));
         let spec = db_wire_spec(table.kind).unwrap();
+        // A successful name lookup alone does not prove ownership. Both
+        // wrapped lists must use this table's fields, just like KeyFields.
+        for property in [
+            ibcmd_format_schema::basic_db_object::F_INPUT_BY_STRING,
+            ibcmd_format_schema::basic_db_object::F_DATA_LOCK_FIELDS,
+        ] {
+            let mut with_list = table.clone();
+            with_list.set(property, IrValue::FieldRefList(vec![field_name.into()]));
+            let encode = |input: &IrObject| {
+                encode_db_object_row(input, spec, profile, DbWriteCompat::Modern8_3_27, &resolver)
+            };
+            let local = encode(&with_list)?;
+            let decoded = decode_db_object_row(&local, spec, profile, &resolver)?;
+            assert_eq!(decoded.get(property), with_list.get(property));
+            with_list.set(property, IrValue::FieldRefList(vec![other.into()]));
+            assert!(
+                encode(&with_list)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(property.0)
+            );
+        }
         // The key UUID precedes the field declaration. Change just the key.
         let foreign = ibcmd_restructure::brace::serialize(&row).replacen(&id(5), &id(50), 1);
         let foreign = ibcmd_restructure::brace::parse_row(foreign.as_bytes())?;

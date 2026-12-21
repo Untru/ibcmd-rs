@@ -80,6 +80,23 @@ or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
   owner wrappers and extra properties such as `CommonForm.Explanation`.
   `descriptor_for_dialect` applies the XML 2.22 storage layout, including
   the [fixed header with tag `4`](../export/metadata-header.md).
+- **External data sources.** The DB codec reads the root, generated types,
+  inline functions and owned tables and cubes. Name discovery can use
+  the header of a partial function. Before publication the adapter binds
+  function types through the staged resolver and checks the entire
+  reconstructed root. The IR verifies that each KeyFields, InputByString
+  and DataLockFields reference points to a field on its own table.
+  The adapter keeps owner paths, checks the set of permitted collections
+  and preserves hidden dimension field identities when updating a table.
+- **Reference indexes.** The dump adapter checks the owner graph before
+  projecting the command flags and catalog code fields. Compact catalog
+  records can differ from the full record in their tail. The index only
+  reads the common prefix. Document journals use the IR reference reader.
+  HTTP service indexes share the method table with the full codec while
+  accepting a projected header and method strings during name discovery.
+  For controlled CFE defaults the configuration schema gives both the
+  tuple position and the target class. Language lookup stays local to
+  the extension. Search forms and styles can resolve in the base.
 - **Historical records.** The IR reads form descriptor revision 12 and the
   stored wrappers of tabular section attributes and task addressing
   attributes. The index uses the parent collection to distinguish

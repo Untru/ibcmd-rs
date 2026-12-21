@@ -1,10 +1,9 @@
-//! Attribute identity and the native FillValue comparison projection.
+//! Native FillValue comparison projection.
 
 use anyhow::{Result, anyhow, bail};
 
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{Header, header};
-use crate::metadata_model::export::{NameIndex, atom, item, list, short};
+use crate::metadata_model::export::{NameIndex, list};
 use crate::metadata_model::types::export::fill_value_element;
 
 /// Private native-comparison projection, not an edit to the staged body.
@@ -33,16 +32,6 @@ pub(crate) fn project_native_fill_value(body: &mut Brace, names: &NameIndex) -> 
         fields[layout::FILL_VALUE_SLOT] = undefined();
     }
     Ok(())
-}
-
-/// The uuid of an attribute body `{27,{2,<md base>,<pattern>},...}`.
-pub(crate) fn attribute_header(body: &Brace) -> Result<Header> {
-    let slots = list(body)?;
-    if atom(item(slots, 0)?)? != "27" {
-        bail!("not an attribute body: {}", short(body));
-    }
-    let typed = list(item(slots, 1)?)?;
-    header(item(typed, 1)?)
 }
 
 #[cfg(test)]

@@ -6356,15 +6356,21 @@ fn patch_configuration_source_metadata(
     xml: &[u8],
 ) -> Result<String> {
     use crate::xml::MetadataXml;
+    use ibcmd_format_schema::configuration as cfg;
     use ibcmd_restructure::brace::{self, Brace};
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as Root;
     let patched = patch_configuration_metadata_text(text, properties)?;
     let document = MetadataXml::parse(xml)?;
-    let Some(version) = document.object()?.path(&["Properties", "Version"]) else {
+    let Some(version) = document.object()?.path(&["Properties", cfg::F_VERSION.0]) else {
         return Ok(patched);
     };
     let mut row = brace::parse_row(patched.as_bytes())?;
     let mut tuple = &mut row;
-    for index in [3, 1, 1] {
+    for index in [
+        Root::ROOT_PROPERTIES_SECTION,
+        Root::SECTION_PAYLOAD,
+        Root::PAYLOAD_PROPERTIES,
+    ] {
         tuple = tuple
             .as_list_mut()
             .and_then(|fields| fields.get_mut(index))
@@ -6374,14 +6380,19 @@ fn patch_configuration_source_metadata(
         .as_list_mut()
         .context("configuration properties is not a tuple")?;
     let marker = fields.first().and_then(Brace::as_atom);
-    if !matches!(marker, Some("63" | "67" | "68" | "76")) {
+    // Keep the existing sparse-only allowance for revision 63.
+    let known = [cfg::V67, cfg::BASE.revision, cfg::V76]
+        .iter()
+        .any(|revision| marker == Some(revision.revision_tag));
+    if !known && marker != Some("63") {
         anyhow::bail!(
             "configuration properties tuple {:?} has no evidenced Version slot",
             marker
         );
     }
+    let slot = cfg::property_slot(cfg::F_VERSION).context("schema has no Version slot")?;
     let stored = fields
-        .get_mut(15)
+        .get_mut(slot)
         .context("configuration Version slot is missing")?;
     if stored.as_str().is_none() {
         anyhow::bail!("configuration Version slot is not a string");
@@ -7470,6 +7481,34 @@ mod tests {
         assert!(inflated.contains("\"NewApp\""));
         assert!(inflated.contains("{1,\"en\",\"New app\"}"));
         assert!(inflated.contains("\"New comment\""));
+    }
+
+    #[test]
+    fn sparse_version_patch_preserves_neighbors_and_revision_scope() -> anyhow::Result<()> {
+        use ibcmd_restructure::brace::{parse_row_strict, serialize_row};
+
+        let xml = br#"<MetaDataObject><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
+            <Properties><Name>App</Name><Version>new</Version></Properties>
+        </Configuration></MetaDataObject>"#;
+        let row = r#"{2,{aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},1,
+            {9cd510cd-abfc-11d4-9434-004095e12fc7,{1,{TAG,
+            {0,{3,{1,0,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},"App",{0},""}},
+            0,0,0,0,0,0,0,0,0,0,0,0,"vendor","old","url"}}}}"#;
+        // Feed the patcher the actual stored row (BOM and CRLF, no indentation).
+        let stored = |tag: &str, version: &str| -> anyhow::Result<Vec<u8>> {
+            let text = row.replace("TAG", tag).replace("old", version);
+            Ok(serialize_row(&parse_row_strict(text.as_bytes())?))
+        };
+        for tag in ["63", "67", "68", "76"] {
+            let base = deflate_raw(&stored(tag, "old")?)?;
+            let packed = super::patch_metadata_header_blob(&base, xml)?;
+            assert_eq!(inflate_raw(&packed.blob)?, stored(tag, "new")?);
+        }
+        let unknown = deflate_raw(&stored("79", "old")?)?;
+        let result = super::patch_metadata_header_blob(&unknown, xml);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("no evidenced Version slot"));
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //! typed use purposes and interface mode, is decoded by ibcmd-ir.
 
 use anyhow::{Context, Result, bail};
-use ibcmd_format_schema::basic_form::{BASE_FORM_TAG, FORM_DESCRIPTOR_BASE, LEGACY_FORM_TAG};
+use ibcmd_format_schema::basic_form::{
+    BASE_FORM_TAG, CommonFormWrapper, FORM_DESCRIPTOR_BASE, LEGACY_FORM_TAG, common_form_wrapper,
+};
 use ibcmd_format_schema::{ObjectKind, SlotAccounting};
 use ibcmd_ir::brace_codec::decode_form_descriptor_row;
 use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
@@ -26,13 +28,12 @@ fn payload<'a>(kind: &str, row: &'a Brace) -> Result<&'a Brace> {
     }
 }
 
-fn common_form_fields(row: &Brace) -> Result<(&Brace, &Brace, &Brace, &Brace)> {
-    match payload(COMMON_FORM_KIND, row)?.as_list() {
-        Some([tag, record, presentation, explanation, commands]) if tag.as_atom() == Some("4") => {
-            Ok((record, presentation, explanation, commands))
-        }
-        _ => bail!("not a CommonForm record"),
-    }
+fn common_form_fields(row: &Brace) -> Result<CommonFormWrapper<'_, Brace>> {
+    payload(COMMON_FORM_KIND, row)?
+        .as_list()
+        .and_then(|fields| common_form_wrapper(fields, Brace::as_atom))
+        .filter(|fields| fields.tail.is_empty())
+        .context("not a CommonForm record")
 }
 
 fn wrapper_fields(node: &Brace) -> Result<&[Brace]> {
@@ -47,11 +48,14 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     let mut extra = Vec::new();
     let record = match kind {
         COMMON_FORM_KIND => {
-            let (record, presentation, explanation, commands) = common_form_fields(row)?;
-            extra.push(leaf("UseStandardCommands", bool_text(commands)?));
-            extra.push(localized_element("ExtendedPresentation", presentation)?);
-            extra.push(localized_element("Explanation", explanation)?);
-            record
+            let fields = common_form_fields(row)?;
+            extra.push(leaf("UseStandardCommands", bool_text(fields.commands)?));
+            extra.push(localized_element(
+                "ExtendedPresentation",
+                fields.presentation,
+            )?);
+            extra.push(localized_element("Explanation", fields.explanation)?);
+            fields.record
         }
         FORM_KIND => {
             let body = payload(kind, row)?;
@@ -112,7 +116,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     }
     match kind {
         COMMON_FORM_KIND => {
-            let (record, ..) = common_form_fields(row)?;
+            let record = common_form_fields(row)?.record;
             // The root needs only the stable BasicForm header. Keep body
             // revision checks in decode(), where the form itself is written.
             let slot = FORM_DESCRIPTOR_BASE
@@ -381,6 +385,10 @@ mod tests {
         };
         assert!(decode(COMMON_FORM_KIND, &row, &export).is_err());
         assert!(names(COMMON_FORM_KIND, &record("Sample")).is_err());
+        // The command index can use the prefix. A full descriptor requires
+        // the exact wrapper, including the absence of any extra field.
+        let extra = parse_row(b"{1,{4,{13},{0},{0},0,0},0}").unwrap();
+        assert!(common_form_fields(&extra).is_err());
     }
 
     #[test]

@@ -1,19 +1,16 @@
 use super::{
-    BTreeMap, BTreeSet, CATALOG_OWNER_FIELD_CODE_LENGTH, CATALOG_OWNER_FIELD_DESCRIPTION_LENGTH,
-    CATALOG_OWNER_FIELD_HIERARCHICAL, CATALOG_OWNER_FIELD_HIERARCHY_TYPE,
-    CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject,
-    ConfigurationRootChildObject, ConfigurationRootLayout, ConstantValueType,
-    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-    DefinedTypeIndexFields, FormSourceReference, InfobaseConfigSourceVersion,
-    InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
-    InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
-    MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, Path, PathBuf,
-    Result, SourceAsset, SourceAssetKind, StandaloneContentReferences, SubsystemSourceReference,
-    TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows,
-    builtin_type_reference, catalog_hierarchy_type_xml,
+    BTreeMap, BTreeSet, ConfigRow, ConfigurationContainedObject, ConfigurationRootChildObject,
+    ConfigurationRootLayout, ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
+    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, DefinedTypeIndexFields, FormSourceReference,
+    InfobaseConfigSourceVersion, InformationRegisterFieldReference,
+    InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
+    MetadataCommandReference, MetadataHeader, MetadataObjectReferenceIndexes, MetadataTextRow,
+    MetadataTypeSetLeafIndex, OwnerFields, Path, PathBuf, Result, SourceAsset, SourceAssetKind,
+    StandaloneContentReferences, SubsystemSourceReference, TemplateSourceReference,
+    WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows, builtin_type_reference,
     chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
-    contains_metadata_header_uuid_between, decode_owner_graph_for_family_parser,
-    enclosing_metadata_header_for_code, form_source_reference_name, inflate_raw_deflate,
+    contains_metadata_header_uuid_between, enclosing_metadata_header_for_code,
+    form_source_reference_name, indexed_owner_fields, inflate_raw_deflate,
     information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
     is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
     looks_like_graphical_scheme_blob_text, metadata_header_field_index,
@@ -22,20 +19,21 @@ use super::{
     metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
     nested_command_headers_for_owner_from_text, nested_headers_with_offsets_from_text,
     nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
-    owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
-    parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
-    parse_document_journal_registered_documents, parse_enum_values_from_text,
-    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
-    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
-    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
-    parse_information_register_owner_fields, parse_information_register_owner_header,
-    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
-    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
-    parse_uuid_field, preceding_metadata_header_for_code,
-    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
-    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
-    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
+    owned_form_uuid_values_matching, parallel, parse_1c_bool_field, parse_1c_quoted_string,
+    parse_chart_direct_object_reference, parse_document_journal_registered_documents,
+    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
+    parse_help_blob_pages, parse_http_service_url_templates_from_text,
+    parse_information_register_child_value_types, parse_information_register_dimension_payload,
+    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
+    parse_information_register_owner_header, parse_information_register_uuid,
+    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
+    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
+    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
+    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
+    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
+    uuid_like_values,
 };
+use ibcmd_format_schema::{basic_db_object as db, catalog, constant};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 #[allow(dead_code)]
@@ -55,11 +53,18 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
             return None;
         };
         let _brace_jumps = register_brace_jumps([row.text.as_str()]);
+        let owner = command_owner_fields(kind, &row.text, header);
+        let field = |id| owner.as_ref()?.get(id);
         let use_standard_commands =
-            metadata_use_standard_commands(kind, &row.text, header).unwrap_or(true);
-        let based_on_declared = metadata_based_on_declared(kind, &row.text, header);
-        let owners_declared = metadata_owners_declared(kind, &row.text, header);
-        let recorder_subordinate = metadata_recorder_subordinate(kind, &row.text, header);
+            metadata_use_standard_commands(kind, &row.text, owner.as_ref()).unwrap_or(true);
+        // An unresolved member still counts. Only a proven empty collection
+        // suppresses CreateBasedOn or OpenByOwner.
+        let based_on_declared = field(db::F_BASED_ON).and_then(metadata_reference_collection_len);
+        let owners_declared = field(catalog::F_OWNERS).and_then(metadata_reference_collection_len);
+        use ibcmd_format_schema::information_register::{F_WRITE_MODE, WRITE_MODE_VALUES};
+        let recorder_subordinate = field(F_WRITE_MODE)
+            .and_then(|raw| WRITE_MODE_VALUES.from_brace(raw.trim())?.xml)
+            .map(|mode| mode == "RecorderSubordinate");
         Some((
             row.file_name.clone(),
             MetadataCommandReference {
@@ -81,16 +86,43 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
     index
 }
 
-/// The target's own `<UseStandardCommands>`, read through the same decoder and
-/// at the same slot the kind's own properties parser uses -- offset 31 of the
-/// normalized owner fields for `Catalog`, offset 23 for `Document`, logical
-/// field 7 for `InformationRegister`, and slot 7 of the object fields for
-/// `Report`, and the flag the metadata model itself reads for the kinds it
-/// decodes (`Constant`). `None` for every other kind, or when the decode
-/// fails: the caller
-/// then keeps the pre-existing `true` assumption rather than a guessed offset,
-/// per the project's fail-closed rule on unevidenced field positions.
-///
+/// The command index reads only the properties it needs. Reports and
+/// processors may expose them without a complete descriptor. Keep the
+/// processor index limited to its current revision.
+fn command_owner_fields<'a>(
+    kind: &str,
+    text: &'a str,
+    header: &MetadataHeader,
+) -> Option<OwnerFields<'a>> {
+    use ibcmd_format_schema::{data_processor, report};
+    match kind {
+        "InformationRegister" => parse_information_register_owner_fields(text, header),
+        "Constant" => constant_owner_fields(text, &header.uuid),
+        "Report" | "DataProcessor" => {
+            let owner = metadata_object_fields(text)?;
+            let tag = owner.first()?.trim();
+            let revision = if kind == "Report" {
+                report::OWNER_REVISIONS
+                    .iter()
+                    .find(|r| r.revision_tag == tag)?
+            } else {
+                let revision = &data_processor::BASE.revision;
+                (revision.revision_tag == tag).then_some(revision)?
+            };
+            Some(OwnerFields { revision, owner })
+        }
+        _ => indexed_owner_fields(kind, text, header),
+    }
+}
+
+fn constant_owner_fields<'a>(text: &'a str, uuid: &str) -> Option<OwnerFields<'a>> {
+    let revision = &constant::BASE.revision;
+    let marker = text.find(&format!("{{1,0,{uuid}}}"))?;
+    let start = text[..marker].rfind(&format!("{{{},", revision.revision_tag))?;
+    let owner = split_1c_braced_fields(text, start)?;
+    Some(OwnerFields { revision, owner })
+}
+
 /// `Document` and `Report` were added on a corpus-wide census rather than a
 /// single file. Every `code:uuid` sentinel the platform writes in a
 /// `Ext/CommandInterface.xml` of ERP УХ 3.2.12.6 belongs to one of four kinds
@@ -103,143 +135,131 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
 /// declare `<UseStandardCommands>false</UseStandardCommands>` not one is named
 /// with a `.StandardCommand.` anywhere in the platform's own trees, so reading
 /// the declaration can only remove synthesized names the platform never wrote.
-fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
-    if kind == "InformationRegister" {
-        // Use the same property as the register's own descriptor. Confirmed missing here
-        // specifically on ERP УХ 3.2.12.6,
-        // `InformationRegisters/СоответствиеВнутригрупповыхПоказателей`
-        // (`UseStandardCommands=false`): every `Subsystems/.../Ext/
-        // CommandInterface.xml` referencing its `StandardCommand.OpenList`
-        // synthesized the name instead of keeping the platform's own
-        // `0:<uuid>` sentinel, because this function returned `None` (falling
-        // back to the default `true`) for every kind but `Catalog`.
-        let fields = parse_information_register_owner_fields(text, header)?;
-        return parse_1c_bool_field(
-            fields.get(ibcmd_format_schema::basic_db_object::F_USE_STANDARD_COMMANDS),
+fn metadata_use_standard_commands(
+    kind: &str,
+    text: &str,
+    owner: Option<&OwnerFields<'_>>,
+) -> Option<bool> {
+    if kind == "CommonForm" {
+        let fields = metadata_object_fields(text)?;
+        let wrapper =
+            ibcmd_format_schema::basic_form::common_form_wrapper(&fields, |raw| Some(raw.trim()))?;
+        return parse_1c_bool_field(Some(wrapper.commands));
+    }
+    let fields = owner?;
+    if kind == "Constant" {
+        return parse_1c_bool_field(fields.get(constant::F_USE_STANDARD_COMMANDS));
+    }
+    if kind == "BusinessProcess" {
+        // Only BasedOn is evidenced for the business process command index.
+        return None;
+    }
+    let uses = parse_1c_bool_field(fields.get(db::F_USE_STANDARD_COMMANDS))?;
+    // A processor has no Open command without a default form.
+    Some(
+        uses && (kind != "DataProcessor"
+            || parse_non_zero_uuid(fields.get(db::F_DEFAULT_FORM)?.trim()).is_some()),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_command_reference_index_preserves_partial_owner_boundaries() {
+    let header = MetadataHeader {
+        uuid: "11111111-1111-4111-8111-111111111111".into(),
+        name: "Sample".into(),
+        synonyms: Vec::new(),
+        comment: String::new(),
+    };
+    let commands = |kind: &str, body: &str| {
+        let text = format!("{{1,{{{body}}},0}}");
+        let fields = command_owner_fields(kind, &text, &header);
+        metadata_use_standard_commands(kind, &text, fields.as_ref())
+    };
+    for tag in ["19", "20"] {
+        assert_eq!(
+            commands("Report", &format!("{tag},0,0,0,0,0,0,0")),
+            Some(false)
         );
     }
-    if kind == "Report" {
-        // Same slot `parse_report_properties_from_text` reads for the report's
-        // own `Reports/<name>.xml`, behind the same layout-marker guard it
-        // uses: a marker this reader does not know is a refusal, not a slot 7
-        // read blind.
-        let fields = metadata_object_fields(text)?;
-        if !matches!(fields.first().map(|value| value.trim()), Some("19" | "20")) {
-            return None;
-        }
-        return parse_1c_bool_field(fields.get(7).copied());
-    }
-    if kind == "CommonForm" {
-        // Slot 4 of the `{4,...}` object record, as `form_metadata_properties`
-        // reads it for the form's own `CommonForms/<name>.xml`.
-        let fields = metadata_object_fields(text)?;
-        if fields.first().map(|value| value.trim()) != Some("4") {
-            return None;
-        }
-        return parse_1c_bool_field(fields.get(4).copied());
-    }
-    if kind == "DataProcessor" {
-        // Slot 5 (`UseStandardCommands`) of the `{17,...}` record. `Open`
-        // exists only with a default form: ERP 2.5 `DataProcessor.
-        // НастройкаСпособовОбеспеченияПотребностей` declares
-        // `UseStandardCommands=true` with an empty `<DefaultForm/>` and the
-        // platform keeps its `0:<uuid>` sentinel; across erpwe, erp, bsp, do
-        // and dm no processor with an empty default form is named with a
-        // `.StandardCommand.Open`.
-        let fields = metadata_object_fields(text)?;
-        if fields.first().map(|value| value.trim()) != Some("17") {
-            return None;
-        }
-        let uses = parse_1c_bool_field(fields.get(5).copied())?;
-        return Some(uses && parse_non_zero_uuid(fields.get(4)?.trim()).is_some());
-    }
-    if kind == "Constant" {
-        // Slot 7 of the constant object record, as
-        // `parse_constant_properties_from_text` reads it.
-        let marker = format!("{{1,0,{}}}", header.uuid);
-        let marker_start = text.find(&marker)?;
-        let start = text[..marker_start].rfind("{16,")?;
-        let fields = split_1c_braced_fields(text, start)?;
-        return parse_1c_bool_flag(fields.get(7)?.trim());
-    }
-    let family = match kind {
-        "Catalog" => owner_graph::OwnerGraphFamily::Catalog,
-        // Same slot `parse_document_properties_from_text` reads for the
-        // document's own `Documents/<name>.xml`, through the same owner-graph
-        // decoder.
-        "Document" => owner_graph::OwnerGraphFamily::Document,
-        // The model exposes this flag only for Constant, handled above.
-        // Other kinds have no declaration to discover by parsing the row.
-        _ => return None,
-    };
-    let slot = match kind {
-        "Catalog" => 31,
-        _ => 23,
-    };
-    let mut diagnostic = None;
-    let graph = decode_owner_graph_for_family_parser(family, text, header, &mut diagnostic)?;
-    parse_1c_bool_field(Some(graph.owner_fields.get(slot)?))
+    assert_eq!(commands("Report", "20,0,0,0,0,0,0"), None);
+    assert_eq!(commands("Report", "21,0,0,0,0,0,0,1"), None);
+    let form = "22222222-2222-4222-8222-222222222222";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    assert_eq!(
+        commands("DataProcessor", &format!("17,0,0,0,{form},1")),
+        Some(true)
+    );
+    assert_eq!(
+        commands("DataProcessor", &format!("17,0,0,0,{nil},1")),
+        Some(false)
+    );
+    assert_eq!(
+        commands("DataProcessor", &format!("16,0,0,0,{form},0")),
+        None
+    );
+    assert_eq!(commands("CommonForm", "4,{13},{0},{0},0,0"), Some(false));
+    assert_eq!(commands("CommonForm", "4,{13},{0},{0},2"), None);
 }
 
-/// How many members the target's own `<BasedOn>` list declares, read at the
-/// slot the kind's own properties parser reads it from -- offset 22 of the
-/// normalized owner fields for `Document`, offset 32 for `Catalog` and offset
-/// 15 for `BusinessProcess`. A business process with an empty `<BasedOn/>` has
-/// no `CreateBasedOn` either: the 10 ЗУП 3.1.18 buttons naming
-/// `BusinessProcess.УдалитьЗаявкаКабинетСотрудника` are written `2:<uuid>` by
-/// 8.3.27.2214. `None` for every other kind and whenever
-/// the slot is not the counted reference collection every one of these
-/// properties shares: an unread declaration withholds nothing and the caller
-/// keeps naming the command exactly as before.
-fn metadata_based_on_declared(kind: &str, text: &str, header: &MetadataHeader) -> Option<usize> {
-    let (family, slot) = match kind {
-        "Catalog" => (owner_graph::OwnerGraphFamily::Catalog, 32),
-        "Document" => (owner_graph::OwnerGraphFamily::Document, 22),
-        kind if kind == owner_graph::OwnerGraphFamily::BusinessProcess.as_str() => {
-            (owner_graph::OwnerGraphFamily::BusinessProcess, 15)
+#[cfg(test)]
+#[test]
+fn compact_catalog_indexes_follow_the_owner_graph_shape() {
+    use super::{metadata_text_row_from_text, tests::catalog_metadata_text_for_test};
+    let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    for tag in ["56", "57"] {
+        let text = catalog_metadata_text_for_test(tag, id, "Products", &[], &[]);
+        let header = parse_metadata_header_from_text(&text, id).unwrap();
+        let root = split_1c_braced_fields(&text, 0).unwrap();
+        let mut owner = metadata_object_fields(&text).unwrap();
+        for arity in 59..=63 {
+            owner.resize(arity, "0");
+            let body = format!("{{{}}}", owner.join(","));
+            let full = text.replacen(root[1], &body, 1);
+            assert_eq!(
+                command_owner_fields("Catalog", &full, &header).is_some(),
+                arity == 61
+            );
+
+            let compact = format!("{{1,{body}}}");
+            if !(60..=62).contains(&arity) {
+                assert!(command_owner_fields("Catalog", &compact, &header).is_none());
+                continue;
+            }
+            let row = metadata_text_row_from_text(id, compact).unwrap();
+            let commands = build_metadata_command_reference_index_from_texts(&[row]);
+            let command = &commands[id];
+            assert!(!command.use_standard_commands, "tag {tag}, arity {arity}");
+            assert_eq!(command.owners_declared, Some(0));
+            assert_eq!(command.based_on_declared, Some(0));
         }
-        _ => return None,
-    };
-    let mut diagnostic = None;
-    let graph = decode_owner_graph_for_family_parser(family, text, header, &mut diagnostic)?;
-    metadata_reference_collection_len(graph.owner_fields.get(slot)?)
+    }
 }
 
-/// How many owners the target's own `<Owners>` list declares, off the very slot
-/// `catalog_declared_standard_attributes` already reads for the `Owner`
-/// standard attribute of the same catalog. `None` for every other kind and
-/// whenever the slot is not the counted reference collection every one of these
-/// properties shares: an unread declaration withholds nothing.
-fn metadata_owners_declared(kind: &str, text: &str, header: &MetadataHeader) -> Option<usize> {
-    if kind != "Catalog" {
-        return None;
+#[cfg(test)]
+#[test]
+fn catalog_indexes_share_code_length_and_check_owner_identity() {
+    use super::{catalog_string_code_length, tests::catalog_metadata_text_for_test};
+    let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    for tag in ["56", "57"] {
+        let text = catalog_metadata_text_for_test(tag, id, "Products", &[], &[]);
+        let mut owner = metadata_object_fields(&text).unwrap();
+        owner[17] = "5";
+        owner[19] = "25";
+        for (code_type, limit) in [("1", Some(5)), ("0", None), ("2", None)] {
+            owner[18] = code_type;
+            let raw = format!("{{1,{{{}}}}}", owner.join(","));
+            let mut header = parse_metadata_header_from_text(&raw, id).unwrap();
+            let fields = catalog_declared_standard_attributes(&raw, &header).unwrap();
+            assert_eq!(fields.code_length, Some(5));
+            assert_eq!(fields.description_length, Some(25));
+            assert_eq!(fields.owned, Some(false));
+            assert_eq!(catalog_string_code_length(&raw, id), limit);
+            header.name.push('X');
+            assert!(catalog_declared_standard_attributes(&raw, &header).is_none());
+            assert!(command_owner_fields("Catalog", &raw, &header).is_none());
+        }
     }
-    let mut diagnostic = None;
-    let graph = decode_owner_graph_for_family_parser(
-        owner_graph::OwnerGraphFamily::Catalog,
-        text,
-        header,
-        &mut diagnostic,
-    )?;
-    metadata_reference_collection_len(graph.owner_fields.get(CATALOG_OWNER_FIELD_OWNERS)?)
-}
-
-/// Whether an information register declares
-/// `<WriteMode>RecorderSubordinate</WriteMode>`. `None` for every other
-/// kind and whenever the slot does not decode to one of the two declared write
-/// modes.
-fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
-    if kind != "InformationRegister" {
-        return None;
-    }
-    let fields = parse_information_register_owner_fields(text, header)?;
-    use ibcmd_format_schema::information_register::{F_WRITE_MODE, WRITE_MODE_VALUES};
-    Some(
-        WRITE_MODE_VALUES
-            .from_brace(fields.get(F_WRITE_MODE)?.trim())?
-            .xml?
-            == "RecorderSubordinate",
-    )
 }
 
 // What a dynamic list's field universe and a constants set's `<UseAlways>`
@@ -522,21 +542,29 @@ fn document_journal_registered_documents_from_text(
     header: &MetadataHeader,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
+    use ibcmd_format_schema::{SlotAccounting, document_journal};
     let root_fields = split_information_register_braced_fields(text)?;
-    if root_fields.len() != 7
+    let collections = document_journal::COLLECTIONS.len();
+    if root_fields.len() != collections + 3
         || root_fields.first()?.trim() != "1"
-        || root_fields.get(2)?.trim() != "4"
+        || root_fields.get(2)?.trim() != collections.to_string()
     {
         return None;
     }
     let owner_fields = split_information_register_braced_fields(root_fields.get(1)?)?;
-    if owner_fields.len() != 17
-        || owner_fields.first()?.trim() != "26"
-        || metadata_header_field_index(&owner_fields, &header.uuid) != Some(3)
+    // The declaration index admits the canonical revision only.
+    let revision = &document_journal::BASE.revision;
+    let identity = revision
+        .slots
+        .iter()
+        .position(|slot| *slot == SlotAccounting::WrappedHeader)?;
+    if owner_fields.len() != revision.arity
+        || owner_fields.first()?.trim() != revision.revision_tag
+        || metadata_header_field_index(&owner_fields, &header.uuid) != Some(identity)
     {
         return None;
     }
-    let header_wrapper = split_information_register_braced_fields(owner_fields.get(3)?)?;
+    let header_wrapper = split_information_register_braced_fields(owner_fields.get(identity)?)?;
     if header_wrapper.len() != 2 || header_wrapper.first()?.trim() != "0" {
         return None;
     }
@@ -548,7 +576,49 @@ fn document_journal_registered_documents_from_text(
     {
         return None;
     }
-    parse_document_journal_registered_documents(owner_fields.get(6)?, object_refs)
+    let fields = super::OwnerFields {
+        revision,
+        owner: owner_fields,
+    };
+    parse_document_journal_registered_documents(
+        fields.get(document_journal::F_REGISTERED_DOCUMENTS)?,
+        object_refs,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn journal_index_checks_typed_document_references_before_expanding_names() {
+    let own = "10000000-0000-4000-8000-000000000001";
+    let doc = "20000000-0000-4000-8000-000000000002";
+    let class = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID.to_uppercase();
+    let reference = format!(r##"{{"#",{class},{{1,{doc}}}}}"##);
+    let head =
+        format!(r#"{{3,{{1,0,{own}}},"Log",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#);
+    let header = parse_information_register_owner_header(&head).unwrap();
+    let read = |version: &str, list: &str, name: &str| {
+        let entries = BTreeMap::from([(doc.to_owned(), name.to_owned())]);
+        let row = format!(
+            "{{1,{{{version},0,0,{{0,{head}}},0,0,{list},0,0,0,0,0,0,0,0,0,0}},4,{{0}},{{0}},{{0}},{{0}}}}"
+        );
+        document_journal_registered_documents_from_text(&row, &header, &entries)
+    };
+    let valid = format!("{{0,1,{reference}}}");
+    assert_eq!(
+        read("26", &valid, "Document.Sale"),
+        Some(vec!["Document.Sale".to_owned()])
+    );
+    assert_eq!(read("26", "{0,0}", ""), Some(Vec::new()));
+    assert_eq!(read("25", &valid, "Document.Sale"), None);
+    assert_eq!(read("26", &valid, "Catalog.Sale"), None);
+    for invalid in [
+        format!("{{0,2,{reference},{reference}}}"),
+        valid.replace(&class, own),
+        valid.replace("{1,", "{0,"),
+        valid.replace("{0,1,", "{0,2,"),
+    ] {
+        assert_eq!(read("26", &invalid, "Document.Sale"), None);
+    }
 }
 
 /// Reads the common metadata-child `PasswordMode` member without interpreting
@@ -809,33 +879,21 @@ fn adopted_catalogue_without_base_distinguishes_inherited_and_explicit_zero_leng
     assert_eq!(declarations(Some(3)), controlled);
 }
 
-/// Catalog properties read off the very slots
-/// `parse_strict_catalog_properties_from_text` reads for the catalog's own
-/// `Catalogs/<name>.xml`.
 fn catalog_declared_standard_attributes(
     text: &str,
     header: &MetadataHeader,
 ) -> Option<MetadataTableStandardAttributes> {
-    let mut diagnostic = None;
-    let graph = decode_owner_graph_for_family_parser(
-        owner_graph::OwnerGraphFamily::Catalog,
-        text,
-        header,
-        &mut diagnostic,
-    )?;
-    let fields = &graph.owner_fields;
+    let fields = indexed_owner_fields("Catalog", text, header)?;
     Some(MetadataTableStandardAttributes {
-        code_length: parse_exchange_plan_u32(fields.get(CATALOG_OWNER_FIELD_CODE_LENGTH)?),
-        description_length: parse_exchange_plan_u32(
-            fields.get(CATALOG_OWNER_FIELD_DESCRIPTION_LENGTH)?,
-        ),
-        owned: metadata_reference_collection_len(fields.get(CATALOG_OWNER_FIELD_OWNERS)?)
+        code_length: parse_exchange_plan_u32(fields.get(catalog::F_CODE_LENGTH)?),
+        description_length: parse_exchange_plan_u32(fields.get(catalog::F_DESCRIPTION_LENGTH)?),
+        owned: metadata_reference_collection_len(fields.get(catalog::F_OWNERS)?)
             .map(|count| count > 0),
-        hierarchical: parse_1c_bool_field(Some(fields.get(CATALOG_OWNER_FIELD_HIERARCHICAL)?)),
-        folder_hierarchy: catalog_hierarchy_type_xml(
-            fields.get(CATALOG_OWNER_FIELD_HIERARCHY_TYPE)?,
-        )
-        .map(|hierarchy_type| hierarchy_type == "HierarchyFoldersAndItems"),
+        hierarchical: parse_1c_bool_field(fields.get(catalog::F_HIERARCHICAL)),
+        folder_hierarchy: catalog::HIERARCHY_TYPE_VALUES
+            .from_brace(fields.get(catalog::F_HIERARCHY_TYPE)?.trim())
+            .and_then(|entry| entry.xml)
+            .map(|hierarchy_type| hierarchy_type == "HierarchyFoldersAndItems"),
         periodical: None,
     })
 }
@@ -860,23 +918,14 @@ fn information_register_declared_standard_attributes(
 /// `metadata_builtin_type_reference` names.
 const VALUE_STORAGE_TYPE_UUID: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 
-/// The constant's own always-used flag and value type, off the same `{16,…}`
-/// owner record `parse_constant_properties_from_text` reads every exported
-/// constant property from -- slot 11 there, between the default form of slot 10
-/// and the data history of slot 12.
+/// An unknown use-always flag leaves the stored record untouched.
 fn constant_declared_use_always(text: &str, uuid: &str) -> Option<MetadataConstantDeclaration> {
-    let marker = format!("{{1,0,{uuid}}}");
-    let marker_start = text.find(&marker)?;
-    let owner_start = text[..marker_start].rfind("{16,")?;
-    let owner_fields = split_1c_braced_fields(text, owner_start)?;
-    let always_used = match owner_fields.get(11)?.trim() {
-        "0" => false,
-        "1" => true,
-        // A flag this reader cannot name is a refusal: the constant is left out
-        // of the index and its use-always record is written exactly as stored.
-        _ => return None,
-    };
-    let detail_fields = split_1c_braced_fields(owner_fields.get(1)?, 0)?;
+    let fields = constant_owner_fields(text, uuid)?;
+    let always_used = parse_1c_bool_field(fields.owner.get(constant::UNREPRESENTED_SLOT).copied())?;
+    let detail_fields = split_1c_braced_fields(
+        fields.slot(ibcmd_format_schema::SlotAccounting::AttributeBody)?,
+        0,
+    )?;
     let value_storage = constant_declared_pattern_type_uuid(detail_fields.get(1).copied())
         .is_some_and(|type_uuid| type_uuid == VALUE_STORAGE_TYPE_UUID);
     Some(MetadataConstantDeclaration {
@@ -2514,27 +2563,13 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
         let Some(header) = row.header.as_ref() else {
             continue;
         };
-        let mut diagnostic = None;
-        let Some(graph) = decode_owner_graph_for_family_parser(
-            owner_graph::OwnerGraphFamily::Catalog,
-            &row.text,
-            header,
-            &mut diagnostic,
-        ) else {
-            continue;
-        };
-        let Some(owners) = graph
-            .owner_fields
-            .get(CATALOG_OWNER_FIELD_OWNERS)
-            .and_then(|field| split_information_register_braced_fields(field))
+        let Some(owners) = indexed_owner_fields("Catalog", &row.text, header)
+            .and_then(|fields| fields.get(catalog::F_OWNERS))
+            .filter(|field| metadata_reference_collection_len(field) == Some(1))
+            .and_then(split_information_register_braced_fields)
         else {
             continue;
         };
-        if metadata_reference_collection_len(graph.owner_fields[CATALOG_OWNER_FIELD_OWNERS])
-            != Some(1)
-        {
-            continue;
-        }
         let Some(owner_uuid) = owners.get(2).and_then(|owner| {
             let typed = split_information_register_braced_fields(owner)?;
             let payload = split_information_register_braced_fields(typed.get(2)?)?;

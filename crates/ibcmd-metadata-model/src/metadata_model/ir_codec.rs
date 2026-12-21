@@ -557,6 +557,13 @@ impl RefResolver for RawUnresolvedResolver {
     }
 }
 
+pub(super) fn indexed_resolver() -> impl RefResolver {
+    DeferredResolver {
+        indexed: true,
+        ..Default::default()
+    }
+}
+
 #[derive(Default)]
 struct DeferredResolver {
     indexed: bool,
@@ -647,27 +654,9 @@ pub struct IndexedDescriptor {
 
 impl IndexedDescriptor {
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
-        let capture = DeferredResolver {
-            indexed: true,
-            ..Default::default()
-        };
         let (object, profile) = if kind == ibcmd_schema::external_data_source::KIND {
-            // Keep the adapter's graph checks and fixed IR profile. Share the
-            // validated header with the IR reader.
-            let (valid, headers) = ibcmd_ir::md_header::IndexedHeaders::capture(|| {
-                super::external_data_source::validate_descriptor(row)
-            });
-            valid.ok()?;
-            let profile = ProfileId::V8_3_27;
-            let (object, _) = headers.reuse(|| {
-                decode_row_ir(
-                    IrCodec::Db(ObjectKind::ExternalDataSource),
-                    row,
-                    profile,
-                    &capture,
-                )
-            });
-            (object.ok()?, profile)
+            let object = super::external_data_source::decode_indexed(row).ok()?;
+            (object, super::external_data_source::PROFILE)
         } else {
             let codec = for_kind(kind)?;
             if !matches!(
@@ -680,7 +669,10 @@ impl IndexedDescriptor {
                 return None;
             }
             let profile = super::profile_for_version(version).ok()?;
-            (decode_row_ir(codec, row, profile, &capture).ok()?, profile)
+            (
+                decode_row_ir(codec, row, profile, &indexed_resolver()).ok()?,
+                profile,
+            )
         };
         Some((object.names().ok()?, Self { object, profile }))
     }

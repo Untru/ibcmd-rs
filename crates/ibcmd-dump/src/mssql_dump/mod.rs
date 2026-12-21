@@ -66,6 +66,9 @@ pub(crate) use ibcmd_form_body::{
     InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
     InformationRegisterMasterDimensionIndex,
 };
+use ibcmd_format_schema::commands::{
+    canonical_http_service_method_name, http_service_method_from_code,
+};
 use ibcmd_schema::metadata_storage_facts::DataProcessorRevision16Layout;
 use ibcmd_schema::metadata_storage_facts::OwnedFormFamily;
 use ibcmd_schema::{GeneratedMetadataReferenceOwnerKind, parse_generated_metadata_reference_owner};
@@ -335,7 +338,6 @@ const STD_PICTURE_CUSTOMIZE_LIST_UUID: &str = "f04794cb-c198-4172-86c3-649386013
 // Platform serialized-value type IDs, independent of metadata in any infobase.
 const DESIGN_TIME_REF_TYPE_UUID: &str = "5c14e26f-099b-4d37-84a6-b433d87400da";
 const FIXED_ARRAY_TYPE_UUID: &str = "4500381b-db30-4a10-9db4-990038032acf";
-const METADATA_OBJECT_REF_TYPE_UUID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
 // Platform types serialized in DataProcessor Attribute patterns. Only the one
 // name whose prefix the metadata-root document fixes stays here: `Chart` at
 // depth 7. SettingsComposer stays on its stricter owner-wide admission path
@@ -10305,14 +10307,17 @@ struct SubsystemSourceReference {
 
 /// Project only fields requested by reference consumers. Historical owners
 /// need no padding because their absent data-history flags are never read here.
-struct InformationRegisterOwnerFields<'a> {
+struct OwnerFields<'a> {
     revision: &'static ibcmd_format_schema::RevisionSpec,
     owner: Vec<&'a str>,
 }
 
-impl<'a> InformationRegisterOwnerFields<'a> {
+impl<'a> OwnerFields<'a> {
     fn get(&self, id: ibcmd_format_schema::FieldId) -> Option<&'a str> {
-        let slot = ibcmd_format_schema::SlotAccounting::Field(id);
+        self.slot(ibcmd_format_schema::SlotAccounting::Field(id))
+    }
+
+    fn slot(&self, slot: ibcmd_format_schema::SlotAccounting) -> Option<&'a str> {
         let index = self
             .revision
             .slots
@@ -11928,7 +11933,7 @@ fn parse_exchange_plan_u32(value: &str) -> Option<u32> {
     u32::try_from(parse_information_register_usize(value)?).ok()
 }
 
-fn resolve_exchange_plan_index_reference(
+fn resolve_journal_document_reference(
     uuid: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
@@ -12548,7 +12553,7 @@ fn information_register_root_collection_is_valid(value: &str) -> bool {
 fn parse_information_register_owner_fields<'a>(
     text: &'a str,
     expected_header: &MetadataHeader,
-) -> Option<InformationRegisterOwnerFields<'a>> {
+) -> Option<OwnerFields<'a>> {
     let root = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))?;
     if root.len() != 9
         || root.first()?.trim() != "1"
@@ -12627,11 +12632,7 @@ fn parse_information_register_owner_fields<'a>(
         return None;
     }
 
-    Some(InformationRegisterOwnerFields { revision, owner })
-}
-
-fn information_register_uuid_matches(value: &str, expected: &str) -> bool {
-    parse_information_register_uuid(value).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+    Some(OwnerFields { revision, owner })
 }
 
 /// The standard attributes every information register root declares, in the
@@ -14249,27 +14250,33 @@ const CCT_STANDARD_ATTRIBUTES: [(&str, &str); 9] = [
     ("-2", "Ref"),
 ];
 
-/// Owner-field slots of a `Catalog` that decide whether a standard attribute of
-/// the family is a field of the table at all.
-///
-/// They are named here once and read from two places: the catalog's own
-/// properties parser below, and
-/// [`refs::build_metadata_field_declaration_index_from_texts`], which hands the
-/// same declaration to the form decoder so a dynamic list resolves its
-/// remembered field names against the fields the table actually has. One
-/// declaration, one naming site -- not a second table of the same fact.
-const CATALOG_OWNER_FIELD_OWNERS: usize = 12;
-const CATALOG_OWNER_FIELD_CODE_LENGTH: usize = 17;
-const CATALOG_OWNER_FIELD_DESCRIPTION_LENGTH: usize = 19;
-const CATALOG_OWNER_FIELD_HIERARCHY_TYPE: usize = 36;
-const CATALOG_OWNER_FIELD_HIERARCHICAL: usize = 37;
-
-fn catalog_hierarchy_type_xml(value: &str) -> Option<&'static str> {
-    match value.trim() {
-        "0" => Some("HierarchyFoldersAndItems"),
-        "1" => Some("HierarchyOfItems"),
-        _ => None,
-    }
+/// Keep the owner graph's collection, identity and revision checks before
+/// projecting individual properties for command, field and predefined indexes.
+fn indexed_owner_fields<'a>(
+    kind: &str,
+    text: &'a str,
+    header: &MetadataHeader,
+) -> Option<OwnerFields<'a>> {
+    use ibcmd_format_schema::{business_process, catalog, document};
+    use owner_graph::OwnerGraphFamily;
+    let (family, revisions) = match kind {
+        "Catalog" => (OwnerGraphFamily::Catalog, catalog::OWNER_REVISIONS),
+        "Document" => (OwnerGraphFamily::Document, document::OWNER_REVISIONS),
+        "BusinessProcess" => (
+            OwnerGraphFamily::BusinessProcess,
+            business_process::OWNER_REVISIONS,
+        ),
+        _ => return None,
+    };
+    let owner = decode_owner_graph(family, text, header).ok()?.owner_fields;
+    let tag = owner.first()?.trim();
+    // The graph already checked the physical arity. Compact catalogs share
+    // the indexed prefix with the full layout but have a different tail.
+    let arity = family.layout().owner_field_count;
+    let revision = revisions
+        .iter()
+        .find(|r| r.revision_tag == tag && r.arity == arity)?;
+    Some(OwnerFields { revision, owner })
 }
 
 /// The declared length of a metadata object-reference collection, read off its
@@ -14291,22 +14298,19 @@ fn metadata_reference_collection_len(value: &str) -> Option<usize> {
 /// `CodeLength` of a catalog whose `CodeType` is `String`, read off its owner
 /// record; `None` for a numeric code or a record this reader cannot place.
 pub(super) fn catalog_string_code_length(text: &str, uuid: &str) -> Option<usize> {
+    use ibcmd_format_schema::{basic_db_object::CODE_NUMBER_TYPE_VALUES, catalog};
     let header = parse_metadata_header_from_text(text, uuid)?;
-    let mut diagnostic = None;
-    let owner_graph = decode_owner_graph_for_family_parser(
-        owner_graph::OwnerGraphFamily::Catalog,
-        text,
-        &header,
-        &mut diagnostic,
-    )?;
-    let fields = &owner_graph.owner_fields;
-    if !ibcmd_schema::metadata_storage_facts::catalog_code_is_string(parse_exchange_plan_u32(
-        fields.get(18)?,
-    )?) {
+    let fields = indexed_owner_fields("Catalog", text, &header)?;
+    let code_type = parse_exchange_plan_u32(fields.get(catalog::F_CODE_TYPE)?)?;
+    if CODE_NUMBER_TYPE_VALUES
+        .from_brace(&code_type.to_string())?
+        .xml?
+        != "String"
+    {
         return None;
     }
     usize::try_from(parse_exchange_plan_u32(
-        fields.get(CATALOG_OWNER_FIELD_CODE_LENGTH)?,
+        fields.get(catalog::F_CODE_LENGTH)?,
     )?)
     .ok()
 }
@@ -14357,19 +14361,16 @@ fn parse_document_journal_registered_documents(
     value: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
-    let fields = split_information_register_braced_fields(value)?;
-    if fields.first()?.trim() != "0" {
-        return None;
-    }
-    let count = parse_information_register_usize(fields.get(1)?)?;
-    if fields.len() != count.checked_add(2)? {
-        return None;
-    }
+    use ibcmd_format_schema::document_journal::F_REGISTERED_DOCUMENTS;
+    use ibcmd_ir::db_object_codec::checked_reference_ids;
 
+    let list = ibcmd_restructure::brace::parse_row_strict(value.trim().as_bytes()).ok()?;
+    let ids = checked_reference_ids(&list, F_REGISTERED_DOCUMENTS).ok()?;
     let mut seen = BTreeSet::new();
-    let mut documents = Vec::with_capacity(count);
-    for field in fields.iter().skip(2) {
-        let reference = parse_document_journal_typed_reference(field, object_refs)?;
+    let mut documents = Vec::new();
+    for id in ids {
+        let uuid = parse_information_register_non_zero_uuid(id.ok()?)?;
+        let reference = resolve_journal_document_reference(&uuid, object_refs)?;
         let name = reference.strip_prefix("Document.")?;
         if name.is_empty() || name.contains('.') || !seen.insert(reference.to_lowercase()) {
             return None;
@@ -14377,25 +14378,6 @@ fn parse_document_journal_registered_documents(
         documents.push(reference);
     }
     Some(documents)
-}
-
-fn parse_document_journal_typed_reference(
-    value: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    let typed = split_information_register_braced_fields(value)?;
-    if typed.len() != 3
-        || parse_information_register_quoted_string(typed.first()?)? != "#"
-        || !information_register_uuid_matches(typed.get(1)?, METADATA_OBJECT_REF_TYPE_UUID)
-    {
-        return None;
-    }
-    let target = split_information_register_braced_fields(typed.get(2)?)?;
-    if target.len() != 2 || target.first()?.trim() != "1" {
-        return None;
-    }
-    let uuid = parse_information_register_non_zero_uuid(target.get(1)?)?;
-    resolve_exchange_plan_index_reference(&uuid, object_refs)
 }
 
 /// The enumeration's standard attributes are the fixed pair `Order`, `Ref`.
@@ -14557,10 +14539,43 @@ fn parse_http_service_url_templates_from_text(
         .collect()
 }
 
+#[cfg(test)]
+#[test]
+fn http_service_index_keeps_a_named_patch_handler() {
+    use ibcmd_format_schema::http_service::{
+        HTTP_METHODS_COLLECTION_ID, HTTP_URL_TEMPLATES_COLLECTION_ID,
+    };
+
+    let service = "10000000-0000-4000-8000-000000000001";
+    let template = "20000000-0000-4000-8000-000000000002";
+    let method = "30000000-0000-4000-8000-000000000003";
+    let header = |id: &str, name: &str| {
+        format!(
+            r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        )
+    };
+    let handler = format!(r#"{{0,"HandleEdit",10,{}}}"#, header(method, "Edit"));
+    let route = format!(r#"{{0,"/items",{}}}"#, header(template, "Items"));
+    let root = format!(r#"{{2,"api",{},2,20}}"#, header(service, "Api"));
+    let methods = format!("{{{HTTP_METHODS_COLLECTION_ID},1,{{{handler},0}}}}");
+    let routes = format!("{{{HTTP_URL_TEMPLATES_COLLECTION_ID},1,{{{route},1,{methods}}}}}");
+    let text = format!("{{1,{root},1,{routes}}}");
+
+    let templates = parse_http_service_url_templates_from_text(&text, service);
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].methods.len(), 1);
+    let entry = &templates[0].methods[0];
+    assert_eq!(entry.header.name, "Edit");
+    assert_eq!(entry.http_method, "PATCH");
+    assert_eq!(entry.handler, "HandleEdit");
+}
+
 fn http_service_child_candidates_from_text(
     text: &str,
     owner_uuid: &str,
 ) -> Vec<HttpServiceChildCandidate> {
+    use ibcmd_format_schema::{SlotAccounting::Header, http_service};
+
     let mut candidates = Vec::new();
     let mut seen = BTreeSet::new();
     for (header, marker_start) in nested_headers_with_offsets_from_text(text, owner_uuid, |_| true)
@@ -14576,45 +14591,59 @@ fn http_service_child_candidates_from_text(
         let Some(header_index) = metadata_header_field_index(&fields, &header.uuid) else {
             continue;
         };
-        let (strings, is_method) = match header_index {
-            2 => (
-                fields
-                    .get(1)
-                    .and_then(|field| parse_1c_quoted_string(field.trim()))
-                    .map(|template| vec![template])
-                    .unwrap_or_default(),
-                false,
-            ),
-            3 if fields.first().map(|field| field.trim()) == Some("0") => {
-                let method = fields
-                    .get(2)
-                    .and_then(|field| http_service_method_from_code(field.trim()))
-                    .or_else(|| canonical_http_service_method_name(&header.name));
-                let handler = fields
-                    .get(1)
-                    .and_then(|field| parse_1c_quoted_string(field.trim()));
-                match (method, handler) {
-                    (Some(method), Some(handler)) => (vec![method.to_string(), handler], true),
-                    _ => (Vec::new(), false),
-                }
-            }
-            _ => {
-                let strings = fields
-                    .iter()
-                    .skip(header_index + 1)
-                    .filter_map(|field| parse_1c_quoted_string(field.trim()))
-                    .collect::<Vec<_>>();
-                match (
-                    strings
-                        .first()
-                        .and_then(|method| canonical_http_service_method_name(method)),
-                    strings.get(1),
-                ) {
-                    (Some(method), Some(handler)) => {
-                        (vec![method.to_string(), handler.clone()], true)
-                    }
-                    _ => (strings, false),
-                }
+        // Match the same field slots as the IR without decoding the whole
+        // service while indexing a potentially partial descriptor.
+        let template = &http_service::URL_TEMPLATE_BASE.revision;
+        let method = &http_service::METHOD_BASE.revision;
+        let (strings, is_method) = if template.slots.get(header_index) == Some(&Header) {
+            let owner = OwnerFields {
+                revision: template,
+                owner: fields,
+            };
+            let Some(template) = owner
+                .get(http_service::F_TEMPLATE)
+                .and_then(|value| parse_1c_quoted_string(value.trim()))
+            else {
+                continue;
+            };
+            (vec![template], false)
+        } else if method.slots.get(header_index) == Some(&Header)
+            && fields.first().map(|tag| tag.trim()) == Some(method.revision_tag)
+        {
+            let owner = OwnerFields {
+                revision: method,
+                owner: fields,
+            };
+            let Some(method) = owner
+                .get(http_service::F_HTTP_METHOD)
+                .and_then(|code| http_service_method_from_code(code.trim()))
+                .or_else(|| canonical_http_service_method_name(&header.name))
+            else {
+                continue;
+            };
+            let Some(handler) = owner
+                .get(http_service::F_HANDLER)
+                .and_then(|value| parse_1c_quoted_string(value.trim()))
+            else {
+                continue;
+            };
+            (vec![method.to_owned(), handler], true)
+        } else {
+            // Standalone reference discovery also accepts header-first rows
+            // with the method and handler already spelled as strings.
+            let strings = fields
+                .iter()
+                .skip(header_index + 1)
+                .filter_map(|field| parse_1c_quoted_string(field.trim()))
+                .collect::<Vec<_>>();
+            match (
+                strings
+                    .first()
+                    .and_then(|method| canonical_http_service_method_name(method)),
+                strings.get(1),
+            ) {
+                (Some(method), Some(handler)) => (vec![method.to_string(), handler.clone()], true),
+                _ => (strings, false),
             }
         };
         if strings.is_empty() {
@@ -14754,14 +14783,6 @@ fn innermost_metadata_object_fields_around_header<'a>(
 
 fn is_http_service_url_template_text(value: &str) -> bool {
     value.starts_with('/') || value.contains('{') || value == "*"
-}
-
-fn http_service_method_from_code(value: &str) -> Option<&'static str> {
-    ibcmd_format_schema::commands::http_service_method_from_code(value)
-}
-
-fn canonical_http_service_method_name(value: &str) -> Option<&'static str> {
-    ibcmd_format_schema::commands::canonical_http_service_method_name(value)
 }
 
 /// Exact pattern field of the typed-value wrapper that owns this header.

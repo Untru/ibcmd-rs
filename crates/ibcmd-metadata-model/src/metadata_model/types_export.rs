@@ -123,11 +123,6 @@ pub(crate) fn type_children(pattern: &Brace, names: &NameIndex) -> Result<Vec<El
     Ok(nodes.iter().map(type_node_to_element).collect())
 }
 
-/// A type description property (`<Type>`, `<CommandParameterType>`).
-pub(crate) fn type_element(qname: &str, pattern: &Brace, names: &NameIndex) -> Result<Element> {
-    Ok(el(qname).children(type_children(pattern, names)?))
-}
-
 // ---------------------------------------------------------------------------
 // Typed values.
 

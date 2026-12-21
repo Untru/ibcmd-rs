@@ -16,8 +16,9 @@ use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::basic_db_object::{
     CHOICE_DATA_GET_MODE_VALUES, DbCollectionKind, DbCollectionSpec,
     F_CHOICE_DATA_GET_MODE_ON_INPUT_BY_STRING, F_DATA_HISTORY, F_DATA_LOCK_FIELDS,
-    F_FULL_TEXT_SEARCH_ON_INPUT_BY_STRING, F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING,
-    FULL_TEXT_SEARCH_ON_INPUT_VALUES, INPUT_MODES_GROUP, SEARCH_STRING_MODE_VALUES,
+    F_FULL_TEXT_SEARCH_ON_INPUT_BY_STRING, F_INPUT_BY_STRING,
+    F_SEARCH_STRING_MODE_ON_INPUT_BY_STRING, FIELD_REF_CLASS_ID, FULL_TEXT_SEARCH_ON_INPUT_VALUES,
+    INPUT_MODES_GROUP, SEARCH_STRING_MODE_VALUES,
 };
 use ibcmd_format_schema::basic_feature::{
     self, F_CHOICE_FOLDERS_AND_ITEMS, F_CHOICE_FORM, F_CHOICE_PARAMETER_LINKS, F_CHOICE_PARAMETERS,
@@ -644,57 +645,92 @@ pub fn decode_db_object_row(
         }
     }
 
-    validate_table_keys(&object, revision, owner_items)?;
+    validate_table_field_lists(&object, revision, owner_items)?;
     Ok(object)
 }
 
-fn table_key_ids(node: &Brace) -> Result<impl Iterator<Item = Result<&str>>> {
-    let label = eds::F_KEY_FIELDS.0;
-    let [tag, count, refs @ ..] = as_list(node, label)? else {
-        bail!("missing key field list")
+/// Check the list framing and yield each stored identity for strict reference
+/// indexes. The caller resolves the ID and checks its permitted owner or kind.
+pub fn checked_reference_ids(
+    node: &Brace,
+    field: FieldId,
+) -> Result<impl Iterator<Item = Result<&str>>> {
+    use ibcmd_format_schema::document_journal::F_REGISTERED_DOCUMENTS;
+    let label = field.0;
+    let (list, class_id, ref_kind) = match field {
+        eds::F_KEY_FIELDS | F_REGISTERED_DOCUMENTS => (node, DESIGN_TIME_REFERENCE_CLASS_ID, 1),
+        F_INPUT_BY_STRING | F_DATA_LOCK_FIELDS => {
+            let [tag, list] = as_list(node, label)? else {
+                bail!("invalid {label} wrapper")
+            };
+            if tag != &Brace::num(1) {
+                bail!("invalid {label} wrapper tag")
+            }
+            (list, FIELD_REF_CLASS_ID, 0)
+        }
+        _ => bail!("unsupported reference list {label}"),
     };
+    let [tag, count, refs @ ..] = as_list(list, label)? else {
+        bail!("missing {label} list")
+    };
+    if field == F_REGISTERED_DOCUMENTS
+        && !as_atom(count, label)?.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("invalid {label} count")
+    }
     if tag != &Brace::num(0) || as_i64(count, label)? != refs.len() as i64 {
-        bail!("invalid key field count")
+        bail!("invalid {label} count")
     }
     Ok(refs.iter().map(move |reference| {
         let [marker, class, body] = as_list(reference, label)? else {
-            bail!("invalid key field")
+            bail!("invalid {label} member")
         };
         let [kind, id] = as_list(body, label)? else {
-            bail!("invalid key field payload")
+            bail!("invalid {label} payload")
         };
-        if marker.as_str() != Some("#")
-            || class.as_atom() != Some(DESIGN_TIME_REFERENCE_CLASS_ID)
-            || kind != &Brace::num(1)
-        {
-            bail!("invalid key field reference")
+        let class = as_atom(class, label)?;
+        // Journal references have always accepted either case of the UUID.
+        let matches_class = if field == F_REGISTERED_DOCUMENTS {
+            class.eq_ignore_ascii_case(class_id)
+        } else {
+            class == class_id
+        };
+        if marker.as_str() != Some("#") || !matches_class || kind != &Brace::num(ref_kind) {
+            bail!("invalid {label} reference")
         }
         as_atom(id, label)
     }))
 }
 
-// A resolver indexes the whole source, including other tables. Check the
-// stored IDs directly: export resolvers need not support name-to-ID lookup.
-fn validate_table_keys(object: &IrObject, revision: &RevisionSpec, owner: &[Brace]) -> Result<()> {
+// The resolver indexes all tables and may be lookup-only. Check the stored
+// identities against the local collection after decoding every child.
+fn validate_table_field_lists(
+    object: &IrObject,
+    revision: &RevisionSpec,
+    owner: &[Brace],
+) -> Result<()> {
     if object.kind != ObjectKind::ExternalDataSourceTable {
         return Ok(());
     }
-    let Some(slot) = revision
-        .slots
-        .iter()
-        .position(|s| *s == SlotAccounting::Field(eds::F_KEY_FIELDS))
-    else {
-        return Ok(());
-    };
-    for id in table_key_ids(&owner[slot])? {
-        let id = id?;
-        if !object.children.iter().any(|child| {
-            child.kind == ObjectKind::ExternalDataSourceField && child.uuid.eq_ignore_ascii_case(id)
-        }) {
-            bail!(
-                "KeyFields reference {id} is not a field of {}",
-                object.name()
-            );
+    for (slot, node) in revision.slots.iter().zip(owner) {
+        let SlotAccounting::Field(
+            field @ (eds::F_KEY_FIELDS | F_INPUT_BY_STRING | F_DATA_LOCK_FIELDS),
+        ) = *slot
+        else {
+            continue;
+        };
+        for id in checked_reference_ids(node, field)? {
+            let id = id?;
+            if !object.children.iter().any(|child| {
+                child.kind == ObjectKind::ExternalDataSourceField
+                    && child.uuid.eq_ignore_ascii_case(id)
+            }) {
+                bail!(
+                    "{} reference {id} is not a field of {}",
+                    field.0,
+                    object.name()
+                );
+            }
         }
     }
     Ok(())
@@ -824,7 +860,7 @@ pub fn encode_db_object_row_with_builtins(
         }
     }
 
-    validate_table_keys(object, revision, &owner_items)?;
+    validate_table_field_lists(object, revision, &owner_items)?;
     // Encode collections in UUID-sorted wire order.
     let mut collections = Vec::with_capacity(spec.collections.len());
     for coll_spec in spec.collections {
@@ -1075,7 +1111,7 @@ fn decode_db_field_value(
     }
     if spec.id == eds::F_KEY_FIELDS {
         let mut names = Vec::new();
-        for id in table_key_ids(node)? {
+        for id in checked_reference_ids(node, spec.id)? {
             names.push(
                 resolver
                     .name_of(id?)
@@ -2297,7 +2333,10 @@ fn find_generated_type<'a>(object: &'a IrObject, category: &str) -> Result<&'a G
         })
 }
 
-fn read_collections<'a>(
+/// Borrow a descriptor's collections by class ID, checking both levels of
+/// counts and duplicate classes. Callers that need a closed set of classes
+/// also check these keys against the owner's wire specification.
+pub fn read_collections<'a>(
     root: &'a [Brace],
     kind_name: &str,
 ) -> Result<HashMap<&'a str, &'a [Brace]>> {
