@@ -3730,7 +3730,6 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
     // root counts two (its command interfaces, state 3) under a `{2,…}`
     // header; 8.3.27.2214 prints no trace of them for a configuration (its
     // native Configuration.xml, and the root it saves back is `…,0,0,<nil>,0`).
-    let tag = header.first().map(|field| field.trim());
     let Some(pairs) = header
         .get(6)
         .and_then(|field| field.trim().parse::<usize>().ok())
@@ -3740,14 +3739,20 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
     let Some(extended_at) = pairs.checked_mul(2).and_then(|len| len.checked_add(7)) else {
         return false;
     };
-    if header.get(extended_at).map(|field| field.trim())
-        != Some("00000000-0000-0000-0000-000000000000")
+    if header.get(extended_at).map(|field| field.trim()) != Some(ibcmd_restructure::brace::NIL_UUID)
     {
         return false;
     }
-    let tail_valid = match tag {
-        Some("2") => header.len() == extended_at + 1,
-        Some("3") => header
+    let Some(revision) = header
+        .first()
+        .map(|field| field.trim())
+        .and_then(ibcmd_format_schema::md_object::MdHeaderRevision::from_tag)
+    else {
+        return false;
+    };
+    let tail_valid = match revision {
+        ibcmd_format_schema::md_object::MdHeaderRevision::V2 => header.len() == extended_at + 1,
+        ibcmd_format_schema::md_object::MdHeaderRevision::V3 => header
             .get(extended_at + 1)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .and_then(|added| {
@@ -3756,7 +3761,7 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
                     .and_then(|len| len.checked_add(extended_at + 2))
             })
             .is_some_and(|end| header.len() == end),
-        Some("4") => (|| {
+        ibcmd_format_schema::md_object::MdHeaderRevision::V4 => (|| {
             let added = header.get(extended_at + 1)?.trim().parse::<usize>().ok()?;
             let manual_at = extended_at
                 .checked_add(2)?
@@ -3764,7 +3769,12 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
             let manual = header.get(manual_at)?.trim().parse::<usize>().ok()?;
             let action_at = manual_at.checked_add(1)?.checked_add(manual)?;
             let action = header.get(action_at)?.trim();
-            if header.len() != action_at + 1 || !matches!(action, "0" | "1" | "2" | "3") {
+            if header.len() != action_at + 1
+                || !ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::parse(
+                    action,
+                )
+                .is_some()
+            {
                 return None;
             }
             if !header

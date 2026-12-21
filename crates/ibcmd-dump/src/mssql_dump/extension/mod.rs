@@ -271,32 +271,34 @@ fn collect_descriptor_change_actions(
     node: &ibcmd_restructure::brace::Brace,
     out: &mut std::collections::BTreeMap<String, ActionOnConfigurationExtensionChangeError>,
 ) {
+    use ibcmd_format_schema::SlotAccounting;
+    use ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR;
     use ibcmd_restructure::brace::Brace;
+
     let Brace::List(items) = node else { return };
-    if let Some((kind, header)) = items.first().and_then(Brace::as_atom).zip(items.get(1))
-        && let Some(header_fields) = header.as_list()
-        && matches!(
-            header_fields.first().and_then(Brace::as_atom),
-            Some("1" | "2" | "3" | "4")
-        )
-        && let Some(identity) = header_fields.get(1).and_then(Brace::as_list)
-        && identity.len() == 3
-        && identity[1].as_atom() == Some("0")
-        && let Some(uuid) = identity[2].as_atom()
+    if let Some(tag) = items.first().and_then(Brace::as_atom)
+        && let Some(spec) =
+            ibcmd_format_schema::basic_form::form_descriptor_revision(tag, items.len()).or_else(
+                || {
+                    ibcmd_format_schema::common_template::record_revision(tag)
+                        .filter(|spec| spec.arity == items.len())
+                },
+            )
+        && let Some(header_slot) = spec
+            .slots
+            .iter()
+            .position(|slot| *slot == SlotAccounting::Header)
+        && let Some(action_slot) = spec.slots.iter().position(|slot| {
+            *slot == SlotAccounting::Field(F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR)
+        })
+        && let Some(header) = items.get(header_slot)
+        && let Ok(header) = ibcmd_ir::md_header::MdObjectHeader::decode(header)
+        && let Some(action) = items
+            .get(action_slot)
+            .and_then(Brace::as_atom)
+            .and_then(ActionOnConfigurationExtensionChangeError::parse)
     {
-        let shape = match kind {
-            "5" => Some((4, 3)),
-            "15" => Some((7, 6)),
-            _ => None,
-        };
-        if let Some((len, action_index)) = shape
-            && items.len() == len
-            && let Some(action) = items[action_index]
-                .as_atom()
-                .and_then(ActionOnConfigurationExtensionChangeError::parse)
-        {
-            out.insert(uuid.to_ascii_lowercase(), action);
-        }
+        out.insert(header.uuid.to_ascii_lowercase(), action);
     }
     for item in items {
         collect_descriptor_change_actions(item, out);

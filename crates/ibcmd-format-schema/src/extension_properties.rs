@@ -35,6 +35,55 @@ pub const EXTENDED_OBJECT_PROPERTY: &str = field_guid(&md_object::EXTENDED_OBJEC
 /// A controlled ExtendedConfigurationObject immediately follows this member
 /// of the adopted object's Properties block, before kind-specific properties.
 pub const EXTENDED_OBJECT_PREDECESSOR: &str = "Comment";
+/// XML state spelling for a V4 manual-check header property.
+pub const CHECKED_MANUAL_STATE: &str = "CheckedManual";
+
+/// Whether a V4 manual-check GUID projects to `CheckedManual` on this
+/// property name. Only the measured type-valued properties do.
+pub fn is_manual_check_property(name: &str) -> bool {
+    matches!(name, "Type" | "CommandParameterType")
+}
+
+/// Whether this Designer XML element is a form descriptor that carries the
+/// trailing `ActionOnConfigurationExtensionChangeError`.
+pub fn is_form_element(element: &str) -> bool {
+    matches!(element, "Form" | "CommonForm")
+}
+
+/// Whether this designer XML element/tag pair is the template type property
+/// that precedes the trailing change-error action.
+pub fn is_template_type_element(element: &str, tag: &str) -> bool {
+    matches!(element, "Template" | "CommonTemplate") && tag == "TemplateType"
+}
+
+/// Whether an XML document root declares Designer XML 2.22.
+pub fn is_xml_2_22_document(xml: &str) -> bool {
+    let version = ProfileId::V8_5_4.xml_version();
+    let marker = format!("version=\"{version}\"");
+    xml.lines()
+        .find(|line| line.contains("MetaDataObject"))
+        .is_some_and(|line| line.contains(&marker))
+}
+
+pub fn action_on_configuration_object_missing_xml_line(
+    pad: &str,
+    action: crate::md_object::ActionOnConfigurationObjectMissing,
+) -> String {
+    let tag = crate::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_FIELD
+        .xml
+        .tag;
+    format!("{pad}<{tag}>{}</{tag}>", action.xml_name())
+}
+
+pub fn action_on_configuration_extension_change_error_xml_line(
+    pad: &str,
+    action: crate::md_object::ActionOnConfigurationExtensionChangeError,
+) -> String {
+    let tag = crate::md_object::ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_FIELD
+        .xml
+        .tag;
+    format!("{pad}<{tag}>{}</{tag}>", action.xml_name())
+}
 
 pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str =
     crate::configuration::DEFAULT_SEARCH_FORM_GUID;

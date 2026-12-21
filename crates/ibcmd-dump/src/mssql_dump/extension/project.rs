@@ -17,7 +17,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_format_schema::extension_properties::{EXTENDED_OBJECT_PREDECESSOR, meaning_for_state};
+use ibcmd_format_schema::extension_properties::{
+    CHECKED_MANUAL_STATE, EXTENDED_OBJECT_PREDECESSOR,
+    action_on_configuration_extension_change_error_xml_line,
+    action_on_configuration_object_missing_xml_line, is_form_element, is_manual_check_property,
+    is_template_type_element, is_xml_2_22_document, meaning_for_state,
+};
 
 use super::properties::{
     Meaning, allows_uncontrolled_property, always_printed_states, suppresses_empty_extended_state,
@@ -27,10 +32,7 @@ use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLE
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
 /// object.
 pub(crate) fn project_object_xml(xml: &str, context: &ExtensionContext) -> Result<String> {
-    let xml_2_22 = xml
-        .lines()
-        .find(|line| line.contains("<MetaDataObject"))
-        .is_some_and(|line| line.contains("version=\"2.22\""));
+    let xml_2_22 = is_xml_2_22_document(xml);
     let lines: Vec<&str> = xml.split("\r\n").collect();
     let projector = Projector {
         lines,
@@ -288,9 +290,9 @@ impl Projector<'_> {
                         .manual_check_properties
                         .iter()
                         .any(|manual| manual.eq_ignore_ascii_case(guid))
-                        && matches!(name, "Type" | "CommandParameterType")
+                        && is_manual_check_property(name)
                     {
-                        states.push((name, "CheckedManual"));
+                        states.push((name, CHECKED_MANUAL_STATE));
                     } else if matches!(meaning, Meaning::PropertyWithState(_))
                         && *state == STATE_EXTENDED
                     {
@@ -332,7 +334,7 @@ impl Projector<'_> {
                         .manual_check_properties
                         .iter()
                         .any(|manual| manual.eq_ignore_ascii_case(guid))
-                        && matches!(name, "Type" | "CommandParameterType");
+                        && is_manual_check_property(name);
                     match added {
                         // The extension adds to the value: it keeps the value
                         // it was made against beside the addition unless the
@@ -342,13 +344,13 @@ impl Projector<'_> {
                             states.push((
                                 name,
                                 if manual {
-                                    "CheckedManual"
+                                    CHECKED_MANUAL_STATE
                                 } else {
                                     "MultiState"
                                 },
                             ));
                         }
-                        None if manual => states.push((name, "CheckedManual")),
+                        None if manual => states.push((name, CHECKED_MANUAL_STATE)),
                         None if *state == STATE_EXTENDED => bail!(
                             "adopted {element} {}: {name} is extended but the header holds no added value",
                             header.uuid
@@ -475,53 +477,42 @@ impl Projector<'_> {
                     pad(2)
                 ));
                 if self.xml_2_22 {
-                    output.push(format!(
-                        "{}<ActionOnConfigurationObjectMissing>{}</ActionOnConfigurationObjectMissing>",
-                        pad(2),
-                        header.action_on_configuration_object_missing.xml_name()
+                    output.push(action_on_configuration_object_missing_xml_line(
+                        &pad(2),
+                        header.action_on_configuration_object_missing,
                     ));
                     missing_action_written = true;
-                    if matches!(element.as_str(), "Form" | "CommonForm") {
-                        let change = header
-                            .action_on_configuration_extension_change_error
-                            .unwrap_or_default();
-                        output.push(format!(
-                            "{}<ActionOnConfigurationExtensionChangeError>{}</ActionOnConfigurationExtensionChangeError>",
-                            pad(2),
-                            change.xml_name()
+                    if is_form_element(&element) {
+                        output.push(action_on_configuration_extension_change_error_xml_line(
+                            &pad(2),
+                            header
+                                .action_on_configuration_extension_change_error
+                                .unwrap_or_default(),
                         ));
                     }
                 }
             } else if tag == EXTENDED_OBJECT_PREDECESSOR && self.xml_2_22 && !missing_action_written
             {
-                output.push(format!(
-                    "{}<ActionOnConfigurationObjectMissing>{}</ActionOnConfigurationObjectMissing>",
-                    pad(2),
-                    header.action_on_configuration_object_missing.xml_name()
+                output.push(action_on_configuration_object_missing_xml_line(
+                    &pad(2),
+                    header.action_on_configuration_object_missing,
                 ));
                 missing_action_written = true;
-                if matches!(element.as_str(), "Form" | "CommonForm") {
-                    let change = header
-                        .action_on_configuration_extension_change_error
-                        .unwrap_or_default();
-                    output.push(format!(
-                        "{}<ActionOnConfigurationExtensionChangeError>{}</ActionOnConfigurationExtensionChangeError>",
-                        pad(2),
-                        change.xml_name()
+                if is_form_element(&element) {
+                    output.push(action_on_configuration_extension_change_error_xml_line(
+                        &pad(2),
+                        header
+                            .action_on_configuration_extension_change_error
+                            .unwrap_or_default(),
                     ));
                 }
             }
-            if self.xml_2_22
-                && tag == "TemplateType"
-                && matches!(element.as_str(), "Template" | "CommonTemplate")
-            {
-                let change = header
-                    .action_on_configuration_extension_change_error
-                    .unwrap_or_default();
-                output.push(format!(
-                    "{}<ActionOnConfigurationExtensionChangeError>{}</ActionOnConfigurationExtensionChangeError>",
-                    pad(2),
-                    change.xml_name()
+            if self.xml_2_22 && is_template_type_element(&element, tag) {
+                output.push(action_on_configuration_extension_change_error_xml_line(
+                    &pad(2),
+                    header
+                        .action_on_configuration_extension_change_error
+                        .unwrap_or_default(),
                 ));
             }
             index = child_end + 1;

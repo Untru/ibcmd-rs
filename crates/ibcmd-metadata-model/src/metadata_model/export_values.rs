@@ -17,17 +17,20 @@ pub(crate) struct Header {
 /// Whether `items` has the structural shape of a supported md header.
 /// Revision V4 is variable-length; its counts are validated by the codec.
 pub(crate) fn header_layout(items: &[Brace]) -> bool {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
     let Some(tag) = items.first().and_then(Brace::as_atom) else {
         return false;
     };
-    match tag {
-        "3" => items.len() == 9,
-        "4" => {
+    match MdHeaderRevision::from_tag(tag) {
+        Some(MdHeaderRevision::V3) => items.len() == 9,
+        Some(MdHeaderRevision::V4) => {
             items.len() >= 11
-                && items
-                    .get(1)
-                    .and_then(Brace::as_list)
-                    .is_some_and(|id| id.len() == 3 && id[1].as_atom() == Some("0"))
+                && items.get(1).and_then(Brace::as_list).is_some_and(|id| {
+                    id.len() == 3
+                        && id[1]
+                            .as_atom()
+                            .is_some_and(MdHeaderRevision::is_identity_zero)
+                })
                 && items.get(2).and_then(Brace::as_str).is_some()
                 && items.get(3).and_then(Brace::as_list).is_some()
                 && items.get(4).and_then(Brace::as_str).is_some()

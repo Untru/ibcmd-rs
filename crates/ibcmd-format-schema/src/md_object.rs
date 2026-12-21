@@ -57,6 +57,12 @@ impl MdHeaderRevision {
             .map(|spec| spec.revision)
     }
 
+    /// Whether a stored header identity's second member has the required
+    /// literal zero (`{<identity_tag>,0,<uuid>}`).
+    pub fn is_identity_zero(field: &str) -> bool {
+        field == "0"
+    }
+
     /// Declarative layout for this revision.
     pub fn spec(self) -> Option<&'static MdHeaderRevisionSpec> {
         MD_HEADER_REVISIONS
