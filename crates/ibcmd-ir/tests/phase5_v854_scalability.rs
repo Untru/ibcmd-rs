@@ -102,7 +102,8 @@ fn configuration_v8_5_4_enforces_compatibility_delta_across_migration_and_xml() 
     assert!(xml_221.contains("version=\"2.21\""));
     assert!(xml_221.contains("<CompatibilityMode>Version8_1</CompatibilityMode>"));
 
-    // V8_5_4 ProfileDelta forbids CompatibilityMode=Version8_1 fail-closed everywhere.
+    // The storage writer may stage legacy rows for upgrade. Ordinary
+    // profile conversion and publication must still refuse Version8_1.
     let mig_err = migrate_object(&mut cfg, ProfileId::V8_5_1, ProfileId::V8_5_4)
         .expect_err("V8_5_4 must refuse CompatibilityMode=Version8_1");
     assert!(mig_err.to_string().contains("Version8_1"));
@@ -110,6 +111,11 @@ fn configuration_v8_5_4_enforces_compatibility_delta_across_migration_and_xml() 
     let xml_err = encode_metadata_xml(&cfg, ProfileId::V8_5_4)
         .expect_err("XML 2.22 encoder must refuse CompatibilityMode=Version8_1");
     assert!(xml_err.to_string().contains("Version8_1"));
+
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Configuration, ProfileId::V8_5_4);
+    let brace_err = encode_tuple(&cfg, schema, &MapResolver::default())
+        .expect_err("profile conversion must refuse CompatibilityMode=Version8_1");
+    assert!(brace_err.to_string().contains("Version8_1"));
 
     // Updating CompatibilityMode to Version8_5_1 unlocks V8_5_4 (XML 2.22) cleanly.
     cfg.set(
