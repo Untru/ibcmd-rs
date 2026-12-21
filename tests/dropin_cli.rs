@@ -2166,6 +2166,101 @@ fn named_extension_query_reports_preserve_outputs() {
 }
 
 #[test]
+fn named_extension_stdout_queries_only_create_new_reports() {
+    let root = TempDir::new("extension-stdout-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let base = root.path().join("ConfigDumpInfo.xml");
+    fs::write(&base, b"previous export").unwrap();
+    for query in ["status", "info"] {
+        let separate = root.path().join(format!("{query}.json"));
+        for report in [&base, &separate] {
+            let report_flag = format!("--report={}", report.display());
+            let mut args = vec![
+                "--telemetry",
+                "infobase",
+                "config",
+                "export",
+                query,
+                "-e",
+                "Missing",
+                &absent_db,
+                &report_flag,
+            ];
+            if query == "status" {
+                args.extend(["-b", base.to_str().unwrap()]);
+            }
+            let output = run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(FAILED),
+                "{args:?}: {}",
+                text(&output.stderr)
+            );
+            assert_eq!(fs::read(&base).unwrap(), b"previous export", "{query}");
+        }
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(
+            report["operation"],
+            format!("infobase config export {query}")
+        );
+    }
+}
+
+#[test]
+fn named_extension_sync_reports_missing_directory() {
+    let root = TempDir::new("extension-sync-report");
+    let missing = root.path().join("missing");
+    let report = root.path().join("sync.json");
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "export",
+        "-e",
+        "Missing",
+        "--sync",
+        &format!("--db-path={}", root.path().join("missing-db").display()),
+        &format!("--report={}", report.display()),
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!missing.exists());
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().unwrap().contains("не существует"));
+}
+
+#[test]
+fn ordinary_sync_does_not_create_the_missing_directory_for_a_report() {
+    let root = TempDir::new("ordinary-sync-report");
+    let missing = root.path().join("missing");
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "export",
+        "--sync",
+        &format!("--db-path={}", root.path().join("missing-db").display()),
+        &format!("--report={}", missing.join("sync.json").display()),
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!missing.exists());
+}
+
+#[test]
 fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
     let root = TempDir::new("extension-cfe-report");
     let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
@@ -2935,12 +3030,11 @@ fn import_files_checks_the_files_before_the_connection() {
             text(&output.stdout),
             "[INFO] Импорт файлов конфигурации из XML...\n"
         );
-        assert!(
-            text(&output.stderr)
-                .trim_end()
-                .ends_with("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
-            "{}",
-            text(&output.stderr)
+        let stderr = text(&output.stderr);
+        assert_eq!(
+            stderr.lines().rfind(|line| !line.starts_with("[REPORT] ")),
+            Some("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
+            "{stderr}"
         );
     }
 }
