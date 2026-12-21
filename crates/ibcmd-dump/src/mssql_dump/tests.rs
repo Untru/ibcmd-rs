@@ -18793,6 +18793,54 @@ fn dimension_for_test(record: &str, uuid: &str) -> Option<ibcmd_ir::IrObject> {
 }
 
 #[test]
+fn information_register_dimension_links_require_known_standard_attribute_markers() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let accepts = |empty: &str, link: &str| {
+        let body = common.replace(empty, link);
+        dimension_for_test(&format!("{{9,{body},1,0,0,1,1,1}}"), uuid).is_some()
+    };
+    for (segment, name) in [
+        ("{-2}", Some("Period")),
+        ("{-3}", Some("Recorder")),
+        ("{-4}", Some("LineNumber")),
+        ("{-5}", Some("Active")),
+        ("{-6}", None),
+        ("{-02}", None),
+    ] {
+        let choice = format!(r#"{{5006,1,"Filter.Value",1,{segment},0}}"#);
+        let by_type = format!("{{3,1,{segment},0}}");
+        assert_eq!(accepts("{5006,0}", &choice), name.is_some(), "{choice}");
+        assert_eq!(accepts("{3,0,0}", &by_type), name.is_some(), "{by_type}");
+        assert_eq!(
+            parse_information_register_data_path(
+                &[segment],
+                "InformationRegister",
+                "Rates",
+                &BTreeMap::new(),
+                false,
+            ),
+            name.map(|name| format!("InformationRegister.Rates.StandardAttribute.{name}")),
+            "{segment}"
+        );
+    }
+}
+
+#[test]
+fn information_register_data_paths_keep_foreign_dimension_references_raw() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let path = "InformationRegister.Rates.Dimension.Value";
+    let refs = BTreeMap::from([(uuid.to_owned(), path.to_owned())]);
+    let segment = format!("{{0,{uuid}}}");
+    let resolve = |owner: &str, field: &str| {
+        parse_information_register_data_path(&[field], "InformationRegister", owner, &refs, false)
+    };
+    assert_eq!(resolve("Rates", &segment).as_deref(), Some(path));
+    assert_eq!(resolve("Prices", &segment), Some(format!("0:{uuid}")));
+    assert_eq!(resolve("Rates", "{0}").as_deref(), Some("0"));
+}
+
+#[test]
 fn information_register_indexes_read_both_stored_attribute_bodies() {
     let uuid = "22222222-2222-4222-8222-222222222222";
     let header = information_register_child_header_for_test(uuid);

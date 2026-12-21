@@ -29,21 +29,17 @@ use ibcmd_1c_text::{
 // and `parse_form_metadata_type_pattern`, kept for tests: the form reader
 // passes the state it was built with).
 pub(crate) use ibcmd_1c_vocab::spellings;
+pub(super) use ibcmd_1c_vocab::{
+    ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
+    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, builtin_type_reference,
+};
 use ibcmd_1c_vocab::{
-    ACCUMULATION_REGISTER_BALANCE_STANDARD_ATTRIBUTES,
-    CHART_OF_ACCOUNTS_STANDARD_ATTRIBUTE_DEFINITIONS,
-    CHART_OF_CALCULATION_TYPES_STANDARD_ATTRIBUTE_DEFINITIONS, DCS_BUILTIN_REFERENCE_TYPE_SETS,
-    DOCUMENT_STANDARD_ATTRIBUTES, elapsed_ms, ext_picture_file_name,
+    DCS_BUILTIN_REFERENCE_TYPE_SETS, elapsed_ms, ext_picture_file_name,
     format_type_description_value_types_xml, inflate_raw_deflate,
     information_register_decimal_is_valid, metadata_reference_is_type_set,
     metadata_type_pattern_field_type_id, metadata_type_xml_name, metadata_type_xml_namespace_attr,
     number_allowed_sign_xml, push_binary_data_qualifiers_xml, scoped_value_type,
     string_allowed_length_xml, style_item, unique_metadata_type_reference,
-};
-pub(super) use ibcmd_1c_vocab::{
-    ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
-    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-    accumulation_register_record_set_standard_attribute_name, builtin_type_reference,
 };
 #[cfg(test)]
 use ibcmd_1c_vocab::{
@@ -12587,62 +12583,6 @@ fn parse_information_register_owner_fields<'a>(
     Some(OwnerFields { revision, owner })
 }
 
-/// The standard attributes every information register root declares, in the
-/// order the record stores their markers.
-const INFORMATION_REGISTER_STANDARD_ATTRIBUTES: [(&str, &str); 4] = [
-    ("-5", "Active"),
-    ("-4", "LineNumber"),
-    ("-3", "Recorder"),
-    ("-2", "Period"),
-];
-
-const EXCHANGE_PLAN_STANDARD_ATTRIBUTES: [(&str, &str); 8] = [
-    ("-14", "ExchangeDate"),
-    ("-13", "ThisNode"),
-    ("-10", "ReceivedNo"),
-    ("-9", "SentNo"),
-    ("-6", "Ref"),
-    ("-4", "DeletionMark"),
-    ("-3", "Description"),
-    ("-2", "Code"),
-];
-
-fn accounting_register_standard_attribute_name(marker_fields: &[&str]) -> Option<&'static str> {
-    match marker_fields {
-        // `-30` is `PeriodAdjustment`, the standard attribute a register with a
-        // period-adjustment length owns. Two accounting registers of the stand
-        // declare it (`uh` `КорректировкиНалоговойБазы` and `Хозрасчетный`,
-        // both with `<PeriodAdjustmentLength>1`), and both declare it first;
-        // the other five declare neither the marker nor the element.
-        ["-30"] => Some("PeriodAdjustment"),
-        ["-10"] => Some("Account"),
-        ["-9"] => Some("RecordType"),
-        ["-5"] => Some("Active"),
-        ["-4"] => Some("LineNumber"),
-        ["-3"] => Some("Recorder"),
-        ["-2"] => Some("Period"),
-        [marker, family] if matches!(marker.trim(), "0" | "1" | "2") => {
-            let item = marker.trim().parse::<u32>().ok()? + 1;
-            match family.trim() {
-                "91162600-3161-4326-89a0-4a7cecd5092a" => match item {
-                    1 => Some("ExtDimension1"),
-                    2 => Some("ExtDimension2"),
-                    3 => Some("ExtDimension3"),
-                    _ => None,
-                },
-                "b3b48b29-d652-47ab-9d21-7e06768c31b5" => match item {
-                    1 => Some("ExtDimensionType1"),
-                    2 => Some("ExtDimensionType2"),
-                    3 => Some("ExtDimensionType3"),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 fn parse_wrapped_register_owner_header(value: &str) -> Option<MetadataHeader> {
     let wrapper = split_information_register_braced_fields(value)?;
     if wrapper.len() != 2 || wrapper.first()?.trim() != "0" {
@@ -12681,20 +12621,6 @@ fn validate_exact_wrapped_register_owner_layout(
     }
     Some(true)
 }
-
-const CALCULATION_REGISTER_STANDARD_ATTRIBUTES: [(&str, &str); 11] = [
-    ("-13", "RegistrationPeriod"),
-    ("-11", "ReversingEntry"),
-    ("-10", "Active"),
-    ("-9", "EndOfBasePeriod"),
-    ("-8", "BegOfBasePeriod"),
-    ("-7", "EndOfActionPeriod"),
-    ("-6", "BegOfActionPeriod"),
-    ("-5", "ActionPeriod"),
-    ("-4", "CalculationType"),
-    ("-3", "LineNumber"),
-    ("-2", "Recorder"),
-];
 
 fn unique_case_insensitive_object_reference<'a>(
     uuid: &str,
@@ -13789,44 +13715,19 @@ fn parse_information_register_data_path(
                         ))
                     }
                 }
-                ("-2", 1) if owner_kind == OwnedFormFamily::InformationRegister.as_str() => {
+                (marker, 1) => {
+                    // The index accepts only the canonical wire spelling of a
+                    // known marker. In particular, "-02" must not mean Period.
+                    let code = marker.parse::<i64>().ok()?;
+                    if code.to_string() != marker {
+                        return None;
+                    }
+                    let name =
+                        ibcmd_ir::typed_value::standard_attribute_name(owner_kind, code).ok()?;
                     Some(ResolvedDataPathSegment::Own(format!(
-                        "InformationRegister.{owner_name}.StandardAttribute.Period"
-                    )))
-                }
-                ("-3", 1) if owner_kind == OwnedFormFamily::InformationRegister.as_str() => {
-                    Some(ResolvedDataPathSegment::Own(format!(
-                        "InformationRegister.{owner_name}.StandardAttribute.Recorder"
-                    )))
-                }
-                // An accumulation register's own standard attributes are named
-                // by the very same negative markers, through the table this
-                // file already keeps for them
-                // (`accumulation_register_record_set_standard_attribute_name`,
-                // used where a form binding names one). Only the information
-                // register's two markers had an arm here, so a link that names
-                // one of the accumulation register's own standard attributes
-                // refused -- and the refusal is not local: the whole child's
-                // property block fails with it, and the dimension degrades to
-                // its header and `<Type>` alone. ERP УХ 3.2.12.6 loses four
-                // dimensions that way, two naming `StandardAttribute.Active`
-                // (`-5`) and two `StandardAttribute.Period` (`-2`).
-                (marker, 1) if owner_kind == "AccumulationRegister" => {
-                    accumulation_register_record_set_standard_attribute_name(marker).map(|name| {
-                        ResolvedDataPathSegment::Own(format!(
-                            "AccumulationRegister.{owner_name}.StandardAttribute.{name}"
-                        ))
-                    })
-                }
-                // Every other family names its own standard attributes through
-                // the one code table: a chart of accounts links its accounting
-                // flags to `{-2}` (`Ref`), and the chart's `Ref` table entry is
-                // the same one its standard attributes already use.
-                (marker, 1) => owner_data_path_standard_attribute(owner_kind, marker).map(|name| {
-                    ResolvedDataPathSegment::Own(format!(
                         "{owner_kind}.{owner_name}.StandardAttribute.{name}"
-                    ))
-                }),
+                    )))
+                }
                 _ => None,
             }
         })
@@ -13929,61 +13830,6 @@ fn parse_metadata_choice_parameter_typed_value(
     }
 }
 
-/// Looks a standard-attribute marker up in one family's declared table. Every
-/// family spells its own table; the lookup itself is the same.
-fn standard_attribute_name(
-    definitions: &[(&'static str, &'static str)],
-    code: &str,
-) -> Option<&'static str> {
-    definitions
-        .iter()
-        .find_map(|(candidate, name)| (*candidate == code).then_some(*name))
-}
-
-/// The negative codes name standard attributes, and the table that maps them is
-/// a property of the owner family. Only the catalog table is evidenced, so any
-/// other family refuses a bare code and admits only resolved child references.
-fn owner_data_path_standard_attribute(owner_kind: &str, code: &str) -> Option<&'static str> {
-    match owner_kind {
-        // The catalog table lists every standard attribute the platform can put
-        // in a choice link; a real catalog links `Отбор.Владелец` of each of its
-        // own standard attributes, so all nine codes must resolve.
-        "Catalog" => standard_attribute_name(&CATALOG_STANDARD_ATTRIBUTES, code),
-        // The register's table is the one its own standard attributes already
-        // use (`Account`, `Period`, `Recorder`, ...), including the extension
-        // dimensions.
-        "AccountingRegister" => accounting_register_standard_attribute_name(&[code]),
-        // The other register families, the documents and the process objects
-        // declare their own standard attributes and let a choice link name one
-        // of them by marker, exactly like the catalog does.
-        "InformationRegister" => {
-            standard_attribute_name(&INFORMATION_REGISTER_STANDARD_ATTRIBUTES, code)
-        }
-        "AccumulationRegister" => {
-            standard_attribute_name(&ACCUMULATION_REGISTER_BALANCE_STANDARD_ATTRIBUTES, code)
-        }
-        "CalculationRegister" => {
-            standard_attribute_name(&CALCULATION_REGISTER_STANDARD_ATTRIBUTES, code)
-        }
-        "ChartOfCharacteristicTypes" => standard_attribute_name(&CCT_STANDARD_ATTRIBUTES, code),
-        "BusinessProcess" => standard_attribute_name(&BUSINESS_PROCESS_STANDARD_ATTRIBUTES, code),
-        "Document" => standard_attribute_name(&DOCUMENT_STANDARD_ATTRIBUTES, code),
-        "DocumentJournal" => standard_attribute_name(&DOCUMENT_JOURNAL_STANDARD_ATTRIBUTES, code),
-        "Enum" => standard_attribute_name(&ENUM_STANDARD_ATTRIBUTES, code),
-        "ExchangePlan" => standard_attribute_name(&EXCHANGE_PLAN_STANDARD_ATTRIBUTES, code),
-        "Task" => standard_attribute_name(&TASK_STANDARD_ATTRIBUTES, code),
-        // Both chart families name their root standard attributes by marker;
-        // their choice links carry those markers as bare segments.
-        "ChartOfAccounts" => CHART_OF_ACCOUNTS_STANDARD_ATTRIBUTE_DEFINITIONS
-            .iter()
-            .find_map(|(candidate, name)| (*candidate == code).then_some(*name)),
-        "ChartOfCalculationTypes" => CHART_OF_CALCULATION_TYPES_STANDARD_ATTRIBUTE_DEFINITIONS
-            .iter()
-            .find_map(|(candidate, name)| (*candidate == code).then_some(*name)),
-        _ => None,
-    }
-}
-
 fn metadata_object_field_candidates_around_header<'a>(
     text: &'a str,
     marker_start: usize,
@@ -14067,18 +13913,6 @@ fn strict_chart_owner_reference(reference: &str, expected_kind: &str) -> bool {
     matches!(fields.as_slice(), [kind, name] if *kind == expected_kind && !name.is_empty())
 }
 
-const CCT_STANDARD_ATTRIBUTES: [(&str, &str); 9] = [
-    ("-14", "PredefinedDataName"),
-    ("-11", "ValueType"),
-    ("-9", "Description"),
-    ("-8", "Code"),
-    ("-7", "IsFolder"),
-    ("-6", "Parent"),
-    ("-5", "Predefined"),
-    ("-4", "DeletionMark"),
-    ("-2", "Ref"),
-];
-
 /// Keep the owner graph's collection, identity and revision checks before
 /// projecting individual properties for command, field and predefined indexes.
 fn indexed_owner_fields<'a>(
@@ -14144,48 +13978,6 @@ pub(super) fn catalog_string_code_length(text: &str, uuid: &str) -> Option<usize
     .ok()
 }
 
-const CATALOG_STANDARD_ATTRIBUTES: [(&str, &str); 9] = [
-    ("-13", "PredefinedDataName"),
-    ("-10", "Predefined"),
-    ("-8", "Ref"),
-    ("-7", "DeletionMark"),
-    ("-6", "IsFolder"),
-    ("-5", "Owner"),
-    ("-4", "Parent"),
-    ("-3", "Description"),
-    ("-2", "Code"),
-];
-
-const BUSINESS_PROCESS_STANDARD_ATTRIBUTES: [(&str, &str); 7] = [
-    ("-9", "Started"),
-    ("-8", "HeadTask"),
-    ("-7", "Completed"),
-    ("-5", "Ref"),
-    ("-4", "DeletionMark"),
-    ("-3", "Date"),
-    ("-2", "Number"),
-];
-
-const TASK_STANDARD_ATTRIBUTES: [(&str, &str); 8] = [
-    ("-10", "Executed"),
-    ("-9", "Description"),
-    ("-8", "RoutePoint"),
-    ("-7", "BusinessProcess"),
-    ("-5", "Ref"),
-    ("-4", "DeletionMark"),
-    ("-3", "Date"),
-    ("-2", "Number"),
-];
-
-const DOCUMENT_JOURNAL_STANDARD_ATTRIBUTES: [(&str, &str); 6] = [
-    ("-60003", "Type"),
-    ("-101", "Ref"),
-    ("-100", "Date"),
-    ("-7", "Posted"),
-    ("-4", "DeletionMark"),
-    ("-2", "Number"),
-];
-
 fn parse_document_journal_registered_documents(
     value: &str,
     object_refs: &BTreeMap<String, String>,
@@ -14208,15 +14000,6 @@ fn parse_document_journal_registered_documents(
     }
     Some(documents)
 }
-
-/// The enumeration's standard attributes are the fixed pair `Order`, `Ref`.
-///
-/// The record keeps them as `{<count>,{-3},<section>,<bag>,{-2},<section>,<bag>}`
-/// in exactly that order; only the properties a record can vary are read here.
-/// A different marker order is refused instead of being mapped by guess.
-/// The two standard attributes every enumeration declares; the record stores
-/// `Order` and `Ref` in that order under these markers.
-const ENUM_STANDARD_ATTRIBUTES: [(&str, &str); 2] = [("-3", "Order"), ("-2", "Ref")];
 
 /// A bound that is not a string (`{"N",0}`) travels as the string bound does,
 /// behind this marker, the XML type and the marker again.
