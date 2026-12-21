@@ -1,5 +1,5 @@
 //! A named extension's optional report must remain outside its verified output.
-use super::extension_output::NewParents;
+use super::extension_output::{ParentChain, ParentPolicy};
 use crate::{
     infobase::export_commands::validate_unlinked_path,
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
@@ -68,6 +68,23 @@ fn project(path: &Path) -> Result<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_reports_can_share_a_new_parent() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-shared-reports");
+        let source = scratch.join("source");
+        fs::create_dir(&source).unwrap();
+        let first_path = scratch.join("reports/new/first.json");
+        let second_path = scratch.join("reports/new/second.json");
+        let first = ProtectedReport::prepare(&first_path, vec![source.clone()]).unwrap();
+        let second = ProtectedReport::prepare(&second_path, vec![source]).unwrap();
+
+        first.write_json(&1).unwrap();
+        second.write_json(&2).unwrap();
+
+        assert_eq!(fs::read(first_path).unwrap(), b"1");
+        assert_eq!(fs::read(second_path).unwrap(), b"2");
+    }
 
     #[test]
     fn separate_report_is_new_and_preserves_a_completed_source_tree() {
@@ -223,11 +240,16 @@ impl ProtectedReport {
             .projected
             .parent()
             .context("extension report has no parent")?;
-        let mut parents = NewParents::create(&self.ancestor, &self.ancestor_identity, parent)?;
+        let mut parents = ParentChain::create(
+            &self.ancestor,
+            &self.ancestor_identity,
+            parent,
+            ParentPolicy::SharedReport,
+        )?;
         self.verify()?;
         let guard = open_parent_guard(parent)?;
         let identity = file_identity(&guard)?;
-        parents.require_owned()?;
+        parents.require_unchanged()?;
         ensure!(
             &identity == parents.final_identity(&self.ancestor_identity),
             "extension report parent identity changed"
@@ -257,7 +279,7 @@ impl ProtectedReport {
             file_identity(&open_parent_guard(parent)?)? == identity,
             "extension report parent changed"
         );
-        parents.require_owned()?;
+        parents.require_unchanged()?;
         file.write_all(&json)?;
         file.sync_all()?;
         ensure!(
@@ -265,7 +287,7 @@ impl ProtectedReport {
                 && file_identity(&File::open(&self.projected)?)? == file_identity(&file)?,
             "extension report identity changed"
         );
-        parents.require_owned()?;
+        parents.require_unchanged()?;
         parents.retain();
         Ok(())
     }
