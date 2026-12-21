@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn marker_nine_needs_a_resolved_configuration_owner() {
+    let owner = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+    let text = format!(
+        "{{9,{{1,{{{{1,{owner},0,0}},{{0,{EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID},1}}}}}},{{0}},4294967295,1,0,4294967295}}"
+    );
+    let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+    let fields = BTreeMap::new();
+    let parse = |refs: &BTreeMap<String, String>| parse_role_rights_blob(&stored, refs, &fields);
+    assert!(parse(&BTreeMap::new()).is_none());
+    assert!(parse(&BTreeMap::from([(owner.into(), "Catalog.C".into())])).is_none());
+    assert!(parse(&BTreeMap::from([(owner.into(), "Configuration.C".into())])).is_some());
+}
+
 fn right(name: &str) -> RoleRight {
     RoleRight {
         name: name.to_owned(),

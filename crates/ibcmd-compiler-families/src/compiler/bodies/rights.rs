@@ -9,11 +9,12 @@ use std::fmt::{self, Display, Formatter};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_core::profile::EffectiveProfile;
+use ibcmd_schema::role_rights::RoleRightsLayout as Layout;
 
 use super::{BodyProfileError, SelectedBodyProfile};
 use crate::compiler::families::native::{
     NativeError, NativeValue, exact_list, exact_token, formatted_list, inflate, inflate_and_parse,
-    inline_list, parse_without_bom, raw_deflate, required_list, required_text, required_token,
+    inline_list, parse_optional_bom, raw_deflate, required_list, required_text, required_token,
     serialize, text, token,
 };
 
@@ -194,13 +195,20 @@ pub fn decode_compatible_role_rights(
     blob: &[u8],
     extension_active: bool,
 ) -> Result<RoleRightsBody, RightsCodecError> {
-    let plain = inflate(blob)?;
-    let native = if plain.starts_with(b"\xef\xbb\xbf") {
-        crate::compiler::families::native::parse(&plain)?
-    } else {
-        parse_without_bom(&plain)?
-    };
+    let native = parse_optional_bom(&inflate(blob)?)?;
     let summary = validate_native(&native, extension_active)?;
+    Ok(RoleRightsBody { native, summary })
+}
+
+/// Export alone has evidence for marker 9. Keep it out of the compatibility
+/// reader used to validate writes. The exporter resolves the owner by UUID.
+#[doc(hidden)]
+pub fn decode_role_rights_for_export(
+    blob: &[u8],
+    extension_active: bool,
+) -> Result<RoleRightsBody, RightsCodecError> {
+    let native = parse_optional_bom(&inflate(blob)?)?;
+    let summary = validate_layout(&native, extension_active, !extension_active)?;
     Ok(RoleRightsBody { native, summary })
 }
 
@@ -237,7 +245,7 @@ fn native_from_model(model: &RoleRightsModel) -> Result<NativeValue, RightsCodec
     let templates = inline_list(template_values);
     Ok(formatted_list(
         vec![
-            token("10"),
+            token(Layout::MARKER),
             objects,
             templates,
             token(bool_root_token(model.set_for_new_objects, true)),
@@ -322,8 +330,20 @@ fn validate_native(
     root: &NativeValue,
     extension_active: bool,
 ) -> Result<RoleRightsSummary, RightsCodecError> {
+    validate_layout(root, extension_active, false)
+}
+
+fn validate_layout(
+    root: &NativeValue,
+    extension_active: bool,
+    allow_plain_export: bool,
+) -> Result<RoleRightsSummary, RightsCodecError> {
     let fields = exact_list(root, 7, "Role Rights root")?;
-    exact_token(&fields[0], "10", "Role Rights marker")?;
+    let plain_export =
+        allow_plain_export && fields[0].as_token() == Some(Layout::PLAIN_EXPORT_MARKER);
+    if !plain_export {
+        exact_token(&fields[0], Layout::MARKER, "Role Rights marker")?;
+    }
     let objects = required_list(&fields[1], "Role Rights object table")?;
     let object_count = parse_count(objects.first(), "Role Rights object count")?;
     if objects.len() != object_count.saturating_add(1) {
@@ -335,10 +355,25 @@ fn validate_native(
         let entry = exact_list(entry, 2, "Role Rights object entry")?;
         validate_object_reference(&entry[0])?;
         validate_rights_table(&entry[1])?;
+        if plain_export {
+            let [_, _, kind, member] = required_list(&entry[0], "Role Rights object reference")?
+            else {
+                return Err(RightsCodecError::InvalidShape("plain Role owner"));
+            };
+            exact_token(kind, Layout::ZERO, "plain Role owner")?;
+            exact_token(member, Layout::ZERO, "plain Role owner")?;
+            let values = required_list(&entry[1], "Role Rights values")?;
+            if values.first().and_then(NativeValue::as_token) != Some(Layout::ZERO) {
+                return Err(RightsCodecError::InvalidShape("plain Role values"));
+            }
+        }
     }
     let templates = required_list(&fields[2], "Role Rights restriction template table")?;
     let restriction_template_count =
         parse_count(templates.first(), "Role Rights restriction template count")?;
+    if plain_export && (object_count != 1 || restriction_template_count != 0) {
+        return Err(RightsCodecError::InvalidShape("plain Role rights"));
+    }
     if templates.len() != restriction_template_count.saturating_add(1) {
         return Err(RightsCodecError::InvalidShape(
             "Role Rights template count differs from table length",
@@ -354,7 +389,7 @@ fn validate_native(
     // 8.3.27.2214 dumps `false`).
     let set_for_attributes_by_default =
         match required_token(&fields[4], "setForAttributesByDefault")? {
-            "2" => false,
+            "2" if !plain_export => false,
             _ => parse_root_bool(&fields[4], "setForAttributesByDefault", extension_active)?,
         };
     let independent_rights_of_child_objects = parse_root_bool(
@@ -655,6 +690,36 @@ mod tests {
 
     const MINIMAL: &[u8] = b"\xef\xbb\xbf{10,\r\n{0},\r\n{0},4294967295,1,0,4294967295}";
     const ONE_OBJECT: &[u8] = b"\xef\xbb\xbf{10,\r\n{1,\r\n{\r\n{1,78db0888-c681-48f2-8166-b202aace5148,0,0},\r\n{0,aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}\r\n}\r\n},\r\n{0},4294967295,1,0,4294967295}";
+
+    #[test]
+    fn plain_marker_is_export_only_and_rejects_unproven_layouts() {
+        let plain = std::str::from_utf8(ONE_OBJECT)
+            .unwrap()
+            .replacen("{10,", "{9,", 1);
+        let blob = deflate_bytes(plain.as_bytes()).unwrap();
+        let decoded = decode_role_rights_for_export(&blob, false).unwrap();
+        assert_eq!(decoded.plaintext().unwrap(), plain.as_bytes());
+        assert!(decode_role_rights_for_export(&blob, true).is_err());
+        assert!(decode_compatible_role_rights(&blob, false).is_err());
+        assert!(decode_evidenced_role_rights(&blob, false).is_err());
+        for changed in [
+            plain.replacen("{9,", "{8,", 1),
+            plain.replacen(",0,0}", ",0,3}", 1),
+            plain
+                .replacen("{0,aa6448", "{1,1,aa6448", 1)
+                .replace("b65,1}", "b65,1,0}"),
+            plain.replacen("{0},429496", "{1,{\"T\",\"Condition\"}},429496", 1),
+            plain.replacen(",1,0,429496", ",2,0,429496", 1),
+            plain.replacen("4294967295}", "0}", 1),
+        ] {
+            assert_ne!(changed, plain);
+            let blob = deflate_bytes(changed.as_bytes()).unwrap();
+            assert!(
+                decode_role_rights_for_export(&blob, false).is_err(),
+                "{changed}"
+            );
+        }
+    }
 
     #[test]
     fn minimal_fixture_decodes_and_reencodes_byte_exact() {
