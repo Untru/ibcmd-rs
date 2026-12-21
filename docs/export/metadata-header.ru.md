@@ -63,11 +63,11 @@ struct MdObjectHeader {
 
 | Поле | XML / EDT | Представление на проводе |
 |---|---|---|
-| `uuid` | атрибут `uuid` корня | identity-кортеж `{1,0,<uuid>}` |
+| `uuid` | атрибут `uuid` корня | `{0,0,<uuid>}` в V0, `{1,0,<uuid>}` в V2, V3 и фиксированной раскладке с тегом `4`. В V1 допустимы оба варианта. |
 | `name` | `<Name>` / `<name>` | элемент 2 заголовка, строка в кавычках |
 | `synonym` | `<Synonym>` / `<synonym>` | элемент 3, локализованная строка |
 | `comment` | `<Comment>` / `<comment>` | элемент 4, строка в кавычках |
-| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | элемент хвоста V2/V3 `belonging` (`0`/`1`) |
+| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | Элемент хвоста `belonging` (`0` для собственного объекта, `1` для заимствованного) в V1–V3 и фиксированной раскладке с тегом `4`. |
 | `extendedConfigurationObject` | `<ExtendedConfigurationObject>` / `<extendedConfigurationObject>` | хвост V2/V3 `extendedUuid` (`NIL` означает маппинг по тому же UUID) |
 
 В архивной модели классов `MdClass.xcore` (сравнивались версии EDT с 2020.1 по
