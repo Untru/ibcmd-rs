@@ -3030,12 +3030,11 @@ fn import_files_checks_the_files_before_the_connection() {
             text(&output.stdout),
             "[INFO] Импорт файлов конфигурации из XML...\n"
         );
-        assert!(
-            text(&output.stderr)
-                .trim_end()
-                .ends_with("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
-            "{}",
-            text(&output.stderr)
+        let stderr = text(&output.stderr);
+        assert_eq!(
+            stderr.lines().rfind(|line| !line.starts_with("[REPORT] ")),
+            Some("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
+            "{stderr}"
         );
     }
 }
