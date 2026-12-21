@@ -1,5 +1,5 @@
 //! A named extension's optional report must remain outside its verified output.
-use super::extension_output::NewParents;
+use super::extension_output::{ParentChain, ParentPolicy};
 use crate::{
     infobase::export_commands::validate_unlinked_path,
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
@@ -240,11 +240,16 @@ impl ProtectedReport {
             .projected
             .parent()
             .context("extension report has no parent")?;
-        let mut parents = NewParents::create(&self.ancestor, &self.ancestor_identity, parent)?;
+        let mut parents = ParentChain::create(
+            &self.ancestor,
+            &self.ancestor_identity,
+            parent,
+            ParentPolicy::SharedReport,
+        )?;
         self.verify()?;
         let guard = open_parent_guard(parent)?;
         let identity = file_identity(&guard)?;
-        parents.require_owned()?;
+        parents.require_unchanged()?;
         ensure!(
             &identity == parents.final_identity(&self.ancestor_identity),
             "extension report parent identity changed"
@@ -274,7 +279,7 @@ impl ProtectedReport {
             file_identity(&open_parent_guard(parent)?)? == identity,
             "extension report parent changed"
         );
-        parents.require_owned()?;
+        parents.require_unchanged()?;
         file.write_all(&json)?;
         file.sync_all()?;
         ensure!(
@@ -282,7 +287,7 @@ impl ProtectedReport {
                 && file_identity(&File::open(&self.projected)?)? == file_identity(&file)?,
             "extension report identity changed"
         );
-        parents.require_owned()?;
+        parents.require_unchanged()?;
         parents.retain();
         Ok(())
     }
