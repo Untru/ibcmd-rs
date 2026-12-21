@@ -1729,8 +1729,15 @@ fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() 
         "",
     )
     .encode()
-    .unwrap()
-    .format_inline();
+    .unwrap();
+    let header = ibcmd_restructure::brace::serialize(&header);
+    let valid = format!(
+        r##"{{15,{header},0,1,{{1,{{"#",{},1}}}},2,1}}"##,
+        class.to_ascii_uppercase()
+    );
+    let row = parse_row(valid.as_bytes()).unwrap();
+    decode_form_descriptor_row(&row, ObjectKind::CatalogForm, ProfileId::V8_5_4)
+        .expect("a typed purpose uses a case-insensitive class UUID");
     for (purposes, suffix) in [
         (format!(r##"{{1,{{"#",{wrong},1}}}}"##), "1"),
         (format!(r##"{{1,{{"!",{class},1}}}}"##), "1"),
