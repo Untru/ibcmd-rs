@@ -197,18 +197,8 @@ fn enum_prop(properties: &Element, name: &str, map: ValueMap) -> Result<i64> {
     Ok(entry.brace.parse()?)
 }
 
-/// `{"#",157fa490-...,{1,<uuid>}}`: a design-time reference to a metadata
-/// object (subsystem content, web service packages).
-const DESIGN_TIME_REFERENCE: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
-
 /// Stored subsystem content reference to a metadata object.
-pub fn design_time_reference(uuid: &str) -> Brace {
-    brace_list![
-        Brace::str("#"),
-        Brace::atom(DESIGN_TIME_REFERENCE),
-        brace_list![Brace::num(1), Brace::uuid(uuid)],
-    ]
-}
+pub use ibcmd_ir::typed_value::metadata_ref_uuid as design_time_reference;
 
 /// Whether descriptors take the layout 8.5.1 introduced (form record 14,
 /// `{4,...}` colours, `{8,...}` fonts): the tree's platform stores that
@@ -627,6 +617,7 @@ mod tests {
 
     use super::*;
     use crate::metadata_model::compile_descriptor;
+    use ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID as DESIGN_TIME_REFERENCE;
 
     const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
