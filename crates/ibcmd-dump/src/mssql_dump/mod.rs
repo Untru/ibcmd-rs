@@ -14563,10 +14563,43 @@ fn parse_http_service_url_templates_from_text(
         .collect()
 }
 
+#[cfg(test)]
+#[test]
+fn http_service_index_keeps_a_named_patch_handler() {
+    use ibcmd_format_schema::http_service::{
+        HTTP_METHODS_COLLECTION_ID, HTTP_URL_TEMPLATES_COLLECTION_ID,
+    };
+
+    let service = "10000000-0000-4000-8000-000000000001";
+    let template = "20000000-0000-4000-8000-000000000002";
+    let method = "30000000-0000-4000-8000-000000000003";
+    let header = |id: &str, name: &str| {
+        format!(
+            r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        )
+    };
+    let handler = format!(r#"{{0,"HandleEdit",10,{}}}"#, header(method, "Edit"));
+    let route = format!(r#"{{0,"/items",{}}}"#, header(template, "Items"));
+    let root = format!(r#"{{2,"api",{},2,20}}"#, header(service, "Api"));
+    let methods = format!("{{{HTTP_METHODS_COLLECTION_ID},1,{{{handler},0}}}}");
+    let routes = format!("{{{HTTP_URL_TEMPLATES_COLLECTION_ID},1,{{{route},1,{methods}}}}}");
+    let text = format!("{{1,{root},1,{routes}}}");
+
+    let templates = parse_http_service_url_templates_from_text(&text, service);
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].methods.len(), 1);
+    let entry = &templates[0].methods[0];
+    assert_eq!(entry.header.name, "Edit");
+    assert_eq!(entry.http_method, "PATCH");
+    assert_eq!(entry.handler, "HandleEdit");
+}
+
 fn http_service_child_candidates_from_text(
     text: &str,
     owner_uuid: &str,
 ) -> Vec<HttpServiceChildCandidate> {
+    use ibcmd_format_schema::{SlotAccounting::Header, http_service};
+
     let mut candidates = Vec::new();
     let mut seen = BTreeSet::new();
     for (header, marker_start) in nested_headers_with_offsets_from_text(text, owner_uuid, |_| true)
@@ -14582,45 +14615,59 @@ fn http_service_child_candidates_from_text(
         let Some(header_index) = metadata_header_field_index(&fields, &header.uuid) else {
             continue;
         };
-        let (strings, is_method) = match header_index {
-            2 => (
-                fields
-                    .get(1)
-                    .and_then(|field| parse_1c_quoted_string(field.trim()))
-                    .map(|template| vec![template])
-                    .unwrap_or_default(),
-                false,
-            ),
-            3 if fields.first().map(|field| field.trim()) == Some("0") => {
-                let method = fields
-                    .get(2)
-                    .and_then(|field| http_service_method_from_code(field.trim()))
-                    .or_else(|| canonical_http_service_method_name(&header.name));
-                let handler = fields
-                    .get(1)
-                    .and_then(|field| parse_1c_quoted_string(field.trim()));
-                match (method, handler) {
-                    (Some(method), Some(handler)) => (vec![method.to_string(), handler], true),
-                    _ => (Vec::new(), false),
-                }
-            }
-            _ => {
-                let strings = fields
-                    .iter()
-                    .skip(header_index + 1)
-                    .filter_map(|field| parse_1c_quoted_string(field.trim()))
-                    .collect::<Vec<_>>();
-                match (
-                    strings
-                        .first()
-                        .and_then(|method| canonical_http_service_method_name(method)),
-                    strings.get(1),
-                ) {
-                    (Some(method), Some(handler)) => {
-                        (vec![method.to_string(), handler.clone()], true)
-                    }
-                    _ => (strings, false),
-                }
+        // Match the same field slots as the IR without decoding the whole
+        // service while indexing a potentially partial descriptor.
+        let template = &http_service::URL_TEMPLATE_BASE.revision;
+        let method = &http_service::METHOD_BASE.revision;
+        let (strings, is_method) = if template.slots.get(header_index) == Some(&Header) {
+            let owner = OwnerFields {
+                revision: template,
+                owner: fields,
+            };
+            let Some(template) = owner
+                .get(http_service::F_TEMPLATE)
+                .and_then(|value| parse_1c_quoted_string(value.trim()))
+            else {
+                continue;
+            };
+            (vec![template], false)
+        } else if method.slots.get(header_index) == Some(&Header)
+            && fields.first().map(|tag| tag.trim()) == Some(method.revision_tag)
+        {
+            let owner = OwnerFields {
+                revision: method,
+                owner: fields,
+            };
+            let Some(method) = owner
+                .get(http_service::F_HTTP_METHOD)
+                .and_then(|code| http_service_method_from_code(code.trim()))
+                .or_else(|| canonical_http_service_method_name(&header.name))
+            else {
+                continue;
+            };
+            let Some(handler) = owner
+                .get(http_service::F_HANDLER)
+                .and_then(|value| parse_1c_quoted_string(value.trim()))
+            else {
+                continue;
+            };
+            (vec![method.to_owned(), handler], true)
+        } else {
+            // Standalone reference discovery also accepts header-first rows
+            // with the method and handler already spelled as strings.
+            let strings = fields
+                .iter()
+                .skip(header_index + 1)
+                .filter_map(|field| parse_1c_quoted_string(field.trim()))
+                .collect::<Vec<_>>();
+            match (
+                strings
+                    .first()
+                    .and_then(|method| canonical_http_service_method_name(method)),
+                strings.get(1),
+            ) {
+                (Some(method), Some(handler)) => (vec![method.to_string(), handler.clone()], true),
+                _ => (strings, false),
             }
         };
         if strings.is_empty() {
@@ -14763,11 +14810,15 @@ fn is_http_service_url_template_text(value: &str) -> bool {
 }
 
 fn http_service_method_from_code(value: &str) -> Option<&'static str> {
-    ibcmd_format_schema::commands::http_service_method_from_code(value)
+    ibcmd_format_schema::http_service::HTTP_METHOD_VALUES
+        .from_brace(value)?
+        .xml
 }
 
 fn canonical_http_service_method_name(value: &str) -> Option<&'static str> {
-    ibcmd_format_schema::commands::canonical_http_service_method_name(value)
+    ibcmd_format_schema::http_service::HTTP_METHOD_VALUES
+        .from_xml(Some(value))?
+        .xml
 }
 
 /// Exact pattern field of the typed-value wrapper that owns this header.
