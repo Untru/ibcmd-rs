@@ -4,7 +4,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use ibcmd_config_apply::portable::ExistingStructuralBuild;
@@ -302,6 +302,7 @@ fn existing_catalog_cancellation_after_planning_preserves_stage_and_retries() {
     // The cancellation flag is process-wide. Run the two profiles alone.
     if std::env::var_os(CHILD).is_some() {
         verify_catalog_addition(None, Attempt::RejectFirst(assert_cancelled_after_planning));
+        verify_catalog_addition(None, Attempt::RejectFirst(assert_cancelled_at_publication));
         eprintln!("{DONE}");
         return;
     }
@@ -323,10 +324,41 @@ fn existing_catalog_cancellation_after_planning_preserves_stage_and_retries() {
 }
 
 fn assert_cancelled_after_planning(path: &Path, profile: BootstrapProfile) {
-    use ibcmd_config_apply::{portable::plan_change, snapshot::StoredTimestamp};
-    use std::sync::atomic::AtomicBool;
+    let session = open_for_write(path).unwrap();
+    let error = cancelled_catalog_apply(session, profile, Arc::new(AtomicBool::new(true)));
+    assert!(ibcmd_cancel::is_cancelled(&error), "{profile:?}: {error:#}");
+}
 
-    let mut session = open_for_write(path).unwrap();
+fn assert_cancelled_at_publication(path: &Path, profile: BootstrapProfile) {
+    use std::sync::atomic::Ordering;
+
+    let work = ibcmd_filedb::backup_file(path).with_extension("tmp");
+    assert!(!work.try_exists().unwrap());
+    let flag = Arc::new(AtomicBool::new(false));
+    let signal = flag.clone();
+    let session = ibcmd_filedb::open_for_write_source(path, move || {
+        // The work file appears after the entry guard. Let the writer finish
+        // and verify the new schema; the final guard observes cancellation.
+        if !signal.load(Ordering::Relaxed) && work.try_exists()? {
+            signal.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let error = cancelled_catalog_apply(session, profile, flag);
+    let Some(ibcmd_filedb::Error::Refused(reason)) = error.downcast_ref() else {
+        panic!("{profile:?}: expected a publication refusal, got {error:#}");
+    };
+    assert_eq!(reason, &ibcmd_cancel::Cancelled.to_string());
+}
+
+fn cancelled_catalog_apply(
+    mut session: ibcmd_filedb::WriteSession,
+    profile: BootstrapProfile,
+    flag: Arc<AtomicBool>,
+) -> anyhow::Error {
+    use ibcmd_config_apply::{portable::plan_change, snapshot::StoredTimestamp};
+
     let source = file::read(&mut session).unwrap();
     let context = file_apply::read_change_context_with_build(
         &mut session,
@@ -342,11 +374,8 @@ fn assert_cancelled_after_planning(path: &Path, profile: BootstrapProfile) {
     )
     .unwrap();
     assert!(plan.structural_plan().is_some());
-    let error = {
-        let _scope = ibcmd_cancel::scope(Arc::new(AtomicBool::new(true)));
-        file_apply::apply_plan(session, &source, &plan).unwrap_err()
-    };
-    assert!(ibcmd_cancel::is_cancelled(&error), "{profile:?}: {error:#}");
+    let _scope = ibcmd_cancel::scope(flag);
+    file_apply::apply_plan(session, &source, &plan).unwrap_err()
 }
 
 #[test]
