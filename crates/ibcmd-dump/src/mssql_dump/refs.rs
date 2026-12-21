@@ -3690,9 +3690,11 @@ pub(super) fn configuration_v76_interface_mode(
     let Some(fields) = configuration_root_stored_property_fields(text, uuid) else {
         return Ok(None);
     };
-    if fields.first().map(|field| field.trim()) != Some("76") {
+    use ibcmd_format_schema::configuration::{V76, V79};
+    let tag = fields.first().map(|field| field.trim());
+    let Some(revision) = [V76, V79].into_iter().find(|r| Some(r.revision_tag) == tag) else {
         return Ok(None);
-    }
+    };
     // A partial SQL/per-field root may have the same tuple tag and header,
     // but its arbitrary section class does not own native Properties. Keep
     // that existing dialect out of this native pair/profile authority.
@@ -3706,7 +3708,7 @@ pub(super) fn configuration_v76_interface_mode(
     }) {
         return Ok(None);
     }
-    if fields.len() != 77 {
+    if fields.len() != revision.arity {
         return Err("invalid_v76_tuple_arity");
     }
     let digit = |field: &str| {
@@ -4272,11 +4274,9 @@ pub(super) fn configuration_compatibility_mode_xml_for(
     value: &str,
     source_version: InfobaseConfigSourceVersion,
 ) -> Option<String> {
-    let ceiling = if source_version == InfobaseConfigSourceVersion::V2_21 {
-        PACKED_PLATFORM_VERSION_8_5_1
-    } else {
-        MAX_EVIDENCED_PACKED_PLATFORM_VERSION
-    };
+    let ceiling = ibcmd_platform_spec::platform::for_xml_version(source_version)
+        .ok()?
+        .compatibility_packed();
     configuration_compatibility_mode_xml_under(value, ceiling)
 }
 

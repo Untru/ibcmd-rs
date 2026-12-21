@@ -1,11 +1,9 @@
-//! Shared metadata header, localized values, enum and reference decoders.
+//! Shared metadata header, localized value and enum decoders.
 
 use anyhow::{Result, anyhow, bail};
 
 use super::super::brace::Brace;
-use super::{
-    Build, NameIndex, atom, el, is_nil, item, leaf, list, number, short, string, xml_text,
-};
+use super::{Build, atom, el, item, leaf, list, number, short, string, xml_text};
 use crate::metadata_model::xml::Element;
 
 pub(crate) use crate::metadata_model::attribute::export::attribute_header;
@@ -124,18 +122,4 @@ pub(crate) fn code_text(node: &Brace, table: &[(&'static str, i64)]) -> Result<&
         .iter()
         .find_map(|(name, value)| (*value == code).then_some(*name))
         .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
-}
-
-/// The full name of a referenced object; empty for the nil uuid.
-pub(crate) fn reference_name(uuid: &str, names: &NameIndex) -> Result<String> {
-    if is_nil(uuid) {
-        return Ok(String::new());
-    }
-    if let Some(name) = names.name(uuid) {
-        return Ok(name.to_string());
-    }
-    if names.raw_unresolved_refs() {
-        return Ok(uuid.to_string());
-    }
-    Err(anyhow!("no name for uuid {uuid}"))
 }

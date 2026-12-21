@@ -28,7 +28,9 @@ use ibcmd_schema::configuration_mobile::FUNCTIONALITIES;
 
 use super::brace::{Brace, serialize_row};
 use super::xml::{Element, MetadataXml};
-use super::{DescriptorContext, ObjectXml, localized, md_base, not_yet, parse_bool};
+use super::{ContextResolver, DescriptorContext, ObjectXml, localized, not_yet, parse_bool};
+use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, configuration as cfg};
+use ibcmd_ir::ir::IrValue;
 use ibcmd_restructure::brace_list;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
@@ -60,6 +62,17 @@ impl ConfigurationShape {
         } else {
             Self::V68
         }
+    }
+
+    /// Stored revision and XML dialect can differ. For example an 8.5
+    /// reader may be projecting a 68 root from an 8.3-compatible base.
+    fn schema(self, v79: bool) -> &'static ResolvedSchema {
+        let profile = match self {
+            Self::V67 | Self::V68 => ProfileId::V8_3_27,
+            Self::V76 if v79 => ProfileId::V8_5_4,
+            Self::V76 => ProfileId::V8_5_1,
+        };
+        ResolvedSchema::resolve_cached(ObjectKind::Configuration, profile)
     }
 
     fn tag(self) -> i64 {
@@ -286,8 +299,6 @@ pub fn section_class_ids() -> [&'static str; 7] {
 pub const MODULE_GROUP_CLASS_ID: &str =
     ibcmd_format_schema::configuration_root::MODULE_GROUP_CLASS_ID;
 
-const DESIGN_TIME_REFERENCE_CLASS_ID: &str = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
-const USE_PURPOSE_CLASS_ID: &str = ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
 const PERMISSION_CLASS_ID: &str = ibcmd_format_schema::configuration_root::PERMISSION_CLASS_ID;
 const SHARE_REQUEST_TYPE_CLASS_ID: &str =
     ibcmd_format_schema::configuration_root::SHARE_REQUEST_TYPE_CLASS_ID;
@@ -547,23 +558,6 @@ fn require_default(properties: &Element, name: &str, expected: &[&str]) -> Resul
     )
 }
 
-/// A metadata reference (`Role.X`, `CommonForm.Y`) -> its uuid; the nil uuid
-/// when empty.
-fn reference(
-    properties: &Element,
-    name: &str,
-    kind: &str,
-    context: &DescriptorContext,
-) -> Result<Brace> {
-    let text = text_of(properties, name);
-    if text.is_empty() {
-        return Ok(Brace::nil_uuid());
-    }
-    resolve(text, kind, context)
-        .with_context(|| format!("Configuration <{name}>"))
-        .map(|uuid| Brace::uuid(&uuid))
-}
-
 fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String> {
     if !text.starts_with(&format!("{kind}.")) {
         bail!("{text} is not a {kind}");
@@ -575,35 +569,6 @@ fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String
         .ok_or_else(|| anyhow!("{text} is not in the tree"))
 }
 
-fn flag_of(properties: &Element, name: &str) -> Result<Brace> {
-    let text = text_of(properties, name);
-    let value = if text.is_empty() {
-        false
-    } else {
-        parse_bool(text).with_context(|| format!("Configuration <{name}>"))?
-    };
-    Ok(Brace::flag(value))
-}
-
-fn enum_of(
-    properties: &Element,
-    name: &str,
-    values: &[(&str, i64)],
-    default: &str,
-) -> Result<Brace> {
-    let text = match text_of(properties, name) {
-        "" => default,
-        text => text,
-    };
-    values
-        .iter()
-        .find(|(candidate, _)| *candidate == text)
-        .map(|(_, code)| Brace::num(*code))
-        .ok_or_else(|| anyhow!("Configuration <{name}> {text:?} has no known stored code"))
-}
-
-/// Selects the same declared native layout for lexical admission and encoding.
-/// The XML edition alone does not select a 76 tuple.
 pub(super) fn configuration_shape(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -621,6 +586,31 @@ pub(super) fn configuration_shape(
     } else {
         ConfigurationShape::for_compatibility(compatibility)
     })
+}
+
+/// Both ordinary export and compilation require the base vocabulary.
+/// Extension export has its own controlled-property projection.
+fn validate_stored_controls(model: &ibcmd_ir::IrObject, extension: bool) -> Result<()> {
+    if !extension
+        && let Some(mode) = model.get(cfg::F_DEFAULT_RUN_MODE).and_then(IrValue::as_str)
+        && cfg::MAIN_RUN_MODES.from_xml(Some(mode)).is_none()
+    {
+        bail!(
+            "Configuration.{} {mode} requires an extension root",
+            cfg::F_DEFAULT_RUN_MODE.0
+        );
+    }
+    if let Some(IrValue::EnumList(values)) = model.get(cfg::F_USE_PURPOSES)
+        && let Some(value) = values
+            .iter()
+            .find(|name| cfg::ROOT_STORED_PURPOSES.from_xml(Some(name)).is_none())
+    {
+        bail!(
+            "Configuration.{} {value:?} has no known stored code",
+            cfg::F_USE_PURPOSES.0
+        );
+    }
+    Ok(())
 }
 
 fn properties_tuple(
@@ -707,8 +697,6 @@ fn properties_tuple(
         }
     }
 
-    let roles = default_roles(p, context)?;
-    let content_refs = content_items(p, context)?;
     let functionalities = mobile_functionalities(p)?;
     let permissions = permissions_of(&functionalities);
     let messages = mobile_permission_messages(p)?;
@@ -723,195 +711,137 @@ fn properties_tuple(
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let extension_compatibility = if compatibility == VERSION_8_1_PACKED {
+    validate_interface_edition(p, &context.version)?;
+    validate_interface_layout(p, shape, context.platform().xml_format())?;
+
+    let v79 = context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22;
+    let schema = shape.schema(v79);
+    // The stored header identifies the module group, not the root row.
+    // Project only the property subtree. ChildObjects is the section
+    // registry of out-of-line rows validated by configuration().
+    use ibcmd_ir::xml_codec::XmlNode;
+    let mut props = super::xml_node_from_element(p);
+    props.children.retain(|node| {
+        let Some(spec) = schema.field_by_xml(&node.local) else {
+            return false;
+        };
+        // Empty scalar properties on a minimal tree take their declared
+        // defaults. The root writer computes both compatibility values.
+        !(matches!(
+            spec.id,
+            cfg::F_COMPATIBILITY_MODE | cfg::F_CONFIG_EXT_COMPAT_MODE
+        ) || (spec.xml.default_xml.is_some()
+            && node.text.trim().is_empty()
+            && node.children.is_empty()))
+    });
+    let doc = XmlNode {
+        local: "MetaDataObject".into(),
+        children: vec![XmlNode {
+            local: "Configuration".into(),
+            attrs: vec![("uuid".into(), module_group.into())],
+            children: vec![props],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let resolver = ContextResolver(context);
+    let mut ir = ibcmd_ir::xml_codec::decode_metadata_xml_node(
+        &doc,
+        schema.kind,
+        schema.profile,
+        true,
+        &resolver,
+    )?;
+    let extension = ir.is_adopted() || ir.get(cfg::F_EXTENSION_PURPOSE).is_some();
+    validate_stored_controls(&ir, extension)?;
+    let extension_compatibility = if extension {
+        pack_version(text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0))
+            .context("extension compatibility must be VersionX_Y_Z")?
+    } else if compatibility == VERSION_8_1_PACKED {
         context.platform().compatibility_packed()
     } else {
         compatibility
     };
-    let compatibility = Brace::num(compatibility as i64);
-    validate_interface_edition(p, &context.version)?;
-    let (interface_8_3, interface_8_5_1) =
-        interface_compatibility(p, shape, context.platform().xml_format())?;
-    let nil = Brace::nil_uuid;
-    let pair = || brace_list![Brace::num(0), Brace::num(0)];
-
-    let mut fields = vec![
-        // 0
-        Brace::num(shape.tag()),
-        // 1: the header, keyed by the module group.
-        brace_list![Brace::num(0), md_base(module_group, p)],
-        // 2
-        Brace::str(text_of(p, "NamePrefix")),
-        // 3: `ScriptVariant`, not `DefaultRunMode`. Over 21 corpora the
-        // field is `0` on the one English configuration (ERP WE English) and
-        // `1` on the 20 Russian ones, while the run mode is `Managed` on that
-        // English one and `Ordinary` on one Russian (acc) -- which field 21
-        // separates.
-        enum_of(
-            p,
-            "ScriptVariant",
-            &[("English", 0), ("Russian", 1)],
-            "Russian",
-        )?,
-        // 4, 5: detailed before brief (WMS5 tells the two apart).
-        localized(p.child("DetailedInformation")),
-        localized(p.child("BriefInformation")),
-        // 6, 7, 8
-        localized(p.child("Copyright")),
-        localized(p.child("VendorInformationAddress")),
-        localized(p.child("ConfigurationInformationAddress")),
-        // 9, 10
-        reference(p, "DefaultStyle", "Style", context)?,
-        reference(p, "DefaultLanguage", "Language", context)?,
-        // 11
-        nil(),
-        // 12: the main role of the 8.2 era, which the XML no longer prints;
-        // every corpus holds its first default role here.
-        roles.first().map_or_else(nil, |uuid| Brace::uuid(uuid)),
-        // 13
-        flag_of(p, "IncludeHelpInContents")?,
-        // 14, 15, 16
-        Brace::str(text_of(p, "Vendor")),
-        Brace::str(text_of(p, "Version")),
-        Brace::str(text_of(p, "UpdateCatalogAddress")),
-        // 17: `DataLockControlMode` (measured on native 8.3.27.2214 and 8.5.1.1529).
-        enum_of(
-            p,
-            "DataLockControlMode",
-            &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)],
-            "Managed",
-        )?,
-        // 18
-        pair(),
-        // 19: `ObjectAutonumerationMode` (measured on native 8.3.27.2214 and 8.5.1.1529).
-        enum_of(
-            p,
-            "ObjectAutonumerationMode",
-            &[("AutoFree", 0), ("NotAutoFree", 1)],
-            "NotAutoFree",
-        )?,
-        // 20
-        pair(),
-        // 21: `DefaultRunMode` (`0` on acc, the one `OrdinaryApplication`
-        // corpus, `1` on the other 20).
-        enum_of(
-            p,
-            "DefaultRunMode",
-            &[("OrdinaryApplication", 0), ("ManagedApplication", 1)],
-            "ManagedApplication",
-        )?,
-        // 22 .. 25
-        reference(p, "CommonSettingsStorage", "SettingsStorage", context)?,
-        reference(p, "ReportsUserSettingsStorage", "SettingsStorage", context)?,
-        reference(p, "ReportsVariantsStorage", "SettingsStorage", context)?,
-        reference(p, "FormDataSettingsStorage", "SettingsStorage", context)?,
-        // 26
-        compatibility,
-        // 27: `<Content>` (design-time metadata object references, measured on
-        // native 8.3.27.2214 and 8.5.1.1529).
-        design_time_references_list(&content_refs),
-        // 28, 29
-        flag_of(p, "UseManagedFormInOrdinaryApplication")?,
-        flag_of(p, "UseOrdinaryFormInManagedApplication")?,
-        // 30, 31, 32
-        reference(p, "DefaultReportForm", "CommonForm", context)?,
-        reference(p, "DefaultReportVariantForm", "CommonForm", context)?,
-        reference(p, "DefaultReportSettingsForm", "CommonForm", context)?,
-        // 33
-        use_purposes(p)?,
-        // 34, 35
-        nil(),
-        nil(),
-        // 36
-        enum_of(
-            p,
-            "ModalityUseMode",
-            &[("Use", 0), ("UseWithWarnings", 1), ("DontUse", 2)],
-            "DontUse",
-        )?,
-        // 37: `<DefaultSearchForm>`, read back by the exporter from this
-        // tuple field on the same terms as 30..32 (Управление задачами
-        // names `CommonForm.ФормаПоиска` there).
-        reference(p, "DefaultSearchForm", "CommonForm", context)?,
-        // 38
-        interface_8_3,
-        // 39
-        design_time_references_list(&roles),
-        // 40
-        permission_table(&permissions),
-        // 41
-        enum_of(
-            p,
-            "SynchronousPlatformExtensionAndAddInCallUseMode",
-            &[("Use", 0), ("UseWithWarnings", 1), ("DontUse", 2)],
-            "DontUse",
-        )?,
-        // 42
-        Brace::str(""),
-        // 43
-        Brace::num(extension_compatibility as i64),
-        // 44, 45
-        Brace::num(1),
-        Brace::num(0),
-        // 46, 47, 48
-        nil(),
-        nil(),
-        nil(),
-        // 49, 50
-        Brace::num(1),
-        nil(),
-        // 51
-        permission_flags(&permissions, &legacy_messages),
-        // 52
-        pair(),
-        // 53
-        functionality_table(&functionalities, shape, &messages),
-        // 54 .. 58
-        brace_list![Brace::num(0)],
-        nil(),
-        Brace::str(""),
-        Brace::num(0),
-        Brace::num(1),
-        // 59
-        share_request_types(p)?,
-    ];
-    match shape {
-        ConfigurationShape::V67 => {}
-        ConfigurationShape::V68 => fields.push(Brace::num(1)),
-        ConfigurationShape::V76 => {
-            fields.push(Brace::num(1));
-            // 61 .. 68: the 8.5 interface properties, at the only values the
-            // one 8.5 corpus shows (checked above); 62 is the 8.5 code of
-            // the interface compatibility mode.
-            fields.push(Brace::num(0));
-            fields.push(interface_8_5_1);
-            fields.push(Brace::num(0));
-            fields.push(localized(p.child("Caption")));
-            fields.push(localized(p.child("ShortCaption")));
-            fields.push(Brace::num(0));
-            let (dialogs, dont_use) = if context.platform().xml_format()
-                == ibcmd_platform::XmlFormat::V2_22
-                && p.child("ClientApplicationWindowsOpenVariant").is_none()
-                && p.child("Version85InterfaceMigrationMode").is_none()
-            {
-                (1, 1)
-            } else {
-                v76_window_and_migration(p)?
-            };
-            fields.push(Brace::num(dialogs));
-            fields.push(Brace::num(dont_use));
-            // 69 .. 76: the eight auxiliary forms (all empty, checked above).
-            for _ in 0..8 {
-                fields.push(nil());
+    ir.set(
+        cfg::F_COMPATIBILITY_MODE,
+        IrValue::Enum(Some(export::version_text(compatibility))),
+    );
+    ir.set(
+        cfg::F_CONFIG_EXT_COMPAT_MODE,
+        IrValue::Enum(Some(export::version_text(extension_compatibility))),
+    );
+    if ir.get(cfg::F_EXTENSION_PURPOSE).is_none() {
+        // Sparse EDT extensions may omit Patch. Native root rows instead
+        // reserve the Customization code, even without an extension.
+        let purpose = if extension { "Patch" } else { "Customization" };
+        ir.set(
+            cfg::F_EXTENSION_PURPOSE,
+            IrValue::Enum(Some(purpose.into())),
+        );
+    }
+    if ir.get(cfg::F_KEEP_MAPPING).is_none() {
+        ir.set(cfg::F_KEEP_MAPPING, IrValue::Bool(!extension));
+    }
+    let first_role = ir
+        .get(cfg::F_DEFAULT_ROLES)
+        .and_then(IrValue::as_ref_list)
+        .and_then(|roles| roles.first())
+        .map(|name| resolve(name, "Role", context))
+        .transpose()?;
+    if let Some(refs) = ir.get(cfg::F_CONTENT).and_then(IrValue::as_ref_list) {
+        for name in refs {
+            if context.index.uuid_of(name).is_none() {
+                bail!("Configuration Content: {name} is not in the tree");
             }
         }
     }
-    if context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22 {
-        fields[0] =
-            Brace::atom(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::V79_TAG);
-        fields.extend(v79_tail());
+
+    // Only non-property members are supplied here, in the schema's
+    // DeferredUnmodeled order. The common encoder verifies the count.
+    let mut extra = vec![
+        first_role
+            .as_deref()
+            .map_or_else(Brace::nil_uuid, Brace::uuid),
+        permission_table(&permissions),
+        Brace::str(if extension {
+            text_of(p, "NamePrefix")
+        } else {
+            ""
+        }),
+        permission_flags(&permissions, &legacy_messages),
+        functionality_table(&functionalities, shape, &messages),
+        share_request_types(p)?,
+    ];
+    if shape == ConfigurationShape::V76 {
+        let (dialogs, dont_use) = if v79
+            && p.child("ClientApplicationWindowsOpenVariant").is_none()
+            && p.child("Version85InterfaceMigrationMode").is_none()
+        {
+            (1, 1)
+        } else {
+            v76_window_and_migration(p)?
+        };
+        extra.extend([Brace::num(dialogs), Brace::num(dont_use)]);
+        if v79 {
+            extra.extend(v79_tail());
+        }
     }
-    Ok(Brace::List(fields))
+    if extension || compatibility != VERSION_8_1_PACKED {
+        ibcmd_ir::validate_profile_compatibility(&ir, schema.profile)?;
+    }
+    let mut tuple = ibcmd_ir::brace_codec::encode_configuration_storage(
+        &ir,
+        schema,
+        &resolver,
+        &mut extra.into_iter(),
+    )?;
+    if shape == ConfigurationShape::V67 {
+        // 8.3.27 with older compatibility omits just the V68 terminal flag.
+        let fields = tuple.as_list_mut().context("configuration properties")?;
+        fields.pop();
+        fields[0] = Brace::num(shape.tag());
+    }
+    Ok(tuple)
 }
 
 /// Fields 67 and 68 of the 8.5 tuple: `0,0` for `OpenDataInTabs` with the
@@ -952,17 +882,17 @@ pub(crate) fn validate_interface_edition(p: &Element, dialect: &str) -> Result<(
     Ok(())
 }
 
-/// `<InterfaceCompatibilityMode>`: the 8.3 code (field 38) and, for 8.5,
-/// the code of field 62.
-fn interface_compatibility(
+/// A V76 writer only accepts the measured interface pairs and their
+/// established compatibility contexts. The schema maps the actual codes.
+fn validate_interface_layout(
     p: &Element,
     shape: ConfigurationShape,
     format: ibcmd_platform::XmlFormat,
-) -> Result<(Brace, Brace)> {
-    let text = match text_of(p, "InterfaceCompatibilityMode") {
-        "" => "TaxiEnableVersion8_2",
-        text => text,
-    };
+) -> Result<()> {
+    let text = text_of(p, "InterfaceCompatibilityMode");
+    if text.is_empty() {
+        return Ok(());
+    }
     if shape == ConfigurationShape::V76 {
         use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
         if text == Layout::LEGACY_INTERFACE_MODE
@@ -970,99 +900,27 @@ fn interface_compatibility(
                 || (format == ibcmd_platform::XmlFormat::V2_22
                     && text_of(p, "CompatibilityMode") == Layout::ELEVATED_CONFIGURATION_MODE))
         {
-            return Ok((Brace::num(0), Brace::num(0)));
+            return Ok(());
         }
-        let mode = ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
-            .ok_or_else(|| {
-                anyhow!("Configuration <InterfaceCompatibilityMode> {text:?} has no known V76 pair")
-            })?;
-        let (first, second) = mode.stored_codes();
-        return Ok((Brace::num(first as i64), Brace::num(second as i64)));
-    }
-    let code = match text {
-        "Version8_2" => 0,
-        "TaxiEnableVersion8_2" => 2,
-        "Taxi" => 3,
-        other => {
-            bail!("Configuration <InterfaceCompatibilityMode> {other:?} has no known stored code")
+        if ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
+            .is_none()
+        {
+            bail!(
+                "Configuration.{} {text:?} has no known V76 pair",
+                cfg::F_INTERFACE_COMPAT_MODE.0
+            );
         }
-    };
-    Ok((Brace::num(code), Brace::num(code)))
-}
-
-fn default_roles(p: &Element, context: &DescriptorContext) -> Result<Vec<String>> {
-    let Some(roles) = p.child("DefaultRoles") else {
-        return Ok(Vec::new());
-    };
-    roles
-        .children_named("Item")
-        .map(|item| {
-            resolve(item.text.trim(), "Role", context).context("Configuration <DefaultRoles>")
-        })
-        .collect()
-}
-
-fn content_items(p: &Element, context: &DescriptorContext) -> Result<Vec<String>> {
-    let Some(content) = p.child("Content") else {
-        return Ok(Vec::new());
-    };
-    if !content.text.trim().is_empty() {
-        bail!("Configuration Content holds unexpected direct text");
+    } else if text
+        != ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::LEGACY_INTERFACE_MODE
+        && !ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
+            .is_some_and(|mode| mode.supports_xml_dialect(ProfileId::V8_3_27.xml_version()))
+    {
+        bail!(
+            "Configuration.{} {text:?} has no known stored code",
+            cfg::F_INTERFACE_COMPAT_MODE.0
+        );
     }
-    let items: Vec<_> = content.children_named("Item").collect();
-    if items.len() != content.children.len() {
-        bail!("Configuration Content holds an unexpected child element");
-    }
-    items
-        .into_iter()
-        .map(|item| {
-            let text = item.text.trim();
-            context
-                .index
-                .uuid_of(text)
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow!("Configuration Content: {text} is not in the tree"))
-        })
-        .collect()
-}
-
-/// `{0,<n>,{"#",<design-time reference>,{1,<uuid>}}...}`
-fn design_time_references_list(uuids: &[String]) -> Brace {
-    let mut items = vec![Brace::num(0), Brace::num(uuids.len() as i64)];
-    for uuid in uuids {
-        items.push(brace_list![
-            Brace::str("#"),
-            Brace::atom(DESIGN_TIME_REFERENCE_CLASS_ID),
-            brace_list![Brace::num(1), Brace::uuid(uuid)],
-        ]);
-    }
-    Brace::List(items)
-}
-
-/// `{<n>,{"#",<use purpose>,<code>}...}`: `PlatformApplication` = 1.
-fn use_purposes(p: &Element) -> Result<Brace> {
-    let values = p
-        .child("UsePurposes")
-        .map(|purposes| {
-            purposes
-                .children_named("Value")
-                .map(|value| value.text.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut items = vec![Brace::num(values.len() as i64)];
-    for value in values {
-        let code = match value.as_str() {
-            "PlatformApplication" => 1,
-            other => bail!("Configuration <UsePurposes> {other:?} has no known stored code"),
-        };
-        items.push(brace_list![
-            Brace::str("#"),
-            Brace::atom(USE_PURPOSE_CLASS_ID),
-            Brace::num(code),
-        ]);
-    }
-    Ok(Brace::List(items))
+    Ok(())
 }
 
 /// `<UsedMobileApplicationFunctionalities>`: the ids in use. A name the XML
@@ -1436,6 +1294,92 @@ mod tests {
         assert_eq!(resolve("Style.Main", "Style", &context).unwrap(), style_id);
         assert!(resolve("Style.Unknown", "Style", &context).is_err());
         assert!(resolve("CommonForm.Search", "Style", &context).is_err());
+    }
+
+    #[test]
+    fn extension_properties_use_the_shared_configuration_tuple() -> Result<()> {
+        use ibcmd_ir::brace_codec::{decode_tuple, patch_tuple_fields};
+        use ibcmd_ir::ir::{IrObject, MapResolver};
+
+        let id = "10000000-0000-4000-8000-000000000001";
+        let module = "20000000-0000-4000-8000-000000000001";
+        let role = "30000000-0000-4000-8000-000000000001";
+        let mut names = MapResolver::default();
+        names.insert("Role.Reader", role);
+        for (dialect, shape, tag, arity) in [
+            ("2.20", ConfigurationShape::V68, "68", 61),
+            ("2.21", ConfigurationShape::V76, "76", 77),
+            ("2.22", ConfigurationShape::V76, "79", 81),
+        ] {
+            let root = std::path::PathBuf::from("unused-extension-context");
+            let mut context = DescriptorContext {
+                root: root.clone(),
+                index: super::super::index::ConfigIndex::default(),
+                source: ibcmd_metadata_blob::MetadataSourceContext::new(root),
+                version: dialect.to_owned(),
+            };
+            context
+                .index
+                .external_objects
+                .insert("Role.Reader".into(), role.into());
+            let xml = format!(
+                r#"<MetaDataObject><Configuration uuid="{id}"><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Own</Name>
+                <ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>
+                <ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>
+                <KeepMappingToExtendedConfigurationObjectsByIDs>true</KeepMappingToExtendedConfigurationObjectsByIDs>
+                <NamePrefix>Own_</NamePrefix><DefaultRunMode>Auto</DefaultRunMode>
+                <UsePurposes><Value>PlatformApplication</Value></UsePurposes>
+                <ScriptVariant>English</ScriptVariant><Version>1.0</Version>
+                <DefaultRoles><Item>Role.Reader</Item></DefaultRoles>
+            </Properties></Configuration></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let object = ObjectXml {
+                element: doc.object()?,
+                kind: "Configuration",
+                uuid: id.into(),
+                name: "Own".into(),
+                path: std::path::Path::new("unused.xml"),
+            };
+            let row = properties_tuple(&object, &context, shape, 80327, module)?;
+            let fields = row.as_list().unwrap();
+            assert_eq!(fields.len(), arity);
+            assert_eq!(fields[0].as_atom(), Some(tag));
+            assert_eq!(fields[12].as_atom(), Some(role));
+            assert_eq!(fields[21].as_atom(), Some("2"));
+            assert_eq!(fields[42].as_str(), Some("Own_"));
+            assert_eq!(fields[43].as_atom(), Some("80327"));
+            assert_eq!(fields[44].as_atom(), Some("2"));
+            assert_eq!(fields[49].as_atom(), Some("1"));
+            let schema = shape.schema(tag == "79");
+            let model = decode_tuple(&row, schema, &names)?;
+            assert_eq!(model.uuid, module);
+            assert!(model.is_adopted());
+            assert_eq!(
+                model.get(cfg::F_USE_PURPOSES),
+                Some(&IrValue::EnumList(vec!["PlatformApplication".into()]))
+            );
+            for (field, value) in [
+                (cfg::F_NAME, "Own"),
+                (cfg::F_EXTENSION_PURPOSE, "AddOn"),
+                (cfg::F_DEFAULT_RUN_MODE, "Auto"),
+                (cfg::F_SCRIPT_VARIANT, "English"),
+                (cfg::F_VERSION, "1.0"),
+            ] {
+                assert_eq!(model.get(field).and_then(IrValue::as_str), Some(value));
+            }
+            if tag == "76" {
+                assert_eq!(decode_tuple(&row, shape.schema(true), &names)?, model);
+                let mut patch = IrObject::new(ObjectKind::Configuration, module);
+                patch.set(cfg::F_VERSION, IrValue::Str("1.1".into()));
+                let updated = patch_tuple_fields(&row, &patch, ProfileId::V8_5_4, &names)?;
+                let mut expected = row;
+                expected.as_list_mut().unwrap()[15] = Brace::str("1.1");
+                assert_eq!(updated, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]
