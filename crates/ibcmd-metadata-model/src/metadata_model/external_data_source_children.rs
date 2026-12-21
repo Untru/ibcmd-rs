@@ -294,8 +294,15 @@ pub fn compile_retained_table_field(
 /// Separately stored forms and templates have their own name index entries.
 #[doc(hidden)]
 pub fn owned_source_members(kind: &str, text: &str) -> Result<Vec<(&'static str, String)>> {
-    let row = parse_row(text.as_bytes())?;
-    let parsed = Row::parse(&row, kind)?;
+    owned_source_members_from_row(kind, &parse_row(text.as_bytes())?)
+}
+
+#[doc(hidden)]
+pub fn owned_source_members_from_row(
+    kind: &str,
+    row: &Brace,
+) -> Result<Vec<(&'static str, String)>> {
+    let parsed = Row::parse(row, kind)?;
     let stored = parsed.collections()?;
     let mut members = Vec::new();
     for collection in parsed.spec.collections {
@@ -603,8 +610,12 @@ pub fn root_children_from_row(row: &Brace) -> Result<(Vec<String>, Vec<String>)>
 /// The dimension-table UUIDs a Cube row lists.
 #[doc(hidden)]
 pub fn dimension_table_refs(text: &str) -> Result<Vec<String>> {
-    let row = parse_row(text.as_bytes())?;
-    let parsed = Row::parse(&row, schema::CUBE_KIND)?;
+    dimension_table_refs_from_row(&parse_row(text.as_bytes())?)
+}
+
+#[doc(hidden)]
+pub fn dimension_table_refs_from_row(row: &Brace) -> Result<Vec<String>> {
+    let parsed = Row::parse(row, schema::CUBE_KIND)?;
     parsed
         .items(schema::CUBE_DIMENSION_TABLES_COLLECTION)?
         .iter()

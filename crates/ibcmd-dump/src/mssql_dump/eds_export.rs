@@ -69,13 +69,20 @@ pub(super) fn build(
     if roots.is_empty() {
         return None;
     }
+    let mut source_members = Vec::new();
     let mut add_child = |uuid: &str, owner: &str| {
         let row = by_name.get(uuid)?;
         let tree = metadata::descriptor_tree(&row.text, inputs.get(uuid)).ok()?;
         let (kind, object) = child_names(&tree, uuid, owner)?;
         names.add(&object);
         kinds.insert(uuid.to_string(), kind);
-        Some(object.full_name)
+        if let Ok(members) =
+            external_data_source_children::owned_source_members_from_row(kind, &tree)
+            && !members.is_empty()
+        {
+            source_members.push((object.uuid, members));
+        }
+        Some((object.full_name, tree))
     };
     for (file_name, root_full) in &roots {
         let row = by_name.get(file_name.as_str())?;
@@ -85,29 +92,18 @@ pub(super) fn build(
             add_child(&uuid, root_full)?;
         }
         for uuid in cubes {
-            let cube_full = add_child(&uuid, root_full)?;
-            let cube_text = &by_name.get(uuid.as_str())?.text;
-            let dimensions = external_data_source_children::dimension_table_refs(cube_text).ok()?;
+            let (cube_full, cube) = add_child(&uuid, root_full)?;
+            let dimensions =
+                external_data_source_children::dimension_table_refs_from_row(&cube).ok()?;
             for dimension in dimensions {
                 add_child(&dimension, &cube_full)?;
             }
         }
     }
-    // Forms, templates and commands of an EDS child are descriptor rows of
-    // their own; the child's XML references them by full name, so it needs
-    // their names even though it does not render them inline.
-    for (uuid, kind) in &kinds {
-        if *kind == ibcmd_schema::external_data_source::KIND {
-            continue;
-        }
-        let Some(row) = by_name.get(uuid.as_str()) else {
-            continue;
-        };
-        let Some(owner_full) = names.name(uuid).map(str::to_string) else {
-            continue;
-        };
-        let Ok(members) = external_data_source_children::owned_source_members(kind, &row.text)
-        else {
+    // Index separately stored forms and templates after their owners so
+    // owner-qualified EDS names retain precedence.
+    for (uuid, members) in source_members {
+        let Some(owner_full) = names.name(&uuid).map(str::to_string) else {
             continue;
         };
         for (tag, member) in members {
@@ -305,16 +301,19 @@ mod tests {
             .unwrap_or_else(|| panic!("row {file_name} was not classified"))
     }
 
-    fn assert_case(directory: &str, rows: Vec<MetadataTextRow>, fixtures: &[(&str, &str, &str)]) {
-        let inputs = rows
-            .iter()
+    fn audited_inputs(rows: &[MetadataTextRow]) -> DescriptorInputs {
+        rows.iter()
             .map(|row| {
                 let binary = ibcmd_module_blob::deflate_raw(row.text.as_bytes()).unwrap();
                 let (_, input) =
                     metadata::audit_with_original(&row.file_name, binary.into(), true, true);
                 (row.file_name.clone(), *input.unwrap())
             })
-            .collect();
+            .collect()
+    }
+
+    fn assert_case(directory: &str, rows: Vec<MetadataTextRow>, fixtures: &[(&str, &str, &str)]) {
+        let inputs = audited_inputs(&rows);
         let export = build(&rows, "2.20", &inputs).expect("EDS index");
         for (uuid, fixture, expected_path) in fixtures {
             let row = rows.iter().find(|row| row.file_name == *uuid).unwrap();
@@ -391,6 +390,36 @@ mod tests {
             Some("ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1")
         );
         assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_some());
+    }
+
+    #[test]
+    fn cube_members_follow_the_current_descriptor_when_audited_text_changes() {
+        use ibcmd_schema::external_data_source_children::CUBE_FORMS_COLLECTION;
+
+        const FORM: &str = "11111111-1111-4111-8111-111111111111";
+        let header = format!(r#"{{1,{{0,0,{FORM}}},"Edit",{{0}},"",0,0}}"#);
+        let form = format!("{{1,{{14,{header},0,1,{{0}},0}},0}}");
+        let cube = CUBE.trim_start_matches('\u{feff}');
+        let with_form = cube.replace(
+            &format!("{{{CUBE_FORMS_COLLECTION},0}}"),
+            &format!("{{{CUBE_FORMS_COLLECTION},1,{FORM}}}"),
+        );
+        let mut rows = vec![
+            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", &with_form),
+            row("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
+            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+            row(FORM, &form),
+        ];
+        let inputs = audited_inputs(&rows);
+        let export = build(&rows, "2.20", &inputs).unwrap();
+        assert_eq!(
+            export.reference_name(FORM),
+            Some("ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.Form.Edit")
+        );
+        rows[1].text = cube.to_string();
+        let changed = build(&rows, "2.20", &inputs).unwrap();
+        assert_eq!(changed.reference_name(FORM), None);
     }
 
     #[test]
