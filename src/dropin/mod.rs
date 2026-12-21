@@ -736,6 +736,46 @@ enum OutputReport {
 }
 
 impl OutputReport {
+    fn for_input(source: &Path, report: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(path) = report else {
+            return Ok(Self::None);
+        };
+        // Only the read-only input may follow links. Keep the original path
+        // for overlap checks when the input is missing.
+        let source = match source.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => source.to_owned(),
+            Err(error) => return Err(error.into()),
+        };
+        if path.is_file() {
+            return protected_report::ProtectedReport::replace_input_report(&source, path)
+                .map(Self::Protected);
+        }
+        Self::prepare(&source, report, true)
+    }
+
+    fn for_import_files(request: &ImportFilesRequest) -> anyhow::Result<Self> {
+        let path = request.common.report.as_deref();
+        if let Some(archive) = request.archive.as_deref() {
+            return Self::for_input(archive, path);
+        }
+        let root = &request.base_dir;
+        let report = Self::for_input(root, path)?;
+        if let Self::Protected(pending) = &report
+            && root.is_dir()
+        {
+            let canonical = root.canonicalize()?;
+            for given in &request.files {
+                if let Some(relative) =
+                    crate::mssql::files_stage::relative_inside(root, &canonical, given)
+                {
+                    pending.check_selected_input(&root.join(relative))?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
     fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
         Self::for_paths([output], path, protected)
     }
@@ -973,11 +1013,14 @@ fn run_import(mut request: ImportRequest) -> i32 {
     };
     // Protect the original input before any failure can write a report or
     // ZIP extraction replaces request.path with a private directory.
-    let report = match OutputReport::prepare(
-        Path::new(&request.path),
-        request.common.report.as_deref(),
-        request.common.extension.is_some(),
-    ) {
+    let source = Path::new(&request.path);
+    let path = request.common.report.as_deref();
+    let prepared = if request.common.extension.is_some() {
+        OutputReport::prepare(source, path, true)
+    } else {
+        OutputReport::for_input(source, path)
+    };
+    let report = match prepared {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
@@ -1023,10 +1066,14 @@ fn run_import(mut request: ImportRequest) -> i32 {
 
 fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     use crate::mssql::files_stage::{FilesRefused, select_native, select_native_file};
-    let report = request.common.report.clone();
+    // Bind the report to the original input before extraction replaces base_dir.
+    let report = match OutputReport::for_import_files(&request) {
+        Ok(report) => report,
+        Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         IMPORT_FILES.start();
-        return IMPORT_FILES.fail_with(&message, report.as_deref());
+        return report.fail(IMPORT_FILES, &message);
     }
     if let Some(threads) = request.threads {
         crate::parallel::request_workers(threads);
@@ -1038,10 +1085,10 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     let _extracted_archive = if let Some(archive) = request.archive.as_deref() {
         let dir = match xml_archive::PrivateTempDir::new("import-files-archive") {
             Ok(dir) => dir,
-            Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref()),
+            Err(error) => return report.fail(IMPORT_FILES, &format!("{error:#}")),
         };
         if let Err(error) = xml_archive::extract_zip_to_directory(archive, dir.path()) {
-            return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref());
+            return report.fail(IMPORT_FILES, &format!("{error:#}"));
         }
         request.base_dir = dir.path().to_path_buf();
         Some(dir)
@@ -1050,9 +1097,9 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     };
     let refused = |refused: &FilesRefused| {
         if refused.unsupported {
-            IMPORT_FILES.refuse_with(&refused.message, report.as_deref())
+            report.refuse(IMPORT_FILES, &refused.message)
         } else {
-            IMPORT_FILES.fail_with(&refused.message, report.as_deref())
+            report.fail(IMPORT_FILES, &refused.message)
         }
     };
     // The files are checked against the directory before any connection.
@@ -1070,8 +1117,8 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     // Every listed file missing under `--partial`: the platform stages
     // nothing and succeeds, and so does this, writing nothing.
     if selection.files().is_empty() {
-        return IMPORT_FILES.succeed(
-            report.as_deref(),
+        return report.succeed(
+            IMPORT_FILES,
             &serde_json::json!({
                 "operation": IMPORT_FILES.command,
                 "ok": true,
@@ -1084,14 +1131,14 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         && let Err(error) =
             crate::mssql::check_sql_selection_dialects(&request.base_dir, &selection)
     {
-        return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref());
+        return report.fail(IMPORT_FILES, &format!("{error:#}"));
     }
     let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
-        Ok(value) => IMPORT_FILES.succeed(report.as_deref(), &value),
+        Ok(value) => report.succeed(IMPORT_FILES, &value),
         Err(error) => match error.downcast_ref::<FilesRefused>() {
             Some(refusal) => refused(refusal),
-            None => IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref()),
+            None => report.fail(IMPORT_FILES, &format!("{error:#}")),
         },
     }
 }
@@ -1130,22 +1177,26 @@ pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
 }
 
 fn run_load(mut request: LoadRequest) -> i32 {
-    let report = request.common.report.clone();
+    let report =
+        match OutputReport::for_input(Path::new(&request.path), request.common.report.as_deref()) {
+            Ok(report) => report,
+            Err(error) => return LOAD.fail_with(&format!("{error:#}"), None),
+        };
     if let Err(message) = read_requested_password(&mut request.common) {
         LOAD.start();
-        return LOAD.fail_with(&message, report.as_deref());
+        return report.fail(LOAD, &message);
     }
     let args = load_args(&request);
     LOAD.start();
     if request.common.extension.is_some() {
         return match extension_bundle_import::load(&request) {
-            Ok(value) => LOAD.succeed(report.as_deref(), &value),
-            Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
+            Ok(value) => report.succeed(LOAD, &value),
+            Err(error) => report.fail(LOAD, &format!("{error:#}")),
         };
     }
     match crate::infobase::load_config(&args) {
-        Ok(value) => LOAD.succeed(report.as_deref(), &value),
-        Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
+        Ok(value) => report.succeed(LOAD, &value),
+        Err(error) => report.fail(LOAD, &format!("{error:#}")),
     }
 }
 

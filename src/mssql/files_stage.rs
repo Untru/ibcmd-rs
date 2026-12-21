@@ -466,7 +466,7 @@ fn owner_of(root: &Path, relative: &str) -> Result<String, FilesRefused> {
 /// A listed path made relative to the directory: a relative one is taken
 /// from the directory, an absolute one must lie inside it; `..` may not
 /// leave it. `None` for a path outside.
-fn relative_inside(root: &Path, canonical_root: &Path, given: &str) -> Option<String> {
+pub(crate) fn relative_inside(root: &Path, canonical_root: &Path, given: &str) -> Option<String> {
     let given = PathBuf::from(given.replace('\\', "/"));
     let relative = if given.is_absolute() {
         match given

@@ -1981,7 +1981,6 @@ mod tests {
                     let name = standalone_child_reference(
                         owner.kind,
                         "Sample",
-                        owner_id,
                         &audited.text,
                         offset,
                         &child,

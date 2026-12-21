@@ -261,3 +261,43 @@ old constructors. No new allowances are required.
 |---|---|---:|---:|
 | `common.rs` | `f198fd0928b0d1fef52333770bb83cb499e1669459387b557cdd88279029e180` | 1 | 0 |
 | `types.rs` | `2fffacf21f423a8efba2ebee53523ed2478a973dac3308eb72890b22457925f3` | 1 | 0 |
+
+## Information register dimension links
+
+The index checks `ChoiceParameterLinks` and `LinkByType` before reading a
+dimension's `Master` flag. Both calls supply an information register as the
+owner. The IR resolver looks up its four standard attributes in the schema.
+The index still rejects unknown and noncanonical markers and keeps foreign
+UUID paths in their raw form.
+
+This removes 18 name checks and two UUID literals in `mssql_dump/mod.rs`,
+including branches for owner families that cannot reach this index.
+In `mssql_dump/refs.rs`, #1425 removed two repeated name checks while
+indexing standalone child references. These 22 reductions take the
+inventory from 7,127 to 7,105. The scanner and all other allowances are
+unchanged.
+
+| File | SHA-256 fingerprint | Before | After |
+|---|---|---:|---:|
+| `mod.rs` | `0153e4af209697c099b88bd6e77601868cbaa7eeebc060f9e1dd7aea9d6b0699` | 1 | 0 |
+| `mod.rs` | `1960a2bfdd56da9de210dbc065d7f29c8c871dda763abb3b079e6a4b8f96d9fb` | 1 | 0 |
+| `mod.rs` | `20a271adbf348a87199cc6741eb9aa05111cea39841b1b947b674bce8c1c8e86` | 1 | 0 |
+| `mod.rs` | `297b9dd0ea95b6f1bc7850f1840591b8a633780a094dc3893de50fe1509ddb11` | 1 | 0 |
+| `mod.rs` | `47a94f59570b96406fd9a293e6b68db658c2ad6e5141730c779c03d83cf1c2e7` | 1 | 0 |
+| `mod.rs` | `5b18c2de4339b13a2a06a077d792101d4b47b972566a3f96c17a66b47f7db04b` | 1 | 0 |
+| `mod.rs` | `5de1d6ed50b966afe79e50b21c1e7962152410a18607d3be1fceea8d47dd922a` | 1 | 0 |
+| `mod.rs` | `62966e14d5283cc9f584821036d41472b83bf91df86b33550c2956e4a474ed84` | 1 | 0 |
+| `mod.rs` | `72583ed72d30d1b63aba29bfa669fde5b7134f44460dbeceeceb767dc892695e` | 1 | 0 |
+| `mod.rs` | `76679165e89e338187eebe14cca19592a0d2a7a7dc4ef1418b2a6f52bb0dd0b6` | 1 | 0 |
+| `mod.rs` | `a340a7ac5e85386dbdd3a03ddadf61b2a4c42b7c8807da821954876157142d2a` | 1 | 0 |
+| `mod.rs` | `a62bfd21f3f0dd022b8253eed421311767f960666342d4bc0f850f9b97313ce8` | 1 | 0 |
+| `mod.rs` | `a7e158c815ae810e229eef69e94573b241804b58354251f61ab5aac9272b0cd4` | 1 | 0 |
+| `mod.rs` | `a8e6ace9ffef4a39667ff1189ae3121c975de92d58d4390e688e4251294d2af6` | 1 | 0 |
+| `mod.rs` | `a905f7c8d33b6a095bd5ccec29d749472c82acd758c31f987e2d84bb343c48c9` | 1 | 0 |
+| `mod.rs` | `c5f81d91106a9082bc94075c37e27bb5f81048cfe779045b2934cf06c3e7dc0e` | 1 | 0 |
+| `mod.rs` | `dfccd0c964182ca81373ec728ed91d2a1d0bbb4422304385c3070a2782d98e1d` | 1 | 0 |
+| `mod.rs` | `fc74539b85a68a4bc5d5586052e7da0c3b0f4cd64824aff8796e3a46b33c1d90` | 1 | 0 |
+| `mod.rs` | `117a1de4060a60a88f67f62a5af7faa8e96cbb1004ca4e0c11f7f9bdb635656f` | 1 | 0 |
+| `mod.rs` | `5ef6202fd0a82fa8437b6f89769c4c1d6da2966ea5f3ffcf7692741c484eae6d` | 1 | 0 |
+| `refs.rs` | `2e6bf9a5b3255c8b5faaace81051de0b52d5bae4b2b2c8ee66e50d73aba04514` | 1 | 0 |
+| `refs.rs` | `3b72dcfe1ed71b47591f46b5f5f04fe676114c9de825fb59276926414150ed22` | 1 | 0 |
