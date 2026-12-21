@@ -260,7 +260,7 @@ pub(super) fn canonical_reference_names(
     }
     for row in inventory.metadata_texts {
         if row.object_code == Some(0)
-            && is_defined_type_metadata_text(&row.text, &row.file_name)
+            && DefinedTypeIndexFields::from_row(row).is_some()
             && let Some(header) = row.header.as_ref()
         {
             canonical_refs.insert(

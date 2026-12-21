@@ -4,10 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use uuid::Uuid;
 
 use super::super::{
-    ConstantValueType, build_metadata_type_indexes_from_texts, fetch::fetch_metadata_rows,
-    is_defined_type_metadata_text, metadata::metadata_text_row_from_text,
-    nested_headers_with_offsets_from_text, parse_defined_type_properties_from_text,
-    parse_information_register_child_value_types, register_child_object_tag,
+    ConstantValueType, DefinedTypeIndexFields, build_metadata_type_indexes_from_texts,
+    fetch::fetch_metadata_rows, metadata::metadata_text_row_from_text,
+    nested_headers_with_offsets_from_text, parse_information_register_child_value_types,
+    register_child_object_tag,
 };
 use super::{SqlExec, inflate_raw_deflate};
 
@@ -47,23 +47,21 @@ pub fn read_base_defined_type(
     else {
         bail!("expected one main configuration descriptor for defined type {descriptor}");
     };
-    ensure!(
-        is_defined_type_metadata_text(&owner.text, &owner.file_name),
-        "base descriptor {descriptor} is not a defined type"
-    );
+    let fields = DefinedTypeIndexFields::from_row(owner)
+        .with_context(|| format!("base descriptor {descriptor} is not a defined type"))?;
     let types = build_metadata_type_indexes_from_texts(&rows).references;
-    let properties = parse_defined_type_properties_from_text(&owner.text, &target, &types)
+    let value_types = fields
+        .value_types(&target, &types)
         .context("cannot read base defined-type properties")?;
-    let [generated] = properties.generated_types.as_slice() else {
-        bail!("expected one generated type for base descriptor {descriptor}");
-    };
-    let generated_type = Uuid::parse_str(&generated.type_id)?;
+    let generated = fields
+        .generated_type_id()
+        .with_context(|| format!("expected one generated type for base descriptor {descriptor}"))?;
+    let generated_type = Uuid::parse_str(generated)?;
     let generated_id = generated_type.to_string();
     let reference = types
         .get(&generated_id)
         .context("generated defined type is unindexed")?;
-    let members = properties
-        .value_types
+    let members = value_types
         .into_iter()
         .map(|member| match member {
             ConstantValueType::Reference { reference }

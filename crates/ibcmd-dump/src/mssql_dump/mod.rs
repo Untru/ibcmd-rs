@@ -10407,11 +10407,6 @@ impl From<owner_graph::DecodedGeneratedType> for GeneratedTypeEntry {
     }
 }
 
-struct DefinedTypeProperties {
-    generated_types: Vec<GeneratedTypeEntry>,
-    value_types: Vec<ConstantValueType>,
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct HttpServiceUrlTemplateProperties {
     header: MetadataHeader,
@@ -10695,8 +10690,8 @@ fn parse_indexed_generated_types_from_text(
     // Historical owners keep their generated type pairs. The header position
     // distinguishes shared revisions, e.g. Document and ExchangePlan at 37.
     use ibcmd_format_schema::{
-        basic_db_object, basic_register, catalog, chart_of_characteristic_types as chart, document,
-        enum_object, exchange_plan,
+        SlotAccounting, basic_db_object, basic_register, catalog,
+        chart_of_characteristic_types as chart, defined_type, document, enum_object, exchange_plan,
     };
     use ibcmd_schema::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
     let owner = header_index.and_then(|index| {
@@ -10710,6 +10705,17 @@ fn parse_indexed_generated_types_from_text(
         Some((enum_object::KIND, _)) => enum_object::BASE.revision.revision_tag.parse().ok()?,
         _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
     };
+    let defined_code = defined_type::BASE.revision.revision_tag.parse::<u32>().ok();
+    if Some(schema_code) == defined_code {
+        push_indexed_generated_type(
+            &mut entries,
+            &fields,
+            defined_type_slot(SlotAccounting::GeneratedTypeId(defined_type::KIND))?,
+            defined_type::KIND,
+            &header.name,
+            generated_type_dcs_policy(Some(defined_type::KIND)),
+        );
+    }
     for schema in raw_generated_type_schemas() {
         if schema.matches(schema_code, header_index, &fields) {
             push_indexed_generated_type_slots(
@@ -10976,14 +10982,6 @@ impl RawGeneratedTypeSchema {
 }
 
 const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
-    RawGeneratedTypeSchema {
-        object_codes: &[0],
-        conditions: &[],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 1,
-            generated_type: "DefinedType",
-        }],
-    },
     RawGeneratedTypeSchema {
         object_codes: &[6],
         conditions: &[
@@ -11584,7 +11582,6 @@ fn generated_type_dcs_policy(category: Option<&str>) -> GeneratedTypeDcsPolicy {
 
 fn raw_generated_type_dcs_policy(object_code: u32, field_index: usize) -> GeneratedTypeDcsPolicy {
     match (object_code, field_index) {
-        (0, 1) => GeneratedTypeDcsPolicy::KeepId,
         (34, 9) => GeneratedTypeDcsPolicy::TypeSet,
         _ => GeneratedTypeDcsPolicy::Type,
     }
@@ -11752,12 +11749,69 @@ fn is_common_template_metadata_fields(fields: &[&str], uuid: &str) -> bool {
         && field_is_unsigned_integer(fields.get(2))
 }
 
-fn is_defined_type_metadata_text(text: &str, uuid: &str) -> bool {
-    let Some(fields) = metadata_object_fields(text) else {
-        return false;
-    };
-    metadata_header_field_index(&fields, uuid) == Some(3)
-        && field_starts_with(fields.get(4), r#"{"Pattern""#)
+/// Index consumers see partial records as well as complete descriptors. Use
+/// the same slots as the IR codec without requiring a complete header tail.
+fn defined_type_slot(slot: ibcmd_format_schema::SlotAccounting) -> Option<usize> {
+    ibcmd_format_schema::defined_type::BASE
+        .revision
+        .slots
+        .iter()
+        .position(|stored| *stored == slot)
+}
+
+struct DefinedTypeIndexFields<'a> {
+    type_id: &'a str,
+    value_id: &'a str,
+    header: Option<&'a str>,
+    pattern: &'a str,
+}
+
+impl<'a> DefinedTypeIndexFields<'a> {
+    fn from_row(row: &'a MetadataTextRow) -> Option<Self> {
+        use ibcmd_format_schema::{SlotAccounting, defined_type};
+
+        let fields = metadata_object_fields(&row.text)?;
+        let field = |slot| fields.get(defined_type_slot(slot)?).copied();
+        let header = defined_type_slot(SlotAccounting::Header)?;
+        let pattern = field(SlotAccounting::Field(defined_type::F_TYPE))?;
+        if metadata_header_field_index(&fields, &row.file_name)? != header
+            || !pattern.starts_with(r#"{"Pattern""#)
+        {
+            return None;
+        }
+
+        let readable = field(SlotAccounting::RevisionTag)?
+            == defined_type::BASE.revision.revision_tag
+            && row.header.is_some();
+        Some(Self {
+            type_id: field(SlotAccounting::GeneratedTypeId(defined_type::KIND))?,
+            value_id: field(SlotAccounting::GeneratedValueId(defined_type::KIND))?,
+            header: readable.then_some(*fields.get(header)?),
+            pattern,
+        })
+    }
+
+    fn value_types(
+        &self,
+        uuid: &str,
+        type_index: &BTreeMap<String, String>,
+    ) -> Option<Vec<ConstantValueType>> {
+        // Discovery accepts either marker, while member lookup requires the
+        // ordinary identity of the requested descriptor.
+        if !self.header?.contains(&format!("{{1,0,{uuid}}}")) {
+            return None;
+        }
+        let values = parse_metadata_type_pattern(self.pattern, type_index)?;
+        // An adopted defined type can keep no type of its own.
+        if values.is_empty() && extension::active().is_none() && self.pattern != r#"{"Pattern"}"# {
+            return None;
+        }
+        Some(values)
+    }
+
+    fn generated_type_id(&self) -> Option<&str> {
+        (is_uuid_text(self.type_id) && is_uuid_text(self.value_id)).then_some(self.type_id)
+    }
 }
 
 fn metadata_object_fields(text: &str) -> Option<Vec<&str>> {
@@ -14508,26 +14562,6 @@ fn parse_enum_value_header(text: &str) -> Option<MetadataHeader> {
     parse_metadata_header_from_text(text, uuid)
 }
 
-fn push_generated_type_entry(
-    entries: &mut Vec<GeneratedTypeEntry>,
-    fields: &[&str],
-    type_index: usize,
-    value_index: usize,
-    name: &str,
-    _category: &'static str,
-) {
-    let Some(type_id) = fields.get(type_index).copied().and_then(parse_uuid_field) else {
-        return;
-    };
-    let Some(_value_id) = fields.get(value_index).copied().and_then(parse_uuid_field) else {
-        return;
-    };
-    entries.push(GeneratedTypeEntry {
-        name: name.to_string(),
-        type_id,
-    });
-}
-
 /// A bound that is not a string (`{"N",0}`) travels as the string bound does,
 /// behind this marker, the XML type and the marker again.
 const TYPED_BOUND_MARKER: char = '\u{1}';
@@ -14967,43 +15001,6 @@ fn typed_metadata_value_pattern_before(text: &str, marker_start: usize) -> Optio
     let typed_object_start = enclosing_counted_block_start(text, header_wrapper_start)?;
     let typed_fields = split_1c_braced_fields(text, typed_object_start)?;
     typed_fields.get(2).copied()
-}
-
-fn parse_defined_type_properties_from_text(
-    text: &str,
-    uuid: &str,
-    type_index: &BTreeMap<String, String>,
-) -> Option<DefinedTypeProperties> {
-    let marker = format!("{{1,0,{uuid}}}");
-    let marker_start = text.find(&marker)?;
-    let defined_type_start = text[..marker_start].rfind("{0,")?;
-    let fields = split_1c_braced_fields(text, defined_type_start)?;
-    let value_types = parse_metadata_type_pattern(fields.get(4)?, type_index)?;
-    // An empty type is `<Type/>`. An adopted defined type of an extension
-    // keeps no type of its own (the MSSQL extension export), and an
-    // extension adopting a defined type without widening it stores
-    // `{"Pattern"}` (a real extension's dump, the .cfe export).
-    if value_types.is_empty()
-        && extension::active().is_none()
-        && fields.get(4)?.trim() != r#"{"Pattern"}"#
-    {
-        return None;
-    }
-    let header = parse_metadata_header_from_text(text, uuid)?;
-    let mut generated_types = Vec::new();
-    push_generated_type_entry(
-        &mut generated_types,
-        &fields,
-        1,
-        2,
-        &format!("DefinedType.{}", header.name),
-        "DefinedType",
-    );
-
-    Some(DefinedTypeProperties {
-        generated_types,
-        value_types,
-    })
 }
 
 /// The platform's standard pictures, named and stored through the one table

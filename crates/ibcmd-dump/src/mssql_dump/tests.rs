@@ -19174,6 +19174,80 @@ fn flat_configuration_properties_text(
 }
 
 #[test]
+fn defined_type_index_preserves_generated_identity_and_ordered_leaves() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let generated = "22222222-2222-4222-8222-222222222222";
+    let member = "33333333-3333-4333-8333-333333333333";
+    let unknown = "44444444-4444-4444-8444-444444444444";
+    let owner = "cfg:CatalogRef.Products";
+    let key = "cfg:DefinedType.ProductOwner";
+    // The reference index also sees partial headers, before body validation.
+    for tail in ["", ",0,0,00000000-0000-0000-0000-000000000000,0"] {
+        let text = format!(
+            r##"{{1,{{0,{generated},55555555-5555-4555-8555-555555555555,{{3,{{1,0,{uuid}}},"ProductOwner",{{0}},""{tail}}},{{"Pattern",{{"#",{member}}},{{"B"}},{{"#",{unknown}}}}}}},0}}"##
+        );
+        let rows = [metadata_text_row_from_text(uuid, text).unwrap()];
+        let mut types = build_metadata_type_indexes_from_texts(&rows);
+        assert_eq!(types.references[generated], key);
+        assert!(matches!(types.dcs[generated], DcsTypeResolution::KeepId));
+        types.references.insert(member.to_owned(), owner.to_owned());
+        let leaves = build_metadata_type_set_leaf_index_from_texts(&rows, &types.references);
+        assert_eq!(
+            leaves[key],
+            [
+                ConstantValueType::Reference {
+                    reference: owner.to_owned(),
+                },
+                ConstantValueType::Boolean,
+                ConstantValueType::TypeId {
+                    type_id: unknown.to_owned(),
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn defined_type_index_distinguishes_empty_and_invalid_patterns_from_members() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    for pattern in [
+        r#"{"Pattern"}"#,
+        r#"{"Pattern",{"R",16,5}}"#,
+        r#"{"Other"}"#,
+    ] {
+        let text = format!(
+            r#"{{1,{{0,22222222-2222-4222-8222-222222222222,33333333-3333-4333-8333-333333333333,{{3,{{1,0,{uuid}}},"D",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{pattern}}},0}}"#
+        );
+        let rows = [metadata_text_row_from_text(uuid, text).unwrap()];
+        assert!(build_metadata_type_set_leaf_index_from_texts(&rows, &BTreeMap::new()).is_empty());
+    }
+}
+
+#[test]
+fn defined_type_index_requires_a_generated_pair_only_for_base_lookup() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let generated = "22222222-2222-4222-8222-222222222222";
+    let value = "33333333-3333-4333-8333-333333333333";
+    for (type_id, value_id, expected) in [
+        (generated, value, Some(generated)),
+        ("0", value, None),
+        (generated, "0", None),
+    ] {
+        let text = format!(
+            r#"{{1,{{0,{type_id},{value_id},{{3,{{1,0,{uuid}}},"D",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{{"Pattern",{{"B"}}}}}},0}}"#
+        );
+        let row = metadata_text_row_from_text(uuid, text).unwrap();
+        let fields = DefinedTypeIndexFields::from_row(&row).unwrap();
+        assert_eq!(fields.generated_type_id(), expected);
+        assert_eq!(
+            fields.value_types(uuid, &BTreeMap::new()).unwrap(),
+            [ConstantValueType::Boolean]
+        );
+        assert!(fields.value_types(value, &BTreeMap::new()).is_none());
+    }
+}
+
+#[test]
 fn configuration_root_reference_index_scopes_defined_types() {
     let uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     let text = format!(

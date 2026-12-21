@@ -4,18 +4,18 @@ use super::{
     CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject,
     ConfigurationRootChildObject, ConfigurationRootLayout, ConstantValueType,
     DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-    FormSourceReference, INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY, InfobaseConfigSourceVersion,
-    InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
-    InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
-    MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, Path, PathBuf,
-    Result, SourceAsset, SourceAssetKind, StandaloneContentReferences, SubsystemSourceReference,
-    TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows,
-    builtin_type_reference, catalog_hierarchy_type_xml,
-    chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
-    contains_metadata_header_uuid_between, decode_owner_graph_for_family_parser,
-    enclosing_metadata_header_for_code, form_source_reference_name, inflate_raw_deflate,
-    information_register_periodicity_xml, information_register_uuid_is_zero,
-    information_register_write_mode_xml, is_defined_type_metadata_text, is_form_metadata_text,
+    DefinedTypeIndexFields, FormSourceReference, INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY,
+    InfobaseConfigSourceVersion, InformationRegisterFieldReference,
+    InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
+    MetadataCommandReference, MetadataHeader, MetadataObjectReferenceIndexes, MetadataTextRow,
+    MetadataTypeSetLeafIndex, Path, PathBuf, Result, SourceAsset, SourceAssetKind,
+    StandaloneContentReferences, SubsystemSourceReference, TemplateSourceReference,
+    WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows, builtin_type_reference,
+    catalog_hierarchy_type_xml, chart_of_characteristic_types_declared_value_types,
+    contains_metadata_header_name_between, contains_metadata_header_uuid_between,
+    decode_owner_graph_for_family_parser, enclosing_metadata_header_for_code,
+    form_source_reference_name, inflate_raw_deflate, information_register_periodicity_xml,
+    information_register_uuid_is_zero, information_register_write_mode_xml, is_form_metadata_text,
     is_metadata_header_marker, is_offset_inside_metadata_object_code, is_template_metadata_text,
     is_uuid_text, looks_like_graphical_scheme_blob_text, metadata_header_field_index,
     metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
@@ -26,18 +26,17 @@ use super::{
     owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
     parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
     parse_common_attribute_content, parse_common_attribute_declared_auto_use,
-    parse_defined_type_properties_from_text, parse_document_journal_registered_documents,
-    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
-    parse_help_blob_pages, parse_http_service_url_templates_from_text,
-    parse_information_register_child_value_types, parse_information_register_dimension_payload,
-    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_information_register_uuid,
-    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
-    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
-    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
-    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
-    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
-    uuid_like_values,
+    parse_document_journal_registered_documents, parse_enum_values_from_text,
+    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
+    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
+    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
+    parse_information_register_owner_fields, parse_information_register_owner_header,
+    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
+    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
+    parse_uuid_field, preceding_metadata_header_for_code,
+    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
+    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -1093,7 +1092,7 @@ pub(super) fn build_configuration_root_object_reference_index_from_texts(
 ) -> BTreeMap<String, String> {
     let mut index = object_refs.clone();
     for row in rows {
-        if row.object_code != Some(0) || !is_defined_type_metadata_text(&row.text, &row.file_name) {
+        if row.object_code != Some(0) || DefinedTypeIndexFields::from_row(row).is_none() {
             continue;
         }
         let Some(header) = row.header.as_ref() else {
@@ -2766,15 +2765,11 @@ fn type_set_leaf_entry(
             // `row.kind` and was therefore empty on every configuration of the
             // stand.
             if row.object_code == Some(0)
-                && is_defined_type_metadata_text(&row.text, &row.file_name)
+                && let Some(fields) = DefinedTypeIndexFields::from_row(row)
             {
-                let properties =
-                    parse_defined_type_properties_from_text(&row.text, &header.uuid, type_index)
-                        .filter(|properties| !properties.value_types.is_empty())?;
-                return Some((
-                    format!("cfg:DefinedType.{}", header.name),
-                    properties.value_types,
-                ));
+                let leaves = fields.value_types(&header.uuid, type_index)?;
+                return (!leaves.is_empty())
+                    .then(|| (format!("cfg:DefinedType.{}", header.name), leaves));
             }
             // The characteristic type set of a chart of characteristic types is
             // the chart's own declared `<Type>`, read from the very same slot
