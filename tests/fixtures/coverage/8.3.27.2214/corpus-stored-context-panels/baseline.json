@@ -4,6 +4,7 @@
     "CovContextHTMLBound",
     "CovContextHorizontalGroup",
     "CovContextTableReadOnly",
-    "CovContextTableReadOnlyColumns"
+    "CovContextTableReadOnlyColumns",
+    "configuration"
   ]
 }

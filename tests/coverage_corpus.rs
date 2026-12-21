@@ -3074,7 +3074,6 @@ fn english_composition_parameter_names_match_native() {
 
 #[test]
 fn empty_composition_picture_values_follow_the_explicit_build() {
-    let relative = "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml";
     for (platform, set_name) in [
         ("8.5.1.1150", "corpus-nested-composition-contexts"),
         ("8.5.1.1150", "combined"),
@@ -3109,14 +3108,16 @@ fn empty_composition_picture_values_follow_the_explicit_build() {
             &out,
         )
         .unwrap();
-        assert_eq!(
-            actual
-                .files
-                .get(relative)
-                .expect("complete DCS template exported"),
-            &fs::read(set.join("native").join(relative)).unwrap(),
-            "{platform}/{set_name}: explicit build must reproduce the complete native DCS template"
-        );
+        for relative in [
+            "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml",
+            "CommonTemplates/CovCompositionStandardPictures.xml",
+        ] {
+            assert_eq!(
+                actual.files.get(relative),
+                Some(&fs::read(set.join("native").join(relative)).unwrap()),
+                "{platform}/{set_name}: {relative}"
+            );
+        }
     }
 }
 
