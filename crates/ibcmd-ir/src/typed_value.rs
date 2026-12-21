@@ -1199,10 +1199,11 @@ fn is_undefined_sentinel(node: &Brace) -> bool {
 
 /// Standard attributes whose value type can hold `xs:string` (including
 /// `Code`/`Number` when the owner's code/number type is String).
-fn standard_attribute_excludes_string(name: &str) -> bool {
-    !matches!(
-        name,
-        "Description" | "PredefinedDataName" | "Code" | "Number" | "ReceivedNo" | "SentNo"
+fn standard_attribute_allows_string(kind: &str, name: &str) -> bool {
+    matches!(
+        (kind, name),
+        (_, "Description" | "PredefinedDataName" | "Code" | "Number")
+            | ("ChartOfAccounts", "Order")
     )
 }
 
@@ -1304,7 +1305,7 @@ fn decode_standard_attribute_bag(
     // keep the explicit empty string.
     let fill_value = match fill_value {
         TypedValueIr::String(ref text)
-            if text.is_empty() && standard_attribute_excludes_string(name) =>
+            if text.is_empty() && !standard_attribute_allows_string(owner.kind, name) =>
         {
             TypedValueIr::Undefined
         }

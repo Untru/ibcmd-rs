@@ -331,6 +331,40 @@ fn empty_string_fill_value_normalizes_to_nil() -> Result<()> {
 }
 
 #[test]
+fn empty_fill_value_respects_the_owner_of_an_order_and_numeric_exchange_counters() -> Result<()> {
+    let resolver = MapResolver::default();
+    for (kind, name, marker, expected) in [
+        (
+            "ChartOfAccounts",
+            "Order",
+            -17,
+            TypedValueIr::String(String::new()),
+        ),
+        ("Enum", "Order", -3, TypedValueIr::Undefined),
+        ("ExchangePlan", "ReceivedNo", -10, TypedValueIr::Undefined),
+        ("ExchangePlan", "SentNo", -9, TypedValueIr::Undefined),
+    ] {
+        let mut bag_node = modern_bag("Active");
+        set_key(
+            &mut bag_node,
+            bag::KEY_FILL_VALUE,
+            Brace::List(vec![Brace::str("S"), Brace::str("")]),
+        );
+        let attrs = decode_standard_attributes_brace(
+            &standard_attributes_node(bag_node, marker),
+            &[(name, marker)],
+            OwnerContext {
+                kind,
+                full_name: &format!("{kind}.Sample"),
+            },
+            &resolver,
+        )?;
+        assert_eq!(attrs[0].fill_value, expected, "{kind}.{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn empty_string_fill_value_preserves_string_valued_attribute() -> Result<()> {
     let resolver = MapResolver::default();
     let mut bag_node = modern_bag("Active");
