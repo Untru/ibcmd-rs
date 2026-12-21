@@ -649,12 +649,16 @@ pub fn decode_db_object_row(
     Ok(object)
 }
 
-// The three EDS Table lists refer to fields of this table. KeyFields uses
-// design-time identities directly. The other two wrap a field-reference list.
-fn table_field_ids(node: &Brace, field: FieldId) -> Result<impl Iterator<Item = Result<&str>>> {
+/// Check the list framing and yield each stored identity for strict reference
+/// indexes. The caller resolves the ID and checks its permitted owner or kind.
+pub fn checked_reference_ids(
+    node: &Brace,
+    field: FieldId,
+) -> Result<impl Iterator<Item = Result<&str>>> {
+    use ibcmd_format_schema::document_journal::F_REGISTERED_DOCUMENTS;
     let label = field.0;
     let (list, class_id, ref_kind) = match field {
-        eds::F_KEY_FIELDS => (node, DESIGN_TIME_REFERENCE_CLASS_ID, 1),
+        eds::F_KEY_FIELDS | F_REGISTERED_DOCUMENTS => (node, DESIGN_TIME_REFERENCE_CLASS_ID, 1),
         F_INPUT_BY_STRING | F_DATA_LOCK_FIELDS => {
             let [tag, list] = as_list(node, label)? else {
                 bail!("invalid {label} wrapper")
@@ -664,11 +668,16 @@ fn table_field_ids(node: &Brace, field: FieldId) -> Result<impl Iterator<Item = 
             }
             (list, FIELD_REF_CLASS_ID, 0)
         }
-        _ => bail!("unsupported table field list {label}"),
+        _ => bail!("unsupported reference list {label}"),
     };
     let [tag, count, refs @ ..] = as_list(list, label)? else {
         bail!("missing {label} list")
     };
+    if field == F_REGISTERED_DOCUMENTS
+        && !as_atom(count, label)?.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("invalid {label} count")
+    }
     if tag != &Brace::num(0) || as_i64(count, label)? != refs.len() as i64 {
         bail!("invalid {label} count")
     }
@@ -679,10 +688,14 @@ fn table_field_ids(node: &Brace, field: FieldId) -> Result<impl Iterator<Item = 
         let [kind, id] = as_list(body, label)? else {
             bail!("invalid {label} payload")
         };
-        if marker.as_str() != Some("#")
-            || class.as_atom() != Some(class_id)
-            || kind != &Brace::num(ref_kind)
-        {
+        let class = as_atom(class, label)?;
+        // Journal references have always accepted either case of the UUID.
+        let matches_class = if field == F_REGISTERED_DOCUMENTS {
+            class.eq_ignore_ascii_case(class_id)
+        } else {
+            class == class_id
+        };
+        if marker.as_str() != Some("#") || !matches_class || kind != &Brace::num(ref_kind) {
             bail!("invalid {label} reference")
         }
         as_atom(id, label)
@@ -706,7 +719,7 @@ fn validate_table_field_lists(
         else {
             continue;
         };
-        for id in table_field_ids(node, field)? {
+        for id in checked_reference_ids(node, field)? {
             let id = id?;
             if !object.children.iter().any(|child| {
                 child.kind == ObjectKind::ExternalDataSourceField
@@ -1098,7 +1111,7 @@ fn decode_db_field_value(
     }
     if spec.id == eds::F_KEY_FIELDS {
         let mut names = Vec::new();
-        for id in table_field_ids(node, spec.id)? {
+        for id in checked_reference_ids(node, spec.id)? {
             names.push(
                 resolver
                     .name_of(id?)
