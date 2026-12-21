@@ -1162,7 +1162,9 @@ fn decode_xml_field(
                 let entry = map
                     .from_xml(Some(trimmed))
                     .or_else(|| map.from_edt(Some(trimmed)))
-                    .ok_or_else(|| anyhow!("unsupported enum list value `{trimmed}`"))?;
+                    .ok_or_else(|| {
+                        anyhow!("{owner_kind:?}.{}: unsupported enum list value", node.local)
+                    })?;
                 if let Some(xml) = entry.xml {
                     values.push(xml.to_owned());
                 }
