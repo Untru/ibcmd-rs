@@ -1520,7 +1520,8 @@ pub fn audit_name_index(
     let texts = audit.rows;
     let fetch_ms = elapsed_ms(started);
     let legacy_started = Instant::now();
-    let object_refs = build_metadata_object_reference_indexes_from_texts(&texts).references;
+    let object_refs =
+        build_metadata_object_reference_indexes_with_inputs(&texts, &inputs).references;
     let type_index = build_metadata_type_indexes_from_texts(&texts).references;
     let form_refs = build_complete_form_source_reference_index(&texts);
     let template_refs = build_template_source_reference_index_from_texts(&metadata_rows, &texts);

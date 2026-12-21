@@ -241,6 +241,19 @@ mod enum_values {
     }
 
     #[test]
+    fn both_indexes_use_canonical_child_uuids() {
+        let text = descriptor(false)
+            .replace(SECOND, &SECOND.to_ascii_uppercase())
+            .replace(COMMAND, &COMMAND.to_ascii_uppercase());
+        let row = row(text);
+        let full = build_metadata_object_reference_index_from_texts(std::slice::from_ref(&row));
+        for index in [full, standalone(&row)] {
+            assert_eq!(index[SECOND], "Enum.Статусы.EnumValue.Второе");
+            assert_eq!(index[COMMAND], "Enum.Статусы.Command.Открыть");
+        }
+    }
+
+    #[test]
     fn neither_index_publishes_misclassified_or_partial_values() {
         let text = descriptor(false);
         for invalid in [
