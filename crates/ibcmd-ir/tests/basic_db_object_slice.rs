@@ -1719,6 +1719,31 @@ fn attribute_characteristics_and_legacy_write_compat_roundtrip() {
 }
 
 #[test]
+fn invalid_form_use_purpose_reports_the_field_without_its_value() {
+    let xml = format!(
+        r#"{}<Form uuid="40000000-0000-4000-8000-000000000001">
+            <Properties>
+                <Name>MainForm</Name>
+                <FormType>Managed</FormType>
+                <UsePurposes><v8:Value>private-layout-bytes</v8:Value></UsePurposes>
+            </Properties>
+        </Form></MetaDataObject>"#,
+        xml_header("2.21")
+    );
+    let error = decode_metadata_xml_with_resolver(
+        xml.as_bytes(),
+        ObjectKind::FormDescriptor,
+        ProfileId::V8_5_1,
+        true,
+        &MapResolver::default(),
+    )
+    .expect_err("unknown use purpose");
+    let message = format!("{error:#}");
+    assert!(!message.contains("private-layout-bytes"), "{message}");
+    assert!(message.contains("FormDescriptor.UsePurposes"), "{message}");
+}
+
+#[test]
 fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() {
     let class = ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
     let wrong = ibcmd_format_schema::document_numerator::CLASS_ID;
