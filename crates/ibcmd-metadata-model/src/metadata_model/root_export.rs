@@ -811,17 +811,6 @@ fn include_help_flag(tuple: &[Brace]) -> Result<&'static str> {
     flag(tuple, 13)
 }
 
-fn code(tuple: &[Brace], index: usize, table: &[(&'static str, &str)]) -> Result<&'static str> {
-    let value = atom(item(tuple, index)?)?;
-    table
-        .iter()
-        .find(|(_, candidate)| *candidate == value)
-        .map(|(text, _)| *text)
-        .ok_or_else(|| {
-            anyhow!("Configuration field {index} holds {value}, which has no known name")
-        })
-}
-
 /// `80324` -> `Version8_3_24`, `1` -> `Version8_1`.
 #[doc(hidden)]
 pub fn version_text(value: u32) -> String {
@@ -1015,7 +1004,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             compat_26.max(compat_43)
         );
     }
-    let compatibility = version_text(compat_26);
     let extension_compatibility = platform.compatibility_mode();
 
     // 8.5.4 keeps the legacy design-time links in storage, but
@@ -1195,51 +1183,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
                 )),
         );
     }
-
-    let interface_compatibility = match shape {
-        // The 8.5.1 Version8_1 witness stores Version8_2 as 0/0. It
-        // does not establish that pair for other compatibility modes.
-        ConfigurationShape::V76
-            if (compat_26 == VERSION_8_1_PACKED || elevated_legacy || legacy_projection)
-                && ConfigurationRecordLayout::is_legacy_interface(
-                    atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
-                    atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
-                ) =>
-        {
-            ConfigurationRecordLayout::LEGACY_INTERFACE_MODE
-        }
-        ConfigurationShape::V76 => {
-            let first = atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?;
-            let second = atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?;
-            let codes = first.parse::<u8>().ok().zip(second.parse::<u8>().ok());
-            let mode = codes.and_then(|(a, b)| {
-                // Stored single-byte scalar coordinates, not padded numbers.
-                (first.len() == 1 && second.len() == 1)
-                    .then(|| ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_stored_codes(a, b))
-                    .flatten()
-            });
-            let mode = mode.ok_or_else(|| {
-                anyhow!("interface compatibility {first}/{second} has no known V76 pair")
-            })?;
-            if !mode.supports_xml_dialect(&context.version) {
-                bail!(
-                    "Configuration <InterfaceCompatibilityMode> {} requires XML 2.21; selected edition is {}",
-                    mode.xml_name(),
-                    context.version
-                );
-            }
-            mode.xml_name()
-        }
-        _ => code(
-            t,
-            38,
-            &[
-                ("Version8_2", "0"),
-                ("TaxiEnableVersion8_2", "2"),
-                ("Taxi", "3"),
-            ],
-        )?,
-    };
 
     let schema = shape
         .schema(t.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG));
@@ -1446,7 +1389,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     ] {
         push(property(id)?);
     }
-    push(leaf("InterfaceCompatibilityMode", interface_compatibility));
+    push(property(cfg::F_INTERFACE_COMPAT_MODE)?);
     if xml_2_21 {
         push(leaf(
             "Version85InterfaceMigrationMode",
@@ -1454,8 +1397,16 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         ));
     }
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
-    push(leaf("CompatibilityMode", compatibility));
+    push(property(cfg::F_COMPATIBILITY_MODE)?);
     push(el("DefaultConstantsForm"));
+
+    // The enum also covers modes outside the supported root layouts.
+    // The V79 projection to XML 2.20 already proved the legacy 0/0 pair
+    // above. Its target edition cannot write that pair itself.
+    super::validate_interface_edition(&p, &context.version)?;
+    if !legacy_projection {
+        super::validate_interface_layout(&p, shape, platform.xml_format())?;
+    }
 
     let mut internal = el("InternalInfo");
     for (class_id, object_id) in &parsed.contained {

@@ -42,8 +42,8 @@ pub(crate) mod export;
 pub(crate) use ibcmd_1c_vocab::builtin_type_id;
 pub use ibcmd_1c_vocab::{FIXED_ARRAY_TYPE, builtin_type_qname};
 
-/// `{"#",<this>,{0,<type>,<value>}}`: a design-time reference value.
-pub const DESIGN_TIME_REF_TYPE: &str = "5c14e26f-099b-4d37-84a6-b433d87400da";
+pub use ibcmd_ir::typed_value::{DESIGN_TIME_REF_TYPE, is_uuid, ref_family, ref_type_prefix};
+
 /// `{"#",<this>,{1,<uuid>}}`: a metadata object reference (`xr:MDObjectRef`).
 pub const METADATA_OBJECT_REF_TYPE: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
 /// `{"#",<this>,<pattern>}`: a `v8:TypeDescription` value.
@@ -162,37 +162,6 @@ pub fn date_digits(text: &str) -> Result<String> {
     Ok(digits)
 }
 
-/// Reference families: the metadata kind and its `...Ref` generated type
-/// prefix.
-const REF_FAMILIES: &[(&str, &str)] = &[
-    ("Catalog", "CatalogRef"),
-    ("Document", "DocumentRef"),
-    ("Enum", "EnumRef"),
-    ("ExchangePlan", "ExchangePlanRef"),
-    (
-        "ChartOfCharacteristicTypes",
-        "ChartOfCharacteristicTypesRef",
-    ),
-    ("ChartOfAccounts", "ChartOfAccountsRef"),
-    ("ChartOfCalculationTypes", "ChartOfCalculationTypesRef"),
-    ("BusinessProcess", "BusinessProcessRef"),
-    ("Task", "TaskRef"),
-];
-
-/// `Catalog` -> `CatalogRef`.
-pub fn ref_type_prefix(kind: &str) -> Option<&'static str> {
-    REF_FAMILIES
-        .iter()
-        .find_map(|(family, prefix)| (*family == kind).then_some(*prefix))
-}
-
-/// The inverse: `CatalogRef` -> `Catalog`.
-pub fn ref_family(prefix: &str) -> Option<&'static str> {
-    REF_FAMILIES
-        .iter()
-        .find_map(|(family, candidate)| (*candidate == prefix).then_some(*family))
-}
-
 /// `Catalog`, `X` -> the TypeId of `CatalogRef.X`.
 pub fn ref_type_id(kind: &str, name: &str, context: &DescriptorContext) -> Result<String> {
     let prefix = ref_type_prefix(kind).ok_or_else(|| anyhow!("{kind} has no reference type"))?;
@@ -200,53 +169,17 @@ pub fn ref_type_id(kind: &str, name: &str, context: &DescriptorContext) -> Resul
         .ok_or_else(|| anyhow!("no generated type {prefix}.{name}"))
 }
 
-pub fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.chars().enumerate().all(|(index, ch)| match index {
-            8 | 13 | 18 | 23 => ch == '-',
-            _ => ch.is_ascii_hexdigit(),
-        })
-}
-
 /// `{"#",5c14e26f-...,{0,<ref type id>,<value uuid>}}`.
 pub fn design_time_ref(text: &str, context: &DescriptorContext) -> Result<Brace> {
-    let (type_id, value_id) = design_time_ref_ids(text, context)?;
-    Ok(brace_list![
-        Brace::str("#"),
-        Brace::uuid(DESIGN_TIME_REF_TYPE),
-        brace_list![Brace::num(0), Brace::uuid(&type_id), Brace::uuid(&value_id)],
-    ])
+    ibcmd_ir::typed_value::encode_typed_value_brace(
+        &ibcmd_ir::TypedValueIr::DesignTimeRef(text.to_owned()),
+        &super::ContextResolver(context),
+    )
 }
 
 /// The (ref type id, value id) pair a design-time reference text names.
 pub fn design_time_ref_ids(text: &str, context: &DescriptorContext) -> Result<(String, String)> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok((NIL_UUID.to_string(), NIL_UUID.to_string()));
-    }
-    if let Some((left, right)) = text.split_once('.')
-        && is_uuid(left)
-        && is_uuid(right)
-    {
-        return Ok((left.to_ascii_lowercase(), right.to_ascii_lowercase()));
-    }
-    let parts = text.split('.').collect::<Vec<_>>();
-    if parts.len() < 3 {
-        bail!("unsupported design-time reference {text}");
-    }
-    let (kind, name) = (parts[0], parts[1]);
-    let type_id = ref_type_id(kind, name, context)?;
-    let value_id = match &parts[2..] {
-        ["EmptyRef"] => NIL_UUID.to_string(),
-        ["EnumValue", value] => context
-            .index
-            .uuid_of(&format!("{kind}.{name}.EnumValue.{value}"))
-            .ok_or_else(|| anyhow!("unknown enum value {text}"))?
-            .to_string(),
-        [item] => predefined_item_id(kind, name, item, context)?,
-        _ => bail!("unsupported design-time reference {text}"),
-    };
-    Ok((type_id, value_id))
+    ibcmd_ir::typed_value::design_time_ref_ids(text, &super::ContextResolver(context))
 }
 
 type PredefinedMap = Arc<HashMap<String, String>>;
@@ -906,6 +839,36 @@ pub(crate) mod tests {
                 text(type_pattern(Some(&description), &context)),
                 format!(r##"{{"Pattern",{{"#",{id}}}}}"##)
             );
+        }
+    }
+
+    #[test]
+    fn design_time_reference_preserves_index_spelling_and_writes_canonical_ids() {
+        let mut context = context();
+        let name = "Enum.External.EnumValue.First";
+        let type_id = ENUM_TYPE.to_ascii_uppercase();
+        let value_id = ENUM_VALUE.to_ascii_uppercase();
+        context
+            .index
+            .external_types
+            .insert("EnumRef.External".into(), type_id.clone());
+        context
+            .index
+            .external_objects
+            .insert(name.into(), value_id.clone());
+        let explicit = format!("{type_id}.{value_id}");
+        assert_eq!(
+            design_time_ref_ids(name, &context).unwrap(),
+            (type_id, value_id)
+        );
+        assert_eq!(
+            design_time_ref_ids(&explicit, &context).unwrap(),
+            (ENUM_TYPE.to_owned(), ENUM_VALUE.to_owned())
+        );
+        let expected =
+            format!(r##"{{"#",{DESIGN_TIME_REF_TYPE},{{0,{ENUM_TYPE},{ENUM_VALUE}}}}}"##);
+        for reference in [name, &explicit] {
+            assert_eq!(text(design_time_ref(reference, &context)), expected);
         }
     }
 

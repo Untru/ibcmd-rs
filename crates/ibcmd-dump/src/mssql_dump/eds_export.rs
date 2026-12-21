@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 use ibcmd_ir::md_header::IndexedHeaders;
@@ -256,6 +256,15 @@ impl EdsExport<'_> {
         self.reference_name(uuid)
     }
 
+    /// Inventory reads the audited spelling, which may differ from the stored row.
+    pub(super) fn prepared_tree(&self, row: &MetadataTextRow) -> Option<&Brace> {
+        let descriptor = self.descriptors.get(row.file_name.as_str())?;
+        if descriptor.text != row.text {
+            return None;
+        }
+        Some(descriptor.prepared.as_ref()?.tree.as_ref())
+    }
+
     /// The model still needs these rows for names and path collision checks.
     /// It need not prepare a second XML document for the ordinary writer.
     pub(super) fn take_rendering_from(&self, inputs: &mut DescriptorInputs) {
@@ -327,18 +336,34 @@ fn dir_from_full(full: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Owner directories of every EDS child, keyed by the child's row file name.
-///
-/// The native tree nests cubes and tables under their external data source and
-/// dimension tables under their cube; forms, templates, commands and modules
-/// of those children hang off the same directory. Readers that build a child
-/// source path from the row's own folder have no owner chain, so they consult
-/// this map instead of writing the child at the top level.
-pub(crate) fn owner_dirs(rows: &[MetadataTextRow]) -> BTreeMap<String, PathBuf> {
-    owner_names(rows)
-        .into_iter()
-        .filter_map(|(uuid, full)| Some((uuid, dir_from_full(&full)?)))
-        .collect()
+/// Source path readers share the EDS directories of exactly these rows.
+/// A partial inventory can still name some owners without a complete XML index.
+pub(super) struct SourceRows<'a> {
+    pub(super) texts: &'a [MetadataTextRow],
+    dirs: OnceLock<BTreeMap<String, PathBuf>>,
+}
+
+impl<'a> SourceRows<'a> {
+    pub(super) fn new(texts: &'a [MetadataTextRow], export: Option<&EdsExport<'_>>) -> Self {
+        let dirs = export.map_or_else(OnceLock::new, |eds| {
+            let paths = eds
+                .descriptors
+                .keys()
+                .filter_map(|&id| Some((id.to_owned(), dir_from_full(eds.reference_name(id)?)?)))
+                .collect::<BTreeMap<_, _>>();
+            OnceLock::from(paths)
+        });
+        Self { texts, dirs }
+    }
+
+    pub(super) fn owner_dirs(&self) -> &BTreeMap<String, PathBuf> {
+        self.dirs.get_or_init(|| {
+            owner_names(self.texts)
+                .into_iter()
+                .filter_map(|(uuid, full)| Some((uuid, dir_from_full(&full)?)))
+                .collect()
+        })
+    }
 }
 
 /// Owner full names of every EDS child, keyed by the child's row file name.
@@ -545,6 +570,46 @@ mod tests {
             let result = extract_eds_row(Some(&export), cube, bytes);
             let error = result.err().expect("a stale index must abort the dump");
             assert!(error.to_string().contains(cube));
+        }
+    }
+
+    #[test]
+    fn source_paths_reuse_indexed_eds_directories_and_keep_partial_owners() {
+        use super::super::{build_body_owner_source_index_for_rows, build_form_refs_for_rows};
+        use ibcmd_schema::external_data_source_children::TABLE_FORMS_COLLECTION;
+
+        const FORM: &str = "11111111-1111-4111-8111-111111111111";
+        let table = TABLE.replace(
+            &format!("{{{TABLE_FORMS_COLLECTION},0}}"),
+            &format!("{{{TABLE_FORMS_COLLECTION},1,{FORM}}}"),
+        );
+        let header = format!(r#"{{1,{{0,0,{FORM}}},"Edit",{{0}},"",0,0}}"#);
+        let form = format!("{{1,{{14,{header},0,1,{{0}},0}},0}}");
+        let row = |id: &str, text: &str| {
+            let binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+            metadata::metadata_text_row_from_blob(id, &binary).unwrap()
+        };
+        let rows = [
+            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            row("87f7ae12-3120-4257-92a1-11beacd7b790", &table),
+            row(FORM, &form),
+            row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
+            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+        ];
+        let directory = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1");
+        for version in ["2.20", "2.21"] {
+            for (texts, complete) in [(&rows[..], true), (&rows[..3], false)] {
+                let export = build(texts, version, &audited_inputs(texts));
+                assert_eq!(export.is_some(), complete);
+                let sources = SourceRows::new(texts, export.as_ref());
+                assert_eq!(sources.dirs.get().is_some(), complete);
+                let forms = build_form_refs_for_rows(&sources);
+                assert_eq!(forms[FORM].relative_path, directory.join("Forms/Edit.xml"));
+                let dirs = sources.dirs.get().expect("shared form owner paths");
+                let owners = build_body_owner_source_index_for_rows(&sources, &BTreeMap::new());
+                assert_eq!(owners[&rows[1].file_name].object_path, directory);
+                assert_eq!(dirs.len(), if complete { 4 } else { 2 });
+            }
         }
     }
 

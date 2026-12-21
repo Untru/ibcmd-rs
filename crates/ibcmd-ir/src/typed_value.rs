@@ -514,6 +514,20 @@ pub fn decode_design_time_ref(
 }
 
 pub fn encode_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<(String, String)> {
+    resolve_design_time_ref(text, resolver, str::to_ascii_lowercase)
+}
+
+/// Preserve the spelling of UUIDs resolved through the metadata index.
+/// Explicit UUID pairs are already wire values and use canonical case.
+pub fn design_time_ref_ids(text: &str, resolver: &dyn RefResolver) -> Result<(String, String)> {
+    resolve_design_time_ref(text, resolver, str::to_owned)
+}
+
+fn resolve_design_time_ref(
+    text: &str,
+    resolver: &dyn RefResolver,
+    indexed_id: fn(&str) -> String,
+) -> Result<(String, String)> {
     let text = text.trim();
     if text.is_empty() {
         return Ok((NIL_UUID.to_owned(), NIL_UUID.to_owned()));
@@ -532,14 +546,14 @@ pub fn encode_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<
     let prefix = ref_type_prefix(kind).ok_or_else(|| anyhow!("{kind} has no reference type"))?;
     let type_id = resolver
         .type_id_of(&format!("{prefix}.{name}"))
-        .ok_or_else(|| anyhow!("no generated type {prefix}.{name}"))?
-        .to_ascii_lowercase();
+        .map(indexed_id)
+        .ok_or_else(|| anyhow!("no generated type {prefix}.{name}"))?;
     let value_id = match &parts[2..] {
         ["EmptyRef"] => NIL_UUID.to_owned(),
         ["EnumValue", value] => resolver
             .uuid_of(&format!("{kind}.{name}.EnumValue.{value}"))
-            .ok_or_else(|| anyhow!("unknown enum value {text}"))?
-            .to_ascii_lowercase(),
+            .map(indexed_id)
+            .ok_or_else(|| anyhow!("unknown enum value {text}"))?,
         [item] => resolver
             .predefined_item_id(kind, name, item)?
             .ok_or_else(|| anyhow!("unknown predefined item {kind}.{name}.{item}"))?,

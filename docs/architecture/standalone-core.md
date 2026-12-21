@@ -92,7 +92,10 @@ or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
   A partial inventory can still resolve the owners it contains. For selected
   audited descriptors the writer reuses the indexed tree and headers. A SQL
   batch with different content invalidates the graph and stops the dump.
-  Recompressing identical bytes does not invalidate it.
+  Recompressing identical bytes does not invalidate it. Module, form,
+  template and asset paths share the directory map for their inventory.
+  ConfigDumpInfo can read built-in dimension field IDs from the same tree
+  if the row text still matches.
 - **Reference indexes.** The dump adapter checks the owner graph before
   projecting the command flags and catalog code fields. Compact catalog
   records can differ from the full record in their tail. The index only
