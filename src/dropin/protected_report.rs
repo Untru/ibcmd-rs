@@ -70,6 +70,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_second_path_to_the_input_directory_cannot_receive_a_report() {
+        let scratch = crate::test_scratch::TestScratch::new("import-report-directory");
+        let source = scratch.join("src");
+        fs::create_dir_all(source.join("Catalogs")).unwrap();
+        fs::create_dir(scratch.join("other")).unwrap();
+        // Exercise the identity check without requiring a privileged bind mount.
+        // Supply a distinct spelling directly at the post-projection boundary.
+        let alias = scratch.join("other/../src/Catalogs/new/report.json");
+        assert!(!prefix_of(&source.canonicalize().unwrap(), &alias));
+        let error = check_report_paths(&alias, &[source]).unwrap_err();
+        assert!(error.to_string().contains("report overlaps"));
+    }
+
+    #[test]
+    fn a_second_name_of_the_input_archive_is_not_a_reusable_receipt() {
+        let scratch = crate::test_scratch::TestScratch::new("import-report-archive");
+        let source = scratch.join("input.zip");
+        let alias = scratch.join("report.json");
+        fs::write(&source, b"source").unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+
+        assert!(ProtectedReport::replace_input_report(&source, &alias).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"source");
+    }
+
+    #[test]
     fn replacement_preserves_a_changed_destination_and_discards_its_pending_receipt() {
         let scratch = crate::test_scratch::TestScratch::new("import-report-replaced");
         let report = scratch.join("report.json");
@@ -177,11 +203,49 @@ pub(super) fn require_scratch_outside(source: &Path, scratch: &Path) -> Result<(
     Ok(())
 }
 
+// A bind mount can give one input tree two distinct canonical paths. Compare
+// the input with each existing component, including the receipt itself for
+// a ZIP or CF. Do not require read access to list ancestor directories.
+fn aliases_input(report: &Path, protected: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    fn identity(path: &Path) -> Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path)?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    fn identity(path: &Path) -> Result<FileIdentity> {
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            options
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        file_identity(&options.open(path)?)
+    }
+
+    if !protected.try_exists()? {
+        return Ok(false);
+    }
+    let input = identity(protected)?;
+    for path in report.ancestors() {
+        if path.try_exists()? && identity(path)? == input {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn check_report_paths(projected: &Path, paths: &[PathBuf]) -> Result<()> {
     for path in paths {
         let (protected, _) = project(path)?;
         ensure!(
-            !prefix_of(&protected, projected) && !prefix_of(projected, &protected),
+            !prefix_of(&protected, projected)
+                && !prefix_of(projected, &protected)
+                && !aliases_input(projected, &protected)?,
             "configuration or extension report overlaps a protected input or output destination"
         );
     }
