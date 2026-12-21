@@ -56,23 +56,11 @@ fn raw_row_bytes(stored: &[u8]) -> Result<Vec<u8>> {
     inflate_raw_deflate(stored)
 }
 
-/// Applies evidenced legacy record-layout upgrades (`upgrade.rs` +
-/// `legacy_child.rs`) to an already-inflated row without downgrading 8.5
-/// colour/font tuples. Returns `None` when no upgrade rule changed the text.
+/// Only configuration section identities need a compatibility spelling.
+/// Attribute bodies retain their stored revision through indexing and export.
 fn upgrade_inflated_row(raw: &[u8], file_name: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(raw).ok()?;
-    let upgraded = match upgrade::upgrade_record_by_shape(text, file_name) {
-        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
-        None => std::borrow::Cow::Borrowed(text),
-    };
-    let upgraded = match legacy_child::upgrade_legacy_child_records(&upgraded) {
-        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
-        None => upgraded,
-    };
-    match upgraded {
-        std::borrow::Cow::Borrowed(_) => None,
-        std::borrow::Cow::Owned(upgraded) => Some(upgraded.into_bytes()),
-    }
+    upgrade::upgrade_record_by_shape(text, file_name).map(String::into_bytes)
 }
 
 /// A text row's raw row: inflated as stored, with no rewriting.
@@ -1939,10 +1927,8 @@ mod tests {
                 let item = format!("{{{{{tag},{raw_body},{tail}}},0}}");
                 let collection = format!("{{{class},1,{item}}}");
                 let audited = metadata_text_row_from_text(owner_id, collection.clone()).unwrap();
-                let upgraded = upgrade_inflated_row(collection.as_bytes(), owner_id);
-                let indexed = upgraded.as_deref().unwrap_or(collection.as_bytes());
-                assert_eq!(audited.text.as_bytes(), indexed);
-                assert!(audited.text.contains(&format!("{{{tag},{{27,")));
+                assert_eq!(audited.text, collection);
+                assert!(upgrade_inflated_row(collection.as_bytes(), owner_id).is_none());
                 let decode =
                     |row| decode_attribute_item(row, kind, ProfileId::V8_3_27, owner, &resolver);
                 let stored = parse_row(item.as_bytes())?;
@@ -1951,7 +1937,7 @@ mod tests {
                     continue;
                 };
                 let raw = decode(&stored)?;
-                let adapted = parse_row(indexed)?;
+                let adapted = parse_row(audited.text.as_bytes())?;
                 let indexed_item = adapted.at(&[2]).unwrap();
                 assert_eq!(raw, decode(indexed_item)?);
                 assert_eq!(

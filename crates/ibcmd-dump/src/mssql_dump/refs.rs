@@ -16,26 +16,27 @@ use super::{
     decode_owner_graph_for_family_parser, enclosing_metadata_header_for_code,
     form_source_reference_name, inflate_raw_deflate, information_register_periodicity_xml,
     information_register_uuid_is_zero, information_register_write_mode_xml, is_form_metadata_text,
-    is_metadata_header_marker, is_offset_inside_metadata_object_code, is_uuid_text,
-    looks_like_graphical_scheme_blob_text, metadata_header_field_index,
-    metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
-    metadata_object_field_candidates_around_header, metadata_object_fields,
-    metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
-    nested_command_headers_for_owner_from_text, nested_headers_with_offsets_from_text,
-    nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
-    owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
-    parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
-    parse_document_journal_registered_documents, parse_enum_values_from_text,
-    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
-    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
-    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
-    parse_information_register_owner_fields, parse_information_register_owner_header,
-    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
-    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
-    parse_uuid_field, preceding_metadata_header_for_code,
-    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
-    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
-    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
+    is_metadata_header_marker, is_offset_inside_attribute_body,
+    is_offset_inside_metadata_object_code, is_uuid_text, looks_like_graphical_scheme_blob_text,
+    metadata_header_field_index, metadata_kind_can_own_forms, metadata_kind_can_own_templates,
+    metadata_kind_for_source_folder, metadata_object_field_candidates_around_header,
+    metadata_object_fields, metadata_reference_collection_len, metadata_source_for_object_text,
+    metadata_source_for_text, nested_command_headers_for_owner_from_text,
+    nested_headers_with_offsets_from_text, nested_metadata_headers_from_text,
+    nested_web_service_operation_headers_from_text, owned_form_uuid_values_matching, owner_graph,
+    parallel, parse_1c_bool_field, parse_1c_bool_flag, parse_1c_quoted_string,
+    parse_chart_direct_object_reference, parse_document_journal_registered_documents,
+    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
+    parse_help_blob_pages, parse_http_service_url_templates_from_text,
+    parse_information_register_child_value_types, parse_information_register_dimension_payload,
+    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
+    parse_information_register_owner_header, parse_information_register_uuid,
+    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
+    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
+    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
+    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
+    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
+    uuid_like_values,
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -557,7 +558,9 @@ fn metadata_child_declares_password_mode(
     marker_start: usize,
     child_uuid: &str,
 ) -> Option<bool> {
-    for fields in metadata_object_field_candidates_around_header(text, marker_start, child_uuid) {
+    for (_, fields) in
+        metadata_object_field_candidates_around_header(text, marker_start, child_uuid)
+    {
         let Some(header_index) = metadata_header_field_index(&fields, child_uuid) else {
             continue;
         };
@@ -1941,7 +1944,7 @@ pub(super) fn standalone_child_reference(
         ));
     }
     if owner_kind == ibcmd_format_schema::task::KIND
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         // The historical wrapper shares its revision with ordinary task
         // attributes. The parent collection identifies it without rewriting
@@ -1958,7 +1961,7 @@ pub(super) fn standalone_child_reference(
         }
     }
     if owner_kind == "DataProcessor"
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
         && is_offset_inside_tabular_section_attribute_list(text, marker_start)
         && let Some((tabular_section, tabular_end)) =
             preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)
@@ -1971,16 +1974,14 @@ pub(super) fn standalone_child_reference(
             tabular_section.name, child.name
         ));
     }
-    if owner_kind == "DataProcessor"
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
-    {
+    if owner_kind == "DataProcessor" && is_offset_inside_attribute_body(text, marker_start) {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
             child.name
         ));
     }
     if metadata_kind_uses_code27_attributes(owner_kind)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -1989,7 +1990,7 @@ pub(super) fn standalone_child_reference(
     }
     if metadata_kind_uses_code4_attributes(owner_kind)
         && is_offset_inside_metadata_object_code(text, marker_start, 4)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -1998,7 +1999,7 @@ pub(super) fn standalone_child_reference(
     }
     if owner_kind == "BusinessProcess"
         && is_offset_inside_metadata_object_code(text, marker_start, 3)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
         && !is_offset_inside_metadata_object_code(text, marker_start, 8)
     {
         return Some(format!(
@@ -2562,10 +2563,8 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
 /// master flag. The one consumer needs the declaration order because it selects
 /// a dimension positionally.
 ///
-/// Order and flag both come from the metadata emitter's own calls -- the same
-/// header walk and the same `parse_information_register_dimension_payload` that
-/// decides what the register's `Dimension` elements say -- so the index cannot
-/// name a dimension the export does not write, nor order them differently.
+/// The header walk preserves declaration order. The attribute IR decoder
+/// validates each complete dimension and supplies its Master flag.
 pub(super) fn build_information_register_master_dimension_index_from_texts(
     rows: &[MetadataTextRow],
     type_index: &BTreeMap<String, String>,
@@ -2640,7 +2639,7 @@ fn information_register_master_dimension_entry(
             if !declared_dimension {
                 continue;
             }
-            let Some((_, properties)) = parse_information_register_dimension_payload(
+            let Some(master) = parse_information_register_dimension_payload(
                 &row.text,
                 marker_start,
                 &field,
@@ -2654,7 +2653,7 @@ fn information_register_master_dimension_entry(
                 continue;
             };
             decoded_dimensions += 1;
-            dimension_scan.push(Some((field.name, properties.master == Some(true))));
+            dimension_scan.push(Some((field.name, master)));
         }
         // An empty vector is a decoded declaration too: it proves the register
         // has no master dimensions. It is inserted only when every dimension

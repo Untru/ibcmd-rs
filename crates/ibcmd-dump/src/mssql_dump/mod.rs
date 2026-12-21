@@ -89,7 +89,6 @@ use ibcmd_platform_spec::adapters::mssql_legacy::{
     MssqlLegacyAdapter,
 };
 
-mod legacy_child;
 use ibcmd_dump_readers::additional_indexes;
 #[doc(hidden)]
 pub mod args;
@@ -10094,6 +10093,37 @@ fn is_offset_inside_metadata_object_code(text: &str, offset: usize, code: u32) -
         .unwrap_or(false)
 }
 
+/// Name discovery accepts partial current descriptors. For older spellings
+/// require a complete attribute body, so an unrelated enclosing record with
+/// the same numeric tag cannot turn an ordinary header into an attribute.
+fn is_offset_inside_attribute_body(text: &str, offset: usize) -> bool {
+    use ibcmd_format_schema::basic_feature::{BODY_REV_27_SLOTS, BODY_REVISIONS};
+
+    BODY_REVISIONS.iter().any(|revision| {
+        let marker = format!("{{{},", revision.revision_tag);
+        let Some(start) = text[..offset].rfind(&marker) else {
+            return false;
+        };
+        if scan_1c_braced_value(text, start).is_none_or(|end| offset >= end) {
+            return false;
+        }
+        if revision.arity == BODY_REV_27_SLOTS.len() {
+            return true;
+        }
+        let Some(fields) = split_1c_braced_fields(text, start) else {
+            return false;
+        };
+        let [_, typed, ..] = fields.as_slice() else {
+            return false;
+        };
+        fields.len() == revision.arity
+            && matches!(
+                split_1c_braced_fields(typed.trim(), 0).as_deref(),
+                Some([tag, header, _]) if tag.trim() == "2" && header.trim().starts_with('{')
+            )
+    })
+}
+
 fn enclosing_metadata_header_for_code(
     text: &str,
     offset: usize,
@@ -10281,58 +10311,6 @@ impl<'a> InformationRegisterOwnerFields<'a> {
     fn get(&self, index: usize) -> Option<&'a str> {
         self.logical.get(index).copied()
     }
-}
-
-#[allow(dead_code)]
-#[derive(Clone)]
-struct MetadataChildProperties {
-    password_mode: bool,
-    format: Vec<(String, String)>,
-    edit_format: Vec<(String, String)>,
-    tooltip: Vec<(String, String)>,
-    mark_negatives: bool,
-    mask: String,
-    multi_line: bool,
-    extended_edit: bool,
-    min_value: Option<String>,
-    max_value: Option<String>,
-    fill_from_filling_value: bool,
-    emit_fill_from_filling_value: bool,
-    fill_value: Option<MetadataChildFillValue>,
-    emit_fill_value: bool,
-    fill_checking: &'static str,
-    choice_folders_and_items: Option<&'static str>,
-    choice_parameter_links: Option<Vec<MetadataChoiceParameterLink>>,
-    choice_parameters: Option<Vec<MetadataChoiceParameter>>,
-    self_close_empty_choice_parameter_refs: bool,
-    quick_choice: Option<&'static str>,
-    create_on_input: Option<&'static str>,
-    choice_form: Option<MetadataChoiceForm>,
-    link_by_type_empty: bool,
-    link_by_type: Option<MetadataChildLinkByType>,
-    choice_history_on_input: Option<&'static str>,
-    master: Option<bool>,
-    main_filter: Option<bool>,
-    balance: Option<bool>,
-    accounting_flag: Option<String>,
-    ext_dimension_accounting_flag: Option<String>,
-    deny_incomplete_values: Option<bool>,
-    use_mode: Option<&'static str>,
-    indexing: Option<&'static str>,
-    full_text_search: Option<&'static str>,
-    data_history: Option<&'static str>,
-    type_reduction_mode: Option<&'static str>,
-    /// `<BinaryDataStorageLocationUse>`, present only when the field's own
-    /// slot says so.
-    ///
-    /// One occurrence on the whole stand -- Документооборот КОРП 3.0.21.3's
-    /// `InformationRegisters/ОчередьОбновленияАдреснойКниги` resource
-    /// `ПараметрыОбновления` -- against 820 other ValueStorage-typed register
-    /// fields across five configurations that write neither the slot nor the
-    /// element, which is what rules the type out as the trigger.
-    binary_data_storage_location_use: Option<&'static str>,
-    update_data_history_immediately_after_write: Option<bool>,
-    execute_after_write_data_history_version_processing: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -12883,7 +12861,7 @@ fn register_child_object_tag(kind: &str, text: &str, marker_start: usize) -> Opt
         return None;
     }
     if kind == OwnedFormFamily::InformationRegister.as_str()
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         if is_offset_inside_metadata_object_code(text, marker_start, 9) {
             return Some("Dimension");
@@ -12942,7 +12920,7 @@ fn register_child_object_tag(kind: &str, text: &str, marker_start: usize) -> Opt
         return Some("Resource");
     }
     if is_offset_inside_metadata_object_code(text, marker_start, 4)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some("Attribute");
     }
@@ -13036,20 +13014,24 @@ fn parse_information_register_dimension_payload(
     object_refs: &BTreeMap<String, String>,
     form_refs: &BTreeMap<String, FormSourceReference>,
     preserve_raw_data_paths: bool,
-) -> Option<(Vec<ConstantValueType>, MetadataChildProperties)> {
+) -> Option<bool> {
     let mut parsed =
         metadata_object_field_candidates_around_header(text, marker_start, &child_header.uuid)
             .into_iter()
-            .filter_map(|fields| {
-                parse_information_register_dimension_payload_from_fields(
-                    &fields,
+            .filter_map(|(record, fields)| {
+                information_register_index_wrapper(&fields, "Dimension")?;
+                let dimension = decode_information_register_dimension(
+                    record,
                     child_header,
                     owner_name,
                     type_index,
                     object_refs,
                     form_refs,
                     preserve_raw_data_paths,
-                )
+                )?;
+                dimension
+                    .get(ibcmd_format_schema::information_register::F_MASTER)?
+                    .as_bool()
             });
     let value = parsed.next()?;
     if parsed.next().is_some() {
@@ -13080,69 +13062,97 @@ fn information_register_index_wrapper(
     attribute_wrapper_revision(kind, revision, fields.len())
 }
 
-fn parse_information_register_dimension_payload_from_fields(
-    fields: &[&str],
+/// Only the Master flag is consumed. Resolve reference-bearing fields with
+/// the index's own owner, form and data-path checks below. Their validation
+/// must still fail the entire dimension before any later one can move up.
+fn decode_information_register_dimension(
+    record: &str,
     child_header: &MetadataHeader,
     owner_name: &str,
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     form_refs: &BTreeMap<String, FormSourceReference>,
     preserve_raw_data_paths: bool,
-) -> Option<(Vec<ConstantValueType>, MetadataChildProperties)> {
-    use ibcmd_format_schema::{
-        SlotAccounting, basic_db_object as db, basic_feature as feature, basic_register,
-        information_register as register,
-    };
+) -> Option<ibcmd_ir::IrObject> {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, SlotAccounting, basic_feature as feature};
+    use ibcmd_ir::{db_object_codec::decode_attribute_item, typed_value::OwnerContext};
+    use ibcmd_restructure::brace::{Brace, parse_row};
 
-    let revision = information_register_index_wrapper(fields, "Dimension")?;
-    let common_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
-    let value_types = information_register_child_types(&common_fields, child_header, type_index)?;
-    let mut properties = parse_information_register_common_child_properties(
-        &common_fields,
-        OwnedFormFamily::InformationRegister.as_str(),
-        owner_name,
-        type_index,
-        object_refs,
-        form_refs,
-        preserve_raw_data_paths,
-    )?;
-
-    // The oldest wrapper omits DataHistory and both older ones omit
-    // TypeReductionMode. A present but invalid field must still reject the
-    // whole declaration, so the master index cannot move later dimensions up.
-    properties.data_history = Some("Use");
-    properties.type_reduction_mode = Some("TransformValues");
-    for (slot, raw) in revision.slots.iter().zip(fields) {
-        let value = raw.trim();
-        match *slot {
-            SlotAccounting::RevisionTag | SlotAccounting::IgnoredWithoutOutput => {}
-            SlotAccounting::Field(register::F_MASTER) => {
-                properties.master = Some(parse_1c_bool_field(Some(value))?);
-            }
-            SlotAccounting::Field(basic_register::F_DENY_INCOMPLETE_VALUES) => {
-                properties.deny_incomplete_values = Some(parse_1c_bool_field(Some(value))?);
-            }
-            SlotAccounting::Field(feature::F_INDEXING) => {
-                properties.indexing = Some(feature::INDEXING_VALUES.from_brace(value)?.xml?);
-            }
-            SlotAccounting::Field(register::F_MAIN_FILTER) => {
-                properties.main_filter = Some(parse_1c_bool_field(Some(value))?);
-            }
-            SlotAccounting::Field(feature::F_FULL_TEXT_SEARCH) => {
-                properties.full_text_search = Some(db::USE_DONT_USE_VALUES.from_brace(value)?.xml?);
-            }
-            SlotAccounting::Field(db::F_DATA_HISTORY) => {
-                properties.data_history = Some(db::USE_DONT_USE_VALUES.from_brace(value)?.xml?);
-            }
-            SlotAccounting::Field(register::F_TYPE_REDUCTION_MODE) => {
-                properties.type_reduction_mode =
-                    Some(feature::TYPE_REDUCTION_MODE_VALUES.from_brace(value)?.xml?);
-            }
-            _ => return None,
+    struct DimensionIndex;
+    impl ibcmd_ir::RefResolver for DimensionIndex {
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn name_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn defer_indexed_fields(&self) -> bool {
+            true
         }
     }
-    properties.master?;
-    Some((value_types, properties))
+
+    let wrapper = split_1c_braced_fields(record, 0)?;
+    let [_, common, ..] = wrapper.as_slice() else {
+        return None;
+    };
+    let fields = split_1c_braced_fields(common, 0)?;
+    information_register_child_types(&fields, child_header, type_index)?;
+    let owner_kind = OwnedFormFamily::InformationRegister.as_str();
+    let owner = OwnerContext {
+        kind: owner_kind,
+        full_name: &format!("{owner_kind}.{owner_name}"),
+    };
+    // The index sees the wrapper in isolation. All supported profiles share
+    // these dimension fields and select their slots by stored revision.
+    let item = Brace::list(vec![parse_row(record.as_bytes()).ok()?]);
+    let dimension = decode_attribute_item(
+        &item,
+        ObjectKind::InformationRegisterDimension,
+        ProfileId::V8_3_27,
+        owner,
+        &DimensionIndex,
+    )
+    .ok()?;
+    let revision = feature::attribute_body_revision(fields.first()?.trim(), fields.len())?;
+    for (slot, raw) in revision.slots.iter().zip(&fields) {
+        let SlotAccounting::Field(field) = *slot else {
+            continue;
+        };
+        match field {
+            feature::F_MIN_VALUE | feature::F_MAX_VALUE => {
+                parse_information_register_bound(raw)?;
+            }
+            feature::F_FILL_VALUE => {
+                parse_information_register_fill_value(raw, type_index, object_refs)?;
+            }
+            feature::F_CHOICE_FORM => {
+                parse_information_register_choice_form(raw, type_index, object_refs, form_refs)?;
+            }
+            feature::F_CHOICE_PARAMETER_LINKS => {
+                parse_information_register_choice_parameter_links(
+                    raw,
+                    owner_kind,
+                    owner_name,
+                    object_refs,
+                    preserve_raw_data_paths,
+                )?;
+            }
+            feature::F_LINK_BY_TYPE => {
+                parse_information_register_link_by_type(
+                    raw,
+                    owner_kind,
+                    owner_name,
+                    object_refs,
+                    preserve_raw_data_paths,
+                )?;
+            }
+            feature::F_CHOICE_PARAMETERS => {
+                parse_information_register_choice_parameters(raw, type_index, object_refs)?;
+            }
+            _ => {}
+        }
+    }
+    Some(dimension)
 }
 
 fn parse_information_register_child_value_types(
@@ -13155,7 +13165,7 @@ fn parse_information_register_child_value_types(
     let mut parsed =
         metadata_object_field_candidates_around_header(text, marker_start, &child_header.uuid)
             .into_iter()
-            .filter_map(|fields| {
+            .filter_map(|(_, fields)| {
                 parse_information_register_child_value_types_from_fields(
                     &fields,
                     child_header,
@@ -13186,19 +13196,16 @@ fn information_register_child_types(
     child_header: &MetadataHeader,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    if common_fields.len() != 23 || common_fields.first()?.trim() != "27" {
-        return None;
-    }
+    ibcmd_format_schema::basic_feature::attribute_body_revision(
+        common_fields.first()?.trim(),
+        common_fields.len(),
+    )?;
     let typed_header = split_1c_braced_fields(common_fields.get(1)?, 0)?;
     if typed_header.len() != 3 || typed_header.first()?.trim() != "2" {
         return None;
     }
     let header_fields = split_1c_braced_fields(typed_header.get(1)?, 0)?;
-    // Same code27 short-wrapper omission as `register_common_child_header_
-    // matches` just above and `parse_metadata_code27_payload_fields`
-    // (`06249bd`) -- another hand reimplementation of the same
-    // `{27,{2,header,{"Pattern",...}}}` shape, this time for
-    // InformationRegister Resource/Attribute/Dimension value types.
+    // The index accepts both measured header spellings.
     let header_has_trailing_default = match header_fields.len() {
         9 => true,
         8 => false,
@@ -13376,136 +13383,6 @@ fn stable_partition_metadata_types(value_types: Vec<ConstantValueType>) -> Vec<C
         .partition(|value_type| !matches!(value_type, ConstantValueType::ReferenceTypeSet { .. }));
     ordinary.extend(type_sets);
     ordinary
-}
-
-fn parse_information_register_common_child_properties(
-    fields: &[&str],
-    owner_kind: &str,
-    owner_name: &str,
-    type_index: &BTreeMap<String, String>,
-    object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
-    preserve_raw_data_paths: bool,
-) -> Option<MetadataChildProperties> {
-    if fields.len() != 23 || fields.first()?.trim() != "27" {
-        return None;
-    }
-    let min_value = parse_information_register_bound(fields.get(8)?)?;
-    let max_value = parse_information_register_bound(fields.get(9)?)?;
-    let link_by_type = parse_information_register_link_by_type(
-        fields.get(15)?,
-        owner_kind,
-        owner_name,
-        object_refs,
-        preserve_raw_data_paths,
-    )?;
-    Some(MetadataChildProperties {
-        password_mode: parse_1c_bool_field(Some(fields.get(2)?))?,
-        format: parse_information_register_localized_value(fields.get(3)?)?,
-        edit_format: parse_information_register_localized_value(fields.get(18)?)?,
-        tooltip: parse_information_register_localized_value(fields.get(4)?)?,
-        mark_negatives: parse_1c_bool_field(Some(fields.get(5)?))?,
-        mask: parse_1c_quoted_string(fields.get(6)?.trim())?,
-        multi_line: parse_1c_bool_field(Some(fields.get(7)?))?,
-        extended_edit: parse_1c_bool_field(Some(fields.get(17)?))?,
-        min_value,
-        max_value,
-        fill_from_filling_value: parse_1c_bool_field(Some(fields.get(20)?))?,
-        emit_fill_from_filling_value: true,
-        fill_value: Some(parse_information_register_fill_value(
-            fields.get(19)?,
-            type_index,
-            object_refs,
-        )?),
-        emit_fill_value: true,
-        fill_checking: match fields.get(13)?.trim() {
-            "0" => "DontCheck",
-            "1" => "ShowError",
-            _ => return None,
-        },
-        choice_folders_and_items: Some(match fields.get(10)?.trim() {
-            "0" => "Items",
-            "1" => "Folders",
-            "2" => "FoldersAndItems",
-            _ => return None,
-        }),
-        choice_parameter_links: Some(parse_information_register_choice_parameter_links(
-            fields.get(14)?,
-            owner_kind,
-            owner_name,
-            object_refs,
-            preserve_raw_data_paths,
-        )?),
-        choice_parameters: Some(parse_information_register_choice_parameters(
-            fields.get(16)?,
-            type_index,
-            object_refs,
-        )?),
-        // WMS5's `МодульWebОбмена_ERP25.cf` InformationRegister
-        // `ШтрихкодыНоменклатуры`, resource `Номенклатура`: native emits
-        // `<v8:Value xsi:type="xr:DesignTimeRef"/>` (self-closed) for each
-        // empty entry of a `ChoiceParameters` `FixedArray`, matching
-        // `parse_document_child_properties`'s already-proven `true` -- not
-        // the open/close form. Neither retained native-evidence corpus
-        // (БСП demo, УТ) has an InformationRegister with an empty
-        // DesignTimeRef inside a FixedArray choice parameter at all (zero
-        // matches either way), so this was never evidenced either way
-        // before; it just inherited the open/close default.
-        self_close_empty_choice_parameter_refs: true,
-        quick_choice: Some(match fields.get(12)?.trim() {
-            "0" => "DontUse",
-            "1" => "Use",
-            "2" => "Auto",
-            _ => return None,
-        }),
-        create_on_input: Some(ibcmd_schema::metadata_storage_facts::auto_use_mode_xml(
-            fields.get(21)?,
-        )?),
-        choice_form: Some(parse_information_register_choice_form(
-            fields.get(11)?,
-            type_index,
-            object_refs,
-            form_refs,
-        )?),
-        link_by_type_empty: link_by_type.is_none(),
-        link_by_type,
-        choice_history_on_input: Some(match fields.get(22)?.trim() {
-            "0" => "Auto",
-            "1" => "DontUse",
-            _ => return None,
-        }),
-        master: None,
-        main_filter: None,
-        balance: None,
-        accounting_flag: None,
-        ext_dimension_accounting_flag: None,
-        deny_incomplete_values: None,
-        use_mode: None,
-        indexing: None,
-        full_text_search: None,
-        data_history: None,
-        type_reduction_mode: None,
-        binary_data_storage_location_use: None,
-        update_data_history_immediately_after_write: None,
-        execute_after_write_data_history_version_processing: None,
-    })
-}
-
-fn parse_information_register_localized_value(value: &str) -> Option<Vec<(String, String)>> {
-    let fields = split_1c_braced_fields(value, 0)?;
-    let count = fields.first()?.trim().parse::<usize>().ok()?;
-    let expected_len = count.checked_mul(2)?.checked_add(1)?;
-    if fields.len() != expected_len {
-        return None;
-    }
-    let mut result = Vec::with_capacity(count);
-    for pair in fields[1..].chunks_exact(2) {
-        result.push((
-            parse_1c_quoted_string(pair[0].trim())?,
-            parse_1c_quoted_string(pair[1].trim())?,
-        ));
-    }
-    Some(result)
 }
 
 fn parse_information_register_bound(value: &str) -> Option<Option<String>> {
@@ -14306,9 +14183,9 @@ fn metadata_object_field_candidates_around_header<'a>(
     text: &'a str,
     marker_start: usize,
     uuid: &str,
-) -> Vec<Vec<&'a str>> {
+) -> Vec<(&'a str, Vec<&'a str>)> {
     let mut search_end = marker_start;
-    let mut candidates = Vec::<(usize, Vec<&'a str>)>::new();
+    let mut candidates = Vec::new();
     while let Some(start) = text[..search_end].rfind('{') {
         search_end = start;
         let Some(end) = scan_1c_braced_value(text, start) else {
@@ -14341,10 +14218,10 @@ fn metadata_object_field_candidates_around_header<'a>(
         if metadata_header_field_index(&fields, uuid).is_none() {
             continue;
         }
-        candidates.push((end.saturating_sub(start), fields));
+        candidates.push((&text[start..end], fields));
     }
-    candidates.sort_by_key(|(span, _)| *span);
-    candidates.into_iter().map(|(_, fields)| fields).collect()
+    candidates.sort_by_key(|(record, _)| record.len());
+    candidates
 }
 
 fn parse_metadata_type_pattern_from_child_field_with_builtin(

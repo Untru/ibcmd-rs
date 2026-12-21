@@ -18641,7 +18641,10 @@ fn information_register_typed_envelopes_require_exact_platform_type_ids() {
 #[test]
 fn information_register_collection_counts_fail_closed_on_overflow() {
     let max = usize::MAX;
-    assert!(parse_information_register_localized_value(&format!("{{{max}}}")).is_none());
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let body = information_register_common_child_for_test(uuid)
+        .replace(r#"{1,"en","Tip"}"#, &format!("{{{max}}}"));
+    assert!(dimension_for_test(&format!("{{6,{body},1,0,2,0,1}}"), uuid).is_none());
     assert!(
         parse_information_register_choice_parameter_links(
             &format!("{{5006,{max}}}"),
@@ -18709,31 +18712,98 @@ fn information_register_type_index_retains_its_attribute_boundary() {
     assert!(read("3").is_none());
 }
 
+fn dimension_for_test(record: &str, uuid: &str) -> Option<ibcmd_ir::IrObject> {
+    decode_information_register_dimension(
+        record,
+        &information_register_child_header_for_test(uuid),
+        "Rates",
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+    )
+}
+
 #[test]
-fn information_register_master_index_respects_wrapper_revisions() {
+fn information_register_indexes_read_both_stored_attribute_bodies() {
     let uuid = "22222222-2222-4222-8222-222222222222";
-    let common = information_register_common_child_for_test(uuid);
     let header = information_register_child_header_for_test(uuid);
-    let decode = |rev: &str, tail: &str| {
-        let record = format!("{{{rev},{common},{tail}}}");
-        let fields = split_1c_braced_fields(&record, 0).unwrap();
-        let (_, p) = parse_information_register_dimension_payload_from_fields(
-            &fields,
+    let current = information_register_common_child_for_test(uuid);
+    let old = current
+        .replacen("{27,", "{25,", 1)
+        .replace(",1,2,1}", ",1}");
+    let incomplete = format!("{}}}", old.strip_suffix(",1}").unwrap());
+    let read = |body: &str| {
+        let record = format!("{{9,{body},1,0,0,1,1,1}}");
+        let marker = record.find(&format!("{{1,0,{uuid}}}")).unwrap();
+        let types = parse_information_register_child_value_types(
+            &record,
+            marker,
+            &header,
+            "Dimension",
+            &BTreeMap::new(),
+        );
+        let master = parse_information_register_dimension_payload(
+            &record,
+            marker,
             &header,
             "Rates",
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             false,
-        )?;
+        );
+        (
+            is_offset_inside_attribute_body(&record, marker),
+            types,
+            master,
+        )
+    };
+    let expected = read(&current);
+    assert!(expected.0);
+    assert!(expected.1.is_some());
+    assert_eq!(expected.2, Some(true));
+    assert_eq!(read(&old), expected);
+    assert_eq!(read(&incomplete), (false, None, None));
+    assert_eq!(read(&old.replace("{3,0,0}", "{3,0,1}")).2, None);
+}
+
+#[test]
+fn information_register_master_index_respects_wrapper_revisions() {
+    use ibcmd_format_schema::{
+        ObjectKind, ProfileId, ResolvedSchema, basic_db_object as db, basic_feature as feature,
+        basic_register, information_register as register,
+    };
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let decode = |rev: &str, tail: &str| {
+        let record = format!("{{{rev},{common},{tail}}}");
+        let dimension = dimension_for_test(&record, uuid)?;
+        let schema = ResolvedSchema::resolve_cached(
+            ObjectKind::InformationRegisterDimension,
+            ProfileId::V8_3_27,
+        );
+        let value = |id| {
+            let field = schema.field(id)?;
+            let text = match dimension.get(id) {
+                Some(value) => value.as_str()?,
+                None => field.xml.default_xml?,
+            };
+            let ibcmd_format_schema::ValueKind::Enum(values) = field.value_kind else {
+                return None;
+            };
+            values.from_xml(Some(text))?.xml
+        };
         Some((
-            p.master?,
-            p.deny_incomplete_values?,
-            p.indexing?,
-            p.main_filter?,
-            p.full_text_search?,
-            p.data_history?,
-            p.type_reduction_mode?,
+            dimension.get(register::F_MASTER)?.as_bool()?,
+            dimension
+                .get(basic_register::F_DENY_INCOMPLETE_VALUES)?
+                .as_bool()?,
+            value(feature::F_INDEXING)?,
+            dimension.get(register::F_MAIN_FILTER)?.as_bool()?,
+            value(feature::F_FULL_TEXT_SEARCH)?,
+            value(db::F_DATA_HISTORY)?,
+            value(register::F_TYPE_REDUCTION_MODE)?,
         ))
     };
     assert_eq!(
@@ -18788,25 +18858,20 @@ fn information_register_master_index_respects_wrapper_revisions() {
 fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
     let child_uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(child_uuid);
-    let header = information_register_child_header_for_test(child_uuid);
+    use ibcmd_format_schema::information_register::{F_MASTER, F_TYPE_REDUCTION_MODE};
     let decode = |mode: &str| {
         let record = format!("{{10,{common},1,0,0,1,1,1,{mode}}}");
-        let fields = split_1c_braced_fields(&record, 0).unwrap();
-        parse_information_register_dimension_payload_from_fields(
-            &fields,
-            &header,
-            "Rates",
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            false,
-        )
-        .map(|(_, properties)| (properties.type_reduction_mode, properties.master))
+        dimension_for_test(&record, child_uuid)
     };
-    let first = decode("2");
-    assert_eq!(first, Some((Some("Deny"), Some(true))));
+    let first = decode("2").unwrap();
+    assert_eq!(
+        first.get(F_TYPE_REDUCTION_MODE).unwrap().as_str(),
+        Some("Deny")
+    );
+    let master = first.get(F_MASTER).unwrap().as_bool().unwrap();
+    assert!(master);
     let scan = [
-        first.map(|(_, master)| ("First".to_string(), master == Some(true))),
+        Some(("First".to_string(), master)),
         Some(("Next".to_string(), true)),
     ];
     assert_eq!(
@@ -18821,22 +18886,8 @@ fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
 fn information_register_child_payload_fails_closed_on_shape_errors() {
     let child_uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(child_uuid);
-    let header = information_register_child_header_for_test(child_uuid);
-
     let unrelated_code9 = format!("{{9,{common},1,0,0,1,1,1,0,0}}");
-    let fields = split_1c_braced_fields(&unrelated_code9, 0).unwrap();
-    assert!(
-        parse_information_register_dimension_payload_from_fields(
-            &fields,
-            &header,
-            "Rates",
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            false,
-        )
-        .is_none()
-    );
+    assert!(dimension_for_test(&unrelated_code9, child_uuid).is_none());
 
     assert!(
         parse_information_register_choice_parameter_links(
