@@ -19115,6 +19115,45 @@ fn flat_configuration_fixture() -> (String, String, BTreeMap<String, String>) {
 }
 
 #[test]
+fn root_audit_corrects_only_known_families_from_valid_sections() {
+    use ibcmd_format_schema::configuration_root::DOCUMENT_CLASS_ID;
+    let (uuid, text, refs) = flat_configuration_fixture();
+    let text = text.replace(
+        "30000000-0000-4000-8000-000000000001",
+        &DOCUMENT_CLASS_ID.to_ascii_uppercase(),
+    );
+    let row = |file_name, text| MetadataTextRow {
+        file_name,
+        text,
+        object_code: None,
+        header: None,
+        kind: None,
+        folder: None,
+    };
+    let mut audit = MetadataTextRowsAudit::default();
+    audit.rows.push(row(uuid, text.replacen("},7,", "},6,", 1)));
+    for id in refs.keys() {
+        audit.rows.push(row(id.clone(), String::new()));
+        audit
+            .misses
+            .insert(id.clone(), MetadataExtractionMissReason::Family);
+    }
+    // An incomplete section list cannot repair a missing family classification.
+    assert_ne!(audit.rows[0].text, text);
+    correct_metadata_kinds_from_root(&mut audit);
+    assert_eq!(audit.misses.len(), refs.len());
+
+    audit.rows[0].text = text;
+    correct_metadata_kinds_from_root(&mut audit);
+    for row in &audit.rows[1..] {
+        let known = refs[&row.file_name].starts_with("Document.");
+        assert_eq!(row.kind.as_deref(), known.then_some("Document"));
+        assert_eq!(row.folder, known.then_some("Documents"));
+        assert_eq!(audit.misses.contains_key(&row.file_name), !known);
+    }
+}
+
+#[test]
 fn configuration_reference_requires_identity_and_exact_root_slots() {
     let identity = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let object_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

@@ -6343,15 +6343,23 @@ fn audit_model_rows(
 /// a chart of calculation types in БСП 3.1 and ДО; an unreadable common form
 /// as a common picture) -- the root is the configuration's own statement.
 fn correct_metadata_kinds_from_root(audit: &mut MetadataTextRowsAudit) {
-    let Some(root) = audit
+    let Some(layout) = audit
         .rows
         .iter()
-        .find(|row| is_configuration_root_row(&row.text, &row.file_name))
+        .find_map(|row| parse_configuration_root_layout(&row.text, &row.file_name))
     else {
         return;
     };
-    let mut kinds = BTreeMap::<String, &'static str>::new();
-    collect_root_family_kinds(&root.text, &mut kinds);
+    // Use only the declared families of validated sections. A nested list
+    // in a property is not a declaration of top-level objects.
+    let mut kinds = HashMap::new();
+    for family in layout.child_families {
+        if let Some(kind) = family.kind {
+            for uuid in family.children {
+                kinds.entry(uuid).or_insert(kind);
+            }
+        }
+    }
     for row in &mut audit.rows {
         let Some(kind) = kinds.get(&row.file_name) else {
             continue;
@@ -6366,30 +6374,6 @@ fn correct_metadata_kinds_from_root(audit: &mut MetadataTextRowsAudit) {
         row.folder = Some(folder);
         if audit.misses.get(&row.file_name) == Some(&MetadataExtractionMissReason::Family) {
             audit.misses.remove(&row.file_name);
-        }
-    }
-}
-
-fn collect_root_family_kinds(text: &str, kinds: &mut BTreeMap<String, &'static str>) {
-    let Some(fields) = split_1c_braced_fields(text.trim(), 0) else {
-        return;
-    };
-    if fields.len() >= 2
-        && let Some(kind) =
-            ibcmd_metadata_model::metadata_model::export::names::root_class_kind(fields[0].trim())
-        && fields[1].trim().parse::<usize>().ok() == Some(fields.len() - 2)
-    {
-        for child in &fields[2..] {
-            if let Some(uuid) = parse_non_zero_uuid(child.trim()) {
-                kinds.entry(uuid).or_insert(kind);
-            }
-        }
-        return;
-    }
-    for field in &fields {
-        let field = field.trim();
-        if field.starts_with('{') {
-            collect_root_family_kinds(field, kinds);
         }
     }
 }
@@ -10435,7 +10419,13 @@ struct ConfigurationContainedObject {
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ConfigurationRootLayout {
     contained_objects: Vec<ConfigurationContainedObject>,
-    child_families: Vec<Vec<String>>,
+    child_families: Vec<ConfigurationFamily>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct ConfigurationFamily {
+    kind: Option<&'static str>,
+    children: Vec<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

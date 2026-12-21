@@ -1,13 +1,14 @@
 use super::{
-    BTreeMap, BTreeSet, ConfigRow, ConfigurationContainedObject, ConfigurationRootChildObject,
-    ConfigurationRootLayout, ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
-    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, DefinedTypeIndexFields, FormSourceReference,
-    InfobaseConfigSourceVersion, InformationRegisterFieldReference,
-    InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
-    MetadataCommandReference, MetadataHeader, MetadataObjectReferenceIndexes, MetadataTextRow,
-    MetadataTypeSetLeafIndex, OwnerFields, Path, PathBuf, Result, SourceAsset, SourceAssetKind,
-    StandaloneContentReferences, SubsystemSourceReference, TemplateSourceReference,
-    WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows, builtin_type_reference,
+    BTreeMap, BTreeSet, ConfigRow, ConfigurationContainedObject, ConfigurationFamily,
+    ConfigurationRootChildObject, ConfigurationRootLayout, ConstantValueType,
+    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
+    DefinedTypeIndexFields, FormSourceReference, InfobaseConfigSourceVersion,
+    InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
+    InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
+    MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, OwnerFields, Path,
+    PathBuf, Result, SourceAsset, SourceAssetKind, StandaloneContentReferences,
+    SubsystemSourceReference, TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID,
+    build_metadata_text_rows, builtin_type_reference,
     chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
     contains_metadata_header_uuid_between, enclosing_metadata_header_for_code,
     form_source_reference_name, indexed_owner_fields, inflate_raw_deflate,
@@ -33,6 +34,7 @@ use super::{
     scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
     uuid_like_values,
 };
+use ibcmd_format_schema::configuration_root::{ROOT_SECTIONS, root_class_kind};
 use ibcmd_format_schema::{basic_db_object as db, catalog, constant};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -1430,7 +1432,7 @@ pub(super) fn configuration_root_metadata_file_names_from_texts(
             layout
                 .child_families
                 .iter()
-                .flat_map(|family| family.iter().cloned()),
+                .flat_map(|family| family.children.iter().cloned()),
         );
         roots = Some(current);
     }
@@ -1455,7 +1457,7 @@ pub(super) fn build_configuration_root_child_order_from_texts(
             continue;
         };
         for family in &layout.child_families {
-            for (order, uuid) in family.iter().enumerate() {
+            for (order, uuid) in family.children.iter().enumerate() {
                 index.entry(uuid.clone()).or_insert(order);
             }
         }
@@ -3744,8 +3746,6 @@ fn is_configuration_root_synonym_field(field: Option<&str>) -> bool {
             .all(|field| parse_1c_quoted_string(field.trim()).is_some())
 }
 
-const CONFIGURATION_CONTAINED_OBJECT_COUNT: usize = 7;
-
 /// The evidenced Configuration root envelope shared by every root consumer:
 /// `{2,{Identity},N,<section 1>...<section N>,{footer}}` — a flat field list
 /// whose declared section count must match the actual slots exactly (see
@@ -3789,12 +3789,10 @@ fn parse_configuration_root_envelope(text: &str) -> Option<ConfigurationRootEnve
     })
 }
 
-/// The configuration root record `uuid` (its layout reads).
-pub(super) fn is_configuration_root_row(text: &str, uuid: &str) -> bool {
-    parse_configuration_root_layout(text, uuid).is_some()
-}
-
-fn parse_configuration_root_layout(text: &str, uuid: &str) -> Option<ConfigurationRootLayout> {
+pub(super) fn parse_configuration_root_layout(
+    text: &str,
+    uuid: &str,
+) -> Option<ConfigurationRootLayout> {
     let envelope = parse_configuration_root_envelope(text)?;
     // Both evidenced footer variants carry the identical
     // `{ClassId,{1,{payload}}}` section shape the loop below decodes.
@@ -3808,8 +3806,7 @@ fn parse_configuration_root_layout(text: &str, uuid: &str) -> Option<Configurati
     // Any *other* footer shape already fails closed inside
     // `classify_configuration_root_footer`, which built this envelope.
     if envelope.identity != uuid
-        || !(CONFIGURATION_CONTAINED_OBJECT_COUNT - 1..=CONFIGURATION_CONTAINED_OBJECT_COUNT)
-            .contains(&envelope.sections.len())
+        || !(ROOT_SECTIONS.len() - 1..=ROOT_SECTIONS.len()).contains(&envelope.sections.len())
         || !matches!(
             envelope.footer,
             ConfigurationRootFooter::Bare | ConfigurationRootFooter::Checksummed
@@ -3843,21 +3840,19 @@ fn parse_configuration_root_layout(text: &str, uuid: &str) -> Option<Configurati
     // one anyway, under an ObjectId it draws afresh on every load (1a3c6800-…,
     // then bcdb59fc-… for the same file) -- no export can match it; this one
     // derives it from the configuration so repeated exports agree.
-    let stored = contained_objects
-        .iter()
-        .map(|object| object.class_id.as_str())
-        .collect::<Vec<_>>();
-    if stored.len() < CONFIGURATION_CONTAINED_OBJECT_COUNT
-        && !CONFIGURATION_CONTAINED_OBJECT_CLASSES.starts_with(&stored)
+    let stored = contained_objects.len();
+    if stored < ROOT_SECTIONS.len()
+        && !contained_objects
+            .iter()
+            .zip(&ROOT_SECTIONS)
+            .all(|(object, section)| object.class_id == section.class_id)
     {
         return None;
     }
-    for class_id in CONFIGURATION_CONTAINED_OBJECT_CLASSES
-        .get(stored.len()..)
-        .unwrap_or_default()
-    {
+    for section in &ROOT_SECTIONS[stored..] {
+        let class_id = section.class_id;
         contained_objects.push(ConfigurationContainedObject {
-            class_id: (*class_id).to_owned(),
+            class_id: class_id.to_owned(),
             object_id: derived_uuid(&format!("{uuid}/{class_id}")),
         });
     }
@@ -3867,18 +3862,6 @@ fn parse_configuration_root_layout(text: &str, uuid: &str) -> Option<Configurati
         child_families,
     })
 }
-
-/// The root's contained objects by class, in the order every 7-section root
-/// stores them (`compiler::root::CONFIGURATION_SECTIONS`).
-const CONFIGURATION_CONTAINED_OBJECT_CLASSES: [&str; CONFIGURATION_CONTAINED_OBJECT_COUNT] = [
-    "9cd510cd-abfc-11d4-9434-004095e12fc7",
-    "9fcd25a0-4822-11d4-9414-008048da11f9",
-    "e3687481-0a87-462c-a166-9f34594f9bba",
-    "9de14907-ec23-4a07-96f0-85521cb6b53b",
-    "51f2d5d8-ea4d-4064-8892-82951750031e",
-    "e68182ea-4237-4383-967f-90c1e3370bc7",
-    "fb282519-d103-4dd3-bc12-cb271d631dfc",
-];
 
 /// A name-based (SHA-1, version 5 layout) uuid of `seed`.
 fn derived_uuid(seed: &str) -> String {
@@ -3974,7 +3957,7 @@ fn configuration_contained_object_ids(text: &str) -> Vec<String> {
     object_ids
 }
 
-fn configuration_family_sequence(text: &str, object_id: &str) -> Option<Vec<Vec<String>>> {
+fn configuration_family_sequence(text: &str, object_id: &str) -> Option<Vec<ConfigurationFamily>> {
     let mut candidates = Vec::new();
     collect_configuration_family_sequences(text, object_id, 0, &mut candidates);
     let minimum_depth = candidates.iter().map(|(depth, _)| *depth).min()?;
@@ -3990,7 +3973,7 @@ fn collect_configuration_family_sequences(
     text: &str,
     object_id: &str,
     depth: usize,
-    candidates: &mut Vec<(usize, Vec<Vec<String>>)>,
+    candidates: &mut Vec<(usize, Vec<ConfigurationFamily>)>,
 ) {
     let Some(fields) = split_1c_braced_fields(text, 0) else {
         return;
@@ -4004,7 +3987,7 @@ fn collect_configuration_family_sequences(
         else {
             continue;
         };
-        if family_count == 0 || fields.len() != count_index + family_count + 1 {
+        if family_count == 0 || fields.len() - count_index - 1 != family_count {
             continue;
         }
         if !fields[..count_index].iter().any(|field| {
@@ -4041,18 +4024,22 @@ fn collect_configuration_family_sequences(
     }
 }
 
-fn parse_configuration_family(text: &str) -> Option<Vec<String>> {
+fn parse_configuration_family(text: &str) -> Option<ConfigurationFamily> {
     let fields = split_1c_braced_fields(text, 0)?;
-    parse_non_zero_uuid(fields.first()?.trim())?;
+    let class_id = parse_non_zero_uuid(fields.first()?.trim())?;
     let child_count = fields.get(1)?.trim().parse::<usize>().ok()?;
-    if fields.len() != child_count + 2 {
+    if fields.len() - 2 != child_count {
         return None;
     }
-    fields
+    let children = fields
         .iter()
         .skip(2)
         .map(|field| parse_non_zero_uuid(field.trim()))
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(ConfigurationFamily {
+        kind: root_class_kind(&class_id),
+        children,
+    })
 }
 
 fn resolve_configuration_root_child_objects(
@@ -4064,6 +4051,7 @@ fn resolve_configuration_root_child_objects(
     let mut groups = Vec::new();
 
     for family in &layout.child_families {
+        let family = &family.children;
         if family.is_empty() {
             continue;
         }
