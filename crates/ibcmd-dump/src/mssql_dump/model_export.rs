@@ -211,7 +211,7 @@ fn model_tree(
 /// What each metadata row is, from the rows alone.
 pub(super) struct ModelPlan {
     /// Includes dependencies for names. Only selected rows can render early.
-    inputs: DescriptorInputs,
+    pub(super) inputs: DescriptorInputs,
     #[cfg(test)]
     descriptor_decodes: std::sync::atomic::AtomicUsize,
     version: String,
@@ -2204,7 +2204,7 @@ mod tests {
             assert_eq!(command.kind, "CommonModule");
             assert_eq!(command.name, "Модуль");
             assert!(command.use_standard_commands);
-            assert!(eds_export::build(&texts, version.as_str()).is_none());
+            assert!(eds_export::build(&texts, version.as_str(), &plan.inputs).is_none());
             assert!(eds_export::owner_names(&texts).is_empty());
             let stored = rows[0].binary_bytes().unwrap();
             assert!(plan.inputs[id].matches(&stored));

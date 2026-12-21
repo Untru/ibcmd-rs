@@ -3354,7 +3354,7 @@ fn dump_table_rows_with_options_mode(
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     let eds_export = extract_metadata_xml
-        .then(|| eds_export::build(metadata_texts, source_version.as_str()))
+        .then(|| eds_export::build(metadata_texts, source_version.as_str(), &descriptor_inputs))
         .flatten();
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
@@ -4846,7 +4846,7 @@ fn dump_table_rows_streamed(
                 &index_metadata_texts,
                 source_version,
                 false,
-                descriptor_inputs,
+                std::mem::take(&mut descriptor_inputs),
             )
         });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);
@@ -4858,8 +4858,15 @@ fn dump_table_rows_streamed(
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     let eds_export = (extract_metadata_xml && !inventory_only)
-        .then(|| eds_export::build(&index_metadata_texts, source_version.as_str()))
+        .then(|| {
+            let inputs = model_plan
+                .as_ref()
+                .map_or(&descriptor_inputs, |plan| &plan.inputs);
+            eds_export::build(&index_metadata_texts, source_version.as_str(), inputs)
+        })
         .flatten();
+    // A partial export without a model plan needs no more audited trees.
+    drop(descriptor_inputs);
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();

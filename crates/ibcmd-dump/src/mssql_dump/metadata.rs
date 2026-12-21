@@ -7,7 +7,7 @@ pub(super) fn validate_interface_descriptors(rows: &[MetadataTextRow]) -> Result
     validate_interfaces_with_inputs(rows, &mut model_export::DescriptorInputs::default(), "2.20")
 }
 
-fn descriptor_tree(
+pub(super) fn descriptor_tree(
     text: &str,
     input: Option<&model_export::DescriptorInput>,
 ) -> Result<std::sync::Arc<ibcmd_restructure::brace::Brace>> {

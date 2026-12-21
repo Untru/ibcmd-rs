@@ -78,8 +78,11 @@ fn extract_with_current_refs(
         )
     })?;
     if kind == "ExternalDataSource" {
-        if let Some(eds) = eds_export::build(std::slice::from_ref(&row), version.as_str())
-            && let Some(result) = eds.export_row(uuid, &row)
+        if let Some(eds) = eds_export::build(
+            std::slice::from_ref(&row),
+            version.as_str(),
+            &Default::default(),
+        ) && let Some(result) = eds.export_row(uuid, &row)
         {
             return result.map_err(|_| {
                 MetadataSourceExtractionDiagnostic::legacy_option_none(
