@@ -657,8 +657,10 @@ mod tests {
             ),
         ] {
             let xml = format!(
-                "<MetaDataObject version=\"2.20\"><{kind} uuid=\"11111111-1111-4111-8111-111111111111\">\
-                 <Properties><Name>Example</Name><Synonym/><Comment>A\r\nB&#xD;\nC</Comment>\
+                "<MetaDataObject version=\"2.20\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\">\
+                 <{kind} uuid=\"11111111-1111-4111-8111-111111111111\">\
+                 <Properties><Name>Example</Name><Synonym><v8:item><v8:lang>en</v8:lang>\
+                 <v8:content>A\r\nB&#xD;\nC</v8:content></v8:item></Synonym><Comment>A\r\nB&#xD;\nC</Comment>\
                  {properties}</Properties></{kind}></MetaDataObject>"
             );
             let row = compile_descriptor(kind, Path::new(path), xml.as_bytes(), &context)?;

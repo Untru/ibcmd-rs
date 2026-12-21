@@ -88,6 +88,8 @@ impl MetadataXml {
     /// published came from a stored CR LF. Управление задачами
     /// `Catalogs/узКонфигурации` (a two-line tooltip) loaded back with LF and
     /// dumped 10 bytes short when the reader normalized them.
+    /// Descriptor fields that the direct IR reader normalizes are handled
+    /// while physical text and explicit character references are distinct.
     pub fn parse(xml: &[u8]) -> Result<Self> {
         let mut root = parse_element_tree_with(xml, LineBreaks::Metadata)?;
         spell_stored_cr_lf(&mut root);
@@ -218,8 +220,21 @@ fn append_text(stack: &mut [Element], value: &str, breaks: LineBreaks) {
     if let Some((field, parents)) = stack.split_last_mut() {
         if matches!(breaks, LineBreaks::Metadata)
             && value.contains('\r')
-            && let [_, owner, _] = parents
-            && ibcmd_schema::metadata_kind::is_descriptor_comment(&owner.name, &field.name)
+            && match parents {
+                [_, owner, _] => {
+                    ibcmd_schema::metadata_kind::is_descriptor_comment(&owner.name, &field.name)
+                }
+                // Owned templates use the direct IR localized-text reader
+                // outside CFE. Keep the parsed CFE path byte-equivalent.
+                [_, owner, props, prop, item] => {
+                    owner.name == ibcmd_schema::metadata_kind::TEMPLATE_KIND
+                        && props.name == "Properties"
+                        && prop.name == "Synonym"
+                        && item.name == "item"
+                        && field.name == "content"
+                }
+                _ => false,
+            }
         {
             field.text.push_str(&value.replace("\r\n", "\n"));
         } else {
