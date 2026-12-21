@@ -70,6 +70,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepared_reports_can_share_a_new_parent() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-shared-reports");
+        let source = scratch.join("source");
+        fs::create_dir(&source).unwrap();
+        let first_path = scratch.join("reports/new/first.json");
+        let second_path = scratch.join("reports/new/second.json");
+        let first = ProtectedReport::prepare(&first_path, vec![source.clone()]).unwrap();
+        let second = ProtectedReport::prepare(&second_path, vec![source]).unwrap();
+
+        first.write_json(&1).unwrap();
+        second.write_json(&2).unwrap();
+
+        assert_eq!(fs::read(first_path).unwrap(), b"1");
+        assert_eq!(fs::read(second_path).unwrap(), b"2");
+    }
+
+    #[test]
     fn separate_report_is_new_and_preserves_a_completed_source_tree() {
         let scratch = crate::test_scratch::TestScratch::new("extension-protected-report");
         let output = scratch.join("out");
