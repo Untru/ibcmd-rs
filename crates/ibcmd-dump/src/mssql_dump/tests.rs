@@ -18706,6 +18706,82 @@ fn information_register_collection_counts_fail_closed_on_overflow() {
 }
 
 #[test]
+fn information_register_master_index_respects_wrapper_revisions() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let header = information_register_child_header_for_test(uuid);
+    let decode = |rev: &str, tail: &str| {
+        let record = format!("{{{rev},{common},{tail}}}");
+        let fields = split_1c_braced_fields(&record, 0).unwrap();
+        let (_, p) = parse_information_register_child_payload_from_fields(
+            &fields,
+            &header,
+            "Rates",
+            "Dimension",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        )?;
+        Some((
+            p.master?,
+            p.deny_incomplete_values?,
+            p.indexing?,
+            p.main_filter?,
+            p.full_text_search?,
+            p.data_history?,
+            p.type_reduction_mode?,
+        ))
+    };
+    assert_eq!(
+        decode("6", "1,0,2,0,1"),
+        Some((
+            true,
+            false,
+            "IndexWithAdditionalOrder",
+            false,
+            "Use",
+            "Use",
+            "TransformValues"
+        ))
+    );
+    assert_eq!(
+        decode("9", "0,1,1,1,0,0"),
+        Some((
+            false,
+            true,
+            "Index",
+            true,
+            "DontUse",
+            "DontUse",
+            "TransformValues"
+        ))
+    );
+    assert_eq!(
+        decode("10", "1,1,0,0,0,1,1"),
+        Some((
+            true,
+            true,
+            "DontIndex",
+            false,
+            "DontUse",
+            "Use",
+            "DeleteData"
+        ))
+    );
+    for malformed in [
+        "2,0,2,0,1",
+        "1,2,2,0,1",
+        "1,0,3,0,1",
+        "1,0,2,2,1",
+        "1,0,2,0,2",
+        "1,0,2,0,1,1",
+    ] {
+        assert!(decode("6", malformed).is_none(), "{malformed}");
+    }
+}
+
+#[test]
 fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
     let child_uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(child_uuid);
@@ -19899,7 +19975,9 @@ fn template_index_matches_ir_for_owned_and_common_descriptors() {
             let reference = &refs[&object.uuid];
             assert_eq!(
                 Some(reference.template_type),
-                object.get(basic_template::F_TEMPLATE_TYPE).and_then(IrValue::as_str)
+                object
+                    .get(basic_template::F_TEMPLATE_TYPE)
+                    .and_then(IrValue::as_str)
             );
         }
     }
