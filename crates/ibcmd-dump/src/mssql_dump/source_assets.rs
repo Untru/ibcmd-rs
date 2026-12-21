@@ -1,5 +1,6 @@
 pub(crate) use super::additional_indexes::AdditionalIndexesOwner;
 mod help_html;
+use super::eds_export::SourceRows;
 use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
@@ -57,10 +58,18 @@ pub(super) fn build_body_owner_source_index_from_texts(
     rows: &[MetadataTextRow],
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
 ) -> BTreeMap<String, BodyOwnerSourceReference> {
+    build_body_owner_source_index_for_rows(&SourceRows::new(rows, None), subsystem_refs)
+}
+
+pub(super) fn build_body_owner_source_index_for_rows(
+    sources: &SourceRows<'_>,
+    subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
+) -> BTreeMap<String, BodyOwnerSourceReference> {
+    let rows = sources.texts;
     let mut index = BTreeMap::new();
     // An EDS child's source tree hangs off `ExternalDataSources/<root>/...`,
     // which its own folder does not name.
-    let eds_dirs = super::eds_export::owner_dirs(rows);
+    let eds_dirs = sources.owner_dirs();
     // A common template the configuration root does not name is a stale store
     // record; neither its descriptor nor its own body and help are exported.
     let root_order = super::build_configuration_root_child_order_from_texts(rows);
@@ -987,7 +996,7 @@ fn is_superseded_generation_owner(owner: &str) -> bool {
 )]
 pub(super) fn source_asset_paths_with_indexes(
     rows: &[ConfigRow],
-    metadata_texts: &[MetadataTextRow],
+    sources: &SourceRows<'_>,
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
     object_refs: &BTreeMap<String, String>,
@@ -1021,7 +1030,8 @@ pub(super) fn source_asset_paths_with_indexes(
     let role_rights_object_refs = build_role_rights_object_reference_index(object_refs, form_refs);
     // An EDS child's assets hang off `ExternalDataSources/<root>/...`, which
     // its own folder does not name.
-    let eds_dirs = super::eds_export::owner_dirs(metadata_texts);
+    let metadata_texts = sources.texts;
+    let eds_dirs = sources.owner_dirs();
 
     let mut paths = BTreeMap::new();
     for (metadata_id, suffixes) in suffixes_by_id {
@@ -1136,7 +1146,7 @@ pub(super) fn source_asset_paths_with_indexes(
                     field_refs,
                     type_index,
                     subsystem_refs,
-                    &eds_dirs,
+                    eds_dirs,
                 )
             })
             .collect::<Vec<_>>()
@@ -1155,7 +1165,7 @@ pub(super) fn source_asset_paths_with_indexes(
                     field_refs,
                     type_index,
                     subsystem_refs,
-                    &eds_dirs,
+                    eds_dirs,
                 )
             })
             .collect()
@@ -1199,7 +1209,7 @@ pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn source_asset_discovery_misses(
-    metadata_texts: &[MetadataTextRow],
+    sources: &SourceRows<'_>,
     file_names: &BTreeSet<&str>,
     rows_by_file_name: &BTreeMap<&str, &ConfigRow>,
     command_refs: &BTreeMap<String, String>,
@@ -1212,7 +1222,8 @@ pub(super) fn source_asset_discovery_misses(
     template_refs: &BTreeMap<String, TemplateSourceReference>,
 ) -> BTreeMap<String, String> {
     // The diagnostics use the same owner directories as the paths themselves.
-    let eds_dirs = super::eds_export::owner_dirs(metadata_texts);
+    let metadata_texts = sources.texts;
+    let eds_dirs = sources.owner_dirs();
     let row_misses = parallel::install(|| {
         metadata_texts
             .par_iter()
@@ -1228,7 +1239,7 @@ pub(super) fn source_asset_discovery_misses(
                     field_refs,
                     type_index,
                     subsystem_refs,
-                    &eds_dirs,
+                    eds_dirs,
                 )
             })
             .collect::<Vec<_>>()
@@ -1248,7 +1259,7 @@ pub(super) fn source_asset_discovery_misses(
                     field_refs,
                     type_index,
                     subsystem_refs,
-                    &eds_dirs,
+                    eds_dirs,
                 )
             })
             .collect()
