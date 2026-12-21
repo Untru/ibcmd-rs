@@ -1312,10 +1312,14 @@ impl ResolvedSchema {
         if let Some(&index) = self.xml_indices.get(tag)
             && let Some(spec) = self.fields.get(index)
             && spec.xml.tag == tag
+            && self.xml_order.contains(&spec.id)
         {
             return Some(spec);
         }
-        self.fields.iter().find(|f| f.xml.tag == tag)
+        self.xml_order
+            .iter()
+            .filter_map(|id| self.field(*id))
+            .find(|f| f.xml.tag == tag)
     }
 
     pub fn field_by_edt(&self, tag: &str) -> Option<&FieldSpec> {

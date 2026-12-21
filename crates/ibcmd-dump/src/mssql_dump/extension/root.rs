@@ -446,7 +446,7 @@ pub(crate) fn extension_root_xml(
         let interface = if paired {
             // Native V76 stores a pair: (3,3) Taxi, (3,6) 8.5+Taxi,
             // (2,2) Taxi+8.2. Use the same evidenced authority as CF roots.
-            refs::configuration_v76_interface_mode(text, uuid)
+            let mode = refs::configuration_v76_interface_mode(text, uuid)
                 .map_err(|error| {
                     ExtensionRootRejection::new(
                         uuid,
@@ -460,8 +460,19 @@ pub(crate) fn extension_root_xml(
                         "extension_root_unsupported_interface_mode",
                         "missing v76 InterfaceCompatibilityMode coordinates",
                     )
-                })?
-                .xml_name()
+                })?;
+            if !mode.supports_xml_dialect(source_version.as_str()) {
+                return Err(ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_unsupported_interface_mode",
+                    format!(
+                        "InterfaceCompatibilityMode {} is not supported in XML {}",
+                        mode.xml_name(),
+                        source_version.as_str()
+                    ),
+                ));
+            }
+            mode.xml_name()
         } else {
             enum_property(
                 cfg::F_INTERFACE_COMPAT_MODE,

@@ -194,6 +194,13 @@ mod tests {
                 .iter()
                 .all(|f| !f.xml.tag.starts_with("RoleInternalFlag"))
         );
+        for tag in [
+            "RoleInternalFlag1",
+            "RoleInternalFlag2",
+            "RoleInternalFlag3",
+        ] {
+            assert!(resolved.field_by_xml(tag).is_none(), "{tag}");
+        }
         assert_eq!(resolved.revision.arity, 5);
         assert_eq!(resolved.revision.revision_tag, "6");
         for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4] {

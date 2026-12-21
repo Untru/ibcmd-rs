@@ -15,7 +15,7 @@ use ibcmd_core::storage::{
     StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_format_schema::extension_properties::{
-    allows_uncontrolled_property, control_for_xml, meaning_for_state,
+    allows_uncontrolled_property, control_for_xml, is_manual_check_property, meaning_for_state,
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
@@ -598,10 +598,29 @@ fn collect_headers(
                         }
                         "Controlled" | "Checked" => 2,
                         "CheckedManual" => {
+                            if !v4 {
+                                bail!(
+                                    "adopted {} {uuid}: CheckedManual property state requires XML 2.22",
+                                    e.name
+                                );
+                            }
+                            if !is_manual_check_property(&name) {
+                                bail!(
+                                    "adopted {} {uuid}: unsupported CheckedManual property {name}",
+                                    e.name
+                                );
+                            }
                             if !manual_checks.iter().any(|known: &String| known == id) {
                                 manual_checks.push(id.to_owned());
                             }
-                            2
+                            let prop = p.child(name);
+                            if prop.and_then(|p| p.child("CheckValue")).is_some() {
+                                2
+                            } else if prop.and_then(|p| p.child("ExtendValue")).is_some() {
+                                3
+                            } else {
+                                2
+                            }
                         }
                         "Notify"
                             if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
@@ -617,7 +636,10 @@ fn collect_headers(
                         );
                     }
                     states.insert(id.into(), code);
-                    if state == "MultiState" {
+                    if state == "MultiState"
+                        || (state == "CheckedManual"
+                            && p.child(name).and_then(|p| p.child("ExtendValue")).is_some())
+                    {
                         let prop = p.child(name).context("extended property")?;
                         let value = prop
                             .child("ExtendValue")

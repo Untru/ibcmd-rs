@@ -441,11 +441,11 @@ fn common_template_round_trips_all_types_and_revisions() {
             let rev5_v4 = parse(&format!(
                 "{{1,{{5,{{4,{{1,0,{U1}}},\"Sample{type_name}\",{{0}},\"\",0,0,{NIL},0,0,3}},{code},1}},0}}"
             ));
+            let from_rev5 = decode_common_template_row(&rev5_v4, profile, &resolver).unwrap();
             if profile == ProfileId::V8_5_4 {
-                let from_rev5 = decode_common_template_row(&rev5_v4, profile, &resolver).unwrap();
                 assert_eq!(from_rev5.fields, expected_fields);
             } else {
-                assert!(decode_common_template_row(&rev5_v4, profile, &resolver).is_err());
+                assert_eq!(from_rev5.fields, obj.fields);
             }
 
             let xml = encode_metadata_xml_with_resolver(&obj, profile, &resolver).unwrap();

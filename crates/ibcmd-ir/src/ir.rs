@@ -772,8 +772,11 @@ impl IrObject {
         if extension.is_some()
             && let Some(header) = &self.header
         {
-            if !header.added_values.is_empty() {
-                bail!("{:?}: added values require the CFE projection", self.kind);
+            if !header.added_values.is_empty() || !header.manual_check_properties.is_empty() {
+                bail!(
+                    "{:?}: added values and manual checks require the CFE projection",
+                    self.kind
+                );
             }
             for (guid, state) in &header.property_states {
                 if *state == PropertyState::Extended

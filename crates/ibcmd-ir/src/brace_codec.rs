@@ -1138,8 +1138,11 @@ fn encode_tuple_with_deferred(
                 }
             }
             SlotAccounting::AttributeBody => {
-                tuple_items.push(crate::db_object_codec::encode_attribute_body(
-                    object, schema, resolver,
+                tuple_items.push(crate::db_object_codec::encode_attribute_body_to(
+                    object,
+                    schema,
+                    resolver,
+                    target.header,
                 )?);
             }
             SlotAccounting::HandlerModule(field_id) => {
@@ -1583,8 +1586,19 @@ pub fn decode_common_template_row(
     )?;
     let rev = ibcmd_format_schema::common_template::record_revision(tag)
         .ok_or_else(|| anyhow!("unsupported CommonTemplate record revision `{tag}`"))?;
-    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonTemplate, profile);
-    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+    let stored_profile = if profile < ProfileId::V8_5_4 && rev.arity == 4 {
+        ProfileId::V8_5_4
+    } else {
+        profile
+    };
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonTemplate, stored_profile);
+    let mut object = decode_tuple_with_revision(&root[1], schema, rev, resolver)?;
+    if profile < ProfileId::V8_5_4 {
+        object.fields.remove(
+            &ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
+        );
+    }
+    Ok(object)
 }
 
 /// Encodes an `IrObject` as the canonical rev `4` `CommonTemplate` descriptor row.

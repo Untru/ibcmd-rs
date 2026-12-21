@@ -1484,8 +1484,22 @@ pub fn encode_attribute_body(
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    let header = build_header_from_ir(object, schema)?
-        .encode_to(MdHeaderRevision::for_profile(schema.profile))?;
+    encode_attribute_body_to(
+        object,
+        schema,
+        resolver,
+        MdHeaderRevision::for_profile(schema.profile),
+    )
+}
+
+/// Encodes the shared attribute body with an explicit header wire revision.
+pub fn encode_attribute_body_to(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    header_revision: MdHeaderRevision,
+) -> Result<Brace> {
+    let header = build_header_from_ir(object, schema)?.encode_to(header_revision)?;
     let pattern = match object.get(F_TYPE).and_then(IrValue::as_type_pattern) {
         Some(p) => p.clone(),
         None if object.kind == ObjectKind::Constant && object.is_adopted() => {
@@ -2181,8 +2195,10 @@ pub fn decode_form_descriptor_row(
         )
     })?;
     // A newer stored descriptor can be exported to 2.20 only if its
-    // interface mode can be omitted without loss.
-    let schema = ResolvedSchema::resolve_cached(kind, profile.max(ProfileId::V8_5_1));
+    // interface mode can be omitted without loss. The rev-15 trailing action
+    // is declared only by the V8_5_4 schema, so decode it before projecting.
+    let stored_profile = profile.max(ProfileId::V8_5_4);
+    let schema = ResolvedSchema::resolve_cached(kind, stored_profile);
     let mut object =
         decode_tuple_with_revision(inner, schema, rev, &crate::ir::MapResolver::default())?;
     if profile < ProfileId::V8_5_1 {
@@ -2190,6 +2206,11 @@ pub fn decode_form_descriptor_row(
         object
             .fields
             .remove(&basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE);
+    }
+    if profile < ProfileId::V8_5_4 {
+        object.fields.remove(
+            &ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
+        );
     }
     Ok(object)
 }

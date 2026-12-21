@@ -286,10 +286,11 @@ impl Projector<'_> {
                 Meaning::ExtendedObject => extended_object = true,
                 Meaning::Property(name) | Meaning::PropertyWithState(name) => {
                     printed.insert(name);
-                    if header
-                        .manual_check_properties
-                        .iter()
-                        .any(|manual| manual.eq_ignore_ascii_case(guid))
+                    if self.xml_2_22
+                        && header
+                            .manual_check_properties
+                            .iter()
+                            .any(|manual| manual.eq_ignore_ascii_case(guid))
                         && is_manual_check_property(name)
                     {
                         states.push((name, CHECKED_MANUAL_STATE));
@@ -330,10 +331,11 @@ impl Projector<'_> {
                         .added_values
                         .iter()
                         .find(|(added, _, _)| added == guid);
-                    let manual = header
-                        .manual_check_properties
-                        .iter()
-                        .any(|manual| manual.eq_ignore_ascii_case(guid))
+                    let manual = self.xml_2_22
+                        && header
+                            .manual_check_properties
+                            .iter()
+                            .any(|manual| manual.eq_ignore_ascii_case(guid))
                         && is_manual_check_property(name);
                     match added {
                         // The extension adds to the value: it keeps the value
