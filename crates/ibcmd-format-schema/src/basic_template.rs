@@ -17,6 +17,9 @@ use crate::{
 /// Platform class UUID of owned `Template` collections.
 pub const TEMPLATE_CLASS: &str = TEMPLATES_COLLECTION_CLASS;
 
+/// Template types that affect reference discovery are also used by the export index.
+pub const DATA_COMPOSITION_SCHEMA: &str = "DataCompositionSchema";
+
 /// `TemplateType` (`SpreadsheetDocument` 0 .. `AddIn` 9).
 pub const TEMPLATE_TYPE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
@@ -51,8 +54,8 @@ pub const TEMPLATE_TYPE_VALUES: ValueMap = ValueMap::new(&[
     },
     EnumEntry {
         brace: "6",
-        xml: Some("DataCompositionSchema"),
-        edt: Some("DataCompositionSchema"),
+        xml: Some(DATA_COMPOSITION_SCHEMA),
+        edt: Some(DATA_COMPOSITION_SCHEMA),
     },
     EnumEntry {
         brace: "7",

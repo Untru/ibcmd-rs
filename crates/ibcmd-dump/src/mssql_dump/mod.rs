@@ -13064,15 +13064,19 @@ fn information_register_index_wrapper(
     fields: &[&str],
     tag: &str,
 ) -> Option<&'static ibcmd_format_schema::RevisionSpec> {
-    use ibcmd_format_schema::{ObjectKind, basic_feature::attribute_wrapper_revision};
-    let revision = fields.first()?.trim();
-    let kind = match tag {
-        "Resource" => ObjectKind::InformationRegisterResource,
-        // Revision 3 has no witness in this index. Keep its existing refusal.
-        "Attribute" if revision != "3" => ObjectKind::InformationRegisterAttribute,
-        "Dimension" => ObjectKind::InformationRegisterDimension,
-        _ => return None,
+    use ibcmd_format_schema::{
+        ObjectKind, basic_db_object::DbCollectionKind, basic_feature::attribute_wrapper_revision,
+        information_register::COLLECTIONS,
     };
+    let revision = fields.first()?.trim();
+    let DbCollectionKind::Attributes(kind) = COLLECTIONS.iter().find(|c| c.xml_tag == tag)?.kind
+    else {
+        return None;
+    };
+    // The type index has no verified projection for attribute revision 3.
+    if kind == ObjectKind::InformationRegisterAttribute && revision == "3" {
+        return None;
+    }
     attribute_wrapper_revision(kind, revision, fields.len())
 }
 

@@ -176,7 +176,7 @@ pub(super) fn selected_configuration_source_asset_index_needs_with_metadata(
         };
         matches!(
             row.header.as_ref().and(declaration.template_type),
-            Some("DataCompositionSchema") | None
+            Some(ibcmd_format_schema::basic_template::DATA_COMPOSITION_SCHEMA) | None
         )
     }) {
         needs.object_refs = true;

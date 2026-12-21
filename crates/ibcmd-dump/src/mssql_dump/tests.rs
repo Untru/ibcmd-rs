@@ -18691,6 +18691,25 @@ fn information_register_collection_counts_fail_closed_on_overflow() {
 }
 
 #[test]
+fn information_register_type_index_retains_its_attribute_boundary() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let header = information_register_child_header_for_test(uuid);
+    let read = |revision: &str| {
+        let row = format!("{{{revision},{common},0,1,1}}");
+        let fields = split_1c_braced_fields(&row, 0).unwrap();
+        parse_information_register_child_value_types_from_fields(
+            &fields,
+            &header,
+            "Attribute",
+            &BTreeMap::new(),
+        )
+    };
+    assert!(read("4").is_some());
+    assert!(read("3").is_none());
+}
+
+#[test]
 fn information_register_master_index_respects_wrapper_revisions() {
     let uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(uuid);
