@@ -1755,7 +1755,7 @@ fn document_metadata_text_for_test(uuid: &str, name: &str) -> String {
 /// every root collection empty except the caller-supplied owned form/template
 /// uuids. Field indexes follow `parse_strict_catalog_properties_from_text` /
 /// `OwnerGraphFamily::Catalog.layout()`.
-fn catalog_metadata_text_for_test(
+pub(super) fn catalog_metadata_text_for_test(
     owner_code: &str,
     uuid: &str,
     name: &str,
@@ -3730,7 +3730,7 @@ fn filter_criterion_owned_forms_resolve_to_owner_paths_not_common_forms_collisio
         rows[0].kind.as_deref().unwrap()
     ));
 
-    let index = build_form_source_reference_index_from_texts(&rows);
+    let index = build_complete_form_source_reference_index(&rows);
 
     // A verified root declaration establishes the zero-owner case only.
     // Unlisted ownerless forms and root-declared forms with subordinate
@@ -17596,8 +17596,7 @@ fn writes_business_process_flowchart_to_source_layout() {
 /// reproduced byte-for-byte: the byte-order mark, the print parameters, the
 /// automatic font, the addressing-attribute design-time reference to the
 /// predefined executor role, and the absence of a trailing newline.
-#[test]
-fn platform_business_process_flowchart_reencodes_byte_for_byte() {
+fn platform_business_process_flowchart() -> BusinessProcessFlowchart {
     let packed = decode_base64_mime(include_str!(concat!(
         "../../../../tests/fixtures/native-evidence/8.3.27.2214/",
         "business-process-flowchart-ut/raw/553dbd65-c1aa-406a-8ccc-ca1538267b13.7.deflate.b64"
@@ -17648,9 +17647,13 @@ fn platform_business_process_flowchart_reencodes_byte_for_byte() {
         .map(|(key, value)| (key.to_string(), value.to_string())),
     );
 
-    let flowchart =
-        parse_business_process_flowchart_text(text.trim_start_matches('\u{feff}'), &object_refs)
-            .expect("the platform flowchart parses whole");
+    parse_business_process_flowchart_text(text.trim_start_matches('\u{feff}'), &object_refs)
+        .expect("the platform flowchart parses whole")
+}
+
+#[test]
+fn platform_business_process_flowchart_reencodes_byte_for_byte() {
+    let flowchart = platform_business_process_flowchart();
     let xml = format_business_process_flowchart_xml(&flowchart);
     let native: &[u8] = include_bytes!(concat!(
         "../../../../tests/fixtures/native-evidence/8.3.27.2214/",
@@ -23184,6 +23187,8 @@ fn names_the_http_patch_method() {
 
 // Tests of the onecdec fork, kept apart from the upstream file.
 mod configuration_rights_436;
+mod flowchart_references;
+mod header_routing;
 mod onecdec;
 
 #[test]

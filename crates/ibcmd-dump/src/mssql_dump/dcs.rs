@@ -737,28 +737,38 @@ mod tests {
             "../../../../tests/fixtures/native-evidence/8.3.27.2214/",
             "dcs-typeid-reference/native-template.xml.b64"
         )));
-        let mut type_index = BTreeMap::new();
-        type_index.insert(
-            "488c0ffa-ef24-480c-a420-3bd2736317f9".to_owned(),
-            DcsTypeResolution::Type {
-                qname: "cfg:CatalogRef.FilterProbe".to_owned(),
-            },
-        );
         let body = ibcmd_compiler::compiler::bodies::dcs::decode_compatible_dcs(
             ibcmd_compiler::compiler::bodies::dcs::DcsTemplateKind::Schema,
             &packed,
         )
         .unwrap();
         let documents = body.documents();
-        let actual = normalize_data_composition_schema_template_documents_with_profiles(
-            &documents,
-            &type_index,
-            &BTreeMap::new(),
-            &ProfileId::parse("provider:mssql-legacy").unwrap(),
-            &ProfileId::parse("xml-2.20").unwrap(),
-        )
-        .unwrap();
-        assert_eq!(actual, expected);
+
+        // Feed the same platform template through the real type index of
+        // both a current catalog and the shorter historical owner.
+        use super::super::{
+            build_metadata_type_indexes_from_texts, metadata_object_fields,
+            metadata_text_row_from_text, tests::catalog_metadata_text_for_test,
+        };
+        let id = "11111111-1111-4111-8111-111111111119";
+        let text = catalog_metadata_text_for_test("57", id, "FilterProbe", &[], &[]);
+        let mut fields = metadata_object_fields(&text).unwrap();
+        fields[3] = "488c0ffa-ef24-480c-a420-3bd2736317f9";
+        for (tag, arity) in [("57", 61), ("53", 58)] {
+            fields[0] = tag;
+            let text = format!("{{1,{{{}}},0}}", fields[..arity].join(","));
+            let row = metadata_text_row_from_text(id, text).unwrap();
+            let indexes = build_metadata_type_indexes_from_texts(&[row]);
+            let actual = normalize_data_composition_schema_template_documents_with_profiles(
+                &documents,
+                &indexes.dcs,
+                &BTreeMap::new(),
+                &ProfileId::parse("provider:mssql-legacy").unwrap(),
+                &ProfileId::parse("xml-2.20").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "catalog revision {tag}");
+        }
     }
 
     #[test]

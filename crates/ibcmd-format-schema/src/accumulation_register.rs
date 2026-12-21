@@ -416,17 +416,26 @@ pub const ACCUMULATION_REGISTER_DIMENSION: ClassSchema = ClassSchema {
 // Child wrapper revisions
 // ---------------------------------------------------------------------------
 
-const ACCUM_RESOURCE_REV_5_SLOTS: &[SlotAccounting] = &[
+const ACCUM_RESOURCE_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
     SlotAccounting::IgnoredWithoutOutput,
     SlotAccounting::Field(F_FEATURE_FULL_TEXT_SEARCH),
 ];
 
-pub const RESOURCE_REVISIONS: &[RevisionSpec] = &[RevisionSpec {
-    revision_tag: "5",
-    arity: 3,
-    slots: ACCUM_RESOURCE_REV_5_SLOTS,
-}];
+// Both resource wrappers store FullTextSearch in the same slot. Keep the
+// current writer revision first and admit the stored revision without retagging.
+pub const RESOURCE_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "5",
+        arity: ACCUM_RESOURCE_SLOTS.len(),
+        slots: ACCUM_RESOURCE_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "4",
+        arity: ACCUM_RESOURCE_SLOTS.len(),
+        slots: ACCUM_RESOURCE_SLOTS,
+    },
+];
 
 const ACCUM_ATTR_REV_4_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,

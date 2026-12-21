@@ -144,10 +144,18 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
     }
     let owner_items = as_list(item(root, 1, kind_name)?, kind_name)?;
     let owner_tag = as_atom(item(owner_items, 0, kind_name)?, kind_name)?;
-    let revision = spec
+    let slots = spec
         .owner_revisions
         .iter()
         .find(|rev| rev.revision_tag == owner_tag && rev.arity == owner_items.len())
+        .map(|revision| revision.slots)
+        .or_else(|| match spec.kind {
+            ObjectKind::ExchangePlan => ibcmd_format_schema::exchange_plan::identity_only_slots(
+                owner_tag,
+                owner_items.len(),
+            ),
+            _ => None,
+        })
         .ok_or_else(|| {
             anyhow!(
                 "{kind_name}: unsupported owner revision {owner_tag} with {} slots",
@@ -155,8 +163,7 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
             )
         })?;
 
-    let header_slot = revision
-        .slots
+    let header_slot = slots
         .iter()
         .position(|slot| matches!(slot, SlotAccounting::Header | SlotAccounting::WrappedHeader))
         .ok_or_else(|| anyhow!("{kind_name}: revision missing Header slot"))?;
@@ -169,7 +176,7 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
     let mut gen_type_ids: HashMap<&'static str, String> = HashMap::new();
     let mut gen_value_ids: HashMap<&'static str, String> = HashMap::new();
     let mut gen_order: Vec<&'static str> = Vec::new();
-    for (index, accounting) in revision.slots.iter().enumerate() {
+    for (index, accounting) in slots.iter().enumerate() {
         match accounting {
             SlotAccounting::Field(id)
                 if *id == ibcmd_format_schema::chart_of_characteristic_types::F_TYPE =>

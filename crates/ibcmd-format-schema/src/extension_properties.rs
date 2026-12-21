@@ -4,6 +4,12 @@
 //! Replaces the previously duplicated `meaning()` match and `guid_for::IDS`
 //! table in `ibcmd-dump/src/mssql_dump/extension/properties.rs`.
 
+use crate::{FieldSpec, basic_db_object as db, business_process, information_register, task};
+
+const fn field_guid(field: &FieldSpec) -> &'static str {
+    field.property_id.expect("adopted field must have a GUID")
+}
+
 /// What an id in an adopted header stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meaning {
@@ -34,7 +40,7 @@ pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a33
 pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
 pub const CONSTANT_DEFAULT_FORM_PROPERTY: &str = "3e8c558e-64b4-405d-8ad3-7faf63b866ba";
 pub const INFORMATION_REGISTER_DEFAULT_LIST_FORM_PROPERTY: &str =
-    "b69601f5-4cf6-11d4-9415-008048da11f9";
+    field_guid(&db::DEFAULT_LIST_FORM_FIELD);
 
 pub fn is_type_property(guid: &str) -> bool {
     guid.eq_ignore_ascii_case(TYPE_PROPERTY)
@@ -73,10 +79,37 @@ const fn uncontrolled_rule(
 const UNCONTROLLED_ONLY_RULES: &[UncontrolledPropertyRule] = &[
     // CommonPicture.AvailabilityForChoice
     uncontrolled_rule(&["CommonPicture"], "475defa1-3251-4561-b313-24639a93ed63"),
-    // Document / AccumulationRegister AuxiliaryListForm
+    uncontrolled_rule(&["CommonPicture"], "d44b8a1c-43c9-408d-a415-861b6f9005f5"),
     uncontrolled_rule(
-        &["Document", "AccumulationRegister"],
-        "367b60f5-2ad5-4399-a6b0-3dd8e4ac3650",
+        &[
+            "Document",
+            "AccumulationRegister",
+            "BusinessProcess",
+            "Catalog",
+            "Enum",
+            "InformationRegister",
+        ],
+        field_guid(&db::AUXILIARY_LIST_FORM_FIELD),
+    ),
+    uncontrolled_rule(
+        &["BusinessProcess", "Catalog", "Document", "Enum"],
+        field_guid(&db::AUXILIARY_CHOICE_FORM_FIELD),
+    ),
+    uncontrolled_rule(
+        &["BusinessProcess", "Catalog", "Document"],
+        field_guid(&db::AUXILIARY_OBJECT_FORM_FIELD),
+    ),
+    uncontrolled_rule(
+        &["DataProcessor", "Report"],
+        field_guid(&db::AUXILIARY_FORM_FIELD),
+    ),
+    uncontrolled_rule(
+        &["Dimension"],
+        field_guid(&information_register::MASTER_FIELD),
+    ),
+    uncontrolled_rule(
+        &["BusinessProcess"],
+        field_guid(&db::NUMBER_ALLOWED_LENGTH_FIELD),
     ),
     // CommonTemplate.TemplateType (always printed regardless of state 0)
     uncontrolled_rule(&["CommonTemplate"], "84bb2ea5-9bcf-47e8-9d48-1b72249944a9"),
@@ -86,8 +119,14 @@ const UNCONTROLLED_ONLY_RULES: &[UncontrolledPropertyRule] = &[
     uncontrolled_rule(&["Subsystem"], "58e51e5d-aee0-41ea-89c0-b0962a74d237"),
     // BusinessProcess.DefaultObjectForm
     uncontrolled_rule(&["BusinessProcess"], "b69601f3-4cf6-11d4-9415-008048da11f9"),
-    // Enum.DefaultListForm
-    uncontrolled_rule(&["Enum"], "b69601f5-4cf6-11d4-9415-008048da11f9"),
+    uncontrolled_rule(
+        &["BusinessProcess", "Enum"],
+        field_guid(&db::DEFAULT_LIST_FORM_FIELD),
+    ),
+    uncontrolled_rule(
+        &["BusinessProcess", "Enum"],
+        field_guid(&db::DEFAULT_CHOICE_FORM_FIELD),
+    ),
     // InformationRegister.AuxiliaryRecordForm
     uncontrolled_rule(
         &["InformationRegister"],
@@ -98,7 +137,7 @@ const UNCONTROLLED_ONLY_RULES: &[UncontrolledPropertyRule] = &[
 /// Whether `(element, guid)` may appear in an adopted header with state 0
 /// (`STATE_NOT_CONTROLLED`).
 pub fn allows_uncontrolled_property(element: &str, guid: &str) -> bool {
-    if let Some(found) = meaning(element, guid) {
+    if let Some(found) = meaning_for_state(element, guid, 0) {
         return allows_uncontrolled(found);
     }
     UNCONTROLLED_ONLY_RULES
@@ -121,10 +160,35 @@ pub fn suppresses_empty_extended_state(element: &str, name: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+enum PropertyStates {
+    Standard,
+    RecordedOnly,
+    UncontrolledOrExtended,
+}
+
+impl PropertyStates {
+    fn allows(self, state: u8) -> bool {
+        match self {
+            Self::Standard => true,
+            Self::RecordedOnly => state == 2,
+            Self::UncontrolledOrExtended => matches!(state, 0 | 3),
+        }
+    }
+
+    fn implicit_state(self) -> u8 {
+        match self {
+            Self::Standard | Self::RecordedOnly => 2,
+            Self::UncontrolledOrExtended => 3,
+        }
+    }
+}
+
 struct PropertyRule {
     elements: &'static [&'static str],
     guid: &'static str,
     meaning: Meaning,
+    states: PropertyStates,
 }
 
 const fn rule(
@@ -136,12 +200,50 @@ const fn rule(
         elements,
         guid,
         meaning,
+        states: PropertyStates::Standard,
+    }
+}
+
+const fn field_rule(
+    elements: &'static [&'static str],
+    field: &FieldSpec,
+    states: PropertyStates,
+) -> PropertyRule {
+    PropertyRule {
+        elements,
+        guid: field_guid(field),
+        meaning: Meaning::Property(field.xml.tag),
+        states,
     }
 }
 
 const ELEMENT_RULES: &[PropertyRule] = {
     use Meaning::{Block, Multi, Property, PropertyWithState};
+    use PropertyStates::{RecordedOnly, UncontrolledOrExtended};
     &[
+        // Designer 8.3.27.2342 (#1366, #1370) writes these controls as
+        // ordinary elements, including the two empty extended forms.
+        field_rule(
+            &["Catalog"],
+            &db::AUXILIARY_FOLDER_FORM_FIELD,
+            UncontrolledOrExtended,
+        ),
+        field_rule(
+            &["Catalog"],
+            &db::AUXILIARY_FOLDER_CHOICE_FORM_FIELD,
+            UncontrolledOrExtended,
+        ),
+        field_rule(&["Task"], &task::DESCRIPTION_LENGTH_FIELD, RecordedOnly),
+        field_rule(
+            &["Task"],
+            &task::MAIN_ADDRESSING_ATTRIBUTE_FIELD,
+            RecordedOnly,
+        ),
+        field_rule(
+            &["BusinessProcess"],
+            &business_process::TASK_FIELD,
+            RecordedOnly,
+        ),
         rule(
             &["Configuration"],
             EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY,
@@ -281,7 +383,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
         ),
         rule(
             &["Catalog", "Document"],
-            "b69601f6-4cf6-11d4-9415-008048da11f9",
+            field_guid(&db::DEFAULT_CHOICE_FORM_FIELD),
             PropertyWithState("DefaultChoiceForm"),
         ),
         rule(
@@ -346,7 +448,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
         ),
         rule(
             &["Document"],
-            "c6c9689d-2978-42e8-863f-0280c6a85b56",
+            field_guid(&db::NUMBER_ALLOWED_LENGTH_FIELD),
             Property("NumberAllowedLength"),
         ),
         rule(
@@ -643,6 +745,15 @@ const ELEMENT_RULES: &[PropertyRule] = {
 
 /// The meaning of property `guid` on an element called `element`, if known.
 pub fn meaning(element: &str, guid: &str) -> Option<Meaning> {
+    lookup(element, guid, None)
+}
+
+/// Look up a header entry without widening the states verified for its class.
+pub fn meaning_for_state(element: &str, guid: &str, state: u8) -> Option<Meaning> {
+    lookup(element, guid, Some(state))
+}
+
+fn lookup(element: &str, guid: &str, state: Option<u8>) -> Option<Meaning> {
     match guid {
         EXTENDED_OBJECT_PROPERTY => return Some(Meaning::ExtendedObject),
         TYPE_PROPERTY => return Some(Meaning::Multi("Type")),
@@ -655,6 +766,7 @@ pub fn meaning(element: &str, guid: &str) -> Option<Meaning> {
     ELEMENT_RULES
         .iter()
         .find(|entry| entry.guid == guid && entry.elements.contains(&element))
+        .filter(|entry| state.is_none_or(|s| entry.states.allows(s)))
         .map(|entry| entry.meaning)
 }
 
@@ -715,11 +827,16 @@ pub fn adopted_default_properties(element: &str) -> &'static [(&'static str, &'s
 
 /// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
 pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
+    control_for_xml(element, name).map(|(guid, _)| guid)
+}
+
+/// The GUID and native state of an XML property without an explicit xr:PropertyState.
+pub fn control_for_xml(element: &str, name: &str) -> Option<(&'static str, u8)> {
     if name == "ExtendedConfigurationObject" {
-        return Some(EXTENDED_OBJECT_PROPERTY);
+        return Some((EXTENDED_OBJECT_PROPERTY, 2));
     }
     if name == "Synonym" {
-        return Some(SYNONYM_PROPERTY);
+        return Some((SYNONYM_PROPERTY, 2));
     }
     // Check element-specific rules first (e.g. StyleItem "Type" has its own GUID
     // `1ab4ba03-...`, whereas generic "Type" is `TYPE_PROPERTY`).
@@ -734,10 +851,10 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
                 if v == name
             )
     }) {
-        return Some(found.guid);
+        return Some((found.guid, found.states.implicit_state()));
     }
     if name == "Type" {
-        return Some(TYPE_PROPERTY);
+        return Some((TYPE_PROPERTY, 2));
     }
     None
 }

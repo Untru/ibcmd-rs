@@ -32,8 +32,8 @@ use crate::{
     legacy_version::InfobaseConfigSourceVersion,
     module_blob::inflate_raw,
     mssql_dump::extension::{
-        ResolvedIndexes, normalize_adopted_descriptor_text, normalize_reference_descriptor,
-        validate_cfe_root_descriptor,
+        InheritedHeader, ResolvedIndexes, normalize_adopted_descriptor_text,
+        normalize_reference_descriptor, validate_cfe_root_descriptor,
     },
     mssql_extension_stage::validate_container_configinfo_manifest,
 };
@@ -42,7 +42,7 @@ const REFERENCE_CFE_PROFILE: &str = "storage:cfe-reference";
 
 pub(super) struct ReferenceObject {
     pub element: Element,
-    pub implicit_bases: BTreeMap<String, String>,
+    pub inherited: BTreeMap<String, InheritedHeader>,
 }
 
 /// Verified read-only index of an original `.cfe` belonging to the extension
@@ -376,8 +376,8 @@ impl ReferenceCfe {
             }
         }
 
-        let (normalized, implicit_bases) = normalize_reference_descriptor(plain_text)
-            .with_context(|| {
+        let (normalized, inherited) =
+            normalize_reference_descriptor(plain_text).with_context(|| {
                 format!("failed to normalize --source-cfe descriptor {kind} ({uuid_lc})")
             })?;
         let tree = parse_row(normalized.as_bytes()).with_context(|| {
@@ -401,7 +401,7 @@ impl ReferenceCfe {
         })?;
         Ok(Some(ReferenceObject {
             element: document.object()?.clone(),
-            implicit_bases,
+            inherited,
         }))
     }
 

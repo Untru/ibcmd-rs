@@ -1545,34 +1545,7 @@ pub(super) fn nested_headers_with_offsets_matching_uuids(
     owner_uuid: &str,
     uuids: &BTreeSet<String>,
 ) -> Vec<(MetadataHeader, usize)> {
-    let mut headers = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut offset = 0usize;
-    let marker = "{1,0,";
-
-    while let Some(relative) = text[offset..].find(marker) {
-        let marker_start = offset + relative;
-        let uuid_start = marker_start + marker.len();
-        let uuid_end = uuid_start + 36;
-        offset = uuid_start;
-
-        let Some(uuid) = text.get(uuid_start..uuid_end) else {
-            continue;
-        };
-        if uuid == owner_uuid
-            || !uuids.contains(uuid)
-            || !is_uuid_text(uuid)
-            || !is_metadata_header_marker(text, uuid_end)
-            || !seen.insert(uuid.to_string())
-        {
-            continue;
-        }
-        if let Some(header) = parse_metadata_header_from_text(text, uuid) {
-            headers.push((header, marker_start));
-        }
-    }
-
-    headers
+    super::nested_headers_matching(text, owner_uuid, |uuid, _| uuids.contains(uuid))
 }
 
 #[expect(
@@ -2695,25 +2668,31 @@ pub(super) fn build_form_source_reference_index(
     rows: &[ConfigRow],
 ) -> BTreeMap<String, FormSourceReference> {
     let metadata_texts = build_metadata_text_rows(rows);
-    build_form_source_reference_index_from_texts(&metadata_texts)
+    build_complete_form_source_reference_index(&metadata_texts)
 }
 
-pub(super) fn build_form_source_reference_index_from_texts(
+pub(super) fn build_complete_form_source_reference_index(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, FormSourceReference> {
-    // Which rows are forms, in parallel; the forms in row order.
-    let is_form = |row: &MetadataTextRow| is_form_metadata_text(&row.text, &row.file_name);
+    // Both direct and wrapped forms use the same owner index.
+    let is_form = |row: &MetadataTextRow| {
+        is_form_metadata_text(&row.text, &row.file_name)
+            || super::is_direct_code14_form_metadata_text(&row.text, &row.file_name)
+    };
     let form_flags = parallel::install(|| rows.par_iter().map(is_form).collect::<Vec<_>>())
         .unwrap_or_else(|_| rows.iter().map(is_form).collect());
     let forms = rows
         .iter()
         .zip(&form_flags)
         .filter(|(_, is_form)| **is_form)
-        .filter_map(|(row, _)| row.header.clone())
-        .collect::<Vec<MetadataHeader>>();
+        .filter_map(|(row, _)| Some((row, row.header.as_ref()?)))
+        .collect::<Vec<_>>();
+    if forms.is_empty() {
+        return BTreeMap::new();
+    }
     let form_uuids = forms
         .iter()
-        .map(|form| form.uuid.clone())
+        .map(|(_, form)| form.uuid.clone())
         .collect::<BTreeSet<_>>();
 
     // Each owner's form uuids, in parallel; each form's owners form a set, so
@@ -2757,33 +2736,25 @@ pub(super) fn build_form_source_reference_index_from_texts(
     }
 
     let mut index = BTreeMap::new();
-    for form in forms {
-        let owner_matches = owner_paths_by_ref.get(&form.uuid).map(BTreeSet::iter);
-        let relative_path = if let Some(mut owner_paths) = owner_matches {
-            let first = owner_paths.next();
-            let second = owner_paths.next();
-            if let (Some(owner_path), None) = (first, second) {
-                owner_path
-                    .join("Forms")
-                    .join(sanitize_source_path_segment(&form.name))
-                    .with_extension("xml")
-            } else {
-                PathBuf::from("CommonForms")
-                    .join(sanitize_source_path_segment(&form.name))
-                    .with_extension("xml")
+    for (row, form) in forms {
+        let owner = owner_paths_by_ref
+            .get(&form.uuid)
+            .filter(|paths| paths.len() == 1)
+            .and_then(BTreeSet::first);
+        let (directory, kind) = match owner {
+            Some(path) => (path.join("Forms"), "Form"),
+            // Direct records are owned forms. Never invent a common form for
+            // an absent or ambiguous owner.
+            None if super::is_direct_code14_form_metadata_text(&row.text, &row.file_name) => {
+                continue;
             }
-        } else {
-            PathBuf::from("CommonForms")
-                .join(sanitize_source_path_segment(&form.name))
-                .with_extension("xml")
+            None => (PathBuf::from("CommonForms"), "CommonForm"),
         };
-        let kind = if relative_path.starts_with("CommonForms") {
-            "CommonForm"
-        } else {
-            "Form"
-        };
+        let relative_path = directory
+            .join(sanitize_source_path_segment(&form.name))
+            .with_extension("xml");
         index.insert(
-            form.uuid,
+            form.uuid.clone(),
             FormSourceReference {
                 relative_path,
                 kind,
