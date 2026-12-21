@@ -851,40 +851,49 @@ fn bootstrap(
         return bootstrap_base_free(args, storage_profile);
     }
     let limits = args.source_limits.reader_limits();
-    let tree = ibcmd_xml::source_tree::SourceTreeReader::new(limits)
-        .and_then(|reader| reader.read_cf_bootstrap(&args.source_dir))
-        .map_err(|source| {
-            use ibcmd_xml::source_tree::SourceTreeError;
-            let detail = match &source {
-                SourceTreeError::AssetTooLarge { .. } => {
-                    format!("{source} (limit {} bytes)", limits.asset_bytes)
-                }
-                SourceTreeError::TooManyFiles => format!("{source} (limit {})", limits.files),
-                SourceTreeError::TooManyDirectories => {
-                    format!("{source} (limit {})", limits.directories)
-                }
-                SourceTreeError::InvalidLimits => format!("{source}: {limits:?}"),
-                _ => source.to_string(),
-            };
-            bootstrap_failure(
-                &args,
-                "source_tree_invalid",
-                format!(
-                    "failed to read source tree `{}`: {detail}",
-                    args.source_dir.display()
-                ),
-            )
-        })?;
-    let counts = inspect_bootstrap_source_tree(&tree)
+    let (tree, templates) =
+        ibcmd_xml::source_tree::read_bootstrap_inventory(&args.source_dir, limits).map_err(
+            |source| {
+                use ibcmd_xml::source_tree::SourceTreeError;
+                let detail = match &source {
+                    SourceTreeError::AssetTooLarge { path, .. } => {
+                        format!(
+                            "{source} (limit {} bytes)",
+                            limits.bootstrap_file_limit(path)
+                        )
+                    }
+                    SourceTreeError::TooManyFiles => format!("{source} (limit {})", limits.files),
+                    SourceTreeError::TooManyDirectories => {
+                        format!("{source} (limit {})", limits.directories)
+                    }
+                    SourceTreeError::InvalidLimits => format!("{source}: {limits:?}"),
+                    _ => source.to_string(),
+                };
+                bootstrap_failure(
+                    &args,
+                    "source_tree_invalid",
+                    format!(
+                        "failed to read source tree `{}`: {detail}",
+                        args.source_dir.display()
+                    ),
+                )
+            },
+        )?;
+    let mut counts = inspect_bootstrap_source_tree(&tree)
         .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
     drop(tree);
-    let (patch, retained) =
-        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
-            .map_err(|source| {
-                bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
-            })?;
-    let storage_entries = patch.len();
-    let limits = limits_for_len(retained)
+    counts.asset_files += templates.len();
+    counts.source_files += templates.len();
+    let (patch, _, bodies) = crate::mssql::base_free_cf::bootstrap_patch(
+        &args.source_dir,
+        args.source_version,
+        templates,
+    )
+    .map_err(|source| {
+        bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
+    })?;
+    let storage_entries = patch.len() + bodies.len();
+    let minimum_budget_bytes = memory_budget_override()
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
     let revision = bootstrap_revision(&args);
     let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
@@ -892,14 +901,25 @@ fn bootstrap(
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
-        .map_err(|source| {
-            bootstrap_failure(
-                &args,
-                "bootstrap_publish_failed",
-                format!("failed to publish bootstrap CF: {source}"),
+    let publication = ibcmd_cf::bootstrap::publish_bootstrap_with_streams(
+        patch,
+        cf_profile,
+        &args.output,
+        minimum_budget_bytes,
+        bodies,
+        |body, writer| {
+            ibcmd_compiler::compiler::families::template_payload::write_binary_plain(
+                body.file, body.size, writer,
             )
-        })?;
+        },
+    )
+    .map_err(|source| {
+        bootstrap_failure(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+        )
+    })?;
 
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1065,11 +1085,14 @@ fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
-    let (patch, retained) =
-        crate::mssql::base_free_cf::bootstrap_patch(&args.source_dir, args.source_version)
-            .map_err(|source| {
-                bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
-            })?;
+    let (patch, retained, _) = crate::mssql::base_free_cf::bootstrap_patch(
+        &args.source_dir,
+        args.source_version,
+        Vec::new(),
+    )
+    .map_err(|source| {
+        bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
+    })?;
     let storage_entries = patch.len();
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;

@@ -23,6 +23,16 @@ impl Default for ReaderLimits {
     }
 }
 impl ReaderLimits {
+    /// The bootstrap exception only applies to candidate binary template paths.
+    /// The compiler still has to confirm a matching BinaryData or AddIn owner.
+    pub fn bootstrap_file_limit(self, path: &SourcePath) -> usize {
+        if path.as_str().ends_with("/Ext/Template.bin") {
+            self.asset_bytes
+        } else {
+            self.asset_bytes.min(MAX_SOURCE_FILE_BYTES)
+        }
+    }
+
     pub fn validate(self) -> Result<Self, SourceTreeError> {
         if self.files == 0
             || self.directories == 0
@@ -63,6 +73,40 @@ impl SourceTreeReader {
         read_with_limits(root, self.limits, Intake::CfBootstrap)
     }
 }
+/// Oversized binary template. The open handle supplies the bytes at compilation,
+/// without a second path lookup. The caller must consume exactly `size` bytes.
+#[derive(Debug)]
+pub struct BootstrapTemplate {
+    pub path: SourcePath,
+    pub size: usize,
+    pub file: File,
+}
+
+/// Read ordinary configuration XML, retaining only the handles of binary
+/// templates above the in-memory ceiling. Both groups share one inventory.
+pub fn read_bootstrap_inventory(
+    root: &Path,
+    limits: ReaderLimits,
+) -> Result<(SourceTree, Vec<BootstrapTemplate>), SourceTreeError> {
+    if limits.asset_bytes > MAX_SOURCE_RETAINED_BYTES {
+        return Err(SourceTreeError::InvalidLimits);
+    }
+    ReaderLimits {
+        asset_bytes: limits.asset_bytes.min(MAX_SOURCE_FILE_BYTES),
+        ..limits
+    }
+    .validate()?;
+    let mut entries = Vec::new();
+    let templates = walk_with_limits(root, limits, Intake::CfBootstrap, &mut |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let tree = SourceTree { entries };
+    tree.validate_with_templates(&templates)?;
+    Ok((tree, templates))
+}
+
 pub fn read_source_tree(root: impl AsRef<Path>) -> Result<SourceTree, SourceTreeError> {
     SourceTreeReader::default().read(root)
 }
@@ -114,6 +158,7 @@ fn walk_strict(
         total: 0,
         dirs: 1,
         files: 0,
+        templates: Vec::new(),
         intake: Intake::Strict,
     };
     visit(root, root, 0, &mut state, accept)
@@ -187,7 +232,7 @@ fn walk_with_limits(
     limits: ReaderLimits,
     intake: Intake,
     accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
-) -> Result<(), SourceTreeError> {
+) -> Result<Vec<BootstrapTemplate>, SourceTreeError> {
     let m = fs::symlink_metadata(root)?;
     if !m.file_type().is_dir() || m.file_type().is_symlink() {
         return Err(SourceTreeError::UnsafePath(root.display().to_string()));
@@ -197,11 +242,14 @@ fn walk_with_limits(
         total: 0,
         dirs: 1,
         files: 0,
+        templates: Vec::new(),
         intake,
     };
-    visit(root, root, 0, &mut state, accept)
+    visit(root, root, 0, &mut state, accept)?;
+    Ok(state.templates)
 }
 struct State {
+    templates: Vec<BootstrapTemplate>,
     limits: ReaderLimits,
     total: usize,
     dirs: usize,
@@ -301,8 +349,13 @@ fn visit(
                     actual: usize::MAX,
                 }
             })?;
+            let file_limit = if s.intake == Intake::CfBootstrap {
+                s.limits.bootstrap_file_limit(&path)
+            } else {
+                s.limits.asset_bytes
+            };
             let check_size = |size| {
-                if size > s.limits.asset_bytes {
+                if size > file_limit {
                     return Err(SourceTreeError::AssetTooLarge {
                         path: path.clone(),
                         actual: size,
@@ -321,9 +374,20 @@ fn visit(
                 }
                 Ok(actual)
             };
-            check_size(announced)?;
+            let total = check_size(announced)?;
+            if announced > MAX_SOURCE_FILE_BYTES {
+                // Only the explicit bootstrap budget can reach this branch.
+                let file = strict_open(&entry_path)?;
+                s.templates.push(BootstrapTemplate {
+                    path,
+                    file,
+                    size: announced,
+                });
+                s.total = total;
+                continue;
+            }
             let remaining = s.limits.total_bytes - s.total;
-            let read_limit = s.limits.asset_bytes.min(remaining);
+            let read_limit = file_limit.min(remaining).min(MAX_SOURCE_FILE_BYTES);
             let f = if s.intake == Intake::Strict {
                 strict_open(&e.path())?
             } else {

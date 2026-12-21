@@ -29,8 +29,8 @@ use ibcmd_v8::{
     format::Revision,
     format15, format16,
     writer::{
-        Format15Document, Format15Element, Format16Document, Format16Element, Format16Payload,
-        make_element_header, make_element_header_checked, write_format15,
+        Format16Document, Format16Element, Format16Payload, make_element_header,
+        make_element_header_checked, write_format15_streamed,
     },
 };
 
@@ -46,6 +46,9 @@ use crate::{
     },
     writer::CfWriteReport,
 };
+
+mod streamed;
+pub use streamed::publish_bootstrap_with_streams;
 
 const TEMPORARY_ATTEMPTS: u32 = 1_024;
 const REQUIRED_SPECIAL_ENTRIES: [&str; 3] = ["root", "version", "versions"];
@@ -384,35 +387,45 @@ pub fn write_bootstrap_artifact_with_policy<W: Write>(
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<CfWriteReport, BootstrapError> {
+    write_artifact(target, artifact, &[], policy, check)
+}
+
+fn write_artifact<W: Write>(
+    target: &mut W,
+    artifact: &BootstrapArtifact,
+    streams: &[streamed::PackedRow<'_>],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfWriteReport, BootstrapError> {
     check().map_err(BootstrapError::Storage)?;
-    match artifact.profile.revision {
-        Revision::Format15 => {
-            let mut elements = Vec::new();
-            reserve_entries(
-                &mut elements,
-                artifact.image.entries().len(),
-                policy,
-                "Format15 bootstrap elements",
-            )?;
-            for entry in artifact.image.entries() {
-                elements.push(Format15Element::preserved(
-                    copy_bytes(entry.raw_header(), policy, check)?,
-                    Some(copy_bytes(entry.packed_payload(), policy, check)?),
-                ));
-            }
-            let mut document = Format15Document::new(artifact.profile.storage_version, elements);
-            document.page_size = artifact.profile.page_size;
-            document.reserved = artifact.profile.reserved;
-            let report = with_checked_write(target, policy, check, |mut target| {
-                write_format15(&mut target, &document)
-                    .map_err(|error| writer15_error(error, policy))
-            })?;
-            Ok(CfWriteReport {
-                revision: Revision::Format15,
-                bytes_written: report.bytes_written,
-                entries_written: report.entries_written,
-            })
-        }
+    let mut elements = Vec::new();
+    reserve_entries(
+        &mut elements,
+        artifact.image.entries().len() + streams.len(),
+        policy,
+        "CF bootstrap elements",
+    )?;
+    for entry in artifact.image.entries() {
+        elements.push(Format16Element::preserved(
+            copy_bytes(entry.raw_header(), policy, check)?,
+            Some(Format16Payload::from_bytes(entry.packed_payload())),
+        ));
+    }
+    for row in streams {
+        elements.push(Format16Element::named(
+            row.key.as_str(),
+            Some(row.payload()),
+        ));
+    }
+    let mut document = Format16Document::new(artifact.profile.storage_version, elements);
+    document.page_size = artifact.profile.page_size;
+    document.reserved = artifact.profile.reserved;
+    let revision = artifact.profile.revision;
+    let entries_written = document.elements.len();
+    let bytes_written = with_checked_write(target, policy, check, |mut target| match revision {
+        Revision::Format15 => write_format15_streamed(&mut target, document)
+            .map(|report| report.bytes_written)
+            .map_err(|error| writer15_error(error, policy)),
         Revision::Format16 => {
             let mut preamble = SemanticPreamble::new(
                 artifact.profile.storage_version,
@@ -423,37 +436,20 @@ pub fn write_bootstrap_artifact_with_policy<W: Write>(
             );
             preamble.page_size = format15::DEFAULT_PAGE_SIZE;
             preamble.reserved = artifact.profile.reserved;
-            let mut elements = Vec::new();
-            reserve_entries(
-                &mut elements,
-                artifact.image.entries().len(),
-                policy,
-                "Format16 bootstrap elements",
-            )?;
-            for entry in artifact.image.entries() {
-                elements.push(Format16Element::preserved(
-                    copy_bytes(entry.raw_header(), policy, check)?,
-                    Some(Format16Payload::from_bytes(entry.packed_payload())),
-                ));
-            }
-            let mut document = Format16Document::new(artifact.profile.storage_version, elements);
-            document.page_size = artifact.profile.page_size;
-            document.reserved = artifact.profile.reserved;
-            let report = with_checked_write(target, policy, check, |mut target| {
-                write_format16_archive(
-                    &mut target,
-                    &PreambleMode::generate(preamble),
-                    &mut document,
-                )
-                .map_err(|error| writer16_error(error, policy))
-            })?;
-            Ok(CfWriteReport {
-                revision: Revision::Format16,
-                bytes_written: report.bytes_written(),
-                entries_written: report.primary.entries_written,
-            })
+            write_format16_archive(
+                &mut target,
+                &PreambleMode::generate(preamble),
+                &mut document,
+            )
+            .map(|report| report.bytes_written())
+            .map_err(|error| writer16_error(error, policy))
         }
-    }
+    })?;
+    Ok(CfWriteReport {
+        revision,
+        bytes_written,
+        entries_written,
+    })
 }
 
 fn copy_bytes(
@@ -840,25 +836,35 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
     // Crucially, complete patch/payload preflight happens before even looking
     // for a temporary output name.
     let artifact = assemble_bootstrap_artifact_with_policy(patch, profile, limits, policy, check)?;
+    publish_artifact(
+        &artifact,
+        &[],
+        destination.as_ref(),
+        limits,
+        policy,
+        check,
+        custody,
+    )
+}
+
+fn publish_artifact(
+    artifact: &BootstrapArtifact,
+    streams: &[streamed::PackedRow<'_>],
+    destination: &Path,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+) -> Result<GuardedBootstrapReport, BootstrapError> {
     check().map_err(BootstrapError::Storage)?;
     custody.check_parent().map_err(BootstrapError::Storage)?;
-    let destination = destination.as_ref();
-    destination_absent(destination)?;
-    let filename = destination
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .ok_or(BootstrapError::InvalidDestination)?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (temporary_path, temporary) = create_temporary(parent, filename)?;
+    let (temporary_path, temporary) = create_temporary(destination)?;
     let mut guard = TemporaryGuard::new(temporary_path.clone(), custody);
     // Consume the writer in its own scope: an early error or unwind must
     // release its no-delete-share handle before the cleanup guard runs.
     let (write, published_bytes) = (|mut temporary: File| {
         guard.bind(&temporary).map_err(BootstrapError::Storage)?;
-        let write = write_bootstrap_artifact_with_policy(&mut temporary, &artifact, policy, check)?;
+        let write = write_artifact(&mut temporary, artifact, streams, policy, check)?;
         check().map_err(BootstrapError::Storage)?;
         temporary
             .flush()
@@ -883,8 +889,11 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
     reopened
         .seek(SeekFrom::Start(0))
         .map_err(|error| atomic_io("seek temporary output", error))?;
-    let validation =
-        validate_bootstrap_artifact_with_policy(&mut reopened, &artifact, limits, policy, check)?;
+    let validation = if streams.is_empty() {
+        validate_bootstrap_artifact_with_policy(&mut reopened, artifact, limits, policy, check)?
+    } else {
+        streamed::validate(&reopened, artifact, streams, limits)?
+    };
     if exact_file_digest(&mut reopened, published_bytes, check)? != validated_digest {
         return Err(BootstrapError::LayoutMismatch {
             field: "validated_output_digest",
@@ -968,10 +977,16 @@ fn destination_absent(path: &Path) -> Result<(), BootstrapError> {
     }
 }
 
-fn create_temporary(
-    parent: &Path,
-    filename: &std::ffi::OsStr,
-) -> Result<(PathBuf, File), BootstrapError> {
+fn create_temporary(destination: &Path) -> Result<(PathBuf, File), BootstrapError> {
+    destination_absent(destination)?;
+    let filename = destination
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or(BootstrapError::InvalidDestination)?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     for attempt in 0..TEMPORARY_ATTEMPTS {
         let mut candidate_name = OsString::from(".");
         candidate_name.push(filename);
@@ -981,7 +996,7 @@ fn create_temporary(
         ));
         let candidate = parent.join(candidate_name);
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1176,6 +1191,7 @@ pub enum BootstrapError {
     Format15(ibcmd_v8::writer::WriterError),
     Format16(Format16ArchiveWriterError),
     Reopen(crate::archive::ArchiveDecodeError),
+    StreamedValidation(crate::writer::RepackValidationError),
     LayoutMismatch {
         field: &'static str,
     },
@@ -1239,6 +1255,9 @@ impl fmt::Display for BootstrapError {
             Self::Format15(source) => source.fmt(formatter),
             Self::Format16(source) => source.fmt(formatter),
             Self::Reopen(source) => write!(formatter, "generated CF cannot be reopened: {source}"),
+            Self::StreamedValidation(source) => {
+                write!(formatter, "streamed CF validation failed: {source}")
+            }
             Self::LayoutMismatch { field } => {
                 write!(formatter, "generated CF layout changed `{field}`")
             }
@@ -1275,6 +1294,7 @@ impl Error for BootstrapError {
             Self::Format15(source) => Some(source),
             Self::Format16(source) => Some(source),
             Self::Reopen(source) => Some(source),
+            Self::StreamedValidation(source) => Some(source),
             _ => None,
         }
     }
@@ -1355,6 +1375,58 @@ mod tests {
             .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn streamed_bootstrap_reopens_both_formats_and_removes_its_spool_on_error() {
+        use ibcmd_v8::reader::StreamingReader;
+        use std::{collections::BTreeMap, io};
+
+        let rows = || {
+            BTreeMap::from([
+                (StorageKey::new("a.0").unwrap(), b"first".as_slice()),
+                (StorageKey::new("b.0").unwrap(), b"second".as_slice()),
+            ])
+        };
+        for revision in [Revision::Format15, Revision::Format16] {
+            let dir = TempDirectory::new("streams");
+            let destination = dir.0.join("result.cf");
+            let failed = publish_bootstrap_with_streams(
+                compiled_patch(),
+                profile(revision),
+                &destination,
+                0,
+                rows(),
+                |bytes, writer| {
+                    writer.write_all(bytes)?;
+                    Err(io::Error::other("source interrupted"))
+                },
+            );
+            assert!(failed.is_err());
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+            let result = publish_bootstrap_with_streams(
+                compiled_patch(),
+                profile(revision),
+                &destination,
+                0,
+                rows(),
+                |bytes, writer| writer.write_all(bytes),
+            )
+            .unwrap();
+            assert_eq!(result.validation.entries_validated, 6);
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+            let mut reader =
+                StreamingReader::open(File::open(destination).unwrap(), ResourceLimits::default())
+                    .unwrap();
+            for (key, body) in rows() {
+                let packed = reader.read_named_data(key.as_str()).unwrap().unwrap();
+                let mut plain = Vec::new();
+                flate2::read::DeflateDecoder::new(&packed[..])
+                    .read_to_end(&mut plain)
+                    .unwrap();
+                assert_eq!(plain, body);
+            }
+        }
     }
 
     #[test]

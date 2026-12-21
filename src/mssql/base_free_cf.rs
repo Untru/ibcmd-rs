@@ -13,6 +13,8 @@ use ibcmd_core::storage::{
     StoragePatchTarget, StorageProvenance,
 };
 
+use ibcmd_xml::source_tree::BootstrapTemplate;
+
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
 /// The container entries of the tree at `root`: name → stored bytes. Any row
@@ -76,13 +78,33 @@ pub fn base_free_patch(
 pub(crate) fn bootstrap_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
-) -> Result<(StoragePatch, usize)> {
-    build_patch(|| {
-        collect_entries(super::empty_stage::prepare_cf_bootstrap(
-            root,
-            source_version.as_str(),
-        )?)
-    })
+    templates: Vec<BootstrapTemplate>,
+) -> Result<(StoragePatch, usize, BTreeMap<StorageKey, BootstrapTemplate>)> {
+    let mut owners = BTreeMap::new();
+    for template in templates {
+        let Some(owner) = template.path.as_str().strip_suffix("/Ext/Template.bin") else {
+            bail!("unknown binary template path {}", template.path);
+        };
+        owners.insert(root.join(format!("{owner}.xml")), template);
+    }
+    let mut bodies = BTreeMap::new();
+    let (patch, retained) = build_patch(|| {
+        let stage =
+            super::empty_stage::prepare_cf_bootstrap(root, source_version.as_str(), &owners)?;
+        for object in &stage.objects {
+            if let Some(template) = owners.remove(&object.xml) {
+                let key = StorageKey::new(&format!("{}.0", object.uuid))?;
+                if bodies.insert(key, template).is_some() {
+                    bail!("duplicate streamed template body for {}", object.uuid);
+                }
+            }
+        }
+        if let Some(template) = owners.values().next() {
+            bail!("no template descriptor for {}", template.path);
+        }
+        collect_entries(stage)
+    })?;
+    Ok((patch, retained, bodies))
 }
 
 fn build_patch(

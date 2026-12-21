@@ -770,7 +770,7 @@ fn reject_duplicate_names_source(
     Ok(())
 }
 
-fn read_metadata<R: Read + Seek>(
+pub(crate) fn read_metadata<R: Read + Seek>(
     reader: &mut StreamingReader<R>,
 ) -> Result<CfArchiveMetadata, ArchiveDecodeError> {
     let index = reader.index();
