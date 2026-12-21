@@ -351,21 +351,33 @@ fn publish(
     Ok(())
 }
 
-/// Only directories actually created by this publication may be collected.
-/// A concurrent addition or identity replacement is preserved.
-pub(super) struct NewParents {
-    paths: Vec<(PathBuf, FileIdentity)>,
+pub(super) enum ParentPolicy {
+    Exclusive,
+    SharedReport,
+}
+
+struct ParentDirectory {
+    path: PathBuf,
+    identity: FileIdentity,
+    created: bool,
+}
+
+/// All parents are checked for replacement, but only directories created
+/// by this publication may be removed on failure.
+pub(super) struct ParentChain {
+    directories: Vec<ParentDirectory>,
     keep: bool,
 }
 
-impl NewParents {
+impl ParentChain {
     pub(super) fn create(
         nearest: &Path,
         nearest_identity: &FileIdentity,
         parent: &Path,
+        policy: ParentPolicy,
     ) -> Result<Self> {
-        let mut created = Self {
-            paths: Vec::new(),
+        let mut chain = Self {
+            directories: Vec::new(),
             keep: false,
         };
         let mut path = nearest.to_owned();
@@ -377,25 +389,40 @@ impl NewParents {
                 &directory_identity(nearest)? == nearest_identity,
                 "extension output ancestor changed while creating parents"
             );
-            created.require_owned()?;
-            created.paths.try_reserve(1)?;
+            chain.require_unchanged()?;
+            chain.directories.try_reserve(1)?;
             path.push(component);
-            fs::create_dir(&path)?;
+            // Another report may have created this directory since preflight.
+            // Bind its identity just like ours, without claiming ownership.
+            let created = match fs::create_dir(&path) {
+                Ok(()) => true,
+                Err(error)
+                    if matches!(policy, ParentPolicy::SharedReport)
+                        && error.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    false
+                }
+                Err(error) => return Err(error.into()),
+            };
             let identity = directory_identity(&path).with_context(|| {
                 format!(
                     "unbound extension output parent preserved at {}",
                     path.display()
                 )
             })?;
-            created.paths.push((path.clone(), identity));
+            chain.directories.push(ParentDirectory {
+                path: path.clone(),
+                identity,
+                created,
+            });
         }
-        Ok(created)
+        Ok(chain)
     }
 
-    pub(super) fn require_owned(&self) -> Result<()> {
-        for (path, identity) in &self.paths {
+    pub(super) fn require_unchanged(&self) -> Result<()> {
+        for directory in &self.directories {
             ensure!(
-                &directory_identity(path)? == identity,
+                directory_identity(&directory.path)? == directory.identity,
                 "extension output parent identity changed"
             );
         }
@@ -403,9 +430,9 @@ impl NewParents {
     }
 
     pub(super) fn final_identity<'a>(&'a self, nearest: &'a FileIdentity) -> &'a FileIdentity {
-        self.paths
+        self.directories
             .last()
-            .map(|(_, identity)| identity)
+            .map(|directory| &directory.identity)
             .unwrap_or(nearest)
     }
 
@@ -414,12 +441,15 @@ impl NewParents {
     }
 }
 
-impl Drop for NewParents {
+impl Drop for ParentChain {
     fn drop(&mut self) {
         if !self.keep {
-            for (path, identity) in self.paths.iter().rev() {
-                if directory_identity(path).is_ok_and(|actual| &actual == identity) {
-                    let _ = fs::remove_dir(path);
+            for directory in self.directories.iter().rev() {
+                if directory.created
+                    && directory_identity(&directory.path)
+                        .is_ok_and(|actual| actual == directory.identity)
+                {
+                    let _ = fs::remove_dir(&directory.path);
                 }
             }
         }
@@ -516,18 +546,14 @@ pub(crate) fn atomic_output_verified<P, T>(
         file_identity(&open_parent_guard(nearest)?)? == nearest_identity,
         "extension export output ancestor identity changed"
     );
-    let mut parents = NewParents::create(nearest, &nearest_identity, parent)?;
+    let mut parents =
+        ParentChain::create(nearest, &nearest_identity, parent, ParentPolicy::Exclusive)?;
     let parent_guard = open_parent_guard(parent)?;
     let parent_identity = file_identity(&parent_guard)?;
-    parents.require_owned()?;
+    parents.require_unchanged()?;
     validate_unlinked_path(output)?;
     ensure!(
-        &parent_identity
-            == parents
-                .paths
-                .last()
-                .map(|(_, id)| id)
-                .unwrap_or(&nearest_identity)
+        &parent_identity == parents.final_identity(&nearest_identity)
             && file_identity(&open_parent_guard(parent)?)? == parent_identity,
         "extension export output parent identity changed"
     );
@@ -543,7 +569,7 @@ pub(crate) fn atomic_output_verified<P, T>(
     }
     // The verifier may have streamed a large complete source tree. On Unix,
     // a held directory descriptor does not pin the path against rename.
-    parents.require_owned()?;
+    parents.require_unchanged()?;
     validate_unlinked_path(output)?;
     ensure!(
         directory_identity(nearest)? == nearest_identity
@@ -551,7 +577,7 @@ pub(crate) fn atomic_output_verified<P, T>(
         "extension output ancestor changed during final verification"
     );
     publish(&mut stage, &payload, &payload_identity, output, expected)?;
-    parents.keep = true;
+    parents.retain();
     drop(parent_guard);
     drop(stage_guard);
     Ok(result)
@@ -569,6 +595,54 @@ mod tests {
             path,
             payload_identity: None,
             preserve: false,
+        }
+    }
+
+    #[test]
+    fn shared_report_parents_preserve_ownership_and_detect_replacement() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-report-parents");
+        let root = scratch.as_ref();
+        let identity = directory_identity(root).unwrap();
+        let shared = root.join("reports");
+        let child = shared.join("new");
+        fs::create_dir(&shared).unwrap();
+        assert!(ParentChain::create(root, &identity, &child, ParentPolicy::Exclusive).is_err());
+
+        // Roll back an unpublished report, leaving the empty shared parent.
+        drop(ParentChain::create(root, &identity, &child, ParentPolicy::SharedReport).unwrap());
+        assert!(!child.exists());
+        assert!(shared.is_dir());
+
+        let parents =
+            ParentChain::create(root, &identity, &shared, ParentPolicy::SharedReport).unwrap();
+        fs::rename(&shared, root.join("detached")).unwrap();
+        fs::create_dir(&shared).unwrap();
+        assert!(parents.require_unchanged().is_err());
+        drop(parents);
+        assert!(shared.is_dir());
+    }
+
+    #[test]
+    fn shared_report_parents_reject_files_and_links() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-report-parent-conflict");
+        let root = scratch.as_ref();
+        let identity = directory_identity(root).unwrap();
+        let check = |path: &Path| {
+            assert!(
+                ParentChain::create(root, &identity, path, ParentPolicy::SharedReport).is_err()
+            );
+        };
+        let file = root.join("file");
+        fs::write(&file, b"foreign").unwrap();
+        check(&file);
+        assert_eq!(fs::read(file).unwrap(), b"foreign");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(root, &link).unwrap();
+            check(&link);
+            assert!(link.is_symlink());
         }
     }
 
