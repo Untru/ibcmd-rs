@@ -82,8 +82,10 @@ fn extract_with_current_refs(
             std::slice::from_ref(&row),
             version.as_str(),
             &Default::default(),
-        ) && let Some(result) = eds.export_row(uuid, &row)
-        {
+        ) && let Some(result) = eds.export_row(
+            uuid,
+            &ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap(),
+        ) {
             return result.map_err(|_| {
                 MetadataSourceExtractionDiagnostic::legacy_option_none(
                     MetadataSourceFailureClass::Unknown,
