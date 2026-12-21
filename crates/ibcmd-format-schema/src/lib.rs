@@ -1496,6 +1496,7 @@ fn insert_at_anchor(
 
 fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
     match kind {
+        ObjectKind::Configuration => Some(md_object::MdClass::Configuration),
         ObjectKind::Language => Some(md_object::MdClass::Language),
         ObjectKind::Role => Some(md_object::MdClass::Role),
         ObjectKind::Style => Some(md_object::MdClass::Style),
@@ -2388,6 +2389,43 @@ mod tests {
                 .field(common_command::F_INCLUDE_HELP_IN_CONTENTS)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn configuration_uses_md_object_and_edt_properties_on_all_root_revisions() {
+        for (profile, tag, arity) in [
+            (ProfileId::V8_3_27, "68", 61),
+            (ProfileId::V8_5_1, "76", 77),
+            (ProfileId::V8_5_4, "79", 81),
+        ] {
+            let root = ResolvedSchema::resolve_cached(ObjectKind::Configuration, profile);
+            assert_eq!(root.revision.revision_tag, tag);
+            assert_eq!(root.revision.arity, arity);
+            assert_eq!(root.revision.slots[1], SlotAccounting::WrappedHeader);
+            assert_eq!(root.field_by_xml("Name").unwrap().id, md_object::F_NAME);
+            for (guid, tag) in [
+                ("cf4abea3-37b2-11d4-940f-008048da11f9", "Synonym"),
+                ("cf4abea4-37b2-11d4-940f-008048da11f9", "Comment"),
+                (
+                    "67363886-e95e-403b-9127-82cf64183fab",
+                    "ConfigurationExtensionPurpose",
+                ),
+                ("52547ac3-1dff-4930-88b8-7419997945ba", "NamePrefix"),
+                ("6a447e3f-d9d7-4c97-a239-87e3fe6d8055", "DefaultRoles"),
+                ("b8c86b25-2e11-4be1-9cd3-9a9cd6ae0f7a", "Version"),
+                (
+                    "a91a4a6e-0268-4ee2-b48c-9986c8c1dbd9",
+                    "DetailedInformation",
+                ),
+                ("12fce844-eac7-4413-8235-19256a766f21", "BriefInformation"),
+            ] {
+                let field = root.field_by_property_id(guid).unwrap();
+                assert_eq!(field.xml.tag, tag);
+                if !matches!(tag, "Synonym" | "Comment") {
+                    assert_eq!(field.brace, BraceSlot::RecordField);
+                }
+            }
+        }
     }
 
     #[test]
