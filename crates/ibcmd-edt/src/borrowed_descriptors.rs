@@ -624,7 +624,10 @@ fn adopted_picture_present(dir: &Path, descriptor: &str, stem: &str) -> Result<b
         if found
             || !entry.file_type().map_err(EdtError::source)?.is_file()
             || path.file_stem().and_then(|s| s.to_str()) != Some(stem)
-            || path.extension().is_none_or(|ext| ext.is_empty())
+            // The image writer inserts the name verbatim into xr:Abs.
+            || path.extension().and_then(|ext| ext.to_str()).is_none_or(|ext| {
+                ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
         {
             return Err(EdtError::new(format!(
                 "{descriptor}: unsupported adopted picture body"

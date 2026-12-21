@@ -1586,7 +1586,7 @@ fn adopted_picture_keeps_the_extension_state_and_the_exact_image() {
         "fixtures/extension-adoption/edt/src/CommonPictures/AdoptedPicture/AdoptedPicture.mdo"
     );
     let image = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
-    let with_picture = |state: &str| {
+    let with_picture = |state: &str, extension: &str| {
         let text = descriptor.replace(
             "</extension>",
             &format!("<picture>{state}</picture></extension>"),
@@ -1597,14 +1597,17 @@ fn adopted_picture_keeps_the_extension_state_and_the_exact_image() {
             .to_vec();
         entries.push(
             SourceEntry::from_bytes(
-                SourcePath::new("src/CommonPictures/AdoptedPicture/Picture.svg").unwrap(),
+                SourcePath::new(format!(
+                    "src/CommonPictures/AdoptedPicture/Picture.{extension}"
+                ))
+                .unwrap(),
                 image.to_vec(),
             )
             .unwrap(),
         );
         Project::from_tree(SourceTree::new(entries).unwrap()).unwrap()
     };
-    let project = with_picture("Extended");
+    let project = with_picture("Extended", "svg");
     let actual = convert_adoption_both_routes(&project, &opts);
     let file = |path: &str| {
         actual
@@ -1641,7 +1644,11 @@ fn adopted_picture_keeps_the_extension_state_and_the_exact_image() {
         (undeclared, "state and sidecar disagree"),
         (ambiguous, "unsupported adopted picture body"),
         (
-            with_picture("Unknown"),
+            with_picture("Extended", "a&b"),
+            "unsupported adopted picture body",
+        ),
+        (
+            with_picture("Unknown", "svg"),
             "invalid adopted descriptor state for picture",
         ),
     ] {
