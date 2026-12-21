@@ -88,6 +88,11 @@ or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
   and DataLockFields reference points to a field on its own table.
   The adapter keeps owner paths, checks the set of permitted collections
   and preserves hidden dimension field identities when updating a table.
+  The dump shares the full owner graph with the object index when available.
+  A partial inventory can still resolve the owners it contains. For selected
+  audited descriptors the writer reuses the indexed tree and headers. A SQL
+  batch with different content invalidates the graph and stops the dump.
+  Recompressing identical bytes does not invalidate it.
 - **Reference indexes.** The dump adapter checks the owner graph before
   projecting the command flags and catalog code fields. Compact catalog
   records can differ from the full record in their tail. The index only
@@ -97,12 +102,18 @@ or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
   For controlled CFE defaults the configuration schema gives both the
   tuple position and the target class. Language lookup stays local to
   the extension. Search forms and styles can resolve in the base.
+  Full and standalone indexes read enum values and commands by collection
+  class through the same IR projection. The audit corrects object kinds
+  from the declared families of the validated configuration sections.
 - **Historical records.** The IR reads form descriptor revision 12 and the
   stored wrappers of tabular section attributes and task addressing
   attributes. The index uses the parent collection to distinguish
   ambiguous tags. Both the IR and the reference index read attribute
   bodies 25 and 27 as stored, using the revisions in `basic_feature`.
   Register owner projections use the named slots in `information_register`.
+  Register field headers use the schema attribute body slot. Type patterns
+  share the vocabulary reader with forms while retaining the register
+  policy for unresolved extension types.
   `ibcmd-dump` retains root section identity adapters in `upgrade.rs`.
 
 ## Lossless and opaque data
