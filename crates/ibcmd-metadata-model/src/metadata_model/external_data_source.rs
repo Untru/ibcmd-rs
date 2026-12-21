@@ -386,43 +386,16 @@ fn compile_inline_function(
     descriptor: &Element,
     context: &DescriptorContext,
 ) -> Result<(String, Brace)> {
-    use schema::function as layout;
     let id = uuid(
         descriptor
             .attr("uuid")
             .context("external-source Function identity is absent")?,
     )?;
-    let properties = descriptor
-        .child("Properties")
-        .context("external-source Function lacks Properties")?;
-    let body = super::attribute::attribute_body(&id, properties, context)?;
-    let returns = super::parse_bool(properties.child_text("ReturnValue").unwrap_or_default())?;
-    let expression = super::native_text(
-        properties
-            .child_text("ExpressionInDataSource")
-            .unwrap_or_default(),
-    );
-    let flags = Brace::List(
-        layout::EXPRESSION_FLAGS
-            .into_iter()
-            .map(Brace::num)
-            .collect(),
-    );
-    let expression = brace_list![
-        Brace::num(layout::EXPRESSION_CODE),
-        Brace::str(&expression),
-        Brace::str(expression),
-        flags,
-    ];
-    let function = brace_list![
-        brace_list![
-            Brace::num(layout::WRAPPER_CODE),
-            body,
-            Brace::flag(returns),
-            expression,
-        ],
-        Brace::num(layout::ITEM_TRAILER),
-    ];
+    let function = super::attribute::compile_inline_item(
+        descriptor,
+        ObjectKind::ExternalDataSourceFunction,
+        context,
+    )?;
     Ok((id, function))
 }
 
