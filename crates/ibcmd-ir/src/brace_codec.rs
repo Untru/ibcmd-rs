@@ -129,34 +129,21 @@ fn encode_design_time_ref_list(
     resolver: &dyn RefResolver,
     label: &str,
 ) -> Result<Brace> {
-    let mut items = Vec::with_capacity(2 + names.len());
-    items.push(Brace::num(0));
-    items.push(Brace::num(names.len() as i64));
-    for name in names {
+    crate::typed_value::encode_metadata_ref_list(names, |name| {
         if let Some(kind) = expected_kind
             && !name.starts_with(&format!("{kind}."))
         {
             bail!("{label}: expected `{kind}.*`, got `{name}`");
         }
-        let uuid = if let Some(resolved) = resolver.uuid_of(name) {
-            resolved.to_owned()
-        } else if expected_kind.is_none()
-            && let Some(raw) = name.strip_prefix("0:")
-            && is_uuid(raw)
-        {
-            raw.to_ascii_lowercase()
-        } else if expected_kind.is_none() && is_uuid(name) {
-            name.to_ascii_lowercase()
-        } else {
-            bail!("{label}: unknown metadata reference `{name}`");
-        };
-        items.push(brace_list![
-            Brace::str("#"),
-            Brace::atom(DESIGN_TIME_REFERENCE_CLASS_ID),
-            brace_list![Brace::num(1), Brace::uuid(&uuid)],
-        ]);
-    }
-    Ok(Brace::list(items))
+        if let Some(resolved) = resolver.uuid_of(name) {
+            return Ok(resolved.to_owned());
+        }
+        let raw = name.strip_prefix("0:").unwrap_or(name);
+        if expected_kind.is_none() && is_uuid(raw) {
+            return Ok(raw.to_owned());
+        }
+        bail!("{label}: unknown metadata reference `{name}`")
+    })
 }
 
 fn decode_string_list(node: &Brace, label: &str) -> Result<Vec<String>> {
@@ -3434,4 +3421,36 @@ impl InlineBrace for Brace {
             }
         }
     }
+}
+
+#[test]
+fn metadata_reference_lists_preserve_kind_and_explicit_uuid_rules() -> Result<()> {
+    let mut resolver = crate::ir::MapResolver::default();
+    let role = "aaaa1111-0000-4000-8000-000000000001";
+    let other = "bbbb2222-0000-4000-8000-000000000002";
+    resolver.insert("Role.Reader", role);
+    resolver.insert("Catalog.Items", other);
+    let explicit = format!("0:{}", other.to_ascii_uppercase());
+    let roles = |name: &str| {
+        encode_design_time_ref_list(&[name.into()], Some("Role"), &resolver, "DefaultRoles")
+    };
+    assert_eq!(
+        roles("Role.Reader")?.format_inline(),
+        format!(r##"{{0,1,{{"#",{DESIGN_TIME_REFERENCE_CLASS_ID},{{1,{role}}}}}}}"##)
+    );
+    for invalid in ["Catalog.Items", "Role.Missing", other, &explicit] {
+        assert!(roles(invalid).is_err(), "accepted {invalid} as a role");
+    }
+    let content = encode_design_time_ref_list(
+        &[role.to_ascii_uppercase(), explicit],
+        None,
+        &resolver,
+        "Content",
+    )?;
+    assert!(content.format_inline().contains(other));
+    assert_eq!(
+        decode_design_time_ref_list(&content, None, &resolver, false, "Content")?,
+        ["Role.Reader", "Catalog.Items"]
+    );
+    Ok(())
 }

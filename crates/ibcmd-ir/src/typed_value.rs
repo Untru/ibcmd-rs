@@ -644,6 +644,30 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
     })
 }
 
+/// Stored `xr:MDObjectRef` for an already resolved UUID. The descriptor
+/// adapters also use this shape when comparing stored object identities.
+pub fn metadata_ref_uuid(uuid: &str) -> Brace {
+    brace_list![
+        Brace::str("#"),
+        Brace::atom(DESIGN_TIME_REFERENCE_CLASS_ID),
+        brace_list![Brace::num(1), Brace::uuid(uuid)],
+    ]
+}
+
+/// Counted metadata references. Each field keeps its own name and raw UUID policy.
+pub(crate) fn encode_metadata_ref_list(
+    names: &[String],
+    resolve: impl Fn(&str) -> Result<String>,
+) -> Result<Brace> {
+    let mut items = Vec::with_capacity(2 + names.len());
+    items.push(Brace::num(0));
+    items.push(Brace::atom(names.len()));
+    for name in names {
+        items.push(metadata_ref_uuid(&resolve(name)?));
+    }
+    Ok(Brace::List(items))
+}
+
 pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver) -> Result<Brace> {
     Ok(match value {
         TypedValueIr::Undefined => brace_list![Brace::str("U")],
@@ -669,11 +693,7 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
             } else {
                 resolve_uuid_or_explicit(full_name, resolver)?
             };
-            brace_list![
-                Brace::str("#"),
-                Brace::uuid(DESIGN_TIME_REFERENCE_CLASS_ID),
-                brace_list![Brace::num(1), Brace::uuid(&uuid)],
-            ]
+            metadata_ref_uuid(&uuid)
         }
         TypedValueIr::TypeDescription(pattern) => {
             brace_list![
@@ -1419,10 +1439,7 @@ fn encode_standard_attribute_bag(
     } else {
         resolve_uuid_or_explicit(&attr.choice_form, resolver)?
     };
-    let choice_form = typed(
-        DESIGN_TIME_REFERENCE_CLASS_ID,
-        brace_list![Brace::num(1), Brace::uuid(&choice_form_uuid)],
-    );
+    let choice_form = metadata_ref_uuid(&choice_form_uuid);
 
     let modern = compat.is_modern();
     let mut items = vec![
