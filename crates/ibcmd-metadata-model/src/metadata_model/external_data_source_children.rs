@@ -774,11 +774,15 @@ pub fn dimension_table_refs(text: &str) -> Result<Vec<String>> {
 /// error: the caller keeps its previous fallbacks.
 #[doc(hidden)]
 pub fn family(text: &str, uuid: &str) -> Option<(&'static str, &'static str)> {
-    let row = parse_row(text.as_bytes()).ok()?;
-    let parsed = Row::parse(&row, schema::CUBE_KIND)
+    family_from_row(&parse_row(text.as_bytes()).ok()?, uuid)
+}
+
+#[doc(hidden)]
+pub fn family_from_row(row: &Brace, uuid: &str) -> Option<(&'static str, &'static str)> {
+    let parsed = Row::parse(row, schema::CUBE_KIND)
         .ok()
-        .or_else(|| Row::parse(&row, schema::DIMENSION_TABLE_KIND).ok())
-        .or_else(|| Row::parse(&row, schema::TABLE_KIND).ok())?;
+        .or_else(|| Row::parse(row, schema::DIMENSION_TABLE_KIND).ok())
+        .or_else(|| Row::parse(row, schema::TABLE_KIND).ok())?;
     let kind = parsed_kind(parsed.payload).ok()?;
     if parsed.header(kind).ok()?.uuid != uuid {
         return None;
@@ -799,10 +803,12 @@ fn parsed_kind(payload: &[Brace]) -> Result<&'static str> {
 /// The caller refuses it instead of letting it fall into `IntegrationService`.
 #[doc(hidden)]
 pub fn looks_like_eds_child(text: &str) -> bool {
-    let Ok(row) = parse_row(text.as_bytes()) else {
-        return false;
-    };
-    let Ok(root) = list(&row) else {
+    parse_row(text.as_bytes()).is_ok_and(|row| looks_like_eds_child_row(&row))
+}
+
+#[doc(hidden)]
+pub fn looks_like_eds_child_row(row: &Brace) -> bool {
+    let Ok(root) = list(row) else {
         return false;
     };
     let Ok(payload) = item(root, 1) else {

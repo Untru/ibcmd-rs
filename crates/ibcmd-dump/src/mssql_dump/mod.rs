@@ -6284,19 +6284,12 @@ fn audit_model_rows(
                 {
                     return Some((MetadataTextRowAudit::Extracted(text.clone()), None));
                 }
-                let (result, original) = metadata::audit_with_original(&row.file_name, &bytes);
-                let input = if prepare_xml && !matches!(result, MetadataTextRowAudit::Miss(_)) {
-                    original.map(|raw| {
-                        Box::new(model_export::DescriptorInput::new(
-                            bytes.into_owned(),
-                            raw,
-                            reused.is_none(),
-                        ))
-                    })
-                } else {
-                    None
-                };
-                Some((result, input))
+                Some(metadata::audit_with_original(
+                    &row.file_name,
+                    bytes,
+                    prepare_xml,
+                    reused.is_none(),
+                ))
             })
             .collect::<Vec<_>>()
     });

@@ -7,20 +7,28 @@ pub(super) fn validate_interface_descriptors(rows: &[MetadataTextRow]) -> Result
     validate_interfaces_with_inputs(rows, &mut model_export::DescriptorInputs::default(), "2.20")
 }
 
+fn descriptor_tree(
+    text: &str,
+    input: Option<&model_export::DescriptorInput>,
+) -> Result<std::sync::Arc<ibcmd_restructure::brace::Brace>> {
+    use ibcmd_restructure::brace::parse_row;
+
+    input
+        .and_then(|input| input.normalized_tree(text))
+        .unwrap_or_else(|| parse_row(text.as_bytes()).map(std::sync::Arc::new))
+}
+
 pub(super) fn validate_interfaces_with_inputs(
     rows: &[MetadataTextRow],
     inputs: &mut model_export::DescriptorInputs,
     version: &str,
 ) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::{
-        brace::parse_row, export::configuration_objects, interface::Interface,
+        export::configuration_objects, interface::Interface,
     };
     use ibcmd_schema::interface::InterfaceLayout as Layout;
     let parsed = |row: &MetadataTextRow, inputs: &model_export::DescriptorInputs| {
-        inputs
-            .get(&row.file_name)
-            .and_then(|input| input.normalized_tree(&row.text))
-            .unwrap_or_else(|| parse_row(row.text.as_bytes()).map(std::sync::Arc::new))
+        descriptor_tree(&row.text, inputs.get(&row.file_name))
     };
     let mut declared = BTreeSet::new();
     for row in rows.iter().filter(|row| {
@@ -139,16 +147,21 @@ pub(super) fn metadata_text_row_audit_from_blob(
     file_name: &str,
     blob: &[u8],
 ) -> MetadataTextRowAudit {
-    audit_with_original(file_name, blob).0
+    audit_with_original(file_name, Cow::Borrowed(blob), false, false).0
 }
 
 /// Audit text can have rewritten headers and primitives. The model decoder
 /// needs the original bytes, including adoption data and the stored revision.
 pub(super) fn audit_with_original(
     file_name: &str,
-    blob: &[u8],
-) -> (MetadataTextRowAudit, Option<String>) {
-    let inflated = match inflate_raw_deflate(blob) {
+    blob: Cow<'_, [u8]>,
+    prepare_xml: bool,
+    selected: bool,
+) -> (
+    MetadataTextRowAudit,
+    Option<Box<model_export::DescriptorInput>>,
+) {
+    let inflated = match inflate_raw_deflate(&blob) {
         Ok(value) => value,
         Err(_) => {
             return (
@@ -166,11 +179,16 @@ pub(super) fn audit_with_original(
             );
         }
     };
-    let audit = metadata_text_row_audit_from_text(
-        file_name,
-        text.trim_start_matches('\u{feff}').to_string(),
-    );
-    (audit, Some(text))
+    let normalized = text.trim_start_matches('\u{feff}').to_string();
+    let input = prepare_xml.then(|| {
+        Box::new(model_export::DescriptorInput::new(
+            blob.into_owned(),
+            text,
+            selected,
+        ))
+    });
+    let audit = audit_metadata_text(file_name, normalized, input.as_deref());
+    (audit, input)
 }
 
 pub(super) fn metadata_text_row_from_text(
@@ -235,6 +253,14 @@ pub(super) fn metadata_text_row_audit_from_text(
     file_name: &str,
     text: String,
 ) -> MetadataTextRowAudit {
+    audit_metadata_text(file_name, text, None)
+}
+
+fn audit_metadata_text(
+    file_name: &str,
+    text: String,
+    input: Option<&model_export::DescriptorInput>,
+) -> MetadataTextRowAudit {
     // Keep the legacy row builder deliberately permissive. Index consumers
     // have historically received textual rows even when their structure was
     // only partially understood; the audit path records that loss of
@@ -253,7 +279,8 @@ pub(super) fn metadata_text_row_audit_from_text(
     // (decoded by the shared `MdObjectHeader` codec; older revisions stay stored).
     let text = super::upgrade::upgrade_record_by_shape(&text, file_name).unwrap_or(text);
     let object_code = parse_metadata_object_code(&text);
-    let fields_missing = metadata_object_fields(&text).is_none();
+    let fields = metadata_object_fields(&text);
+    let fields_missing = fields.is_none();
     let header = parse_metadata_header_from_text(&text, file_name);
     let common_module_code = common_module_record_code();
     let (kind, folder) = match object_code {
@@ -270,23 +297,22 @@ pub(super) fn metadata_text_row_audit_from_text(
             Some(ibcmd_format_schema::common_module::KIND.to_string()),
             Some(ibcmd_format_schema::common_module::SOURCE_FOLDER),
         ),
-        // A form descriptor (`{0,{13,<header>,0,1,…}}`) shares an integration
-        // service's code and header slot but names nothing behind the
-        // header; read as a service, an orphan one (its owner not read) wrote
-        // its body as `IntegrationServices/<form>/Ext/Module.bsl` (21 files
-        // over two real configurations). It is a form, which has no folder of
-        // its own -- the kind `normalize_direct_form_metadata` gives the other
-        // form descriptor shape.
-        Some(0)
-            if metadata_source_for_text(0, &text, file_name)
-                == Some(("IntegrationService", "IntegrationServices"))
-                && !metadata_text_names_identifiers_behind_header(&text, file_name) =>
-        {
-            (Some("Form".to_string()), None)
+        Some(code) => {
+            let family = fields
+                .as_deref()
+                .and_then(|fields| classify_object_fields(code, &text, file_name, fields, input));
+            match family {
+                // An orphan form shares the service's code and header slot but
+                // has no identifiers behind the header and owns no BSL module.
+                Some(("IntegrationService", _))
+                    if !metadata_text_names_identifiers_behind_header(&text, file_name) =>
+                {
+                    (Some("Form".to_string()), None)
+                }
+                Some((kind, folder)) => (Some(kind.to_string()), Some(folder)),
+                None => (None, None),
+            }
         }
-        Some(code) => metadata_source_for_text(code, &text, file_name)
-            .map(|(kind, folder)| (Some(kind.to_string()), Some(folder)))
-            .unwrap_or((None, None)),
         None => (None, None),
     };
     // Old child records are respelled once here so every reader of the row
@@ -549,21 +575,31 @@ pub(super) fn metadata_source_for_object_fields(
     uuid: &str,
     fields: &[&str],
 ) -> Option<(&'static str, &'static str)> {
+    classify_object_fields(code, text, uuid, fields, None)
+}
+
+fn classify_object_fields(
+    code: u32,
+    text: &str,
+    uuid: &str,
+    fields: &[&str],
+    input: Option<&model_export::DescriptorInput>,
+) -> Option<(&'static str, &'static str)> {
+    use ibcmd_metadata_model::metadata_model::external_data_source_children as eds;
+
     let header_index = metadata_header_field_index(fields, uuid);
 
     // ExternalDataSource children share code 0 with IntegrationService and a
     // form descriptor, and code 11 is otherwise unused. Their measured body
     // layouts decide before the IntegrationService fallback; a measured shape
     // that fails to parse is refused instead of being rewritten as a service.
-    if code == 0 || code == 11 {
-        if let Some(family) =
-            ibcmd_metadata_model::metadata_model::external_data_source_children::family(text, uuid)
-        {
+    if matches!(code, 0 | 11)
+        && let Ok(tree) = descriptor_tree(text, input)
+    {
+        if let Some(family) = eds::family_from_row(&tree, uuid) {
             return Some(family);
         }
-        if ibcmd_metadata_model::metadata_model::external_data_source_children::looks_like_eds_child(
-            text,
-        ) {
+        if eds::looks_like_eds_child_row(&tree) {
             return None;
         }
     }
