@@ -826,11 +826,13 @@ fn properties_tuple(
             extra.extend(v79_tail());
         }
     }
-    let mut tuple = ibcmd_ir::brace_codec::encode_tuple_with_deferred(
+    if extension || compatibility != VERSION_8_1_PACKED {
+        ibcmd_ir::validate_profile_compatibility(&ir, schema.profile)?;
+    }
+    let mut tuple = ibcmd_ir::brace_codec::encode_configuration_storage(
         &ir,
         schema,
         &resolver,
-        ibcmd_format_schema::md_object::WriteTarget::V3,
         &mut extra.into_iter(),
     )?;
     if shape == ConfigurationShape::V67 {

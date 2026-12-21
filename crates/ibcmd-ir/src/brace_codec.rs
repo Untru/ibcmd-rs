@@ -1066,13 +1066,34 @@ pub fn encode_tuple_to(
     resolver: &dyn RefResolver,
     target: ibcmd_format_schema::md_object::WriteTarget,
 ) -> Result<Brace> {
+    validate_profile_compatibility(object, schema.profile)?;
     encode_tuple_with_deferred(object, schema, resolver, target, &mut std::iter::empty())
 }
 
-/// Uses the standard tuple writer for a record whose envelope owns additional
-/// members (e.g. the Configuration permission tables). One member per
-/// `DeferredUnmodeled` slot is required, in physical order.
-pub fn encode_tuple_with_deferred(
+/// Writes the physical Configuration record, with one envelope member per
+/// deferred slot. A stored configuration can be staged for upgrade even if
+/// the target platform cannot activate it (8.5.4 with 8.1 compatibility).
+/// The apply path checks compatibility before publishing the staged rows.
+pub fn encode_configuration_storage(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    deferred: &mut dyn Iterator<Item = Brace>,
+) -> Result<Brace> {
+    anyhow::ensure!(
+        object.kind == ObjectKind::Configuration && schema.kind == object.kind,
+        "expected a Configuration storage record"
+    );
+    encode_tuple_with_deferred(
+        object,
+        schema,
+        resolver,
+        ibcmd_format_schema::md_object::WriteTarget::V3,
+        deferred,
+    )
+}
+
+fn encode_tuple_with_deferred(
     object: &IrObject,
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
@@ -1091,7 +1112,6 @@ pub fn encode_tuple_with_deferred(
         schema
     };
     check_schema_representability(object, schema)?;
-    validate_profile_compatibility(object, schema.profile)?;
 
     let mut tuple_items = Vec::with_capacity(schema.revision.arity);
     for (index, accounting) in schema.revision.slots.iter().enumerate() {
