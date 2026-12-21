@@ -123,7 +123,7 @@ fn configuration_source_budgets_are_checked_before_publication() {
         &["--source-files", "1"][..],
         &["--source-directories", "3"],
         &["--source-total-bytes", "0"],
-        &["--source-file-bytes", "268435457"],
+        &["--source-file-bytes", "34359738369"],
         &["--source-files", "524289"],
         &["--base-free", "--source-files", "10"],
     ] {
@@ -148,6 +148,157 @@ fn configuration_source_budgets_are_checked_before_publication() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(output.is_file());
+}
+
+fn bootstrap_with_binary_budget(
+    source: &Path,
+    output: &Path,
+    total: Option<usize>,
+) -> Result<ibcmd_rs::commands::cf::CfCommandReport, ibcmd_rs::commands::cf::CfCommandError> {
+    use ibcmd_rs::cli::{BootstrapSourceLimits, CfArgs, CfBootstrapArgs, CfCommands};
+    use ibcmd_rs::legacy_version::InfobaseConfigSourceVersion;
+
+    ibcmd_rs::commands::cf::run(CfArgs {
+        command: CfCommands::Bootstrap(CfBootstrapArgs {
+            source_limits: BootstrapSourceLimits {
+                source_file_bytes: Some(256 * 1024 * 1024 + 1),
+                source_total_bytes: total,
+                ..Default::default()
+            },
+            source_dir: source.to_owned(),
+            output: output.to_owned(),
+            platform: None,
+            source_version: InfobaseConfigSourceVersion::V2_20,
+            base_source: None,
+            extension_source: None,
+            source_cfe: None,
+            target_profile: "platform-8.3.27.1989".to_owned(),
+            profile_dir: None,
+            revision: None,
+            storage_version: 5,
+            page_size: None,
+            reserved: 0,
+            base_free: false,
+        }),
+    })
+}
+
+#[test]
+fn larger_binary_budget_keeps_the_xml_and_bsl_ceiling() {
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    copy_tree(&fixture_root(), &source);
+    let cf = temp.path().join("result.cf");
+    bootstrap_with_binary_budget(&source, &temp.path().join("control.cf"), None).unwrap();
+    let oversized = source.join("CommonModules/Portable/Ext/Module.bsl");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&oversized)
+        .unwrap()
+        .set_len(268435457)
+        .unwrap();
+    for path in ["CommonModules/Portable/Ext/Module.bsl", "Extra.xml"] {
+        if path == "Extra.xml" {
+            fs::rename(&oversized, source.join(path)).unwrap();
+        }
+        let error = bootstrap_with_binary_budget(&source, &cf, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(path) && error.contains("268435457") && error.contains("268435456"),
+            "{error}"
+        );
+        assert!(!cf.exists());
+    }
+}
+
+#[test]
+#[ignore = "writes and verifies a 256 MiB + 1 byte binary template"]
+fn oversized_binary_template_is_complete_in_the_published_cf() {
+    use flate2::read::DeflateDecoder;
+    use ibcmd_core::limits::ResourceLimits;
+    use ibcmd_v8::reader::StreamingReader;
+    use std::io::{Read, Write};
+
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    copy_tree(&fixture_root(), &source);
+    let root = source.join("Configuration.xml");
+    let xml = fs::read_to_string(&root).unwrap();
+    fs::write(
+        root,
+        xml.replace(
+            "</ChildObjects>",
+            "<CommonTemplate>Blob</CommonTemplate></ChildObjects>",
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(source.join("CommonTemplates/Blob/Ext")).unwrap();
+    fs::write(
+        source.join("CommonTemplates/Blob.xml"),
+        br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<CommonTemplate uuid="20000000-0000-4000-8000-000000000002">
+<Properties><Name>Blob</Name><TemplateType>BinaryData</TemplateType></Properties>
+</CommonTemplate></MetaDataObject>"#,
+    )
+    .unwrap();
+
+    // Match the issue's mix of noise and zeros, below the 200:1 ratio guard.
+    // Each full block ends on a native Base64 line boundary.
+    let mut block = vec![0; 48 * 1024];
+    let mut state = 0x12345678u32;
+    for byte in &mut block[..3072] {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *byte = state as u8;
+    }
+    let size = 256 * 1024 * 1024 + 1;
+    let mut asset = fs::File::create(source.join("CommonTemplates/Blob/Ext/Template.bin")).unwrap();
+    for start in (0..size).step_by(block.len()) {
+        asset
+            .write_all(&block[..block.len().min(size - start)])
+            .unwrap();
+    }
+    drop(asset);
+    let total: u64 = relative_files(&source)
+        .iter()
+        .map(|p| fs::metadata(source.join(p)).unwrap().len())
+        .sum();
+    let cf = temp.path().join("result.cf");
+    let total = usize::try_from(total).unwrap();
+    let refused = bootstrap_with_binary_budget(&source, &cf, Some(total - 1)).unwrap_err();
+    assert!(
+        refused.to_string().contains(&total.to_string()),
+        "{refused}"
+    );
+    assert!(!cf.exists());
+    bootstrap_with_binary_budget(&source, &cf, Some(total)).unwrap();
+
+    let mut archive =
+        StreamingReader::open(fs::File::open(&cf).unwrap(), ResourceLimits::default()).unwrap();
+    let id = "20000000-0000-4000-8000-000000000002.0";
+    let versions = archive.read_named_data("versions").unwrap().unwrap();
+    let mut names = String::new();
+    DeflateDecoder::new(&versions[..])
+        .read_to_string(&mut names)
+        .unwrap();
+    assert!(names.contains(id));
+    let packed = archive.read_named_data(id).unwrap().unwrap();
+    let mut reader = DeflateDecoder::new(&packed[..]);
+    let mut check = |expected: &[u8]| {
+        let mut actual = vec![0; expected.len()];
+        reader.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    };
+    check(b"\xef\xbb\xbf{1,\r\n{#base64:");
+    let full = ibcmd_1c_text::platform_base64(&block);
+    for _ in 0..size / block.len() {
+        check(full.as_bytes());
+    }
+    check(ibcmd_1c_text::platform_base64(&block[..size % block.len()]).as_bytes());
+    check(b"}\r\n}");
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
