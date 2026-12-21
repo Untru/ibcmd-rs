@@ -14272,9 +14272,12 @@ fn indexed_owner_fields<'a>(
     };
     let owner = decode_owner_graph(family, text, header).ok()?.owner_fields;
     let tag = owner.first()?.trim();
+    // The graph already checked the physical arity. Compact catalogs share
+    // the indexed prefix with the full layout but have a different tail.
+    let arity = family.layout().owner_field_count;
     let revision = revisions
         .iter()
-        .find(|r| r.revision_tag == tag && r.arity == owner.len())?;
+        .find(|r| r.revision_tag == tag && r.arity == arity)?;
     Some(OwnerFields { revision, owner })
 }
 

@@ -204,6 +204,40 @@ fn metadata_command_reference_index_preserves_partial_owner_boundaries() {
 
 #[cfg(test)]
 #[test]
+fn compact_catalog_indexes_follow_the_owner_graph_shape() {
+    use super::{metadata_text_row_from_text, tests::catalog_metadata_text_for_test};
+    let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    for tag in ["56", "57"] {
+        let text = catalog_metadata_text_for_test(tag, id, "Products", &[], &[]);
+        let header = parse_metadata_header_from_text(&text, id).unwrap();
+        let root = split_1c_braced_fields(&text, 0).unwrap();
+        let mut owner = metadata_object_fields(&text).unwrap();
+        for arity in 59..=63 {
+            owner.resize(arity, "0");
+            let body = format!("{{{}}}", owner.join(","));
+            let full = text.replacen(root[1], &body, 1);
+            assert_eq!(
+                command_owner_fields("Catalog", &full, &header).is_some(),
+                arity == 61
+            );
+
+            let compact = format!("{{1,{body}}}");
+            if !(60..=62).contains(&arity) {
+                assert!(command_owner_fields("Catalog", &compact, &header).is_none());
+                continue;
+            }
+            let row = metadata_text_row_from_text(id, compact).unwrap();
+            let commands = build_metadata_command_reference_index_from_texts(&[row]);
+            let command = &commands[id];
+            assert!(!command.use_standard_commands, "tag {tag}, arity {arity}");
+            assert_eq!(command.owners_declared, Some(0));
+            assert_eq!(command.based_on_declared, Some(0));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn catalog_indexes_share_code_length_and_check_owner_identity() {
     use super::{catalog_string_code_length, tests::catalog_metadata_text_for_test};
     let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
