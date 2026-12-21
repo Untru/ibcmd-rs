@@ -16707,6 +16707,36 @@ e5fdc112-5c84-4a16-9728-72b85692b6e2,{{17,{0,{11},{99,0,0}},0}},0}";
     }
 
     #[test]
+    fn chart_rejection_reports_stage_without_drawing_contents() {
+        let seed = include_str!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-chart-series-count-zero/raw/empty-no-extended-scales.txt"
+        );
+        let payload = split_1c_braced_fields(seed, 0).unwrap();
+        let body = split_1c_braced_fields(payload[1], 0).unwrap();
+        let diagnostic = |fields: &[&str]| {
+            let payload = format!("{{{{11}},{{{}}}}}", fields.join(","));
+            let drawing =
+                format!("{{{{0,1}},10,0,0,0,0,1,1,0,0,1,{MOXEL_CHART_TYPE_UUID},{payload},0}}");
+            moxel_undecodable_drawing(&[&drawing], &BTreeMap::new())
+        };
+        assert_eq!(diagnostic(&body), None);
+
+        // This empty chart has one mandatory extra series and its tail starts at 18.
+        for (index, stage) in [(5, "series"), (18 + 40, "front")] {
+            let mut changed = body.to_vec();
+            changed[index] = "2";
+            assert_eq!(
+                diagnostic(&changed),
+                Some(format!("chart version 74: {stage}"))
+            );
+        }
+        assert_eq!(
+            diagnostic(&body[..body.len() - 1]).as_deref(),
+            Some("chart version 74: post length (expected 97, got 96)")
+        );
+    }
+
+    #[test]
     fn legacy_chart_v53_and_v54_accept_optional_trailing_zero_and_refuse_nonzero() {
         let v53 =
             include_str!("../../../tests/fixtures/v009-moxel-legacy/chart-v53-payload.txt").trim();
