@@ -650,6 +650,47 @@ mod tests {
     const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
     #[test]
+    fn form_and_template_comments_distinguish_physical_crlf_from_explicit_cr() -> Result<()> {
+        use crate::metadata_model::export::{ExportContext, export_descriptor};
+        use crate::metadata_model::objects::parts::Compat;
+
+        let context = DescriptorContext::standalone("2.20");
+        let export = ExportContext {
+            names: Default::default(),
+            version: context.version.clone(),
+            compat: Compat(8, 3, 27),
+        };
+        let form = "<FormType>Managed</FormType><IncludeHelpInContents>false</IncludeHelpInContents>\
+                    <UsePurposes/>";
+        let common = format!(
+            "{form}<UseStandardCommands>false</UseStandardCommands>\
+             <ExtendedPresentation/><Explanation/>"
+        );
+        for (kind, path, properties) in [
+            ("Form", "Catalogs/Owner/Forms/Example.xml", form),
+            ("CommonForm", "CommonForms/Example.xml", common.as_str()),
+            (
+                "Template",
+                "Catalogs/Owner/Templates/Example.xml",
+                "<TemplateType>SpreadsheetDocument</TemplateType>",
+            ),
+        ] {
+            let xml = format!(
+                "<MetaDataObject version=\"2.20\"><{kind} uuid=\"11111111-1111-4111-8111-111111111111\">\
+                 <Properties><Name>Example</Name><Synonym/><Comment>A\r\nB&#xD;\nC</Comment>\
+                 {properties}</Properties></{kind}></MetaDataObject>"
+            );
+            let row = compile_descriptor(kind, Path::new(path), xml.as_bytes(), &context)?;
+            let restored = export_descriptor(kind, &row, &export)?;
+            assert!(
+                restored.contains("<Comment>A\nB&#xD;\nC</Comment>"),
+                "{kind}: {restored:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_2_21_form_without_its_opening_mode_or_group_needs_the_8_5_layout() {
         let form = |leading: &str| {
             format!(
