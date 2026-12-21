@@ -2320,7 +2320,10 @@ fn find_generated_type<'a>(object: &'a IrObject, category: &str) -> Result<&'a G
         })
 }
 
-fn read_collections<'a>(
+/// Borrow a descriptor's collections by class ID, checking both levels of
+/// counts and duplicate classes. Callers that need a closed set of classes
+/// also check these keys against the owner's wire specification.
+pub fn read_collections<'a>(
     root: &'a [Brace],
     kind_name: &str,
 ) -> Result<HashMap<&'a str, &'a [Brace]>> {
