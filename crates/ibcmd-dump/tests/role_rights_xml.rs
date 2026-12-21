@@ -4,8 +4,11 @@ use ibcmd_compiler_families::compiler::bodies::rights::initial::{
     Inventory, Target, validate_plaintext,
 };
 use ibcmd_dump::mssql_dump::role_rights_xml_from_blob;
+use ibcmd_metadata_blob::{MetadataSourceContext, role_rights_writer::write_role_rights};
 use ibcmd_module_blob::deflate_raw;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 const OWNER: &str = "11111111-1111-4111-8111-111111111111";
 
@@ -31,6 +34,28 @@ fn expected(owner: &str, rights: &str) -> String {
 \t<independentRightsOfChildObjects>false</independentRightsOfChildObjects>\r\n\
 \t<object>\r\n\t\t<name>{owner}</name>\r\n{rights}\t</object>\r\n</Rights>"
     )
+}
+
+fn check_round_trip(owner: &str, table: &str, xml: &str) {
+    let rendered = export(owner, table).unwrap();
+    assert_eq!(rendered, xml);
+    let (kind, name) = owner.split_once('.').unwrap();
+    let root = PathBuf::from("source");
+    let descriptor = format!(
+        r#"<MetaDataObject><{kind} uuid="{OWNER}"><Properties><Name>{name}</Name></Properties></{kind}></MetaDataObject>"#
+    );
+    let files = HashMap::from([(
+        root.join(format!("{kind}s/{name}.xml")),
+        Arc::new(descriptor.into_bytes()),
+    )]);
+    let context = MetadataSourceContext::with_preloaded(root, Arc::new(files));
+    let row = write_role_rights(rendered.as_bytes(), context.role_rights_source()).unwrap();
+    validate_plaintext(&row.plain, &inventory(kind, name)).unwrap();
+    let encoded = deflate_raw(&row.plain).unwrap();
+    assert_eq!(
+        role_rights_xml_from_blob(&encoded, &row.object_refs, &row.field_refs).as_deref(),
+        Some(xml)
+    );
 }
 
 #[test]
@@ -67,7 +92,7 @@ fn external_source_authentication_rights_survive_individually_and_together() {
         if extra.is_empty() {
             assert_eq!(xml.len(), 579);
         }
-        assert_eq!(export(owner, &table), Some(xml), "{extra:?}");
+        check_round_trip(owner, &table, &xml);
     }
 }
 
@@ -94,7 +119,7 @@ fn check_fields(stored: &str, names: &[&str]) {
     if names.len() == 1 {
         assert_eq!(xml.len(), 747);
     }
-    assert_eq!(export(owner, &restricted(stored)), Some(xml));
+    check_round_trip(owner, &restricted(stored), &xml);
 }
 
 #[test]
@@ -118,22 +143,27 @@ fn multiple_fields_include_document_data_version() {
     );
 }
 
-#[test]
-fn initial_import_checks_each_field_against_the_document() {
+fn inventory(kind: &str, name: &str) -> Inventory {
     let mut inventory = Inventory::default();
     inventory
         .insert(
             OWNER,
             Target {
-                kind: "Document".into(),
-                name: "Test".into(),
-                full_name: "Document.Test".into(),
+                kind: kind.into(),
+                name: name.into(),
+                full_name: format!("{kind}.{name}"),
                 parent: None,
                 chart: None,
                 max_dimensions: None,
             },
         )
         .unwrap();
+    inventory
+}
+
+#[test]
+fn initial_import_checks_each_field_against_the_document() {
+    let inventory = inventory("Document", "Test");
     let validate =
         |payload| validate_plaintext(stream(&restricted(payload)).as_bytes(), &inventory);
     validate("2,{{0},{-2}},{{0},{-6}}").unwrap();
