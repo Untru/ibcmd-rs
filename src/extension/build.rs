@@ -1289,7 +1289,17 @@ fn form_readback_diagnostic(
         .map(std::borrow::Cow::Owned)
         .unwrap_or(projected);
     let expected = crate::plan::parse_indexed_xml_values(&projected).ok()?;
-    let actual = crate::plan::parse_indexed_xml_values(actual).ok()?;
+    let exported = crate::plan::parse_indexed_xml_values(actual).ok()?;
+    let differences = crate::plan::diff_indexed_xml_values(&expected, &exported, &[]);
+    // Reordered siblings leave no indexed value differences. A root namespace
+    // declaration can then be the only entry, even when its prefix is unused.
+    if differences
+        .iter()
+        .all(|diff| diff.path.starts_with("Form[1]/@"))
+        && let Some(first) = ibcmd_xml::readback_difference(&projected, actual)
+    {
+        return Some(format!("projected form {first}"));
+    }
     let describe = |value: Option<&str>| {
         value.map_or_else(
             || "absent".to_string(),
@@ -1299,7 +1309,7 @@ fn form_readback_diagnostic(
             },
         )
     };
-    let details = crate::plan::diff_indexed_xml_values(&expected, &actual, &[])
+    let details = differences
         .into_iter()
         .take(6)
         .map(|diff| {
@@ -1417,6 +1427,48 @@ mod tests {
         assert!(!entries.contains_key(&format!("{inherited}.1")));
         assert!(append_empty_subsystem_interfaces(&mut entries, &interfaces).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn cfe_readback_locates_changed_order_behind_unused_namespace() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.20").unwrap();
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let expected = concat!(
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'",
+            " xmlns:dcssch='http://v8.1c.ru/8.1/data-composition-system/schema'>",
+            "<Width>12</Width><Height>7</Height></Form>"
+        );
+        let native = expected.replace(
+            " xmlns:dcssch='http://v8.1c.ru/8.1/data-composition-system/schema'",
+            "",
+        );
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                path,
+                expected.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        assert!(compare(&native));
+        let reordered = native.replace(
+            "<Width>12</Width><Height>7</Height>",
+            "<Height>7</Height><Width>12</Width>",
+        );
+        assert!(!compare(&reordered));
+        let detail = form_readback_diagnostic(
+            &root.0,
+            path,
+            expected.as_bytes(),
+            reordered.as_bytes(),
+            &context,
+        )
+        .unwrap();
+        assert!(detail.contains("element node=/Form/Width[1]"), "{detail}");
+        assert!(!detail.contains("dcssch"), "{detail}");
     }
 
     #[test]
