@@ -38,7 +38,7 @@
 //!   УХ roles (the rest carry Designer's edit history).
 //! * **Restrictions** of an object are sorted by right uuid (154/154 БСП and
 //!   4,395/4,395 ERP УХ objects), each `{<right>,\r\n{<n>,\r\n<block>…\r\n}\r\n}`
-//!   with a block `{1,"<condition>",0}` or `{1,"<condition>",1,\r\n<field>\r\n}`.
+//!   with each block `{1,"<condition>",<field count>,<field>…}`.
 //! * **Text** is stored with every line break the XML carries as `\n` written
 //!   `\r\n`, which inverts the export's single `\r\n` -> `\n` replacement: no
 //!   stored condition on either corpus holds a bare `\n` or a bare `\r`.
@@ -69,6 +69,7 @@ use ibcmd_1c_vocab::{
     role_right_uuid, role_standard_attribute_slot, role_standard_tabular_section_attribute_slot,
     role_standard_tabular_section_slot,
 };
+use ibcmd_format_schema::role_rights::restriction_standard_attribute_slot;
 use ibcmd_schema::configuration_rights::CONFIGURATION_MODE_RIGHT_NAMES;
 
 /// Why a role was not written. `class` is a stable key an audit can count
@@ -143,7 +144,7 @@ pub struct RightsRight {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RightsRestriction {
-    pub field: Option<String>,
+    pub fields: Vec<String>,
     pub condition: String,
 }
 
@@ -631,7 +632,7 @@ fn write_object_rights(
         // alike) stores it as `{1,"",0}`.
         let whole_record_missing = restrictions
             .iter()
-            .all(|restriction| restriction.field.is_some());
+            .all(|restriction| !restriction.fields.is_empty());
         text.push_str(",\r\n{");
         text.push_str(uuid);
         text.push_str(",\r\n{");
@@ -642,14 +643,16 @@ fn write_object_rights(
         for restriction in *restrictions {
             text.push_str(",\r\n{1,");
             push_brace_text(&mut text, &stored_text(&restriction.condition));
-            match &restriction.field {
-                None => text.push_str(",0}"),
-                Some(field) => {
-                    text.push_str(",1,\r\n");
-                    text.push_str(&restriction_field(&object.name, field, source, field_refs)?);
-                    text.push_str("\r\n}");
-                }
+            text.push(',');
+            text.push_str(&restriction.fields.len().to_string());
+            for field in &restriction.fields {
+                text.push_str(",\r\n");
+                text.push_str(&restriction_field(&object.name, field, source, field_refs)?);
             }
+            if !restriction.fields.is_empty() {
+                text.push_str("\r\n");
+            }
+            text.push('}');
         }
         text.push_str("\r\n}\r\n}");
     }
@@ -685,7 +688,7 @@ fn restriction_field(
     }
     let kind = object.split('.').next().unwrap_or_default();
     if object.matches('.').count() == 1
-        && let Some((slot, _)) = role_standard_attribute_slot(kind, field)
+        && let Some(slot) = restriction_standard_attribute_slot(kind, field)
     {
         return Ok(format!("{{\r\n{{0}},\r\n{{{slot}}}\r\n}}"));
     }
@@ -1034,7 +1037,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
     let mut object = None::<RightsObject>;
     let mut right = None::<RightsRight>;
     let mut value_seen = false;
-    let mut restriction = None::<(Option<String>, Option<String>)>;
+    let mut restriction = None::<(Vec<String>, Option<String>)>;
     let mut template = None::<(Option<String>, Option<String>)>;
 
     loop {
@@ -1105,7 +1108,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                 }
                 (["Rights", "object", "right"], "name" | "value") => {}
                 (["Rights", "object", "right"], "restrictionByCondition") => {
-                    restriction = Some((None, None));
+                    restriction = Some((Vec::new(), None));
                 }
                 (
                     ["Rights", "object", "right", "restrictionByCondition"],
@@ -1202,9 +1205,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                 let restriction = restriction
                     .as_mut()
                     .ok_or_else(|| refuse("field outside a restriction".into()))?;
-                if restriction.0.replace(value).is_some() {
-                    return Err(refuse("restriction field repeated".into()));
-                }
+                restriction.0.push(value);
             }
             (["Rights", "object", "right", "restrictionByCondition"], "condition") => {
                 let restriction = restriction
@@ -1215,7 +1216,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                 }
             }
             (["Rights", "object", "right"], "restrictionByCondition") => {
-                let (field, condition) = restriction
+                let (fields, condition) = restriction
                     .take()
                     .ok_or_else(|| refuse("unbalanced restriction".into()))?;
                 let condition =
@@ -1224,7 +1225,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                     .as_mut()
                     .ok_or_else(|| refuse("restriction outside a right".into()))?
                     .restrictions
-                    .push(RightsRestriction { field, condition });
+                    .push(RightsRestriction { fields, condition });
             }
             (["Rights", "object"], "right") => {
                 let right = right

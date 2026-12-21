@@ -8,10 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use ibcmd_1c_vocab::{
     ROLE_RIGHTS_EXT_DIMENSION_FAMILY, ROLE_RIGHTS_EXT_DIMENSION_TYPE_FAMILY,
     ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY, ROLE_RIGHTS_STANDARD_TABULAR_SECTION_FAMILY,
-    role_right_name, role_standard_attribute_descriptor, role_standard_attribute_slot,
-    role_standard_tabular_section, role_standard_tabular_section_attribute,
+    role_right_name, role_standard_attribute_descriptor, role_standard_tabular_section,
+    role_standard_tabular_section_attribute,
 };
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_format_schema::role_rights::{
+    restriction_standard_attribute, restriction_standard_attribute_slot,
+};
 use ibcmd_schema::configuration_rights::{CONFIGURATION_RIGHT_ORDER, readable_launch_modes};
 pub use ibcmd_schema::role_rights::RoleRightsLayout as Layout;
 
@@ -99,7 +102,7 @@ impl Inventory {
         let key = (ObjectUuid::parse(owner)?.to_string(), name.to_owned());
         match self.named_fields.get(&key).copied() {
             Some(1) => Ok(()),
-            None if role_standard_attribute_slot(&target.kind, name).is_some() => Ok(()),
+            None if restriction_standard_attribute_slot(&target.kind, name).is_some() => Ok(()),
             _ => bail!("Role restriction field name is not uniquely declared by its object"),
         }
     }
@@ -238,7 +241,7 @@ fn validate_field(
         [slot] => {
             let code = required_token(slot, "Role standard field slot")?.parse::<isize>()?;
             ensure!(
-                code < 0 && role_standard_attribute_descriptor(&target.kind, code, None).is_some(),
+                restriction_standard_attribute(&target.kind, code).is_some(),
                 "unknown Role restriction standard field"
             );
             Ok(())
@@ -266,14 +269,14 @@ fn validate_conditions(
         };
         exact_token(marker, Layout::ONE, "Role condition block marker")?;
         required_text(condition, "Role condition text")?;
-        match tail {
-            [] => {}
-            [flag] => exact_token(flag, Layout::ZERO, "Role absent field flag")?,
-            [flag, field] => {
-                exact_token(flag, Layout::ONE, "Role present field flag")?;
+        if let Some((count, fields)) = tail.split_first() {
+            ensure!(
+                required_token(count, "Role restriction field count")? == fields.len().to_string(),
+                "Role restriction field count differs from table length"
+            );
+            for field in fields {
                 validate_field(field, inventory, owner, target)?;
             }
-            _ => bail!("unrepresented Role condition block tail"),
         }
     }
     Ok(())

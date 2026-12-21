@@ -139,7 +139,7 @@ fn top_level_right_order_preserves_unknown_positions_duplicate_records_and_condi
         sample.rights[index]
             .restrictions
             .push(RoleRightRestriction {
-                field: Some(format!("Field{index}")),
+                fields: vec![format!("Field{index}")],
                 condition: condition.to_owned(),
             });
     }
