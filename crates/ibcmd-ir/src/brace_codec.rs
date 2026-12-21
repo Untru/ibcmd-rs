@@ -66,6 +66,7 @@ fn decode_design_time_ref_list(
     node: &Brace,
     expected_kind: Option<&str>,
     resolver: &dyn RefResolver,
+    allow_unresolved: bool,
     label: &str,
 ) -> Result<Vec<String>> {
     let items = as_list(node, label)?;
@@ -114,7 +115,7 @@ fn decode_design_time_ref_list(
                 }
                 name.to_owned()
             }
-            None if resolver.allow_raw_unresolved_refs() => uuid,
+            None if allow_unresolved => uuid,
             None => bail!("{label}: unresolved object uuid `{uuid}`"),
         };
         out.push(resolved);
@@ -385,6 +386,96 @@ fn encode_version_token(token: &str, label: &str) -> Result<Brace> {
     Ok(Brace::num(parts[0] * 10_000 + parts[1] * 100 + parts[2]))
 }
 
+/// The root and form share the vocabulary but use different type IDs.
+/// Never accept a form's typed entries in the configuration record.
+fn decode_configuration_purposes(
+    node: &Brace,
+    map: &ibcmd_format_schema::ValueMap,
+    label: &str,
+) -> Result<IrValue> {
+    use ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
+    let [count, entries @ ..] = as_list(node, label)? else {
+        bail!("{label}: missing count");
+    };
+    if usize::try_from(as_i64(count, label)?)? != entries.len() {
+        bail!("{label}: count mismatch");
+    }
+    let mut values = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let [marker, class, code] = as_list(entry, label)? else {
+            bail!("{label}: malformed entry");
+        };
+        if as_str(marker, label)? != "#" || as_atom(class, label)? != USE_PURPOSE_CLASS_ID {
+            bail!("{label}: unexpected entry type");
+        }
+        values.push(crate::typed_value::decode_enum_xml_str(code, map)?);
+    }
+    Ok(IrValue::EnumList(values))
+}
+
+/// Decode one physical member. An extension exposes only the properties
+/// controlled by its header, so references in unrelated slots may be absent.
+pub fn decode_record_field(
+    node: &Brace,
+    spec: &ibcmd_format_schema::FieldSpec,
+    resolver: &dyn RefResolver,
+) -> Result<IrValue> {
+    use ibcmd_format_schema::configuration::{F_CONTENT, F_DEFAULT_ROLES, F_USE_PURPOSES};
+    let label = spec.id.0;
+    if !matches!(spec.brace, BraceSlot::RecordField) {
+        bail!("{label} is not a single record field");
+    }
+    match (spec.id, spec.value_kind) {
+        (F_USE_PURPOSES, ValueKind::EnumList(map)) => {
+            decode_configuration_purposes(node, map, label)
+        }
+        (F_DEFAULT_ROLES | F_CONTENT, ValueKind::DesignTimeRefList { expected_kind }) => {
+            if as_list(node, label)?.len() < 2 {
+                bail!("{label}: missing design-time list count");
+            }
+            // Content can preserve raw IDs on explicit request. Default roles
+            // must resolve to the typed role name required by the field.
+            let allow_unresolved = spec.id == F_CONTENT && resolver.allow_raw_unresolved_refs();
+            Ok(IrValue::RefList(decode_design_time_ref_list(
+                node,
+                expected_kind,
+                resolver,
+                allow_unresolved,
+                label,
+            )?))
+        }
+        _ => decode_field_value(node, spec.value_kind, resolver, label),
+    }
+}
+
+fn encode_record_field(
+    value: &IrValue,
+    spec: &ibcmd_format_schema::FieldSpec,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+    label: &str,
+) -> Result<Brace> {
+    use ibcmd_format_schema::{
+        configuration::F_USE_PURPOSES, configuration_root::USE_PURPOSE_CLASS_ID,
+    };
+    if spec.id == F_USE_PURPOSES
+        && let (IrValue::EnumList(values), ValueKind::EnumList(map)) = (value, spec.value_kind)
+    {
+        let mut items = Vec::with_capacity(1 + values.len());
+        items.push(Brace::num(values.len() as i64));
+        for value in values {
+            let code = crate::typed_value::encode_enum_wire(value, map, label)?;
+            items.push(brace_list![
+                Brace::str("#"),
+                Brace::uuid(USE_PURPOSE_CLASS_ID),
+                code
+            ]);
+        }
+        return Ok(Brace::List(items));
+    }
+    encode_field_value(value, spec.value_kind, profile, resolver, label)
+}
+
 pub(crate) fn decode_field_value(
     node: &Brace,
     kind: ValueKind,
@@ -446,9 +537,15 @@ pub(crate) fn decode_field_value(
             Ok(IrValue::Ref(name))
         }
         ValueKind::DesignTimeRefList { expected_kind }
-        | ValueKind::CompactDesignTimeRefList { expected_kind } => Ok(IrValue::RefList(
-            decode_design_time_ref_list(node, expected_kind, resolver, label)?,
-        )),
+        | ValueKind::CompactDesignTimeRefList { expected_kind } => {
+            Ok(IrValue::RefList(decode_design_time_ref_list(
+                node,
+                expected_kind,
+                resolver,
+                resolver.allow_raw_unresolved_refs(),
+                label,
+            )?))
+        }
         ValueKind::FunctionalOptionContent => Ok(IrValue::RefList(
             decode_functional_option_content(node, resolver, label)?,
         )),
@@ -620,6 +717,20 @@ fn encode_field_value(
 // Generic Tuple Codec (drives Subsystem, Configuration, etc. directly from schema)
 // ---------------------------------------------------------------------------
 
+/// 8.5.4 can read or patch an existing 8.5.1 root without adding the V79
+/// suffix. The target schema still determines the compatibility checks.
+fn stored_revision(items: &[Brace], schema: &ResolvedSchema) -> ibcmd_format_schema::RevisionSpec {
+    use ibcmd_format_schema::configuration::V76;
+    if schema.kind == ObjectKind::Configuration
+        && schema.profile == ProfileId::V8_5_4
+        && items.first().and_then(Brace::as_atom) == Some(V76.revision_tag)
+    {
+        V76
+    } else {
+        schema.revision
+    }
+}
+
 /// Decodes a properties tuple directly using `schema.revision` + `schema.fields`.
 ///
 /// Every slot in `schema.revision.slots` is checked:
@@ -633,7 +744,8 @@ pub fn decode_tuple(
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    decode_tuple_with_revision(tuple, schema, &schema.revision, resolver)
+    let items = as_list(tuple, schema.kind.xml_name())?;
+    decode_tuple_members(items, schema, &stored_revision(items, schema), resolver)
 }
 
 /// Decodes a properties tuple using an explicit historical or current
@@ -649,7 +761,22 @@ pub fn decode_tuple_with_revision(
     revision: &ibcmd_format_schema::RevisionSpec,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    let items = as_list(tuple, schema.kind.xml_name())?;
+    decode_tuple_members(
+        as_list(tuple, schema.kind.xml_name())?,
+        schema,
+        revision,
+        resolver,
+    )
+}
+
+/// Decodes a borrowed record from an already validated descriptor envelope.
+/// Preserves the caller's physical revision when the target XML profile differs.
+pub fn decode_tuple_members(
+    items: &[Brace],
+    schema: &ResolvedSchema,
+    revision: &ibcmd_format_schema::RevisionSpec,
+    resolver: &dyn RefResolver,
+) -> Result<IrObject> {
     if items.len() != revision.arity {
         bail!(
             "{:?}@{:?}: expected {} tuple fields for rev {}, got {}",
@@ -781,8 +908,13 @@ pub fn decode_tuple_with_revision(
                         IrValue::Enum(entry.xml.map(str::to_owned))
                     }
                     (_, ValueKind::XdtoPackageList) => {
-                        let refs =
-                            decode_design_time_ref_list(&items[index], None, resolver, &label)?;
+                        let refs = decode_design_time_ref_list(
+                            &items[index],
+                            None,
+                            resolver,
+                            resolver.allow_raw_unresolved_refs(),
+                            &label,
+                        )?;
                         let second_slot = revision
                             .slots
                             .iter()
@@ -807,6 +939,9 @@ pub fn decode_tuple_with_revision(
                     ) if resolver.defer_indexed_fields() => {
                         crate::db_object_codec::deferred::Source::Tuple(schema.profile)
                             .retain(&items[index])
+                    }
+                    (BraceSlot::RecordField, _) => {
+                        decode_record_field(&items[index], spec, resolver)?
                     }
                     _ => decode_field_value(&items[index], spec.value_kind, resolver, &label)?,
                 };
@@ -931,6 +1066,19 @@ pub fn encode_tuple_to(
     resolver: &dyn RefResolver,
     target: ibcmd_format_schema::md_object::WriteTarget,
 ) -> Result<Brace> {
+    encode_tuple_with_deferred(object, schema, resolver, target, &mut std::iter::empty())
+}
+
+/// Uses the standard tuple writer for a record whose envelope owns additional
+/// members (e.g. the Configuration permission tables). One member per
+/// `DeferredUnmodeled` slot is required, in physical order.
+pub fn encode_tuple_with_deferred(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    target: ibcmd_format_schema::md_object::WriteTarget,
+    deferred: &mut dyn Iterator<Item = Brace>,
+) -> Result<Brace> {
     let projected;
     let schema = if schema
         .fields
@@ -1001,24 +1149,18 @@ pub fn encode_tuple_to(
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
-                let encoded = match object.get(*field_id) {
-                    Some(value) => encode_field_value(
-                        value,
-                        spec.value_kind,
-                        schema.profile,
-                        resolver,
-                        &label,
-                    )?,
-                    None => {
-                        let fallback = default_missing_field_value(spec, &label)?;
-                        encode_field_value(
-                            &fallback,
-                            spec.value_kind,
-                            schema.profile,
-                            resolver,
-                            &label,
-                        )?
-                    }
+                let fallback;
+                let value = if let Some(value) = object.get(*field_id) {
+                    value
+                } else {
+                    fallback = default_missing_field_value(spec, &label)?;
+                    &fallback
+                };
+                let encoded = if matches!(spec.brace, BraceSlot::TuplePair(..)) {
+                    let (first, _) = enum_pair(spec.value_kind, value, &label)?;
+                    Brace::atom(first)
+                } else {
+                    encode_record_field(value, spec, schema.profile, resolver, &label)?
                 };
                 tuple_items.push(encoded);
             }
@@ -1045,6 +1187,17 @@ pub fn encode_tuple_to(
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 match spec.value_kind {
+                    ValueKind::Enum(_) if matches!(spec.brace, BraceSlot::TuplePair(..)) => {
+                        let fallback;
+                        let value = if let Some(value) = object.get(*field_id) {
+                            value
+                        } else {
+                            fallback = default_missing_field_value(spec, field_id.0)?;
+                            &fallback
+                        };
+                        let (_, second) = enum_pair(spec.value_kind, value, field_id.0)?;
+                        tuple_items.push(Brace::atom(second));
+                    }
                     ValueKind::XdtoPackageList => {
                         let namespaces: Vec<String> = object
                             .get(*field_id)
@@ -1065,8 +1218,15 @@ pub fn encode_tuple_to(
                     ),
                 }
             }
+            SlotAccounting::DeferredUnmodeled => {
+                tuple_items.push(deferred.next().ok_or_else(|| {
+                    anyhow!(
+                        "{} slot {index} requires an explicit value",
+                        schema.kind.xml_name()
+                    )
+                })?);
+            }
             SlotAccounting::IgnoredWithoutOutput
-            | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::ThisNode
             | SlotAccounting::NilUuidDefault
             | SlotAccounting::FieldGroup(_) => {
@@ -1078,7 +1238,27 @@ pub fn encode_tuple_to(
         }
     }
 
+    if deferred.next().is_some() {
+        bail!("{} has excess deferred values", schema.kind.xml_name());
+    }
     Ok(Brace::List(tuple_items))
+}
+
+fn enum_pair(
+    kind: ValueKind,
+    value: &IrValue,
+    label: &str,
+) -> Result<(&'static str, &'static str)> {
+    let (ValueKind::Enum(map), IrValue::Enum(variant)) = (kind, value) else {
+        bail!("{label}: expected enum value for TuplePair");
+    };
+    let entry = map
+        .from_xml(variant.as_deref())
+        .ok_or_else(|| anyhow!("{label}: unsupported enum value `{variant:?}`"))?;
+    entry
+        .brace
+        .split_once(',')
+        .ok_or_else(|| anyhow!("{label}: invalid TuplePair wire entry `{}`", entry.brace))
 }
 
 struct CommonCommandEnvelope<'a> {
@@ -2148,6 +2328,7 @@ fn default_missing_field_value(
             Ok(IrValue::Str(String::new()))
         }
         ValueKind::Localized => Ok(IrValue::Localized(Vec::new())),
+        ValueKind::EnumList(_) => Ok(IrValue::EnumList(Vec::new())),
         ValueKind::DesignTimeRef { .. } | ValueKind::WrappedDesignTimeRef { .. } => {
             Ok(IrValue::Ref(String::new()))
         }
@@ -2794,7 +2975,7 @@ pub fn encode_settings_storage_row(
 }
 
 /// Applies non-default modeled fields of `object` directly onto an existing
-/// `Configuration` properties tuple (`v68` or `v76`), verifying profile
+/// `Configuration` properties tuple, verifying profile
 /// representability and compatibility rules first.
 pub fn patch_tuple_fields(
     base_tuple: &Brace,
@@ -2806,14 +2987,20 @@ pub fn patch_tuple_fields(
     validate_profile_compatibility(object, profile)?;
     let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut items = as_list(base_tuple, schema.kind.xml_name())?.to_vec();
-    if items.len() != schema.revision.arity {
+    let revision = stored_revision(&items, schema);
+    if items.len() != revision.arity {
         bail!(
             "{:?}@{:?}: base tuple has {} fields, expected {}",
             object.kind,
             profile,
             items.len(),
-            schema.revision.arity
+            revision.arity
         );
+    }
+    if schema.kind == ObjectKind::Configuration
+        && items.first().and_then(Brace::as_atom) != Some(revision.revision_tag)
+    {
+        bail!("Configuration: expected revision {}", revision.revision_tag);
     }
     for spec in &schema.fields {
         let Some(value) = object.get(spec.id) else {
@@ -2832,19 +3019,10 @@ pub fn patch_tuple_fields(
                     .iter()
                     .position(|s| *s == SlotAccounting::Field(spec.id))
                     .ok_or_else(|| anyhow!("{label}: field has no slot in revision"))?;
-                items[slot] =
-                    encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
+                items[slot] = encode_record_field(value, spec, profile, resolver, &label)?;
             }
-            (BraceSlot::TuplePair(first, second), ValueKind::Enum(map)) => {
-                let IrValue::Enum(enum_val) = value else {
-                    bail!("{label}: expected enum value for TuplePair");
-                };
-                let entry = map
-                    .from_xml(enum_val.as_deref())
-                    .ok_or_else(|| anyhow!("{label}: unsupported enum value `{enum_val:?}`"))?;
-                let (c1, c2) = entry.brace.split_once(',').ok_or_else(|| {
-                    anyhow!("{label}: invalid TuplePair wire entry `{}`", entry.brace)
-                })?;
+            (BraceSlot::TuplePair(first, second), ValueKind::Enum(_)) => {
+                let (c1, c2) = enum_pair(spec.value_kind, value, &label)?;
                 items[first] = Brace::atom(c1);
                 items[second] = Brace::atom(c2);
             }
@@ -2853,7 +3031,9 @@ pub fn patch_tuple_fields(
                     .revision
                     .slots
                     .iter()
-                    .position(|s| matches!(s, SlotAccounting::Header))
+                    .position(|s| {
+                        matches!(s, SlotAccounting::Header | SlotAccounting::WrappedHeader)
+                    })
                     .ok_or_else(|| anyhow!("{label}: schema has no Header slot"))?;
                 patch_header_field(&mut items[header_slot], spec.brace, value, &label)?;
             }

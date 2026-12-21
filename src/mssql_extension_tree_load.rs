@@ -1399,10 +1399,13 @@ pub(crate) fn patch_root_default_roles(
         header.len() == pairs_end_index || header.len() == pairs_end_index + 2,
         "unsupported adopted property list length in extension root header"
     );
+    let property =
+        ibcmd_format_schema::extension_properties::guid_for("Configuration", "DefaultRoles")
+            .context("schema has no Configuration.DefaultRoles property ID")?;
     let existing_pair = (0..count).find(|&i| {
         text[header[7 + i * 2].clone()]
             .trim()
-            .eq_ignore_ascii_case(L::DEFAULT_ROLES_PROPERTY_GUID)
+            .eq_ignore_ascii_case(property)
     });
 
     // Apply edits from highest byte offset to lowest so earlier ranges stay valid.
@@ -1411,7 +1414,10 @@ pub(crate) fn patch_root_default_roles(
         Some(uuids) => {
             let mut out = format!("{{0,{}", uuids.len());
             for id in uuids {
-                out.push_str(&format!(",{{\"#\",{},{{1,{id}}}}}", L::ROLE_CLASS_GUID));
+                out.push_str(&format!(
+                    ",{{\"#\",{},{{1,{id}}}}}",
+                    ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID
+                ));
             }
             out.push('}');
             out
@@ -1428,7 +1434,7 @@ pub(crate) fn patch_root_default_roles(
         }
         (true, None) => {
             let insert_at = header[pairs_end_index - 1].end;
-            text.insert_str(insert_at, &format!(",{},3", L::DEFAULT_ROLES_PROPERTY_GUID));
+            text.insert_str(insert_at, &format!(",{property},3"));
             text.replace_range(header[6].clone(), &(count + 1).to_string());
         }
         (false, Some(pair_index)) => {
@@ -1636,6 +1642,52 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn extension_root_edits_preserve_the_compiled_record_across_dialects() -> Result<()> {
+        use crate::module_blob::{deflate_raw, inflate_raw};
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, ObjectXml, brace::serialize, root, xml::MetadataXml,
+        };
+
+        let key = "11111111-1111-4111-8111-111111111111";
+        for (dialect, compatibility, tag) in [
+            ("2.20", "Version8_3_27", "68"),
+            ("2.21", "Version8_5_1", "76"),
+            ("2.22", "Version8_5_4", "79"),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject><Configuration uuid="{key}"><Properties>
+            <ObjectBelonging>Adopted</ObjectBelonging><Name>Probe</Name>
+            <ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>
+            <ConfigurationExtensionCompatibilityMode>{compatibility}</ConfigurationExtensionCompatibilityMode>
+            <NamePrefix>Own_</NamePrefix><Version>1.0.0.0</Version>
+            </Properties></Configuration></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let object = ObjectXml {
+                element: doc.object()?,
+                kind: "Configuration",
+                uuid: key.into(),
+                name: "Probe".into(),
+                path: Path::new("unused.xml"),
+            };
+            let row = root::compile(&object, &DescriptorContext::standalone(dialect))?;
+            assert_eq!(row.at(&[3, 1, 1, 0]).unwrap().as_atom(), Some(tag));
+            let original = serialize(&row);
+            let packed = deflate_raw(original.as_bytes())?;
+            let changed = patch_root_version(&packed, key, "1.0.0.0", "1.0.0.1")
+                .with_context(|| format!("Version patch for {dialect}"))?;
+            assert_eq!(
+                inflate_raw(&changed)?,
+                original.replace("\"1.0.0.0\"", "\"1.0.0.1\"").as_bytes()
+            );
+            let controlled = patch_root_default_roles(&packed, key, Some(&[]))?;
+            let removed = patch_root_default_roles(&controlled, key, None)?;
+            assert_eq!(inflate_raw(&removed)?, original.as_bytes(), "{dialect}");
+        }
+        Ok(())
     }
 
     #[test]

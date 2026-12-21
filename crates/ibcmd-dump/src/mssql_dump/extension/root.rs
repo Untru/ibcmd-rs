@@ -42,6 +42,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use ibcmd_format_schema::{FieldId, ValueMap, configuration as cfg};
+
 use super::properties::{Meaning, meaning};
 use super::{ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED};
 use crate::legacy_version::InfobaseConfigSourceVersion;
@@ -113,6 +115,26 @@ pub(crate) fn extension_root_xml(
         )
     })?;
     let fields = &parts.fields;
+    // A truncated V79 can have the exact length of a V76. Once the tag is
+    // recognized, validate its layout before projecting into any XML edition.
+    let tag = fields.first().map(String::as_str);
+    let paired_revision = [cfg::V76, cfg::V79]
+        .into_iter()
+        .find(|revision| Some(revision.revision_tag) == tag);
+    if let Some(revision) = paired_revision
+        && fields.len() != revision.arity
+    {
+        return Err(ExtensionRootRejection::new(
+            uuid,
+            "extension_root_invalid_tuple_arity",
+            format!(
+                "Configuration revision {} requires {} fields, found {}",
+                revision.revision_tag,
+                revision.arity,
+                fields.len()
+            ),
+        ));
+    }
     let field = |index: usize, label: &str| -> Result<&str, ExtensionRootRejection> {
         fields.get(index).map(String::as_str).ok_or_else(|| {
             ExtensionRootRejection::new(
@@ -124,6 +146,26 @@ pub(crate) fn extension_root_xml(
                 ),
             )
         })
+    };
+
+    let property = |id: FieldId| {
+        let index = cfg::property_slot(id).ok_or_else(|| {
+            ExtensionRootRejection::new(uuid, "extension_root_missing_tuple_field", id.0)
+        })?;
+        field(index, id.0)
+    };
+    let enum_property = |id: FieldId, values: &ValueMap, signature: &'static str| {
+        let raw = property(id)?;
+        values
+            .from_brace(raw)
+            .and_then(|entry| entry.xml)
+            .ok_or_else(|| {
+                ExtensionRootRejection::new(
+                    uuid,
+                    signature,
+                    format!("unsupported {} value `{raw}`", id.0),
+                )
+            })
     };
 
     // What the header lists.
@@ -167,21 +209,13 @@ pub(crate) fn extension_root_xml(
 
     let controlled = |name: &str| adopted_names.contains(&name);
     let mut insert = String::new();
-    let purpose_raw = field(44, "ConfigurationExtensionPurpose")?;
-    let purpose = match purpose_raw {
-        "0" => "Patch",
-        "1" => "Customization",
-        "2" => "AddOn",
-        other => {
-            return Err(ExtensionRootRejection::new(
-                uuid,
-                "extension_root_invalid_purpose",
-                format!("unsupported ConfigurationExtensionPurpose value `{other}` in field[44]"),
-            ));
-        }
-    };
+    let purpose = enum_property(
+        cfg::F_EXTENSION_PURPOSE,
+        &cfg::EXTENSION_PURPOSE_VALUES,
+        "extension_root_invalid_purpose",
+    )?;
     push_optional_simple_property_xml(&mut insert, "ConfigurationExtensionPurpose", Some(purpose));
-    let keep_mapping_raw = field(49, "KeepMappingToExtendedConfigurationObjectsByIDs")?;
+    let keep_mapping_raw = property(cfg::F_KEEP_MAPPING)?;
     let keep_mapping = match keep_mapping_raw {
         "0" => "false",
         "1" => "true",
@@ -200,7 +234,7 @@ pub(crate) fn extension_root_xml(
         "KeepMappingToExtendedConfigurationObjectsByIDs",
         Some(keep_mapping),
     );
-    let name_prefix_raw = field(42, "NamePrefix")?;
+    let name_prefix_raw = field(cfg::EXTENSION_NAME_PREFIX_SLOT, cfg::F_NAME_PREFIX.0)?;
     let name_prefix = parse_1c_quoted_string(name_prefix_raw).ok_or_else(|| {
         ExtensionRootRejection::new(
             uuid,
@@ -209,7 +243,7 @@ pub(crate) fn extension_root_xml(
         )
     })?;
     push_optional_simple_property_xml(&mut insert, "NamePrefix", Some(&name_prefix));
-    let compat_raw = field(43, "ConfigurationExtensionCompatibilityMode")?;
+    let compat_raw = property(cfg::F_CONFIG_EXT_COMPAT_MODE)?;
     let compatibility = refs::configuration_compatibility_mode_xml_for(compat_raw, source_version)
         .ok_or_else(|| {
             ExtensionRootRejection::new(
@@ -220,7 +254,10 @@ pub(crate) fn extension_root_xml(
                 ),
             )
         })?;
-    let tuple_8_5_1 = source_version == InfobaseConfigSourceVersion::V2_21 && fields.len() == 77;
+    // The XML edition controls vocabulary. The stored record selects
+    // paired interface coordinates and the two optional captions.
+    let captions = source_version != InfobaseConfigSourceVersion::V2_20;
+    let paired = captions && paired_revision.is_some();
     if let Ok(packed_version) = compat_raw.parse::<u32>() {
         context.note_compatibility(packed_version);
     }
@@ -230,23 +267,15 @@ pub(crate) fn extension_root_xml(
         Some(&compatibility),
     );
     if controlled("DefaultRunMode") {
-        let run_mode_raw = field(21, "DefaultRunMode")?;
-        let default_run_mode = match run_mode_raw {
-            "0" => "OrdinaryApplication",
-            "1" => "ManagedApplication",
-            "2" => "Auto",
-            other => {
-                return Err(ExtensionRootRejection::new(
-                    uuid,
-                    "extension_root_invalid_default_run_mode",
-                    format!("unsupported DefaultRunMode value `{other}` in field[21]"),
-                ));
-            }
-        };
+        let default_run_mode = enum_property(
+            cfg::F_DEFAULT_RUN_MODE,
+            &cfg::DEFAULT_RUN_MODE_VALUES,
+            "extension_root_invalid_default_run_mode",
+        )?;
         push_optional_simple_property_xml(&mut insert, "DefaultRunMode", Some(default_run_mode));
     }
     if controlled("UsePurposes") {
-        let raw = field(33, "UsePurposes")?;
+        let raw = property(cfg::F_USE_PURPOSES)?;
         let rendered = use_purposes_xml(raw).ok_or_else(|| {
             ExtensionRootRejection::new(
                 uuid,
@@ -256,21 +285,14 @@ pub(crate) fn extension_root_xml(
         })?;
         insert.push_str(&rendered);
     }
-    let script_variant_raw = field(3, "ScriptVariant")?;
-    let script_variant = match script_variant_raw {
-        "0" => "English",
-        "1" => "Russian",
-        other => {
-            return Err(ExtensionRootRejection::new(
-                uuid,
-                "extension_root_invalid_script_variant",
-                format!("unsupported ScriptVariant value `{other}` in field[3]"),
-            ));
-        }
-    };
+    let script_variant = enum_property(
+        cfg::F_SCRIPT_VARIANT,
+        &cfg::SCRIPT_VARIANT_VALUES,
+        "extension_root_invalid_script_variant",
+    )?;
     push_optional_simple_property_xml(&mut insert, "ScriptVariant", Some(script_variant));
     if controlled("DefaultRoles") {
-        let raw = field(39, "DefaultRoles")?;
+        let raw = property(cfg::F_DEFAULT_ROLES)?;
         let roles = default_roles(raw, object_refs).ok_or_else(|| {
             ExtensionRootRejection::new(
                 uuid,
@@ -290,7 +312,7 @@ pub(crate) fn extension_root_xml(
             insert.push_str("\t\t\t</DefaultRoles>\r\n");
         }
     }
-    let vendor_raw = field(14, "Vendor")?;
+    let vendor_raw = property(cfg::F_VENDOR)?;
     let vendor = parse_1c_quoted_string(vendor_raw).ok_or_else(|| {
         ExtensionRootRejection::new(
             uuid,
@@ -299,7 +321,7 @@ pub(crate) fn extension_root_xml(
         )
     })?;
     push_optional_simple_property_xml(&mut insert, "Vendor", Some(&vendor));
-    let version_raw = field(15, "Version")?;
+    let version_raw = property(cfg::F_VERSION)?;
     let version_text = parse_1c_quoted_string(version_raw).ok_or_else(|| {
         ExtensionRootRejection::new(
             uuid,
@@ -308,11 +330,11 @@ pub(crate) fn extension_root_xml(
         )
     })?;
     push_optional_simple_property_xml(&mut insert, "Version", Some(&version_text));
-    if source_version == InfobaseConfigSourceVersion::V2_21 {
-        let (caption, short_caption) = if tuple_8_5_1 {
+    if captions {
+        let (caption, short_caption) = if paired {
             (
-                parse_1c_synonyms(field(64, "Caption")?),
-                parse_1c_synonyms(field(65, "ShortCaption")?),
+                parse_1c_synonyms(property(cfg::F_CAPTION)?),
+                parse_1c_synonyms(property(cfg::F_SHORT_CAPTION)?),
             )
         } else {
             (Vec::new(), Vec::new())
@@ -365,7 +387,7 @@ pub(crate) fn extension_root_xml(
         push_optional_simple_property_xml(&mut insert, name, Some(reference));
     }
     if controlled("DefaultLanguage") {
-        let language_id = field(10, "DefaultLanguage")?;
+        let language_id = property(cfg::F_DEFAULT_LANGUAGE)?;
         let language = object_refs.get(language_id).ok_or_else(|| {
             ExtensionRootRejection::new(
                 uuid,
@@ -382,38 +404,32 @@ pub(crate) fn extension_root_xml(
         }
         push_optional_simple_property_xml(&mut insert, "DefaultLanguage", Some(language));
     }
-    // The localized texts: members 4 (detailed), 5 (brief), 6 (copyright),
-    // 7 (vendor address), 8 (configuration address).
-    for (name, index) in [
-        ("BriefInformation", 5),
-        ("DetailedInformation", 4),
-        ("Copyright", 6),
-        ("VendorInformationAddress", 7),
-        ("ConfigurationInformationAddress", 8),
+    for id in [
+        cfg::F_BRIEF_INFORMATION,
+        cfg::F_DETAILED_INFORMATION,
+        cfg::F_COPYRIGHT,
+        cfg::F_VENDOR_INFO_ADDRESS,
+        cfg::F_CONFIG_INFO_ADDRESS,
     ] {
-        let raw = field(index, name)?;
-        push_localized_property(&mut insert, "\t\t\t", name, &parse_1c_synonyms(raw));
+        push_localized_property(
+            &mut insert,
+            "\t\t\t",
+            id.0,
+            &parse_1c_synonyms(property(id)?),
+        );
     }
     if controlled("ModalityUseMode") {
-        let modality_raw = field(36, "ModalityUseMode")?;
-        let modality = match modality_raw {
-            "0" => "Use",
-            "1" => "UseWithWarnings",
-            "2" => "DontUse",
-            other => {
-                return Err(ExtensionRootRejection::new(
-                    uuid,
-                    "extension_root_invalid_modality_use_mode",
-                    format!("unsupported ModalityUseMode value `{other}` in field[36]"),
-                ));
-            }
-        };
+        let modality = enum_property(
+            cfg::F_MODALITY_USE_MODE,
+            &cfg::MODALITY_USE_MODE_VALUES,
+            "extension_root_invalid_modality_use_mode",
+        )?;
         push_optional_simple_property_xml(&mut insert, "ModalityUseMode", Some(modality));
     }
     if controlled("InterfaceCompatibilityMode") {
         // 8.5 reads both stored interface coordinates of a converted tuple;
         // the 8.3 spelling follows member 38 alone.
-        let interface = if tuple_8_5_1 {
+        let interface = if paired {
             // Native V76 stores a pair: (3,3) Taxi, (3,6) 8.5+Taxi,
             // (2,2) Taxi+8.2. Use the same evidenced authority as CF roots.
             refs::configuration_v76_interface_mode(text, uuid)
@@ -433,22 +449,11 @@ pub(crate) fn extension_root_xml(
                 })?
                 .xml_name()
         } else {
-            let iface_raw = field(38, "InterfaceCompatibilityMode")?;
-            match iface_raw {
-                "0" => "Version8_2",
-                "1" => "Version8_2EnableTaxi",
-                "2" => "TaxiEnableVersion8_2",
-                "3" => "Taxi",
-                other => {
-                    return Err(ExtensionRootRejection::new(
-                        uuid,
-                        "extension_root_unsupported_interface_mode",
-                        format!(
-                            "unsupported InterfaceCompatibilityMode value `{other}` in field[38]"
-                        ),
-                    ));
-                }
-            }
+            enum_property(
+                cfg::F_INTERFACE_COMPAT_MODE,
+                &cfg::INTERFACE_COMPAT_MODE_VALUES,
+                "extension_root_unsupported_interface_mode",
+            )?
         };
         push_optional_simple_property_xml(
             &mut insert,
@@ -458,7 +463,7 @@ pub(crate) fn extension_root_xml(
     }
     if controlled("CompatibilityMode") {
         // The configuration's own compatibility mode, member 26.
-        let own_raw = field(26, "CompatibilityMode")?;
+        let own_raw = property(cfg::F_COMPATIBILITY_MODE)?;
         let own = refs::configuration_compatibility_mode_xml_for(own_raw, source_version)
             .ok_or_else(|| {
                 ExtensionRootRejection::new(
@@ -559,25 +564,22 @@ fn sort_root_states(states: &mut [(&'static str, &'static str)]) {
 /// `{N,{"#",1708fdaa-...,<purpose>}...}` as the `UsePurposes` element: `1` is
 /// the platform application, `2` the mobile one.
 fn use_purposes_xml(field: &str) -> Option<String> {
-    let list = crate::mssql_dump::split_1c_braced_fields(field, 0)?;
-    let count: usize = list.first()?.trim().parse().ok()?;
-    if count == 0 || list.len() != count + 1 {
+    let node = ibcmd_restructure::brace::parse_row(field.as_bytes()).ok()?;
+    let spec = cfg::CONFIGURATION
+        .fields
+        .iter()
+        .find(|s| s.id == cfg::F_USE_PURPOSES)?;
+    let ibcmd_ir::IrValue::EnumList(purposes) =
+        ibcmd_ir::brace_codec::decode_record_field(&node, spec, &ibcmd_ir::MapResolver::default())
+            .ok()?
+    else {
+        return None;
+    };
+    if purposes.is_empty() {
         return None;
     }
     let mut xml = String::from("\t\t\t<UsePurposes>\r\n");
-    for entry in &list[1..] {
-        let typed = crate::mssql_dump::split_1c_braced_fields(entry.trim(), 0)?;
-        if typed.len() != 3
-            || parse_1c_quoted_string(typed[0].trim()).as_deref() != Some("#")
-            || typed[1].trim() != "1708fdaa-cbce-4289-b373-07a5a74bee91"
-        {
-            return None;
-        }
-        let purpose = match typed[2].trim() {
-            "1" => "PlatformApplication",
-            "2" => "MobilePlatformApplication",
-            _ => return None,
-        };
+    for purpose in purposes {
         xml.push_str(&format!(
             "\t\t\t\t<v8:Value xsi:type=\"app:ApplicationUsePurpose\">{purpose}</v8:Value>\r\n"
         ));
@@ -588,33 +590,25 @@ fn use_purposes_xml(field: &str) -> Option<String> {
 
 /// `{0,N,{"#",157fa490-...,{1,<role uuid>}}...}` as `Role.Name` references.
 fn default_roles(field: &str, object_refs: &BTreeMap<String, String>) -> Option<Vec<String>> {
-    let list = crate::mssql_dump::split_1c_braced_fields(field, 0)?;
-    if list.first()?.trim() != "0" {
+    struct Names<'a>(&'a BTreeMap<String, String>);
+    impl ibcmd_ir::RefResolver for Names<'_> {
+        fn uuid_of(&self, _name: &str) -> Option<&str> {
+            None
+        }
+        fn name_of(&self, uuid: &str) -> Option<&str> {
+            self.0.get(uuid).map(String::as_str)
+        }
+    }
+    let node = ibcmd_restructure::brace::parse_row(field.as_bytes()).ok()?;
+    let spec = cfg::CONFIGURATION
+        .fields
+        .iter()
+        .find(|s| s.id == cfg::F_DEFAULT_ROLES)?;
+    let ibcmd_ir::IrValue::RefList(roles) =
+        ibcmd_ir::brace_codec::decode_record_field(&node, spec, &Names(object_refs)).ok()?
+    else {
         return None;
-    }
-    let count: usize = list.get(1)?.trim().parse().ok()?;
-    if list.len() != count + 2 {
-        return None;
-    }
-    let mut roles = Vec::with_capacity(count);
-    for entry in &list[2..] {
-        let typed = crate::mssql_dump::split_1c_braced_fields(entry.trim(), 0)?;
-        if typed.len() != 3
-            || parse_1c_quoted_string(typed[0].trim()).as_deref() != Some("#")
-            || typed[1].trim() != "157fa490-4ce9-11d4-9415-008048da11f9"
-        {
-            return None;
-        }
-        let target = crate::mssql_dump::split_1c_braced_fields(typed[2].trim(), 0)?;
-        if target.len() != 2 || target[0].trim() != "1" {
-            return None;
-        }
-        let name = object_refs.get(target[1].trim())?;
-        if !name.starts_with("Role.") {
-            return None;
-        }
-        roles.push(name.clone());
-    }
+    };
     Some(roles)
 }
 
@@ -681,6 +675,140 @@ mod tests {
         assert!(use_purposes_xml(foreign).is_none());
         let unknown = format!("{{1,{{\"#\",{CLASS},3}}}}");
         assert!(use_purposes_xml(&unknown).is_none());
+    }
+
+    const ROOT_UUID: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn compiled_extension_root(
+        dialect: &str,
+        compatibility: &str,
+        tag: &str,
+    ) -> anyhow::Result<(String, ExtensionContext)> {
+        use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, ObjectXml, brace::serialize, root, xml::MetadataXml,
+        };
+
+        let xml = format!(
+            r#"<MetaDataObject><Configuration uuid="{ROOT_UUID}"><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Probe</Name>
+                <ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>
+                <NamePrefix>Own_</NamePrefix>
+                <ConfigurationExtensionCompatibilityMode>{compatibility}</ConfigurationExtensionCompatibilityMode>
+                <InterfaceCompatibilityMode>Version8_5EnableTaxi</InterfaceCompatibilityMode>
+                <Caption><item><lang>en</lang><content>Probe title</content></item></Caption>
+                <ShortCaption><item><lang>en</lang><content>Short title</content></item></ShortCaption>
+            </Properties></Configuration></MetaDataObject>"#
+        );
+        let parsed = MetadataXml::parse(xml.as_bytes())?;
+        let object = ObjectXml {
+            element: parsed.object()?,
+            kind: "Configuration",
+            uuid: ROOT_UUID.into(),
+            name: "Probe".into(),
+            path: std::path::Path::new("unused.xml"),
+        };
+        let descriptor = root::compile(&object, &DescriptorContext::standalone(dialect))?;
+        assert_eq!(descriptor.at(&[3, 1, 1, 0]).unwrap().as_atom(), Some(tag));
+        let mut normalized = super::super::normalize_descriptor(&serialize(&descriptor))?;
+        let profile = ProfileId::from_xml_version(dialect).unwrap();
+        let schema = ResolvedSchema::resolve_cached(ObjectKind::Configuration, profile);
+        let interface = schema
+            .field(cfg::F_INTERFACE_COMPAT_MODE)
+            .unwrap()
+            .property_id
+            .unwrap();
+        let header = &mut normalized.adopted[0];
+        header
+            .properties
+            .push((interface.into(), super::super::STATE_RECORDED));
+        let module = header.uuid.clone();
+        let context = ExtensionContext::new(normalized.adopted).with_root_header(Some(module));
+        Ok((normalized.text, context))
+    }
+
+    #[test]
+    fn extension_root_222_exports_inherited_and_current_configuration_records() -> anyhow::Result<()>
+    {
+        use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
+
+        for (dialect, compatibility, tag) in [
+            ("2.21", "Version8_5_1", "76"),
+            ("2.22", "Version8_5_4", "79"),
+        ] {
+            let (text, context) = compiled_extension_root(dialect, compatibility, tag)?;
+            let out = extension_root_xml(
+                &context,
+                &text,
+                ROOT_UUID,
+                &BTreeMap::new(),
+                InfobaseConfigSourceVersion::V2_22,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .expect("compiled extension root");
+            let exported = MetadataXml::parse(out.as_bytes())?;
+            let properties = exported.object()?.child("Properties").unwrap();
+            assert_eq!(
+                properties.child_text("ConfigurationExtensionCompatibilityMode"),
+                Some(compatibility)
+            );
+            assert_eq!(
+                properties.child_text("InterfaceCompatibilityMode"),
+                Some("Version8_5EnableTaxi")
+            );
+            assert_eq!(
+                properties.child_text("ConfigurationExtensionPurpose"),
+                Some("AddOn")
+            );
+            assert_eq!(properties.child_text("NamePrefix"), Some("Own_"));
+            for (property, title) in [("Caption", "Probe title"), ("ShortCaption", "Short title")] {
+                assert_eq!(
+                    properties
+                        .path(&[property, "item"])
+                        .unwrap()
+                        .child_text("content"),
+                    Some(title)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_root_222_rejects_malformed_configuration_arity() -> anyhow::Result<()> {
+        use crate::mssql_dump::configuration_interface_pair_tests::tuple_mut;
+        use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize};
+
+        // V79 without the four additional options is exactly as long as V76.
+        // Neither a wrong length nor an older XML target may downgrade the record.
+        for (dialect, compatibility, tag, arity, wrong_lengths) in [
+            ("2.22", "Version8_5_4", "79", 81, [77, 82]),
+            ("2.21", "Version8_5_1", "76", 77, [76, 81]),
+        ] {
+            let (text, context) = compiled_extension_root(dialect, compatibility, tag)?;
+            for length in wrong_lengths {
+                let mut row = parse_row(text.as_bytes())?;
+                let fields = tuple_mut(&mut row);
+                assert_eq!(fields.len(), arity);
+                fields.resize(length, Brace::num(0));
+                let malformed = serialize(&row);
+                for version in [
+                    InfobaseConfigSourceVersion::V2_22,
+                    InfobaseConfigSourceVersion::V2_20,
+                ] {
+                    let error = extension_root_xml(
+                        &context,
+                        &malformed,
+                        ROOT_UUID,
+                        &BTreeMap::new(),
+                        version,
+                    )
+                    .expect_err("invalid arity must not silently select the 8.3 layout");
+                    assert_eq!(error.signature(), "extension_root_invalid_tuple_arity");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

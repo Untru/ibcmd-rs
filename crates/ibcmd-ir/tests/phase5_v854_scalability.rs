@@ -50,11 +50,19 @@ fn all_16_object_kinds_resolve_and_validate_cleanly_for_v8_5_4() {
             panic!("V8_5_4 invariant failed for {kind:?}: {e}");
         });
 
-        // V8_5_4 inherits V8_5_1 revision & fields cleanly without duplicated tables.
-        assert_eq!(
-            s_222.revision.revision_tag, s_221.revision.revision_tag,
-            "{kind:?} V8_5_4 revision tag diverged unexpectedly"
-        );
+        // 8.5.4 writes an additional four-member options suffix for the
+        // root only. All earlier root coordinates must remain identical.
+        if kind == ObjectKind::Configuration {
+            assert_eq!(s_221.revision.revision_tag, "76");
+            assert_eq!(s_222.revision.revision_tag, "79");
+            assert_eq!(s_222.revision.arity, s_221.revision.arity + 4);
+            assert!(s_222.revision.slots.starts_with(s_221.revision.slots));
+        } else {
+            assert_eq!(
+                s_222.revision.revision_tag, s_221.revision.revision_tag,
+                "{kind:?} V8_5_4 revision tag diverged unexpectedly"
+            );
+        }
         assert!(
             s_222.fields.len() >= s_221.fields.len(),
             "{kind:?} V8_5_4 lost inherited fields"
