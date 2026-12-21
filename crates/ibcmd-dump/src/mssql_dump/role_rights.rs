@@ -146,7 +146,7 @@ fn parse_role_rights_blob_with_owners(
     field_refs: &BTreeMap<String, String>,
     source_adopts_owner: impl Fn(&str) -> bool,
 ) -> Option<RoleRights> {
-    let inflated = ibcmd_compiler::compiler::bodies::rights::decode_compatible_role_rights(
+    let inflated = ibcmd_compiler::compiler::bodies::rights::decode_role_rights_for_export(
         bytes,
         super::extension::active().is_some(),
     )
@@ -155,9 +155,7 @@ fn parse_role_rights_blob_with_owners(
     .ok()?;
     let text = String::from_utf8(inflated).ok()?;
     let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
-    if fields.first()?.trim() != "10" {
-        return None;
-    }
+    let configuration_only = fields.first()?.trim() == RoleRightsLayout::PLAIN_EXPORT_MARKER;
     let object_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
     let count = object_fields.first()?.trim().parse::<usize>().ok()?;
     if object_fields.len() != count + 1 {
@@ -211,6 +209,11 @@ fn parse_role_rights_blob_with_owners(
                 .object_refs
                 .get(object_uuid)
         });
+        if configuration_only
+            && !resolved.is_some_and(|name| is_configuration_root_rights_object(name))
+        {
+            return None;
+        }
         let Some(base_name) = resolved else {
             // A reference to metadata that no longer exists. The platform
             // drops the whole `<object>` rather than printing the bare uuid:

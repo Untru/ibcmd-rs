@@ -46,6 +46,9 @@ pub fn is_source_whitespace(byte: u8) -> bool {
 pub struct RoleRightsLayout;
 
 impl RoleRightsLayout {
+    pub const MARKER: &'static str = "10";
+    /// Same seven fields for plain Configuration rights on 8.3.27.2342 (#1417).
+    pub const PLAIN_EXPORT_MARKER: &'static str = "9";
     pub const KIND: &'static str = "Role";
     pub const BODY_SUFFIX: &'static str = "0";
     pub const CONFIGURATION: &'static str = "Configuration";
@@ -58,6 +61,7 @@ impl RoleRightsLayout {
     pub const ONE: &'static str = "1";
     pub const FALSE_SENTINEL: &'static str = "4294967295";
     pub const UNSET: &'static str = "-1";
+    pub const ADOPTED_UNSET: &'static str = "2";
     pub const FIELD_CATEGORIES: [&'static str; 7] = [
         "Attribute",
         "Dimension",
