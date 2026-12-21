@@ -2,7 +2,7 @@
 use super::extension_output::{ParentChain, ParentPolicy};
 use crate::{
     infobase::export_commands::validate_unlinked_path,
-    source_oracle::{FileIdentity, file_identity, open_parent_guard},
+    source_oracle::{FileIdentity, file_identity, file_identity_and_links, open_parent_guard},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::fs::OpenOptions;
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -96,7 +96,51 @@ mod tests {
     }
 
     #[test]
-    fn replacement_preserves_a_changed_destination_and_discards_its_pending_receipt() {
+    fn report_refresh_keeps_the_existing_file_and_its_access_policy() {
+        let scratch = crate::test_scratch::TestScratch::new("report-access");
+        let path = scratch.join("report.json");
+        fs::write(&path, b"previous").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let previous = File::open(&path).unwrap();
+        let pending =
+            ProtectedReport::replace_input_report(&scratch.join("source"), &path).unwrap();
+        pending.write_json(&1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+        assert_eq!(
+            file_identity(&File::open(&path).unwrap()).unwrap(),
+            file_identity(&previous).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+
+    #[test]
+    fn report_refresh_refuses_a_hard_link_added_after_preparation() {
+        let scratch = crate::test_scratch::TestScratch::new("report-new-link");
+        let path = scratch.join("report.json");
+        let alias = scratch.join("alias");
+        fs::write(&path, b"previous").unwrap();
+        let pending =
+            ProtectedReport::replace_input_report(&scratch.join("source"), &path).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+
+        assert!(pending.write_json(&1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(fs::read(&alias).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn report_refresh_refuses_a_changed_destination() {
         let scratch = crate::test_scratch::TestScratch::new("import-report-replaced");
         let report = scratch.join("report.json");
         let preserved = scratch.join("previous.json");
@@ -110,7 +154,7 @@ mod tests {
         assert!(error.to_string().contains("report destination changed"));
         assert_eq!(fs::read(&report).unwrap(), b"other writer");
         assert_eq!(fs::read(&preserved).unwrap(), b"previous");
-        assert!(!pending.projected.exists());
+        assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 2);
     }
 
     #[test]
@@ -263,47 +307,19 @@ fn absent(path: &Path) -> Result<()> {
     }
 }
 
-/// Ordinary imports can reuse a report path. Replace its directory entry
-/// instead of truncating an inode that may also be linked from the input.
-struct Replacement {
-    target: PathBuf,
-    identity: FileIdentity,
-}
-
-impl Replacement {
-    fn verify(&self, paths: &[PathBuf]) -> Result<()> {
-        let (path, _) = project(&self.target)?;
-        check_report_paths(&path, paths)?;
-        ensure!(
-            same_path(&path, &self.target) && file_identity(&File::open(&path)?)? == self.identity,
-            "report destination changed"
-        );
-        Ok(())
-    }
-}
-
 pub(super) struct ProtectedReport {
     protected_paths: Vec<PathBuf>,
     report: PathBuf,
     projected: PathBuf,
     ancestor: PathBuf,
     ancestor_identity: FileIdentity,
-    replacement: Option<Replacement>,
+    existing: Option<File>,
     _guard: File,
 }
 
 impl ProtectedReport {
     pub(super) fn replace_input_report(source: &Path, report: &Path) -> Result<Self> {
-        let (target, _) = project(report)?;
-        let paths = vec![source.to_owned()];
-        check_report_paths(&target, &paths)?;
-        let file = File::open(&target)?;
-        ensure!(file.metadata()?.is_file(), "expected a regular report file");
-        let identity = file_identity(&file)?;
-        let temporary = target.with_file_name(format!(".report-{}.tmp", uuid::Uuid::new_v4()));
-        let mut pending = Self::prepare(&temporary, paths)?;
-        pending.replacement = Some(Replacement { target, identity });
-        Ok(pending)
+        Self::bind(report, vec![source.to_owned()], true)
     }
 
     pub(super) fn prepare_with_sources(
@@ -316,26 +332,45 @@ impl ProtectedReport {
     }
 
     pub(super) fn prepare(report: &Path, protected_paths: Vec<PathBuf>) -> Result<Self> {
-        let (projected, ancestor) = project(report)?;
+        Self::bind(report, protected_paths, false)
+    }
+
+    fn bind(report: &Path, protected_paths: Vec<PathBuf>, reuse: bool) -> Result<Self> {
+        let (projected, mut ancestor) = project(report)?;
         check_report_paths(&projected, &protected_paths)?;
-        // Even a hard-linked outside report could alias an existing source
-        // file. Protected operations only create a new report file.
-        absent(&projected)?;
+        let existing = if reuse {
+            // Hold the original file without truncating it. Replacing its
+            // directory entry would lose the owner's access policy.
+            let file = File::options().read(true).write(true).open(&projected)?;
+            ensure!(file.metadata()?.is_file(), "expected a regular report file");
+            ancestor = projected
+                .parent()
+                .context("report has no parent")?
+                .to_owned();
+            Some(file)
+        } else {
+            absent(&projected)?;
+            None
+        };
         ensure!(
             ancestor.is_dir(),
             "extension report parent is not a directory"
         );
         let guard = open_parent_guard(&ancestor)?;
         let ancestor_identity = file_identity(&guard)?;
-        Ok(Self {
+        let pending = Self {
             protected_paths,
             report: report.to_owned(),
             projected,
             ancestor,
             ancestor_identity,
-            replacement: None,
+            existing,
             _guard: guard,
-        })
+        };
+        if reuse {
+            pending.verify()?;
+        }
+        Ok(pending)
     }
 
     pub(super) fn verify(&self) -> Result<()> {
@@ -349,12 +384,29 @@ impl ProtectedReport {
             file_identity(&open_parent_guard(&self.ancestor)?)? == self.ancestor_identity,
             "extension report ancestor changed"
         );
-        absent(&self.projected)
+        if let Some(file) = &self.existing {
+            let (identity, links) = file_identity_and_links(file)?;
+            ensure!(links == 1, "report has hard-link aliases");
+            ensure!(
+                file_identity(&File::open(&self.projected)?)? == identity,
+                "report destination changed"
+            );
+            Ok(())
+        } else {
+            absent(&self.projected)
+        }
     }
 
     pub(super) fn write_json(&self, value: &impl Serialize) -> Result<()> {
         let json = serde_json::to_vec_pretty(value)?;
         self.verify()?;
+        if let Some(mut file) = self.existing.as_ref() {
+            file.rewind()?;
+            file.set_len(0)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            return self.verify();
+        }
         let parent = self
             .projected
             .parent()
@@ -395,36 +447,20 @@ impl ProtectedReport {
             .create_new(true)
             .open(&self.projected)?;
         let owned = file_identity(&file)?;
-        let publish = || -> Result<()> {
-            ensure!(
-                file_identity(&open_parent_guard(parent)?)? == identity,
-                "report parent changed"
-            );
-            parents.require_unchanged()?;
-            file.write_all(&json)?;
-            file.sync_all()?;
-            drop(file);
-            ensure!(
-                file_identity(&open_parent_guard(parent)?)? == identity
-                    && file_identity(&File::open(&self.projected)?)? == owned,
-                "report identity changed"
-            );
-            parents.require_unchanged()?;
-            if let Some(previous) = &self.replacement {
-                previous.verify(&self.protected_paths)?;
-                fs::rename(&self.projected, &previous.target)?;
-            }
-            Ok(())
-        };
-        if let Err(error) = publish() {
-            if self.replacement.is_some()
-                && file_identity(&open_parent_guard(parent)?)? == identity
-                && file_identity(&File::open(&self.projected)?)? == owned
-            {
-                fs::remove_file(&self.projected)?;
-            }
-            return Err(error);
-        }
+        ensure!(
+            file_identity(&open_parent_guard(parent)?)? == identity,
+            "report parent changed"
+        );
+        parents.require_unchanged()?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        ensure!(
+            file_identity(&open_parent_guard(parent)?)? == identity
+                && file_identity(&File::open(&self.projected)?)? == owned,
+            "report identity changed"
+        );
+        parents.require_unchanged()?;
         parents.retain();
         Ok(())
     }

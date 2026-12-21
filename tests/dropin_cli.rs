@@ -3122,8 +3122,21 @@ fn import_files_report_preserves_the_archive_on_skip_and_failure() {
     }
 }
 
+fn assert_import_files_report_can_be_reused(source: &str, report: &Path) {
+    for attempt in 0..2 {
+        if attempt == 1 {
+            fs::write(report, b"old").unwrap();
+        }
+        let output = import_files_with_report(source, report);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["staged"], false);
+    }
+}
+
 #[test]
-fn import_files_report_can_replace_a_separate_receipt_without_writing_through_links() {
+fn import_files_report_refuses_a_hard_link_before_import_and_allows_retry() {
     let root = TempDir::new("import-files-retry");
     let tree = root.path().join("src");
     fs::create_dir(&tree).unwrap();
@@ -3132,14 +3145,63 @@ fn import_files_report_can_replace_a_separate_receipt_without_writing_through_li
     let report = root.path().join("result.json");
     fs::write(&original, b"source").unwrap();
     fs::hard_link(&original, &report).unwrap();
-    for _ in 0..2 {
-        let output = import_files_with_report(&source, &report);
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-        let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
-        assert_eq!(json["staged"], false);
-        assert_eq!(fs::read(&original).unwrap(), b"source");
-    }
+
+    let output = import_files_with_report(&source, &report);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(&original).unwrap(), b"source");
+    assert_eq!(fs::read(&report).unwrap(), b"source");
+
+    fs::remove_file(&report).unwrap();
+    assert_import_files_report_can_be_reused(&source, &report);
+    assert_eq!(fs::read(&original).unwrap(), b"source");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn import_files_allows_a_linked_base_dir_but_protects_the_real_tree_and_report() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        // A directory junction also exercises the reparse-point check on
+        // machines that do not grant permission to create symbolic links.
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop")
+            .env("TEST_LINK", link)
+            .env("TEST_TARGET", target)
+            .output()?;
+        assert!(status.status.success(), "{}", text(&status.stderr));
+        Ok(())
+    }
+
+    let root = TempDir::new("import-files-linked-base");
+    let tree = root.path().join("src");
+    let alias = root.path().join("alias");
+    fs::create_dir(&tree).unwrap();
+    link_dir(&tree, &alias).unwrap();
+    let source = format!("--base-dir={}", alias.display());
+    let receipts = root.path().join("receipts");
+    fs::create_dir(&receipts).unwrap();
+    let report = receipts.join("result.json");
+    assert_import_files_report_can_be_reused(&source, &report);
+
+    let inside = tree.join("result.json");
+    let output = import_files_with_report(&source, &inside);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(text(&output.stderr).contains("report overlaps"));
+    assert!(!inside.exists());
+
+    let linked = root.path().join("linked");
+    fs::write(&report, b"keep").unwrap();
+    link_dir(&receipts, &linked).unwrap();
+    let output = import_files_with_report(&source, &linked.join("result.json"));
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(output.stdout.is_empty());
+    assert!(linked.is_dir());
+    assert_eq!(fs::read(&report).unwrap(), b"keep");
 }
 
 #[test]

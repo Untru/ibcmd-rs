@@ -737,13 +737,21 @@ enum OutputReport {
 
 impl OutputReport {
     fn for_input(source: &Path, report: Option<&Path>) -> anyhow::Result<Self> {
-        if let Some(path) = report
-            && path.is_file()
-        {
-            return protected_report::ProtectedReport::replace_input_report(source, path)
+        let Some(path) = report else {
+            return Ok(Self::None);
+        };
+        // Only the read-only input may follow links. Keep the original path
+        // for overlap checks when the input is missing.
+        let source = match source.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => source.to_owned(),
+            Err(error) => return Err(error.into()),
+        };
+        if path.is_file() {
+            return protected_report::ProtectedReport::replace_input_report(&source, path)
                 .map(Self::Protected);
         }
-        Self::prepare(source, report, true)
+        Self::prepare(&source, report, true)
     }
 
     fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
