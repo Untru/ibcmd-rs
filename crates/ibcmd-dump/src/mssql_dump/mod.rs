@@ -10115,15 +10115,28 @@ fn is_offset_inside_attribute_body(text: &str, offset: usize) -> bool {
         let Some(fields) = split_1c_braced_fields(text, start) else {
             return false;
         };
-        let [_, typed, ..] = fields.as_slice() else {
-            return false;
-        };
         fields.len() == revision.arity
-            && matches!(
-                split_1c_braced_fields(typed.trim(), 0).as_deref(),
-                Some([tag, header, _]) if tag.trim() == "2" && header.trim().starts_with('{')
-            )
+            && attribute_header_and_pattern(&fields)
+                .is_some_and(|(header, _)| header.trim().starts_with('{'))
     })
+}
+
+/// The index also sees incomplete descriptors. Read only the named slots
+/// required for discovery, without decoding unrelated attribute properties.
+fn attribute_header_and_pattern<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    use ibcmd_format_schema::{SlotAccounting, basic_feature as feature};
+
+    let body = feature::attribute_body_revision(fields.first()?.trim(), fields.len())?;
+    let node = body.slot(fields, SlotAccounting::TypedHeader(feature::F_TYPE))?;
+    let typed = split_1c_braced_fields(node, 0)?;
+    let layout = feature::TYPED_HEADER;
+    if typed.len() != layout.arity || typed.first()?.trim() != layout.revision_tag {
+        return None;
+    }
+    Some((
+        *layout.slot(&typed, SlotAccounting::Header)?,
+        *layout.slot(&typed, SlotAccounting::Field(feature::F_TYPE))?,
+    ))
 }
 
 fn enclosing_metadata_header_for_code(
@@ -10318,12 +10331,7 @@ impl<'a> OwnerFields<'a> {
     }
 
     fn slot(&self, slot: ibcmd_format_schema::SlotAccounting) -> Option<&'a str> {
-        let index = self
-            .revision
-            .slots
-            .iter()
-            .position(|stored| *stored == slot)?;
-        self.owner.get(index).copied()
+        self.revision.slot(&self.owner, slot).copied()
     }
 }
 
@@ -12995,9 +13003,8 @@ fn parse_information_register_dimension_payload(
         metadata_object_field_candidates_around_header(text, marker_start, &child_header.uuid)
             .into_iter()
             .filter_map(|(record, fields)| {
-                information_register_index_wrapper(&fields, "Dimension")?;
                 let dimension = decode_information_register_dimension(
-                    record,
+                    (record, &fields),
                     child_header,
                     owner_name,
                     type_index,
@@ -13018,10 +13025,7 @@ fn parse_information_register_dimension_payload(
 
 /// Only the dimension index needs the wrapper's properties. The other
 /// index consumers request just the type from the shared attribute body.
-fn information_register_index_wrapper(
-    fields: &[&str],
-    tag: &str,
-) -> Option<&'static ibcmd_format_schema::RevisionSpec> {
+fn information_register_index_body<'a>(fields: &[&'a str], tag: &str) -> Option<&'a str> {
     use ibcmd_format_schema::{
         ObjectKind, basic_db_object::DbCollectionKind, basic_feature::attribute_wrapper_revision,
         information_register::COLLECTIONS,
@@ -13035,14 +13039,16 @@ fn information_register_index_wrapper(
     if kind == ObjectKind::InformationRegisterAttribute && revision == "3" {
         return None;
     }
-    attribute_wrapper_revision(kind, revision, fields.len())
+    attribute_wrapper_revision(kind, revision, fields.len())?
+        .slot(fields, ibcmd_format_schema::SlotAccounting::AttributeBody)
+        .copied()
 }
 
 /// Only the Master flag is consumed. Resolve reference-bearing fields with
 /// the index's own owner, form and data-path checks below. Their validation
 /// must still fail the entire dimension before any later one can move up.
 fn decode_information_register_dimension(
-    record: &str,
+    (record, wrapper): (&str, &[&str]),
     child_header: &MetadataHeader,
     owner_name: &str,
     type_index: &BTreeMap<String, String>,
@@ -13067,10 +13073,7 @@ fn decode_information_register_dimension(
         }
     }
 
-    let wrapper = split_1c_braced_fields(record, 0)?;
-    let [_, common, ..] = wrapper.as_slice() else {
-        return None;
-    };
+    let common = information_register_index_body(wrapper, "Dimension")?;
     let fields = split_1c_braced_fields(common, 0)?;
     information_register_child_types(&fields, child_header, type_index)?;
     let owner_kind = OwnedFormFamily::InformationRegister.as_str();
@@ -13162,8 +13165,7 @@ fn parse_information_register_child_value_types_from_fields(
     tag: &str,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    information_register_index_wrapper(fields, tag)?;
-    let common_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
+    let common_fields = split_1c_braced_fields(information_register_index_body(fields, tag)?, 0)?;
     information_register_child_types(&common_fields, child_header, type_index)
 }
 
@@ -13172,42 +13174,23 @@ fn information_register_child_types(
     child_header: &MetadataHeader,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    ibcmd_format_schema::basic_feature::attribute_body_revision(
-        common_fields.first()?.trim(),
-        common_fields.len(),
-    )?;
-    let typed_header = split_1c_braced_fields(common_fields.get(1)?, 0)?;
-    if typed_header.len() != 3 || typed_header.first()?.trim() != "2" {
-        return None;
-    }
-    let header_fields = split_1c_braced_fields(typed_header.get(1)?, 0)?;
-    // The index accepts both measured header spellings.
-    let header_has_trailing_default = match header_fields.len() {
-        9 => true,
-        8 => false,
-        _ => return None,
-    };
-    if header_fields.first()?.trim()
-        != (if header_has_trailing_default {
-            "3"
-        } else {
-            "2"
-        })
-        || metadata_header_field_index(&header_fields, &child_header.uuid) != Some(1)
-    {
-        return None;
-    }
-    let parsed_header = parse_metadata_header_from_text(typed_header.get(1)?, &child_header.uuid)?;
-    if parsed_header.uuid != child_header.uuid
-        || parsed_header.name != child_header.name
-        || parsed_header.synonyms != child_header.synonyms
-        || parsed_header.comment != child_header.comment
-    {
-        return None;
-    }
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+    use ibcmd_schema::common_attribute::HEADER_IDENTITY_SLOT;
 
+    let (header, pattern) = attribute_header_and_pattern(common_fields)?;
+    let fields = split_1c_braced_fields(header, 0)?;
+    let revision = MdHeaderRevision::from_tag(fields.first()?.trim())?;
+    // The index covers only the fixed V2/V3 spellings. Compare the original
+    // strings before the full header codec normalizes line endings.
+    if !matches!(revision, MdHeaderRevision::V2 | MdHeaderRevision::V3)
+        || fields.len() != revision.spec()?.fixed_arity()
+        || metadata_header_field_index(&fields, &child_header.uuid) != Some(HEADER_IDENTITY_SLOT)
+        || parse_metadata_header_from_text(header, &child_header.uuid)? != *child_header
+    {
+        return None;
+    }
     Some(stable_partition_metadata_types(
-        parse_information_register_type_pattern(typed_header.get(2)?, type_index)?,
+        parse_information_register_type_pattern(pattern, type_index)?,
     ))
 }
 
@@ -13215,111 +13198,13 @@ fn parse_information_register_type_pattern(
     value: &str,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    let fields = split_1c_braced_fields(value, 0)?;
-    if fields.first()?.trim() != r#""Pattern""# {
-        return None;
-    }
-    fields
-        .iter()
-        .skip(1)
-        .map(|field| parse_information_register_type_pattern_element(field, type_index))
-        .collect()
-}
-
-fn parse_information_register_type_pattern_element(
-    value: &str,
-    type_index: &BTreeMap<String, String>,
-) -> Option<ConstantValueType> {
-    let fields = split_1c_braced_fields(value, 0)?;
-    match (fields.first()?.trim(), fields.len()) {
-        (r#""B""#, 1) => Some(ConstantValueType::Boolean),
-        (r#""S""#, 1) => Some(ConstantValueType::String {
-            length: None,
-            // `format_metadata_types_xml` (mod.rs:~35717) already forces
-            // "Variable" whenever `length` is `None`
-            // (`length.map(|_| *allowed_length_flag).unwrap_or(1)`), so the
-            // actual emitted XML for a length-less String pattern has
-            // always been "Variable" — storing `0` here just desynced the
-            // parsed struct from that proven output. Store `1` to match.
-            allowed_length_flag: 1,
-        }),
-        (r#""S""#, 3) => {
-            let allowed_length_flag = fields.get(2)?.trim().parse::<u8>().ok()?;
-            if allowed_length_flag > 2 {
-                return None;
-            }
-            Some(ConstantValueType::String {
-                length: Some(fields.get(1)?.trim().parse().ok()?),
-                allowed_length_flag,
-            })
-        }
-        (r#""N""#, 1) => Some(ConstantValueType::Number {
-            digits: 0,
-            fraction_digits: 0,
-            allowed_sign_flag: 0,
-        }),
-        (r#""N""#, 4) => {
-            let allowed_sign_flag = fields.get(3)?.trim().parse::<u8>().ok()?;
-            if allowed_sign_flag > 1 {
-                return None;
-            }
-            Some(ConstantValueType::Number {
-                digits: fields.get(1)?.trim().parse().ok()?,
-                fraction_digits: fields.get(2)?.trim().parse().ok()?,
-                allowed_sign_flag,
-            })
-        }
-        (r#""R""#, 1) => Some(ConstantValueType::BinaryData {
-            length: 0,
-            allowed_length_flag: 1,
-        }),
-        (r#""R""#, 3) => Some(ConstantValueType::BinaryData {
-            length: fields.get(1)?.trim().parse().ok()?,
-            allowed_length_flag: fields
-                .get(2)?
-                .trim()
-                .parse()
-                .ok()
-                .filter(|flag| *flag <= 1)?,
-        }),
-        (r#""D""#, 1) => Some(ConstantValueType::DateTime {
-            date_fractions: "DateTime",
-        }),
-        (r#""D""#, 2) => Some(ConstantValueType::DateTime {
-            date_fractions: match fields.get(1)?.trim() {
-                r#""D""# => "Date",
-                r#""T""# => "Time",
-                _ => return None,
-            },
-        }),
-        (r##""#""##, 2) => {
-            let type_id = parse_uuid_field(fields.get(1)?.trim())?;
-            information_register_type_reference(&type_id, type_index).or_else(|| {
-                // A type of the extended configuration (see
-                // `parse_metadata_type_pattern_element_with_builtin`).
-                extension::active()
-                    .is_some()
-                    .then_some(ConstantValueType::TypeId { type_id })
-            })
-        }
-        _ => None,
-    }
-}
-
-fn information_register_type_reference(
-    type_id: &str,
-    type_index: &BTreeMap<String, String>,
-) -> Option<ConstantValueType> {
-    let reference = type_index
-        .get(type_id)
-        .cloned()
-        .or_else(|| information_register_builtin_reference(type_id).map(str::to_owned))
-        .or_else(|| builtin_type_reference(type_id).map(str::to_owned))?;
-    Some(if metadata_reference_is_type_set(&reference) {
-        ConstantValueType::ReferenceTypeSet { reference }
-    } else {
-        ConstantValueType::Reference { reference }
-    })
+    ibcmd_1c_vocab::parse_register_type_pattern(
+        value,
+        type_index,
+        |id| information_register_builtin_reference(id).or_else(|| builtin_type_reference(id)),
+        extension_export_keeps_unresolved_type_id,
+    )
+    .map(classify_metadata_reference_type_sets)
 }
 
 fn information_register_builtin_reference(type_id: &str) -> Option<&'static str> {

@@ -1412,15 +1412,22 @@ pub(crate) fn decode_attribute_body(
             )
         })?;
 
-    let typed_header = as_list(
-        item(body, 1, "Attribute typed header")?,
-        "Attribute typed header",
-    )?;
-    if as_atom(item(typed_header, 0, "typed header tag")?, "typed header")? != "2" {
+    let typed = body_rev
+        .slot(body, SlotAccounting::TypedHeader(F_TYPE))
+        .ok_or_else(|| anyhow!("missing Attribute typed header"))?;
+    let typed_header = as_list(typed, "Attribute typed header")?;
+    let layout = basic_feature::TYPED_HEADER;
+    if as_atom(item(typed_header, 0, "typed header tag")?, "typed header")? != layout.revision_tag {
         bail!("not a typed attribute header");
     }
-    let header = MdObjectHeader::decode(item(typed_header, 1, "Attribute header")?)?;
-    let type_pattern = item(typed_header, 2, "Attribute Type")?;
+    let header = MdObjectHeader::decode(
+        layout
+            .slot(typed_header, SlotAccounting::Header)
+            .ok_or_else(|| anyhow!("missing Attribute header"))?,
+    )?;
+    let type_pattern = layout
+        .slot(typed_header, SlotAccounting::Field(F_TYPE))
+        .ok_or_else(|| anyhow!("missing Attribute Type"))?;
 
     let mut object = IrObject::new(kind, &header.uuid);
     populate_header_fields(&mut object, &header, schema);
@@ -1506,7 +1513,11 @@ pub fn encode_attribute_body(
         }
         None => Brace::List(vec![Brace::str("Pattern")]),
     };
-    let typed_header = brace_list![Brace::num(2), header, pattern];
+    let typed_header = brace_list![
+        Brace::atom(basic_feature::TYPED_HEADER.revision_tag),
+        header,
+        pattern
+    ];
 
     let bool_val = |id: FieldId| -> Brace {
         Brace::flag(object.get(id).and_then(IrValue::as_bool).unwrap_or(false))
