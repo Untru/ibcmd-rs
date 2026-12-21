@@ -80,11 +80,11 @@ or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
   owner wrappers and extra properties such as `CommonForm.Explanation`.
   `descriptor_for_dialect` applies the XML 2.22 storage layout, including
   the [fixed header with tag `4`](../export/metadata-header.md).
-- **Historical records.** The IR reads the stored wrappers of tabular section
-  attributes and task addressing attributes. The index uses the parent
-  collection to distinguish ambiguous tags. `ibcmd-dump` retains adapters
-  for root section identities and form record 12 in `upgrade.rs` and for
-  the shared child record 25 in `legacy_child.rs`.
+- **Historical records.** The IR reads form descriptor revision 12 and the
+  stored wrappers of tabular section attributes and task addressing
+  attributes. The index uses the parent collection to distinguish
+  ambiguous tags. `ibcmd-dump` retains adapters for root section identities
+  in `upgrade.rs` and for the shared child record 25 in `legacy_child.rs`.
 
 ## Lossless and opaque data
 

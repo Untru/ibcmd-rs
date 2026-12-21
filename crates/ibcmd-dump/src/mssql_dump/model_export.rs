@@ -1281,8 +1281,8 @@ impl ModelExport {
         })
     }
 
-    /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the
-    /// model (preserving supported legacy form upgrades such as rev 12 -> 13).
+    /// Exports a pre-inflated [`MetadataTextRow`] through the model.
+    /// The IR decodes form descriptors at their stored revision.
     pub(super) fn export_text_row(
         &self,
         row: &MetadataTextRow,

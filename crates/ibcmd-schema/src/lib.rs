@@ -19665,55 +19665,9 @@ pub mod metadata_child_storage_facts {
         }
     }
 
-    /// Candidate form metadata revisions. Legacy direct revision 12 is exactly
-    /// five members and requires application-purpose validation in its last slot.
-    /// Revisions 13/14 remain candidates until the caller resolves the header.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct FormMetadataRecordLayout {
-        pub application_purposes_slot: Option<usize>,
-    }
-
     pub fn common_template_record(fields: &[&str]) -> bool {
         matches!(fields, [version, _, _] if version.trim() == "4")
             || matches!(fields, [version, _, _, flag] if version.trim() == "5" && flag.trim() == "1")
-    }
-
-    impl FormMetadataRecordLayout {
-        /// Revision 14 appends the 8.5.1 interface mode; earlier records imply Any.
-        pub fn interface_mode(fields: &[&str]) -> Option<&'static str> {
-            use crate::external_named::{
-                FORM_INTERFACE_COMPATIBILITY_DEFAULT, INTERFACE_COMPATIBILITY_MODES,
-            };
-            match fields.first()?.trim() {
-                "12" | "13" => Some(FORM_INTERFACE_COMPATIBILITY_DEFAULT),
-                "15" if fields.len() != 7 || fields[6].trim() != "1" => None,
-                "14" | "15" => {
-                    // Older wrapped records without the trailing mode export as Any.
-                    // Direct records must first satisfy direct_form_header_layout.
-                    let Some(code) = fields.get(5).map(|field| field.trim()) else {
-                        return Some(FORM_INTERFACE_COMPATIBILITY_DEFAULT);
-                    };
-                    INTERFACE_COMPATIBILITY_MODES
-                        .iter()
-                        .find(|(_, value)| value.to_string() == code)
-                        .map(|(name, _)| *name)
-                }
-                _ => None,
-            }
-        }
-
-        pub fn from_fields(fields: &[&str]) -> Option<Self> {
-            match fields.first()?.trim() {
-                "15" if fields.len() != 7 || fields[6].trim() != "1" => None,
-                "13" | "14" | "15" => Some(Self {
-                    application_purposes_slot: None,
-                }),
-                "12" if fields.len() == 5 => Some(Self {
-                    application_purposes_slot: Some(4),
-                }),
-                _ => None,
-            }
-        }
     }
 
     /// Common typed-child revision 25 is the 21-member predecessor of revision
@@ -19795,12 +19749,7 @@ pub mod metadata_child_storage_facts {
         }
 
         #[test]
-        fn legacy_form_and_typed_child_layouts_refuse_incomplete_records() {
-            assert!(FormMetadataRecordLayout::from_fields(&["12", "", "", ""]).is_none());
-            let form =
-                FormMetadataRecordLayout::from_fields(&["12", "", "", "", "purposes"]).unwrap();
-            assert_eq!(form.application_purposes_slot, Some(4));
-            assert!(FormMetadataRecordLayout::from_fields(&["11", "", "", "", ""]).is_none());
+        fn legacy_typed_child_layout_refuses_incomplete_records() {
             let mut fields = vec![""; 21];
             fields[0] = "25";
             let layout = LegacyTypedMetadataChildLayout::from_fields(&fields).unwrap();

@@ -315,8 +315,8 @@ pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
         arity: 6,
         slots: REV_14_SLOTS,
     },
-    // A stored rev-14 record without the trailing mode projects as Any
-    // (FormMetadataRecordLayout::interface_mode). Writers always emit it.
+    // A wrapped rev-14 record can omit the trailing mode, which implies Any.
+    // Writers always emit the mode for this revision.
     RevisionSpec {
         revision_tag: "14",
         arity: REV_13_SLOTS.len(),
