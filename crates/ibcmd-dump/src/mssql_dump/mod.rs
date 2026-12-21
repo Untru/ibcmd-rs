@@ -106,6 +106,7 @@ mod config_dump_info;
 mod config_rows;
 pub mod config_save;
 mod data_separation;
+#[cfg(test)]
 use ibcmd_dump_readers::configuration_properties_evidence;
 mod dcs;
 // The 8.5 picture-value rewrite of a schema template: `ibcmd-compiler`'s,
@@ -10482,108 +10483,6 @@ struct StyleBodyItem {
     value_xml: String,
     /// Written after every other item (the 8.5 brand colour).
     trailing: bool,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Default)]
-struct ConfigurationProperties {
-    name_prefix: Option<String>,
-    configuration_extension_compatibility_mode: Option<String>,
-    default_run_mode: Option<&'static str>,
-    use_purposes: Vec<&'static str>,
-    localized_properties: Option<ConfigurationLocalizedProperties>,
-    brief_information: Vec<(String, String)>,
-    detailed_information: Vec<(String, String)>,
-    copyright: Vec<(String, String)>,
-    vendor_information_address: Vec<(String, String)>,
-    configuration_information_address: Vec<(String, String)>,
-    default_style: Option<String>,
-    default_language: Option<String>,
-    script_variant: Option<&'static str>,
-    default_roles: Vec<String>,
-    vendor: Option<String>,
-    version: Option<String>,
-    update_catalog_address: Option<String>,
-    common_settings_storage: Option<ConfigurationRootReference>,
-    reports_user_settings_storage: Option<ConfigurationRootReference>,
-    reports_variants_storage: Option<ConfigurationRootReference>,
-    form_data_settings_storage: Option<ConfigurationRootReference>,
-    /// `<Content>`, decoded from tuple field 27 on the CF-container decode
-    /// path and emitted by the evidenced branch of the writer.
-    content: Vec<String>,
-    /// The three default report forms, decoded from tuple fields 30/31/32.
-    /// Populated only by the CF-container decode path, and emitted only by
-    /// the evidenced branch of the writer that owns that span.
-    default_report_form: Option<ConfigurationRootReference>,
-    default_report_variant_form: Option<ConfigurationRootReference>,
-    default_report_settings_form: Option<ConfigurationRootReference>,
-    /// `<DefaultSearchForm>`, decoded from tuple field 37 on the same terms.
-    default_search_form: Option<ConfigurationRootReference>,
-    used_mobile_application_functionalities: Vec<ConfigurationMobileApplicationFunctionality>,
-    used_mobile_application_permission_messages:
-        Vec<ConfigurationMobileApplicationPermissionMessage>,
-    /// `<AllowedIncomingShareRequestTypes>`, decoded from the tuple field the
-    /// schema policy names. Populated only by the CF-container decode path,
-    /// and emitted only by the evidenced branch of the writer that owns the
-    /// span this element sits in.
-    allowed_incoming_share_request_types: Vec<ConfigurationAllowedIncomingShareRequestType>,
-    compatibility_mode: Option<String>,
-    /// Set only by the CF-container decode path
-    /// (`extract_configuration_source_xml`'s own raw config-body text),
-    /// after `parse_configuration_properties_evidenced_default_block`
-    /// fail-closed-proves the tuple's unmapped span matches the evidenced
-    /// all-default reference. When present, the writer emits the entire
-    /// `DefaultRoles`..`DefaultConstantsForm` span from this evidence
-    /// instead of from the (currently always-empty, for this decode path)
-    /// struct fields above that cover that same span
-    /// (`default_roles`/`default_style`/
-    /// `used_mobile_application_functionalities`/`compatibility_mode`'s
-    /// sibling fields near `DataLockControlMode`) -- existing callers that
-    /// never populate this field see no change in behavior.
-    configuration_properties_evidenced_default_block:
-        Option<configuration_properties_evidence::ConfigurationPropertiesEvidencedFields>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationLocalizedProperties {
-    brief_information: Vec<(String, String)>,
-    detailed_information: Vec<(String, String)>,
-    copyright: Vec<(String, String)>,
-    vendor_information_address: Vec<(String, String)>,
-    configuration_information_address: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationMobileApplicationFunctionality {
-    name: &'static str,
-    use_functionality: bool,
-}
-
-/// One `<app:permissionMessage>` of the same block: the OS permission the
-/// message explains, and its localized text.
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationMobileApplicationPermissionMessage {
-    permission: &'static str,
-    description: Vec<(String, String)>,
-}
-
-/// One `<v8:Value xsi:type="app:AllowedIncomingShareRequestType">` of
-/// `<AllowedIncomingShareRequestTypes>`. Each member names the incoming
-/// content by exactly one of the three identifiers; the other two are
-/// written empty.
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationAllowedIncomingShareRequestType {
-    mime: String,
-    uti: String,
-    ext: String,
-    /// `<app:processingVariant xsi:type="xs:decimal">`, printed verbatim from
-    /// the stored decimal the way every other `xs:decimal` of this exporter is.
-    processing_variant: String,
-    is_custom: bool,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationRootReference {
-    value: Option<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

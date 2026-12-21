@@ -26,6 +26,7 @@ pub(crate) enum IrCodec {
     Role,
     CommonPicture,
     CommonTemplate,
+    Template,
     Style,
     StyleItem,
     PaletteColor,
@@ -63,6 +64,7 @@ impl IrCodec {
             Self::Role => ObjectKind::Role,
             Self::CommonPicture => ObjectKind::CommonPicture,
             Self::CommonTemplate => ObjectKind::CommonTemplate,
+            Self::Template => ObjectKind::Template,
             Self::Style => ObjectKind::Style,
             Self::StyleItem => ObjectKind::StyleItem,
             Self::PaletteColor => ObjectKind::PaletteColor,
@@ -102,6 +104,7 @@ pub(crate) fn for_kind(kind: &str) -> Option<IrCodec> {
         mk::ROLE_KIND => Some(IrCodec::Role),
         mk::COMMON_PICTURE_KIND => Some(IrCodec::CommonPicture),
         mk::COMMON_TEMPLATE_KIND => Some(IrCodec::CommonTemplate),
+        mk::TEMPLATE_KIND => Some(IrCodec::Template),
         mk::STYLE_KIND => Some(IrCodec::Style),
         mk::STYLE_ITEM_KIND => Some(IrCodec::StyleItem),
         mk::PALETTE_COLOR_KIND => Some(IrCodec::PaletteColor),
@@ -347,6 +350,7 @@ pub(crate) fn decode_row_ir(
         IrCodec::Role => bc::decode_role_row(row, profile, resolver),
         IrCodec::CommonPicture => bc::decode_common_picture_row(row, profile, resolver),
         IrCodec::CommonTemplate => bc::decode_common_template_row(row, profile, resolver),
+        IrCodec::Template => bc::decode_template_descriptor_row(row, profile),
         IrCodec::Style => bc::decode_style_row(row, profile, resolver),
         IrCodec::StyleItem => bc::decode_style_item_row(row, profile, resolver),
         IrCodec::PaletteColor => bc::decode_palette_color_row(row, profile, resolver),
@@ -415,6 +419,15 @@ pub(crate) fn encode_row_ir(
         IrCodec::Role => bc::encode_role_row(object, profile, resolver),
         IrCodec::CommonPicture => bc::encode_common_picture_row(object, profile, resolver),
         IrCodec::CommonTemplate => bc::encode_common_template_row(object, profile, resolver),
+        IrCodec::Template => {
+            anyhow::ensure!(
+                object
+                    .get(ibcmd_format_schema::basic_template::F_TEMPLATE_TYPE)
+                    .is_some(),
+                "missing TemplateType"
+            );
+            bc::encode_template_descriptor_row(object, profile)
+        }
         IrCodec::Style => bc::encode_style_row(object, profile, resolver),
         IrCodec::StyleItem => bc::encode_style_item_row(object, profile, resolver),
         IrCodec::PaletteColor => bc::encode_palette_color_row(object, profile, resolver),
@@ -499,6 +512,10 @@ pub(crate) fn export_element(
         _ => super::profile_for_version(&context.version)?,
     };
     let xml = encode_xml(codec, row, profile, &context.names)?;
+    parse_export_element(&xml)
+}
+
+pub(crate) fn parse_export_element(xml: &str) -> Result<Element> {
     let root = ibcmd_metadata_blob::xml::parse_element_tree_raw_line_breaks(xml.as_bytes())?;
     root.children
         .into_iter()
@@ -581,6 +598,9 @@ impl RefResolver for DeferredResolver {
 
 pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> {
     let object = match codec {
+        IrCodec::Template => anyhow::bail!(
+            "an owned Template's full name starts with its owner's, which its row does not hold"
+        ),
         IrCodec::Subsystem => {
             let normalized = normalize_854_headers(row);
             ibcmd_ir::brace_codec::decode_subsystem_header_only(

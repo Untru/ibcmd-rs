@@ -1,210 +1,100 @@
-//! The export direction for subsystems and forms: Subsystem, an object's Form
-//! and Template, CommonForm. A stored row -> the object's XML DOM, and what
-//! the row contributes to a name index.
-//!
-//! Each decoder walks the layout of `common.rs` backwards and reads its code
-//! tables (a child module sees the private ones).
-//!
-//! Names: a top-level subsystem and a common form name themselves
-//! (`Subsystem.X`, `CommonForm.X`). A form, a template and a nested subsystem
-//! are owned: their full names start with their owner's, which their rows do
-//! not hold (the owner's row lists them by uuid), so the name index names
-//! them through their owner (`model_export`'s owner pass).
+//! Only the envelope varies by owner. The shared BasicForm record, including
+//! typed use purposes and interface mode, is decoded by ibcmd-ir.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
+use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_ir::brace_codec::decode_form_descriptor_row;
+use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
-use super::{
-    FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, TEMPLATE_TYPES, USE_PURPOSE_CLASS, USE_PURPOSES,
-};
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{
-    Header, bool_text, code_text, header, header_elements, localized_element,
-};
-use crate::metadata_model::export::{
-    Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string,
-};
+use crate::metadata_model::export::values::{bool_text, localized_element};
+use crate::metadata_model::export::{ExportContext, ObjectNames, leaf, list, short};
 use crate::metadata_model::xml::Element;
+use crate::metadata_model::{ir_codec, profile_for_version};
 
-/// Decodes one stored row of these kinds into the object's element.
+fn payload(row: &Brace) -> Result<&Brace> {
+    match list(row)? {
+        [one, body, zero] if one.as_atom() == Some("1") && zero.as_atom() == Some("0") => Ok(body),
+        _ => bail!("not a form descriptor row: {}", short(row)),
+    }
+}
+
+fn common_form_fields(row: &Brace) -> Result<(&Brace, &Brace, &Brace, &Brace)> {
+    match list(payload(row)?)? {
+        [tag, record, presentation, explanation, commands] if tag.as_atom() == Some("4") => {
+            Ok((record, presentation, explanation, commands))
+        }
+        _ => bail!("not a CommonForm record: {}", short(row)),
+    }
+}
+
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
-    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
-        return crate::metadata_model::ir_codec::export_element(codec, row, context);
+    if let Some(codec) = ir_codec::for_kind(kind) {
+        return ir_codec::export_element(codec, row, context);
     }
-    let root = list(row)?;
-    if atom(item(root, 0)?)? != "1" {
-        bail!("not a descriptor row: {}", short(row));
-    }
-    let payload = item(root, 1)?;
-    match kind {
-        "Form" => form(payload, context),
-        "CommonForm" => common_form(payload, context),
-        "Template" => template(payload),
-        other => bail!("{other} is not a form or template kind"),
-    }
-}
 
-/// What a row contributes to a name index: a common form. A form's and a
-/// template's full name starts with its owner's, which this refuses.
-pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
-    if let Some(codec) = crate::metadata_model::ir_codec::for_kind(kind) {
-        return crate::metadata_model::ir_codec::names(codec, row);
-    }
-    let root = list(row)?;
-    let payload = item(root, 1)?;
-    let head = match kind {
-        "CommonForm" => {
-            let fields = record(payload, "4", kind)?;
-            header(item(list(item(fields, 1)?)?, 1)?)?
+    let mut extra = Vec::new();
+    let record = match kind {
+        COMMON_FORM_KIND => {
+            let (record, presentation, explanation, commands) = common_form_fields(row)?;
+            extra.push(leaf("UseStandardCommands", bool_text(commands)?));
+            extra.push(localized_element("ExtendedPresentation", presentation)?);
+            extra.push(localized_element("Explanation", explanation)?);
+            record
         }
-        "Form" | "Template" => bail!(
-            "an owned {kind}'s full name starts with its owner's, which its row does not hold"
-        ),
-        other => bail!("{other} is not a form or template kind"),
-    };
-    Ok(ObjectNames {
-        type_definition: None,
-        uuid: head.uuid.clone(),
-        full_name: format!("{kind}.{}", head.name),
-        children: Vec::new(),
-        types: Vec::new(),
-        string_types: Vec::new(),
-    })
-}
-
-/// The payload's fields, its version checked.
-fn record<'a>(payload: &'a Brace, version: &str, kind: &str) -> Result<&'a [Brace]> {
-    let fields = list(payload)?;
-    if atom(item(fields, 0)?)? != version {
-        bail!("not a {kind} record: {}", short(payload));
-    }
-    Ok(fields)
-}
-
-fn flag(name: &str, node: &Brace) -> Result<Element> {
-    Ok(leaf(name, bool_text(node)?))
-}
-
-fn coded(name: &str, node: &Brace, table: &[(&'static str, i64)]) -> Result<Element> {
-    Ok(leaf(name, code_text(node, table)?))
-}
-
-/// `<Properties>` starting with the header's `Name`, `Synonym`, `Comment`.
-fn header_properties(head: &Header) -> Result<Element> {
-    let [name, synonym, comment] = header_elements(head)?;
-    Ok(el("Properties").child(name).child(synonym).child(comment))
-}
-
-// ---------------------------------------------------------------------------
-// Forms
-
-/// The record every form descriptor holds,
-/// `{13,<header>,help,type,{N,{"#",<class>,purpose}...}}` or on 8.5
-/// `{14,...,compatibility mode}` -> the header and `<Properties>` up to
-/// `UseInInterfaceCompatibilityMode`.
-///
-/// A 2.21 file always writes `UseInInterfaceCompatibilityMode`; a row of a
-/// configuration in an 8.3 compatibility mode keeps record 13, which holds
-/// none: `Any`, the only value.
-fn form_record(node: &Brace, context: &ExportContext) -> Result<(Header, Element)> {
-    let fields = list(node)?;
-    let version = atom(item(fields, 0)?)?;
-    use ibcmd_schema::metadata_record_upgrades::FormDescriptorRecordLayout as Layout;
-    let version = if version == Layout::REVISION_854
-        && fields.len() == ibcmd_schema::metadata_record_upgrades::file_854::FORM.0 + 1
-        && fields.last()
-            == Some(&Brace::num(
-                ibcmd_schema::metadata_record_upgrades::file_854::WRAPPER_SUFFIX,
-            )) {
-        Layout::EXTENDED_REVISION
-    } else {
-        version
-    };
-    if version != "13" && version != "14" {
-        bail!("not a form record: {}", short(node));
-    }
-    let head = header(item(fields, 1)?)?;
-    let stored = list(item(fields, 4)?)?;
-    let (count, values) = stored
-        .split_first()
-        .ok_or_else(|| anyhow!("missing use purposes count"))?;
-    let count =
-        usize::try_from(number(count)?).map_err(|_| anyhow!("invalid use purposes count"))?;
-    let mut purposes = el("UsePurposes");
-    for purpose in values
-        .get(..count)
-        .ok_or_else(|| anyhow!("short use purposes"))?
-    {
-        let parts = list(purpose)?;
-        if string(item(parts, 0)?)? != "#" || atom(item(parts, 1)?)? != USE_PURPOSE_CLASS {
-            bail!("not a use purpose: {}", short(purpose));
-        }
-        purposes.children.push(
-            leaf("v8:Value", code_text(item(parts, 2)?, USE_PURPOSES)?)
-                .attr("type", "app:ApplicationUsePurpose"),
-        );
-    }
-    let mut properties = header_properties(&head)?
-        .child(coded("FormType", item(fields, 3)?, FORM_TYPES)?)
-        .child(flag("IncludeHelpInContents", item(fields, 2)?)?)
-        .child(purposes);
-    if context.is_xml_2_21() {
-        let mode = match (version, fields.get(5)) {
-            ("14", Some(mode)) => code_text(mode, INTERFACE_COMPATIBILITY_MODES)?,
-            _ => "Any",
-        };
-        properties
-            .children
-            .push(leaf("UseInInterfaceCompatibilityMode", mode));
-    }
-    Ok((head, properties))
-}
-
-/// An object's form. Its owner's kind decides the wrapper, which the row
-/// shows: `{13|14,...}` bare (business processes, tasks, charts of accounts
-/// and characteristic types, accounting registers), `{0,<record>}` (catalogs,
-/// documents, registers, ...), `{1,{0,<record>,<extended presentation>}}`
-/// (data processors and reports, the only ones with `ExtendedPresentation`).
-fn form(payload: &Brace, context: &ExportContext) -> Result<Element> {
-    let fields = list(payload)?;
-    let (stored_record, presentation) = match atom(item(fields, 0)?)? {
-        "13" | "14" => (payload, None),
-        "0" => (item(fields, 1)?, None),
-        "1" => {
-            let inner = list(item(fields, 1)?)?;
-            if atom(item(inner, 0)?)? != "0" {
-                bail!("bad form wrapper {}", short(payload));
+        FORM_KIND => {
+            let body = payload(row)?;
+            match list(body)? {
+                [zero, record] if zero.as_atom() == Some("0") => record,
+                [one, inner] if one.as_atom() == Some("1") => {
+                    let [zero, record, presentation] = list(inner)? else {
+                        bail!("bad form wrapper {}", short(body));
+                    };
+                    if zero.as_atom() != Some("0") {
+                        bail!("bad form wrapper {}", short(body));
+                    }
+                    extra.push(localized_element("ExtendedPresentation", presentation)?);
+                    record
+                }
+                _ => body,
             }
-            (item(inner, 1)?, Some(item(inner, 2)?))
         }
-        _ => bail!("bad form wrapper {}", short(payload)),
+        other => bail!("{other} is not a form kind"),
     };
-    let (head, mut properties) = form_record(stored_record, context)?;
-    if let Some(presentation) = presentation {
-        properties
-            .children
-            .push(localized_element("ExtendedPresentation", presentation)?);
+
+    let profile = profile_for_version(&context.version)?;
+    let form = decode_form_descriptor_row(record, ObjectKind::FormDescriptor, profile)?;
+    let xml = ibcmd_ir::xml_codec::encode_metadata_xml(&form, profile)?;
+    let mut element = ir_codec::parse_export_element(&xml)?;
+    element.name = kind.to_owned();
+    element
+        .child_mut("Properties")
+        .context("encoded form missing Properties")?
+        .children
+        .extend(extra);
+    Ok(element)
+}
+
+pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
+    if let Some(codec) = ir_codec::for_kind(kind) {
+        return ir_codec::names(codec, row);
     }
-    Ok(el("Form").attr("uuid", head.uuid).child(properties))
-}
-
-/// `{4,<record>,<extended presentation>,<explanation>,standard commands}`
-fn common_form(payload: &Brace, context: &ExportContext) -> Result<Element> {
-    let fields = record(payload, "4", "CommonForm")?;
-    let (head, properties) = form_record(item(fields, 1)?, context)?;
-    let properties = properties
-        .child(flag("UseStandardCommands", item(fields, 4)?)?)
-        .child(localized_element("ExtendedPresentation", item(fields, 2)?)?)
-        .child(localized_element("Explanation", item(fields, 3)?)?);
-    Ok(el("CommonForm").attr("uuid", head.uuid).child(properties))
-}
-
-/// An object's template: `{2,type,<header>}`.
-pub(super) fn template(payload: &Brace) -> Result<Element> {
-    let fields = record(payload, "2", "Template")?;
-    let head = header(item(fields, 2)?)?;
-    let properties =
-        header_properties(&head)?.child(coded("TemplateType", item(fields, 1)?, TEMPLATE_TYPES)?);
-    Ok(el("Template").attr("uuid", head.uuid).child(properties))
+    match kind {
+        COMMON_FORM_KIND => {
+            let (record, ..) = common_form_fields(row)?;
+            let form =
+                decode_form_descriptor_row(record, ObjectKind::FormDescriptor, ProfileId::V8_5_1)?;
+            Ok(ObjectNames {
+                full_name: format!("{kind}.{}", form.name()),
+                uuid: form.uuid,
+                ..ObjectNames::default()
+            })
+        }
+        FORM_KIND => {
+            bail!("an owned Form's full name starts with its owner's, which its row does not hold")
+        }
+        other => bail!("{other} is not a form kind"),
+    }
 }
 
 #[cfg(test)]
@@ -285,7 +175,10 @@ mod tests {
                 .unwrap_or_default(),
             path: Path::new(path),
         };
-        let row = super::super::compile(&object, &context).unwrap();
+        let row = crate::metadata_model::descriptor_for_dialect(
+            super::super::compile(&object, &context).unwrap(),
+            version,
+        );
         let export = ExportContext {
             names: NameIndex::from_config_index(&context.index),
             version: version.to_string(),
@@ -296,6 +189,17 @@ mod tests {
             write_document(&decoded, version),
             write_document(&original, version)
         );
+        if matches!(kind, "Form" | "CommonForm" | "Template") {
+            let restored = ObjectXml {
+                element: &decoded,
+                ..object
+            };
+            let recompiled = super::super::compile(&restored, &context).unwrap();
+            assert_eq!(
+                crate::metadata_model::descriptor_for_dialect(recompiled, version),
+                row
+            );
+        }
         row
     }
 
@@ -364,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn forms_round_trip_in_every_wrapper_and_both_dialects() {
+    fn forms_round_trip_in_every_wrapper_and_dialect() {
         for (folder, extended) in [
             ("BusinessProcesses", ""),
             ("Catalogs", ""),
@@ -378,6 +282,7 @@ mod tests {
                 ("2.21", "Any"),
                 ("2.21", "Taxi"),
                 ("2.21", "Version85"),
+                ("2.22", "Taxi"),
             ] {
                 let mode = if version == "2.20" {
                     String::new()
@@ -408,16 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn common_forms_round_trip_in_both_dialects() {
+    fn common_forms_round_trip_in_all_dialects() {
         for (version, mode) in [
             ("2.20", ""),
             (
                 "2.21",
                 "<UseInInterfaceCompatibilityMode>Any</UseInInterfaceCompatibilityMode>",
             ),
+            (
+                "2.22",
+                "<UseInInterfaceCompatibilityMode>Version85</UseInInterfaceCompatibilityMode>",
+            ),
         ] {
             let xml = format!(
-                r##"<CommonForm uuid="5f0bd9b1-0000-4000-8000-000000000020"><Properties><Name>Настройки</Name><Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Мои настройки</v8:content></v8:item></Synonym><Comment/><FormType>Managed</FormType><IncludeHelpInContents>false</IncludeHelpInContents><UsePurposes><v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value></UsePurposes>{mode}<UseStandardCommands>true</UseStandardCommands><ExtendedPresentation/><Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Пояснение</v8:content></v8:item></Explanation></Properties></CommonForm>"##
+                r##"<CommonForm uuid="5f0bd9b1-0000-4000-8000-000000000020"><Properties><Name>Настройки</Name><Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Мои настройки</v8:content></v8:item></Synonym><Comment/><FormType>Managed</FormType><IncludeHelpInContents>false</IncludeHelpInContents><UsePurposes><v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value></UsePurposes>{mode}<UseStandardCommands>true</UseStandardCommands><ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Общие настройки</v8:content></v8:item></ExtendedPresentation><Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Пояснение</v8:content></v8:item></Explanation></Properties></CommonForm>"##
             );
             let row = round_trip("CommonForm", "CommonForms/Настройки.xml", version, &xml);
             assert_eq!(
@@ -436,6 +345,24 @@ mod tests {
             r##"<Template uuid="5f0bd9b1-0000-4000-8000-000000000030"><Properties><Name>Макет</Name><Synonym/><Comment/><TemplateType>DataCompositionSchema</TemplateType></Properties></Template>"##,
         );
         assert!(names("Template", &row).is_err());
+
+        let template = super::super::Template::from_owned_brace(&row).unwrap();
+        assert_eq!(template.header.name, "Макет");
+        assert_eq!(template.template_type, 6);
+        let mut extra = row.clone();
+        extra.as_list_mut().unwrap().push(Brace::num(1));
+        assert!(super::super::Template::from_owned_brace(&extra).is_err());
+
+        let mut adopted =
+            ibcmd_ir::brace_codec::decode_template_descriptor_row(&row, ProfileId::V8_3_27)
+                .unwrap();
+        let header = adopted.header.as_mut().unwrap();
+        header.belonging = ibcmd_ir::ObjectBelonging::Adopted;
+        header.extended_configuration_object = Some(CATALOG.to_owned());
+        let adopted =
+            ibcmd_ir::brace_codec::encode_template_descriptor_row(&adopted, ProfileId::V8_3_27)
+                .unwrap();
+        assert!(super::super::Template::from_owned_brace(&adopted).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! A small read-only DOM over a metadata XML: element local names, attributes
+//! A small DOM over a metadata XML: element local names, attributes
 //! by local name, direct text. Enough for the kind compilers to read
 //! `Properties`, `ChildObjects` and `InternalInfo` without an event loop.
 
@@ -37,6 +37,10 @@ impl Element {
     /// First direct child with this local name.
     pub fn child(&self, name: &str) -> Option<&Element> {
         self.children.iter().find(|child| child.name == name)
+    }
+    /// Mutable counterpart of `child` for projecting a descriptor's properties.
+    pub fn child_mut(&mut self, name: &str) -> Option<&mut Element> {
+        self.children.iter_mut().find(|child| child.name == name)
     }
     /// Every direct child with this local name.
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {

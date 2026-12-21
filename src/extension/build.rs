@@ -951,7 +951,7 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
                 record("Value");
             }
         }
-        if let Some(layout) = crate::metadata_model::objects::layout(&e.name) {
+        if let Some(layout) = ibcmd_restructure::descriptor::layout(&e.name) {
             if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
                 for slot in layout.slots {
                     fill_slot(p, slot, prefix, synthesized);
@@ -978,11 +978,11 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
 }
 fn fill_slot(
     p: &mut Element,
-    slot: &crate::metadata_model::objects::parts::Slot,
+    slot: &ibcmd_restructure::descriptor::Slot,
     prefix: &str,
     synthesized: &mut Vec<String>,
 ) {
-    use crate::metadata_model::objects::parts::Slot;
+    use ibcmd_restructure::descriptor::Slot;
     let (name, value) = match slot {
         Slot::Flag(name) => (*name, "false"),
         Slot::Number(name) => (*name, "0"),

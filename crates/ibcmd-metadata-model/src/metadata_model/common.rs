@@ -1,6 +1,5 @@
-//! Common descriptors use `ir_codec` except for owned forms and templates,
-//! common forms and external data sources. Shared header and layout helpers
-//! also serve the family-specific compilers.
+//! Shared descriptor helpers and owner-specific form envelopes. BasicForm
+//! records and owned templates use the schema-driven codecs in ibcmd-ir.
 
 #[path = "common_export.rs"]
 pub(crate) mod export;
@@ -16,6 +15,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::brace::Brace;
 use super::xml::{Element, MetadataXml};
 use super::{DescriptorContext, ObjectXml, native_text, not_yet, parse_bool};
+use ibcmd_format_schema::{ObjectKind, ProfileId, ValueMap, basic_form, basic_template};
+use ibcmd_ir::brace_codec;
 use ibcmd_restructure::brace_list;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
@@ -35,11 +36,11 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
         return Err(not_yet(object));
     };
     Ok(match kind {
-        K::Template => Template::from_xml(object)?.to_owned_brace(),
         K::ExternalDataSource => super::external_data_source::compile(object, context)?,
-        K::Form => Form::from_xml(object, context)?.to_brace(),
-        K::CommonForm => CommonForm::from_xml(object, context)?.to_brace(),
-        K::Interface
+        K::Form => owned_form(object, context)?,
+        K::CommonForm => common_form(object, context)?,
+        K::Template
+        | K::Interface
         | K::CommonPicture
         | K::CommonTemplate
         | K::Role
@@ -188,17 +189,12 @@ fn flag(properties: &Element, name: &str) -> Result<bool> {
     }
 }
 
-/// The code a table gives an enumeration value.
-fn code(value: &str, table: &[(&str, i64)], what: &str) -> Result<i64> {
-    let value = value.trim();
-    table
-        .iter()
-        .find_map(|(name, code)| (*name == value).then_some(*code))
-        .ok_or_else(|| anyhow!("no code for {what}"))
-}
-
-fn enum_prop(properties: &Element, name: &str, table: &[(&str, i64)]) -> Result<i64> {
-    code(text(properties, name), table, name)
+/// Numeric codes used by the service caches, from the descriptor vocabulary.
+fn enum_prop(properties: &Element, name: &str, map: ValueMap) -> Result<i64> {
+    let entry = map
+        .from_xml(Some(text(properties, name).trim()))
+        .with_context(|| format!("no code for {name}"))?;
+    Ok(entry.brace.parse()?)
 }
 
 /// `{"#",157fa490-...,{1,<uuid>}}`: a design-time reference to a metadata
@@ -373,50 +369,38 @@ pub struct Template {
     pub template_type: i64,
 }
 
-// Existing native enumeration codes have one schema owner.
-use ibcmd_schema::external_named::{
-    FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, TEMPLATE_TYPES, USE_PURPOSES,
-};
-
 impl Template {
-    /// Read an owned Template only if its entire descriptor is represented.
+    /// The service cache only represents native header facts and TemplateType.
+    /// Re-encode that exact projection, rejecting any additional stored state.
     pub fn from_owned_brace(row: &Brace) -> Result<Self> {
-        let payload = row
-            .as_list()
-            .and_then(|fields| fields.get(1))
-            .ok_or_else(|| anyhow!("missing owned Template descriptor payload"))?;
-        let element = forms_export::template(payload)?;
-        let properties = child_properties(&element)?;
-        let template = Self {
-            header: Header::of_child(&element)?,
-            template_type: enum_prop(properties, "TemplateType", TEMPLATE_TYPES)?,
-        };
+        let profile = ProfileId::V8_3_27;
+        let object = brace_codec::decode_template_descriptor_row(row, profile)?;
         anyhow::ensure!(
-            template.to_owned_brace() == *row,
+            !object.is_adopted()
+                && brace_codec::encode_template_descriptor_row(&object, profile)? == *row,
             "owned Template descriptor has unrepresented stored fields"
         );
-        Ok(template)
-    }
-
-    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
-        let p = object.properties()?;
         Ok(Self {
-            header: Header::of(object)?,
-            template_type: enum_prop(p, "TemplateType", TEMPLATE_TYPES)?,
+            header: super::projection::header(&object),
+            template_type: super::projection::enum_code(
+                &object,
+                basic_template::F_TEMPLATE_TYPE,
+                basic_template::TEMPLATE_TYPE_VALUES,
+                "Template",
+                "TemplateType",
+            )?,
         })
     }
 
-    /// An object's template: `{1,{2,type,<header>},0}`.
-    pub fn to_owned_brace(&self) -> Brace {
-        brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(2),
-                Brace::num(self.template_type),
-                self.header.to_brace()
-            ],
-            Brace::num(0),
-        ]
+    pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
+        Ok(Self {
+            header: Header::of(object)?,
+            template_type: enum_prop(
+                object.properties()?,
+                "TemplateType",
+                basic_template::TEMPLATE_TYPE_VALUES,
+            )?,
+        })
     }
 }
 
@@ -505,106 +489,46 @@ pub const MAIN_SERVER_UNAVAILABLE_BEHAVIORS: &[(&str, i64)] =
 // Forms
 // ---------------------------------------------------------------------------
 
-/// The class of an `ApplicationUsePurpose` value.
-const USE_PURPOSE_CLASS: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
+pub use ibcmd_format_schema::metadata_kind::OwnerFormWrapper as FormWrapper;
 
-/// The record every form descriptor holds:
-/// `{13,<header>,help,type,{N,{"#",<class>,purpose}...}}`, and on 8.5
-/// `{14,...,compatibility mode}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FormRecord {
-    pub header: Header,
-    pub include_help_in_contents: bool,
-    pub form_type: i64,
-    pub use_purposes: Vec<i64>,
-    /// `UseInInterfaceCompatibilityMode`, written by 8.5 only.
-    pub interface_compatibility_mode: Option<i64>,
-}
-
-impl FormRecord {
-    fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        let use_purposes = p
-            .child("UsePurposes")
-            .into_iter()
-            .flat_map(|list| list.children_named("Value"))
-            .map(|value| code(&value.text, USE_PURPOSES, "UsePurposes"))
-            .collect::<Result<Vec<_>>>()?;
-        let mode = match p.child_text("UseInInterfaceCompatibilityMode") {
-            Some(value) => code(
-                value,
-                INTERFACE_COMPATIBILITY_MODES,
-                "UseInInterfaceCompatibilityMode",
-            )?,
-            None => 0,
-        };
-        let interface_compatibility_mode = if stores_layout_8_5_1(context) {
-            Some(mode)
-        } else if mode == 0 {
-            None
-        } else {
-            bail!(
-                "UseInInterfaceCompatibilityMode requires a revision 14 form record for code {mode}"
-            );
-        };
-        Ok(Self {
-            header: Header::of(object)?,
-            include_help_in_contents: flag(p, "IncludeHelpInContents")?,
-            form_type: enum_prop(p, "FormType", FORM_TYPES)?,
-            use_purposes,
-            interface_compatibility_mode,
-        })
-    }
-
-    fn to_brace(&self) -> Brace {
-        let mut purposes = vec![Brace::num(self.use_purposes.len() as i64)];
-        purposes.extend(self.use_purposes.iter().map(|purpose| {
-            brace_list![
-                Brace::str("#"),
-                Brace::atom(USE_PURPOSE_CLASS),
-                Brace::num(*purpose)
-            ]
-        }));
-        let version = if self.interface_compatibility_mode.is_some() {
-            14
-        } else {
-            13
-        };
-        let mut items = vec![
-            Brace::num(version),
-            self.header.to_brace(),
-            Brace::flag(self.include_help_in_contents),
-            Brace::num(self.form_type),
-            Brace::List(purposes),
-        ];
-        if let Some(mode) = self.interface_compatibility_mode {
-            items.push(Brace::num(mode));
-        }
-        Brace::List(items)
-    }
-}
-
-/// How an owner kind wraps its forms' record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FormWrapper {
-    /// `{1,<record>,0}`: business processes, tasks, charts of accounts and of
-    /// characteristic types, accounting registers.
-    Bare,
-    /// `{1,{0,<record>},0}`: catalogs, documents, registers, ...
-    Versioned,
-    /// `{1,{1,{0,<record>,<extended presentation>}},0}`: data processors and
-    /// reports.
-    WithPresentation,
-}
-
-fn form_wrapper(owner_folder: &str) -> Result<FormWrapper> {
-    use ibcmd_format_schema::metadata_kind::OwnerFormWrapper;
-    match ibcmd_format_schema::metadata_kind::form_wrapper_for_owner_folder(owner_folder) {
-        Some(OwnerFormWrapper::Bare) => Ok(FormWrapper::Bare),
-        Some(OwnerFormWrapper::Versioned) => Ok(FormWrapper::Versioned),
-        Some(OwnerFormWrapper::WithPresentation) => Ok(FormWrapper::WithPresentation),
-        None => bail!("no form wrapper for owner folder {owner_folder}"),
-    }
+fn form_record(
+    object: &ObjectXml<'_>,
+    context: &DescriptorContext,
+    kind: ObjectKind,
+    envelope_fields: &[&str],
+) -> Result<Brace> {
+    // CommonForm and the report/data processor wrappers carry properties
+    // outside BasicForm. Only those are consumed by the envelope.
+    let mut inner;
+    let element = if envelope_fields.is_empty() {
+        object.element
+    } else {
+        inner = object.element.clone();
+        let properties = inner
+            .child_mut("Properties")
+            .context("missing form Properties")?;
+        properties
+            .children
+            .retain(|p| !envelope_fields.contains(&p.name.as_str()));
+        &inner
+    };
+    let profile = super::profile_for_version(&context.version)?;
+    let form = super::decode_metadata_element_with_profile(
+        element,
+        kind,
+        profile.max(ProfileId::V8_5_1),
+        context,
+    )?;
+    anyhow::ensure!(
+        form.get(basic_form::F_FORM_TYPE).is_some(),
+        "missing FormType"
+    );
+    let storage = if stores_layout_8_5_1(context) {
+        profile
+    } else {
+        ProfileId::V8_3_27
+    };
+    ibcmd_ir::db_object_codec::encode_form_record(&form, storage)
 }
 
 /// The first folder of an object's path under the tree (`Catalogs`).
@@ -620,40 +544,49 @@ fn owner_folder(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<S
         .ok_or_else(|| anyhow!("{} {} has no owner folder", object.kind, object.name))
 }
 
-/// An object's form (`Catalogs/X/Forms/F.xml`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Form {
-    pub record: FormRecord,
-    pub wrapper: FormWrapper,
-    pub extended_presentation: Localized,
-}
+/// The layout is shared, but a known DB owner determines the concrete MdClass.
+fn owned_form(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
+    use ibcmd_format_schema::basic_db_object::DbCollectionKind;
+    use ibcmd_format_schema::metadata_kind::{
+        configuration_object_source_folder, form_wrapper_for_owner_folder,
+    };
 
-impl Form {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            record: FormRecord::from_xml(object, context)?,
-            wrapper: form_wrapper(&owner_folder(object, context)?)?,
-            extended_presentation: localized_of(p, "ExtendedPresentation"),
+    let folder = owner_folder(object, context)?;
+    let wrapper = form_wrapper_for_owner_folder(&folder)
+        .with_context(|| format!("no form wrapper for owner folder {folder}"))?;
+    let kind = ObjectKind::ALL
+        .iter()
+        .copied()
+        .find(|owner| configuration_object_source_folder(owner.xml_name()) == Some(folder.as_str()))
+        .and_then(ibcmd_ir::db_object_codec::db_wire_spec)
+        .and_then(|spec| {
+            spec.collections
+                .iter()
+                .find_map(|collection| match collection.kind {
+                    DbCollectionKind::Forms(kind) => Some(kind),
+                    _ => None,
+                })
         })
-    }
-
-    pub fn to_brace(&self) -> Brace {
-        let record = self.record.to_brace();
-        let body = match self.wrapper {
-            FormWrapper::Bare => record,
-            FormWrapper::Versioned => brace_list![Brace::num(0), record],
-            FormWrapper::WithPresentation => brace_list![
-                Brace::num(1),
-                brace_list![
-                    Brace::num(0),
-                    record,
-                    localized_brace(&self.extended_presentation)
-                ],
+        .unwrap_or(ObjectKind::FormDescriptor);
+    let extra: &[&str] = if wrapper == FormWrapper::WithPresentation {
+        &["ExtendedPresentation"]
+    } else {
+        &[]
+    };
+    let record = form_record(object, context, kind, extra)?;
+    let body = match wrapper {
+        FormWrapper::Bare => record,
+        FormWrapper::Versioned => brace_list![Brace::num(0), record],
+        FormWrapper::WithPresentation => brace_list![
+            Brace::num(1),
+            brace_list![
+                Brace::num(0),
+                record,
+                super::localized(object.properties()?.child("ExtendedPresentation"))
             ],
-        };
-        brace_list![Brace::num(1), body, Brace::num(0)]
-    }
+        ],
+    };
+    Ok(brace_list![Brace::num(1), body, Brace::num(0)])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -667,7 +600,7 @@ pub struct CommonFormServiceFacts {
     pub explanation: Localized,
 }
 pub fn form_type_code(properties: &Element) -> Result<i64> {
-    enum_prop(properties, "FormType", FORM_TYPES)
+    enum_prop(properties, "FormType", basic_form::FORM_TYPE_VALUES)
 }
 pub fn common_form_service_facts(
     uuid: &str,
@@ -679,45 +612,31 @@ pub fn common_form_service_facts(
         include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
         use_standard_commands: flag(properties, "UseStandardCommands")?,
         form_type,
-        is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
+        is_managed: Some(text(properties, "FormType").trim()) == basic_form::MANAGED_FORM.xml,
         extended_presentation: localized_of(properties, "ExtendedPresentation"),
         explanation: localized_of(properties, "Explanation"),
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommonForm {
-    pub record: FormRecord,
-    pub extended_presentation: Localized,
-    pub explanation: Localized,
-    pub use_standard_commands: bool,
-}
-
-impl CommonForm {
-    pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
-        let p = object.properties()?;
-        Ok(Self {
-            record: FormRecord::from_xml(object, context)?,
-            extended_presentation: localized_of(p, "ExtendedPresentation"),
-            explanation: localized_of(p, "Explanation"),
-            use_standard_commands: flag(p, "UseStandardCommands")?,
-        })
-    }
-
-    /// `{1,{4,<record>,<extended presentation>,<explanation>,standard commands},0}`
-    pub fn to_brace(&self) -> Brace {
+fn common_form(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
+    let properties = object.properties()?;
+    let record = form_record(
+        object,
+        context,
+        ObjectKind::FormDescriptor,
+        &["UseStandardCommands", "ExtendedPresentation", "Explanation"],
+    )?;
+    Ok(brace_list![
+        Brace::num(1),
         brace_list![
-            Brace::num(1),
-            brace_list![
-                Brace::num(4),
-                self.record.to_brace(),
-                localized_brace(&self.extended_presentation),
-                localized_brace(&self.explanation),
-                Brace::flag(self.use_standard_commands),
-            ],
-            Brace::num(0),
-        ]
-    }
+            Brace::num(4),
+            record,
+            super::localized(properties.child("ExtendedPresentation")),
+            super::localized(properties.child("Explanation")),
+            Brace::flag(flag(properties, "UseStandardCommands")?),
+        ],
+        Brace::num(0),
+    ])
 }
 
 #[cfg(test)]

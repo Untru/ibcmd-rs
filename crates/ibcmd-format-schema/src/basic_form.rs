@@ -44,7 +44,13 @@ pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM_CLASS: &str =
     "2367cec0-5648-49d7-95f0-76d387653517";
 
 /// Typed-value class UUID for `ApplicationUsePurpose` entries in `{N,{"#",<class>,<code>}...}`.
-pub const USE_PURPOSE_CLASS: &str = "36a8e346-9aaa-4af9-bdbd-83be3c177977";
+pub use crate::configuration_root::USE_PURPOSE_CLASS_ID as USE_PURPOSE_CLASS;
+
+pub const MANAGED_FORM: EnumEntry = EnumEntry {
+    brace: "1",
+    xml: Some("Managed"),
+    edt: Some("Managed"),
+};
 
 /// `FormType` (`Ordinary` 0, `Managed` 1).
 pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[
@@ -53,11 +59,7 @@ pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[
         xml: Some("Ordinary"),
         edt: Some("Ordinary"),
     },
-    EnumEntry {
-        brace: "1",
-        xml: Some("Managed"),
-        edt: Some("Managed"),
-    },
+    MANAGED_FORM,
 ]);
 
 pub(crate) const PLATFORM_APPLICATION: EnumEntry = EnumEntry {
@@ -310,6 +312,13 @@ pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
         arity: 6,
         slots: REV_14_SLOTS,
     },
+    // A stored rev-14 record without the trailing mode projects as Any
+    // (FormMetadataRecordLayout::interface_mode). Writers always emit it.
+    RevisionSpec {
+        revision_tag: "14",
+        arity: REV_13_SLOTS.len(),
+        slots: REV_13_SLOTS,
+    },
     RevisionSpec {
         revision_tag: "13",
         arity: 5,
@@ -362,6 +371,7 @@ const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
     }
 }
 
+pub const FORM_DESCRIPTOR_BASE: BaseObjectSchema = form_base(ObjectKind::FormDescriptor);
 pub const CATALOG_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::CatalogForm);
 pub const DOCUMENT_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DocumentForm);
 pub const EXCHANGE_PLAN_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::ExchangePlanForm);

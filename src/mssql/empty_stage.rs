@@ -186,7 +186,9 @@ impl EmptyStageContext {
         }
         if descriptors.index.compatibility_mode.is_none() {
             descriptors.index.compatibility_mode = Some(
-                crate::metadata_model::root::export::version_text(facts.compatibility),
+                ibcmd_metadata_model::metadata_model::root::export::version_text(
+                    facts.compatibility,
+                ),
             );
         }
         Ok(Self {

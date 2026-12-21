@@ -251,10 +251,8 @@ impl ModelPlan {
                 .is_some_and(|bytes| input.matches(&bytes))
         });
         let root = root_text_row(texts);
-        let compatibility_mode = root.and_then(|row| {
-            parse_configuration_properties_from_text(&row.text, &BTreeMap::new(), source_version)
-                .and_then(|properties| properties.compatibility_mode)
-        });
+        let compatibility_mode =
+            root.and_then(|row| configuration_modes(&row.text, source_version)?.own);
         // A row that names no compatibility runs in the platform's own: the
         // release the registry maps the XML format to.
         let compat = compatibility_mode
@@ -1899,9 +1897,14 @@ mod tests {
             ObjectKind::{AddressingAttribute, TabularSectionAttribute},
             ProfileId, basic_db_object, task,
         };
-        use ibcmd_ir::{db_object_codec::decode_attribute_item, ir::MapResolver, typed_value::OwnerContext};
+        use ibcmd_ir::{
+            db_object_codec::decode_attribute_item, ir::MapResolver, typed_value::OwnerContext,
+        };
 
-        let owner = OwnerContext { kind: "Task", full_name: "Task.Sample" };
+        let owner = OwnerContext {
+            kind: "Task",
+            full_name: "Task.Sample",
+        };
         let owner_id = "11111111-1111-4111-8111-111111111111";
         let id = "22222222-2222-4222-8222-222222222222";
         let nil = "00000000-0000-0000-0000-000000000000";
@@ -1915,8 +1918,18 @@ mod tests {
                 (TabularSectionAttribute, "6", "0,1", Some("Use")),
                 (TabularSectionAttribute, "7", "0,1,0", Some("DontUse")),
                 (TabularSectionAttribute, "7", "0,1", None),
-                (AddressingAttribute, "3", "0,00000000-0000-0000-0000-000000000000,1", Some("Use")),
-                (AddressingAttribute, "3", "0,00000000-0000-0000-0000-000000000000", None),
+                (
+                    AddressingAttribute,
+                    "3",
+                    "0,00000000-0000-0000-0000-000000000000,1",
+                    Some("Use"),
+                ),
+                (
+                    AddressingAttribute,
+                    "3",
+                    "0,00000000-0000-0000-0000-000000000000",
+                    None,
+                ),
             ] {
                 let class = if kind == AddressingAttribute {
                     task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS
@@ -1930,7 +1943,8 @@ mod tests {
                 let indexed = upgraded.as_deref().unwrap_or(collection.as_bytes());
                 assert_eq!(audited.text.as_bytes(), indexed);
                 assert!(audited.text.contains(&format!("{{{tag},{{27,")));
-                let decode = |row| decode_attribute_item(row, kind, ProfileId::V8_3_27, owner, &resolver);
+                let decode =
+                    |row| decode_attribute_item(row, kind, ProfileId::V8_3_27, owner, &resolver);
                 let stored = parse_row(item.as_bytes())?;
                 let Some(expected) = history else {
                     assert!(decode(&stored).is_err());
@@ -1941,17 +1955,27 @@ mod tests {
                 let indexed_item = adapted.at(&[2]).unwrap();
                 assert_eq!(raw, decode(indexed_item)?);
                 assert_eq!(
-                    raw.get(basic_db_object::F_DATA_HISTORY).and_then(|v| v.as_str()),
+                    raw.get(basic_db_object::F_DATA_HISTORY)
+                        .and_then(|v| v.as_str()),
                     Some(expected)
                 );
                 if kind == AddressingAttribute {
                     let child = parse_metadata_header_from_text(&audited.text, id).unwrap();
                     let offset = audited.text.find(&format!("{{1,0,{id}}}")).unwrap();
                     let name = standalone_child_reference(
-                        owner.kind, "Sample", owner_id, &audited.text, offset,
-                        &child, &BTreeMap::new(), &BTreeMap::new(),
+                        owner.kind,
+                        "Sample",
+                        owner_id,
+                        &audited.text,
+                        offset,
+                        &child,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
                     );
-                    assert_eq!(name.as_deref(), Some("Task.Sample.AddressingAttribute.Item"));
+                    assert_eq!(
+                        name.as_deref(),
+                        Some("Task.Sample.AddressingAttribute.Item")
+                    );
                 }
             }
         }

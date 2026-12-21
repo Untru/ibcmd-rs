@@ -38,53 +38,6 @@ pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerReco
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct AttributeWrapperUpgrade {
-    pub collection_id: &'static str,
-    pub source_revision: &'static str,
-    pub source_members: usize,
-    pub target_revision: &'static str,
-    pub appended_members: &'static str,
-}
-
-/// Wave-2 tabular-section/task attribute wrappers; `CatalogAttribute`
-/// and `DocumentAttribute` historical wrappers are decoded declaratively in `ibcmd-ir`.
-pub const ATTRIBUTE_WRAPPER_UPGRADES: &[AttributeWrapperUpgrade] = &[
-    AttributeWrapperUpgrade {
-        collection_id: "888744e1-b616-11d4-9436-004095e12fc7",
-        source_revision: "6",
-        source_members: 4,
-        target_revision: "8",
-        appended_members: ",1",
-    },
-    AttributeWrapperUpgrade {
-        collection_id: "888744e1-b616-11d4-9436-004095e12fc7",
-        source_revision: "7",
-        source_members: 5,
-        target_revision: "8",
-        appended_members: "",
-    },
-    // Task addressing attribute: revision 3 stores common record, indexing,
-    // addressing dimension and full-text search (5 members), lacking
-    // revision 4's trailing data-history slot (6 members), which defaults to
-    // `Use` (`1`).
-    AttributeWrapperUpgrade {
-        collection_id: "e97c0570-251c-4566-b0f1-10686820f143",
-        source_revision: "3",
-        source_members: 5,
-        target_revision: "4",
-        appended_members: ",1",
-    },
-];
-
-impl AttributeWrapperUpgrade {
-    pub fn accepts(&self, revision: &str, members: usize, common_record: &str) -> bool {
-        members == self.source_members
-            && revision == self.source_revision
-            && (common_record.starts_with("{27,") || common_record.starts_with("{25,"))
-    }
-}
-
 /// Structural revisions are tested separately from adapter-owned list traversal.
 pub struct LegacyMetadataRecordLayout;
 impl LegacyMetadataRecordLayout {
@@ -267,17 +220,10 @@ mod tests {
         assert!(history_owner_upgrade("55", 59).is_none());
         assert!(history_owner_upgrade("34", 46).is_none());
         assert!(history_owner_upgrade("38", 51).is_none());
-        assert!(!ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("6", 4, "{24,x}"));
-        assert!(ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("6", 4, "{27,x}"));
         assert!(!LegacyMetadataRecordLayout::common_command_envelope("2", 3));
     }
     #[test]
     fn older_wave2_owners_have_upgrades() {
-        let wrapper = |collection: &str, revision: &str, members: usize| {
-            ATTRIBUTE_WRAPPER_UPGRADES.iter().find(|upgrade| {
-                upgrade.collection_id == collection && upgrade.accepts(revision, members, "{27,x}")
-            })
-        };
         let cct = history_owner_upgrade("32", 56).unwrap();
         assert_eq!(
             (cct.target_revision, cct.appended_members),
@@ -292,17 +238,6 @@ mod tests {
         assert!(history_owner_upgrade("33", 58).is_none());
         assert!(history_owner_upgrade("32", 57).is_none());
         assert!(history_owner_upgrade("32", 55).is_none());
-        let addressing = "e97c0570-251c-4566-b0f1-10686820f143";
-        let addressing_upgrade = wrapper(addressing, "3", 5).unwrap();
-        assert_eq!(
-            (
-                addressing_upgrade.target_revision,
-                addressing_upgrade.appended_members
-            ),
-            ("4", ",1")
-        );
-        assert!(wrapper(addressing, "3", 6).is_none());
-        assert!(wrapper(addressing, "4", 6).is_none());
     }
 
     #[test]

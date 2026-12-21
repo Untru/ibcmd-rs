@@ -25,7 +25,7 @@ use ibcmd_format_schema::basic_feature::{
     F_FILL_VALUE, F_FORMAT, F_LINK_BY_TYPE, F_MARK_NEGATIVES, F_MASK, F_MAX_VALUE, F_MIN_VALUE,
     F_MULTI_LINE, F_PASSWORD_MODE, F_QUICK_CHOICE, F_TOOL_TIP, F_TYPE,
 };
-use ibcmd_format_schema::basic_form::{self, USE_PURPOSE_CLASS, USE_PURPOSE_VALUES};
+use ibcmd_format_schema::basic_form;
 use ibcmd_format_schema::basic_tabular_section::{
     self, F_LINE_NUMBER_LENGTH, F_STANDARD_ATTRIBUTES as F_TS_STANDARD_ATTRIBUTES,
     F_USE as F_TS_USE,
@@ -2122,18 +2122,23 @@ fn fill_adopted_owned_command_defaults(object: &mut IrObject) {
 // BasicForm Descriptor-Only Codec (`{1, {12|13|14|15, <header>, ...}, 0}`)
 // ---------------------------------------------------------------------------
 
+/// The record itself is also used inside the owner-specific form wrappers.
+fn descriptor_payload(row: &Brace) -> Result<&Brace> {
+    match as_list(row, "descriptor")? {
+        [tag, payload, zero] if tag.as_atom() == Some("1") && zero.as_atom() == Some("0") => {
+            Ok(payload)
+        }
+        [tag, ..] if tag.as_atom() == Some("1") => bail!("malformed descriptor wrapper"),
+        _ => Ok(row),
+    }
+}
+
 pub fn decode_form_descriptor_row(
     row: &Brace,
     kind: ObjectKind,
     profile: ProfileId,
 ) -> Result<IrObject> {
-    let root = as_list(row, "Form descriptor row")?;
-    let inner = if root.len() >= 2 && root[0].as_atom() == Some("1") && root[1].as_list().is_some()
-    {
-        &root[1]
-    } else {
-        row
-    };
+    let inner = descriptor_payload(row)?;
     let items = as_list(inner, "Form descriptor")?;
     let tag = as_atom(item(items, 0, "Form rev")?, "Form descriptor")?;
     let rev = basic_form::form_descriptor_revision(tag, items.len()).ok_or_else(|| {
@@ -2142,119 +2147,41 @@ pub fn decode_form_descriptor_row(
             items.len()
         )
     })?;
-    let schema = ResolvedSchema::resolve_cached(kind, profile);
-    let header = MdObjectHeader::decode(item(items, 1, "Form header")?)?;
-    let mut object = IrObject::new(kind, &header.uuid);
-    populate_header_fields(&mut object, &header, schema);
-
-    for (index, accounting) in rev.slots.iter().enumerate() {
-        let SlotAccounting::Field(field_id) = accounting else {
-            continue;
-        };
-        let Some(field_spec) = schema.field(*field_id) else {
-            continue;
-        };
-        match field_spec.value_kind {
-            ValueKind::Bool => {
-                object.set(*field_id, IrValue::Bool(decode_bool_wire(&items[index])?));
-            }
-            ValueKind::Enum(map) => {
-                object.set(
-                    *field_id,
-                    IrValue::Enum(decode_enum_wire(&items[index], map)?),
-                );
-            }
-            ValueKind::EnumList(map) => {
-                let list = as_list(&items[index], field_id.0)?;
-                let count = usize::try_from(as_i64(item(list, 0, field_id.0)?, field_id.0)?)
-                    .map_err(|_| anyhow!("negative UsePurposes count"))?;
-                if count != list.len() - 1 {
-                    bail!("UsePurposes count mismatch");
-                }
-                let mut out = Vec::with_capacity(count);
-                for entry in &list[1..] {
-                    let parts = as_list(entry, field_id.0)?;
-                    let code = item(parts, 2, field_id.0)?;
-                    if let Some(xml) = decode_enum_wire(code, map)? {
-                        out.push(xml);
-                    }
-                }
-                object.set(*field_id, IrValue::EnumList(out));
-            }
-            other => bail!("unsupported form descriptor field kind {other:?}"),
-        }
-    }
-    if profile >= ProfileId::V8_5_1
-        && object
-            .get(basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE)
-            .is_none()
-    {
-        object.set(
-            basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE,
-            IrValue::Enum(Some("Any".to_owned())),
-        );
+    // A newer stored descriptor can be exported to 2.20 only if its
+    // interface mode can be omitted without loss.
+    let schema = ResolvedSchema::resolve_cached(kind, profile.max(ProfileId::V8_5_1));
+    let mut object =
+        decode_tuple_with_revision(inner, schema, rev, &crate::ir::MapResolver::default())?;
+    if profile < ProfileId::V8_5_1 {
+        check_implicit_form_mode(&object)?;
+        object
+            .fields
+            .remove(&basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE);
     }
     Ok(object)
 }
 
-pub fn encode_form_descriptor_row(object: &IrObject, profile: ProfileId) -> Result<Brace> {
+fn check_implicit_form_mode(object: &IrObject) -> Result<()> {
+    if let Some(value) = object.get(basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE)
+        && value.as_str()
+            != Some(ibcmd_schema::external_named::FORM_INTERFACE_COMPATIBILITY_DEFAULT)
+    {
+        bail!("UseInInterfaceCompatibilityMode requires a revision 14 form record for {value:?}");
+    }
+    Ok(())
+}
+
+/// The inner BasicForm record. The owner supplies the outer envelope.
+pub fn encode_form_record(object: &IrObject, profile: ProfileId) -> Result<Brace> {
+    if profile < ProfileId::V8_5_1 {
+        check_implicit_form_mode(object)?;
+    }
     let schema = ResolvedSchema::resolve_cached(object.kind, profile);
-    let header = build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?;
-    let include_help = object
-        .get(basic_form::F_INCLUDE_HELP_IN_CONTENTS)
-        .and_then(IrValue::as_bool)
-        .unwrap_or(false);
-    let form_type = encode_enum_wire(
-        object
-            .get(basic_form::F_FORM_TYPE)
-            .and_then(IrValue::as_str)
-            .unwrap_or("Managed"),
-        &basic_form::FORM_TYPE_VALUES,
-        "FormType",
-    )?;
-    let use_purposes = match object.get(basic_form::F_USE_PURPOSES) {
-        Some(IrValue::EnumList(values)) => {
-            let mut items = Vec::with_capacity(1 + values.len());
-            items.push(Brace::num(values.len() as i64));
-            for v in values {
-                let code = encode_enum_wire(v, &USE_PURPOSE_VALUES, "UsePurposes")?;
-                items.push(brace_list![
-                    Brace::str("#"),
-                    Brace::uuid(USE_PURPOSE_CLASS),
-                    code,
-                ]);
-            }
-            Brace::List(items)
-        }
-        None => brace_list![Brace::num(0)],
-        other => bail!("UsePurposes: unexpected {other:?}"),
-    };
-    let inner = if profile >= ProfileId::V8_5_1 {
-        let iface = encode_enum_wire(
-            object
-                .get(basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE)
-                .and_then(IrValue::as_str)
-                .unwrap_or("Any"),
-            &basic_form::INTERFACE_COMPATIBILITY_MODE_VALUES,
-            "UseInInterfaceCompatibilityMode",
-        )?;
-        brace_list![
-            Brace::num(14),
-            header,
-            Brace::flag(include_help),
-            form_type,
-            use_purposes,
-            iface,
-        ]
-    } else {
-        brace_list![
-            Brace::num(13),
-            header,
-            Brace::flag(include_help),
-            form_type,
-            use_purposes,
-        ]
-    };
+    encode_tuple(object, schema, &crate::ir::MapResolver::default())
+}
+
+pub fn encode_form_descriptor_row(object: &IrObject, profile: ProfileId) -> Result<Brace> {
+    let inner = encode_form_record(object, profile)?;
     Ok(brace_list![Brace::num(1), inner, Brace::num(0)])
 }
 
@@ -2263,13 +2190,7 @@ pub fn encode_form_descriptor_row(object: &IrObject, profile: ProfileId) -> Resu
 // ---------------------------------------------------------------------------
 
 pub fn decode_template_descriptor_row(row: &Brace, profile: ProfileId) -> Result<IrObject> {
-    let root = as_list(row, "Template descriptor row")?;
-    let inner = if root.len() >= 2 && root[0].as_atom() == Some("1") && root[1].as_list().is_some()
-    {
-        &root[1]
-    } else {
-        row
-    };
+    let inner = descriptor_payload(row)?;
     let schema = ResolvedSchema::resolve_cached(ObjectKind::Template, profile);
     decode_tuple_with_revision(
         inner,

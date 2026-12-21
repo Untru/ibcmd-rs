@@ -545,7 +545,7 @@ fn references(
             .split_once(".StandardAttribute.")
             .is_some_and(|(owner, attribute)| {
                 target.objects.contains_key(owner)
-                    && crate::metadata_model::objects::standard_markers(head)
+                    && ibcmd_restructure::descriptor::standard_markers(head)
                         .is_some_and(|markers| markers.iter().any(|(field, _)| *field == attribute))
             });
         let known = target.objects.contains_key(name)

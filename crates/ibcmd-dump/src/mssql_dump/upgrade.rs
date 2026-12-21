@@ -18,9 +18,7 @@
 //! Other versions reach their schema readers as stored. Unknown layouts
 //! remain errors.
 
-use ibcmd_schema::metadata_record_upgrades::{
-    ATTRIBUTE_WRAPPER_UPGRADES, LegacyMetadataRecordLayout,
-};
+use ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout;
 use std::ops::Range;
 
 /// Every rule that reads a record by its shape alone (no kind needed), in the
@@ -28,94 +26,7 @@ use std::ops::Range;
 pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
     let upgraded = upgrade_root_section_identities(text, uuid);
     let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_old_attribute_wrappers(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
     upgrade_form_record(text_now).or(upgraded)
-}
-
-/// Attribute collections whose old wrapper is a current one without the
-/// trailing data-history slot: (collection, old tag, member count, new tag).
-///
-/// Evidence: one 8.3.27 corpus stores catalog attributes as `{3,<common>,
-/// <indexing>,<use>,<fts>}`, document attributes as `{3,<common>,<indexing>,
-/// <fts>}` and tabular-section attributes of both as `{6,<common>,<indexing>,
-/// <fts>}` next to current `{5,…,<history>}` and `{8,…,<history>}` ones;
-/// 8.3.27.2214 dumps the old ones with `<DataHistory>Use</DataHistory>` (`1`).
-fn upgrade_old_attribute_wrappers(text: &str) -> Option<String> {
-    let mut edits: Vec<(Range<usize>, &str)> = Vec::new();
-    for upgrade in ATTRIBUTE_WRAPPER_UPGRADES {
-        let collection = upgrade.collection_id;
-        let marker = format!("{{{collection},");
-        for open in unquoted_list_offsets(text, &marker) {
-            let Some((items, _)) = members(text, open) else {
-                continue;
-            };
-            for item in items.iter().skip(2) {
-                let Some((wrapper_item, _)) =
-                    list_open(text, item).and_then(|at| members(text, at))
-                else {
-                    continue;
-                };
-                let Some((wrapper, close)) = wrapper_item
-                    .first()
-                    .and_then(|first| list_open(text, first))
-                    .and_then(|at| members(text, at))
-                else {
-                    continue;
-                };
-                let common = wrapper
-                    .get(1)
-                    .map(|range| member(text, range))
-                    .unwrap_or("");
-                if wrapper.first().is_some_and(|field| {
-                    upgrade.accepts(member(text, field), wrapper.len(), common)
-                }) {
-                    edits.push((trimmed(text, &wrapper[0]), upgrade.target_revision));
-                    if !upgrade.appended_members.is_empty() {
-                        edits.push((close..close, upgrade.appended_members));
-                    }
-                }
-            }
-        }
-    }
-    if edits.is_empty() {
-        return None;
-    }
-    edits.sort_by_key(|(range, _)| range.start);
-    let mut out = String::with_capacity(text.len() + edits.len() * 2);
-    let mut copied = 0;
-    for (range, replacement) in edits {
-        out.push_str(&text[copied..range.start]);
-        out.push_str(replacement);
-        copied = range.end;
-    }
-    out.push_str(&text[copied..]);
-    Some(out)
-}
-
-/// Physical list starts only; record-shaped text in a quoted property is data.
-fn unquoted_list_offsets(text: &str, marker: &str) -> Vec<usize> {
-    // Only records containing this collection need the quote-aware scan.
-    if !text.contains(marker) {
-        return Vec::new();
-    }
-    let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let mut cursor = 0;
-    let mut in_string = false;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'"' {
-            if in_string && bytes.get(cursor + 1) == Some(&b'"') {
-                cursor += 2;
-                continue;
-            }
-            in_string = !in_string;
-        } else if !in_string && bytes[cursor..].starts_with(marker.as_bytes()) {
-            found.push(cursor);
-        }
-        cursor += 1;
-    }
-    found
 }
 
 /// A form's metadata record `{12,<header>,…}` (5 members; an owned form under
@@ -274,23 +185,9 @@ mod tests {
     fn legacy_attribute_wrappers_inside_comments_stay_unchanged() {
         let body = "{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}}";
         let comment = format!(r#"{{1,"prefix ""quoted"" {body}"}}"#);
-        assert!(upgrade_old_attribute_wrappers(&comment).is_none());
+        assert_eq!(upgrade_record_by_shape(&comment, U), None);
         let actual = format!("{{x,{comment},{body}}}");
-        let upgraded = upgrade_old_attribute_wrappers(&actual).unwrap();
-        assert!(upgraded.contains(&comment));
-        assert_eq!(upgraded.matches("{{8,{27,c},0,1,1},0}").count(), 1);
-    }
-
-    #[test]
-    fn skips_ir_register_catalog_and_document_wrappers() {
-        let old = "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}";
-        assert_eq!(
-            upgrade_old_attribute_wrappers(old).unwrap(),
-            "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{8,{27,c},0,1,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}"
-        );
-        // Catalog and Document attribute wrappers are decoded declaratively in `ibcmd-ir`.
-        let cat_doc = "{x,{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{3,{27,c},0,0,1},0}},{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{{3,{27,d},2,1},0}}}";
-        assert_eq!(upgrade_old_attribute_wrappers(cat_doc), None);
+        assert_eq!(upgrade_record_by_shape(&actual, U), None);
     }
 
     #[test]
@@ -375,25 +272,5 @@ mod tests {
             let row = plan(tag, size);
             assert_eq!(upgrade_record_by_shape(&row, U), None, "{kind} rev {tag}");
         }
-    }
-
-    #[test]
-    fn upgrades_legacy_task_addressing_attribute_3_5_wrapper() {
-        let old = format!(
-            "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{3,{{27,a}},0,{U},1}},0}}}}}}"
-        );
-        assert_eq!(
-            upgrade_old_attribute_wrappers(&old).unwrap(),
-            format!(
-                "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{4,{{27,a}},0,{U},1,1}},0}}}}}}"
-            )
-        );
-        let modern = format!(
-            "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{4,{{27,a}},0,{U},1,1}},0}}}}}}"
-        );
-        assert_eq!(upgrade_old_attribute_wrappers(&modern), None);
-        let bad_arity =
-            format!("{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{3,{{27,a}},0,{U}}},0}}}}}}");
-        assert_eq!(upgrade_old_attribute_wrappers(&bad_arity), None);
     }
 }
