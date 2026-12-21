@@ -65,6 +65,41 @@ fn form(field: &str, property: &str) -> String {
 }
 
 #[test]
+fn document_field_border_color_survives_alongside_back_color() {
+    let geometry = "<Width>42</Width><Height>8</Height>";
+    let back = "<BackColor>style:FieldBackColor</BackColor>";
+    let border = "<BorderColor>style:FormBackColor</BorderColor>";
+    let output = "<Output>Disable</Output>";
+    for field in ["FormattedDocumentField", "TextDocumentField"] {
+        let compile = |color: &str| {
+            let xml = form(field, &format!("{geometry}{back}{color}{output}")).replace(
+                "<Form ",
+                r#"<Form xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#,
+            );
+            compile_native_form_body_through(xml.as_bytes(), None, None, None).unwrap()
+        };
+        let body = compile(border);
+        let exported = export_form(&body);
+        for property in [
+            "<Width>42</Width>",
+            "<Height>8</Height>",
+            back,
+            output,
+            border,
+        ] {
+            assert_eq!(
+                exported.matches(property).count(),
+                1,
+                "{field} {property}: {exported}"
+            );
+        }
+        let control = compile("");
+        assert_ne!(body, control, "{field}");
+        assert!(!export_form(&control).contains("<BorderColor>"));
+    }
+}
+
+#[test]
 fn measured_ten_field_properties_round_trip_and_refuse_invalid_shapes() {
     for (field, key, value, emitted_on_export) in MEASURED_TEN {
         let control = form(field, "");

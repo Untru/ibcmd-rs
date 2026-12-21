@@ -4410,6 +4410,7 @@ pub struct NativeTextDocumentPayload<'a> {
     pub vertical_stretch: bool,
     pub output: Option<&'a str>,
     pub back_color: &'a str,
+    pub border_color: &'a str,
     pub font: &'a str,
     pub auto_max_width: bool,
     pub max_width: &'a str,
@@ -4425,13 +4426,14 @@ pub fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> 
         "0",
     )?;
     Some(format!(
-        "{{5,{width},{height},{horizontal},{vertical},{output},{{3,4,{{0}}}},{back_color},{{3,4,{{0}}}},{font},\
+        "{{5,{width},{height},{horizontal},{vertical},{output},{{3,4,{{0}}}},{back_color},{border_color},{font},\
          {auto_width},{max_width},0,{auto_height},{max_height},{events}}}",
         width = payload.width,
         height = payload.height,
         horizontal = u8::from(payload.horizontal_stretch),
         vertical = u8::from(payload.vertical_stretch),
         back_color = payload.back_color,
+        border_color = payload.border_color,
         font = payload.font,
         auto_width = u8::from(payload.auto_max_width),
         max_width = payload.max_width,

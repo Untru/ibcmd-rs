@@ -4660,6 +4660,11 @@ impl FormFieldSchema {
         // `FormattedDocumentField` items (7 written). In each case the unset
         // shape `{3,4,{0}}` coincides exactly with the items that carry no
         // element and no other shape ever coincides with an absence.
+        // Both 16-member document bags have Output, the three colour
+        // records and Font in the same positions. In the text-document
+        // layout BackColor is at 7 and Font at 9. Use the intervening
+        // colour, as on the formatted document.
+        const DOCUMENT_BORDER_COLOR: usize = 8;
         let (discriminator, options_len, options_kind, text, back, border) = match item_tag {
             "LabelField" => ("1", 20, "11", Some(8), Some(9), Some(13)),
             "InputField" => ("2", 66, "36", Some(37), Some(38), Some(39)),
@@ -4685,7 +4690,7 @@ impl FormFieldSchema {
             // items.
             "RadioButtonField" => ("5", 12, "8", Some(3), None, None),
             "SpreadSheetDocumentField" => ("6", 32, "13", None, None, Some(15)),
-            "TextDocumentField" => ("7", 16, "5", None, None, None),
+            "TextDocumentField" => ("7", 16, "5", None, None, Some(DOCUMENT_BORDER_COLOR)),
             "CalendarField" => ("8", 24, "6", None, None, None),
             "GraphicalSchemaField" => ("14", 14, "3", None, None, None),
             "HTMLDocumentField" => ("15", 13, "3", None, None, Some(3)),
@@ -4700,7 +4705,9 @@ impl FormFieldSchema {
             // `<BackColor>`.  БСП base, БСП demo and УТ 11.5.27.75 write
             // neither element on any of their 89 items and read the unset shape
             // in both slots throughout.
-            "FormattedDocumentField" => ("17", 16, "1", Some(6), Some(7), Some(8)),
+            "FormattedDocumentField" => {
+                ("17", 16, "1", Some(6), Some(7), Some(DOCUMENT_BORDER_COLOR))
+            }
             // The public native managed-form corpus in both saved editions
             // uses this unchanged fourteen-member period-field bag.
             "PeriodField" => (
