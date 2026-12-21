@@ -1894,6 +1894,46 @@ mod tests {
     }
 
     #[test]
+    fn eds_audit_shares_the_stored_tree_and_preserves_family_rejections() {
+        use ibcmd_schema::external_data_source_children as eds;
+
+        let id = "11111111-1111-4111-8111-111111111111";
+        let mut service = owner_fields(id, "0", 5, 1);
+        service[2] = "22222222-2222-4222-8222-222222222222".into();
+        service[3] = "33333333-3333-4333-8333-333333333333".into();
+        service[4] = r#""""#.into();
+        // A cube-shaped row without the header wrapper must not fall through
+        // to IntegrationService, which shares the code and header position.
+        let malformed = owner_fields(id, "0", eds::CUBE_BODY_ARITY, 1);
+        let mut cube = malformed.clone();
+        cube[1] = format!("{{0,{}}}", cube[1]);
+        let mut table = owner_fields(id, "11", eds::TABLE_BODY_ARITY, 1);
+        table[1] = format!("{{0,{}}}", table[1]);
+
+        for (fields, expected) in [
+            (service, Some("IntegrationService")),
+            (cube, Some(eds::CUBE_KIND)),
+            (table, Some(eds::TABLE_KIND)),
+            (malformed, None),
+        ] {
+            let text = format!("{{1,{{{}}},0}}", fields.join(","));
+            let tree = parse_row(text.as_bytes()).unwrap();
+            let rows = [descriptor_row(id.to_owned(), &tree)];
+            let (audit, inputs) = audit_for_model(&rows, true);
+            assert_eq!(audit.rows[0].kind.as_deref(), expected);
+            if expected.is_none() {
+                assert_eq!(audit.misses[id], MetadataExtractionMissReason::Family);
+            }
+            let input = &inputs[id];
+            let Some(Ok(audited)) = input.tree.get() else {
+                panic!("EDS classification discarded the stored tree for {expected:?}");
+            };
+            let indexed = model_tree(Some(input), input.raw.as_bytes(), false).unwrap();
+            assert!(std::sync::Arc::ptr_eq(audited, &indexed));
+        }
+    }
+
+    #[test]
     fn historical_owner_references_reach_the_dcs_index() {
         let id = "11111111-1111-4111-8111-111111111111";
         for (tag, arity, header, kind) in [
