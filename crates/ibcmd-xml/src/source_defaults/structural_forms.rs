@@ -65,8 +65,15 @@ fn project_path(
                 return None;
             }
             let same_identity = |other: &XmlElement| {
-                attr(other, "id") == attr(element, "id")
-                    && attr(other, "name") == attr(element, "name")
+                if *part == "AdditionalColumns" {
+                    // A column name/id can recur on different tabular sections.
+                    attr(element, "table").is_some_and(|table| {
+                        !table.trim().is_empty() && attr(other, "table") == Some(table)
+                    })
+                } else {
+                    attr(other, "id") == attr(element, "id")
+                        && attr(other, "name") == attr(element, "name")
+                }
             };
             unique_element(expected, part, same_identity)?;
             let other = unique_element(actual, part, same_identity)?;
@@ -460,10 +467,25 @@ pub fn project_form_structural_readback(expected: &[u8], actual: &[u8]) -> Optio
         && declares(source, "dcsset", SETTINGS_NS)
         && let Ok(filter) = ibcmd_schema::bundled_dcs_filter_policy()
     {
-        let column = ["Attributes", "Attribute", "Columns", "Column", "Type"];
-        projected = project_path(source, native, &column, &|left, right| {
-            project_filter_type(left, right, filter.comparison_storage_record_type_uuid())
-        });
+        projected = project_path(
+            source,
+            native,
+            &["Attributes", "Attribute", "Columns"],
+            &|left, right| {
+                // Both layouts store the same typed column record.
+                let project = |a: &XmlElement, b: &XmlElement| {
+                    project_filter_type(a, b, filter.comparison_storage_record_type_uuid())
+                };
+                let direct = project_path(left, right, &["Column", "Type"], &project);
+                project_path(
+                    direct.as_ref().unwrap_or(left),
+                    right,
+                    &["AdditionalColumns", "Column", "Type"],
+                    &project,
+                )
+                .or(direct)
+            },
+        );
     }
     project_root_events(
         source,
@@ -691,6 +713,41 @@ mod tests {
         assert!(project(&source, &folders).is_none());
         assert!(project(&folders, &actual).is_none());
         assert!(project(&source.replace("CatalogObject", "DocumentObject"), &actual).is_none());
+    }
+
+    #[test]
+    fn additional_filter_columns_use_their_own_table_identity() {
+        let columns = |leaf: &str| {
+            let group = |table: &str| {
+                format!(
+                    "<AdditionalColumns table='{table}'><Column name='Filter' id='2'><Type>{leaf}</Type></Column></AdditionalColumns>"
+                )
+            };
+            form(&format!(
+                "<Attributes><Attribute name='Object' id='1'><Columns><Column name='Direct' id='3'><Type>{leaf}</Type></Column>{}{}</Columns></Attribute></Attributes>",
+                group("Object.Items"),
+                group("Object.Services")
+            ))
+        };
+        let known = columns("<v8:Type>dcsset:Filter</v8:Type>");
+        let identified = columns("<v8:TypeId>f6841c6b-6c71-4c82-ae9e-d08b49db326c</v8:TypeId>");
+        let projected = project(&known, &identified).expect("both table columns");
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            identified.as_bytes()
+        ));
+        for mismatch in [
+            identified.replace("Object.Services", "Object.Items"),
+            identified.replace("Object.Items", "Object.Unknown"),
+            identified.replace("table=", "xmlns:v8='urn:other' table="),
+            identified.replacen("f6841c6b", "abcabcab", 2),
+        ] {
+            assert!(
+                project(&known, &mismatch)
+                    .is_none_or(|xml| !equal_ignoring_source_formatting(&xml, mismatch.as_bytes()))
+            );
+        }
+        assert!(project(&known.replace(SETTINGS_NS, "urn:other"), &identified).is_none());
     }
 
     #[test]
