@@ -187,14 +187,7 @@ pub fn root_class_kinds() -> &'static [(&'static str, &'static str)] {
     ROOT_CLASSES
 }
 
-/// Looks up the metadata kind for a Configuration section class UUID
-/// (ASCII case-insensitive).
-pub fn root_class_kind(class_id: &str) -> Option<&'static str> {
-    ROOT_CLASSES
-        .iter()
-        .find(|(class, _)| class.eq_ignore_ascii_case(class_id))
-        .map(|(_, kind)| *kind)
-}
+pub use ibcmd_format_schema::configuration_root::root_class_kind;
 
 /// The root row (the configuration's own row) -> the kind of every
 /// top-level object it lists, by uuid.

@@ -4503,11 +4503,9 @@ impl FormPeriodFieldSchema {
 }
 
 impl FormFieldSchema {
-    /// Known XML declarations without a measured storage mapping for this
-    /// field kind. All ten properties tracked in #1078 are now measured on
-    /// native 8.3.27.2214 and 8.5.1.1150 and mapped directly by the writer.
-    pub fn has_unmapped_xml_property(_field: &str, _property: &str) -> bool {
-        false
+    /// Known XML declarations without a measured storage mapping for this field kind.
+    pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
+        matches!((field, property), ("TextDocumentField", "BorderColor"))
     }
 
     /// Validates a scalar property value for the ten measured field properties

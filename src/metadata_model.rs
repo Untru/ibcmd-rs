@@ -1,170 +1,89 @@
-//! Base-free metadata descriptor compiler: a metadata object's XML becomes the
-//! complete native text of its Config row without reading the target
-//! database, so a configuration can be loaded into an empty infobase.
+//! Public compatibility paths for the descriptor compiler.
 //!
-//! The model is the `ibcmd-metadata-model` crate's `metadata_model` module,
-//! and this module keeps its paths. The crate made a few of its crate-visible
-//! items `#[doc(hidden)] pub` for the root's export and apply adapters; the
-//! modules below name each of them crate-visibly, which shadows the glob, so
-//! none of them joins the root's public API.
+//! Export the established API explicitly. The model crate also exposes internal
+//! helpers to its sibling crates. They are not part of the root's API.
 
-#![allow(
-    hidden_glob_reexports,
-    reason = "each crate-visible re-export hides a widened item from the public glob on purpose"
-)]
+pub use ibcmd_metadata_model::metadata_model::{
+    ContextResolver, DescriptorContext, ObjectXml, attribute, audit, bodies_aggregates,
+    bodies_flowchart, bodies_predefined, bodies_rows, bodies_value_table, brace,
+    compile_descriptor, compile_initial_external_source, compile_object, compile_patch_descriptor,
+    decode_metadata_element, descriptor_for_dialect, descriptor_patch, index, localized,
+    matches_report_writer_layout, md_base, native_text, not_yet, parse_bool, projection, types,
+    validate_orphan_characteristics_source, xml, xml_names,
+};
 
-pub use ibcmd_metadata_model::metadata_model::*;
-
-// Read only by the exporter, which names the crate; it still hides the item from the glob.
-#[expect(
-    unused_imports,
-    reason = "the re-export hides a widened item from the public glob"
-)]
-pub(crate) use ibcmd_metadata_model::metadata_model::{external_data_source_children, interface};
-
-pub(crate) mod external_data_source;
-
-/// The platform's standard pictures, the `ibcmd-1c-vocab` crate's table,
-/// under the path the crate's readers and writers name them by.
-pub mod standard_pictures {
-    #[expect(
-        unused_imports,
-        reason = "the root keeps the path; its one reader, the exporter, names the crate"
-    )]
-    pub(crate) use ibcmd_metadata_model::metadata_model::standard_pictures::{
-        standard_picture_name, standard_picture_uuid,
-    };
-}
-
-/// Reference objects: `ibcmd-metadata-model`'s `metadata_model::objects`.
 pub mod objects {
-    pub use ibcmd_metadata_model::metadata_model::objects::*;
-
-    // Read only by the own apply (`ibcmd-config-apply`); it still hides the item from the glob.
-    #[expect(
-        unused_imports,
-        reason = "the re-export hides a widened item from the public glob"
-    )]
-    pub(crate) use ibcmd_metadata_model::metadata_model::objects::owned_body_classes;
-    pub(crate) use ibcmd_restructure::descriptor::{layout, standard_markers};
-
-    /// The parts every reference object composes.
-    pub(crate) mod parts {
-        #[expect(
-            unused_imports,
-            reason = "the root keeps the path; its one reader, the exporter, names the crate"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
-        #[cfg(test)]
-        #[expect(
-            unused_imports,
-            reason = "the root keeps the path; its one reader, the exporter, names the crate"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::objects::parts::compatibility;
-        pub(crate) use ibcmd_restructure::descriptor::Slot;
-    }
-}
-
-/// Registers, journals, sequences and numerators:
-/// `ibcmd-metadata-model`'s `metadata_model::registers`.
-pub mod registers {
-    pub use ibcmd_metadata_model::metadata_model::registers::*;
-
-    /// The parts the register families compose.
-    pub mod parts {
-        pub use ibcmd_metadata_model::metadata_model::registers::parts::*;
-
-        // Read by a root test only; outside tests it still keeps the
-        // widened table out of the glob above.
-        #[cfg_attr(not(test), allow(unused_imports))]
-        pub(crate) use ibcmd_metadata_model::metadata_model::registers::parts::STANDARD_PICTURE_CODES;
-    }
-}
-
-/// The simple kinds: `ibcmd-metadata-model`'s `metadata_model::simple`.
-pub mod simple {
-    pub use ibcmd_metadata_model::metadata_model::simple::*;
-
-    /// Their export direction.
-    pub(crate) mod export {
-        #[expect(
-            unused_imports,
-            reason = "the root keeps the path; its one reader, the exporter, names the crate"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::simple::export::use_standard_commands;
-    }
-}
-
-/// The common kinds: `ibcmd-metadata-model`'s `metadata_model::common`.
-pub mod common {
-    pub use ibcmd_metadata_model::metadata_model::common::*;
-
-    // Read only by the exporter, which names the crate; it still hides the item from the glob.
-    #[expect(
-        unused_imports,
-        reason = "the re-export hides a widened item from the public glob"
-    )]
-    pub(crate) use ibcmd_metadata_model::metadata_model::common::{
-        MAIN_SERVER_UNAVAILABLE_BEHAVIORS, PARAMETER_USE_MODES,
+    pub use ibcmd_metadata_model::metadata_model::objects::{
+        compile, matches_native_task_projection, owned_command_id, task_reserved_uuids,
     };
 }
 
-/// The Configuration root: `ibcmd-metadata-model`'s `metadata_model::root`.
-pub mod root {
-    pub use ibcmd_metadata_model::metadata_model::root::*;
-
-    /// Its export direction.
-    pub mod export {
-        pub use ibcmd_metadata_model::metadata_model::root::export::*;
-
-        // Hides the widened items from the public glob of this module.
-        #[allow(
-            unused_imports,
-            reason = "the re-export hides a widened item from the public glob"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::root::export::{
-            root_configuration_uuid, stored_shape,
-        };
-
-        // Read by no root code since `apply_check` moved to its crate; the
-        // re-export still keeps the widened items out of the glob above.
-        #[allow(
-            unused_imports,
-            reason = "hides the widened items from the public glob of this module"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::root::export::{
-            fold_split_compatibility, version_text,
+pub mod registers {
+    pub use ibcmd_metadata_model::metadata_model::registers::{
+        INFORMATION_REGISTER_GENERATED_TYPES, compile, journal_initial_forms,
+        matches_native_information_register_projection,
+    };
+    pub mod parts {
+        pub use ibcmd_metadata_model::metadata_model::registers::parts::{
+            Generation, StandardAttribute, StandardAttributes, code, collection, command,
+            full_name, generated, item, md_ref, md_ref_list, owned_uuids, reference, shortcut,
         };
     }
 }
 
-/// Stored rows back to XML: `ibcmd-metadata-model`'s `metadata_model::export`.
-pub mod export {
-    pub use ibcmd_metadata_model::metadata_model::export::*;
+pub mod simple {
+    pub use ibcmd_metadata_model::metadata_model::simple::{
+        compile, data_history, data_lock_control_mode, generated_ids, indexing,
+    };
+}
 
-    /// Owned names and the root's class kinds.
-    pub mod names {
-        pub use ibcmd_metadata_model::metadata_model::export::names::*;
+pub mod common {
+    pub use ibcmd_metadata_model::metadata_model::common::{
+        CommonFormServiceFacts, FormWrapper, Header, Localized, Template,
+        common_form_service_facts, compile, crlf_strings, design_time_reference, form_type_code,
+        localized_brace, stores_layout_8_5_1, style_item_uses_modern_palette,
+        tree_stores_layout_8_5_1, up_convert_primitives_8_5_1, validate_registry_identity,
+        validate_registry_synonyms,
+    };
+}
 
-        // Read only by the own apply (`ibcmd-config-apply`); it still hides the item from the glob.
-        #[expect(
-            unused_imports,
-            reason = "the re-export hides a widened item from the public glob"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::export::names::{
-            root_class_kind, root_class_kinds,
+pub mod root {
+    pub use ibcmd_metadata_model::metadata_model::root::{
+        ConfigurationFacts, ConfigurationShape, MODULE_GROUP_CLASS_ID, VERSION_8_1_PACKED, compile,
+        configuration_facts, root_row, section_class_ids, validate_service_version_plain,
+        version_row, version_storage_format, versions_row,
+    };
+    pub mod export {
+        pub use ibcmd_metadata_model::metadata_model::root::export::{
+            ConfigurationServiceFacts, PreparedConfiguration, configuration_module_group,
+            configuration_section_ids, configuration_service_facts,
+            configuration_version_and_comment, patch_root_collections,
+            remove_root_collection_members, replace_child_roster, root_collection_groups,
+            top_level_objects,
         };
     }
+}
 
-    /// The value writers the families share.
-    pub mod values {
-        #[expect(
-            unused_imports,
-            reason = "the root keeps the path; its one reader, the exporter, names the crate"
-        )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
+pub mod export {
+    pub use ibcmd_metadata_model::metadata_model::export::{
+        DeferredDescriptor, ExportContext, GeneratedTypeName, IndexedDescriptor, ModelNames,
+        NameIndex, ObjectNames, PreparedConfiguration, audit, configuration_objects, decode_object,
+        defined_type_pattern_has_string, export_descriptor, export_parsed_descriptor,
+        export_standalone_form_descriptor, has_ir_codec, is_independent_leaf, object_names,
+        owned_object_names, prepare_independent_xml, qualify_prepared_names, rewrite_file,
+        tree_version, try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
+    };
+    pub mod names {
+        pub use ibcmd_metadata_model::metadata_model::export::names::{
+            CategoryComparison, IndexComparison, KindDifferences, OwnedGroup, compare, has_decoder,
+            has_names, has_owned_names, may_own_objects, own_header, owned_groups, owned_objects,
+            owned_objects_strict, owned_objects_with_classes_strict, predefined_items,
+            predefined_suffix, remove_owned, root_kinds, root_members,
+        };
     }
 }
 
 #[cfg(test)]
 mod collection_tests;
+#[cfg(test)]
+pub(crate) mod external_data_source;

@@ -21,6 +21,7 @@ mod borrowed_predefined;
 mod borrowed_templates;
 mod borrowed_type;
 mod bounded;
+mod child_folders;
 mod codec;
 mod dcs_defaults;
 mod directory;

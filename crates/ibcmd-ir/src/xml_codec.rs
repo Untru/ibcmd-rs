@@ -315,21 +315,44 @@ fn root_prefix(uri: &str) -> Option<&'static str> {
         .find_map(|(p, u)| (*u == uri).then_some(*p))
 }
 
+/// Returns the owner of a top-level localized property whose codec expands
+/// logical LF on write. Both XML readers must normalize the physical text
+/// while references such as &#xD; are still separate events.
+pub fn localized_text_owner<'a, T>(
+    parents: &'a [T],
+    field: &str,
+    local: impl Fn(&'a T) -> &'a str,
+) -> Option<&'a str> {
+    let [root, owner, props, _, item] = parents else {
+        return None;
+    };
+    let owner = local(owner);
+    (field == "content"
+        && local(root) == "MetaDataObject"
+        && local(props) == "Properties"
+        && local(item) == "item"
+        && ObjectKind::ALL.iter().any(|kind| {
+            kind.xml_name() == owner && crate::db_object_codec::db_wire_spec(*kind).is_none()
+        }))
+    .then_some(owner)
+}
+
 // Common metadata expands logical LF on write. Normalize physical line
 // endings before appending character references: &#xD; is data. DB objects
 // and nested typed values retain their literal CRLF.
 fn push_xml_text(stack: &mut [XmlNode], text: &str) {
     if let Some((node, parents)) = stack.split_last_mut() {
+        // Normalize physical line endings while a character reference is
+        // still a distinct event. A later pass cannot distinguish &#xD; + LF.
         if text.contains('\r')
-            && node.local == "content"
-            && let [root, owner, props, _, item] = parents
-            && root.local == "MetaDataObject"
-            && props.local == "Properties"
-            && item.local == "item"
-            && ObjectKind::ALL.iter().any(|kind| {
-                kind.xml_name() == owner.local
-                    && crate::db_object_codec::db_wire_spec(*kind).is_none()
-            })
+            && let [_, owner, _] = parents
+            && ibcmd_schema::metadata_kind::is_descriptor_comment(&owner.local, &node.local)
+        {
+            node.text.push_str(&to_lf(text));
+            return;
+        }
+        if text.contains('\r')
+            && localized_text_owner(parents, &node.local, |parent| &parent.local).is_some()
         {
             node.text.push_str(&to_lf(text));
         } else {
@@ -1139,7 +1162,9 @@ fn decode_xml_field(
                 let entry = map
                     .from_xml(Some(trimmed))
                     .or_else(|| map.from_edt(Some(trimmed)))
-                    .ok_or_else(|| anyhow!("unsupported enum list value `{trimmed}`"))?;
+                    .ok_or_else(|| {
+                        anyhow!("{owner_kind:?}.{}: unsupported enum list value", node.local)
+                    })?;
                 if let Some(xml) = entry.xml {
                     values.push(xml.to_owned());
                 }
@@ -1170,11 +1195,17 @@ fn decode_xml_field(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
         ValueKind::Str | ValueKind::WrappedStr { .. } => {
-            Ok(IrValue::Str(if owner_kind == ObjectKind::Interface {
-                node.text.clone()
-            } else {
-                to_lf(&node.text)
-            }))
+            let parsed_comment = ibcmd_schema::metadata_kind::is_descriptor_comment(
+                owner_kind.xml_name(),
+                &node.local,
+            );
+            Ok(IrValue::Str(
+                if owner_kind == ObjectKind::Interface || parsed_comment {
+                    node.text.clone()
+                } else {
+                    to_lf(&node.text)
+                },
+            ))
         }
         other => IrValue::parse_text(other, Some(&node.text))
             .map_err(|error| anyhow!("{owner_kind:?}.{}: {error:#}", node.local)),

@@ -576,7 +576,6 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
             name: "Stock".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("AccumulationRegister".to_string()),
         folder: Some("AccumulationRegisters"),
@@ -678,7 +677,6 @@ fn owner_bound_source_assets_share_canonical_indexed_and_dynamic_routes() {
                 name: name.to_owned(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some(family.to_owned()),
             folder: Some(match role {
@@ -1240,7 +1238,6 @@ fn root_metadata_inventory_reports_typed_extraction_miss_and_strict_gate() {
             name: "Products".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Catalog".to_string()),
         folder: Some("Catalogs"),
@@ -1518,7 +1515,6 @@ fn scoped_inventory_ignores_broad_dependency_rows() {
             name: name.to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Catalog".to_string()),
         folder: Some("Catalogs"),
@@ -3641,6 +3637,94 @@ fn extracts_owned_form_refs_from_counted_uuid_blocks() {
     assert!(refs.contains("46f7d6c4-a3ac-430c-b540-373bf2239a50"));
     assert!(refs.contains("60566ede-81fd-4469-b81e-4cc957b4540d"));
     assert!(refs.contains("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"));
+}
+
+#[test]
+fn form_routing_reads_stored_revision_12_in_each_owner_wrapper() {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+
+    let id = "10000000-0000-4000-8000-000000000641";
+    let parent = "10000000-0000-4000-8000-000000000642";
+    let forms = owner_metadata_collection_for_test("d5b0e5ed-256d-401c-9c36-f630cafd8a62", &[id]);
+    let processor = format!(r#"{{1,{{17,{{1,{{1,0,{parent}}},"Work",{{0}},"",0,0}}}},1,{forms}}}"#);
+    let header = format!(r#"{{1,{{0,0,{id}}},"Edit",{{0}},"",0,0}}"#);
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},2}}}}"##);
+    let record = format!("{{12,{header},0,1,{purposes}}}");
+    for body in [
+        format!("{{0,{record}}}"),
+        format!("{{1,{{0,{record},{{0}}}}}}"),
+        format!("{{1,{{0,{record}}},{{0}}}}"),
+        format!("{{4,{record},{{0}},{{0}},1}}"),
+    ] {
+        let text = format!("{{1,{body},0}}");
+        let row = metadata_text_row_from_text(id, text.clone()).unwrap();
+        assert_eq!(row.text, text);
+        assert!(is_form_metadata_text(&row.text, id));
+        assert_eq!(
+            parse_declared_form_type(&row.text, id),
+            Some(DeclaredFormType::Managed)
+        );
+        let mut rows = vec![row];
+        let directory = if body.starts_with("{4,") {
+            assert_eq!(rows[0].kind.as_deref(), Some("CommonForm"));
+            "CommonForms/Edit"
+        } else {
+            rows.push(metadata_text_row_from_text(parent, processor.clone()).unwrap());
+            "DataProcessors/Work/Forms/Edit"
+        };
+        let refs = build_complete_form_source_reference_index(&rows);
+        assert_eq!(
+            refs[id].relative_path,
+            Path::new(directory).with_extension("xml")
+        );
+        let stream = format!("{id}.0");
+        let files = BTreeSet::from([stream.as_str()]);
+        let assets = form_body_asset_paths(&refs, &files, &declared_form_types(&rows));
+        assert_eq!(
+            assets[&stream].primary_path,
+            Path::new(directory).join("Ext/Form.xml")
+        );
+    }
+}
+
+#[test]
+fn form_routing_distinguishes_direct_records_from_other_kinds() {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+
+    let id = "10000000-0000-4000-8000-000000000643";
+    let header = format!(r#"{{1,{{1,0,{id}}},"Edit",{{0}},"",0,0}}"#);
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},1}}}}"##);
+    let form = |rev, tail: &str| format!("{{1,{{{rev},{header},0,0,{purposes}{tail}}},0}}");
+    for (rev, tail) in [(12, ""), (14, ",1"), (15, ",2,1")] {
+        let text = form(rev, tail);
+        assert!(is_direct_code14_form_metadata_text(&text, id));
+        assert_eq!(
+            declared_form_type_for_dependency_scan(&text, id).unwrap(),
+            Some(DeclaredFormType::Ordinary)
+        );
+    }
+    let short = format!("{{1,{{0,{{14,{header},0,1,{{0}}}}}},0}}");
+    assert!(is_form_metadata_text(&short, id));
+    assert_eq!(
+        parse_declared_form_type(&short, id),
+        Some(DeclaredFormType::Managed)
+    );
+    for invalid in [
+        form(14, ""),
+        form(14, ",3"),
+        form(15, ",0,0"),
+        form(12, "").replace(USE_PURPOSE_CLASS, id),
+        form(12, "").replace(&purposes, "{1}"),
+        form(12, "").replace(&purposes, &purposes.replace(",1}", ",3}")),
+        format!("{{1,{{12,{header},0,1,0,0,0,0,0,0}},0}}"),
+        format!("{{1,{{7,{{12,{header},0,1,{purposes}}}}},0}}"),
+    ] {
+        assert!(
+            !is_direct_code14_form_metadata_text(&invalid, id),
+            "{invalid}"
+        );
+        assert!(!is_form_metadata_text(&invalid, id), "{invalid}");
+    }
 }
 
 #[test]
@@ -8333,7 +8417,7 @@ fn writes_template_metadata_xml_to_owner_or_common_template_layout() {
     );
     let owned_template_metadata = deflate_for_test(
             format!(
-                "{{1,\r\n{{2,0,\r\n{{3,\r\n{{1,0,{owned_template_uuid}}},\"Print\",{{1,\"en\",\"Print\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n,0}}\r\n}}"
+                "{{1,\r\n{{2,0,\r\n{{3,\r\n{{1,0,{owned_template_uuid}}},\"Print\",{{1,\"en\",\"Print\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n}},0}}"
             )
             .as_bytes(),
         );
@@ -8555,9 +8639,6 @@ fn writes_graphical_scheme_template_body_to_ext_template_xml() {
         catalog_metadata_text_for_test("57", catalog_uuid, "Products", &[], &[template_uuid])
             .as_bytes(),
     );
-    // The `template_type_code` slot (the "5" below) is deliberately a value
-    // `template_type_from_code` does not map (`refs.rs`'s only mapped codes
-    // are 0/1/3/4/6/7/9): this test is about body-content sniffing picking
     // The brace-tuple body is written as `GraphicalSchema`, which is the
     // type the stored code states outright.
     let template_metadata = deflate_for_test(
@@ -8691,7 +8772,6 @@ fn builds_data_processor_object_generated_type_index() {
             name: "Loader".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("DataProcessor".to_string()),
         folder: Some("DataProcessors"),
@@ -8859,7 +8939,7 @@ fn detects_graphical_schema_template_body() {
 /// shape defaulting to `TextDocument` because none of `infer_template_type_
 /// from_body`'s three XML markers matched non-XML content. This is the
 /// positive-marker regression test for that default: a body with no
-/// `template_type_code` hint and no XML markers, but that does structurally
+/// `TemplateType` hint and no XML markers, but that does structurally
 /// match the flowchart grammar (declared item count implies the record's
 /// own length), must be recognized as `GraphicalSchema`, not fall through
 /// to `TextDocument`.
@@ -16582,7 +16662,6 @@ fn role_rights_blob_resolves_nested_subsystem_refs_from_index() {
                 name: "Admin".to_string(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some("Subsystem".to_string()),
             folder: Some("Subsystems"),
@@ -16596,7 +16675,6 @@ fn role_rights_blob_resolves_nested_subsystem_refs_from_index() {
                 name: "SuppliedData".to_string(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             }),
             kind: Some("Subsystem".to_string()),
             folder: Some("Subsystems"),
@@ -16631,7 +16709,6 @@ fn role_rights_blob_resolves_integration_service_channel_refs_from_index() {
             name: "MessageExchange".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("IntegrationService".to_string()),
         folder: Some("IntegrationServices"),
@@ -16666,7 +16743,6 @@ fn role_rights_blob_resolves_http_service_method_refs_from_index() {
             name: "Api".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("HTTPService".to_string()),
         folder: Some("HTTPServices"),
@@ -16701,7 +16777,6 @@ fn role_rights_blob_resolves_http_service_method_refs_from_real_layout_index() {
             name: "Api".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("HTTPService".to_string()),
         folder: Some("HTTPServices"),
@@ -16865,7 +16940,6 @@ fn role_rights_resolve_same_named_chart_attributes_from_metadata_structure() {
             name: "Properties".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("ChartOfCharacteristicTypes".to_string()),
         folder: Some("ChartsOfCharacteristicTypes"),
@@ -18081,7 +18155,7 @@ fn information_register_owner_object_for_test(register_uuid: &str, tail: &str) -
     )
 }
 
-fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> String {
+pub(super) fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> String {
     let owner = information_register_owner_object_for_test(register_uuid, tail);
     format!(
         "{{1,{owner},6,\
@@ -18094,12 +18168,18 @@ fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> 
     )
 }
 
-fn information_register_default_owner_tail_for_test() -> &'static str {
-    "00000000-0000-0000-0000-000000000000,\
-00000000-0000-0000-0000-000000000000,0,0,1,1,0,0,1,0,\
-{0},00000000-0000-0000-0000-000000000000,\
-00000000-0000-0000-0000-000000000000,\
-{0},{0},{0},{0},{0},0,0,0,0,0"
+pub(super) fn information_register_owner_tail_for_test(periodicity: &str) -> String {
+    let code = ibcmd_format_schema::information_register::PERIODICITY_VALUES
+        .from_xml(Some(periodicity))
+        .unwrap()
+        .brace;
+    format!(
+        "00000000-0000-0000-0000-000000000000,\
+         00000000-0000-0000-0000-000000000000,{code},0,1,1,0,0,1,0,\
+         {{0}},00000000-0000-0000-0000-000000000000,\
+         00000000-0000-0000-0000-000000000000,\
+         {{0}},{{0}},{{0}},{{0}},{{0}},0,0,0,0,0"
+    )
 }
 
 /// Owner version 32 has the 37 fields of version 30. ЗУП 3.1.18 stores 73
@@ -18108,7 +18188,7 @@ fn information_register_default_owner_tail_for_test() -> &'static str {
 #[test]
 fn reads_information_register_owner_version_32_like_version_30() {
     let register_uuid = "11111111-1111-4111-8111-111111111111";
-    let full_tail = information_register_default_owner_tail_for_test();
+    let full_tail = information_register_owner_tail_for_test("Nonperiodical");
     let short_tail = full_tail.strip_suffix(",0,0").unwrap();
     for version in ["30", "32"] {
         let raw = exact_information_register_root_for_test(register_uuid, short_tail).replacen(
@@ -18127,16 +18207,20 @@ fn parses_only_exact_information_register_physical_owner_shape() {
     let register_uuid = "11111111-1111-4111-8111-111111111111";
     let raw = exact_information_register_root_for_test(
         register_uuid,
-        information_register_default_owner_tail_for_test(),
+        &information_register_owner_tail_for_test("Nonperiodical"),
     );
     let header = parse_metadata_header_from_text(&raw, register_uuid).unwrap();
     let owner = parse_information_register_owner_fields(&raw, &header).unwrap();
 
-    assert_eq!(owner.get(0), Some("0"));
-    assert_eq!(owner.get(4), Some("0"));
-    assert_eq!(owner.get(7), Some("1"));
-    assert_eq!(owner.get(10), Some("1"));
-    assert_eq!(owner.get(24), Some("0"));
+    use ibcmd_format_schema::{basic_db_object as db, information_register as register};
+    assert_eq!(owner.get(register::F_WRITE_MODE), Some("0"));
+    assert_eq!(owner.get(register::F_PERIODICITY), Some("0"));
+    assert_eq!(owner.get(db::F_USE_STANDARD_COMMANDS), Some("1"));
+    assert_eq!(owner.get(db::F_DATA_LOCK_CONTROL_MODE), Some("1"));
+    assert_eq!(
+        owner.get(db::F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING),
+        Some("0")
+    );
 
     let mut uppercase_header = header.clone();
     uppercase_header.uuid = uppercase_header.uuid.to_ascii_uppercase();
@@ -18161,7 +18245,7 @@ aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb}",
         "{{1,{}}}",
         information_register_owner_object_for_test(
             register_uuid,
-            information_register_default_owner_tail_for_test(),
+            &information_register_owner_tail_for_test("Nonperiodical"),
         )
     );
     assert!(parse_information_register_owner_fields(&short_root, &header).is_none());
@@ -18309,7 +18393,6 @@ fn information_register_child_header_for_test(child_uuid: &str) -> MetadataHeade
         name: "Value".to_string(),
         synonyms: vec![("en".to_string(), "Value".to_string())],
         comment: "comment".to_string(),
-        template_type_code: None,
     }
 }
 
@@ -18562,7 +18645,10 @@ fn information_register_typed_envelopes_require_exact_platform_type_ids() {
 #[test]
 fn information_register_collection_counts_fail_closed_on_overflow() {
     let max = usize::MAX;
-    assert!(parse_information_register_localized_value(&format!("{{{max}}}")).is_none());
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let body = information_register_common_child_for_test(uuid)
+        .replace(r#"{1,"en","Tip"}"#, &format!("{{{max}}}"));
+    assert!(dimension_for_test(&format!("{{6,{body},1,0,2,0,1}}"), uuid).is_none());
     assert!(
         parse_information_register_choice_parameter_links(
             &format!("{{5006,{max}}}"),
@@ -18612,29 +18698,184 @@ fn information_register_collection_counts_fail_closed_on_overflow() {
 }
 
 #[test]
-fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
-    let child_uuid = "22222222-2222-4222-8222-222222222222";
-    let common = information_register_common_child_for_test(child_uuid);
-    let header = information_register_child_header_for_test(child_uuid);
-    let decode = |mode: &str| {
-        let record = format!("{{10,{common},1,0,0,1,1,1,{mode}}}");
-        let fields = split_1c_braced_fields(&record, 0).unwrap();
-        parse_information_register_child_payload_from_fields(
+fn information_register_type_index_retains_its_attribute_boundary() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let header = information_register_child_header_for_test(uuid);
+    let read = |revision: &str| {
+        let row = format!("{{{revision},{common},0,1,1}}");
+        let fields = split_1c_braced_fields(&row, 0).unwrap();
+        parse_information_register_child_value_types_from_fields(
             &fields,
             &header,
-            "Rates",
+            "Attribute",
+            &BTreeMap::new(),
+        )
+    };
+    assert!(read("4").is_some());
+    assert!(read("3").is_none());
+}
+
+fn dimension_for_test(record: &str, uuid: &str) -> Option<ibcmd_ir::IrObject> {
+    decode_information_register_dimension(
+        record,
+        &information_register_child_header_for_test(uuid),
+        "Rates",
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+    )
+}
+
+#[test]
+fn information_register_indexes_read_both_stored_attribute_bodies() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let header = information_register_child_header_for_test(uuid);
+    let current = information_register_common_child_for_test(uuid);
+    let old = current
+        .replacen("{27,", "{25,", 1)
+        .replace(",1,2,1}", ",1}");
+    let incomplete = format!("{}}}", old.strip_suffix(",1}").unwrap());
+    let read = |body: &str| {
+        let record = format!("{{9,{body},1,0,0,1,1,1}}");
+        let marker = record.find(&format!("{{1,0,{uuid}}}")).unwrap();
+        let types = parse_information_register_child_value_types(
+            &record,
+            marker,
+            &header,
             "Dimension",
+            &BTreeMap::new(),
+        );
+        let master = parse_information_register_dimension_payload(
+            &record,
+            marker,
+            &header,
+            "Rates",
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             false,
+        );
+        (
+            is_offset_inside_attribute_body(&record, marker),
+            types,
+            master,
         )
-        .map(|(_, properties)| (properties.type_reduction_mode, properties.master))
     };
-    let first = decode("2");
-    assert_eq!(first, Some((Some("Deny"), Some(true))));
+    let expected = read(&current);
+    assert!(expected.0);
+    assert!(expected.1.is_some());
+    assert_eq!(expected.2, Some(true));
+    assert_eq!(read(&old), expected);
+    assert_eq!(read(&incomplete), (false, None, None));
+    assert_eq!(read(&old.replace("{3,0,0}", "{3,0,1}")).2, None);
+}
+
+#[test]
+fn information_register_master_index_respects_wrapper_revisions() {
+    use ibcmd_format_schema::{
+        ObjectKind, ProfileId, ResolvedSchema, basic_db_object as db, basic_feature as feature,
+        basic_register, information_register as register,
+    };
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let decode = |rev: &str, tail: &str| {
+        let record = format!("{{{rev},{common},{tail}}}");
+        let dimension = dimension_for_test(&record, uuid)?;
+        let schema = ResolvedSchema::resolve_cached(
+            ObjectKind::InformationRegisterDimension,
+            ProfileId::V8_3_27,
+        );
+        let value = |id| {
+            let field = schema.field(id)?;
+            let text = match dimension.get(id) {
+                Some(value) => value.as_str()?,
+                None => field.xml.default_xml?,
+            };
+            let ibcmd_format_schema::ValueKind::Enum(values) = field.value_kind else {
+                return None;
+            };
+            values.from_xml(Some(text))?.xml
+        };
+        Some((
+            dimension.get(register::F_MASTER)?.as_bool()?,
+            dimension
+                .get(basic_register::F_DENY_INCOMPLETE_VALUES)?
+                .as_bool()?,
+            value(feature::F_INDEXING)?,
+            dimension.get(register::F_MAIN_FILTER)?.as_bool()?,
+            value(feature::F_FULL_TEXT_SEARCH)?,
+            value(db::F_DATA_HISTORY)?,
+            value(register::F_TYPE_REDUCTION_MODE)?,
+        ))
+    };
+    assert_eq!(
+        decode("6", "1,0,2,0,1"),
+        Some((
+            true,
+            false,
+            "IndexWithAdditionalOrder",
+            false,
+            "Use",
+            "Use",
+            "TransformValues"
+        ))
+    );
+    assert_eq!(
+        decode("9", "0,1,1,1,0,0"),
+        Some((
+            false,
+            true,
+            "Index",
+            true,
+            "DontUse",
+            "DontUse",
+            "TransformValues"
+        ))
+    );
+    assert_eq!(
+        decode("10", "1,1,0,0,0,1,1"),
+        Some((
+            true,
+            true,
+            "DontIndex",
+            false,
+            "DontUse",
+            "Use",
+            "DeleteData"
+        ))
+    );
+    for malformed in [
+        "2,0,2,0,1",
+        "1,2,2,0,1",
+        "1,0,3,0,1",
+        "1,0,2,2,1",
+        "1,0,2,0,2",
+        "1,0,2,0,1,1",
+    ] {
+        assert!(decode("6", malformed).is_none(), "{malformed}");
+    }
+}
+
+#[test]
+fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
+    let child_uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(child_uuid);
+    use ibcmd_format_schema::information_register::{F_MASTER, F_TYPE_REDUCTION_MODE};
+    let decode = |mode: &str| {
+        let record = format!("{{10,{common},1,0,0,1,1,1,{mode}}}");
+        dimension_for_test(&record, child_uuid)
+    };
+    let first = decode("2").unwrap();
+    assert_eq!(
+        first.get(F_TYPE_REDUCTION_MODE).unwrap().as_str(),
+        Some("Deny")
+    );
+    let master = first.get(F_MASTER).unwrap().as_bool().unwrap();
+    assert!(master);
     let scan = [
-        first.map(|(_, master)| ("First".to_string(), master == Some(true))),
+        Some(("First".to_string(), master)),
         Some(("Next".to_string(), true)),
     ];
     assert_eq!(
@@ -18649,23 +18890,8 @@ fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
 fn information_register_child_payload_fails_closed_on_shape_errors() {
     let child_uuid = "22222222-2222-4222-8222-222222222222";
     let common = information_register_common_child_for_test(child_uuid);
-    let header = information_register_child_header_for_test(child_uuid);
-
     let unrelated_code9 = format!("{{9,{common},1,0,0,1,1,1,0,0}}");
-    let fields = split_1c_braced_fields(&unrelated_code9, 0).unwrap();
-    assert!(
-        parse_information_register_child_payload_from_fields(
-            &fields,
-            &header,
-            "Rates",
-            "Dimension",
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            false,
-        )
-        .is_none()
-    );
+    assert!(dimension_for_test(&unrelated_code9, child_uuid).is_none());
 
     assert!(
         parse_information_register_choice_parameter_links(
@@ -19007,6 +19233,80 @@ fn flat_configuration_properties_text(
 }
 
 #[test]
+fn defined_type_index_preserves_generated_identity_and_ordered_leaves() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let generated = "22222222-2222-4222-8222-222222222222";
+    let member = "33333333-3333-4333-8333-333333333333";
+    let unknown = "44444444-4444-4444-8444-444444444444";
+    let owner = "cfg:CatalogRef.Products";
+    let key = "cfg:DefinedType.ProductOwner";
+    // The reference index also sees partial headers, before body validation.
+    for tail in ["", ",0,0,00000000-0000-0000-0000-000000000000,0"] {
+        let text = format!(
+            r##"{{1,{{0,{generated},55555555-5555-4555-8555-555555555555,{{3,{{1,0,{uuid}}},"ProductOwner",{{0}},""{tail}}},{{"Pattern",{{"#",{member}}},{{"B"}},{{"#",{unknown}}}}}}},0}}"##
+        );
+        let rows = [metadata_text_row_from_text(uuid, text).unwrap()];
+        let mut types = build_metadata_type_indexes_from_texts(&rows);
+        assert_eq!(types.references[generated], key);
+        assert!(matches!(types.dcs[generated], DcsTypeResolution::KeepId));
+        types.references.insert(member.to_owned(), owner.to_owned());
+        let leaves = build_metadata_type_set_leaf_index_from_texts(&rows, &types.references);
+        assert_eq!(
+            leaves[key],
+            [
+                ConstantValueType::Reference {
+                    reference: owner.to_owned(),
+                },
+                ConstantValueType::Boolean,
+                ConstantValueType::TypeId {
+                    type_id: unknown.to_owned(),
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn defined_type_index_distinguishes_empty_and_invalid_patterns_from_members() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    for pattern in [
+        r#"{"Pattern"}"#,
+        r#"{"Pattern",{"R",16,5}}"#,
+        r#"{"Other"}"#,
+    ] {
+        let text = format!(
+            r#"{{1,{{0,22222222-2222-4222-8222-222222222222,33333333-3333-4333-8333-333333333333,{{3,{{1,0,{uuid}}},"D",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{pattern}}},0}}"#
+        );
+        let rows = [metadata_text_row_from_text(uuid, text).unwrap()];
+        assert!(build_metadata_type_set_leaf_index_from_texts(&rows, &BTreeMap::new()).is_empty());
+    }
+}
+
+#[test]
+fn defined_type_index_requires_a_generated_pair_only_for_base_lookup() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let generated = "22222222-2222-4222-8222-222222222222";
+    let value = "33333333-3333-4333-8333-333333333333";
+    for (type_id, value_id, expected) in [
+        (generated, value, Some(generated)),
+        ("0", value, None),
+        (generated, "0", None),
+    ] {
+        let text = format!(
+            r#"{{1,{{0,{type_id},{value_id},{{3,{{1,0,{uuid}}},"D",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{{"Pattern",{{"B"}}}}}},0}}"#
+        );
+        let row = metadata_text_row_from_text(uuid, text).unwrap();
+        let fields = DefinedTypeIndexFields::from_row(&row).unwrap();
+        assert_eq!(fields.generated_type_id(), expected);
+        assert_eq!(
+            fields.value_types(uuid, &BTreeMap::new()).unwrap(),
+            [ConstantValueType::Boolean]
+        );
+        assert!(fields.value_types(value, &BTreeMap::new()).is_none());
+    }
+}
+
+#[test]
 fn configuration_root_reference_index_scopes_defined_types() {
     let uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     let text = format!(
@@ -19056,7 +19356,6 @@ fn resolves_code27_tabular_section_attribute_reference() {
         name: "Amount".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19090,7 +19389,6 @@ fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute
         name: "Value".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19140,7 +19438,6 @@ fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
             name: "AdditionalProperties".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Catalog".to_string()),
         folder: Some("Catalogs"),
@@ -19183,7 +19480,6 @@ fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
                 name: "Value".to_string(),
                 synonyms: Vec::new(),
                 comment: String::new(),
-                template_type_code: None,
             },
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -19215,7 +19511,6 @@ fn resolves_register_resource_reference_from_resource_list_marker() {
         name: "Amount".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19245,7 +19540,6 @@ fn resolves_register_code8_reference_as_dimension() {
         name: "Contract".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19275,7 +19569,6 @@ fn resolves_dataprocessor_code27_attribute_reference() {
         name: "Warehouse".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19311,7 +19604,6 @@ fn resolves_dataprocessor_code27_attribute_after_tabular_section_as_attribute() 
         name: "Warehouse".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19344,7 +19636,6 @@ fn resolves_task_code27_attribute_reference() {
         name: "StartDate".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19374,7 +19665,6 @@ fn resolves_task_code4_code27_addressing_attribute_reference() {
         name: "Assignee".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19404,7 +19694,6 @@ fn resolves_exchange_plan_code4_code27_attribute_reference() {
         name: "ExchangeOrders".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19437,7 +19726,6 @@ fn resolves_register_code4_code27_attribute_reference() {
         name: "PaymentRequest".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19470,7 +19758,6 @@ fn resolves_report_code27_attribute_reference() {
         name: "Organization".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19500,7 +19787,6 @@ fn resolves_business_process_code3_code27_attribute_reference() {
         name: "Subject".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19534,7 +19820,6 @@ fn resolves_business_process_code8_tabular_attribute_reference() {
         name: "Reviewer".to_string(),
         synonyms: Vec::new(),
         comment: String::new(),
-        template_type_code: None,
     };
 
     let reference = standalone_child_reference(
@@ -19771,6 +20056,93 @@ fn selected_configuration_source_assets_request_only_required_indexes() {
 }
 
 #[test]
+fn template_index_matches_ir_for_owned_and_common_descriptors() {
+    use ibcmd_format_schema::{ProfileId, basic_template};
+    use ibcmd_ir::brace_codec::{decode_common_template_row, decode_template_descriptor_row};
+    use ibcmd_ir::ir::{IrValue, MapResolver};
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let legacy = format!("{{0,{{0,0,{uuid}}},\"Sheet\",{{0}},\"\"}}");
+    let header = format!("{{3,{{1,0,{uuid}}},\"Sheet\",{{0}},\"\",0,0,{nil},0}}");
+    let v4 = format!("{{4,{{1,0,{uuid}}},\"Sheet\",{{0}},\"\",0,0,{nil},0,0,3}}");
+    for entry in basic_template::TEMPLATE_TYPE_VALUES.entries {
+        let code = entry.brace;
+        for (payload, profile, common) in [
+            (format!("{{2,{code},{legacy}}}"), ProfileId::V8_3_27, false),
+            (format!("{{4,{header},{code}}}"), ProfileId::V8_3_27, true),
+            (format!("{{5,{v4},{code},1}}"), ProfileId::V8_5_4, true),
+        ] {
+            let text = format!("{{1,{payload},0}}");
+            let tree = ibcmd_restructure::brace::parse_row_strict(text.as_bytes()).unwrap();
+            let object = if common {
+                decode_common_template_row(&tree, profile, &MapResolver::default()).unwrap()
+            } else {
+                decode_template_descriptor_row(&tree, profile).unwrap()
+            };
+            let row = metadata_text_row_from_text(uuid, text).unwrap();
+            if common {
+                assert_eq!(row.kind.as_deref(), Some("CommonTemplate"), "{payload}");
+                assert_eq!(row.folder, Some("CommonTemplates"));
+            }
+            let refs = build_template_source_reference_index_from_texts(&[], &[row]);
+            assert_eq!(refs.len(), 1);
+            let reference = &refs[&object.uuid];
+            assert_eq!(
+                Some(reference.template_type),
+                object
+                    .get(basic_template::F_TEMPLATE_TYPE)
+                    .and_then(IrValue::as_str)
+            );
+        }
+    }
+}
+
+#[test]
+fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let other = "11111111-2222-4333-8444-555555555556";
+    let header = format!("{{0,{{0,0,{uuid}}},\"Sheet\",{{0}},\"\"}}");
+    for (id, payload) in [
+        (other, format!("{{2,4,{header}}}")),
+        (uuid, format!("{{2,\"4\",{header}}}")),
+        (uuid, format!("{{4,4,{header}}}")),
+        (uuid, format!("{{4,{header},4,1}}")),
+        (uuid, format!("{{5,{header},4,0}}")),
+        (uuid, format!("{{5,{header},4}}")),
+    ] {
+        let row = metadata_text_row_from_text(id, format!("{{1,{payload},0}}")).unwrap();
+        let refs = build_template_source_reference_index_from_texts(&[], &[row]);
+        assert!(refs.is_empty(), "{payload}");
+    }
+}
+
+#[test]
+fn template_index_preserves_unknown_type_for_body_routing_and_ir_diagnostics() {
+    use ibcmd_format_schema::ProfileId;
+    use ibcmd_ir::brace_codec::decode_template_descriptor_row;
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let text = format!("{{1,{{2,99,{{0,{{0,0,{uuid}}},\"Sheet\",{{0}},\"\"}}}},0}}");
+    let tree = ibcmd_restructure::brace::parse_row_strict(text.as_bytes()).unwrap();
+    let error = decode_template_descriptor_row(&tree, ProfileId::V8_3_27).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+            Some(ibcmd_ir::InvalidWireValue::Enumeration(99))
+        ),
+        "{error:#}"
+    );
+
+    let row = metadata_text_row_from_text(uuid, text).unwrap();
+    assert_eq!(row.template_declaration().unwrap().template_type, None);
+    let files = BTreeSet::from([format!("{uuid}.0")]);
+    let needs =
+        selected_configuration_source_asset_index_needs_with_metadata(&files, &[row]).unwrap();
+    assert!(needs.field_refs && needs.object_refs);
+}
+
+#[test]
 fn selected_dcs_body_requests_metadata_object_references() {
     let template_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let file_names = BTreeSet::from([format!("{template_uuid}.0")]);
@@ -19818,7 +20190,6 @@ fn command_interface_reference_index_preserves_row_order_overwrites() {
             name: "OpenOld".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("CommonCommand".to_string()),
         folder: Some("CommonCommands"),
@@ -19832,7 +20203,6 @@ fn command_interface_reference_index_preserves_row_order_overwrites() {
             name: "OpenNew".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("CommonCommand".to_string()),
         folder: Some("CommonCommands"),
@@ -20021,7 +20391,6 @@ fn selected_enum_metadata_requests_child_and_type_indexes() {
             name: "Status".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Enum".to_string()),
         folder: Some("Enums"),
@@ -20051,7 +20420,6 @@ fn selected_data_processor_metadata_requests_broad_type_index() {
             name: "Loader".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("DataProcessor".to_string()),
         folder: Some("DataProcessors"),
@@ -20077,7 +20445,6 @@ fn selected_simple_template_owner_metadata_requests_type_index_for_dcs_template_
             name: "Stock".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("AccumulationRegister".to_string()),
         folder: Some("AccumulationRegisters"),
@@ -20102,7 +20469,6 @@ fn selected_task_metadata_requests_child_and_type_indexes() {
             name: "ExecutorTask".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("Task".to_string()),
         folder: Some("Tasks"),
@@ -20132,7 +20498,6 @@ fn selected_exchange_plan_metadata_requests_child_and_type_indexes() {
             name: "Sync".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("ExchangePlan".to_string()),
         folder: Some("ExchangePlans"),
@@ -20162,7 +20527,6 @@ fn selected_document_journal_metadata_requests_child_and_type_indexes() {
             name: "Interactions".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("DocumentJournal".to_string()),
         folder: Some("DocumentJournals"),
@@ -21584,7 +21948,6 @@ fn selected_calculation_metadata_requests_object_reference_index() {
             name: "Payroll".to_string(),
             synonyms: Vec::new(),
             comment: String::new(),
-            template_type_code: None,
         }),
         kind: Some("CalculationRegister".to_string()),
         folder: Some("CalculationRegisters"),
@@ -23513,6 +23876,53 @@ fn type_spelling_rebases_form_filter_without_named_aliases() {
             reference: name.to_owned(),
         }]);
         assert!(xml.contains(&format!(">{name}</v8:Type>")), "{xml}");
+    }
+}
+
+#[test]
+fn root_index_reads_compatibility_from_each_configuration_revision() {
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+    for (tag, arity, dialect, stored, expected) in [
+        (67, 60, V2_20, "80321", "Version8_3_21"),
+        (68, 61, V2_21, "80327", "Version8_3_27"),
+        (76, 77, V2_21, "80501", "Version8_5_1"),
+        (79, 81, V2_22, "80504", "Version8_5_4"),
+    ] {
+        let (uuid, text) =
+            flat_configuration_properties_text(tag, arity, &[(26, stored), (43, "80324")]);
+        let row = metadata::metadata_text_row_from_text(&uuid, text).unwrap();
+        assert_eq!(
+            configuration_compatibility_mode_from_texts(&[row], dialect).as_deref(),
+            Some(expected),
+            "revision {tag}"
+        );
+    }
+}
+
+pub(super) fn configuration_properties_row(
+    tag: u32,
+    arity: usize,
+    replacements: &[(usize, &str)],
+) -> MetadataTextRow {
+    let (uuid, text) = flat_configuration_properties_text(tag, arity, replacements);
+    let text = text.replace(
+        "10000000-0000-4000-8000-000000000001",
+        ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID,
+    );
+    metadata::metadata_text_row_from_text(&uuid, text).unwrap()
+}
+
+#[test]
+fn root_index_uses_the_extension_mode_of_an_adopted_configuration() {
+    let header = r#"{0,{3,{1,0,20000000-0000-4000-8000-000000000001},"DemoApp",{0},"",1,0,00000000-0000-0000-0000-000000000000,0}}"#;
+    for (tag, arity) in [(67, 60), (68, 61), (76, 77), (79, 81)] {
+        let row = configuration_properties_row(tag, arity, &[(1, header), (43, "80314")]);
+        assert_eq!(
+            configuration_compatibility_mode_from_texts(&[row], InfobaseConfigSourceVersion::V2_22)
+                .as_deref(),
+            Some("Version8_3_14"),
+            "adopted revision {tag}"
+        );
     }
 }
 

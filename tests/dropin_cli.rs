@@ -1541,6 +1541,28 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+/// The optional upload invitation follows the command's diagnostics.
+/// Only a contiguous report suffix can follow the final operation line.
+fn operation_stderr(stderr: &str) -> &str {
+    let mut output = stderr.trim_end();
+    while let Some((previous, last)) = output.rsplit_once('\n')
+        && last.starts_with("[REPORT] ")
+    {
+        output = previous.trim_end_matches('\r');
+    }
+    output
+}
+
+#[test]
+fn only_trailing_report_lines_are_outside_operation_stderr() {
+    let message = "[ERROR] detail\r\n[ERROR] failed";
+    assert_eq!(operation_stderr(message), message);
+    let reported = format!("{message}\r\n[REPORT] help\r\n[REPORT] upload\r\n");
+    assert_eq!(operation_stderr(&reported), message);
+    let unexpected = format!("{reported}[ERROR] another failure");
+    assert_eq!(operation_stderr(&unexpected), unexpected);
+}
+
 /// What ibcmd-rs does not serve.
 const UNSUPPORTED: i32 = 1;
 /// A malformed or incomplete command line, as the platform's.
@@ -1921,7 +1943,7 @@ fn export_refuses_a_non_empty_directory_as_the_platform_does() {
         "[INFO] Экспорт конфигурации в XML...\n"
     );
     assert_eq!(
-        text(&output.stderr).trim_end(),
+        operation_stderr(&text(&output.stderr)),
         format!(
             "[ERROR] Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не пуст.",
             out.arg()
@@ -2034,10 +2056,9 @@ fn import_reports_a_missing_tree_in_the_platforms_words() {
         stderr.contains("каталог файлов конфигурации не найден"),
         "{stderr}"
     );
-    assert!(
-        stderr
-            .trim_end()
-            .ends_with("[ERROR] Импорт конфигурации из XML завершен с ошибкой"),
+    assert_eq!(
+        operation_stderr(&stderr).lines().next_back(),
+        Some("[ERROR] Импорт конфигурации из XML завершен с ошибкой"),
         "{stderr}"
     );
 }
@@ -2107,6 +2128,157 @@ fn named_extension_report_cannot_alias_or_create_the_source_destination() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(fs::read(&inside).unwrap(), sentinel);
+}
+
+#[test]
+fn named_extension_query_reports_preserve_outputs() {
+    let root = TempDir::new("extension-query-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let invoke = |query: &str, options: &[&str], out: &Path, report: &Path| {
+        let report_flag = format!("--report={}", report.display());
+        let mut args = vec![
+            "--telemetry",
+            "infobase",
+            "config",
+            "export",
+            query,
+            "-e",
+            "Missing",
+            &absent_db,
+            "-o",
+            out.to_str().unwrap(),
+            &report_flag,
+        ];
+        args.extend_from_slice(options);
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(FAILED),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    };
+
+    let archive = root.path().join("objects.zip");
+    let objects = ["-A", "Catalog.Items"];
+    fs::write(&archive, b"previous archive").unwrap();
+    invoke("objects", &objects, &archive, &archive);
+    assert_eq!(fs::read(&archive).unwrap(), b"previous archive");
+
+    let tree = root.path().join("tree");
+    let descriptor = tree.join("Catalogs/Items.xml");
+    invoke("objects", &["Catalog.Items"], &tree, &descriptor);
+    assert!(!tree.exists());
+
+    fs::create_dir(&tree).unwrap();
+    let info = tree.join("ConfigDumpInfo.xml");
+    invoke("info", &[], &tree, &info);
+    assert!(!info.exists());
+
+    let status = root.path().join("status.txt");
+    invoke("status", &["-b", info.to_str().unwrap()], &status, &status);
+    assert!(!status.exists());
+
+    let separate = root.path().join("report.json");
+    invoke("objects", &objects, &archive, &separate);
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["operation"], "infobase config export objects");
+}
+
+#[test]
+fn named_extension_stdout_queries_only_create_new_reports() {
+    let root = TempDir::new("extension-stdout-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let base = root.path().join("ConfigDumpInfo.xml");
+    fs::write(&base, b"previous export").unwrap();
+    for query in ["status", "info"] {
+        let separate = root.path().join(format!("{query}.json"));
+        for report in [&base, &separate] {
+            let report_flag = format!("--report={}", report.display());
+            let mut args = vec![
+                "--telemetry",
+                "infobase",
+                "config",
+                "export",
+                query,
+                "-e",
+                "Missing",
+                &absent_db,
+                &report_flag,
+            ];
+            if query == "status" {
+                args.extend(["-b", base.to_str().unwrap()]);
+            }
+            let output = run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(FAILED),
+                "{args:?}: {}",
+                text(&output.stderr)
+            );
+            assert_eq!(fs::read(&base).unwrap(), b"previous export", "{query}");
+        }
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(
+            report["operation"],
+            format!("infobase config export {query}")
+        );
+    }
+}
+
+#[test]
+fn named_extension_sync_reports_missing_directory() {
+    let root = TempDir::new("extension-sync-report");
+    let missing = root.path().join("missing");
+    let report = root.path().join("sync.json");
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "export",
+        "-e",
+        "Missing",
+        "--sync",
+        &format!("--db-path={}", root.path().join("missing-db").display()),
+        &format!("--report={}", report.display()),
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!missing.exists());
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().unwrap().contains("не существует"));
+}
+
+#[test]
+fn ordinary_sync_does_not_create_the_missing_directory_for_a_report() {
+    let root = TempDir::new("ordinary-sync-report");
+    let missing = root.path().join("missing");
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "export",
+        "--sync",
+        &format!("--db-path={}", root.path().join("missing-db").display()),
+        &format!("--report={}", missing.join("sync.json").display()),
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!missing.exists());
 }
 
 #[test]
@@ -2205,10 +2377,9 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
         stderr.contains("не указан пароль пользователя сервера СУБД"),
         "{stderr}"
     );
-    assert!(
-        stderr
-            .trim_end()
-            .ends_with("[ERROR] Сохранение конфигурации в файл завершено с ошибкой"),
+    assert_eq!(
+        operation_stderr(&stderr).lines().next_back(),
+        Some("[ERROR] Сохранение конфигурации в файл завершено с ошибкой"),
         "{stderr}"
     );
     assert!(!file.exists());
@@ -2879,12 +3050,11 @@ fn import_files_checks_the_files_before_the_connection() {
             text(&output.stdout),
             "[INFO] Импорт файлов конфигурации из XML...\n"
         );
-        assert!(
-            text(&output.stderr)
-                .trim_end()
-                .ends_with("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
-            "{}",
-            text(&output.stderr)
+        let stderr = text(&output.stderr);
+        assert_eq!(
+            operation_stderr(&stderr).lines().next_back(),
+            Some("[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"),
+            "{stderr}"
         );
     }
 }

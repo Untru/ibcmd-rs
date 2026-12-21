@@ -1,4 +1,4 @@
-//! A small read-only DOM over a metadata XML: element local names, attributes
+//! A small DOM over a metadata XML: element local names, attributes
 //! by local name, direct text. Enough for the kind compilers to read
 //! `Properties`, `ChildObjects` and `InternalInfo` without an event loop.
 
@@ -37,6 +37,10 @@ impl Element {
     /// First direct child with this local name.
     pub fn child(&self, name: &str) -> Option<&Element> {
         self.children.iter().find(|child| child.name == name)
+    }
+    /// Mutable counterpart of `child` for projecting a descriptor's properties.
+    pub fn child_mut(&mut self, name: &str) -> Option<&mut Element> {
+        self.children.iter_mut().find(|child| child.name == name)
     }
     /// Every direct child with this local name.
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
@@ -84,8 +88,10 @@ impl MetadataXml {
     /// published came from a stored CR LF. Управление задачами
     /// `Catalogs/узКонфигурации` (a two-line tooltip) loaded back with LF and
     /// dumped 10 bytes short when the reader normalized them.
+    /// Descriptor fields that the direct IR reader normalizes are handled
+    /// while physical text and explicit character references are distinct.
     pub fn parse(xml: &[u8]) -> Result<Self> {
-        let mut root = parse_element_tree_raw_line_breaks(xml)?;
+        let mut root = parse_element_tree_with(xml, LineBreaks::Metadata)?;
         spell_stored_cr_lf(&mut root);
         Ok(Self { root })
     }
@@ -161,13 +167,13 @@ fn spell_stored_cr_lf(element: &mut Element) {
 
 /// Parses a whole document into its root element.
 pub fn parse_element_tree(xml: &[u8]) -> Result<Element> {
-    parse_element_tree_with(xml, true)
+    parse_element_tree_with(xml, LineBreaks::Xml)
 }
 
 /// [`parse_element_tree`] keeping a text's line breaks as the file has them
 /// (CR LF stays CR LF): where the platform dumps a CR the string holds.
 pub fn parse_element_tree_raw_line_breaks(xml: &[u8]) -> Result<Element> {
-    parse_element_tree_with(xml, false)
+    parse_element_tree_with(xml, LineBreaks::Raw)
 }
 
 /// Ordered lexical text events from the compact reader. Names are local names;
@@ -192,18 +198,50 @@ pub fn parse_element_forest_raw_line_breaks_with_events(
     xml: &[u8],
     events: impl FnMut(ElementTextEvent<'_>),
 ) -> Result<Vec<Element>> {
-    parse_element_forest_with(xml, false, true, events)
+    parse_element_forest_with(xml, LineBreaks::Raw, true, events)
 }
 
-fn parse_element_tree_with(xml: &[u8], normalize_line_breaks: bool) -> Result<Element> {
-    parse_element_forest_with(xml, normalize_line_breaks, false, |_| {})?
+#[derive(Clone, Copy)]
+enum LineBreaks {
+    Xml,
+    Raw,
+    Metadata,
+}
+
+fn parse_element_tree_with(xml: &[u8], breaks: LineBreaks) -> Result<Element> {
+    parse_element_forest_with(xml, breaks, false, |_| {})?
         .pop()
         .ok_or_else(|| anyhow!("XML has no root element"))
 }
 
+/// Apply XML normalization to physical text only. Character references
+/// arrive in their own events and must retain a CR even next to an LF.
+fn append_text(stack: &mut [Element], value: &str, breaks: LineBreaks) {
+    if let Some((field, parents)) = stack.split_last_mut() {
+        if matches!(breaks, LineBreaks::Metadata)
+            && value.contains('\r')
+            && match parents {
+                [_, owner, _] => {
+                    ibcmd_schema::metadata_kind::is_descriptor_comment(&owner.name, &field.name)
+                }
+                // Owned templates use the direct IR localized-text reader
+                // outside CFE. Keep the parsed CFE path byte-equivalent.
+                _ => {
+                    ibcmd_ir::xml_codec::localized_text_owner(parents, &field.name, |p| &p.name)
+                        == Some(ibcmd_schema::metadata_kind::TEMPLATE_KIND)
+                }
+            }
+        {
+            field.text.push_str(&value.replace("\r\n", "\n"));
+        } else {
+            field.text.push_str(value);
+        }
+    }
+}
+
 fn parse_element_forest_with(
     xml: &[u8],
-    normalize_line_breaks: bool,
+    breaks: LineBreaks,
     retain_unfinished: bool,
     mut events: impl FnMut(ElementTextEvent<'_>),
 ) -> Result<Vec<Element>> {
@@ -252,8 +290,8 @@ fn parse_element_forest_with(
                 }
             }
             Ok(Event::Text(text)) => {
-                if let Some(current) = stack.last_mut() {
-                    let value = if normalize_line_breaks {
+                if !stack.is_empty() {
+                    let value = if matches!(breaks, LineBreaks::Xml) {
                         text.xml_content().context("bad XML text")?
                     } else {
                         text.decode().context("bad XML text")?
@@ -261,14 +299,14 @@ fn parse_element_forest_with(
                     let value = quick_xml::escape::unescape(value.as_ref())
                         .context("bad XML text escape")?;
                     events(ElementTextEvent::Text(&value));
-                    current.text.push_str(&value);
+                    append_text(&mut stack, &value, breaks);
                 }
             }
             Ok(Event::CData(data)) => {
-                if let Some(current) = stack.last_mut() {
+                if !stack.is_empty() {
                     let value = String::from_utf8_lossy(data.as_ref());
                     events(ElementTextEvent::Text(&value));
-                    current.text.push_str(&value);
+                    append_text(&mut stack, &value, breaks);
                 }
             }
             Ok(Event::GeneralRef(reference)) => {

@@ -240,19 +240,104 @@ fn names(db: &mut FileDb) -> DbNames {
     .unwrap()
 }
 
+const READER_PATH: &str = "IBCMD_TEST_EXISTING_CATALOG_READER";
+const READER_READY: &str = "catalog reader ready";
+
 #[test]
 fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
-    verify_catalog_addition(None);
+    if let Some(path) = std::env::var_os(READER_PATH) {
+        let _reader = FileDb::open(Path::new(&path)).unwrap();
+        eprintln!("{READER_READY}");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
+    verify_catalog_addition(None, Backup::Available);
+}
+
+fn assert_reader_blocks_apply(path: &Path, profile: BootstrapProfile) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    // POSIX record locks belong to a process, so the reader must be a separate one.
+    let mut reader = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "existing_catalog_adds_ordinary_string_preserving_population_and_repeat",
+            "--nocapture",
+        ])
+        .env(READER_PATH, path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    let signal = BufReader::new(reader.stderr.as_mut().unwrap()).read_line(&mut ready);
+    let attempt = (ready.trim() == READER_READY).then(|| apply_exact(path, profile));
+    // Closing stdin releases the reader before retry or assertion failure.
+    let output = reader.wait_with_output().unwrap();
+    signal.unwrap();
+    assert!(
+        output.status.success(),
+        "reader failed: {ready}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = attempt
+        .expect("reader did not signal readiness")
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<ibcmd_filedb::Error>(),
+            Some(ibcmd_filedb::Error::Busy(_))
+        ),
+        "{profile:?}: {error:#}"
+    );
 }
 
 #[test]
 fn existing_catalog_adds_direct_reference_preserving_population_and_repeat() {
     for target in ["CovTemplate", "OtherCatalog"] {
-        verify_catalog_addition(Some(target));
+        verify_catalog_addition(Some(target), Backup::Available);
     }
 }
 
-fn verify_catalog_addition(reference: Option<&str>) {
+#[cfg(windows)]
+#[test]
+fn existing_catalog_preserves_both_backups_when_backup_rename_fails() {
+    verify_catalog_addition(None, Backup::Locked);
+}
+
+enum Backup {
+    Available,
+    #[cfg(windows)]
+    Locked,
+}
+
+#[cfg(windows)]
+fn apply_with_locked_backup(path: &Path, profile: BootstrapProfile, backup: &Path) -> PathBuf {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Deny replacement of the previous backup, leaving the database unlocked.
+    // The first rename publishes the schema before the second one fails.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE
+        .open(backup)
+        .unwrap();
+    let failure = apply_exact(path, profile).unwrap_err();
+    drop(held);
+    let Some(ibcmd_filedb::Error::Published { recovery, error }) =
+        failure.downcast_ref::<ibcmd_filedb::Error>()
+    else {
+        panic!("{profile:?}: expected a committed database, got {failure:#}");
+    };
+    // Windows reports ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION.
+    assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+    assert_eq!(recovery, &backup.with_extension("bak.new"));
+    recovery.clone()
+}
+
+fn verify_catalog_addition(reference: Option<&str>, backup_state: Backup) {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let other = reference == Some("OtherCatalog");
         let scratch = fixture();
@@ -324,15 +409,37 @@ fn verify_catalog_addition(reference: Option<&str>) {
         let backup = ibcmd_filedb::backup_file(&scratch.0);
         let before = fs::read(&image).unwrap();
         let prior_backup = fs::read(&backup).unwrap();
-        let result = apply_exact(&scratch.0, profile);
-        if result.is_err() {
+        if reference.is_none() && matches!(backup_state, Backup::Available) {
+            assert_reader_blocks_apply(&scratch.0, profile);
             assert_eq!(fs::read(&image).unwrap(), before);
             assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+            let mut reopened = FileDb::open(&scratch.0).unwrap();
+            assert!(!reopened.config_rows("CONFIGSAVE").unwrap().is_empty());
+            assert_eq!(reopened.table(&table).unwrap().fields, original_def.fields);
+            assert_eq!(reopened.rows(&table).unwrap(), old);
+            reopened.verify_table_indexes(&table).unwrap();
         }
-        let result = result.unwrap_or_else(|e| panic!("{profile:?}: {e:#}"));
-        assert!(!result.nothing_to_apply);
-        assert_eq!(result.restructured_tables, 1);
-        assert_eq!(fs::read(&backup).unwrap(), before);
+        let recovery = match backup_state {
+            Backup::Available => {
+                let result = apply_exact(&scratch.0, profile);
+                if result.is_err() {
+                    assert_eq!(fs::read(&image).unwrap(), before);
+                    assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+                }
+                let result = result.unwrap_or_else(|e| panic!("{profile:?}: {e:#}"));
+                assert!(!result.nothing_to_apply);
+                assert_eq!(result.restructured_tables, 1);
+                backup.clone()
+            }
+            #[cfg(windows)]
+            Backup::Locked => {
+                assert_ne!(prior_backup, before);
+                let recovery = apply_with_locked_backup(&scratch.0, profile, &backup);
+                assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+                recovery
+            }
+        };
+        assert_eq!(fs::read(&recovery).unwrap(), before);
         let mut db = FileDb::open(&scratch.0).unwrap();
         let after_names = names(&mut db);
         let added = after_names
@@ -445,7 +552,10 @@ fn verify_catalog_addition(reference: Option<&str>) {
                 .nothing_to_apply
         );
         assert_eq!(fs::read(&image).unwrap(), published);
-        assert_eq!(fs::read(&backup).unwrap(), before);
+        assert_eq!(fs::read(&recovery).unwrap(), before);
+        if recovery != backup {
+            assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+        }
     }
 }
 

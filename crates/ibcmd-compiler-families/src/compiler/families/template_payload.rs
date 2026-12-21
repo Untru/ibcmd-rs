@@ -3,7 +3,9 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use ibcmd_1c_text::{decode_base64_mime_lenient, platform_base64_token};
+use std::io::{self, Read, Write};
+
+use ibcmd_1c_text::{decode_base64_mime_lenient, platform_base64};
 use ibcmd_schema::common_resource::{Base64Payload, BinaryTemplateBody};
 
 use super::native::{
@@ -78,12 +80,38 @@ pub fn verify_text_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
         .map_err(|error| NativeError::Payload(error.to_string()).into())
 }
 
+/// Write exactly one binary template body. Full blocks end on both a Base64
+/// triplet and a native 64-character line, even on short underlying reads.
+pub fn write_binary_plain(
+    mut source: impl Read,
+    mut size: usize,
+    mut output: impl Write,
+) -> io::Result<()> {
+    write!(
+        output,
+        "\u{feff}{{{},\r\n{{#base64:",
+        BinaryTemplateBody::MARKER
+    )?;
+    let mut block = vec![0; size.min(48 * 1024)];
+    while size != 0 {
+        let count = size.min(block.len());
+        source.read_exact(&mut block[..count])?;
+        output.write_all(platform_base64(&block[..count]).as_bytes())?;
+        size -= count;
+    }
+    if source.read(&mut [0])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "binary template grew during bootstrap",
+        ));
+    }
+    output.write_all(b"}\r\n}")
+}
+
 fn binary_plain(bytes: &[u8]) -> String {
-    format!(
-        "\u{feff}{{{},\r\n{}\r\n}}",
-        BinaryTemplateBody::MARKER,
-        platform_base64_token(bytes)
-    )
+    let mut plain = Vec::new();
+    write_binary_plain(bytes, bytes.len(), &mut plain).expect("exact in-memory binary template");
+    String::from_utf8(plain).expect("UTF-8 template with Base64 content")
 }
 
 pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
@@ -174,6 +202,20 @@ mod source_tests {
             &mut || Ok(()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn streamed_binary_matches_native_lines_and_rejects_length_changes() {
+        let bytes = (0..(48 * 1024 + 2)).map(|i| i as u8).collect::<Vec<_>>();
+        for length in [0, 1, 47, 48, 49, 48 * 1024, 48 * 1024 + 1, bytes.len()] {
+            let input = &bytes[..length];
+            let mut plain = Vec::new();
+            write_binary_plain(input, length, &mut plain).unwrap();
+            let token = ibcmd_1c_text::platform_base64_token(input);
+            assert_eq!(plain, format!("\u{feff}{{1,\r\n{token}\r\n}}").as_bytes());
+        }
+        assert!(write_binary_plain(&bytes[..], bytes.len() + 1, io::sink()).is_err());
+        assert!(write_binary_plain(&bytes[..], bytes.len() - 1, io::sink()).is_err());
     }
 
     #[test]

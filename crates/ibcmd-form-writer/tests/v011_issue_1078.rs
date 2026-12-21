@@ -553,6 +553,35 @@ fn combined_property_export_order_matches_native_1c() -> Result<()> {
 }
 
 #[test]
+fn text_document_output_follows_stretch_and_precedes_back_color() -> Result<()> {
+    let properties = [
+        "<Height>8</Height>",
+        "<VerticalStretch>false</VerticalStretch>",
+        "<Output>Disable</Output>",
+        "<BackColor>style:FieldBackColor</BackColor>",
+    ];
+    for version in EDITIONS {
+        let xml = make_form(version, "TextDocumentField", &properties.concat(), "").replace(
+            "<Form ",
+            r#"<Form xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#,
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let exported = export_form(&body, version)?;
+        assert!(!exported.contains("<BorderColor>"), "{version}: {exported}");
+        let positions = properties.map(|property| {
+            exported
+                .find(property)
+                .unwrap_or_else(|| panic!("{version} missing {property}: {exported}"))
+        });
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "{version}: {exported}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_values_on_all_ten_properties_remain_fail_closed() {
     let invalid_cases = [
         ("CalendarField", "CalendarNavigation", "yes"),

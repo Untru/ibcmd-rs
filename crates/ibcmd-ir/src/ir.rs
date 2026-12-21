@@ -495,9 +495,7 @@ impl IrValue {
                 let entry = map
                     .from_xml(trimmed)
                     .or_else(|| map.from_edt(trimmed))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("unsupported enum value `{}`", trimmed.unwrap_or("<empty>"))
-                    })?;
+                    .ok_or_else(|| anyhow::anyhow!("unsupported enum value"))?;
                 Ok(Self::Enum(entry.xml.map(str::to_owned)))
             }
             ValueKind::Localized

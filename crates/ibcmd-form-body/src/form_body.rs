@@ -34787,18 +34787,6 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(height)
         ));
     }
-    // Document-field colours follow their geometry. Across all 287 native
-    // `TextDocumentField` items in the eight corpora, option member 7 is the
-    // ordinary control-colour tuple: the sole non-default value publishes one
-    // `BackColor`, directly after `Height`; every unset tuple publishes none.
-    if item.tag == "TextDocumentField"
-        && let Some(back_color) = &item.back_color
-    {
-        xml.push_str(&format!(
-            "{tab}\t<BackColor>{}</BackColor>\r\n",
-            escape_xml_text(back_color)
-        ));
-    }
     // A `GraphicalSchemaField` writes `Edit` immediately behind its geometry
     // (`Width`/`Height` when set, else right behind `TitleLocation`) and
     // ahead of everything else. The flag itself is the field's own option
@@ -35951,7 +35939,10 @@ pub(super) fn format_form_child_item_xml(
     // carry one write `Height`, `AutoMaxHeight`, `BackColor`, `BorderColor`,
     // `Font` in that order, and no field anywhere writes the two the other way
     // round.
-    if item.tag == "FormattedDocumentField"
+    // Both document fields write BackColor after stretch and Output.
+    // Among 287 native TextDocumentField records the single non-default
+    // background follows Height directly when neither intervening flag is set.
+    if FormFieldSchema::emits_document_output_after_stretch(item.tag)
         && let Some(back_color) = &item.back_color
     {
         xml.push_str(&format!(

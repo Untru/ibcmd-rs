@@ -1,6 +1,7 @@
 //! Shared bootstrap artifact admission, before either compiler can publish.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +20,12 @@ pub struct SourcePackage {
 /// belong to that package and are validated by its existing source compiler.
 /// No source-tree reader quotas or archive suffix inference are introduced.
 pub fn discover_source_package(source: &Path) -> Result<SourcePackage> {
+    discover_source_package_with_xml_limit(source, u64::MAX)
+}
+
+/// CF bootstrap inspects root XML before inventory, so enforce the XML
+/// ceiling here as well, even when a larger binary budget was requested.
+pub fn discover_source_package_with_xml_limit(source: &Path, limit: u64) -> Result<SourcePackage> {
     let metadata = fs::symlink_metadata(source)
         .with_context(|| format!("failed to inspect source `{}`", source.display()))?;
     if metadata.file_type().is_symlink() {
@@ -55,8 +62,23 @@ pub fn discover_source_package(source: &Path) -> Result<SourcePackage> {
     files.sort();
     let mut package: Option<SourcePackage> = None;
     for path in files {
-        let bytes = fs::read(&path)
+        let file = fs::File::open(&path)
+            .with_context(|| format!("failed to open root XML `{}`", path.display()))?;
+        let check = |actual: u64| -> Result<()> {
+            if actual > limit {
+                bail!(
+                    "root XML `{}` has {actual} bytes (limit {limit} bytes)",
+                    path.display()
+                );
+            }
+            Ok(())
+        };
+        check(file.metadata()?.len())?;
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
             .with_context(|| format!("failed to read root XML `{}`", path.display()))?;
+        check(bytes.len() as u64)?;
         let document = XmlReader::from_slice(&bytes)
             .with_context(|| format!("invalid root XML `{}`", path.display()))?;
         let Some(intent) = inspect_package_intent(&document)

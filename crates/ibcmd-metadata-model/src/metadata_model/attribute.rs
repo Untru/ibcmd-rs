@@ -1,40 +1,15 @@
-//! The attribute body every attribute-like object shares: attributes of
-//! objects and tabular sections, register dimensions/resources/attributes,
-//! accounting flags, constants, common attributes. Owned by the
-//! simple-objects track.
-//!
-//! Public API (stable; extended additively):
-//! - [`typed_header`]: `{2,<md_base>,<type pattern>}`, the named-and-typed
-//!   head (a session parameter's whole payload; the head of every body).
-//! - [`attribute_body`]: the 23-slot `{27,...}` body read from an element's
-//!   `<Properties>`:
-//!
-//!   ```text
-//!   {27,{2,<md_base>,<pattern>},
-//!    [2] PasswordMode, [3] Format, [4] ToolTip, [5] MarkNegatives, [6] Mask,
-//!    [7] MultiLine, [8] MinValue, [9] MaxValue, [10] ChoiceFoldersAndItems,
-//!    [11] ChoiceForm, [12] QuickChoice, [13] FillChecking,
-//!    [14] ChoiceParameterLinks, [15] LinkByType, [16] ChoiceParameters,
-//!    [17] ExtendedEdit, [18] EditFormat, [19] FillValue,
-//!    [20] FillFromFillingValue, [21] CreateOnInput, [22] ChoiceHistoryOnInput}
-//!   ```
-//!
-//!   Owners wrap it with their own slots: a catalog/document attribute is
-//!   `{{5,<body>,<Use>,<Indexing>,<FullTextSearch>,<DataHistory>},0}` (see the
-//!   objects track), a constant `{16,<body>,<generated ids>...}`.
-//! - Single-property encoders for owners that write the same properties in
-//!   their own slots: [`choice_parameter_links`], [`link_by_type`],
-//!   [`choice_parameters`], [`fill_checking`], [`quick_choice`],
-//!   [`create_on_input`], [`choice_history_on_input`],
-//!   [`choice_folders_and_items`], [`bool_prop`], [`localized_prop`],
-//!   [`string_prop`].
+//! Adapters for inline attributes and the offline corpus audit.
+//! The shared wire layout and attribute writer live in ibcmd-format-schema
+//! and ibcmd-ir, including the fields that are implicit on EDS children.
 
 use anyhow::{Result, anyhow, bail};
 
 use super::brace::Brace;
-use super::types::{data_path, empty_string_value, form_uuid, type_pattern, typed_value};
+use super::types::{data_path, type_pattern, typed_value};
 use super::xml::Element;
-use super::{DescriptorContext, localized, md_base, native_text, parse_bool};
+use super::{ContextResolver, DescriptorContext, localized, md_base, native_text, parse_bool};
+use ibcmd_format_schema::{BraceSlot, ObjectKind, ResolvedSchema};
+use ibcmd_ir::{db_object_codec, ir::DbWriteCompat};
 use ibcmd_restructure::brace_list;
 
 #[path = "attribute_export.rs"]
@@ -61,60 +36,54 @@ pub fn typed_header(
     ])
 }
 
-/// The `{27,...}` attribute body of an element's `<Properties>`.
+/// The unwrapped attribute body for the owner-independent corpus comparison.
+/// The bare tabular-section attribute has fill fields and no owner-specific
+/// tail. The audit compares native headers and ignores wrapper properties.
 pub fn attribute_body(
     uuid: &str,
     properties: &Element,
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    attribute_body_with_type_pattern(uuid, properties, context, None)
+    let kind = ObjectKind::ReportTabularSectionAttribute;
+    let profile = super::profile_for_version(&context.version)?;
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
+    let mut properties = properties.clone();
+    properties.children.retain(|child| {
+        schema.field_by_xml(&child.name).is_some_and(|field| {
+            !matches!(
+                field.brace,
+                BraceSlot::HeaderBelonging | BraceSlot::HeaderExtendedObject
+            )
+        })
+    });
+    let attribute = Element {
+        name: kind.xml_name().to_owned(),
+        attrs: vec![("uuid".to_owned(), uuid.to_owned())],
+        children: vec![properties],
+        ..Element::default()
+    };
+    let ir = super::decode_metadata_element_with_profile(&attribute, kind, profile, context)?;
+    let mut body = db_object_codec::encode_attribute_body(&ir, schema, &ContextResolver(context))?;
+    super::objects::parts::restore_crlf(&mut body);
+    Ok(body)
 }
 
-/// Compile the ordinary attribute body with an explicitly inherited pattern
-/// instead of a source Type. This is used for adopted constants whose Type
-/// is uncontrolled and omitted from the extension XML.
-pub(crate) fn attribute_body_with_type_pattern(
-    uuid: &str,
-    properties: &Element,
+/// Encode the whole inline item, including its kind-specific wrapper.
+pub(super) fn compile_inline_item(
+    element: &Element,
+    kind: ObjectKind,
     context: &DescriptorContext,
-    inherited_type_pattern: Option<&Brace>,
 ) -> Result<Brace> {
-    let fill_value = match properties.child("FillValue") {
-        // Owners without a fill value (constants) store the empty string.
-        None => empty_string_value(),
-        Some(value) => typed_value(Some(value), context)?,
-    };
-    Ok(brace_list![
-        Brace::num(27),
-        match inherited_type_pattern {
-            Some(pattern) => brace_list![Brace::num(2), md_base(uuid, properties), pattern.clone()],
-            None => typed_header(uuid, properties, context)?,
-        },
-        bool_prop(properties, "PasswordMode")?,
-        localized_prop(properties, "Format"),
-        localized_prop(properties, "ToolTip"),
-        bool_prop(properties, "MarkNegatives")?,
-        string_prop(properties, "Mask"),
-        bool_prop(properties, "MultiLine")?,
-        typed_value(properties.child("MinValue"), context)?,
-        typed_value(properties.child("MaxValue"), context)?,
-        choice_folders_and_items(properties.child_text("ChoiceFoldersAndItems"))?,
-        Brace::uuid(&form_uuid(
-            properties.child_text("ChoiceForm").unwrap_or_default(),
-            context
-        )?),
-        quick_choice(properties.child_text("QuickChoice"))?,
-        fill_checking(properties.child_text("FillChecking"))?,
-        choice_parameter_links(properties.child("ChoiceParameterLinks"), context)?,
-        link_by_type(properties.child("LinkByType"), context)?,
-        choice_parameters(properties.child("ChoiceParameters"), context)?,
-        bool_prop(properties, "ExtendedEdit")?,
-        localized_prop(properties, "EditFormat"),
-        fill_value,
-        bool_prop(properties, "FillFromFillingValue")?,
-        create_on_input(properties.child_text("CreateOnInput"))?,
-        choice_history_on_input(properties.child_text("ChoiceHistoryOnInput"))?,
-    ])
+    let profile = super::profile_for_version(&context.version)?;
+    let ir = super::decode_metadata_element_with_profile(element, kind, profile, context)?;
+    let mut item = db_object_codec::encode_attribute_item(
+        &ir,
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &ContextResolver(context),
+    )?;
+    super::objects::parts::restore_crlf(&mut item);
+    Ok(item)
 }
 
 /// A `true`/`false` property as `1`/`0`; absent is `0`.

@@ -8,7 +8,10 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
-pub use reader::{ReaderLimits, SourceTreeReader, read_source_tree, read_source_tree_strict};
+pub use reader::{
+    BootstrapTemplate, ReaderLimits, SourceTreeReader, read_bootstrap_inventory, read_source_tree,
+    read_source_tree_strict,
+};
 #[doc(hidden)]
 pub use writer::rename_directory_new;
 pub use writer::{SourceTreeWriter, publish_new, publish_new_with_limits};
@@ -260,13 +263,57 @@ impl SourceTree {
         &self.entries
     }
     pub fn validate(&self) -> Result<(), SourceTreeError> {
-        if self.entries.len() > MAX_SOURCE_FILES {
+        self.validate_with_templates(&[])
+    }
+
+    fn validate_with_templates(
+        &self,
+        templates: &[BootstrapTemplate],
+    ) -> Result<(), SourceTreeError> {
+        if self.entries.len() + templates.len() > MAX_SOURCE_FILES {
             return Err(SourceTreeError::TooManyFiles);
         }
-        count_directories(&self.entries, MAX_SOURCE_DIRECTORIES)?;
+        let paths = self
+            .entries
+            .iter()
+            .map(SourceEntry::path)
+            .chain(templates.iter().map(|template| &template.path));
+        count_path_directories(paths.clone(), MAX_SOURCE_DIRECTORIES)?;
         let mut folded = BTreeMap::new();
+        for path in paths.clone() {
+            let fold = path
+                .as_str()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            if let Some(old) = folded.insert(fold, path.clone()) {
+                return Err(SourceTreeError::PathConflict {
+                    first: old,
+                    second: path.clone(),
+                });
+            }
+        }
+        for path in paths {
+            for p in path
+                .as_str()
+                .match_indices('/')
+                .map(|(i, _)| &path.as_str()[..i])
+            {
+                let parent_fold = p.chars().flat_map(char::to_lowercase).collect::<String>();
+                if let Some(previous) = folded.get(&parent_fold) {
+                    return Err(SourceTreeError::PathConflict {
+                        first: previous.clone(),
+                        second: path.clone(),
+                    });
+                }
+            }
+        }
         let mut uuids = BTreeMap::new();
-        let mut total = 0usize;
+        let mut provenance_uuids = BTreeMap::new();
+        let mut total = templates
+            .iter()
+            .map(|template| template.size)
+            .sum::<usize>();
         for e in &self.entries {
             total = total
                 .checked_add(e.bytes.len())
@@ -274,37 +321,6 @@ impl SourceTree {
             if total > MAX_SOURCE_RETAINED_BYTES {
                 return Err(SourceTreeError::TotalTooLarge);
             }
-            let fold = e
-                .path
-                .as_str()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .collect::<String>();
-            if let Some(old) = folded.insert(fold, e.path.clone()) {
-                return Err(SourceTreeError::PathConflict {
-                    first: old,
-                    second: e.path.clone(),
-                });
-            }
-        }
-        for e in &self.entries {
-            for p in e
-                .path
-                .as_str()
-                .match_indices('/')
-                .map(|(i, _)| &e.path.as_str()[..i])
-            {
-                let parent_fold = p.chars().flat_map(char::to_lowercase).collect::<String>();
-                if let Some(previous) = folded.get(&parent_fold) {
-                    return Err(SourceTreeError::PathConflict {
-                        first: previous.clone(),
-                        second: e.path.clone(),
-                    });
-                }
-            }
-        }
-        let mut provenance_uuids = BTreeMap::new();
-        for e in &self.entries {
             if let Some(u) = e.uuid {
                 let scope = if e.path.as_str().starts_with(".ibcmd-provenance/") {
                     &mut provenance_uuids
@@ -324,11 +340,18 @@ impl SourceTree {
     }
 }
 fn count_directories(entries: &[SourceEntry], maximum: usize) -> Result<(), SourceTreeError> {
+    count_path_directories(entries.iter().map(SourceEntry::path), maximum)
+}
+
+fn count_path_directories<'a>(
+    paths: impl Iterator<Item = &'a SourcePath>,
+    maximum: usize,
+) -> Result<(), SourceTreeError> {
     let mut directories = BTreeMap::<String, String>::new();
     directories.insert(String::new(), String::new());
-    for entry in entries {
-        for (index, _) in entry.path.as_str().match_indices('/') {
-            let raw = entry.path.as_str()[..index].to_owned();
+    for path in paths {
+        for (index, _) in path.as_str().match_indices('/') {
+            let raw = path.as_str()[..index].to_owned();
             let fold = raw.chars().flat_map(char::to_lowercase).collect::<String>();
             if let Some(old) = directories.insert(fold, raw.clone())
                 && old != raw

@@ -386,9 +386,8 @@ fn encode_version_token(token: &str, label: &str) -> Result<Brace> {
     Ok(Brace::num(parts[0] * 10_000 + parts[1] * 100 + parts[2]))
 }
 
-/// The root and form share the vocabulary but use different type IDs.
-/// Never accept a form's typed entries in the configuration record.
-fn decode_configuration_purposes(
+/// Configuration and BasicForm store the same typed ApplicationUsePurpose list.
+fn decode_use_purposes(
     node: &Brace,
     map: &ibcmd_format_schema::ValueMap,
     label: &str,
@@ -397,7 +396,9 @@ fn decode_configuration_purposes(
     let [count, entries @ ..] = as_list(node, label)? else {
         bail!("{label}: missing count");
     };
-    if usize::try_from(as_i64(count, label)?)? != entries.len() {
+    let count = usize::try_from(as_i64(count, label)?)
+        .map_err(|_| anyhow!("{label}: invalid use purposes count"))?;
+    if count != entries.len() {
         bail!("{label}: count mismatch");
     }
     let mut values = Vec::with_capacity(entries.len());
@@ -405,7 +406,9 @@ fn decode_configuration_purposes(
         let [marker, class, code] = as_list(entry, label)? else {
             bail!("{label}: malformed entry");
         };
-        if as_str(marker, label)? != "#" || as_atom(class, label)? != USE_PURPOSE_CLASS_ID {
+        if as_str(marker, label)? != "#"
+            || !as_atom(class, label)?.eq_ignore_ascii_case(USE_PURPOSE_CLASS_ID)
+        {
             bail!("{label}: unexpected entry type");
         }
         values.push(crate::typed_value::decode_enum_xml_str(code, map)?);
@@ -426,9 +429,10 @@ pub fn decode_record_field(
         bail!("{label} is not a single record field");
     }
     match (spec.id, spec.value_kind) {
-        (F_USE_PURPOSES, ValueKind::EnumList(map)) => {
-            decode_configuration_purposes(node, map, label)
-        }
+        (
+            F_USE_PURPOSES | ibcmd_format_schema::basic_form::F_USE_PURPOSES,
+            ValueKind::EnumList(map),
+        ) => decode_use_purposes(node, map, label),
         (F_DEFAULT_ROLES | F_CONTENT, ValueKind::DesignTimeRefList { expected_kind }) => {
             if as_list(node, label)?.len() < 2 {
                 bail!("{label}: missing design-time list count");
@@ -458,8 +462,10 @@ fn encode_record_field(
     use ibcmd_format_schema::{
         configuration::F_USE_PURPOSES, configuration_root::USE_PURPOSE_CLASS_ID,
     };
-    if spec.id == F_USE_PURPOSES
-        && let (IrValue::EnumList(values), ValueKind::EnumList(map)) = (value, spec.value_kind)
+    if matches!(
+        spec.id,
+        F_USE_PURPOSES | ibcmd_format_schema::basic_form::F_USE_PURPOSES
+    ) && let (IrValue::EnumList(values), ValueKind::EnumList(map)) = (value, spec.value_kind)
     {
         let mut items = Vec::with_capacity(1 + values.len());
         items.push(Brace::num(values.len() as i64));

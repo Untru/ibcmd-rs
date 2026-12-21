@@ -98,16 +98,15 @@ Identity policy by revision:
 | Identity | Shape | Allowed in |
 |---|---|---|
 | legacy | `{0,0,<uuid>}` | V0, V1 |
-| current | `{1,0,<uuid>}` | V1, V2, V3 |
+| current | `{1,0,<uuid>}` | V1, V2, V3, fixed 8.5.4 layout |
 
 Writer canonicalizes the identity to `{1,0,<uuid>}`. Legacy identity is
 accepted for reading only.
 
 ## 4. Revision table
 
-Revisions are wire layouts of the same `MdObject` semantic header. They are
-ordered by tag: V0 (`0`) → V1 (`1`) → V2 (`2`) → V3 (`3`). Unknown tags fail
-closed.
+`MD_HEADER_REVISIONS` defines V0 through V3. The 8.5.4 adapter maps one
+fixed layout with tag `4` to V3. Unknown layouts fail closed.
 
 | Revision | Tag | Identity policy | Tail after `comment` | Write |
 |---|---:|---|---|---|
@@ -115,6 +114,7 @@ closed.
 | V1 | `1` | legacy or current | `belonging, N, (guid, state) * N` | decode-only |
 | V2 | `2` | current only | `belonging, N, (guid, state) * N, extendedUuid` | V2/V3 |
 | V3 | `3` | current only | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M` | V3 (canonical) |
+| V4 (8.5.4) | `4` | current only | `belonging, 0, extendedUuid, 0, 0, 3` | XML 2.22 descriptor adapter |
 
 Writer support is deliberately narrower than reader support: legacy V0/V1 are
 never emitted; canonical output is V3; V2 can be emitted when the target
@@ -336,8 +336,8 @@ meanings:
 
 ### Reader
 
-The reader is section-driven by the declarative revision table. It never
-contains a separate parser per revision:
+The reader uses the section order in the revision table. It applies the
+rule for tag `4` below before looking up the revision.
 
 1. unwrap a two-member configuration wrapper `{0,{...}}`;
 2. read the revision tag and dispatch to the revision spec;
@@ -367,18 +367,17 @@ The writer takes a target `MdHeaderRevision`:
   projection (for example added values when targeting V2); no private
   downgrade logic is needed.
 
-Canonical write is V3. Adding a future V4 requires:
+### Tag `4` in 8.5.4 descriptors
 
-1. a new `MdHeaderRevision` constant (`V4`);
-2. one new row in the revision table describing its identity policy and tail
-   sections;
-3. if a new section kind appears, one new `HeaderSection` variant with reader
-   and writer arms;
-4. new class properties marked with `since: SchemaRevision::V4` so CF/XML/MDO
-   writers project them away when targeting V3.
+`decode_with_revision` accepts exactly 11 members for tag `4`. It checks the
+final `0,3`, validates the first nine members under V3 rules and reports V3.
+Both counts must be zero, so this layout cannot carry property states or
+added values.
 
-No existing revision branch or codec needs to be edited when V4 reuses existing
-section kinds.
+Both `WriteTarget` presets V3 and V4 emit a V3 header. V4 selects a different
+schema revision for field projection. When compiling XML 2.22 descriptors,
+`descriptor_for_dialect` changes the tag of matching nine-member V3 headers
+to `4` and appends `0,3`. Longer adoption tails stay in V3.
 
 ## 11. Platform behavior during revision upgrades
 
@@ -406,7 +405,7 @@ Observed platform (8.3.27.2170) behavior:
 
 The following are rejected:
 
-- unknown header revision tag (for example tag `4` before V4 is declared);
+- an unknown tag or a tag `4` header with the wrong length or suffix.
 - V0 with current identity `{1,0,U}` or any tail fields;
 - V1/V2/V3 with an identity forbidden by that revision;
 - malformed identity (wrong arity, member 1 not `0`, bad UUID);
@@ -432,8 +431,7 @@ two-member `{0,{...}}` is a wrapper; a V0 header has at least five members.
   `MD_HEADER_REVISIONS`, `MD_OBJECT`, `STYLE`).
 - Canonical codec: `crates/ibcmd-ir/src/md_header.rs`
   (`MdObjectHeader::decode`, `decode_with_revision`, `encode_to`).
-- Focused tests: `crates/ibcmd-ir/tests/md_object_revisions.rs`
-  (11 tests):
+- `crates/ibcmd-ir/tests/md_object_revisions.rs` covers these cases.
   - V0 raw form header and Configuration wrapper;
   - V0 inside a schema-driven tuple round-trip;
   - V1 with legacy pairs (both identities) → V3 defaults;
@@ -443,7 +441,13 @@ two-member `{0,{...}}` is a wrapper; a V0 header has at least five members.
   - malformed/unknown headers fail closed;
   - legacy revisions are decode-only;
   - Style pilot fields and transient `style`/`suppressObject`;
-  - XML/MDO downgrade by dropping V4-only fields.
+  - V3 header output for both `WriteTarget` presets.
+- `crates/ibcmd-schema/src/metadata_record_upgrades.rs` defines the `file_854`
+  layout used by `crates/ibcmd-metadata-model/src/metadata_model/mod.rs`.
+- `crates/ibcmd-ir/tests/simple_flat_mdobjects.rs` constructs a `CommonTemplate`
+  row with record tag `5` and header tag `4`. The XML and EDT codec tests use
+  synthetic V4 fields to check projection. The platform samples below cover
+  V0 through V3.
 - Unit tests in `crates/ibcmd-format-schema/src/md_object.rs`:
   revision table completeness, Style inheritance/transients, schema revision
   projection.

@@ -1,11 +1,10 @@
 use super::{
     BTreeMap, BTreeSet, CATALOG_OWNER_FIELD_CODE_LENGTH, CATALOG_OWNER_FIELD_DESCRIPTION_LENGTH,
     CATALOG_OWNER_FIELD_HIERARCHICAL, CATALOG_OWNER_FIELD_HIERARCHY_TYPE,
-    CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject, ConfigurationProperties,
-    ConfigurationRootChildObject, ConfigurationRootLayout, ConfigurationRootReference,
-    ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
-    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, FormSourceReference,
-    INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY, InfobaseConfigSourceVersion,
+    CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject,
+    ConfigurationRootChildObject, ConfigurationRootLayout, ConstantValueType,
+    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
+    DefinedTypeIndexFields, FormSourceReference, InfobaseConfigSourceVersion,
     InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
     InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
     MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, Path, PathBuf,
@@ -15,31 +14,27 @@ use super::{
     chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
     contains_metadata_header_uuid_between, decode_owner_graph_for_family_parser,
     enclosing_metadata_header_for_code, form_source_reference_name, inflate_raw_deflate,
-    information_register_periodicity_xml, information_register_uuid_is_zero,
-    information_register_write_mode_xml, is_defined_type_metadata_text, is_form_metadata_text,
-    is_metadata_header_marker, is_offset_inside_metadata_object_code, is_template_metadata_text,
-    is_uuid_text, looks_like_graphical_scheme_blob_text, metadata_header_field_index,
+    information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
+    is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
+    looks_like_graphical_scheme_blob_text, metadata_header_field_index,
     metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
     metadata_object_field_candidates_around_header, metadata_object_fields,
     metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
     nested_command_headers_for_owner_from_text, nested_headers_with_offsets_from_text,
     nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
     owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
-    parse_1c_bool_flag, parse_1c_quoted_string, parse_1c_synonyms,
-    parse_chart_direct_object_reference, parse_common_attribute_content,
-    parse_common_attribute_declared_auto_use, parse_defined_type_properties_from_text,
-    parse_design_time_reference, parse_document_journal_registered_documents,
-    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
-    parse_help_blob_pages, parse_http_service_url_templates_from_text,
-    parse_information_register_child_payload, parse_information_register_child_value_types,
-    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_information_register_uuid,
-    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
-    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
-    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
-    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
-    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
-    uuid_like_values,
+    parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
+    parse_document_journal_registered_documents, parse_enum_values_from_text,
+    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
+    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
+    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
+    parse_information_register_owner_fields, parse_information_register_owner_header,
+    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
+    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
+    parse_uuid_field, preceding_metadata_header_for_code,
+    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
+    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -110,9 +105,7 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
 /// the declaration can only remove synthesized names the platform never wrote.
 fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
     if kind == "InformationRegister" {
-        // Same slot `parse_information_register_owner_properties` already
-        // reads for the register's own `InformationRegisters/<name>.xml`
-        // (`UseStandardCommands`, logical field 7). Confirmed missing here
+        // Use the same property as the register's own descriptor. Confirmed missing here
         // specifically on ERP УХ 3.2.12.6,
         // `InformationRegisters/СоответствиеВнутригрупповыхПоказателей`
         // (`UseStandardCommands=false`): every `Subsystems/.../Ext/
@@ -121,7 +114,9 @@ fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeade
         // `0:<uuid>` sentinel, because this function returned `None` (falling
         // back to the default `true`) for every kind but `Catalog`.
         let fields = parse_information_register_owner_fields(text, header)?;
-        return parse_1c_bool_field(Some(fields.logical.get(7)?));
+        return parse_1c_bool_field(
+            fields.get(ibcmd_format_schema::basic_db_object::F_USE_STANDARD_COMMANDS),
+        );
     }
     if kind == "Report" {
         // Same slot `parse_report_properties_from_text` reads for the report's
@@ -230,9 +225,7 @@ fn metadata_owners_declared(kind: &str, text: &str, header: &MetadataHeader) -> 
 }
 
 /// Whether an information register declares
-/// `<WriteMode>RecorderSubordinate</WriteMode>`, off logical field 5 -- the
-/// same slot `parse_information_register_owner_properties` reads for the
-/// register's own `InformationRegisters/<name>.xml`. `None` for every other
+/// `<WriteMode>RecorderSubordinate</WriteMode>`. `None` for every other
 /// kind and whenever the slot does not decode to one of the two declared write
 /// modes.
 fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
@@ -240,7 +233,13 @@ fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader
         return None;
     }
     let fields = parse_information_register_owner_fields(text, header)?;
-    Some(information_register_write_mode_xml(fields.logical.get(5)?)? == "RecorderSubordinate")
+    use ibcmd_format_schema::information_register::{F_WRITE_MODE, WRITE_MODE_VALUES};
+    Some(
+        WRITE_MODE_VALUES
+            .from_brace(fields.get(F_WRITE_MODE)?.trim())?
+            .xml?
+            == "RecorderSubordinate",
+    )
 }
 
 // What a dynamic list's field universe and a constants set's `<UseAlways>`
@@ -271,6 +270,7 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
     rows: &[MetadataTextRow],
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
+    extension: Option<&super::extension::ExtensionContext>,
 ) -> MetadataFieldDeclarationIndex {
     let mut index = MetadataFieldDeclarationIndex::default();
     // Only the configuration's own root row is parsed: it carries the class
@@ -278,7 +278,7 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
     index.english_script = rows.iter().any(|row| {
         row.text.contains(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID)
             && configuration_root_fields(&row.text)
-                .is_some_and(|(fields, _)| fields.get(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::SCRIPT_VARIANT_SLOT)
+                .is_some_and(|fields| fields.get(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::SCRIPT_VARIANT_SLOT)
                     .and_then(|field| ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::from_record_code(field.trim()))
                     == Some(ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::English))
     });
@@ -302,10 +302,8 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
     // Every row is read on its own, in parallel; the index is filled in row
     // order, so a later row still wins a shared key exactly as the
     // sequential walk had it.
-    let extension = super::extension::active();
-    let per_row = |row: &MetadataTextRow| {
-        field_declarations_of_row(row, object_refs, type_index, extension.as_deref())
-    };
+    let per_row =
+        |row: &MetadataTextRow| field_declarations_of_row(row, object_refs, type_index, extension);
     let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
         .unwrap_or_else(|_| rows.iter().map(per_row).collect());
     // The type sides of all rows first, then the declarations: the two
@@ -460,9 +458,19 @@ fn field_declarations_of_row(
             RowFieldDeclaration::Table(format!("Catalog.{}", header.name), declared)
         }),
         "InformationRegister" => {
-            information_register_declared_standard_attributes(&row.text, header).map(|declared| {
-                RowFieldDeclaration::Table(format!("InformationRegister.{}", header.name), declared)
-            })
+            information_register_declared_standard_attributes(&row.text, header).map(
+                |mut declared| {
+                    // Both the writer's default and a saved CFE's prior value
+                    // occupy this member. Only a controlled value is authoritative.
+                    if !controls("InformationRegisterPeriodicity") {
+                        declared.periodical = None;
+                    }
+                    RowFieldDeclaration::Table(
+                        format!("InformationRegister.{}", header.name),
+                        declared,
+                    )
+                },
+            )
         }
         "CommonAttribute" => common_attribute_declared_content(&row.text, object_refs)
             .map(|content| RowFieldDeclaration::CommonAttribute(header.name.clone(), content)),
@@ -552,7 +560,9 @@ fn metadata_child_declares_password_mode(
     marker_start: usize,
     child_uuid: &str,
 ) -> Option<bool> {
-    for fields in metadata_object_field_candidates_around_header(text, marker_start, child_uuid) {
+    for (_, fields) in
+        metadata_object_field_candidates_around_header(text, marker_start, child_uuid)
+    {
         let Some(header_index) = metadata_header_field_index(&fields, child_uuid) else {
             continue;
         };
@@ -564,6 +574,201 @@ fn metadata_child_declares_password_mode(
         }
     }
     None
+}
+
+#[cfg(test)]
+#[test]
+fn common_attribute_field_index_applies_auto_use_and_content_overrides() {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, common_attribute, md_object};
+    use ibcmd_ir::ir::CommonAttributeContentItemIr;
+    use ibcmd_ir::{IrObject, IrValue, MapResolver};
+
+    let attribute = "10000000-0000-4000-8000-000000000001";
+    let catalog = "10000000-0000-4000-8000-000000000002";
+    let table = "Catalog.Items";
+    let mut resolver = MapResolver::default();
+    resolver.insert(table, catalog);
+    let names = BTreeMap::from([
+        (attribute.to_owned(), "CommonAttribute.Shared".to_owned()),
+        (catalog.to_owned(), table.to_owned()),
+    ]);
+
+    // The form reader uses covers() to decide whether List.Shared gets a '~'.
+    // Keep AuthenticationSeparation at its default while changing AutoUse.
+    for (auto_use, usage, expected) in [
+        ("Use", None, true),
+        ("DontUse", None, false),
+        ("Use", Some("Auto"), true),
+        ("DontUse", Some("Auto"), false),
+        ("Use", Some("DontUse"), false),
+        ("DontUse", Some("Use"), true),
+    ] {
+        let mut object = IrObject::new(ObjectKind::CommonAttribute, attribute);
+        object.set(md_object::F_NAME, IrValue::Str("Shared".into()));
+        object.set(
+            common_attribute::F_AUTO_USE,
+            IrValue::Enum(Some(auto_use.into())),
+        );
+        if let Some(mode) = usage {
+            object.set(
+                common_attribute::F_CONTENT,
+                IrValue::CommonAttributeContent(vec![CommonAttributeContentItemIr {
+                    metadata: table.into(),
+                    use_mode: mode.into(),
+                    conditional_separation: String::new(),
+                }]),
+            );
+        }
+        let tree = ibcmd_ir::brace_codec::encode_common_attribute_row(
+            &object,
+            ProfileId::V8_3_27,
+            &resolver,
+        )
+        .unwrap();
+        let text = ibcmd_restructure::brace::serialize(&tree);
+        let row = super::metadata_text_row_from_text(attribute, text).unwrap();
+        let index = build_metadata_field_declaration_index_from_texts(
+            &[row],
+            &names,
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            index.common_attribute("Shared").unwrap().covers(table),
+            expected,
+            "AutoUse={auto_use}, Content.Use={usage:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn common_attribute_field_index_refuses_unknown_declarations() {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, md_object};
+    use ibcmd_ir::{IrObject, IrValue, MapResolver};
+    use ibcmd_restructure::brace::{Brace, serialize};
+    use ibcmd_schema::common_attribute as layout;
+
+    let mut object = IrObject::new(
+        ObjectKind::CommonAttribute,
+        "10000000-0000-4000-8000-000000000001",
+    );
+    object.set(md_object::F_NAME, IrValue::Str("Shared".into()));
+    let row = ibcmd_ir::brace_codec::encode_common_attribute_row(
+        &object,
+        ProfileId::V8_3_27,
+        &MapResolver::default(),
+    )
+    .unwrap();
+    let read = |row: &Brace| common_attribute_declared_content(&serialize(row), &BTreeMap::new());
+    assert!(read(&row).is_some());
+
+    // Neither the content revision nor another separation switch can stand
+    // in for an unknown AutoUse. A short record is not a known revision.
+    for (slot, value) in [
+        (layout::AutoUse::SLOT, Brace::num(99)),
+        (
+            layout::CONTENT_SLOT,
+            Brace::list(vec![Brace::num(1), Brace::num(0)]),
+        ),
+    ] {
+        let mut invalid = row.clone();
+        invalid.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+            .as_list_mut()
+            .unwrap()[slot] = value;
+        assert!(read(&invalid).is_none());
+    }
+    let mut short = row;
+    short.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+        .as_list_mut()
+        .unwrap()
+        .pop();
+    assert!(read(&short).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn adopted_register_period_uses_base_only_when_uncontrolled() {
+    use super::extension::{AdoptedHeader, ExtensionContext, ResolvedIndexes, properties};
+    use super::tests::{
+        exact_information_register_root_for_test, information_register_owner_tail_for_test,
+    };
+    use std::sync::Arc;
+
+    let own = "10000000-0000-4000-8000-000000000001";
+    let base_id = "10000000-0000-4000-8000-000000000002";
+    let row = |periodicity: &str| {
+        let text = exact_information_register_root_for_test(
+            own,
+            &information_register_owner_tail_for_test(periodicity),
+        );
+        MetadataTextRow {
+            file_name: own.into(),
+            header: Some(super::parse_metadata_header_from_text(&text, own).unwrap()),
+            text,
+            kind: Some("InformationRegister".into()),
+            object_code: None,
+            folder: Some("InformationRegisters"),
+        }
+    };
+    let property =
+        properties::guid_for("InformationRegister", "InformationRegisterPeriodicity").unwrap();
+    let names = BTreeMap::from([(own.to_owned(), "InformationRegister.Prices".to_owned())]);
+    let effective = |row: &MetadataTextRow, state: Option<u8>, periodical: Option<bool>| {
+        let header = AdoptedHeader {
+            uuid: own.into(),
+            properties: state
+                .into_iter()
+                .map(|s| (property.to_owned(), s))
+                .collect(),
+            extended_object: Some(base_id.into()),
+            added_values: Vec::new(),
+        };
+        let mut context = ExtensionContext::new([header]);
+        if let Some(periodical) = periodical {
+            let base = ResolvedIndexes {
+                object_refs: [(base_id.into(), "InformationRegister.Original".into())].into(),
+                main_source_root: Some("base".into()),
+                table_fields: [(
+                    base_id.into(),
+                    MetadataTableStandardAttributes {
+                        periodical: Some(periodical),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            };
+            context = context.with_base_provider(Some(Arc::new(move || Some(base.clone()))));
+        }
+        let mut declarations = build_metadata_field_declaration_index_from_texts(
+            std::slice::from_ref(row),
+            &names,
+            &BTreeMap::new(),
+            Some(&context),
+        );
+        context
+            .inherit_table_fields(&mut declarations, &names)
+            .unwrap();
+        declarations.tables["InformationRegister.Prices"].periodical
+    };
+    // The extension owner stores Nonperiodical even when the base declares Day.
+    let placeholder = row("Nonperiodical");
+    assert_eq!(effective(&placeholder, None, Some(true)), Some(true));
+    assert_eq!(effective(&placeholder, None, None), None);
+    assert_eq!(effective(&placeholder, Some(2), Some(true)), Some(false));
+    // A reference CFE can carry a previously stored Day value. Whether that
+    // value declares a field depends on control, not the physical value alone.
+    let day = row("Day");
+    assert_eq!(effective(&day, Some(0), Some(false)), Some(false));
+    assert_eq!(effective(&day, Some(3), Some(false)), Some(true));
+    assert_eq!(effective(&day, None, None), None);
+    assert_eq!(
+        build_metadata_field_declaration_index_from_texts(&[day], &names, &BTreeMap::new(), None)
+            .tables["InformationRegister.Prices"]
+            .periodical,
+        Some(true)
+    );
 }
 
 #[cfg(test)]
@@ -635,17 +840,16 @@ fn catalog_declared_standard_attributes(
     })
 }
 
-/// The register's `<InformationRegisterPeriodicity>`, off the slot
-/// `parse_information_register_owner_properties` reads for the register's own
-/// `InformationRegisters/<name>.xml`.
+/// Nonperiodical registers have no Period field for a dynamic list to resolve.
 fn information_register_declared_standard_attributes(
     text: &str,
     header: &MetadataHeader,
 ) -> Option<MetadataTableStandardAttributes> {
     let fields = parse_information_register_owner_fields(text, header)?;
-    let periodicity = information_register_periodicity_xml(
-        fields.get(INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY)?,
-    )?;
+    use ibcmd_format_schema::information_register::{F_PERIODICITY, PERIODICITY_VALUES};
+    let periodicity = PERIODICITY_VALUES
+        .from_brace(fields.get(F_PERIODICITY)?.trim())?
+        .xml?;
     Some(MetadataTableStandardAttributes {
         periodical: Some(periodicity != "Nonperiodical"),
         ..MetadataTableStandardAttributes::default()
@@ -704,30 +908,45 @@ fn constant_declared_pattern_type_uuid(detail: Option<&str>) -> Option<String> {
     parse_uuid_field(entry.get(1)?.trim())
 }
 
-/// `<AutoUse>` and `<Content>` off the same record
-/// `parse_common_attribute_properties_from_text` writes them from.
+/// Read just the two fields used by form declarations. An unreadable declaration
+/// must not hide the attribute on any table.
 fn common_attribute_declared_content(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<MetadataCommonAttributeContent> {
+    use ibcmd_format_schema::{SlotAccounting, common_attribute as attribute};
+    use ibcmd_metadata_model::metadata_model::simple::export::common_attribute_content_by_id;
+    use ibcmd_schema::common_attribute::{AutoUse, ContentUse};
+
     let fields = metadata_object_fields(text)?;
-    if fields.first().map(|field| field.trim()) != Some("5") {
+    let revision = attribute::BASE.revision;
+    if fields.len() != revision.arity || fields.first()?.trim() != revision.revision_tag {
         return None;
     }
-    let use_fields = fields
-        .get(2)
-        .and_then(|field| split_1c_braced_fields(field, 0));
-    let auto_use = match parse_common_attribute_declared_auto_use(&fields, use_fields.as_deref())? {
-        "Use" => true,
-        "DontUse" => false,
-        // `AutoUse` itself is unobserved on the stand and its meaning for a
-        // table the content does not name is unevidenced: refused, not guessed.
-        _ => return None,
+    let field = |id| {
+        let index = revision
+            .slots
+            .iter()
+            .position(|slot| *slot == SlotAccounting::Field(id))?;
+        Some(fields.get(index)?.trim())
     };
-    let content = parse_common_attribute_content(use_fields.as_deref()?, object_refs)
-        .into_iter()
-        .map(|item| (item.metadata, item.use_mode == "Use"))
-        .collect();
+    let declared = attribute::AUTO_USE_VALUES.from_brace(field(attribute::F_AUTO_USE)?)?;
+    let auto_use = AutoUse::from_code(declared.brace.parse().ok()?)? == AutoUse::Use;
+    let node =
+        ibcmd_restructure::brace::parse_row_strict(field(attribute::F_CONTENT)?.as_bytes()).ok()?;
+    let mut content = BTreeMap::new();
+    for item in common_attribute_content_by_id(&node).ok()? {
+        let Some(table) = object_refs.get(&item.metadata) else {
+            continue;
+        };
+        let mode = attribute::CONTENT_USE_VALUES.from_xml(Some(&item.use_mode))?;
+        let used = match ContentUse::from_code(mode.brace.parse().ok()?)? {
+            ContentUse::Auto => auto_use,
+            ContentUse::Use => true,
+            ContentUse::DontUse => false,
+        };
+        content.insert(table.clone(), used);
+    }
     Some(MetadataCommonAttributeContent { auto_use, content })
 }
 
@@ -936,7 +1155,7 @@ pub(super) fn build_configuration_root_object_reference_index_from_texts(
 ) -> BTreeMap<String, String> {
     let mut index = object_refs.clone();
     for row in rows {
-        if row.object_code != Some(0) || !is_defined_type_metadata_text(&row.text, &row.file_name) {
+        if row.object_code != Some(0) || DefinedTypeIndexFields::from_row(row).is_none() {
             continue;
         }
         let Some(header) = row.header.as_ref() else {
@@ -1725,17 +1944,25 @@ pub(super) fn standalone_child_reference(
             child.name
         ));
     }
-    if owner_kind == "Task"
-        && is_offset_inside_metadata_object_code(text, marker_start, 4)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+    if owner_kind == ibcmd_format_schema::task::KIND
+        && is_offset_inside_attribute_body(text, marker_start)
     {
-        return Some(format!(
-            "Task.{owner_name}.AddressingAttribute.{}",
-            child.name
-        ));
+        // The historical wrapper shares its revision with ordinary task
+        // attributes. The parent collection identifies it without rewriting
+        // the stored record. Detached current items still have a unique tag.
+        let collection = ibcmd_format_schema::task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS;
+        if is_offset_inside_metadata_object_code(text, marker_start, 4)
+            || is_offset_inside_any_list_marker(text, marker_start, &[&format!("{{{collection},")])
+        {
+            return Some(format!(
+                "{owner_kind}.{owner_name}.{}.{}",
+                ibcmd_format_schema::ObjectKind::AddressingAttribute.xml_name(),
+                child.name
+            ));
+        }
     }
     if owner_kind == "DataProcessor"
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
         && is_offset_inside_tabular_section_attribute_list(text, marker_start)
         && let Some((tabular_section, tabular_end)) =
             preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)
@@ -1748,16 +1975,14 @@ pub(super) fn standalone_child_reference(
             tabular_section.name, child.name
         ));
     }
-    if owner_kind == "DataProcessor"
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
-    {
+    if owner_kind == "DataProcessor" && is_offset_inside_attribute_body(text, marker_start) {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
             child.name
         ));
     }
     if metadata_kind_uses_code27_attributes(owner_kind)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -1766,7 +1991,7 @@ pub(super) fn standalone_child_reference(
     }
     if metadata_kind_uses_code4_attributes(owner_kind)
         && is_offset_inside_metadata_object_code(text, marker_start, 4)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -1775,7 +2000,7 @@ pub(super) fn standalone_child_reference(
     }
     if owner_kind == "BusinessProcess"
         && is_offset_inside_metadata_object_code(text, marker_start, 3)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
         && !is_offset_inside_metadata_object_code(text, marker_start, 8)
     {
         return Some(format!(
@@ -2339,10 +2564,8 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
 /// master flag. The one consumer needs the declaration order because it selects
 /// a dimension positionally.
 ///
-/// Order and flag both come from the metadata emitter's own calls -- the same
-/// header walk and the same `parse_information_register_child_payload` that
-/// decides what the register's `Dimension` elements say -- so the index cannot
-/// name a dimension the export does not write, nor order them differently.
+/// The header walk preserves declaration order. The attribute IR decoder
+/// validates each complete dimension and supplies its Master flag.
 pub(super) fn build_information_register_master_dimension_index_from_texts(
     rows: &[MetadataTextRow],
     type_index: &BTreeMap<String, String>,
@@ -2417,12 +2640,11 @@ fn information_register_master_dimension_entry(
             if !declared_dimension {
                 continue;
             }
-            let Some((_, properties)) = parse_information_register_child_payload(
+            let Some(master) = parse_information_register_dimension_payload(
                 &row.text,
                 marker_start,
                 &field,
                 &register.name,
-                "Dimension",
                 type_index,
                 object_refs,
                 form_refs,
@@ -2432,7 +2654,7 @@ fn information_register_master_dimension_entry(
                 continue;
             };
             decoded_dimensions += 1;
-            dimension_scan.push(Some((field.name, properties.master == Some(true))));
+            dimension_scan.push(Some((field.name, master)));
         }
         // An empty vector is a decoded declaration too: it proves the register
         // has no master dimensions. It is inserted only when every dimension
@@ -2602,15 +2824,11 @@ fn type_set_leaf_entry(
             // `row.kind` and was therefore empty on every configuration of the
             // stand.
             if row.object_code == Some(0)
-                && is_defined_type_metadata_text(&row.text, &row.file_name)
+                && let Some(fields) = DefinedTypeIndexFields::from_row(row)
             {
-                let properties =
-                    parse_defined_type_properties_from_text(&row.text, &header.uuid, type_index)
-                        .filter(|properties| !properties.value_types.is_empty())?;
-                return Some((
-                    format!("cfg:DefinedType.{}", header.name),
-                    properties.value_types,
-                ));
+                let leaves = fields.value_types(&header.uuid, type_index)?;
+                return (!leaves.is_empty())
+                    .then(|| (format!("cfg:DefinedType.{}", header.name), leaves));
             }
             // The characteristic type set of a chart of characteristic types is
             // the chart's own declared `<Type>`, read from the very same slot
@@ -2883,19 +3101,15 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     enum TemplateRow<'a> {
         /// The template row and whether it is a row of its own family (a
         /// `CommonTemplate`) rather than a child of some owner.
-        Template(MetadataHeader, bool),
+        Template(MetadataHeader, super::TemplateDeclaration),
         Owner(&'a MetadataTextRow, PathBuf),
     }
     let classify = |row: &'a MetadataTextRow| -> Option<TemplateRow<'a>> {
-        if is_template_metadata_text(&row.text, &row.file_name) {
-            let common = row
-                .kind
-                .as_deref()
-                .is_some_and(ibcmd_schema::metadata_kind::is_common_template_kind);
+        if let Some(declaration) = row.template_declaration() {
             return row
                 .header
                 .clone()
-                .map(|header| TemplateRow::Template(header, common));
+                .map(|header| TemplateRow::Template(header, declaration));
         }
         let (Some(kind), Some(folder), Some(header)) =
             (row.kind.as_deref(), row.folder, row.header.as_ref())
@@ -2913,11 +3127,11 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     let classified =
         parallel::install(|| metadata_texts.par_iter().map(classify).collect::<Vec<_>>())
             .unwrap_or_else(|_| metadata_texts.iter().map(classify).collect());
-    let mut templates = Vec::<(MetadataHeader, bool)>::new();
+    let mut templates = Vec::new();
     let mut owners = Vec::new();
     for row in classified.into_iter().flatten() {
         match row {
-            TemplateRow::Template(header, common) => templates.push((header, common)),
+            TemplateRow::Template(header, declaration) => templates.push((header, declaration)),
             TemplateRow::Owner(row, owner_path) => owners.push((row, owner_path)),
         }
     }
@@ -2947,12 +3161,14 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     // The root inventory decides which common templates exist at all; an
     // unlisted row is a stale store record the platform never exports.
     let root_order = super::build_configuration_root_child_order_from_texts(metadata_texts);
-    for (template, common) in templates {
+    for (template, declaration) in templates {
         let owner_matches = owner_paths_by_ref
             .get(&template.uuid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let orphaned = common && !root_order.is_empty() && !root_order.contains_key(&template.uuid);
+        let orphaned = declaration.common
+            && !root_order.is_empty()
+            && !root_order.contains_key(&template.uuid);
         let relative_path = if let [owner_path] = owner_matches {
             owner_path
                 .join("Templates")
@@ -2964,7 +3180,8 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
                 .with_extension("xml")
         };
         let body_id = format!("{}.0", template.uuid);
-        let template_type = template_template_type_from_metadata(&template)
+        let template_type = declaration
+            .template_type
             .or_else(|| {
                 rows_by_file_name
                     .get(body_id.as_str())
@@ -3133,41 +3350,6 @@ pub(super) fn infer_template_type_from_body(bytes: &[u8]) -> Option<&'static str
     }
 }
 
-pub(super) fn template_template_type_from_metadata(
-    header: &MetadataHeader,
-) -> Option<&'static str> {
-    template_type_from_code(header.template_type_code?)
-}
-
-pub(super) fn template_type_from_code(code: u32) -> Option<&'static str> {
-    match code {
-        0 => Some("SpreadsheetDocument"),
-        1 => Some("BinaryData"),
-        2 => Some("ActiveDocument"),
-        3 => Some("HTMLDocument"),
-        4 => Some("TextDocument"),
-        5 => Some("GeographicalSchema"),
-        6 => Some("DataCompositionSchema"),
-        7 => Some("DataCompositionAppearanceTemplate"),
-        // Confirmed on real ERP УХ 3.2.12.6 raw metadata via `cf extract` on
-        // two owned templates whose native XML declares
-        // `<TemplateType>GraphicalSchema</TemplateType>`:
-        // `DataProcessors/ВыполнениеМаршрутныхЛистов/Templates/МетодикаББВ`
-        // (uuid b882ff8c-b85a-4c2a-bcd9-4321c2dbb154) and
-        // `Reports/АнализСостоянияНалоговогоУчетаПоНДС/Templates/УчетНДС`
-        // (uuid 325ac0f9-1bc2-49d9-8a62-c9fe1a988830) both carry raw code 8
-        // (`{2,8,{3,{1,0,<uuid>},...}}`). Neither БСП demo/base nor УТ
-        // 11.5.27.75 ever writes this code among their owned templates, so it
-        // was previously unmapped and every such template fell back through
-        // body content-sniffing to `BinaryData` -- wrong, since a
-        // GraphicalSchema body is not always distinguishable as such by
-        // sniffing raw bytes.
-        8 => Some("GraphicalSchema"),
-        9 => Some("AddIn"),
-        _ => None,
-    }
-}
-
 pub(super) fn form_help_asset_paths(
     rows: &[ConfigRow],
     rows_by_file_name: &BTreeMap<&str, &ConfigRow>,
@@ -3268,12 +3450,7 @@ pub(super) fn extension_root_parts(
     header.uuid = uuid.to_string();
     let layout = parse_configuration_root_layout(text, uuid)?;
     let envelope = parse_configuration_root_envelope(text)?;
-    let contained_fields = split_1c_braced_fields(envelope.sections.first()?.trim(), 0)?;
-    let payload_fields = split_1c_braced_fields(contained_fields.get(1)?.trim(), 0)?;
-    if payload_fields.first()?.trim() != "1" {
-        return None;
-    }
-    let fields = split_1c_braced_fields(payload_fields.get(1)?.trim(), 0)?
+    let fields = configuration_section_properties(envelope.sections.first()?)?
         .iter()
         .map(|field| field.trim().to_owned())
         .collect();
@@ -3287,355 +3464,64 @@ pub(super) fn extension_root_parts(
     })
 }
 
-pub(super) fn parse_configuration_properties_from_text(
+/// The reference index needs the configuration's own compatibility and the
+/// extension mode used when the root carries only that second setting.
+pub(super) struct ConfigurationModes {
+    pub(super) own: Option<String>,
+    extension: Option<String>,
+}
+
+pub(super) fn configuration_modes(
     text: &str,
-    object_refs: &BTreeMap<String, String>,
     source_version: InfobaseConfigSourceVersion,
-) -> Option<ConfigurationProperties> {
-    let (fields, is_native_68_shape) = configuration_root_fields(text)?;
-    // Field 26 mirroring field 43 (`CompatibilityMode`, below) into
-    // `ConfigurationExtensionCompatibilityMode` is proven only for the
-    // genuine `{68,...}` shape -- three corpora, "none match their own field
-    // 43 ... under `configuration_compatibility_mode_xml`'s formula", i.e.
-    // field 26 was the only working coordinate for either property there.
-    // SSL/БСП 3.1.12.297's `{67,...}` short revision (which
-    // `configuration_root_fields` normalizes into this same 61-field shape,
-    // leaving fields 1..59 -- 26 and 43 among them -- at their original
-    // tuple positions) is a different record altogether: both `sslbase`'s
-    // and `ssl`-demo's copies carry `80324` at *both* fields 26 and 43, and
-    // native prints `CompatibilityMode` `Version8_3_24` (matching field 43
-    // directly, not mirrored) alongside `ConfigurationExtensionCompatibilityMode`
-    // `Version8_3_27` -- a value present nowhere in the tuple. `Version8_3_27`
-    // is exactly this reading platform's own build
-    // (`MAX_EVIDENCED_PACKED_PLATFORM_VERSION`, `ibcmd` 8.3.27.2214): the
-    // shorter `{67,...}` shape predates the extension-compatibility property,
-    // so a config still in that shape has no explicit value for it and the
-    // platform substitutes its own version when reading it back, while field
-    // 43 there -- unlike on the genuine `{68,...}` shape -- is this record's
-    // own faithful `CompatibilityMode` storage, not a stale alias of field 26.
-    //
-    // `configuration_root_fields` is a blind text search, not the
-    // uuid-anchored kind `configuration_root_property_fields` does: a
-    // coincidental `{67,` match elsewhere in the same text (e.g. an
-    // unrelated metadata header shaped `{67,{0,{3,...}}}`, 2 top-level
-    // members) also comes back with `is_native_68_shape == false` without
-    // ever having been the genuine, 60-field short Properties tuple.
-    // `normalize_short_configuration_root_property_fields` only pads to the
-    // full 61-field shape when the match really was `("67", 60)`; anything
-    // else it returns unchanged and short. Requiring the post-normalization
-    // length here tells the two apart instead of defaulting off of a match
-    // that was never this record to begin with.
-    let is_normalized_67_shape = !is_native_68_shape && fields.len() == 61;
-    // The platform that writes the export clamps a configuration's
-    // compatibility to its own edition: 8.3.27 prints `80501` as
-    // `Version8_3_27`, while 8.5 prints it as `Version8_5_1` (8.5.1.1150 BSP
-    // 3.2.1.356, both properties).
-    let ceiling = if source_version == InfobaseConfigSourceVersion::V2_21 {
-        PACKED_PLATFORM_VERSION_8_5_1
-    } else {
-        MAX_EVIDENCED_PACKED_PLATFORM_VERSION
+) -> Option<ConfigurationModes> {
+    use ibcmd_format_schema::configuration as cfg;
+
+    let header_uuid = parse_configuration_header_uuid(text)?;
+    let fields = configuration_root_fields(text)?;
+    let platform = ibcmd_platform_spec::platform::for_xml_version(source_version).ok()?;
+    let mode = |id| {
+        let field = fields.get(cfg::property_slot(id)?)?;
+        configuration_compatibility_mode_xml_under(field.trim(), platform.compatibility_packed())
     };
-    let stored_compatibility_mode = if is_native_68_shape {
-        fields
-            .get(26)
-            .and_then(|field| configuration_compatibility_mode_xml_under(field.trim(), ceiling))
+    // Native configurations export the reader's own extension mode, even
+    // when the two stored settings differ (config_compat). An adopted root
+    // instead carries the extension's setting (extension_roots).
+    let extension = if extension_root_row(text, &header_uuid) {
+        mode(cfg::F_CONFIG_EXT_COMPAT_MODE)
     } else {
-        None
+        Some(platform.compatibility_mode())
     };
-    // A configuration still in an 8.3.27 tuple keeps no extension
-    // compatibility 8.5 reads as its own, and 8.5 substitutes its own edition
-    // -- exactly as 8.3.27 does for the older `{67,...}` shape below. ERP УХ
-    // stores `80327` in field 26 and 8.5.1.1150 writes `Version8_5_1` for
-    // `ConfigurationExtensionCompatibilityMode` beside `Version8_3_27` for
-    // `CompatibilityMode`.
-    let tuple_8_5_1 = !text.contains("{68,") && !text.contains("{67,") && text.contains("{76,");
-    // An extension's root (its header adopted) stores its own compatibility
-    // in field 43 and the platform prints it (extension_roots fixtures, ИР:
-    // 80309 -> Version8_3_9); the edition below is a configuration's.
-    let extension_root = fields
-        .get(1)
-        .and_then(|field| field.find("{3,").map(|at| &field[at..]))
-        .and_then(ibcmd_dump_readers::extension::adoption::parse)
-        .is_some_and(|adoption| adoption.adopted);
-    let configuration_extension_compatibility_mode = if extension_root {
-        fields
-            .get(43)
-            .and_then(|field| configuration_compatibility_mode_xml_under(field.trim(), ceiling))
-    } else if source_version == InfobaseConfigSourceVersion::V2_21
-        && !tuple_8_5_1
-        && (is_native_68_shape || is_normalized_67_shape)
-    {
-        configuration_compatibility_mode_xml_under(
-            &PACKED_PLATFORM_VERSION_8_5_1.to_string(),
-            ceiling,
-        )
-    } else if is_native_68_shape {
-        // 8.3.27.2214 prints its own edition here whatever the tuple stores:
-        // field 43 holds the requested extension compatibility, yet
-        // Version8_3_27 comes back for 10/27, 27/10, 19/12, 21/24 (fields
-        // 26/43; fixtures `config_compat`), 8/27, 13..26 against 27, and 1Cv8
-        // 21/23. The corpora this reader was fitted to all store 80327 in field
-        // 26, which is why reading field 26 matched them.
-        // The dialect's edition: 8.5 prints Version8_5_1 the same way.
-        configuration_compatibility_mode_xml_under(&ceiling.to_string(), ceiling)
-    } else if is_normalized_67_shape {
-        configuration_compatibility_mode_xml(&MAX_EVIDENCED_PACKED_PLATFORM_VERSION.to_string())
-    } else {
-        None
-    };
-    let compatibility_mode = if is_native_68_shape {
-        stored_compatibility_mode
-    } else if is_normalized_67_shape {
-        fields
-            .get(43)
-            .and_then(|field| configuration_compatibility_mode_xml(field.trim()))
-    } else {
-        None
-    };
-    // ScriptVariant and DefaultRunMode are independent coordinates in the
-    // normalized configuration record. Keep their storage interpretation out
-    // of the property assembly below.
-    let default_run_mode = fields
-        .get(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::DEFAULT_RUN_MODE_SLOT)
-        .and_then(|field| configuration_default_run_mode_xml(field.trim()));
-    let script_variant = fields
-        .get(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::SCRIPT_VARIANT_SLOT)
-        .and_then(|field| configuration_script_variant_xml(field.trim()));
-    Some(ConfigurationProperties {
-        name_prefix: fields
-            .get(2)
-            .and_then(|field| parse_1c_quoted_string(field.trim())),
-        configuration_extension_compatibility_mode,
-        default_run_mode,
-        use_purposes: Vec::new(),
-        localized_properties: None,
-        brief_information: parse_configuration_localized_property(&fields, 4),
-        detailed_information: parse_configuration_localized_property(&fields, 5),
-        copyright: parse_configuration_localized_property(&fields, 6),
-        vendor_information_address: parse_configuration_localized_property(&fields, 7),
-        configuration_information_address: parse_configuration_localized_property(&fields, 8),
-        default_style: parse_configuration_root_reference(&fields, 9, object_refs, "Style."),
-        default_language: parse_configuration_root_reference(&fields, 10, object_refs, "Language."),
-        script_variant,
-        default_roles: fields
-            .get(39)
-            .map(|field| parse_configuration_default_roles(field, object_refs))
-            .unwrap_or_default(),
-        vendor: fields
-            .get(14)
-            .and_then(|field| parse_1c_quoted_string(field.trim())),
-        version: fields
-            .get(15)
-            .and_then(|field| parse_1c_quoted_string(field.trim())),
-        update_catalog_address: fields
-            .get(16)
-            .and_then(|field| parse_1c_quoted_string(field.trim())),
-        common_settings_storage: parse_configuration_root_reference_slot(
-            &fields,
-            22,
-            object_refs,
-            "SettingsStorage.",
-        ),
-        reports_user_settings_storage: parse_configuration_root_reference_slot(
-            &fields,
-            23,
-            object_refs,
-            "SettingsStorage.",
-        ),
-        reports_variants_storage: parse_configuration_root_reference_slot(
-            &fields,
-            24,
-            object_refs,
-            "SettingsStorage.",
-        ),
-        form_data_settings_storage: parse_configuration_root_reference_slot(
-            &fields,
-            25,
-            object_refs,
-            "SettingsStorage.",
-        ),
-        content: Vec::new(),
-        default_report_form: None,
-        default_report_variant_form: None,
-        default_report_settings_form: None,
-        default_search_form: None,
-        used_mobile_application_functionalities: Vec::new(),
-        used_mobile_application_permission_messages: Vec::new(),
-        allowed_incoming_share_request_types: Vec::new(),
-        // See the evidence above `configuration_extension_compatibility_mode`:
-        // on the genuine `{68,` shape `CompatibilityMode` mirrors that same
-        // field 26 read (proven on three corpora -- ERP УХ's
-        // `Web_Service.cf` and `MDM_Management.cf`, both field 43 = `80307`
-        // against native `Version8_3_27`, and sitec's
-        // `МодульWebОбмена_ERP25.cf`, field 43 = `80501` against the same
-        // native `Version8_3_27` -- none matching their own field 43 under
-        // `configuration_compatibility_mode_xml`'s formula); on the shorter
-        // `{67,` shape (SSL/БСП 3.1.12.297) field 43 is independently read
-        // instead, since there it does hold this record's own faithful
-        // value (`80324` matching native `Version8_3_24` directly).
-        compatibility_mode,
-        configuration_properties_evidenced_default_block: None,
+    Some(ConfigurationModes {
+        own: mode(cfg::F_COMPATIBILITY_MODE),
+        extension,
     })
 }
 
-pub(super) fn parse_configuration_default_roles(
-    field: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Vec<String> {
-    let Some(fields) = split_1c_braced_fields(field, 0) else {
-        return Vec::new();
-    };
-    let Some(count) = fields
-        .get(1)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return Vec::new();
-    };
+/// Compatibility and script variant are in the common prefix of all
+/// measured revisions. Read the actual tuple from the root envelope without
+/// padding its tail or mistaking a nested value for the properties record.
+fn configuration_root_fields(text: &str) -> Option<Vec<&str>> {
+    use ibcmd_format_schema::configuration as cfg;
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
 
-    fields
-        .iter()
-        .skip(2)
-        .take(count)
-        .filter_map(|field| parse_design_time_reference(field, object_refs))
-        .filter(|reference| reference.starts_with("Role."))
-        .collect()
-}
-
-/// The Configuration root's own `<Properties>` tuple, normalized to the
-/// canonical `{68,...}` (61-field) shape `parse_configuration_properties_from_text`
-/// addresses by fixed index, plus whether the record was genuinely that
-/// shape to begin with (`true`) rather than a short `{67,...}` one this
-/// function normalized (`false`) -- some of that shape's field coordinates
-/// (see `parse_configuration_properties_from_text`) are proven only for the
-/// real `{68,...}` record.
-///
-/// `configuration_root_property_fields` (the uuid-anchored sibling reader)
-/// already proves the second shape: `{67,...}` at 60 fields, evidenced by
-/// SSL/БСП 3.1.12.297 (`ssl`, `sslbase`, both 3.1.12.297). Structurally, every
-/// one of its 60 members lines up field-class-for-field-class (group for
-/// group, quoted for quoted, uuid for uuid, scalar for scalar) against the
-/// evidenced `{68,...}` reference's first 60 members, with no reordering --
-/// only the reference's own trailing 61st member is missing, a tail
-/// truncation like every other short item-record revision this codebase
-/// normalizes. That 61st member's value is not a guess: the sibling reader's
-/// own `("68", 61) if fields.get(60)?.trim() == "1"` acceptance arm already
-/// proves every corpus using the `{68,...}` shape carries literal `"1"`
-/// there, so restoring it for the short `{67,...}` shape reproduces the one
-/// value every other evidenced corpus already has. Before this normalization,
-/// the blind `{68,` search below found nothing at all in an SSL/БСП corpus,
-/// dropping name_prefix/default_run_mode/script_variant/vendor/version/
-/// update_catalog_address/the four settings storages/default_style/
-/// default_language whole -- most of `Configuration.xml`'s remaining diff on
-/// both `ssl` and `sslbase`.
-pub(super) fn configuration_root_fields(text: &str) -> Option<(Vec<&str>, bool)> {
-    // Every edition's tuple, the older prefixes included, read in the 68
-    // shape: the members keep their meaning, field 26 is CompatibilityMode in
-    // each (1cv8_en.cf `{67,…}`: 26 = 80321, 43 = 80324, native
-    // Version8_3_21; MONITOR-TRIAL-2.cf `{59,…}`: 26 = 80314, Version8_3_14).
-    if let Some(fields) = configuration_root_tuple_in_envelope(text)
-        && let Some(normalized) = normalize_short_configuration_root_property_fields(fields)
-        && normalized.len() == 61
-        && normalized.first().map(|field| field.trim()) == Some("68")
-    {
-        return Some((normalized, true));
-    }
-    if let Some(start) = text.find("{68,") {
-        return Some((split_1c_braced_fields(text, start)?, true));
-    }
-    // Platform 8.5 writes the tuple as `{76,...}` of 77 members: the genuine
-    // `{68,...}` 61 member for member (8.5.1.1150 BSP 3.2.1.356 against its
-    // 8.3.27 3.1.11.466 predecessor: every shared member equal except the
-    // version, copyright, compatibility and mobile-functionality values the
-    // release itself changed) plus 16 appended. Read as the 68 shape.
-    if !text.contains("{67,")
-        && let Some(start) = text.find("{76,")
-    {
-        let fields = split_1c_braced_fields(text, start)?;
-        if fields.len() == 77 {
-            let mut normalized = Vec::with_capacity(61);
-            normalized.push("68");
-            normalized.extend(fields[1..61].iter().copied());
-            return Some((normalized, true));
-        }
-    }
-    let start = text.find("{67,")?;
-    let fields = split_1c_braced_fields(text, start)?;
-    Some((
-        normalize_short_configuration_root_property_fields(fields)?,
-        false,
-    ))
-}
-
-/// Rewrite a short `{67,...}` (60-field) Configuration `<Properties>` tuple
-/// into its canonical `{68,...}` (61-field) shape, or return it unchanged if
-/// it is already that shape (or some other one neither reader here has
-/// evidence for). See `configuration_root_fields` for the evidence this
-/// normalization rests on. The leading member is rewritten to `68` too: the
-/// evidenced-default-block comparator (`configuration_properties_evidence.rs`)
-/// requires every one of its `unproven_tuple_fields()` -- index 0 among them
-/// -- to be byte-identical with the reference's, and the reference's own
-/// index 0 is `"68"`.
-fn normalize_short_configuration_root_property_fields(fields: Vec<&str>) -> Option<Vec<&str>> {
-    // Platform 8.5's `{76,...}` of 77 members is the `{68,...}` of 61 plus 16
-    // appended (see `configuration_root_fields`).
-    if fields.first()?.trim() == "76" && fields.len() == 77 {
-        let mut normalized = Vec::with_capacity(61);
-        normalized.push("68");
-        normalized.extend(fields[1..61].iter().copied());
-        return Some(normalized);
-    }
-    // An older tuple is a prefix of the 68 one; the members it does not store
-    // read as the all-default reference's. Evidence (8.3.27.2214): Src/1Cv8.cf
-    // (`{66,…}`, 59 members) dumps to the same Configuration.xml as the same
-    // configuration saved by 8.5; MONITOR-TRIAL-2.cf (`{59,…}`, 53) against
-    // its own native XML loaded back and saved (`{68,…}`): every shared member
-    // equal but the root header and two tables the reader does not compare,
-    // members 53..60 exactly the reference's. 1cv8_en.cf and БСП 3.1 are
-    // `{67,…}` of 60.
-    let Some(version) = fields
-        .first()
-        .and_then(|field| field.trim().parse::<u32>().ok())
-    else {
-        return Some(fields);
-    };
-    if !(OLDEST_READ_ROOT_TUPLE_VERSION..68).contains(&version)
-        || !(OLDEST_READ_ROOT_TUPLE_FIELDS..61).contains(&fields.len())
-    {
-        return Some(fields);
-    }
-    let tail = super::configuration_properties_evidence::evidenced_default_reference_fields_from(
-        fields.len(),
-    );
-    let mut normalized = Vec::with_capacity(61);
-    normalized.push("68");
-    normalized.extend(fields[1..].iter().copied());
-    normalized.extend(tail.iter().copied());
-    (normalized.len() == 61).then_some(normalized)
-}
-
-/// The oldest root tuple read: version 52 of 46 members (a real
-/// configuration in 8.3.9 mode, container version 216; its Configuration.xml
-/// matches the platform's dump but for the IntegrationService id the platform
-/// draws on every load). The same prefix reading holds there: the fixture
-/// `old_roots/v52` -- a platform-built root cut to 46 members, its header and
-/// section identities in the older spelling (`upgrade.rs`) and the flag table
-/// of field 40 in its version 13 -- is loaded by 8.3.27.2214 and dumped to
-/// the original's Configuration.xml byte for byte. Older ones are refused.
-const OLDEST_READ_ROOT_TUPLE_VERSION: u32 = 52;
-const OLDEST_READ_ROOT_TUPLE_FIELDS: usize = 46;
-
-/// The root's `<Properties>` tuple, located through the root record's own
-/// envelope (`{2,{uuid},N,{<class>,{1,{<tuple>}}},…}`) rather than by
-/// searching for its version marker, which differs by edition.
-fn configuration_root_tuple_in_envelope(text: &str) -> Option<Vec<&str>> {
     let envelope = parse_configuration_root_envelope(text)?;
-    let first_section = envelope.sections.first()?.trim();
-    let contained_fields = split_1c_braced_fields(first_section, 0)?;
+    let fields = configuration_section_properties(envelope.sections.first()?)?;
+    let tag = fields.first()?.trim();
+    let known = [cfg::V67, cfg::BASE.revision, cfg::V76, cfg::V79]
+        .iter()
+        .any(|rev| rev.revision_tag == tag && rev.arity == fields.len())
+        || ConfigurationRecordLayout::export_prefix(tag, fields.len()).is_some();
+    known.then_some(fields)
+}
+
+fn configuration_section_properties(section: &str) -> Option<Vec<&str>> {
+    let contained_fields = split_1c_braced_fields(section.trim(), 0)?;
     if contained_fields.len() != 2 {
         return None;
     }
     let payload_fields = split_1c_braced_fields(contained_fields.get(1)?.trim(), 0)?;
-    if payload_fields.first().map(|field| field.trim()) != Some("1") {
+    if payload_fields.first()?.trim() != "1" {
         return None;
     }
     split_1c_braced_fields(payload_fields.get(1)?.trim(), 0)
@@ -3660,15 +3546,7 @@ fn configuration_root_stored_property_fields<'a>(
     // variant itself mattered -- `envelope.footer` needs no check here
     // beyond what `parse_configuration_root_layout` already required.
     let first_section = envelope.sections.first()?.trim();
-    let contained_fields = split_1c_braced_fields(first_section, 0)?;
-    if contained_fields.len() != 2 {
-        return None;
-    }
-    let payload_fields = split_1c_braced_fields(contained_fields.get(1)?.trim(), 0)?;
-    if payload_fields.first().map(|field| field.trim()) != Some("1") {
-        return None;
-    }
-    let fields = split_1c_braced_fields(payload_fields.get(1)?.trim(), 0)?;
+    let fields = configuration_section_properties(first_section)?;
     let mut object_ids = configuration_contained_object_ids(first_section).into_iter();
     let object_id = object_ids.next()?;
     if object_ids.next().is_some() {
@@ -4196,80 +4074,7 @@ fn configuration_root_child_kind(kind: &str) -> Option<(usize, &'static str)> {
     ibcmd_schema::configuration_root::child_xml_kind(kind)
 }
 
-pub(super) fn parse_configuration_localized_property(
-    fields: &[&str],
-    index: usize,
-) -> Vec<(String, String)> {
-    fields
-        .get(index)
-        .map(|field| parse_1c_synonyms(field))
-        .unwrap_or_default()
-}
-
-pub(super) fn parse_configuration_root_reference(
-    fields: &[&str],
-    index: usize,
-    object_refs: &BTreeMap<String, String>,
-    expected_prefix: &str,
-) -> Option<String> {
-    parse_configuration_root_reference_slot(fields, index, object_refs, expected_prefix)?.value
-}
-
-pub(super) fn parse_configuration_root_reference_slot(
-    fields: &[&str],
-    index: usize,
-    object_refs: &BTreeMap<String, String>,
-    expected_prefix: &str,
-) -> Option<ConfigurationRootReference> {
-    let field = fields.get(index)?.trim();
-    if field == "00000000-0000-0000-0000-000000000000" {
-        return Some(ConfigurationRootReference { value: None });
-    }
-    let uuid = parse_non_zero_uuid(field)?;
-    let reference = object_refs.get(&uuid)?;
-    reference
-        .starts_with(expected_prefix)
-        .then(|| ConfigurationRootReference {
-            value: Some(reference.clone()),
-        })
-}
-
-pub(super) fn configuration_default_run_mode_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "0" => Some("OrdinaryApplication"),
-        "1" => Some("ManagedApplication"),
-        _ => None,
-    }
-}
-
-pub(super) fn configuration_script_variant_xml(value: &str) -> Option<&'static str> {
-    ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::from_record_code(value)
-        .map(ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::metadata_name)
-}
-
-/// The highest packed platform-version value this reader has direct
-/// evidence for: `80327` = `Version8_3_27`, this platform's own build
-/// (`ibcmd` 8.3.27.2214). WMS5's `МодульWebОбмена_ERP25.cf` carries `80501`
-/// at the `CompatibilityMode` coordinate (tuple field 43) while its native
-/// `Configuration.xml` prints `Version8_3_27` -- the same value this
-/// platform's own version formats to, not `Version8_5_1`. A config cannot
-/// prove compatibility with a platform edition newer than the one reading
-/// it, so a value above this ceiling is evidence of a still-unproven
-/// spelling (e.g. a not-yet-observed clamping/rounding rule), not proof
-/// that the naive `major*10000+minor*100+patch` unpacking is the right
-/// reading for it. Fail closed rather than print the arithmetic guess.
-const MAX_EVIDENCED_PACKED_PLATFORM_VERSION: u32 = 80327;
-
-/// Platform 8.5.1, the edition that writes the `{76,...}` configuration
-/// tuple and reads it back.
-const PACKED_PLATFORM_VERSION_8_5_1: u32 = 80501;
-
-pub(super) fn configuration_compatibility_mode_xml(value: &str) -> Option<String> {
-    configuration_compatibility_mode_xml_under(value, MAX_EVIDENCED_PACKED_PLATFORM_VERSION)
-}
-
-/// As `configuration_compatibility_mode_xml`, by the edition that writes the
-/// XML: 8.5 prints `80501` as `Version8_5_1`, where 8.3.27 clamps it.
+/// Interpret stored compatibility against the release writing this XML dialect.
 pub(super) fn configuration_compatibility_mode_xml_for(
     value: &str,
     source_version: InfobaseConfigSourceVersion,
@@ -4339,18 +4144,10 @@ pub(super) fn configuration_compatibility_mode_from_texts(
     rows: &[MetadataTextRow],
     source_version: InfobaseConfigSourceVersion,
 ) -> Option<String> {
-    rows.iter()
-        .filter(|row| parse_configuration_header_uuid(&row.text).is_some())
-        .find_map(|row| {
-            let properties = parse_configuration_properties_from_text(
-                &row.text,
-                &BTreeMap::new(),
-                source_version,
-            )?;
-            properties
-                .compatibility_mode
-                .or(properties.configuration_extension_compatibility_mode)
-        })
+    rows.iter().find_map(|row| {
+        let modes = configuration_modes(&row.text, source_version)?;
+        modes.own.or(modes.extension)
+    })
 }
 
 /// The form rules of the rows' configuration or extension. The two rules read
@@ -4368,8 +4165,7 @@ pub(super) fn form_compatibility_from_texts(
         if extension_root_row(&row.text, &header_uuid) {
             return None;
         }
-        parse_configuration_properties_from_text(&row.text, &BTreeMap::new(), source_version)?
-            .compatibility_mode
+        configuration_modes(&row.text, source_version)?.own
     });
     let any_mode = configuration_compatibility_mode_from_texts(rows, source_version);
     FormCompatibility {

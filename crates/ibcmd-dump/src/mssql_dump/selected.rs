@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     ConfigRow, MetadataCommandReference, MetadataTextRow, command_interface_placement_name,
     command_interface_reference_entries_from_text, command_interface_standard_command,
-    inflate_raw_deflate, is_form_metadata_text, is_template_metadata_text, is_uuid_text,
+    inflate_raw_deflate, is_form_metadata_text, is_uuid_text,
     metadata_kind_needs_form_template_reference_indexes, metadata_text_row_from_text,
     module_owner_route, nested_command_headers_from_text, parse_command_interface_common_flag,
     parse_generated_type_entries_from_text, recalculation_object_fields, split_1c_braced_fields,
-    template_template_type_from_metadata, uuid_like_values,
+    uuid_like_values,
 };
 
 pub(super) fn selected_export_needs_broad_metadata_indexes(
@@ -171,17 +171,13 @@ pub(super) fn selected_configuration_source_asset_index_needs_with_metadata(
         let Some(row) = metadata_by_id.get(metadata_id) else {
             return true;
         };
-        if !is_template_metadata_text(&row.text, &row.file_name) {
+        let Some(declaration) = row.template_declaration() else {
             return false;
-        }
-        match row
-            .header
-            .as_ref()
-            .and_then(|header| template_template_type_from_metadata(header))
-        {
-            Some("DataCompositionSchema") | None => true,
-            Some(_) => false,
-        }
+        };
+        matches!(
+            row.header.as_ref().and(declaration.template_type),
+            Some(ibcmd_format_schema::basic_template::DATA_COMPOSITION_SCHEMA) | None
+        )
     }) {
         needs.object_refs = true;
         // The configuration root determines standard DCS parameter spelling.

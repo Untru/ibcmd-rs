@@ -695,7 +695,7 @@ pub struct BootstrapSourceLimits {
     /// Ordinary configuration XML only. Total input bytes (default 1 GiB, maximum 32 GiB).
     #[arg(long, value_name = "BYTES")]
     pub source_total_bytes: Option<usize>,
-    /// Maximum bytes per source file (default 32 MiB, maximum 256 MiB).
+    /// Per-file bytes (default 32 MiB, maximum 256 MiB, or 32 GiB for BinaryData/AddIn Template.bin).
     #[arg(long, value_name = "BYTES")]
     pub source_file_bytes: Option<usize>,
     /// Maximum source files (default 65536, maximum 524288).

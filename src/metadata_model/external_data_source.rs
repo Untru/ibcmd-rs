@@ -4,35 +4,20 @@
 //! (`tests/common/eds_generated.rs`), which reads the root's compiler and
 //! profile registry.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "the root's tests read it; outside them its one reader, the exporter, names the crate"
-    )
-)]
-pub(crate) use ibcmd_metadata_model::metadata_model::external_data_source::{
+use ibcmd_metadata_model::metadata_model::external_data_source::{
     decode, export_source, names, source_family,
 };
 
 // What the tests below import from their module (`use super::*`), as the
 // layout's own module imports it.
-#[cfg(test)]
 use super::DescriptorContext;
-#[cfg(test)]
 use super::brace::{Brace, NIL_UUID, parse_row};
-#[cfg(test)]
 use super::export::NameIndex;
-#[cfg(test)]
 use anyhow::Result;
-#[cfg(test)]
 use ibcmd_metadata_model::metadata_model::external_data_source::parse;
-#[cfg(test)]
 use ibcmd_restructure::brace_list;
-#[cfg(test)]
 use ibcmd_schema::external_data_source as schema;
 
-#[cfg(test)]
 pub(crate) mod generated {
     use crate as product;
     include!(concat!(
@@ -41,7 +26,6 @@ pub(crate) mod generated {
     ));
 }
 
-#[cfg(test)]
 mod tests {
     use super::super::brace::{serialize, serialize_row};
     use super::super::{compile_descriptor, index::ConfigIndex};

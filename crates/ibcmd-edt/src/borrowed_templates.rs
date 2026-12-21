@@ -48,6 +48,7 @@ impl Templates {
         root: &XmlElement,
         owner: &str,
         inventory: &BTreeSet<&str>,
+        folders: &crate::child_folders::ChildFolders,
     ) -> Result<(XmlElement, Self), EdtError> {
         let mut result = Self::default();
         let mut nodes = Vec::with_capacity(root.children().len());
@@ -113,7 +114,8 @@ impl Templates {
                     }
                 }
             }
-            let template_prefix = format!("{owner}/Templates/{name}/");
+            let template_folder = folders.original_folder(format!("{owner}/Templates/{name}"));
+            let template_prefix = format!("{template_folder}/");
             let sidecars: Vec<_> = inventory
                 .iter()
                 .filter_map(|path| path.strip_prefix(&template_prefix))

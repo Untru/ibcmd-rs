@@ -1713,6 +1713,7 @@ fn resource_profile_model_trials() {
         "attribute-",
         "marking-",
         "binding-CalendarField",
+        "binding-PeriodField",
         "binding-TrackBarField",
         "binding-ProgressBarField",
         "binding-TextDocumentField",
@@ -1731,6 +1732,16 @@ fn form_profile_model_trials() {
         "Form.Button.representationInContextMenu=OnlyInContextMenu",
         "Form.Button.shape=Oval",
         "Form.CheckBoxField.threeState=true",
+        "Form.CalendarField.calendarNavigation=false",
+        "Form.CalendarField.enableStartDrag=true",
+        "Form.FormattedDocumentField.output=Disable",
+        "Form.InputField.allowMultipleValuesDuplicates=true",
+        "Form.ProgressBarField.orientation=Vertical",
+        "Form.ProgressBarField.verticalStretch=true",
+        "Form.TextDocumentField.output=Disable",
+        "Form.TrackBarField.autoMaxHeight=false",
+        "Form.TrackBarField.orientation=Vertical",
+        "Form.TrackBarField.verticalStretch=true",
     ]);
 }
 

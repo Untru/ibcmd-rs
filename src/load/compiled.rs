@@ -630,7 +630,7 @@ fn with_tree_families(plain: &str, children: &BTreeMap<String, Vec<String>>) -> 
         let Some(class) = plain.get(start + 1..start + 37) else {
             continue;
         };
-        let Some(kind) = crate::metadata_model::export::names::root_class_kind(class) else {
+        let Some(kind) = ibcmd_format_schema::configuration_root::root_class_kind(class) else {
             continue;
         };
         // `{<class>,<count>` then `,<uuid>` * count then `}`.

@@ -17,6 +17,16 @@ FORM_PROBES = {
     "Form.Button.representationInContextMenu=OnlyInContextMenu",
     "Form.Button.shape=Oval",
     "Form.CheckBoxField.threeState=true",
+    "Form.CalendarField.calendarNavigation=false",
+    "Form.CalendarField.enableStartDrag=true",
+    "Form.FormattedDocumentField.output=Disable",
+    "Form.InputField.allowMultipleValuesDuplicates=true",
+    "Form.ProgressBarField.orientation=Vertical",
+    "Form.ProgressBarField.verticalStretch=true",
+    "Form.TextDocumentField.output=Disable",
+    "Form.TrackBarField.autoMaxHeight=false",
+    "Form.TrackBarField.orientation=Vertical",
+    "Form.TrackBarField.verticalStretch=true",
 }
 DIMENSION_FIELDS = {
     "InformationRegister.Dimension." + field for field in

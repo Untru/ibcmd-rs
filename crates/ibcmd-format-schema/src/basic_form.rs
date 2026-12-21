@@ -44,21 +44,22 @@ pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_FORM_CLASS: &str =
     "2367cec0-5648-49d7-95f0-76d387653517";
 
 /// Typed-value class UUID for `ApplicationUsePurpose` entries in `{N,{"#",<class>,<code>}...}`.
-pub const USE_PURPOSE_CLASS: &str = "36a8e346-9aaa-4af9-bdbd-83be3c177977";
+pub use crate::configuration_root::USE_PURPOSE_CLASS_ID as USE_PURPOSE_CLASS;
+
+pub const MANAGED_FORM: EnumEntry = EnumEntry {
+    brace: "1",
+    xml: Some("Managed"),
+    edt: Some("Managed"),
+};
+
+pub const ORDINARY_FORM: EnumEntry = EnumEntry {
+    brace: "0",
+    xml: Some("Ordinary"),
+    edt: Some("Ordinary"),
+};
 
 /// `FormType` (`Ordinary` 0, `Managed` 1).
-pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[
-    EnumEntry {
-        brace: "0",
-        xml: Some("Ordinary"),
-        edt: Some("Ordinary"),
-    },
-    EnumEntry {
-        brace: "1",
-        xml: Some("Managed"),
-        edt: Some("Managed"),
-    },
-]);
+pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[ORDINARY_FORM, MANAGED_FORM]);
 
 pub(crate) const PLATFORM_APPLICATION: EnumEntry = EnumEntry {
     brace: "1",
@@ -299,6 +300,10 @@ const REV_15_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::ConstDefault("1"),
 ];
 
+/// Five-field records found with a separate presentation in older wrappers.
+pub const LEGACY_FORM_TAG: &str = "12";
+pub const BASE_FORM_TAG: &str = "13";
+
 pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "15",
@@ -310,13 +315,20 @@ pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
         arity: 6,
         slots: REV_14_SLOTS,
     },
+    // A wrapped rev-14 record can omit the trailing mode, which implies Any.
+    // Writers always emit the mode for this revision.
     RevisionSpec {
-        revision_tag: "13",
+        revision_tag: "14",
+        arity: REV_13_SLOTS.len(),
+        slots: REV_13_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: BASE_FORM_TAG,
         arity: 5,
         slots: REV_13_SLOTS,
     },
     RevisionSpec {
-        revision_tag: "12",
+        revision_tag: LEGACY_FORM_TAG,
         arity: 5,
         slots: REV_13_SLOTS,
     },
@@ -351,7 +363,7 @@ const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
         kind,
         base_profile: ProfileId::V8_3_27,
         revision: RevisionSpec {
-            revision_tag: "13",
+            revision_tag: BASE_FORM_TAG,
             arity: 5,
             slots: REV_13_SLOTS,
         },
@@ -362,6 +374,7 @@ const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
     }
 }
 
+pub const FORM_DESCRIPTOR_BASE: BaseObjectSchema = form_base(ObjectKind::FormDescriptor);
 pub const CATALOG_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::CatalogForm);
 pub const DOCUMENT_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::DocumentForm);
 pub const EXCHANGE_PLAN_FORM_BASE: BaseObjectSchema = form_base(ObjectKind::ExchangePlanForm);

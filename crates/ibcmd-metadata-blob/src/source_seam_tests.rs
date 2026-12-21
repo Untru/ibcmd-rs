@@ -397,6 +397,67 @@ fn form_writer_tree() -> Tree {
     tree
 }
 
+#[test]
+fn predefined_choice_uses_the_verified_main_owner_only_when_the_local_file_is_missing() -> Result<()>
+{
+    let base = Tree::new();
+    let local = Tree::new();
+    let owner = "ChartOfCharacteristicTypes.Dimensions";
+    let descriptor = "ChartsOfCharacteristicTypes/Dimensions.xml";
+    let path = "ChartsOfCharacteristicTypes/Dimensions/Ext/Predefined.xml";
+    let item = |id| {
+        format!(
+            r#"<PredefinedData><Item id="{id}"><Name>Bank</Name><Code/><Description/><IsFolder>false</IsFolder></Item></PredefinedData>"#
+        )
+    };
+    base.write(descriptor, &format!(r#"<ChartOfCharacteristicTypes uuid="{CATALOG}"><Properties><Name>Dimensions</Name></Properties></ChartOfCharacteristicTypes>"#));
+    base.write(path, &item(PREDEFINED));
+    let mut source = MetadataSourceContext::new(local.0.clone());
+    source.set_external_metadata_source(base.0.clone());
+    source.set_external_references(
+        [(
+            "ChartOfCharacteristicTypesRef.Dimensions".to_owned(),
+            CATALOG_REF.to_owned(),
+        )]
+        .into(),
+        [(owner.to_owned(), CATALOG.to_owned())].into(),
+    );
+    assert_eq!(
+        super::native_choice_list_reference(
+            "ChartOfCharacteristicTypes.Dimensions.Bank",
+            Some(&source)
+        )?,
+        (CATALOG_REF.to_owned(), PREDEFINED.to_owned()),
+    );
+    assert!(source.resolve_predefined_item_id(owner, "Missing").is_err());
+
+    let adopted = |binding| {
+        format!(
+            r#"<ChartOfCharacteristicTypes uuid="{REGISTER}"><Properties><Name>Dimensions</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{binding}</ExtendedConfigurationObject></Properties></ChartOfCharacteristicTypes>"#
+        )
+    };
+    local.write(descriptor, &adopted(CATALOG).replace("Adopted", "Own"));
+    assert!(source.resolve_predefined_item_id(owner, "Bank").is_err());
+    local.write(descriptor, &adopted(PICTURE));
+    assert!(source.resolve_predefined_item_id(owner, "Bank").is_err());
+    local.write(descriptor, &adopted(CATALOG));
+    assert_eq!(
+        source.resolve_predefined_item_id(owner, "Bank")?,
+        PREDEFINED
+    );
+
+    local.write(path, &item(NESTED_PREDEFINED));
+    assert_eq!(
+        source.resolve_predefined_item_id(owner, "Bank")?,
+        NESTED_PREDEFINED
+    );
+    local.write(path, "<PredefinedData/>");
+    assert!(source.resolve_predefined_item_id(owner, "Bank").is_err());
+    fs::write(local.path(path), b"<PredefinedData><broken")?;
+    assert!(source.resolve_predefined_item_id(owner, "Bank").is_err());
+    Ok(())
+}
+
 /// [`same`] for answers of any type.
 fn alike<T: PartialEq + std::fmt::Debug>(
     through_trait: Result<T>,

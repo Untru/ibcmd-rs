@@ -14,7 +14,7 @@ use ibcmd_restructure::brace_list;
 use ibcmd_schema::external_data_source_children as schema;
 use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
-use super::attribute::{attribute_body, bool_prop, string_prop};
+use super::attribute::compile_inline_item;
 use super::brace::Brace;
 use super::export::{ExportContext, write_document};
 use super::external_data_source_children::{decode_row, owned_names};
@@ -146,32 +146,6 @@ fn validate_field_refs(obj: &Obj<'_>, full: &str, name: &str) -> Result<()> {
         ensure!(seen.insert(id), "duplicate EDS field reference");
     }
     Ok(())
-}
-
-fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
-    let id = identity(
-        field
-            .attr("uuid")
-            .ok_or_else(|| anyhow!("EDS Field has no identity"))?,
-    )?;
-    let props = field
-        .child("Properties")
-        .ok_or_else(|| anyhow!("EDS Field has no Properties"))?;
-    form_reference(
-        context,
-        props.child_text("ChoiceForm").unwrap_or_default(),
-        true,
-    )?;
-    Ok(brace_list![
-        brace_list![
-            Brace::num(schema::INLINE_FIELD_RECORD_CODE),
-            attribute_body(&id, props, context)?,
-            string_prop(props, "NameInDataSource"),
-            bool_prop(props, "ReadOnly")?,
-            bool_prop(props, "AllowNull")?
-        ],
-        Brace::num(0)
-    ])
 }
 
 fn validate_members(obj: &Obj<'_>, full: &str, kind: &str) -> Result<()> {
@@ -384,6 +358,7 @@ fn hidden_dimension_field(
             scalar("Name", name),
             pattern,
             scalar("NameInDataSource", format!("[{name}]")),
+            scalar("ReadOnly", "false"),
             scalar("AllowNull", "true"),
         ],
     );
@@ -393,7 +368,7 @@ fn hidden_dimension_field(
         children: vec![props],
         ..Element::default()
     };
-    inline_field(context, &field)
+    compile_inline_item(&field, ObjectKind::ExternalDataSourceField, context)
 }
 
 pub(super) fn compile_dimension_table(

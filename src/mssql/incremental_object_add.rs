@@ -51,12 +51,6 @@ use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 use crate::metadata_model::export::names::owned_groups;
 use crate::metadata_model::export::{ExportContext, NameIndex, export_descriptor};
 use crate::metadata_model::index::ROOT_COLLECTIONS;
-use crate::metadata_model::objects::parts::Compat;
-use crate::metadata_model::root::export::{
-    configuration_service_facts, configuration_version_and_comment, patch_root_collections,
-    remove_root_collection_members, root_collection_groups, root_configuration_uuid, stored_shape,
-    top_level_objects,
-};
 use crate::metadata_model::root::{ConfigurationFacts, configuration_facts};
 use crate::metadata_model::xml::MetadataXml;
 use crate::module_blob::{
@@ -67,6 +61,12 @@ use crate::module_blob::{
 use crate::plan::{diff_indexed_xml_values, parse_indexed_xml_values};
 use crate::source_listing;
 use crate::sql::SqlExec;
+use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
+use ibcmd_metadata_model::metadata_model::root::export::{
+    configuration_service_facts, configuration_version_and_comment, patch_root_collections,
+    remove_root_collection_members, root_collection_groups, root_configuration_uuid, stored_shape,
+    top_level_objects,
+};
 
 const OWNED_FORMS_CLASS: &str = "d5b0e5ed-256d-401c-9c36-f630cafd8a62";
 const OWNED_TEMPLATES_CLASS: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
