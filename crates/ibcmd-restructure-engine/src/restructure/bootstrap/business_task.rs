@@ -32,7 +32,7 @@ use ibcmd_metadata_model::metadata_model::{
     common::{Header, Localized, validate_registry_identity},
     export::ObjectNames,
     native_text,
-    types::{METADATA_OBJECT_REF_TYPE, type_pattern},
+    types::type_pattern,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -43,7 +43,7 @@ use ibcmd_restructure::{
         DbSchema, FieldEntry, PhysicalTable, TableView, TaskShape, business_process_entries,
         business_task_layout as l, physical_tables, task_entry,
     },
-    service_cache::{TABULAR_SECTION_TAG, TYPE_PATTERN_CLASS, TYPE_SET_ORDER},
+    service_cache::{TABULAR_SECTION_TAG, TYPE_SET_ORDER},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -857,25 +857,10 @@ pub(super) fn append_caches(
             let mut props = Vec::new();
             let inverse = owner.inverse(owners);
             if kind == Kind::Task && !inverse.is_empty() {
-                let pattern = Brace::List(
-                    [Brace::num(0), Brace::atom(inverse.len())]
-                        .into_iter()
-                        .chain(inverse.iter().map(|process| {
-                            Brace::List(vec![
-                                Brace::str("#"),
-                                Brace::atom(METADATA_OBJECT_REF_TYPE),
-                                Brace::List(vec![Brace::num(1), Brace::atom(&process.header.uuid)]),
-                            ])
-                        }))
-                        .collect(),
-                );
+                let processes = inverse.iter().map(|process| process.header.uuid.as_str());
                 props.push((
                     l::PROCESS_LINK_PROPERTY.into(),
-                    Brace::List(vec![
-                        Brace::str("#"),
-                        Brace::atom(TYPE_PATTERN_CLASS),
-                        pattern,
-                    ]),
+                    super::type_dependencies::reference_list_property(processes)?,
                 ));
             }
             props.push(initial_ref_type_property(owner.slot(l::REF_SLOT)?));

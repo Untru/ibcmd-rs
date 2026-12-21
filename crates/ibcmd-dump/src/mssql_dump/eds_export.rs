@@ -341,6 +341,7 @@ fn dir_from_full(full: &str) -> Option<PathBuf> {
 pub(super) struct SourceRows<'a> {
     pub(super) texts: &'a [MetadataTextRow],
     dirs: OnceLock<BTreeMap<String, PathBuf>>,
+    partial: OnceLock<BTreeMap<String, String>>,
 }
 
 impl<'a> SourceRows<'a> {
@@ -353,14 +354,30 @@ impl<'a> SourceRows<'a> {
                 .collect::<BTreeMap<_, _>>();
             OnceLock::from(paths)
         });
-        Self { texts, dirs }
+        Self {
+            texts,
+            dirs,
+            partial: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn partial_names(&self) -> &BTreeMap<String, String> {
+        self.partial.get_or_init(|| owner_names(self.texts))
+    }
+
+    /// The object index owns its references now. Later asset readers need only paths.
+    pub(super) fn finish_owner_index(&mut self) {
+        if self.partial.get().is_some() {
+            self.owner_dirs();
+            self.partial.take();
+        }
     }
 
     pub(super) fn owner_dirs(&self) -> &BTreeMap<String, PathBuf> {
         self.dirs.get_or_init(|| {
-            owner_names(self.texts)
-                .into_iter()
-                .filter_map(|(uuid, full)| Some((uuid, dir_from_full(&full)?)))
+            self.partial_names()
+                .iter()
+                .filter_map(|(uuid, full)| Some((uuid.clone(), dir_from_full(full)?)))
                 .collect()
         })
     }
@@ -390,40 +407,38 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
             continue;
         };
         for uuid in tables {
-            child_full_name(&mut names, &by_name, &uuid, &root.full_name);
+            index_child(&mut names, &by_name, &uuid, &root.full_name);
         }
         for uuid in cubes {
-            let Some(cube_full) = child_full_name(&mut names, &by_name, &uuid, &root.full_name)
+            let Some((cube_full, cube)) = index_child(&mut names, &by_name, &uuid, &root.full_name)
             else {
-                continue;
-            };
-            let Some(cube_row) = by_name.get(uuid.as_str()) else {
                 continue;
             };
             let Ok(dimensions) =
-                external_data_source_children::dimension_table_refs(&cube_row.text)
+                external_data_source_children::dimension_table_refs_from_row(&cube)
             else {
                 continue;
             };
+            drop(cube);
             for dimension in dimensions {
-                child_full_name(&mut names, &by_name, &dimension, &cube_full);
+                index_child(&mut names, &by_name, &dimension, &cube_full);
             }
         }
     }
     names
 }
 
-fn child_full_name(
+fn index_child(
     names: &mut BTreeMap<String, String>,
     by_name: &HashMap<&str, &MetadataTextRow>,
     uuid: &str,
     owner: &str,
-) -> Option<String> {
+) -> Option<(String, Brace)> {
     let row = by_name.get(uuid)?;
     let tree = parse_row(row.text.as_bytes()).ok()?;
     let (_, object) = child_names(&tree, uuid, owner)?;
     names.insert(uuid.to_string(), object.full_name.clone());
-    Some(object.full_name)
+    Some((object.full_name, tree))
 }
 
 #[cfg(test)]
@@ -445,6 +460,11 @@ mod tests {
     fn row(file_name: &str, text: &str) -> MetadataTextRow {
         super::super::metadata::metadata_text_row_from_text(file_name, text.to_string())
             .unwrap_or_else(|| panic!("row {file_name} was not classified"))
+    }
+
+    fn stored_row(id: &str, text: &str) -> MetadataTextRow {
+        let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+        metadata::metadata_text_row_from_blob(id, &stored).unwrap()
     }
 
     fn audited_inputs(rows: &[MetadataTextRow]) -> DescriptorInputs {
@@ -585,16 +605,12 @@ mod tests {
         );
         let header = format!(r#"{{1,{{0,0,{FORM}}},"Edit",{{0}},"",0,0}}"#);
         let form = format!("{{1,{{14,{header},0,1,{{0}},0}},0}}");
-        let row = |id: &str, text: &str| {
-            let binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
-            metadata::metadata_text_row_from_blob(id, &binary).unwrap()
-        };
         let rows = [
-            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
-            row("87f7ae12-3120-4257-92a1-11beacd7b790", &table),
-            row(FORM, &form),
-            row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
-            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+            stored_row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            stored_row("87f7ae12-3120-4257-92a1-11beacd7b790", &table),
+            stored_row(FORM, &form),
+            stored_row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
+            stored_row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
         ];
         let directory = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1");
         for version in ["2.20", "2.21"] {
@@ -614,6 +630,66 @@ mod tests {
     }
 
     #[test]
+    fn partial_owners_follow_the_current_cube_dimension_list() {
+        use ibcmd_schema::external_data_source_children::CUBE_DIMENSION_TABLES_COLLECTION;
+
+        const CUBE_ID: &str = "959bb0a7-39af-49f7-97cd-b9702bcf6cf0";
+        const DIM_ID: &str = "79581bb0-b72d-43bb-b988-8f45c602139a";
+        // The missing table prevents a full export, but the cube chain is intact.
+        let mut rows = [
+            stored_row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            stored_row(CUBE_ID, CUBE),
+            stored_row(DIM_ID, DIMENSION),
+        ];
+        assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_none());
+        let references = |sources: &SourceRows<'_>| {
+            super::super::build_metadata_object_reference_indexes_with_children(
+                sources,
+                &super::super::child_references_by_row(sources.texts),
+                &DescriptorInputs::default(),
+                None,
+            )
+            .references
+        };
+        let mut sources = SourceRows::new(&rows, None);
+        let cube_dir = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1");
+        assert_eq!(
+            sources.owner_dirs()[DIM_ID],
+            cube_dir.join("DimensionTables/ТаблицаИзмерения1")
+        );
+
+        let names = sources.partial.get().expect("paths indexed partial owners");
+        let indexed = references(&sources);
+        assert_eq!(
+            indexed[DIM_ID],
+            "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.DimensionTable.ТаблицаИзмерения1"
+        );
+        assert!(std::ptr::eq(names, sources.partial_names()));
+        sources.finish_owner_index();
+        assert!(sources.partial.get().is_none());
+        assert!(sources.owner_dirs().contains_key(DIM_ID));
+
+        let list = format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},1,{DIM_ID}}}");
+        rows[1].text = CUBE.replace(&list, &format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},0}}"));
+        let mut sources = SourceRows::new(&rows, None);
+        let changed = references(&sources);
+        assert_eq!(changed[CUBE_ID], indexed[CUBE_ID]);
+        assert_eq!(changed[DIM_ID], "DimensionTable.ТаблицаИзмерения1");
+        assert!(sources.partial.get().is_some());
+        sources.finish_owner_index();
+        assert!(sources.partial.get().is_none());
+        assert!(sources.dirs.get().is_some());
+        assert_eq!(sources.owner_dirs()[CUBE_ID], cube_dir);
+        assert!(!sources.owner_dirs().contains_key(DIM_ID));
+
+        rows[1].text = CUBE.replace(
+            &list,
+            &format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},2,{DIM_ID}}}"),
+        );
+        assert!(!owner_names(&rows).contains_key(DIM_ID));
+    }
+
+    #[test]
     fn owner_names_carry_the_whole_external_data_source_chain() {
         let rows = [
             ("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
@@ -621,14 +697,11 @@ mod tests {
             ("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
             ("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
         ]
-        .map(|(id, text)| {
-            let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
-            metadata::metadata_text_row_from_blob(id, &stored).unwrap()
-        });
+        .map(|(id, text)| stored_row(id, text));
         let export = build(&rows, "2.20", &DescriptorInputs::default()).unwrap();
         let names = owner_names(&rows);
         let full = super::super::build_metadata_object_reference_indexes_with_children(
-            &rows,
+            &SourceRows::new(&rows, Some(&export)),
             &super::super::child_references_by_row(&rows),
             &DescriptorInputs::default(),
             Some(&export),

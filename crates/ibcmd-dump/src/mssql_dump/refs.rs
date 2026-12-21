@@ -1117,7 +1117,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_inputs(
     inputs: &DescriptorInputs,
 ) -> MetadataObjectReferenceIndexes {
     build_metadata_object_reference_indexes_with_children(
-        rows,
+        &SourceRows::new(rows, None),
         &child_references_by_row(rows),
         inputs,
         None,
@@ -1127,18 +1127,19 @@ pub(super) fn build_metadata_object_reference_indexes_with_inputs(
 /// [`build_metadata_object_reference_indexes_from_texts`] over children
 /// already read ([`child_references_by_row`] of the same rows).
 pub(super) fn build_metadata_object_reference_indexes_with_children(
-    rows: &[MetadataTextRow],
+    sources: &SourceRows<'_>,
     children: &[Option<RowChildReferences>],
     inputs: &DescriptorInputs,
     eds: Option<&super::eds_export::EdsExport<'_>>,
 ) -> MetadataObjectReferenceIndexes {
+    let rows = sources.texts;
     let mut index = MetadataObjectReferenceIndexes::default();
     let subsystem_refs = build_subsystem_source_reference_index_from_texts(rows);
     let recalculation_refs = build_calculation_recalculation_reference_index(rows);
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
     // owners recoverable from a partial inventory in that case.
-    let partial = eds.is_none().then(|| super::eds_export::owner_names(rows));
+    let partial = eds.is_none().then(|| sources.partial_names());
     // Each row's references are read on their own, in parallel, and applied
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
@@ -1146,7 +1147,6 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
         let owner = match eds {
             Some(eds) => eds.descriptor_name(&row.file_name),
             None => partial
-                .as_ref()
                 .and_then(|names| names.get(&row.file_name))
                 .map(String::as_str),
         };

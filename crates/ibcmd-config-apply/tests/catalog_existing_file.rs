@@ -325,7 +325,8 @@ fn existing_catalog_cancellation_after_planning_preserves_stage_and_retries() {
 
 fn assert_cancelled_after_planning(path: &Path, profile: BootstrapProfile) {
     let session = open_for_write(path).unwrap();
-    let error = cancelled_catalog_apply(session, profile, Arc::new(AtomicBool::new(true)));
+    let flag = Arc::new(AtomicBool::new(true));
+    let error = apply_catalog_plan(session, profile, Some(flag)).unwrap_err();
     assert!(ibcmd_cancel::is_cancelled(&error), "{profile:?}: {error:#}");
 }
 
@@ -345,18 +346,18 @@ fn assert_cancelled_at_publication(path: &Path, profile: BootstrapProfile) {
         Ok(())
     })
     .unwrap();
-    let error = cancelled_catalog_apply(session, profile, flag);
+    let error = apply_catalog_plan(session, profile, Some(flag)).unwrap_err();
     let Some(ibcmd_filedb::Error::Refused(reason)) = error.downcast_ref() else {
         panic!("{profile:?}: expected a publication refusal, got {error:#}");
     };
     assert_eq!(reason, &ibcmd_cancel::Cancelled.to_string());
 }
 
-fn cancelled_catalog_apply(
+fn apply_catalog_plan(
     mut session: ibcmd_filedb::WriteSession,
     profile: BootstrapProfile,
-    flag: Arc<AtomicBool>,
-) -> anyhow::Error {
+    flag: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<file_apply::FileApplyReport> {
     use ibcmd_config_apply::{portable::plan_change, snapshot::StoredTimestamp};
 
     let source = file::read(&mut session).unwrap();
@@ -374,8 +375,77 @@ fn cancelled_catalog_apply(
     )
     .unwrap();
     assert!(plan.structural_plan().is_some());
-    let _scope = ibcmd_cancel::scope(flag);
-    file_apply::apply_plan(session, &source, &plan).unwrap_err()
+    let _scope = flag.map(ibcmd_cancel::scope);
+    file_apply::apply_plan(session, &source, &plan)
+}
+
+const INTERRUPT_PROFILE: &str = "IBCMD_TEST_EXISTING_CATALOG_INTERRUPT";
+const INTERRUPTED: i32 = 73;
+
+#[test]
+fn existing_catalog_interrupted_copy_preserves_stage_and_retries() {
+    use std::sync::atomic::Ordering;
+
+    if let Ok(profile) = std::env::var(INTERRUPT_PROFILE) {
+        let profile = match profile.as_str() {
+            "Platform83" => BootstrapProfile::Platform83,
+            "Platform85" => BootstrapProfile::Platform85,
+            _ => panic!("unexpected child profile {profile}"),
+        };
+        let path = std::env::current_dir().unwrap();
+        let work = ibcmd_filedb::backup_file(&path).with_extension("tmp");
+        let copying = AtomicBool::new(false);
+        let session = ibcmd_filedb::open_for_write_source(&path, move || {
+            // copy_checked checks before each read. Exit after the first
+            // write, bypassing the writer's error handling and destructors.
+            if work.try_exists()? && copying.swap(true, Ordering::Relaxed) {
+                std::process::exit(INTERRUPTED);
+            }
+            Ok(())
+        })
+        .unwrap();
+        apply_catalog_plan(session, profile, None).unwrap();
+        panic!("copy was not interrupted");
+    }
+    verify_catalog_addition(None, Attempt::RejectFirst(assert_interrupted_copy));
+}
+
+fn assert_interrupted_copy(path: &Path, profile: BootstrapProfile) {
+    // The parent owns the scratch directory and cleans it even if the child fails.
+    let backup = ibcmd_filedb::backup_file(path);
+    let work = backup.with_extension("tmp");
+    assert!(!work.try_exists().unwrap());
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "existing_catalog_interrupted_copy_preserves_stage_and_retries",
+            "--nocapture",
+        ])
+        .current_dir(path)
+        .env(INTERRUPT_PROFILE, format!("{profile:?}"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(INTERRUPTED),
+        "{profile:?}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!backup.with_extension("bak.new").try_exists().unwrap());
+    assert!(work.symlink_metadata().unwrap().is_file());
+    let copied = fs::read(&work).unwrap();
+    let original = fs::read(ibcmd_filedb::data_file(path)).unwrap();
+    assert!(!copied.is_empty() && copied.len() < original.len());
+    assert!(original.starts_with(&copied));
+
+    let error = apply_exact(path, profile).unwrap_err();
+    let Some(ibcmd_filedb::Error::Refused(reason)) = error.downcast_ref() else {
+        panic!("{profile:?}: expected an interrupted write refusal, got {error:#}");
+    };
+    assert!(reason.contains(work.to_string_lossy().as_ref()), "{reason}");
+    assert_eq!(fs::read(&work).unwrap(), copied);
+    fs::remove_file(work).unwrap();
 }
 
 #[test]

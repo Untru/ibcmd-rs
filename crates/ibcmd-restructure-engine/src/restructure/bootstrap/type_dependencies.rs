@@ -243,7 +243,7 @@ impl Dependencies {
                 key: (*id).to_owned(),
                 props: vec![(
                     TYPE_DEPENDANTS_PROPERTY.into(),
-                    property(dependant_by_key[id].iter().map(String::as_str))?,
+                    reference_list_property(dependant_by_key[id].iter().map(String::as_str))?,
                 )],
             });
         }
@@ -260,8 +260,8 @@ impl Dependencies {
             .iter()
             .map(|(id, types)| (id.as_str(), types))
             .collect::<BTreeMap<_, _>>();
-        *dependants = property(dependant_order.into_iter())?;
-        *uses = property(use_order.iter().copied())?;
+        *dependants = reference_list_property(dependant_order.into_iter())?;
+        *uses = reference_list_property(use_order.iter().copied())?;
         occupied.insert(global.key.clone(), insertion.len());
         insertion.try_reserve(
             use_order
@@ -273,7 +273,7 @@ impl Dependencies {
         for id in use_order {
             let value = (
                 TYPE_DEPENDENCIES_PROPERTY.into(),
-                property(use_by_key[id].iter().map(String::as_str))?,
+                reference_list_property(use_by_key[id].iter().map(String::as_str))?,
             );
             if let Some(index) = occupied.get(id) {
                 let existing = insertion
@@ -300,7 +300,11 @@ impl Dependencies {
     }
 }
 
-fn property<'a>(identities: impl Iterator<Item = &'a str>) -> Result<Brace> {
+/// Task process links and declared-type dependencies store the same HelpProps
+/// list. Preserve UUID spelling and traversal order, including repeated uses.
+pub(super) fn reference_list_property<'a>(
+    identities: impl Iterator<Item = &'a str>,
+) -> Result<Brace> {
     let mut values = vec![Brace::num(0), Brace::num(0)];
     for id in identities {
         values.try_reserve(1)?;
@@ -316,4 +320,28 @@ fn property<'a>(identities: impl Iterator<Item = &'a str>) -> Result<Brace> {
         Brace::atom(TYPE_PATTERN_CLASS),
         Brace::List(values),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_metadata_model::metadata_model::types::METADATA_OBJECT_REF_TYPE;
+    use ibcmd_restructure::brace::parse_row_strict;
+
+    #[test]
+    fn help_reference_lists_keep_order_repeats_and_uuid_spelling() -> Result<()> {
+        let first = "FFaa0000-0000-4000-8000-000000000001";
+        let second = "11000000-0000-4000-8000-000000000002";
+        let reference = |id: &str| format!(r##"{{"#",{METADATA_OBJECT_REF_TYPE},{{1,{id}}}}}"##);
+        let expected = format!(
+            r##"{{"#",{TYPE_PATTERN_CLASS},{{0,3,{0},{1},{0}}}}}"##,
+            reference(first),
+            reference(second)
+        );
+        assert_eq!(
+            reference_list_property([first, second, first].into_iter())?,
+            parse_row_strict(expected.as_bytes())?
+        );
+        Ok(())
+    }
 }

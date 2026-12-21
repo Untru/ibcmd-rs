@@ -3359,7 +3359,7 @@ fn dump_table_rows_with_options_mode(
     if let Some(eds) = &eds_export {
         eds.take_rendering_from(&mut descriptor_inputs);
     }
-    let sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
+    let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     let (
@@ -3461,7 +3461,7 @@ fn dump_table_rows_with_options_mode(
         resolutions: _object_ref_resolutions,
     } = if extract_metadata_xml || needs_source_layout_refs {
         let mut indexes = build_metadata_object_reference_indexes_with_children(
-            metadata_texts,
+            &sources,
             &child_references_by_row(metadata_texts),
             &descriptor_inputs,
             eds_export.as_ref(),
@@ -3485,6 +3485,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         MetadataObjectReferenceIndexes::default()
     };
+    sources.finish_owner_index();
     let field_extension = extension::active();
     if let Some(extension) = field_extension.as_deref() {
         extension.note_indexes(&type_index, &object_refs);
@@ -4871,7 +4872,7 @@ fn dump_table_rows_streamed(
     let eds_export = (extract_metadata_xml && !inventory_only)
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
-    let sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
+    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -5001,7 +5002,7 @@ fn dump_table_rows_streamed(
         let children = row_children();
         detail_ms(&mut timings, "object_refs.children", detail_started);
         build_metadata_object_reference_indexes_with_children(
-            &index_metadata_texts,
+            &sources,
             children,
             inputs,
             eds_export.as_ref(),
@@ -5019,6 +5020,7 @@ fn dump_table_rows_streamed(
     } else {
         MetadataObjectReferenceIndexes::default()
     };
+    sources.finish_owner_index();
     if !selected_object_export
         && requested_descriptor.is_none()
         && let (Some(eds), Some(plan)) = (&eds_export, &mut model_plan)
@@ -5254,6 +5256,7 @@ fn dump_table_rows_streamed(
         &form_refs,
         &template_refs,
     );
+    drop(selected_sources);
     detail_ms(
         &mut timings,
         "source_assets.discovery_misses",
