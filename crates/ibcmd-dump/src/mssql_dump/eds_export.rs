@@ -341,6 +341,7 @@ fn dir_from_full(full: &str) -> Option<PathBuf> {
 pub(super) struct SourceRows<'a> {
     pub(super) texts: &'a [MetadataTextRow],
     dirs: OnceLock<BTreeMap<String, PathBuf>>,
+    partial: OnceLock<BTreeMap<String, String>>,
 }
 
 impl<'a> SourceRows<'a> {
@@ -353,14 +354,30 @@ impl<'a> SourceRows<'a> {
                 .collect::<BTreeMap<_, _>>();
             OnceLock::from(paths)
         });
-        Self { texts, dirs }
+        Self {
+            texts,
+            dirs,
+            partial: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn partial_names(&self) -> &BTreeMap<String, String> {
+        self.partial.get_or_init(|| owner_names(self.texts))
+    }
+
+    /// The object index owns its references now. Later asset readers need only paths.
+    pub(super) fn finish_owner_index(&mut self) {
+        if self.partial.get().is_some() {
+            self.owner_dirs();
+            self.partial.take();
+        }
     }
 
     pub(super) fn owner_dirs(&self) -> &BTreeMap<String, PathBuf> {
         self.dirs.get_or_init(|| {
-            owner_names(self.texts)
-                .into_iter()
-                .filter_map(|(uuid, full)| Some((uuid, dir_from_full(&full)?)))
+            self.partial_names()
+                .iter()
+                .filter_map(|(uuid, full)| Some((uuid.clone(), dir_from_full(full)?)))
                 .collect()
         })
     }
@@ -625,21 +642,42 @@ mod tests {
             stored_row(DIM_ID, DIMENSION),
         ];
         assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_none());
-        let indexes = super::super::build_metadata_object_reference_indexes_from_texts(&rows);
-        assert_eq!(
-            indexes.references[DIM_ID],
-            "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.DimensionTable.ТаблицаИзмерения1"
-        );
-        let sources = SourceRows::new(&rows, None);
+        let references = |sources: &SourceRows<'_>| {
+            super::super::build_metadata_object_reference_indexes_with_children(
+                sources,
+                &super::super::child_references_by_row(sources.texts),
+                &DescriptorInputs::default(),
+                None,
+            )
+            .references
+        };
+        let mut sources = SourceRows::new(&rows, None);
         let cube_dir = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1");
         assert_eq!(
             sources.owner_dirs()[DIM_ID],
             cube_dir.join("DimensionTables/ТаблицаИзмерения1")
         );
 
+        let names = sources.partial.get().expect("paths indexed partial owners");
+        let indexed = references(&sources);
+        assert_eq!(
+            indexed[DIM_ID],
+            "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.DimensionTable.ТаблицаИзмерения1"
+        );
+        assert!(std::ptr::eq(names, sources.partial_names()));
+        sources.finish_owner_index();
+        assert!(sources.partial.get().is_none());
+        assert!(sources.owner_dirs().contains_key(DIM_ID));
+
         let list = format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},1,{DIM_ID}}}");
         rows[1].text = CUBE.replace(&list, &format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},0}}"));
-        let sources = SourceRows::new(&rows, None);
+        let mut sources = SourceRows::new(&rows, None);
+        let changed = references(&sources);
+        assert_eq!(changed[CUBE_ID], indexed[CUBE_ID]);
+        assert_eq!(changed[DIM_ID], "DimensionTable.ТаблицаИзмерения1");
+        assert!(sources.partial.get().is_some());
+        sources.finish_owner_index();
+        assert!(sources.partial.get().is_none());
         assert_eq!(sources.owner_dirs()[CUBE_ID], cube_dir);
         assert!(!sources.owner_dirs().contains_key(DIM_ID));
 
@@ -662,7 +700,7 @@ mod tests {
         let export = build(&rows, "2.20", &DescriptorInputs::default()).unwrap();
         let names = owner_names(&rows);
         let full = super::super::build_metadata_object_reference_indexes_with_children(
-            &rows,
+            &SourceRows::new(&rows, Some(&export)),
             &super::super::child_references_by_row(&rows),
             &DescriptorInputs::default(),
             Some(&export),
