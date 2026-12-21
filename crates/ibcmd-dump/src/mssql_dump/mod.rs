@@ -66,6 +66,9 @@ pub(crate) use ibcmd_form_body::{
     InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
     InformationRegisterMasterDimensionIndex,
 };
+use ibcmd_format_schema::commands::{
+    canonical_http_service_method_name, http_service_method_from_code,
+};
 use ibcmd_schema::metadata_storage_facts::DataProcessorRevision16Layout;
 use ibcmd_schema::metadata_storage_facts::OwnedFormFamily;
 use ibcmd_schema::{GeneratedMetadataReferenceOwnerKind, parse_generated_metadata_reference_owner};
@@ -14780,18 +14783,6 @@ fn innermost_metadata_object_fields_around_header<'a>(
 
 fn is_http_service_url_template_text(value: &str) -> bool {
     value.starts_with('/') || value.contains('{') || value == "*"
-}
-
-fn http_service_method_from_code(value: &str) -> Option<&'static str> {
-    ibcmd_format_schema::http_service::HTTP_METHOD_VALUES
-        .from_brace(value)?
-        .xml
-}
-
-fn canonical_http_service_method_name(value: &str) -> Option<&'static str> {
-    ibcmd_format_schema::http_service::HTTP_METHOD_VALUES
-        .from_xml(Some(value))?
-        .xml
 }
 
 /// Exact pattern field of the typed-value wrapper that owns this header.

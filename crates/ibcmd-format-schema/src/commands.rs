@@ -51,47 +51,50 @@ pub fn command_interface_standard_command_for_code(kind: &str, code: &str) -> Op
     }
 }
 
-/// Closed platform `HTTPMethod` enum in ordinal order `(wire_code, xml_name)`.
-pub const HTTP_SERVICE_METHODS: &[(&str, &str)] = &[
-    ("0", "CONNECT"),
-    ("1", "COPY"),
-    ("2", "DELETE"),
-    ("3", "GET"),
-    ("4", "HEAD"),
-    ("5", "LOCK"),
-    ("6", "MERGE"),
-    ("7", "MKCOL"),
-    ("8", "MOVE"),
-    ("9", "OPTIONS"),
-    ("10", "PATCH"),
-    ("11", "POST"),
-    ("12", "PROPFIND"),
-    ("13", "PROPPATCH"),
-    ("14", "PUT"),
-    ("15", "TRACE"),
-    ("16", "UNLOCK"),
-    ("1000", "Any"),
-];
-
 pub fn http_service_method_from_code(value: &str) -> Option<&'static str> {
-    HTTP_SERVICE_METHODS
-        .iter()
-        .find_map(|(code, name)| (*code == value).then_some(*name))
+    crate::http_service::HTTP_METHOD_VALUES
+        .from_brace(value)?
+        .xml
 }
 
 pub fn canonical_http_service_method_name(value: &str) -> Option<&'static str> {
-    HTTP_SERVICE_METHODS
-        .iter()
-        .find_map(|(_, name)| (*name == value).then_some(*name))
+    crate::http_service::HTTP_METHOD_VALUES
+        .from_xml(Some(value))?
+        .xml
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Closed platform `HTTPMethod` enum in ordinal order `(wire_code, xml_name)`.
+    const HTTP_SERVICE_METHODS: &[(&str, &str)] = &[
+        ("0", "CONNECT"),
+        ("1", "COPY"),
+        ("2", "DELETE"),
+        ("3", "GET"),
+        ("4", "HEAD"),
+        ("5", "LOCK"),
+        ("6", "MERGE"),
+        ("7", "MKCOL"),
+        ("8", "MOVE"),
+        ("9", "OPTIONS"),
+        ("10", "PATCH"),
+        ("11", "POST"),
+        ("12", "PROPFIND"),
+        ("13", "PROPPATCH"),
+        ("14", "PUT"),
+        ("15", "TRACE"),
+        ("16", "UNLOCK"),
+        ("1000", "Any"),
+    ];
+
     #[test]
     fn http_service_methods_round_trip() {
-        assert_eq!(HTTP_SERVICE_METHODS.len(), 18);
+        assert_eq!(
+            crate::http_service::HTTP_METHOD_VALUES.entries.len(),
+            HTTP_SERVICE_METHODS.len()
+        );
         for &(code, name) in HTTP_SERVICE_METHODS {
             assert_eq!(http_service_method_from_code(code), Some(name));
             assert_eq!(canonical_http_service_method_name(name), Some(name));
