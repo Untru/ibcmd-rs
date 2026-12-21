@@ -207,6 +207,7 @@
     "CovCompatUsualGroupVerticalAlign_Top",
     "CovCompatUsualGroupVerticalSpacing_Half",
     "CovCompatUsualGroupVerticalSpacing_OneAndHalf",
-    "CovCompatibleScalarTemplate"
+    "CovCompatibleScalarTemplate",
+    "configuration"
   ]
 }

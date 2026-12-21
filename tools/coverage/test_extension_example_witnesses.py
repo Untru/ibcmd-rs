@@ -2,7 +2,7 @@
 import csv
 from hashlib import sha256
 import json
-from pathlib import Path
+from unicodedata import normalize
 import unittest
 
 import edt_matrix as matrix
@@ -28,8 +28,8 @@ class ExtensionExampleWitnesses(unittest.TestCase):
                 files = [folder / "input.cfe"]
                 files.extend(path for path in folder.rglob("*.xml") if path.name != "ConfigDumpInfo.xml")
                 digest = sha256()
-                for path in sorted(files, key=Path.as_posix):
-                    name = path.relative_to(folder).as_posix()
+                for path in sorted(files, key=lambda p: normalize("NFC", p.as_posix())):
+                    name = normalize("NFC", path.relative_to(folder).as_posix())
                     digest.update(name.encode() + b"\0" + sha256(path.read_bytes()).digest())
                 self.assertEqual(digest.hexdigest(), expected)
 
@@ -49,9 +49,9 @@ class ExtensionExampleWitnesses(unittest.TestCase):
             key, source = row["key"], row["evidence"]
             with self.subTest(key=key):
                 self.assertEqual((row["build"], row["scope"]), (build, "extension"))
-                self.assertEqual(examples[key]["source"], source)
+                self.assertEqual(normalize("NFC", examples[key]["source"]), source)
                 roles = {} if row["role"] == "unattributed" else {row["role"]: source}
-                self.assertEqual(examples[key]["roles"], roles)
+                self.assertEqual({k: normalize("NFC", v) for k, v in examples[key]["roles"].items()}, roles)
                 if key == "InformationRegister.Dimension.indexing=Index":
                     self.assertEqual(source, "openspec/changes/add-extension-dimension-index/evidence/keys.md")
                     self.assertTrue((matrix.ROOT / source).is_file())

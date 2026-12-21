@@ -2,6 +2,7 @@
   "equal": [
     "CovReleaseDeselect",
     "CovReleaseListTemplate",
-    "CovReleaseRestrictedList"
+    "CovReleaseRestrictedList",
+    "configuration"
   ]
 }
