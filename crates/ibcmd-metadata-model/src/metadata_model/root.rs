@@ -727,12 +727,12 @@ fn properties_tuple(
         };
         // Empty scalar properties on a minimal tree take their declared
         // defaults. The root writer computes both compatibility values.
-        !matches!(
+        !(matches!(
             spec.id,
             cfg::F_COMPATIBILITY_MODE | cfg::F_CONFIG_EXT_COMPAT_MODE
-        ) && !(spec.xml.default_xml.is_some()
+        ) || (spec.xml.default_xml.is_some()
             && node.text.trim().is_empty()
-            && node.children.is_empty())
+            && node.children.is_empty()))
     });
     let doc = XmlNode {
         local: "MetaDataObject".into(),
