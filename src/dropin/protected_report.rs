@@ -301,9 +301,9 @@ fn aliases_input(report: &Path, protected: &Path) -> Result<bool> {
     Ok(false)
 }
 
-// A source inside the tree can itself point out of it. A report at the
-// target then has just one hard link. Inspect the links without descending
-// into arbitrary directories outside the input. Only retries can truncate.
+// A report reached through links in the source tree can have only one
+// hard link. Follow directory links even outside the current selection.
+// WalkDir detects cycles and refuses an incomplete traversal.
 fn check_linked_inputs(source: &Path, report: &Path) -> Result<()> {
     if !source.is_dir() {
         return Ok(());
@@ -314,12 +314,12 @@ fn check_linked_inputs(source: &Path, report: &Path) -> Result<()> {
         fs::metadata(report)?.ino()
     };
     for entry in walkdir::WalkDir::new(source)
-        .follow_links(false)
+        .follow_links(true)
         .min_depth(1)
     {
-        let entry = entry?;
+        let entry = entry.context("cannot check linked inputs before reusing a report")?;
         #[cfg(windows)]
-        let linked = crate::source_oracle::is_reparse_point(&entry)?;
+        let linked = entry.path_is_symlink() || crate::source_oracle::is_reparse_point(&entry)?;
         #[cfg(unix)]
         let linked = {
             // A bind-mounted subdirectory may expose the same file under
