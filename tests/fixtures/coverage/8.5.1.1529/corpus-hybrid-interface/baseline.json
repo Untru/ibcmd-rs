@@ -41,6 +41,12 @@
     "CovHybridPictureChar",
     "CovHybridPictureDontNotify",
     "CovHybridPictureStartVideoconference",
-    "CovHybridPictureGrayedAll"
+    "CovHybridPictureGrayedAll",
+    "CovHybridButtonTextColorPalette",
+    "CovHybridLabelDecorationBackColorPalette",
+    "CovHybridLabelDecorationTextColorPalette",
+    "CovHybridLabelFieldTextColorPalette",
+    "CovHybridPictureDecorationPictureColorPalette",
+    "CovHybridUsualGroupBackColorPalette"
   ]
 }

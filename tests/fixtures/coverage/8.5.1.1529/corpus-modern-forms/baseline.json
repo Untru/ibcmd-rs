@@ -9,6 +9,8 @@
     "CovModernReducedText",
     "CovModernSheetFormattedString",
     "configuration",
-    "CovModernPictureChar"
+    "CovModernPictureChar",
+    "CovModernLabelDecorationFont",
+    "CovModernLabelFieldFont"
   ]
 }

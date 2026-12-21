@@ -33,6 +33,12 @@
     "CovModernPictureAppearanceUpArrowGray",
     "CovModernPictureDontNotify",
     "CovModernPictureStartVideoconference",
-    "CovModernPictureGrayedAll"
+    "CovModernPictureGrayedAll",
+    "CovModernButtonTextColorPalette",
+    "CovModernLabelDecorationBackColorPalette",
+    "CovModernLabelDecorationTextColorPalette",
+    "CovModernLabelFieldTextColorPalette",
+    "CovModernPictureDecorationPictureColorPalette",
+    "CovModernUsualGroupBackColorPalette"
   ]
 }
