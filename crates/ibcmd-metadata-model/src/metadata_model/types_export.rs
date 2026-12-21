@@ -1,50 +1,30 @@
-//! Export of type descriptions, typed values and design-time references.
+//! Export of type descriptions and string checks for FillValue.
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
-use super::{
-    ACCOUNT_TYPE_TYPE, DESIGN_TIME_REF_TYPE, FIXED_ARRAY_TYPE, METADATA_OBJECT_REF_TYPE,
-    TYPE_DESCRIPTION_TYPE, ref_family,
-};
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::bool_text;
-use crate::metadata_model::export::{
-    Build, NameIndex, atom, el, is_nil, item, leaf, list, number, string, xml_text,
-};
+use crate::metadata_model::export::NameIndex;
 use crate::metadata_model::xml::Element;
 
-// ---------------------------------------------------------------------------
-// Type descriptions.
-
-/// Returns `Some(true)` when a declared `Type` pattern is known to exclude `xs:string`.
+/// The IR resolver treats unavailable type information as unknown.
 pub(crate) fn pattern_excludes_string(pattern: &Brace, names: &NameIndex) -> Option<bool> {
-    let children = type_children(pattern, names).ok()?;
-    declared_type_excludes_string(&children, |name| names.type_definition(name))
+    checked_pattern_excludes_string(pattern, names)
+        .ok()
+        .flatten()
 }
 
-/// The native exporter normalizes an empty string FillValue to undefined
-/// only when the declared type's leaves are known to exclude strings.
-/// This rule is specific to FillValue, not other typed-value properties.
-pub(crate) fn fill_value_element(
-    value: &Brace,
+/// Native register comparison must reject malformed patterns while leaving
+/// unresolved or cyclic type sets unprojected.
+pub(crate) fn checked_pattern_excludes_string(
     pattern: &Brace,
     names: &NameIndex,
-) -> Result<Element> {
-    let empty_string = matches!(
-        value.as_list(),
-        Some([tag, text]) if tag.as_str() == Some("S") && text.as_str() == Some("")
-    );
-    if empty_string
-        && declared_type_excludes_string(&type_children(pattern, names)?, |name| {
-            names.type_definition(name)
-        }) == Some(true)
-    {
-        Ok(el("FillValue").attr("nil", "true"))
-    } else {
-        value_element("FillValue", value, names)
-    }
+) -> Result<Option<bool>> {
+    let children = type_children(pattern, names)?;
+    Ok(declared_type_excludes_string(&children, |name| {
+        names.type_definition(name)
+    }))
 }
 
 fn declared_type_excludes_string(
@@ -123,133 +103,53 @@ pub(crate) fn type_children(pattern: &Brace, names: &NameIndex) -> Result<Vec<El
     Ok(nodes.iter().map(type_node_to_element).collect())
 }
 
-// ---------------------------------------------------------------------------
-// Typed values.
-
-/// `{0,<ref type id>,<value uuid>}` -> `Catalog.X.EmptyRef`,
-/// `Enum.E.EnumValue.V`, `Catalog.X.<predefined item>`, or the stored pair
-/// when the type or the value is named by nothing.
-pub(crate) fn design_time_ref_text(
-    type_id: &str,
-    value: &str,
-    names: &NameIndex,
-) -> Result<String> {
-    if is_nil(type_id) && is_nil(value) {
-        return Ok(String::new());
-    }
-    let owner = names
-        .type_name(type_id)
-        .and_then(|type_name| {
-            let (prefix, object) = type_name.split_once('.')?;
-            let family = ref_family(prefix)?;
-            Some(format!("{family}.{object}"))
-        })
-        .or_else(|| names.base_design_time_owner(type_id).map(str::to_owned));
-    if let Some(owner) = owner {
-        if is_nil(value) {
-            return Ok(format!("{owner}.EmptyRef"));
-        }
-        if let Some(full) = names.name(value)
-            && full.starts_with(&format!("{owner}.EnumValue."))
-        {
-            return Ok(full.to_string());
-        }
-        if let Some(item) = names.predefined(value) {
-            return Ok(format!("{owner}.{item}"));
-        }
-        if let Some(base_enum) = names.resolve_base_enum_value(type_id, &owner, value)? {
-            return Ok(base_enum);
-        }
-    }
-    Ok(format!("{type_id}.{value}"))
-}
-
-/// `yyyymmddhhmmss` -> `yyyy-mm-ddThh:mm:ss`.
-fn date_text(digits: &str) -> Result<String> {
-    if digits.len() != 14 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        bail!("bad stored date {digits}");
-    }
-    Ok(format!(
-        "{}-{}-{}T{}:{}:{}",
-        &digits[0..4],
-        &digits[4..6],
-        &digits[6..8],
-        &digits[8..10],
-        &digits[10..12],
-        &digits[12..14]
-    ))
-}
-
-/// A typed value (`MinValue`, `FillValue`, a choice parameter's value, a
-/// fixed array's member) as an element named `qname`.
-pub(crate) fn value_element(qname: &str, node: &Brace, names: &NameIndex) -> Result<Element> {
-    let fields = list(node)?;
-    let tag = fields.first().and_then(Brace::as_str).unwrap_or_default();
-    let typed = |xsi_type: &str, text: String| leaf(qname, text).attr("type", xsi_type);
-    Ok(match tag {
-        "U" => el(qname).attr("nil", "true"),
-        "S" => typed("xs:string", xml_text(string(item(fields, 1)?)?)),
-        "B" => typed("xs:boolean", bool_text(item(fields, 1)?)?.to_string()),
-        "N" => typed("xs:decimal", atom(item(fields, 1)?)?.to_string()),
-        "D" => typed("xs:dateTime", date_text(atom(item(fields, 1)?)?)?),
-        "#" => {
-            let type_id = atom(item(fields, 1)?)?;
-            let payload = item(fields, 2)?;
-            match type_id {
-                DESIGN_TIME_REF_TYPE => {
-                    let pair = list(payload)?;
-                    typed(
-                        "xr:DesignTimeRef",
-                        design_time_ref_text(atom(item(pair, 1)?)?, atom(item(pair, 2)?)?, names)?,
-                    )
-                }
-                METADATA_OBJECT_REF_TYPE => {
-                    let reference = list(payload)?;
-                    let uuid = atom(item(reference, 1)?)?;
-                    let name = names
-                        .name(uuid)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| uuid.to_string());
-                    typed("xr:MDObjectRef", name)
-                }
-                TYPE_DESCRIPTION_TYPE => el(qname)
-                    .attr("type", "v8:TypeDescription")
-                    .children(type_children(payload, names)?),
-                ACCOUNT_TYPE_TYPE => typed(
-                    "ent:AccountType",
-                    match number(payload)? {
-                        0 => "Active",
-                        1 => "Passive",
-                        2 => "ActivePassive",
-                        other => bail!("unknown account type {other}"),
-                    }
-                    .to_string(),
-                ),
-                FIXED_ARRAY_TYPE => {
-                    let members = list(payload)?;
-                    let count = number(item(members, 0)?)? as usize;
-                    let mut array = el(qname).attr("type", "v8:FixedArray");
-                    for member in members.iter().skip(1).take(count) {
-                        array
-                            .children
-                            .push(value_element("v8:Value", member, names)?);
-                    }
-                    array
-                }
-                other => bail!("unsupported typed value {other}"),
-            }
-        }
-        other => bail!("unsupported typed value tag {other:?}"),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metadata_model::brace::parse_row;
-    use crate::metadata_model::export::{GeneratedTypeName, ObjectNames, object_names};
-    use crate::metadata_model::{DescriptorContext, compile_descriptor};
+    use crate::metadata_model::export::{
+        Build, GeneratedTypeName, ObjectNames, el, leaf, object_names,
+    };
+    use crate::metadata_model::types::empty_string_value;
+    use crate::metadata_model::{DescriptorContext, ExportResolver, compile_descriptor};
+    use ibcmd_format_schema::{
+        ObjectKind, ProfileId,
+        basic_feature::{F_FILL_VALUE, F_MIN_VALUE, F_TYPE},
+    };
+    use ibcmd_ir::{IrObject, IrValue, TypedValueIr, db_object_codec::finish_attribute_fields};
     use ibcmd_restructure::brace_list;
+
+    fn decode_fields(pattern: &Brace, fill: Brace, names: &NameIndex) -> IrObject {
+        let mut attribute = IrObject::new(ObjectKind::CatalogAttribute, "");
+        attribute.set(F_TYPE, IrValue::TypePattern(pattern.clone()));
+        finish_attribute_fields(
+            &mut attribute,
+            ProfileId::V8_3_27,
+            &[(F_FILL_VALUE, fill), (F_MIN_VALUE, empty_string_value())],
+            &ExportResolver(names),
+        )
+        .unwrap();
+        attribute
+    }
+
+    fn assert_empty_fill(pattern: &Brace, names: &NameIndex, excludes_string: Option<bool>) {
+        assert_eq!(
+            checked_pattern_excludes_string(pattern, names).unwrap(),
+            excludes_string,
+            "{pattern:?}"
+        );
+        let attribute = decode_fields(pattern, empty_string_value(), names);
+        let expected = if excludes_string == Some(true) {
+            TypedValueIr::Undefined
+        } else {
+            TypedValueIr::String(String::new())
+        };
+        assert_eq!(
+            attribute.get(F_FILL_VALUE),
+            Some(&IrValue::TypedValue(expected)),
+            "{pattern:?}"
+        );
+    }
 
     fn reference(id: &str) -> Brace {
         brace_list![
@@ -289,19 +189,16 @@ mod tests {
     #[test]
     fn fill_value_builtin_reference_sets_exclude_strings_unless_mixed() {
         let names = NameIndex::default();
-        let empty = brace_list![Brace::str("S"), Brace::str("")];
         for name in ["cfg:CatalogRef", "cfg:AnyIBRef"] {
             let id = ibcmd_1c_vocab::builtin_type_id(name).unwrap();
             let mut pattern = reference(id);
-            let fill = fill_value_element(&empty, &pattern, &names).unwrap();
-            assert_eq!(Element::attr(&fill, "nil"), Some("true"), "{name}");
+            assert_empty_fill(&pattern, &names, Some(true));
             pattern.as_list_mut().unwrap().push(brace_list![
                 Brace::str("S"),
                 Brace::atom("10"),
                 Brace::atom("1")
             ]);
-            let mixed = fill_value_element(&empty, &pattern, &names).unwrap();
-            assert_eq!(Element::attr(&mixed, "type"), Some("xs:string"), "{name}");
+            assert_empty_fill(&pattern, &names, Some(false));
         }
     }
 
@@ -372,30 +269,22 @@ mod tests {
                 ..ObjectNames::default()
             });
         }
-        let empty = brace_list![Brace::str("S"), Brace::str("")];
-        for (id, nil) in [
-            ("number", true),
-            ("string", false),
-            ("nested", true),
-            ("characteristic", true),
-            ("mixed", false),
-            ("cycle", false),
-            ("unknown", false),
-            ("empty", false),
-            ("missing", false),
+        for (id, excludes_string) in [
+            ("number", Some(true)),
+            ("string", Some(false)),
+            ("nested", Some(true)),
+            ("characteristic", Some(true)),
+            ("mixed", Some(false)),
+            ("cycle", None),
+            ("unknown", None),
+            ("empty", None),
+            ("missing", None),
         ] {
-            let fill = fill_value_element(&empty, &reference(id), &names).unwrap();
-            assert_eq!(Element::attr(&fill, "nil"), nil.then_some("true"), "{id}");
-            assert_eq!(
-                Element::attr(&fill, "type"),
-                (!nil).then_some("xs:string"),
-                "{id}"
-            );
+            assert_empty_fill(&reference(id), &names, excludes_string);
         }
         let unknown_set = "a9d5370f-d017-4419-b8db-85a1321dc0a6";
         names.insert_type(unknown_set, "DefinedType.NoDefinition");
-        let fill = fill_value_element(&empty, &reference(unknown_set), &names).unwrap();
-        assert_eq!(Element::attr(&fill, "type"), Some("xs:string"));
+        assert_empty_fill(&reference(unknown_set), &names, None);
     }
 
     #[test]
@@ -475,7 +364,6 @@ mod tests {
         // Also cover the parallel name-index builder's merge operation.
         let mut merged = NameIndex::default();
         merged.absorb(from_rows);
-        let empty = brace_list![Brace::str("S"), Brace::str("")];
         for (name, nil) in [
             ("DefinedType.CovResourceType", false),
             ("Characteristic.CovTemplate", true),
@@ -500,13 +388,7 @@ mod tests {
             );
             let pattern = reference(&source.index.generated_types[name].type_id);
             for index in [&from_xml, &merged] {
-                let fill = fill_value_element(&empty, &pattern, index).unwrap();
-                assert_eq!(Element::attr(&fill, "nil"), nil.then_some("true"), "{name}");
-                assert_eq!(
-                    Element::attr(&fill, "type"),
-                    (!nil).then_some("xs:string"),
-                    "{name}"
-                );
+                assert_empty_fill(&pattern, index, Some(nil));
             }
         }
     }
@@ -515,26 +397,25 @@ mod tests {
     fn fill_value_preserves_nonempty_and_nonstring_values() {
         let names = NameIndex::default();
         let pattern = parse_row(br##"{"Pattern",{"N",10,2,0}}"##).unwrap();
-        for value in [
-            r##"{"S","explicit"}"##,
-            r##"{"N",0}"##,
-            r##"{"B",0}"##,
-            r##"{"U"}"##,
+        for (value, expected) in [
+            (
+                r##"{"S","explicit"}"##,
+                TypedValueIr::String("explicit".into()),
+            ),
+            (r##"{"N",0}"##, TypedValueIr::Decimal("0".into())),
+            (r##"{"B",0}"##, TypedValueIr::Bool(false)),
+            (r##"{"U"}"##, TypedValueIr::Undefined),
         ] {
             let value = parse_row(value.as_bytes()).unwrap();
+            let attribute = decode_fields(&pattern, value, &names);
             assert_eq!(
-                crate::metadata_model::export::write_document(
-                    &fill_value_element(&value, &pattern, &names).unwrap(),
-                    "2.20"
-                ),
-                crate::metadata_model::export::write_document(
-                    &value_element("FillValue", &value, &names).unwrap(),
-                    "2.20"
-                )
+                attribute.get(F_FILL_VALUE),
+                Some(&IrValue::TypedValue(expected))
+            );
+            assert_eq!(
+                attribute.get(F_MIN_VALUE),
+                Some(&IrValue::TypedValue(TypedValueIr::String(String::new())))
             );
         }
-        let empty = brace_list![Brace::str("S"), Brace::str("")];
-        let minimum = value_element("MinValue", &empty, &names).unwrap();
-        assert_eq!(Element::attr(&minimum, "type"), Some("xs:string"));
     }
 }
