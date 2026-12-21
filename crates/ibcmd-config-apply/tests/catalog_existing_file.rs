@@ -435,12 +435,9 @@ fn assert_interrupted_copy(path: &Path, profile: BootstrapProfile) {
     assert!(!backup.with_extension("bak.new").try_exists().unwrap());
     assert!(work.symlink_metadata().unwrap().is_file());
     let copied = fs::read(&work).unwrap();
-    assert!(!copied.is_empty());
-    assert!(
-        fs::read(ibcmd_filedb::data_file(path))
-            .unwrap()
-            .starts_with(&copied)
-    );
+    let original = fs::read(ibcmd_filedb::data_file(path)).unwrap();
+    assert!(!copied.is_empty() && copied.len() < original.len());
+    assert!(original.starts_with(&copied));
 
     let error = apply_exact(path, profile).unwrap_err();
     let Some(ibcmd_filedb::Error::Refused(reason)) = error.downcast_ref() else {
