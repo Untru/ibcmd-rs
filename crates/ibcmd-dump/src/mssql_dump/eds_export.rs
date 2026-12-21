@@ -28,12 +28,20 @@ pub(crate) struct EdsExport {
 
 /// A different known record code cannot be an EDS root. For a shared or
 /// unknown code keep the complete model check, including the row identity.
-fn root_names(row: &MetadataTextRow) -> Option<ObjectNames> {
+fn root_names(row: &MetadataTextRow, inputs: Option<&DescriptorInputs>) -> Option<ObjectNames> {
     if let Some(code) = row.object_code
         && let Ok(eds) = ibcmd_schema::external_data_source::RECORD_CODE.parse::<u32>()
         && code != eds
     {
         return None;
+    }
+    // Only audited EDS roots need a retained tree. A shared code alone
+    // must not populate the descriptor cache for every scheduled job.
+    if row.kind.as_deref() == Some(ibcmd_schema::external_data_source::KIND)
+        && let Some(input) = inputs.and_then(|inputs| inputs.get(&row.file_name))
+        && let Some(tree) = input.normalized_tree(&row.text)
+    {
+        return external_data_source::source_names_from_row(tree.ok()?.as_ref(), &row.file_name);
     }
     external_data_source::source_names(&row.text, &row.file_name)
 }
@@ -51,7 +59,7 @@ pub(super) fn build(
     let mut kinds = HashMap::new();
     let mut roots = Vec::new();
     for row in rows {
-        let Some(root) = root_names(row) else {
+        let Some(root) = root_names(row, Some(inputs)) else {
             continue;
         };
         names.add(&root);
@@ -70,8 +78,9 @@ pub(super) fn build(
         Some(object.full_name)
     };
     for (file_name, root_full) in &roots {
-        let text = &by_name.get(file_name.as_str())?.text;
-        let (cubes, tables) = external_data_source_children::root_children(text).ok()?;
+        let row = by_name.get(file_name.as_str())?;
+        let tree = metadata::descriptor_tree(&row.text, inputs.get(file_name)).ok()?;
+        let (cubes, tables) = external_data_source_children::root_children_from_row(&tree).ok()?;
         for uuid in tables {
             add_child(&uuid, root_full)?;
         }
@@ -88,6 +97,9 @@ pub(super) fn build(
     // their own; the child's XML references them by full name, so it needs
     // their names even though it does not render them inline.
     for (uuid, kind) in &kinds {
+        if *kind == ibcmd_schema::external_data_source::KIND {
+            continue;
+        }
         let Some(row) = by_name.get(uuid.as_str()) else {
             continue;
         };
@@ -228,7 +240,7 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
         .collect::<HashMap<_, _>>();
     let mut names = BTreeMap::new();
     for row in rows {
-        let Some(root) = root_names(row) else {
+        let Some(root) = root_names(row, None) else {
             continue;
         };
         names.insert(row.file_name.clone(), root.full_name.clone());

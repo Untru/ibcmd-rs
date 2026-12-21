@@ -1454,7 +1454,7 @@ pub(crate) fn decode_attribute_body(
 
 /// Encodes the shared `{27, {2, <header>, <Type>}, ...}` attribute body from
 /// [`IrObject`] (reused by DB attributes, `Constant`, and `CommonAttribute`).
-pub(crate) fn encode_attribute_body(
+pub fn encode_attribute_body(
     object: &IrObject,
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,

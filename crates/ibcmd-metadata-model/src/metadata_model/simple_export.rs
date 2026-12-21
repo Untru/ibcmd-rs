@@ -44,6 +44,18 @@ pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, Strin
     ibcmd_ir::brace_codec::decode_common_attribute_separator_identity(row)
 }
 
+/// Keep stored identities until the form index can join them to its table names.
+/// A partial export can omit other owners or conditional separation references.
+pub fn common_attribute_content_by_id(
+    node: &Brace,
+) -> Result<Vec<ibcmd_ir::ir::CommonAttributeContentItemIr>> {
+    ibcmd_ir::typed_value::decode_common_attribute_content_brace(
+        node,
+        &RawUnresolvedResolver,
+        ibcmd_format_schema::common_attribute::F_CONTENT.0,
+    )
+}
+
 /// The identity and declared type of an ordinary SessionParameter metadata
 /// descriptor. This reads no session values or runtime/security state.
 pub struct DeclaredSessionParameter {

@@ -4,7 +4,7 @@ use super::{
     CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject,
     ConfigurationRootChildObject, ConfigurationRootLayout, ConstantValueType,
     DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-    FormSourceReference, INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY, InfobaseConfigSourceVersion,
+    DefinedTypeIndexFields, FormSourceReference, InfobaseConfigSourceVersion,
     InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
     InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
     MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, Path, PathBuf,
@@ -14,10 +14,9 @@ use super::{
     chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
     contains_metadata_header_uuid_between, decode_owner_graph_for_family_parser,
     enclosing_metadata_header_for_code, form_source_reference_name, inflate_raw_deflate,
-    information_register_periodicity_xml, information_register_uuid_is_zero,
-    information_register_write_mode_xml, is_defined_type_metadata_text, is_form_metadata_text,
-    is_metadata_header_marker, is_offset_inside_metadata_object_code, is_template_metadata_text,
-    is_uuid_text, looks_like_graphical_scheme_blob_text, metadata_header_field_index,
+    information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
+    is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
+    looks_like_graphical_scheme_blob_text, metadata_header_field_index,
     metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
     metadata_object_field_candidates_around_header, metadata_object_fields,
     metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
@@ -25,19 +24,17 @@ use super::{
     nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
     owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
     parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
-    parse_common_attribute_content, parse_common_attribute_declared_auto_use,
-    parse_defined_type_properties_from_text, parse_document_journal_registered_documents,
-    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
-    parse_help_blob_pages, parse_http_service_url_templates_from_text,
-    parse_information_register_child_payload, parse_information_register_child_value_types,
-    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_information_register_uuid,
-    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
-    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
-    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
-    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
-    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
-    uuid_like_values,
+    parse_document_journal_registered_documents, parse_enum_values_from_text,
+    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
+    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
+    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
+    parse_information_register_owner_fields, parse_information_register_owner_header,
+    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
+    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
+    parse_uuid_field, preceding_metadata_header_for_code,
+    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
+    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -108,9 +105,7 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
 /// the declaration can only remove synthesized names the platform never wrote.
 fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
     if kind == "InformationRegister" {
-        // Same slot `parse_information_register_owner_properties` already
-        // reads for the register's own `InformationRegisters/<name>.xml`
-        // (`UseStandardCommands`, logical field 7). Confirmed missing here
+        // Use the same property as the register's own descriptor. Confirmed missing here
         // specifically on ERP УХ 3.2.12.6,
         // `InformationRegisters/СоответствиеВнутригрупповыхПоказателей`
         // (`UseStandardCommands=false`): every `Subsystems/.../Ext/
@@ -119,7 +114,9 @@ fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeade
         // `0:<uuid>` sentinel, because this function returned `None` (falling
         // back to the default `true`) for every kind but `Catalog`.
         let fields = parse_information_register_owner_fields(text, header)?;
-        return parse_1c_bool_field(Some(fields.logical.get(7)?));
+        return parse_1c_bool_field(
+            fields.get(ibcmd_format_schema::basic_db_object::F_USE_STANDARD_COMMANDS),
+        );
     }
     if kind == "Report" {
         // Same slot `parse_report_properties_from_text` reads for the report's
@@ -228,9 +225,7 @@ fn metadata_owners_declared(kind: &str, text: &str, header: &MetadataHeader) -> 
 }
 
 /// Whether an information register declares
-/// `<WriteMode>RecorderSubordinate</WriteMode>`, off logical field 5 -- the
-/// same slot `parse_information_register_owner_properties` reads for the
-/// register's own `InformationRegisters/<name>.xml`. `None` for every other
+/// `<WriteMode>RecorderSubordinate</WriteMode>`. `None` for every other
 /// kind and whenever the slot does not decode to one of the two declared write
 /// modes.
 fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
@@ -238,7 +233,13 @@ fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader
         return None;
     }
     let fields = parse_information_register_owner_fields(text, header)?;
-    Some(information_register_write_mode_xml(fields.logical.get(5)?)? == "RecorderSubordinate")
+    use ibcmd_format_schema::information_register::{F_WRITE_MODE, WRITE_MODE_VALUES};
+    Some(
+        WRITE_MODE_VALUES
+            .from_brace(fields.get(F_WRITE_MODE)?.trim())?
+            .xml?
+            == "RecorderSubordinate",
+    )
 }
 
 // What a dynamic list's field universe and a constants set's `<UseAlways>`
@@ -559,7 +560,9 @@ fn metadata_child_declares_password_mode(
     marker_start: usize,
     child_uuid: &str,
 ) -> Option<bool> {
-    for fields in metadata_object_field_candidates_around_header(text, marker_start, child_uuid) {
+    for (_, fields) in
+        metadata_object_field_candidates_around_header(text, marker_start, child_uuid)
+    {
         let Some(header_index) = metadata_header_field_index(&fields, child_uuid) else {
             continue;
         };
@@ -571,6 +574,116 @@ fn metadata_child_declares_password_mode(
         }
     }
     None
+}
+
+#[cfg(test)]
+#[test]
+fn common_attribute_field_index_applies_auto_use_and_content_overrides() {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, common_attribute, md_object};
+    use ibcmd_ir::ir::CommonAttributeContentItemIr;
+    use ibcmd_ir::{IrObject, IrValue, MapResolver};
+
+    let attribute = "10000000-0000-4000-8000-000000000001";
+    let catalog = "10000000-0000-4000-8000-000000000002";
+    let table = "Catalog.Items";
+    let mut resolver = MapResolver::default();
+    resolver.insert(table, catalog);
+    let names = BTreeMap::from([
+        (attribute.to_owned(), "CommonAttribute.Shared".to_owned()),
+        (catalog.to_owned(), table.to_owned()),
+    ]);
+
+    // The form reader uses covers() to decide whether List.Shared gets a '~'.
+    // Keep AuthenticationSeparation at its default while changing AutoUse.
+    for (auto_use, usage, expected) in [
+        ("Use", None, true),
+        ("DontUse", None, false),
+        ("Use", Some("Auto"), true),
+        ("DontUse", Some("Auto"), false),
+        ("Use", Some("DontUse"), false),
+        ("DontUse", Some("Use"), true),
+    ] {
+        let mut object = IrObject::new(ObjectKind::CommonAttribute, attribute);
+        object.set(md_object::F_NAME, IrValue::Str("Shared".into()));
+        object.set(
+            common_attribute::F_AUTO_USE,
+            IrValue::Enum(Some(auto_use.into())),
+        );
+        if let Some(mode) = usage {
+            object.set(
+                common_attribute::F_CONTENT,
+                IrValue::CommonAttributeContent(vec![CommonAttributeContentItemIr {
+                    metadata: table.into(),
+                    use_mode: mode.into(),
+                    conditional_separation: String::new(),
+                }]),
+            );
+        }
+        let tree = ibcmd_ir::brace_codec::encode_common_attribute_row(
+            &object,
+            ProfileId::V8_3_27,
+            &resolver,
+        )
+        .unwrap();
+        let text = ibcmd_restructure::brace::serialize(&tree);
+        let row = super::metadata_text_row_from_text(attribute, text).unwrap();
+        let index = build_metadata_field_declaration_index_from_texts(
+            &[row],
+            &names,
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            index.common_attribute("Shared").unwrap().covers(table),
+            expected,
+            "AutoUse={auto_use}, Content.Use={usage:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn common_attribute_field_index_refuses_unknown_declarations() {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, md_object};
+    use ibcmd_ir::{IrObject, IrValue, MapResolver};
+    use ibcmd_restructure::brace::{Brace, serialize};
+    use ibcmd_schema::common_attribute as layout;
+
+    let mut object = IrObject::new(
+        ObjectKind::CommonAttribute,
+        "10000000-0000-4000-8000-000000000001",
+    );
+    object.set(md_object::F_NAME, IrValue::Str("Shared".into()));
+    let row = ibcmd_ir::brace_codec::encode_common_attribute_row(
+        &object,
+        ProfileId::V8_3_27,
+        &MapResolver::default(),
+    )
+    .unwrap();
+    let read = |row: &Brace| common_attribute_declared_content(&serialize(row), &BTreeMap::new());
+    assert!(read(&row).is_some());
+
+    // Neither the content revision nor another separation switch can stand
+    // in for an unknown AutoUse. A short record is not a known revision.
+    for (slot, value) in [
+        (layout::AutoUse::SLOT, Brace::num(99)),
+        (
+            layout::CONTENT_SLOT,
+            Brace::list(vec![Brace::num(1), Brace::num(0)]),
+        ),
+    ] {
+        let mut invalid = row.clone();
+        invalid.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+            .as_list_mut()
+            .unwrap()[slot] = value;
+        assert!(read(&invalid).is_none());
+    }
+    let mut short = row;
+    short.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+        .as_list_mut()
+        .unwrap()
+        .pop();
+    assert!(read(&short).is_none());
 }
 
 #[cfg(test)]
@@ -727,17 +840,16 @@ fn catalog_declared_standard_attributes(
     })
 }
 
-/// The register's `<InformationRegisterPeriodicity>`, off the slot
-/// `parse_information_register_owner_properties` reads for the register's own
-/// `InformationRegisters/<name>.xml`.
+/// Nonperiodical registers have no Period field for a dynamic list to resolve.
 fn information_register_declared_standard_attributes(
     text: &str,
     header: &MetadataHeader,
 ) -> Option<MetadataTableStandardAttributes> {
     let fields = parse_information_register_owner_fields(text, header)?;
-    let periodicity = information_register_periodicity_xml(
-        fields.get(INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY)?,
-    )?;
+    use ibcmd_format_schema::information_register::{F_PERIODICITY, PERIODICITY_VALUES};
+    let periodicity = PERIODICITY_VALUES
+        .from_brace(fields.get(F_PERIODICITY)?.trim())?
+        .xml?;
     Some(MetadataTableStandardAttributes {
         periodical: Some(periodicity != "Nonperiodical"),
         ..MetadataTableStandardAttributes::default()
@@ -796,30 +908,45 @@ fn constant_declared_pattern_type_uuid(detail: Option<&str>) -> Option<String> {
     parse_uuid_field(entry.get(1)?.trim())
 }
 
-/// `<AutoUse>` and `<Content>` off the same record
-/// `parse_common_attribute_properties_from_text` writes them from.
+/// Read just the two fields used by form declarations. An unreadable declaration
+/// must not hide the attribute on any table.
 fn common_attribute_declared_content(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<MetadataCommonAttributeContent> {
+    use ibcmd_format_schema::{SlotAccounting, common_attribute as attribute};
+    use ibcmd_metadata_model::metadata_model::simple::export::common_attribute_content_by_id;
+    use ibcmd_schema::common_attribute::{AutoUse, ContentUse};
+
     let fields = metadata_object_fields(text)?;
-    if fields.first().map(|field| field.trim()) != Some("5") {
+    let revision = attribute::BASE.revision;
+    if fields.len() != revision.arity || fields.first()?.trim() != revision.revision_tag {
         return None;
     }
-    let use_fields = fields
-        .get(2)
-        .and_then(|field| split_1c_braced_fields(field, 0));
-    let auto_use = match parse_common_attribute_declared_auto_use(&fields, use_fields.as_deref())? {
-        "Use" => true,
-        "DontUse" => false,
-        // `AutoUse` itself is unobserved on the stand and its meaning for a
-        // table the content does not name is unevidenced: refused, not guessed.
-        _ => return None,
+    let field = |id| {
+        let index = revision
+            .slots
+            .iter()
+            .position(|slot| *slot == SlotAccounting::Field(id))?;
+        Some(fields.get(index)?.trim())
     };
-    let content = parse_common_attribute_content(use_fields.as_deref()?, object_refs)
-        .into_iter()
-        .map(|item| (item.metadata, item.use_mode == "Use"))
-        .collect();
+    let declared = attribute::AUTO_USE_VALUES.from_brace(field(attribute::F_AUTO_USE)?)?;
+    let auto_use = AutoUse::from_code(declared.brace.parse().ok()?)? == AutoUse::Use;
+    let node =
+        ibcmd_restructure::brace::parse_row_strict(field(attribute::F_CONTENT)?.as_bytes()).ok()?;
+    let mut content = BTreeMap::new();
+    for item in common_attribute_content_by_id(&node).ok()? {
+        let Some(table) = object_refs.get(&item.metadata) else {
+            continue;
+        };
+        let mode = attribute::CONTENT_USE_VALUES.from_xml(Some(&item.use_mode))?;
+        let used = match ContentUse::from_code(mode.brace.parse().ok()?)? {
+            ContentUse::Auto => auto_use,
+            ContentUse::Use => true,
+            ContentUse::DontUse => false,
+        };
+        content.insert(table.clone(), used);
+    }
     Some(MetadataCommonAttributeContent { auto_use, content })
 }
 
@@ -1028,7 +1155,7 @@ pub(super) fn build_configuration_root_object_reference_index_from_texts(
 ) -> BTreeMap<String, String> {
     let mut index = object_refs.clone();
     for row in rows {
-        if row.object_code != Some(0) || !is_defined_type_metadata_text(&row.text, &row.file_name) {
+        if row.object_code != Some(0) || DefinedTypeIndexFields::from_row(row).is_none() {
             continue;
         }
         let Some(header) = row.header.as_ref() else {
@@ -1818,7 +1945,7 @@ pub(super) fn standalone_child_reference(
         ));
     }
     if owner_kind == ibcmd_format_schema::task::KIND
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         // The historical wrapper shares its revision with ordinary task
         // attributes. The parent collection identifies it without rewriting
@@ -1835,7 +1962,7 @@ pub(super) fn standalone_child_reference(
         }
     }
     if owner_kind == "DataProcessor"
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
         && is_offset_inside_tabular_section_attribute_list(text, marker_start)
         && let Some((tabular_section, tabular_end)) =
             preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)
@@ -1848,16 +1975,14 @@ pub(super) fn standalone_child_reference(
             tabular_section.name, child.name
         ));
     }
-    if owner_kind == "DataProcessor"
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
-    {
+    if owner_kind == "DataProcessor" && is_offset_inside_attribute_body(text, marker_start) {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
             child.name
         ));
     }
     if metadata_kind_uses_code27_attributes(owner_kind)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -1866,7 +1991,7 @@ pub(super) fn standalone_child_reference(
     }
     if metadata_kind_uses_code4_attributes(owner_kind)
         && is_offset_inside_metadata_object_code(text, marker_start, 4)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -1875,7 +2000,7 @@ pub(super) fn standalone_child_reference(
     }
     if owner_kind == "BusinessProcess"
         && is_offset_inside_metadata_object_code(text, marker_start, 3)
-        && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && is_offset_inside_attribute_body(text, marker_start)
         && !is_offset_inside_metadata_object_code(text, marker_start, 8)
     {
         return Some(format!(
@@ -2439,10 +2564,8 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
 /// master flag. The one consumer needs the declaration order because it selects
 /// a dimension positionally.
 ///
-/// Order and flag both come from the metadata emitter's own calls -- the same
-/// header walk and the same `parse_information_register_child_payload` that
-/// decides what the register's `Dimension` elements say -- so the index cannot
-/// name a dimension the export does not write, nor order them differently.
+/// The header walk preserves declaration order. The attribute IR decoder
+/// validates each complete dimension and supplies its Master flag.
 pub(super) fn build_information_register_master_dimension_index_from_texts(
     rows: &[MetadataTextRow],
     type_index: &BTreeMap<String, String>,
@@ -2517,12 +2640,11 @@ fn information_register_master_dimension_entry(
             if !declared_dimension {
                 continue;
             }
-            let Some((_, properties)) = parse_information_register_child_payload(
+            let Some(master) = parse_information_register_dimension_payload(
                 &row.text,
                 marker_start,
                 &field,
                 &register.name,
-                "Dimension",
                 type_index,
                 object_refs,
                 form_refs,
@@ -2532,7 +2654,7 @@ fn information_register_master_dimension_entry(
                 continue;
             };
             decoded_dimensions += 1;
-            dimension_scan.push(Some((field.name, properties.master == Some(true))));
+            dimension_scan.push(Some((field.name, master)));
         }
         // An empty vector is a decoded declaration too: it proves the register
         // has no master dimensions. It is inserted only when every dimension
@@ -2702,15 +2824,11 @@ fn type_set_leaf_entry(
             // `row.kind` and was therefore empty on every configuration of the
             // stand.
             if row.object_code == Some(0)
-                && is_defined_type_metadata_text(&row.text, &row.file_name)
+                && let Some(fields) = DefinedTypeIndexFields::from_row(row)
             {
-                let properties =
-                    parse_defined_type_properties_from_text(&row.text, &header.uuid, type_index)
-                        .filter(|properties| !properties.value_types.is_empty())?;
-                return Some((
-                    format!("cfg:DefinedType.{}", header.name),
-                    properties.value_types,
-                ));
+                let leaves = fields.value_types(&header.uuid, type_index)?;
+                return (!leaves.is_empty())
+                    .then(|| (format!("cfg:DefinedType.{}", header.name), leaves));
             }
             // The characteristic type set of a chart of characteristic types is
             // the chart's own declared `<Type>`, read from the very same slot
@@ -2983,19 +3101,15 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     enum TemplateRow<'a> {
         /// The template row and whether it is a row of its own family (a
         /// `CommonTemplate`) rather than a child of some owner.
-        Template(MetadataHeader, bool),
+        Template(MetadataHeader, super::TemplateDeclaration),
         Owner(&'a MetadataTextRow, PathBuf),
     }
     let classify = |row: &'a MetadataTextRow| -> Option<TemplateRow<'a>> {
-        if is_template_metadata_text(&row.text, &row.file_name) {
-            let common = row
-                .kind
-                .as_deref()
-                .is_some_and(ibcmd_schema::metadata_kind::is_common_template_kind);
+        if let Some(declaration) = row.template_declaration() {
             return row
                 .header
                 .clone()
-                .map(|header| TemplateRow::Template(header, common));
+                .map(|header| TemplateRow::Template(header, declaration));
         }
         let (Some(kind), Some(folder), Some(header)) =
             (row.kind.as_deref(), row.folder, row.header.as_ref())
@@ -3013,11 +3127,11 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     let classified =
         parallel::install(|| metadata_texts.par_iter().map(classify).collect::<Vec<_>>())
             .unwrap_or_else(|_| metadata_texts.iter().map(classify).collect());
-    let mut templates = Vec::<(MetadataHeader, bool)>::new();
+    let mut templates = Vec::new();
     let mut owners = Vec::new();
     for row in classified.into_iter().flatten() {
         match row {
-            TemplateRow::Template(header, common) => templates.push((header, common)),
+            TemplateRow::Template(header, declaration) => templates.push((header, declaration)),
             TemplateRow::Owner(row, owner_path) => owners.push((row, owner_path)),
         }
     }
@@ -3047,12 +3161,14 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
     // The root inventory decides which common templates exist at all; an
     // unlisted row is a stale store record the platform never exports.
     let root_order = super::build_configuration_root_child_order_from_texts(metadata_texts);
-    for (template, common) in templates {
+    for (template, declaration) in templates {
         let owner_matches = owner_paths_by_ref
             .get(&template.uuid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let orphaned = common && !root_order.is_empty() && !root_order.contains_key(&template.uuid);
+        let orphaned = declaration.common
+            && !root_order.is_empty()
+            && !root_order.contains_key(&template.uuid);
         let relative_path = if let [owner_path] = owner_matches {
             owner_path
                 .join("Templates")
@@ -3064,7 +3180,8 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
                 .with_extension("xml")
         };
         let body_id = format!("{}.0", template.uuid);
-        let template_type = template_template_type_from_metadata(&template)
+        let template_type = declaration
+            .template_type
             .or_else(|| {
                 rows_by_file_name
                     .get(body_id.as_str())
@@ -3230,41 +3347,6 @@ pub(super) fn infer_template_type_from_body(bytes: &[u8]) -> Option<&'static str
         Some("GraphicalSchema")
     } else {
         Some("TextDocument")
-    }
-}
-
-pub(super) fn template_template_type_from_metadata(
-    header: &MetadataHeader,
-) -> Option<&'static str> {
-    template_type_from_code(header.template_type_code?)
-}
-
-pub(super) fn template_type_from_code(code: u32) -> Option<&'static str> {
-    match code {
-        0 => Some("SpreadsheetDocument"),
-        1 => Some("BinaryData"),
-        2 => Some("ActiveDocument"),
-        3 => Some("HTMLDocument"),
-        4 => Some("TextDocument"),
-        5 => Some("GeographicalSchema"),
-        6 => Some("DataCompositionSchema"),
-        7 => Some("DataCompositionAppearanceTemplate"),
-        // Confirmed on real ERP УХ 3.2.12.6 raw metadata via `cf extract` on
-        // two owned templates whose native XML declares
-        // `<TemplateType>GraphicalSchema</TemplateType>`:
-        // `DataProcessors/ВыполнениеМаршрутныхЛистов/Templates/МетодикаББВ`
-        // (uuid b882ff8c-b85a-4c2a-bcd9-4321c2dbb154) and
-        // `Reports/АнализСостоянияНалоговогоУчетаПоНДС/Templates/УчетНДС`
-        // (uuid 325ac0f9-1bc2-49d9-8a62-c9fe1a988830) both carry raw code 8
-        // (`{2,8,{3,{1,0,<uuid>},...}}`). Neither БСП demo/base nor УТ
-        // 11.5.27.75 ever writes this code among their owned templates, so it
-        // was previously unmapped and every such template fell back through
-        // body content-sniffing to `BinaryData` -- wrong, since a
-        // GraphicalSchema body is not always distinguishable as such by
-        // sniffing raw bytes.
-        8 => Some("GraphicalSchema"),
-        9 => Some("AddIn"),
-        _ => None,
     }
 }
 

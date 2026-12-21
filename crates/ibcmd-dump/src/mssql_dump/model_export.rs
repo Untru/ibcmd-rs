@@ -56,23 +56,11 @@ fn raw_row_bytes(stored: &[u8]) -> Result<Vec<u8>> {
     inflate_raw_deflate(stored)
 }
 
-/// Applies evidenced legacy record-layout upgrades (`upgrade.rs` +
-/// `legacy_child.rs`) to an already-inflated row without downgrading 8.5
-/// colour/font tuples. Returns `None` when no upgrade rule changed the text.
+/// Only configuration section identities need a compatibility spelling.
+/// Attribute bodies retain their stored revision through indexing and export.
 fn upgrade_inflated_row(raw: &[u8], file_name: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(raw).ok()?;
-    let upgraded = match upgrade::upgrade_record_by_shape(text, file_name) {
-        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
-        None => std::borrow::Cow::Borrowed(text),
-    };
-    let upgraded = match legacy_child::upgrade_legacy_child_records(&upgraded) {
-        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
-        None => upgraded,
-    };
-    match upgraded {
-        std::borrow::Cow::Borrowed(_) => None,
-        std::borrow::Cow::Owned(upgraded) => Some(upgraded.into_bytes()),
-    }
+    upgrade::upgrade_record_by_shape(text, file_name).map(String::into_bytes)
 }
 
 /// A text row's raw row: inflated as stored, with no rewriting.
@@ -1913,6 +1901,25 @@ mod tests {
             r#"{{2,{head},{{"Pattern",{{"B"}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,{nil},2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"U"}},0"#
         );
         let resolver = MapResolver::default();
+        // Exercise the retired layout guard through the actual IR decoder.
+        for malformed in [
+            format!("{body},0"),
+            body.replacen("{2,", "{3,", 1),
+            body.replacen(r#",{"Pattern",{"B"}}"#, "", 1),
+        ] {
+            let item = format!("{{{{6,{{25,{malformed}}},0,1}},0}}");
+            let stored = parse_row(item.as_bytes())?;
+            assert!(
+                decode_attribute_item(
+                    &stored,
+                    TabularSectionAttribute,
+                    ProfileId::V8_3_27,
+                    owner,
+                    &resolver,
+                )
+                .is_err()
+            );
+        }
         for raw_body in [format!("{{25,{body}}}"), format!("{{27,{body},0,0}}")] {
             for (kind, tag, tail, history) in [
                 (TabularSectionAttribute, "6", "0,1", Some("Use")),
@@ -1939,10 +1946,8 @@ mod tests {
                 let item = format!("{{{{{tag},{raw_body},{tail}}},0}}");
                 let collection = format!("{{{class},1,{item}}}");
                 let audited = metadata_text_row_from_text(owner_id, collection.clone()).unwrap();
-                let upgraded = upgrade_inflated_row(collection.as_bytes(), owner_id);
-                let indexed = upgraded.as_deref().unwrap_or(collection.as_bytes());
-                assert_eq!(audited.text.as_bytes(), indexed);
-                assert!(audited.text.contains(&format!("{{{tag},{{27,")));
+                assert_eq!(audited.text, collection);
+                assert!(upgrade_inflated_row(collection.as_bytes(), owner_id).is_none());
                 let decode =
                     |row| decode_attribute_item(row, kind, ProfileId::V8_3_27, owner, &resolver);
                 let stored = parse_row(item.as_bytes())?;
@@ -1951,7 +1956,7 @@ mod tests {
                     continue;
                 };
                 let raw = decode(&stored)?;
-                let adapted = parse_row(indexed)?;
+                let adapted = parse_row(audited.text.as_bytes())?;
                 let indexed_item = adapted.at(&[2]).unwrap();
                 assert_eq!(raw, decode(indexed_item)?);
                 assert_eq!(
@@ -2200,6 +2205,33 @@ mod tests {
             PreparedDescriptor::Xml(_)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn eds_root_audit_reuses_the_stored_tree_and_requires_its_own_uuid() {
+        use ibcmd_schema::external_data_source as eds;
+
+        let id = "35f0f3eb-6bc6-455e-8200-2a8c1664122b";
+        let other = "11111111-1111-4111-8111-111111111111";
+        let tree = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/root.txt"
+        ))
+        .unwrap();
+        let rows = [
+            descriptor_row(id.to_owned(), &tree),
+            descriptor_row(other.to_owned(), &tree),
+        ];
+        let (audit, inputs) = audit_for_model(&rows, true);
+        assert_eq!(audit.rows[0].kind.as_deref(), Some(eds::KIND));
+        assert_eq!(audit.rows[1].kind, None);
+        assert_eq!(audit.misses[other], MetadataExtractionMissReason::Header);
+
+        let input = &inputs[id];
+        let Some(Ok(audited)) = input.tree.get() else {
+            panic!("EDS root classification discarded the stored tree");
+        };
+        let indexed = model_tree(Some(input), input.raw.as_bytes(), false).unwrap();
+        assert!(std::sync::Arc::ptr_eq(audited, &indexed));
     }
 
     #[test]
@@ -2636,6 +2668,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
             let (audit, inputs) = audit_for_model(&rows, true);
+            // EDS discovery also sees code 2. Keep the job lazy for the model decoder.
+            assert!(eds_export::build(&audit.rows, version.as_str(), &inputs).is_none());
+            assert!(inputs[&rows[0].file_name].tree.get().is_none());
             let texts = audit.rows;
             let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
             let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
