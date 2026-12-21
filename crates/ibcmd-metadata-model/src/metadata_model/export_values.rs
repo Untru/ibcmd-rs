@@ -6,9 +6,6 @@ use super::super::brace::Brace;
 use super::{Build, atom, el, item, leaf, list, number, short, string, xml_text};
 use crate::metadata_model::xml::Element;
 
-pub(crate) use crate::metadata_model::attribute::export::attribute_header;
-pub(crate) use crate::metadata_model::types::export::type_element;
-
 /// `{3,{1,0,<uuid>},"Name",<synonym>,"Comment",0,0,<nil>,0}`.
 pub(crate) struct Header {
     pub uuid: String,
@@ -64,16 +61,6 @@ pub(crate) fn header(node: &Brace) -> Result<Header> {
         synonym,
         comment: decoded.comment,
     })
-}
-
-/// `Name`, `Synonym`, `Comment` of an md header (unprefixed, as every object
-/// and child object writes them).
-pub(crate) fn header_elements(header: &Header) -> Result<[Element; 3]> {
-    Ok([
-        leaf("Name", header.name.clone()),
-        localized_element("Synonym", &header.synonym)?,
-        leaf("Comment", xml_text(&header.comment)),
-    ])
 }
 
 /// `{N,"lang","text",...}` -> `<qname><v8:item><v8:lang/><v8:content/></v8:item>...`.
