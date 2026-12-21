@@ -10303,13 +10303,22 @@ struct SubsystemSourceReference {
     relative_path: PathBuf,
 }
 
+/// Project only fields requested by reference consumers. Historical owners
+/// need no padding because their absent data-history flags are never read here.
 struct InformationRegisterOwnerFields<'a> {
-    logical: [&'a str; 25],
+    revision: &'static ibcmd_format_schema::RevisionSpec,
+    owner: Vec<&'a str>,
 }
 
 impl<'a> InformationRegisterOwnerFields<'a> {
-    fn get(&self, index: usize) -> Option<&'a str> {
-        self.logical.get(index).copied()
+    fn get(&self, id: ibcmd_format_schema::FieldId) -> Option<&'a str> {
+        let slot = ibcmd_format_schema::SlotAccounting::Field(id);
+        let index = self
+            .revision
+            .slots
+            .iter()
+            .position(|stored| *stored == slot)?;
+        self.owner.get(index).copied()
     }
 }
 
@@ -12563,30 +12572,24 @@ fn parse_information_register_owner_fields<'a>(
     }
 
     let owner = split_information_register_braced_fields(root.get(1)?)?;
-    // Older owners stop before the slots later versions append: version 30
-    // lacks the last two data-history slots, version 29 all three, version
-    // 27 also both totals-slice flags. Two 8.3.27 corpora dump the missing
-    // ones as `false`, `false`, `DontUse`, `false`, `false`. Version 32 has
-    // the 37 fields of version 30: ЗУП 3.1.18 stores 73 registers that way and
-    // 8.3.27.2214 dumps them with the same two missing slots.
-    let missing = match (owner.len(), owner.first()?.trim().parse::<u32>().ok()?) {
-        (39, 33) => 0,
-        (37, 30 | 32) => 2,
-        (36, 29) => 3,
-        (34, 27) => 5,
-        _ => return None,
-    };
-    let generated_type_ids = owner[1..15]
-        .iter()
-        .map(|field| {
-            parse_information_register_non_zero_uuid(field).map(|uuid| uuid.to_ascii_lowercase())
-        })
-        .collect::<Option<BTreeSet<_>>>()?;
-    if generated_type_ids.len() != 14 {
-        return None;
+    use ibcmd_format_schema::{SlotAccounting, information_register};
+    let revision = information_register::owner_revision(owner.first()?.trim(), owner.len())?;
+    let mut generated = BTreeSet::new();
+    let mut header = None;
+    for (slot, field) in revision.slots.iter().zip(&owner) {
+        match slot {
+            SlotAccounting::GeneratedTypeId(_) | SlotAccounting::GeneratedValueId(_) => {
+                let id = parse_information_register_non_zero_uuid(field)?;
+                if !generated.insert(id.to_ascii_lowercase()) {
+                    return None;
+                }
+            }
+            SlotAccounting::WrappedHeader => header = Some(*field),
+            _ => {}
+        }
     }
 
-    let header_wrapper = split_information_register_braced_fields(owner.get(15)?)?;
+    let header_wrapper = split_information_register_braced_fields(header?)?;
     if header_wrapper.len() != 2 || header_wrapper.first()?.trim() != "0" {
         return None;
     }
@@ -12624,25 +12627,7 @@ fn parse_information_register_owner_fields<'a>(
         return None;
     }
 
-    let mut logical = Vec::with_capacity(25);
-    logical.extend(header_wrapper);
-    logical.extend(owner[16..].iter().copied());
-    logical.extend(["0", "0", "0", "0", "0"][5 - missing..].iter().copied());
-    Some(InformationRegisterOwnerFields {
-        logical: logical.try_into().ok()?,
-    })
-}
-
-fn information_register_periodicity_xml(value: &str) -> Option<&'static str> {
-    ibcmd_schema::metadata_storage_facts::information_register_periodicity_xml(value)
-}
-
-fn information_register_write_mode_xml(value: &str) -> Option<&'static str> {
-    match value.trim() {
-        "0" => Some("Independent"),
-        "1" => Some("RecorderSubordinate"),
-        _ => None,
-    }
+    Some(InformationRegisterOwnerFields { revision, owner })
 }
 
 fn information_register_uuid_matches(value: &str, expected: &str) -> bool {
@@ -12668,16 +12653,6 @@ const EXCHANGE_PLAN_STANDARD_ATTRIBUTES: [(&str, &str); 8] = [
     ("-3", "Description"),
     ("-2", "Code"),
 ];
-
-/// Logical owner-field slot carrying an information register's
-/// `<InformationRegisterPeriodicity>`.
-///
-/// Named here once and read from two places: the register's own properties
-/// parser below, and
-/// [`refs::build_metadata_field_declaration_index_from_texts`] -- a
-/// non-periodical register has no `Period` field for a dynamic list to resolve
-/// against.
-const INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY: usize = 4;
 
 fn accounting_register_standard_attribute_name(marker_fields: &[&str]) -> Option<&'static str> {
     match marker_fields {

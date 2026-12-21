@@ -4,39 +4,37 @@ use super::{
     CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject,
     ConfigurationRootChildObject, ConfigurationRootLayout, ConstantValueType,
     DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-    DefinedTypeIndexFields, FormSourceReference, INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY,
-    InfobaseConfigSourceVersion, InformationRegisterFieldReference,
-    InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
-    MetadataCommandReference, MetadataHeader, MetadataObjectReferenceIndexes, MetadataTextRow,
-    MetadataTypeSetLeafIndex, Path, PathBuf, Result, SourceAsset, SourceAssetKind,
-    StandaloneContentReferences, SubsystemSourceReference, TemplateSourceReference,
-    WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows, builtin_type_reference,
-    catalog_hierarchy_type_xml, chart_of_characteristic_types_declared_value_types,
-    contains_metadata_header_name_between, contains_metadata_header_uuid_between,
-    decode_owner_graph_for_family_parser, enclosing_metadata_header_for_code,
-    form_source_reference_name, inflate_raw_deflate, information_register_periodicity_xml,
-    information_register_uuid_is_zero, information_register_write_mode_xml, is_form_metadata_text,
-    is_metadata_header_marker, is_offset_inside_attribute_body,
-    is_offset_inside_metadata_object_code, is_uuid_text, looks_like_graphical_scheme_blob_text,
-    metadata_header_field_index, metadata_kind_can_own_forms, metadata_kind_can_own_templates,
-    metadata_kind_for_source_folder, metadata_object_field_candidates_around_header,
-    metadata_object_fields, metadata_reference_collection_len, metadata_source_for_object_text,
-    metadata_source_for_text, nested_command_headers_for_owner_from_text,
-    nested_headers_with_offsets_from_text, nested_metadata_headers_from_text,
-    nested_web_service_operation_headers_from_text, owned_form_uuid_values_matching, owner_graph,
-    parallel, parse_1c_bool_field, parse_1c_bool_flag, parse_1c_quoted_string,
-    parse_chart_direct_object_reference, parse_document_journal_registered_documents,
-    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
-    parse_help_blob_pages, parse_http_service_url_templates_from_text,
-    parse_information_register_child_value_types, parse_information_register_dimension_payload,
-    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_information_register_uuid,
-    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
-    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
-    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
-    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
-    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
-    uuid_like_values,
+    DefinedTypeIndexFields, FormSourceReference, InfobaseConfigSourceVersion,
+    InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
+    InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
+    MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, Path, PathBuf,
+    Result, SourceAsset, SourceAssetKind, StandaloneContentReferences, SubsystemSourceReference,
+    TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows,
+    builtin_type_reference, catalog_hierarchy_type_xml,
+    chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
+    contains_metadata_header_uuid_between, decode_owner_graph_for_family_parser,
+    enclosing_metadata_header_for_code, form_source_reference_name, inflate_raw_deflate,
+    information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
+    is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
+    looks_like_graphical_scheme_blob_text, metadata_header_field_index,
+    metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
+    metadata_object_field_candidates_around_header, metadata_object_fields,
+    metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
+    nested_command_headers_for_owner_from_text, nested_headers_with_offsets_from_text,
+    nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
+    owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
+    parse_1c_bool_flag, parse_1c_quoted_string, parse_chart_direct_object_reference,
+    parse_document_journal_registered_documents, parse_enum_values_from_text,
+    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
+    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
+    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
+    parse_information_register_owner_fields, parse_information_register_owner_header,
+    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
+    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
+    parse_uuid_field, preceding_metadata_header_for_code,
+    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
+    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -107,9 +105,7 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
 /// the declaration can only remove synthesized names the platform never wrote.
 fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
     if kind == "InformationRegister" {
-        // Same slot `parse_information_register_owner_properties` already
-        // reads for the register's own `InformationRegisters/<name>.xml`
-        // (`UseStandardCommands`, logical field 7). Confirmed missing here
+        // Use the same property as the register's own descriptor. Confirmed missing here
         // specifically on ERP УХ 3.2.12.6,
         // `InformationRegisters/СоответствиеВнутригрупповыхПоказателей`
         // (`UseStandardCommands=false`): every `Subsystems/.../Ext/
@@ -118,7 +114,9 @@ fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeade
         // `0:<uuid>` sentinel, because this function returned `None` (falling
         // back to the default `true`) for every kind but `Catalog`.
         let fields = parse_information_register_owner_fields(text, header)?;
-        return parse_1c_bool_field(Some(fields.logical.get(7)?));
+        return parse_1c_bool_field(
+            fields.get(ibcmd_format_schema::basic_db_object::F_USE_STANDARD_COMMANDS),
+        );
     }
     if kind == "Report" {
         // Same slot `parse_report_properties_from_text` reads for the report's
@@ -227,9 +225,7 @@ fn metadata_owners_declared(kind: &str, text: &str, header: &MetadataHeader) -> 
 }
 
 /// Whether an information register declares
-/// `<WriteMode>RecorderSubordinate</WriteMode>`, off logical field 5 -- the
-/// same slot `parse_information_register_owner_properties` reads for the
-/// register's own `InformationRegisters/<name>.xml`. `None` for every other
+/// `<WriteMode>RecorderSubordinate</WriteMode>`. `None` for every other
 /// kind and whenever the slot does not decode to one of the two declared write
 /// modes.
 fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
@@ -237,7 +233,13 @@ fn metadata_recorder_subordinate(kind: &str, text: &str, header: &MetadataHeader
         return None;
     }
     let fields = parse_information_register_owner_fields(text, header)?;
-    Some(information_register_write_mode_xml(fields.logical.get(5)?)? == "RecorderSubordinate")
+    use ibcmd_format_schema::information_register::{F_WRITE_MODE, WRITE_MODE_VALUES};
+    Some(
+        WRITE_MODE_VALUES
+            .from_brace(fields.get(F_WRITE_MODE)?.trim())?
+            .xml?
+            == "RecorderSubordinate",
+    )
 }
 
 // What a dynamic list's field universe and a constants set's `<UseAlways>`
@@ -838,17 +840,16 @@ fn catalog_declared_standard_attributes(
     })
 }
 
-/// The register's `<InformationRegisterPeriodicity>`, off the slot
-/// `parse_information_register_owner_properties` reads for the register's own
-/// `InformationRegisters/<name>.xml`.
+/// Nonperiodical registers have no Period field for a dynamic list to resolve.
 fn information_register_declared_standard_attributes(
     text: &str,
     header: &MetadataHeader,
 ) -> Option<MetadataTableStandardAttributes> {
     let fields = parse_information_register_owner_fields(text, header)?;
-    let periodicity = information_register_periodicity_xml(
-        fields.get(INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY)?,
-    )?;
+    use ibcmd_format_schema::information_register::{F_PERIODICITY, PERIODICITY_VALUES};
+    let periodicity = PERIODICITY_VALUES
+        .from_brace(fields.get(F_PERIODICITY)?.trim())?
+        .xml?;
     Some(MetadataTableStandardAttributes {
         periodical: Some(periodicity != "Nonperiodical"),
         ..MetadataTableStandardAttributes::default()
