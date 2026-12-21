@@ -18212,11 +18212,15 @@ fn parses_only_exact_information_register_physical_owner_shape() {
     let header = parse_metadata_header_from_text(&raw, register_uuid).unwrap();
     let owner = parse_information_register_owner_fields(&raw, &header).unwrap();
 
-    assert_eq!(owner.get(0), Some("0"));
-    assert_eq!(owner.get(4), Some("0"));
-    assert_eq!(owner.get(7), Some("1"));
-    assert_eq!(owner.get(10), Some("1"));
-    assert_eq!(owner.get(24), Some("0"));
+    use ibcmd_format_schema::{basic_db_object as db, information_register as register};
+    assert_eq!(owner.get(register::F_WRITE_MODE), Some("0"));
+    assert_eq!(owner.get(register::F_PERIODICITY), Some("0"));
+    assert_eq!(owner.get(db::F_USE_STANDARD_COMMANDS), Some("1"));
+    assert_eq!(owner.get(db::F_DATA_LOCK_CONTROL_MODE), Some("1"));
+    assert_eq!(
+        owner.get(db::F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING),
+        Some("0")
+    );
 
     let mut uppercase_header = header.clone();
     uppercase_header.uuid = uppercase_header.uuid.to_ascii_uppercase();
