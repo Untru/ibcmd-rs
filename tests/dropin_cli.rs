@@ -968,10 +968,11 @@ fn config_export_file_exports_self_contained_cfe_on_both_profiles() {
         let input = base.join("input.cfe");
         let before = fs::read(&input).unwrap();
         let reference = scratch.path().join(format!("reference-{case}"));
-        let output = scratch.path().join(format!("output-{case}"));
+        let delivery = scratch.path().join(format!("delivery-{case}"));
+        let output = delivery.join("source");
         let context = scratch.path().join(format!("absent-db-{case}"));
         let data = scratch.path().join(format!("absent-data-{case}"));
-        let report = scratch.path().join(format!("receipt-{case}.json"));
+        let report = delivery.join("receipt.json");
         let prior = run(&[
             "cf",
             "export",
@@ -991,7 +992,7 @@ fn config_export_file_exports_self_contained_cfe_on_both_profiles() {
         assert!(native.remove(Path::new("ConfigDumpInfo.xml")).is_some());
         assert_eq!(file_export_tree(&reference), native);
         if opt == "-f" {
-            fs::create_dir(&output).unwrap();
+            fs::create_dir_all(&output).unwrap();
         }
         let result = run(&[
             "infobase",
