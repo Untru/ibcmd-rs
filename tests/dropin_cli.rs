@@ -3158,25 +3158,96 @@ fn import_files_report_refuses_a_hard_link_before_import_and_allows_retry() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 }
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink as link_dir;
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    // A directory junction also exercises the reparse-point check on
+    // machines that do not grant permission to create symbolic links.
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg("New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop")
+        .env("TEST_LINK", link)
+        .env("TEST_TARGET", target)
+        .output()?;
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn assert_import_protects_link_target(root: &Path, target: &Path) {
+    let tree = root.join("src");
+    let import = |report: &Path| {
+        run(&[
+            "--telemetry",
+            "infobase",
+            "config",
+            "import",
+            "--dbms=MSSQLServer",
+            "--db-name=ibcmd_rs_dropin_test",
+            "--platform=8.3.27.2214",
+            &format!("--report={}", report.display()),
+            tree.to_str().unwrap(),
+        ])
+    };
+    let original = fs::read(target).unwrap();
+    let output = import(target);
+    assert_eq!(fs::read(target).unwrap(), original);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("report overlaps"));
+
+    // An unrelated report remains usable. The malformed root fails before SQL.
+    let report = root.join("result.json");
+    for attempt in 0..2 {
+        if attempt == 1 {
+            fs::write(&report, b"old").unwrap();
+        }
+        let output = import(&report);
+        assert_eq!(output.status.code(), Some(FAILED));
+        assert!(!output.stdout.is_empty(), "{}", text(&output.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(json["operation"], "infobase config import");
+        assert_eq!(json["ok"], false);
+        let error = json["error"].as_str().unwrap();
+        assert!(error.contains("Configuration.xml"), "{error}");
+        assert_eq!(fs::read(target).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_import_report_protects_a_linked_descriptor() {
+    let root = TempDir::new("import-linked-descriptor");
+    let tree = root.path().join("src");
+    let shared = root.path().join("shared");
+    fs::create_dir(&tree).unwrap();
+    fs::create_dir(&shared).unwrap();
+    let target = shared.join("Configuration.xml");
+    fs::write(&target, b"invalid xml").unwrap();
+    let descriptor = tree.join("Configuration.xml");
+    std::os::unix::fs::symlink("../shared/Configuration.xml", descriptor).unwrap();
+    assert_import_protects_link_target(root.path(), &target);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn config_import_report_protects_a_linked_subdirectory() {
+    let root = TempDir::new("import-linked-subdirectory");
+    let tree = root.path().join("src");
+    let shared = root.path().join("shared");
+    fs::create_dir(&tree).unwrap();
+    fs::create_dir(&shared).unwrap();
+    fs::write(tree.join("Configuration.xml"), b"invalid xml").unwrap();
+    let target = shared.join("X.xml");
+    fs::write(&target, b"catalog descriptor").unwrap();
+    link_dir(&shared, &tree.join("Catalogs")).unwrap();
+    assert_import_protects_link_target(root.path(), &target);
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn import_files_allows_a_linked_base_dir_but_protects_the_real_tree_and_report() {
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink as link_dir;
-    #[cfg(windows)]
-    fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-        // A directory junction also exercises the reparse-point check on
-        // machines that do not grant permission to create symbolic links.
-        let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg("New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop")
-            .env("TEST_LINK", link)
-            .env("TEST_TARGET", target)
-            .output()?;
-        assert!(status.status.success(), "{}", text(&status.stderr));
-        Ok(())
-    }
-
     let root = TempDir::new("import-files-linked-base");
     let tree = root.path().join("src");
     let alias = root.path().join("alias");
