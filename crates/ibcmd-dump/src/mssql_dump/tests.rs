@@ -19464,7 +19464,6 @@ fn resolves_code27_tabular_section_attribute_reference() {
     let reference = standalone_child_reference(
         "DataProcessor",
         "SalesAssistant",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19497,7 +19496,6 @@ fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute
     let reference = standalone_child_reference(
         "ChartOfCharacteristicTypes",
         "Properties",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19575,7 +19573,6 @@ fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
         standalone_child_reference(
             "Catalog",
             "AdditionalProperties",
-            catalog_uuid,
             &rows[0].text,
             marker_start,
             &MetadataHeader {
@@ -19619,7 +19616,6 @@ fn resolves_register_resource_reference_from_resource_list_marker() {
     let reference = standalone_child_reference(
         "AccumulationRegister",
         "Sales",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19648,7 +19644,6 @@ fn resolves_register_code8_reference_as_dimension() {
     let reference = standalone_child_reference(
         "AccumulationRegister",
         "Sales",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19677,7 +19672,6 @@ fn resolves_dataprocessor_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "DataProcessor",
         "TopologyGenerator",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19694,7 +19688,6 @@ fn resolves_dataprocessor_code27_attribute_reference() {
 
 #[test]
 fn resolves_dataprocessor_code27_attribute_after_tabular_section_as_attribute() {
-    let owner_uuid = "55555555-6666-4666-8666-555555555555";
     let owner_inner_uuid = "77777777-8888-4888-8888-777777777777";
     let tabular_uuid = "11111111-2222-4222-8222-111111111111";
     let attribute_uuid = "33333333-4444-4444-8444-333333333333";
@@ -19712,7 +19705,6 @@ fn resolves_dataprocessor_code27_attribute_after_tabular_section_as_attribute() 
     let reference = standalone_child_reference(
         "DataProcessor",
         "TopologyGenerator",
-        owner_uuid,
         &text,
         marker_start,
         &child,
@@ -19744,7 +19736,6 @@ fn resolves_task_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "Task",
         "ExecutorTask",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19773,7 +19764,6 @@ fn resolves_task_code4_code27_addressing_attribute_reference() {
     let reference = standalone_child_reference(
         "Task",
         "ExecutorTask",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19802,7 +19792,6 @@ fn resolves_exchange_plan_code4_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "ExchangePlan",
         "SiteExchange",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19834,7 +19823,6 @@ fn resolves_register_code4_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "AccumulationRegister",
         "SupplierSettlements",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19866,7 +19854,6 @@ fn resolves_report_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "Report",
         "PurchaseBook",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19895,7 +19882,6 @@ fn resolves_business_process_code3_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "BusinessProcess",
         "PurchaseApproval",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19928,7 +19914,6 @@ fn resolves_business_process_code8_tabular_attribute_reference() {
     let reference = standalone_child_reference(
         "BusinessProcess",
         "PurchaseApproval",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,

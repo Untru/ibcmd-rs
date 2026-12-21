@@ -10139,21 +10139,39 @@ fn enclosing_metadata_header_for_code(
     offset: usize,
     code: u32,
 ) -> Option<MetadataHeader> {
+    metadata_header_for_code(text, offset, code, |end| offset < end)
+}
+
+fn preceding_metadata_header_for_code(
+    text: &str,
+    offset: usize,
+    code: u32,
+) -> Option<MetadataHeader> {
+    metadata_header_for_code(text, offset, code, |_| true)
+}
+
+fn metadata_header_for_code(
+    text: &str,
+    offset: usize,
+    code: u32,
+    accepts_end: impl Fn(usize) -> bool,
+) -> Option<MetadataHeader> {
+    use ibcmd_1c_text::CURRENT_HEADER_PREFIX;
+
     let code_marker = format!("{{{code},");
     let mut search_end = offset;
-    while let Some(relative_start) = text[..search_end].rfind(&code_marker) {
-        let start = relative_start;
+    while let Some(start) = text[..search_end].rfind(&code_marker) {
         search_end = start;
         let Some(end) = scan_1c_braced_value(text, start) else {
             continue;
         };
-        if offset >= end {
+        if !accepts_end(end) {
             continue;
         }
-        let Some(marker_relative) = text[start..end].find("{1,0,") else {
+        let Some(marker_relative) = text[start..end].find(CURRENT_HEADER_PREFIX) else {
             continue;
         };
-        let uuid_start = start + marker_relative + "{1,0,".len();
+        let uuid_start = start + marker_relative + CURRENT_HEADER_PREFIX.len();
         let uuid_end = uuid_start + 36;
         let Some(uuid) = text.get(uuid_start..uuid_end) else {
             continue;
@@ -10166,84 +10184,6 @@ fn enclosing_metadata_header_for_code(
         }
     }
     None
-}
-
-fn preceding_metadata_header_for_code(
-    text: &str,
-    offset: usize,
-    code: u32,
-) -> Option<MetadataHeader> {
-    preceding_metadata_header_for_code_with_bounds(text, offset, code).map(|(header, _)| header)
-}
-
-fn preceding_metadata_header_for_code_with_bounds(
-    text: &str,
-    offset: usize,
-    code: u32,
-) -> Option<(MetadataHeader, usize)> {
-    let code_marker = format!("{{{code},");
-    let mut search_end = offset;
-    while let Some(start) = text[..search_end].rfind(&code_marker) {
-        search_end = start;
-        let Some(end) = scan_1c_braced_value(text, start) else {
-            continue;
-        };
-        let Some(marker_relative) = text[start..end].find("{1,0,") else {
-            continue;
-        };
-        let uuid_start = start + marker_relative + "{1,0,".len();
-        let uuid_end = uuid_start + 36;
-        let Some(uuid) = text.get(uuid_start..uuid_end) else {
-            continue;
-        };
-        if !is_uuid_text(uuid) || !is_metadata_header_marker(text, uuid_end) {
-            continue;
-        }
-        if let Some(header) = parse_metadata_header_from_text(text, uuid) {
-            return Some((header, end));
-        }
-    }
-    None
-}
-
-fn contains_metadata_header_uuid_between(text: &str, start: usize, end: usize, uuid: &str) -> bool {
-    start < end && text[start..end].contains(&format!("{{1,0,{uuid}}}"))
-}
-
-fn contains_metadata_header_name_between(text: &str, start: usize, end: usize, name: &str) -> bool {
-    if start >= end {
-        return false;
-    }
-    let mut offset = start;
-    let marker = "{1,0,";
-    while offset < end {
-        let Some(relative) = text[offset..end].find(marker) else {
-            return false;
-        };
-        let marker_start = offset + relative;
-        let uuid_start = marker_start + marker.len();
-        let uuid_end = uuid_start + 36;
-        offset = uuid_start;
-        let Some(uuid) = text.get(uuid_start..uuid_end) else {
-            continue;
-        };
-        if !is_uuid_text(uuid) || !is_metadata_header_marker(text, uuid_end) {
-            continue;
-        }
-        let Some(name_start) =
-            expect_comma_at(text, uuid_end + 1).map(|pos| skip_ascii_ws_at(text, pos))
-        else {
-            continue;
-        };
-        let Some((header_name, consumed)) = parse_1c_quoted_string_with_len(&text[name_start..])
-        else {
-            continue;
-        };
-        if name_start + consumed <= end && header_name == name {
-            return true;
-        }
-    }
-    false
 }
 
 /// The route of a module whose owner directory is already known, so a nested

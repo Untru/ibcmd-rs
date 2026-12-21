@@ -1102,7 +1102,6 @@ fn build_config_dump_children(
                             standalone_child_reference(
                                 kind,
                                 &owner.name,
-                                &owner.uuid,
                                 &row.text,
                                 offset,
                                 &header,

@@ -11,8 +11,7 @@ use super::{
     PathBuf, Result, SourceAsset, SourceAssetKind, StandaloneContentReferences,
     SubsystemSourceReference, TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID,
     build_metadata_text_rows, builtin_type_reference,
-    chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
-    contains_metadata_header_uuid_between, enclosing_metadata_header_for_code,
+    chart_of_characteristic_types_declared_value_types, enclosing_metadata_header_for_code,
     form_source_reference_name, indexed_owner_fields, inflate_raw_deflate,
     information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
     is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
@@ -30,8 +29,7 @@ use super::{
     parse_information_register_owner_fields, parse_information_register_owner_header,
     parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
     parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
-    parse_uuid_field, preceding_metadata_header_for_code,
-    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    parse_uuid_field, preceding_metadata_header_for_code, register_brace_jumps,
     register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
     split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
@@ -1090,7 +1088,6 @@ pub(super) fn child_references_by_row(rows: &[MetadataTextRow]) -> Vec<Option<Ro
                     let base = standalone_child_reference(
                         kind,
                         &header.name,
-                        &header.uuid,
                         &row.text,
                         marker_start,
                         &child,
@@ -1716,7 +1713,6 @@ pub(super) fn build_standalone_object_reference_index_from_texts(
             if let Some(reference) = standalone_child_reference(
                 kind,
                 &header.name,
-                &header.uuid,
                 &row.text,
                 marker_start,
                 &child,
@@ -1801,7 +1797,6 @@ pub(super) fn build_standalone_content_references_for_uuids(
             if let Some(reference) = standalone_child_reference(
                 kind,
                 &header.name,
-                &header.uuid,
                 &row.text,
                 marker_start,
                 &child,
@@ -1863,14 +1858,9 @@ pub(super) fn nested_headers_with_offsets_matching_uuids(
     super::nested_headers_matching(text, owner_uuid, |uuid, _| uuids.contains(uuid))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 pub(super) fn standalone_child_reference(
     owner_kind: &str,
     owner_name: &str,
-    owner_uuid: &str,
     text: &str,
     marker_start: usize,
     child: &MetadataHeader,
@@ -1908,20 +1898,6 @@ pub(super) fn standalone_child_reference(
             child.name
         ));
     }
-    if is_offset_inside_metadata_object_code(text, marker_start, 11) {
-        if let Some(tabular_section) = enclosing_metadata_header_for_code(text, marker_start, 11)
-            && tabular_section.uuid != child.uuid
-        {
-            return Some(format!(
-                "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-                tabular_section.name, child.name
-            ));
-        }
-        return Some(format!(
-            "{owner_kind}.{owner_name}.TabularSection.{}",
-            child.name
-        ));
-    }
     if let Some(tabular_section) = enclosing_metadata_header_for_code(text, marker_start, 11)
         && tabular_section.uuid != child.uuid
     {
@@ -1930,15 +1906,20 @@ pub(super) fn standalone_child_reference(
             tabular_section.name, child.name
         ));
     }
-    if let Some(reference) = tabular_section_attribute_reference(
-        owner_kind,
-        owner_name,
-        owner_uuid,
-        text,
-        marker_start,
-        child,
-    ) {
-        return Some(reference);
+    if is_offset_inside_metadata_object_code(text, marker_start, 11) {
+        return Some(format!(
+            "{owner_kind}.{owner_name}.TabularSection.{}",
+            child.name
+        ));
+    }
+    if is_offset_inside_tabular_section_attribute_list(text, marker_start)
+        && let Some(tabular_section) = preceding_metadata_header_for_code(text, marker_start, 11)
+        && tabular_section.uuid != child.uuid
+    {
+        return Some(format!(
+            "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
+            tabular_section.name, child.name
+        ));
     }
     if owner_kind == "AccountingRegister"
         && is_offset_inside_register_dimension_list(text, marker_start)
@@ -2057,27 +2038,8 @@ pub(super) fn standalone_child_reference(
             ));
         }
     }
-    if owner_kind == "DataProcessor"
-        && is_offset_inside_attribute_body(text, marker_start)
-        && is_offset_inside_tabular_section_attribute_list(text, marker_start)
-        && let Some((tabular_section, tabular_end)) =
-            preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)
-        && tabular_section.uuid != child.uuid
-        && !contains_metadata_header_uuid_between(text, tabular_end, marker_start, owner_uuid)
-        && !contains_metadata_header_name_between(text, tabular_end, marker_start, owner_name)
-    {
-        return Some(format!(
-            "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-            tabular_section.name, child.name
-        ));
-    }
-    if owner_kind == "DataProcessor" && is_offset_inside_attribute_body(text, marker_start) {
-        return Some(format!(
-            "{owner_kind}.{owner_name}.Attribute.{}",
-            child.name
-        ));
-    }
-    if metadata_kind_uses_code27_attributes(owner_kind)
+    if (owner_kind == ibcmd_format_schema::data_processor::KIND
+        || metadata_kind_uses_code27_attributes(owner_kind))
         && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
@@ -2104,31 +2066,9 @@ pub(super) fn standalone_child_reference(
             child.name
         ));
     }
-    if is_offset_inside_metadata_object_code(text, marker_start, 5) {
-        return Some(format!(
-            "{owner_kind}.{owner_name}.Attribute.{}",
-            child.name
-        ));
-    }
-    if is_offset_inside_metadata_object_code(text, marker_start, 6) {
-        if let Some(tabular_section) = enclosing_metadata_header_for_code(text, marker_start, 11)
-            && tabular_section.uuid != child.uuid
-        {
-            return Some(format!(
-                "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-                tabular_section.name, child.name
-            ));
-        }
-        if is_offset_inside_tabular_section_attribute_list(text, marker_start)
-            && let Some(tabular_section) =
-                preceding_metadata_header_for_code(text, marker_start, 11)
-            && tabular_section.uuid != child.uuid
-        {
-            return Some(format!(
-                "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-                tabular_section.name, child.name
-            ));
-        }
+    if is_offset_inside_metadata_object_code(text, marker_start, 5)
+        || is_offset_inside_metadata_object_code(text, marker_start, 6)
+    {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
             child.name
@@ -2150,28 +2090,6 @@ pub(super) fn standalone_child_reference(
         ));
     }
     None
-}
-
-pub(super) fn tabular_section_attribute_reference(
-    owner_kind: &str,
-    owner_name: &str,
-    _owner_uuid: &str,
-    text: &str,
-    marker_start: usize,
-    child: &MetadataHeader,
-) -> Option<String> {
-    if !is_offset_inside_tabular_section_attribute_list(text, marker_start) {
-        return None;
-    }
-    let (tabular_section, _) =
-        preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)?;
-    if tabular_section.uuid == child.uuid {
-        return None;
-    }
-    Some(format!(
-        "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-        tabular_section.name, child.name
-    ))
 }
 
 pub(super) fn metadata_kind_uses_register_resources(kind: &str) -> bool {
@@ -2569,7 +2487,6 @@ pub(super) fn build_metadata_field_type_reference_index_from_texts(
                 && let Some(path) = standalone_child_reference(
                     kind,
                     &owner.name,
-                    &owner.uuid,
                     &row.text,
                     marker_start,
                     &header,
