@@ -1831,6 +1831,78 @@ mod tests {
     }
 
     #[test]
+    fn cfe_readback_accepts_only_empty_modules_of_exported_forms() -> Result<()> {
+        use std::fs;
+
+        let _export = crate::test_scratch::extension_export_lock();
+        let scratch = crate::test_scratch::TestScratch::new("cfe-empty-form-module");
+        let root = scratch.join("source");
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/adopted/catalog_modules/input.cfe");
+        let archive = ibcmd_cf::archive::decode_packed_archive(
+            fs::File::open(input)?,
+            ibcmd_core::limits::ResourceLimits::default(),
+            ibcmd_core::artifact::StorageProfileId::parse("storage:cfe-bootstrap")?,
+        )?;
+        let version = InfobaseConfigSourceVersion::V2_20;
+        crate::extension::export_packed_cf_archive_to_source(
+            archive.clone(),
+            &root,
+            false,
+            version,
+        )?;
+        let entries = archive
+            .into_parts()
+            .2
+            .into_iter()
+            .map(|entry| entry.into_parts())
+            .collect();
+        let context = DescriptorContext::new(&root, version.as_str())?;
+        let verify = || {
+            verify_source(
+                &root,
+                &entries,
+                version,
+                None,
+                &context,
+                &DescriptorOverrides::new(),
+                &ProjectedForms::new(),
+                Some(&scratch),
+            )
+        };
+
+        // The native fixture has the complete adopted form and no module text.
+        let module = "Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        assert!(!root.join(module).try_exists()?);
+        fs::create_dir_all(root.join(module).parent().unwrap())?;
+        fs::write(root.join(module), b"")?;
+        verify()?;
+
+        let missing = |path: &str| {
+            let error = verify().expect_err("missing source must fail verification");
+            let issues = &error.downcast_ref::<BuildFailures>().unwrap().issues;
+            assert_eq!(issues.len(), 1, "{error:#}");
+            assert_eq!(issues[0].code, "extension_roundtrip_file_missing");
+            assert_eq!(issues[0].element, path);
+        };
+        for text in ["\u{feff} \r\n", "// authored", "\u{feff}\u{feff}"] {
+            fs::write(root.join(module), text)?;
+            missing(module);
+        }
+        fs::write(root.join(module), "\u{feff}")?;
+        for path in [
+            "Catalogs/Справочник/Forms/Other/Ext/Form/Module.bsl",
+            "CommonModules/Other/Ext/Module.bsl",
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+            fs::write(root.join(path), b"")?;
+            missing(path);
+            fs::remove_file(root.join(path))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn extension_roundtrip_reports_all_unexported_source_files() {
         let _export = crate::test_scratch::extension_export_lock();
         let root = source_fixture();

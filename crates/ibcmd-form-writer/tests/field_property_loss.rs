@@ -65,38 +65,25 @@ fn form(field: &str, property: &str) -> String {
 }
 
 #[test]
-fn document_field_border_color_survives_alongside_back_color() {
-    let geometry = "<Width>42</Width><Height>8</Height>";
-    let back = "<BackColor>style:FieldBackColor</BackColor>";
+fn text_document_border_color_is_readable_but_has_no_measured_storage_mapping() {
     let border = "<BorderColor>style:FormBackColor</BorderColor>";
-    let output = "<Output>Disable</Output>";
-    for field in ["FormattedDocumentField", "TextDocumentField"] {
-        let compile = |color: &str| {
-            let xml = form(field, &format!("{geometry}{back}{color}{output}")).replace(
-                "<Form ",
-                r#"<Form xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#,
-            );
-            compile_native_form_body_through(xml.as_bytes(), None, None, None).unwrap()
-        };
-        let body = compile(border);
-        let exported = export_form(&body);
-        for property in [
-            "<Width>42</Width>",
-            "<Height>8</Height>",
-            back,
-            output,
-            border,
-        ] {
-            assert_eq!(
-                exported.matches(property).count(),
-                1,
-                "{field} {property}: {exported}"
-            );
-        }
-        let control = compile("");
-        assert_ne!(body, control, "{field}");
-        assert!(!export_form(&control).contains("<BorderColor>"));
-    }
+    let xml = form("TextDocumentField", border).replace(
+        "<Form ",
+        r#"<Form xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#,
+    );
+    parse_form_xml_body_properties(xml.as_bytes()).unwrap();
+    let compile = |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, None, None);
+    let Err(error) = compile(&xml) else {
+        panic!("TextDocumentField.BorderColor was accepted without a measured storage mapping")
+    };
+    let message = format!("{error:#}");
+    let expected = "TextDocumentField property <BorderColor> has no measured storage mapping";
+    assert!(message.contains(expected), "{message}");
+
+    let control = compile(&xml.replace(border, "")).unwrap();
+    assert!(!export_form(&control).contains("<BorderColor>"));
+    let formatted = compile(&xml.replace("TextDocumentField", "FormattedDocumentField")).unwrap();
+    assert!(export_form(&formatted).contains(border));
 }
 
 #[test]

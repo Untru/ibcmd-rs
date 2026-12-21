@@ -42,6 +42,7 @@ fn adopted_form_module_uses_only_the_exact_inherited_layout() {
     let native = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/external/adopted/form_events/input.cfe");
     report(command(&[
+        "--telemetry".as_ref(),
         "cf".as_ref(),
         "export".as_ref(),
         native.as_os_str(),
@@ -67,7 +68,8 @@ fn adopted_form_module_uses_only_the_exact_inherited_layout() {
     let layout = layout.replace(" callType=\"Before\"", "");
 
     let catalog = main.join("Catalogs/Справочник.xml");
-    let descriptor = main.join("Catalogs/Справочник/Forms/ФормаЭлемента.xml");
+    let form_descriptor = Path::new("Catalogs/Справочник/Forms/ФормаЭлемента.xml");
+    let descriptor = main.join(form_descriptor);
     fs::create_dir_all(main.join(form_path).parent().unwrap()).unwrap();
     let wrapper = |body: &str| {
         format!(
@@ -87,6 +89,7 @@ fn adopted_form_module_uses_only_the_exact_inherited_layout() {
     let cfe = scratch.0.join("module-only.cfe");
     let bootstrap = |output: &Path| {
         command(&[
+            "--telemetry".as_ref(),
             "cf".as_ref(),
             "bootstrap".as_ref(),
             source.as_os_str(),
@@ -97,6 +100,20 @@ fn adopted_form_module_uses_only_the_exact_inherited_layout() {
             main.as_os_str(),
         ])
     };
+    let export = |input: &Path, output: &Path| {
+        report(command(&[
+            "--telemetry".as_ref(),
+            "cf".as_ref(),
+            "export".as_ref(),
+            input.as_os_str(),
+            output.as_os_str(),
+            "--platform".as_ref(),
+            "8.3.27".as_ref(),
+            "--base-source".as_ref(),
+            main.as_os_str(),
+            "--fail-on-opaque".as_ref(),
+        ]));
+    };
     let built = report(bootstrap(&cfe));
     assert_eq!(
         built["materialized_form_assets"],
@@ -104,23 +121,43 @@ fn adopted_form_module_uses_only_the_exact_inherited_layout() {
     );
     assert!(!source.join(form_path).exists());
     let readback = scratch.0.join("readback");
-    report(command(&[
-        "cf".as_ref(),
-        "export".as_ref(),
-        cfe.as_os_str(),
-        readback.as_os_str(),
-        "--platform".as_ref(),
-        "8.3.27".as_ref(),
-        "--base-source".as_ref(),
-        main.as_os_str(),
-        "--fail-on-opaque".as_ref(),
-    ]));
+    export(&cfe, &readback);
     assert_eq!(fs::read(readback.join(&module_path)).unwrap(), authored);
     assert!(
         fs::read_to_string(readback.join(form_path))
             .unwrap()
             .contains("<BaseForm version=\"2.20\">")
     );
+
+    // EDT writes a UTF-8 signature even for an empty module-only adoption.
+    // The native form stores text, so only the empty string has no module file.
+    for (name, text) in [("whitespace", " \r\n"), ("empty", "")] {
+        let module = format!("\u{feff}{text}");
+        fs::write(source.join(&module_path), &module).unwrap();
+        let output = scratch.0.join(format!("{name}.cfe"));
+        let exported = scratch.0.join(name);
+        let result = report(bootstrap(&output));
+        assert_eq!(
+            result["materialized_form_assets"],
+            built["materialized_form_assets"]
+        );
+        export(&output, &exported);
+        for path in [form_descriptor, form_path] {
+            assert_eq!(
+                fs::read(exported.join(path)).unwrap(),
+                fs::read(readback.join(path)).unwrap()
+            );
+        }
+        if text.is_empty() {
+            assert!(!exported.join(&module_path).try_exists().unwrap());
+        } else {
+            assert_eq!(
+                fs::read(exported.join(&module_path)).unwrap(),
+                module.as_bytes()
+            );
+        }
+    }
+    fs::write(source.join(&module_path), authored).unwrap();
 
     let wrong = scratch.0.join("wrong-uuid.cfe");
     fs::write(

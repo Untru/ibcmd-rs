@@ -559,7 +559,6 @@ fn text_document_output_follows_stretch_and_precedes_back_color() -> Result<()> 
         "<VerticalStretch>false</VerticalStretch>",
         "<Output>Disable</Output>",
         "<BackColor>style:FieldBackColor</BackColor>",
-        "<BorderColor>style:FormBackColor</BorderColor>",
     ];
     for version in EDITIONS {
         let xml = make_form(version, "TextDocumentField", &properties.concat(), "").replace(
@@ -567,24 +566,8 @@ fn text_document_output_follows_stretch_and_precedes_back_color() -> Result<()> 
             r#"<Form xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#,
         );
         let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-        let without_border = xml.replace(properties[4], "");
-        let control =
-            compile_native_form_body_through(without_border.as_bytes(), None, None, None)?;
-        for slot in [5, 6, 7, 9] {
-            assert_eq!(
-                probe_options_slot(&body, slot)?,
-                probe_options_slot(&control, slot)?
-            );
-        }
-        let formatted = xml.replace("TextDocumentField", "FormattedDocumentField");
-        let sibling = compile_native_form_body_through(formatted.as_bytes(), None, None, None)?;
-        let border = probe_options_slot(&body, 8)?;
-        assert_eq!(border, probe_options_slot(&sibling, 8)?);
-        assert_ne!(border, probe_options_slot(&control, 8)?);
-        assert!(!export_form(&control, version)?.contains("<BorderColor>"));
-        let invalid = xml.replace("style:FormBackColor", "style:MissingStyleItem");
-        assert!(compile_native_form_body_through(invalid.as_bytes(), None, None, None).is_err());
         let exported = export_form(&body, version)?;
+        assert!(!exported.contains("<BorderColor>"), "{version}: {exported}");
         let positions = properties.map(|property| {
             exported
                 .find(property)
