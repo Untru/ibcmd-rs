@@ -250,6 +250,7 @@ impl Forms {
         source: &Path,
         inventory: &BTreeSet<&str>,
         version: FormatVersion,
+        folders: &crate::child_folders::ChildFolders,
     ) -> Result<(XmlElement, Self), EdtError> {
         let mut result = Self::default();
         let mut nodes = Vec::with_capacity(root.children().len());
@@ -316,7 +317,7 @@ impl Forms {
             if extended_synonym && !found_synonym {
                 return Err(EdtError::new("inconsistent adopted form synonym"));
             }
-            let form = format!("{owner}/Forms/{name}");
+            let form = folders.original_folder(format!("{owner}/Forms/{name}"));
             let current = format!("{form}/Form.form");
             let source_path = format!("src/{current}");
             let sidecar = format!("{form}/Module.bsl");

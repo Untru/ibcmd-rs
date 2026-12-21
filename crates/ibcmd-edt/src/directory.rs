@@ -623,7 +623,8 @@ fn edt_to_xml(
         &std::collections::BTreeSet::new(),
     )?;
     for file in &mut files {
-        file.path = format!("src/{}", file.path);
+        let original = descriptors.child_folders.counterpart(&file.path);
+        file.path = format!("src/{original}");
     }
     files.extend(
         source

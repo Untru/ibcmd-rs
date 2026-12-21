@@ -190,15 +190,16 @@ pub(crate) struct Compound {
 impl Compound {
     pub(crate) fn read(
         kind: &'static str,
-        dossier_name: &str,
+        owner: &str,
         bytes: &[u8],
-        directory: &str,
         paths: &BTreeSet<&str>,
         source: &Path,
         profile: ProfileId,
+        folders: &mut crate::child_folders::ChildFolders,
     ) -> Result<Option<Self>, EdtError> {
         let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
         let root = document.root();
+        folders.observe(owner, root, paths)?;
         if child(root, "extension")?.is_none()
             && child(root, "objectBelonging")?.is_none()
             && attribute(root, "extendedConfigurationObject").is_none()
@@ -220,7 +221,7 @@ impl Compound {
             }
         }
         let name = required_text(root, "name")?;
-        if name.is_empty() || name != dossier_name {
+        if name.is_empty() || owner.rsplit('/').next() != Some(name.as_str()) {
             return Err(EdtError::new(
                 "adopted owner name differs from its source path",
             ));
@@ -274,7 +275,7 @@ impl Compound {
         }
         for rule in rules(kind) {
             if module_file(rule.designer) {
-                let sidecar = format!("{directory}/{name}/{}.bsl", rule.designer);
+                let sidecar = format!("{owner}/{}.bsl", rule.designer);
                 // EDT synchronizes an existing module as Extended even if its BSL is empty.
                 if paths.contains(sidecar.as_str()) {
                     flags.insert(rule.designer);
@@ -326,10 +327,8 @@ impl Compound {
             )));
         }
         let version = crate::ir_pipeline::format_version_from_profile(profile);
-        let (staged, forms) =
-            Forms::prepare(root, &format!("{directory}/{name}"), source, paths, version)?;
-        let (staged, templates) =
-            Templates::prepare(&staged, &format!("{directory}/{name}"), paths)?;
+        let (staged, forms) = Forms::prepare(root, owner, source, paths, version, folders)?;
+        let (staged, templates) = Templates::prepare(&staged, owner, paths, folders)?;
         let (staged, children) = Children::prepare(&staged, kind)?;
         let (staged, predefined) = Predefined::prepare(&staged, flags.contains("Predefined"))?;
         if checked_predefined {
@@ -339,7 +338,7 @@ impl Compound {
             flags.remove("Predefined");
         }
         for (command, extended) in children.command_modules() {
-            let path = format!("{directory}/{name}/Commands/{command}/CommandModule.bsl");
+            let path = format!("{owner}/Commands/{command}/CommandModule.bsl");
             if paths.contains(path.as_str()) != extended {
                 return Err(EdtError::new(format!(
                     "adopted child command flag and sidecar disagree for {command}"
