@@ -3004,6 +3004,161 @@ fn apply_failure_is_told_in_the_platforms_shape_and_recorded() {
     assert_eq!(report["operation"], "infobase config apply");
 }
 
+#[test]
+fn failed_config_input_must_survive_a_report_at_the_same_path() {
+    let root = TempDir::new("config-source-report");
+    let db = format!("--db-path={}", root.path().join("missing-db").display());
+    for (operation, name) in [("import", "invalid.zip"), ("load", "invalid.cf")] {
+        let input = root.path().join(name);
+        let bytes = b"invalid input";
+        fs::write(&input, bytes).unwrap();
+        let output = run(&[
+            "--telemetry",
+            "infobase",
+            "config",
+            operation,
+            &db,
+            &format!("--report={}", input.display()),
+            input.to_str().unwrap(),
+        ]);
+        assert_eq!(fs::read(&input).unwrap(), bytes, "{operation}");
+        assert_eq!(output.status.code(), Some(FAILED));
+        assert!(text(&output.stderr).contains("report overlaps"));
+    }
+}
+
+#[test]
+fn failed_config_load_can_refresh_a_separate_report() {
+    let root = TempDir::new("load-cf-report");
+    let input = root.path().join("invalid.cf");
+    let report = root.path().join("out.json");
+    fs::write(&input, b"invalid cf").unwrap();
+    for _ in 0..2 {
+        fs::write(&report, b"old").unwrap();
+        let output = run(&[
+            "--telemetry",
+            "infobase",
+            "config",
+            "load",
+            &format!("--db-path={}", root.path().join("missing-db").display()),
+            &format!("--report={}", report.display()),
+            input.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(FAILED),
+            "{}",
+            text(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(json["operation"], "infobase config load");
+        assert_eq!(json["ok"], false);
+        assert_eq!(fs::read(&input).unwrap(), b"invalid cf");
+    }
+}
+
+#[test]
+fn named_extension_load_refuses_a_report_without_writing_either_path() {
+    let root = TempDir::new("load-cfe-report");
+    let input = root.path().join("invalid.cfe");
+    let report = root.path().join("out.json");
+    fs::write(&input, b"invalid cfe").unwrap();
+    fs::write(&report, b"old").unwrap();
+    assert_refused(
+        &[
+            "--telemetry",
+            "infobase",
+            "config",
+            "load",
+            "--extension=Test",
+            &format!("--db-path={}", root.path().join("missing-db").display()),
+            &format!("--report={}", report.display()),
+            input.to_str().unwrap(),
+        ],
+        "--report",
+    );
+    assert_eq!(fs::read(&input).unwrap(), b"invalid cfe");
+    assert_eq!(fs::read(&report).unwrap(), b"old");
+}
+
+fn import_files_with_report(source: &str, report: &Path) -> Output {
+    run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "import",
+        "files",
+        "--db-name=ibcmd_rs_dropin_test",
+        "--partial",
+        source,
+        &format!("--report={}", report.display()),
+        "Catalogs/X/Ext/ManagerModule.bsl",
+    ])
+}
+
+#[test]
+fn import_files_report_preserves_the_archive_on_skip_and_failure() {
+    let root = TempDir::new("import-files-zip-report");
+    let archive = root.path().join("source.zip");
+    let source = format!("--archive={}", archive.display());
+    let mut empty_zip = [0u8; 22];
+    empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+    for (bytes, code) in [(empty_zip.as_slice(), 0), (b"PK".as_slice(), FAILED)] {
+        fs::write(&archive, bytes).unwrap();
+        let separate = root.path().join(format!("report-{}.json", bytes.len()));
+        let output = import_files_with_report(&source, &separate);
+        assert_eq!(output.status.code(), Some(code), "{}", text(&output.stderr));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+        assert_eq!(report["ok"], code == 0);
+        if code == 0 {
+            assert_eq!(report["staged"], false);
+        }
+
+        let output = import_files_with_report(&source, &archive);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert_eq!(output.status.code(), Some(FAILED));
+        assert!(text(&output.stderr).contains("report overlaps"));
+    }
+}
+
+#[test]
+fn import_files_report_can_replace_a_separate_receipt_without_writing_through_links() {
+    let root = TempDir::new("import-files-retry");
+    let tree = root.path().join("src");
+    fs::create_dir(&tree).unwrap();
+    let source = format!("--base-dir={}", tree.display());
+    let original = tree.join("Configuration.xml");
+    let report = root.path().join("result.json");
+    fs::write(&original, b"source").unwrap();
+    fs::hard_link(&original, &report).unwrap();
+    for _ in 0..2 {
+        let output = import_files_with_report(&source, &report);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(json["staged"], false);
+        assert_eq!(fs::read(&original).unwrap(), b"source");
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn import_files_report_preserves_the_source_tree() {
+    let root = TempDir::new("import-files-tree-report");
+    let source = format!("--base-dir={}", root.path().display());
+    let descriptor = root.path().join("Configuration.xml");
+    let xml = b"<MetaDataObject/>";
+    fs::write(&descriptor, xml).unwrap();
+    let output = import_files_with_report(&source, &descriptor);
+    assert_eq!(fs::read(&descriptor).unwrap(), xml);
+    assert_eq!(output.status.code(), Some(FAILED));
+
+    let missing = root.path().join("Catalogs/X/Ext/ManagerModule.bsl");
+    let output = import_files_with_report(&source, &missing);
+    assert!(!missing.exists());
+    assert_eq!(output.status.code(), Some(FAILED));
+}
+
 /// `infobase config import files` (Untru/ibcmd-rs#363): the platform's lines,
 /// the files checked against `--base-dir` before any connection, what is not
 /// served refused with exit code 1.

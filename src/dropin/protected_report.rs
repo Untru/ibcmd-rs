@@ -1,4 +1,4 @@
-//! A named extension's optional report must remain outside its verified output.
+//! Keep reports separate from protected input files and output trees.
 use super::extension_output::{ParentChain, ParentPolicy};
 use crate::{
     infobase::export_commands::validate_unlinked_path,
@@ -68,6 +68,24 @@ fn project(path: &Path) -> Result<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_preserves_a_changed_destination_and_discards_its_pending_receipt() {
+        let scratch = crate::test_scratch::TestScratch::new("import-report-replaced");
+        let report = scratch.join("report.json");
+        let preserved = scratch.join("previous.json");
+        fs::write(&report, b"previous").unwrap();
+        let pending =
+            ProtectedReport::replace_input_report(&scratch.join("source"), &report).unwrap();
+        fs::rename(&report, &preserved).unwrap();
+        fs::write(&report, b"other writer").unwrap();
+
+        let error = pending.write_json(&1).unwrap_err();
+        assert!(error.to_string().contains("report destination changed"));
+        assert_eq!(fs::read(&report).unwrap(), b"other writer");
+        assert_eq!(fs::read(&preserved).unwrap(), b"previous");
+        assert!(!pending.projected.exists());
+    }
 
     #[test]
     fn prepared_reports_can_share_a_new_parent() {
@@ -164,7 +182,7 @@ fn check_report_paths(projected: &Path, paths: &[PathBuf]) -> Result<()> {
         let (protected, _) = project(path)?;
         ensure!(
             !prefix_of(&protected, projected) && !prefix_of(projected, &protected),
-            "extension report overlaps a protected input or output destination"
+            "configuration or extension report overlaps a protected input or output destination"
         );
     }
     Ok(())
@@ -174,7 +192,29 @@ fn absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-        Ok(_) => anyhow::bail!("extension report already exists: {}", path.display()),
+        Ok(_) => anyhow::bail!(
+            "configuration or extension report already exists: {}",
+            path.display()
+        ),
+    }
+}
+
+/// Ordinary imports can reuse a report path. Replace its directory entry
+/// instead of truncating an inode that may also be linked from the input.
+struct Replacement {
+    target: PathBuf,
+    identity: FileIdentity,
+}
+
+impl Replacement {
+    fn verify(&self, paths: &[PathBuf]) -> Result<()> {
+        let (path, _) = project(&self.target)?;
+        check_report_paths(&path, paths)?;
+        ensure!(
+            same_path(&path, &self.target) && file_identity(&File::open(&path)?)? == self.identity,
+            "report destination changed"
+        );
+        Ok(())
     }
 }
 
@@ -184,10 +224,24 @@ pub(super) struct ProtectedReport {
     projected: PathBuf,
     ancestor: PathBuf,
     ancestor_identity: FileIdentity,
+    replacement: Option<Replacement>,
     _guard: File,
 }
 
 impl ProtectedReport {
+    pub(super) fn replace_input_report(source: &Path, report: &Path) -> Result<Self> {
+        let (target, _) = project(report)?;
+        let paths = vec![source.to_owned()];
+        check_report_paths(&target, &paths)?;
+        let file = File::open(&target)?;
+        ensure!(file.metadata()?.is_file(), "expected a regular report file");
+        let identity = file_identity(&file)?;
+        let temporary = target.with_file_name(format!(".report-{}.tmp", uuid::Uuid::new_v4()));
+        let mut pending = Self::prepare(&temporary, paths)?;
+        pending.replacement = Some(Replacement { target, identity });
+        Ok(pending)
+    }
+
     pub(super) fn prepare_with_sources(
         output: &Path,
         report: &Path,
@@ -201,7 +255,7 @@ impl ProtectedReport {
         let (projected, ancestor) = project(report)?;
         check_report_paths(&projected, &protected_paths)?;
         // Even a hard-linked outside report could alias an existing source
-        // file. A named protected export only creates a new report file.
+        // file. Protected operations only create a new report file.
         absent(&projected)?;
         ensure!(
             ancestor.is_dir(),
@@ -215,6 +269,7 @@ impl ProtectedReport {
             projected,
             ancestor,
             ancestor_identity,
+            replacement: None,
             _guard: guard,
         })
     }
@@ -275,19 +330,37 @@ impl ProtectedReport {
             .write(true)
             .create_new(true)
             .open(&self.projected)?;
-        ensure!(
-            file_identity(&open_parent_guard(parent)?)? == identity,
-            "extension report parent changed"
-        );
-        parents.require_unchanged()?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        ensure!(
-            file_identity(&open_parent_guard(parent)?)? == identity
-                && file_identity(&File::open(&self.projected)?)? == file_identity(&file)?,
-            "extension report identity changed"
-        );
-        parents.require_unchanged()?;
+        let owned = file_identity(&file)?;
+        let publish = || -> Result<()> {
+            ensure!(
+                file_identity(&open_parent_guard(parent)?)? == identity,
+                "report parent changed"
+            );
+            parents.require_unchanged()?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            ensure!(
+                file_identity(&open_parent_guard(parent)?)? == identity
+                    && file_identity(&File::open(&self.projected)?)? == owned,
+                "report identity changed"
+            );
+            parents.require_unchanged()?;
+            if let Some(previous) = &self.replacement {
+                previous.verify(&self.protected_paths)?;
+                fs::rename(&self.projected, &previous.target)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            if self.replacement.is_some()
+                && file_identity(&open_parent_guard(parent)?)? == identity
+                && file_identity(&File::open(&self.projected)?)? == owned
+            {
+                fs::remove_file(&self.projected)?;
+            }
+            return Err(error);
+        }
         parents.retain();
         Ok(())
     }
