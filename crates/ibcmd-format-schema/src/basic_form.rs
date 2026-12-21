@@ -15,6 +15,32 @@ use crate::{
     SlotAccounting, ValueKind, ValueMap, XmlBinding, XmlEmptyStyle,
 };
 
+/// CommonForm wraps the BasicForm descriptor with its own properties.
+/// A command index consumes this prefix. Full descriptors also require an empty tail.
+pub struct CommonFormWrapper<'a, T> {
+    pub record: &'a T,
+    pub presentation: &'a T,
+    pub explanation: &'a T,
+    pub commands: &'a T,
+    pub tail: &'a [T],
+}
+
+pub fn common_form_wrapper<T>(
+    fields: &[T],
+    atom: impl FnOnce(&T) -> Option<&str>,
+) -> Option<CommonFormWrapper<'_, T>> {
+    let [tag, record, presentation, explanation, commands, tail @ ..] = fields else {
+        return None;
+    };
+    (atom(tag)? == "4").then_some(CommonFormWrapper {
+        record,
+        presentation,
+        explanation,
+        commands,
+        tail,
+    })
+}
+
 /// Platform class UUID of `CatalogForm` collection.
 pub const CATALOG_FORM_CLASS: &str = "fdf816d2-1ead-11d5-b975-0050bae0a95d";
 

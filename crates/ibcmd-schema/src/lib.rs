@@ -19320,10 +19320,6 @@ pub mod metadata_storage_facts {
         matches!(code, Some("16" | "17"))
     }
 
-    pub fn catalog_code_is_string(code: u32) -> bool {
-        code == 1
-    }
-
     pub fn style_brand_has_color(record: &str) -> bool {
         record.trim() != "{0}"
     }

@@ -10305,14 +10305,17 @@ struct SubsystemSourceReference {
 
 /// Project only fields requested by reference consumers. Historical owners
 /// need no padding because their absent data-history flags are never read here.
-struct InformationRegisterOwnerFields<'a> {
+struct OwnerFields<'a> {
     revision: &'static ibcmd_format_schema::RevisionSpec,
     owner: Vec<&'a str>,
 }
 
-impl<'a> InformationRegisterOwnerFields<'a> {
+impl<'a> OwnerFields<'a> {
     fn get(&self, id: ibcmd_format_schema::FieldId) -> Option<&'a str> {
-        let slot = ibcmd_format_schema::SlotAccounting::Field(id);
+        self.slot(ibcmd_format_schema::SlotAccounting::Field(id))
+    }
+
+    fn slot(&self, slot: ibcmd_format_schema::SlotAccounting) -> Option<&'a str> {
         let index = self
             .revision
             .slots
@@ -12548,7 +12551,7 @@ fn information_register_root_collection_is_valid(value: &str) -> bool {
 fn parse_information_register_owner_fields<'a>(
     text: &'a str,
     expected_header: &MetadataHeader,
-) -> Option<InformationRegisterOwnerFields<'a>> {
+) -> Option<OwnerFields<'a>> {
     let root = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))?;
     if root.len() != 9
         || root.first()?.trim() != "1"
@@ -12627,7 +12630,7 @@ fn parse_information_register_owner_fields<'a>(
         return None;
     }
 
-    Some(InformationRegisterOwnerFields { revision, owner })
+    Some(OwnerFields { revision, owner })
 }
 
 fn information_register_uuid_matches(value: &str, expected: &str) -> bool {
@@ -14249,27 +14252,30 @@ const CCT_STANDARD_ATTRIBUTES: [(&str, &str); 9] = [
     ("-2", "Ref"),
 ];
 
-/// Owner-field slots of a `Catalog` that decide whether a standard attribute of
-/// the family is a field of the table at all.
-///
-/// They are named here once and read from two places: the catalog's own
-/// properties parser below, and
-/// [`refs::build_metadata_field_declaration_index_from_texts`], which hands the
-/// same declaration to the form decoder so a dynamic list resolves its
-/// remembered field names against the fields the table actually has. One
-/// declaration, one naming site -- not a second table of the same fact.
-const CATALOG_OWNER_FIELD_OWNERS: usize = 12;
-const CATALOG_OWNER_FIELD_CODE_LENGTH: usize = 17;
-const CATALOG_OWNER_FIELD_DESCRIPTION_LENGTH: usize = 19;
-const CATALOG_OWNER_FIELD_HIERARCHY_TYPE: usize = 36;
-const CATALOG_OWNER_FIELD_HIERARCHICAL: usize = 37;
-
-fn catalog_hierarchy_type_xml(value: &str) -> Option<&'static str> {
-    match value.trim() {
-        "0" => Some("HierarchyFoldersAndItems"),
-        "1" => Some("HierarchyOfItems"),
-        _ => None,
-    }
+/// Keep the owner graph's collection, identity and revision checks before
+/// projecting individual properties for command, field and predefined indexes.
+fn indexed_owner_fields<'a>(
+    kind: &str,
+    text: &'a str,
+    header: &MetadataHeader,
+) -> Option<OwnerFields<'a>> {
+    use ibcmd_format_schema::{business_process, catalog, document};
+    use owner_graph::OwnerGraphFamily;
+    let (family, revisions) = match kind {
+        "Catalog" => (OwnerGraphFamily::Catalog, catalog::OWNER_REVISIONS),
+        "Document" => (OwnerGraphFamily::Document, document::OWNER_REVISIONS),
+        "BusinessProcess" => (
+            OwnerGraphFamily::BusinessProcess,
+            business_process::OWNER_REVISIONS,
+        ),
+        _ => return None,
+    };
+    let owner = decode_owner_graph(family, text, header).ok()?.owner_fields;
+    let tag = owner.first()?.trim();
+    let revision = revisions
+        .iter()
+        .find(|r| r.revision_tag == tag && r.arity == owner.len())?;
+    Some(OwnerFields { revision, owner })
 }
 
 /// The declared length of a metadata object-reference collection, read off its
@@ -14291,22 +14297,19 @@ fn metadata_reference_collection_len(value: &str) -> Option<usize> {
 /// `CodeLength` of a catalog whose `CodeType` is `String`, read off its owner
 /// record; `None` for a numeric code or a record this reader cannot place.
 pub(super) fn catalog_string_code_length(text: &str, uuid: &str) -> Option<usize> {
+    use ibcmd_format_schema::{basic_db_object::CODE_NUMBER_TYPE_VALUES, catalog};
     let header = parse_metadata_header_from_text(text, uuid)?;
-    let mut diagnostic = None;
-    let owner_graph = decode_owner_graph_for_family_parser(
-        owner_graph::OwnerGraphFamily::Catalog,
-        text,
-        &header,
-        &mut diagnostic,
-    )?;
-    let fields = &owner_graph.owner_fields;
-    if !ibcmd_schema::metadata_storage_facts::catalog_code_is_string(parse_exchange_plan_u32(
-        fields.get(18)?,
-    )?) {
+    let fields = indexed_owner_fields("Catalog", text, &header)?;
+    let code_type = parse_exchange_plan_u32(fields.get(catalog::F_CODE_TYPE)?)?;
+    if CODE_NUMBER_TYPE_VALUES
+        .from_brace(&code_type.to_string())?
+        .xml?
+        != "String"
+    {
         return None;
     }
     usize::try_from(parse_exchange_plan_u32(
-        fields.get(CATALOG_OWNER_FIELD_CODE_LENGTH)?,
+        fields.get(catalog::F_CODE_LENGTH)?,
     )?)
     .ok()
 }
