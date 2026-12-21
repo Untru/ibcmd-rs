@@ -11,6 +11,8 @@
 mod coverage_compare;
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
+#[path = "common/coverage_table42.rs"]
+mod table42;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
