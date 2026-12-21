@@ -11,6 +11,8 @@
 mod coverage_compare;
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
+#[path = "common/coverage_table42.rs"]
+mod table42;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -3072,12 +3074,13 @@ fn english_composition_parameter_names_match_native() {
 
 #[test]
 fn empty_composition_picture_values_follow_the_explicit_build() {
-    let temp = TempDirectory::new();
-    let relative = "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml";
     for (platform, set_name) in [
         ("8.5.1.1150", "corpus-nested-composition-contexts"),
+        ("8.5.1.1150", "combined"),
+        ("8.5.1.1150", "combined-stored-command-panels"),
         ("8.5.1.1529", "combined"),
     ] {
+        let temp = TempDirectory::new();
         let set = coverage_paths::root()
             .join("coverage")
             .join(platform)
@@ -3090,13 +3093,14 @@ fn empty_composition_picture_values_follow_the_explicit_build() {
         .unwrap();
         let out = temp.0.join(platform);
         let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["cf", "export"])
+            .args(["--telemetry", "cf", "export"])
             .arg(&cf)
             .arg(&out)
             .args(["--platform", platform])
             .env("PATH", "")
             .output()
             .unwrap();
+        assert!(export.status.success(), "{platform}/{set_name}: {export:?}");
         let actual = export_result(
             export.status.success(),
             &export.stdout,
@@ -3104,14 +3108,16 @@ fn empty_composition_picture_values_follow_the_explicit_build() {
             &out,
         )
         .unwrap();
-        assert_eq!(
-            actual
-                .files
-                .get(relative)
-                .expect("complete DCS template exported"),
-            &fs::read(set.join("native").join(relative)).unwrap(),
-            "{platform}: explicit build must reproduce the complete native DCS template"
-        );
+        for relative in [
+            "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml",
+            "CommonTemplates/CovCompositionStandardPictures.xml",
+        ] {
+            assert_eq!(
+                actual.files.get(relative),
+                Some(&fs::read(set.join("native").join(relative)).unwrap()),
+                "{platform}/{set_name}: {relative}"
+            );
+        }
     }
 }
 

@@ -1,13 +1,16 @@
 {
   "equal": [
     "CovExchangePlanHistory",
+    "CovGeneratedUserSettingsGroup",
     "CovNavigationAccountingRegister",
     "CovNavigationChartOfAccounts",
     "CovNavigationTemplate",
     "CovPlannerBackCommand",
+    "CovRecordSetRowPicture",
     "CovReportExcludePreview",
     "CovTableClearMarksWithMainTable",
     "CovTableOnlyDeselectAll",
-    "CovTableOnlySelectAll"
+    "CovTableOnlySelectAll",
+    "configuration"
   ]
 }

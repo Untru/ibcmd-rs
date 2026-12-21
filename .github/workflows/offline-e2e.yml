@@ -80,6 +80,7 @@ jobs:
       - name: Check XML witnesses against the pinned EDT registry
         run: |
           python3 -B -m unittest discover -s tools/coverage -p 'test_edt_matrix.py'
+          python3 -B -m unittest discover -s tools/coverage -p 'test_*witnesses.py'
           python3 -B tools/coverage/edt_matrix.py --report target/edt-missing.json
 
       - name: Publish missing XML witnesses
