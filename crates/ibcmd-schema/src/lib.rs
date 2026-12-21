@@ -6267,18 +6267,6 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
         32
     }
 
-    /// Tuple field of `<DefaultSearchForm>`: 1Cv8 carries the design-time
-    /// uuid of `CommonForm.ФормаПоиска` there and prints it; the clean-room
-    /// fixture `search_form` (8.3.27.2214) pins it again.
-    pub fn default_search_form_tuple_field(&self) -> usize {
-        37
-    }
-
-    /// Tuple field used by the configuration encoder for `<DefaultStyle>`.
-    pub fn default_style_tuple_field(&self) -> usize {
-        9
-    }
-
     /// Tuple field of `<DataLockControlMode>` (`0` = `Automatic`, `1` =
     /// `Managed`, `2` = `AutomaticAndManaged`), proven on both `8.3.27.2214`
     /// and `8.5.1.1529`.

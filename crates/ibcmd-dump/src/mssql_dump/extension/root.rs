@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ibcmd_format_schema::{FieldId, ValueMap, configuration as cfg};
+use ibcmd_format_schema::{FieldId, ValueKind, ValueMap, configuration as cfg};
 
 use super::properties::{Meaning, meaning};
 use super::{ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED};
@@ -148,12 +148,12 @@ pub(crate) fn extension_root_xml(
         })
     };
 
-    let property = |id: FieldId| {
-        let index = cfg::property_slot(id).ok_or_else(|| {
+    let property_index = |id: FieldId| {
+        cfg::property_slot(id).ok_or_else(|| {
             ExtensionRootRejection::new(uuid, "extension_root_missing_tuple_field", id.0)
-        })?;
-        field(index, id.0)
+        })
     };
+    let property = |id: FieldId| field(property_index(id)?, id.0);
     let enum_property = |id: FieldId, values: &ValueMap, signature: &'static str| {
         let raw = property(id)?;
         values
@@ -342,23 +342,26 @@ pub(crate) fn extension_root_xml(
         push_localized_property(&mut insert, "\t\t\t", "Caption", &caption);
         push_localized_property(&mut insert, "\t\t\t", "ShortCaption", &short_caption);
     }
-    let configuration_layout =
-        ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-    for (name, index, expected) in [
-        (
-            "DefaultSearchForm",
-            configuration_layout.default_search_form_tuple_field(),
-            "CommonForm.",
-        ),
-        (
-            "DefaultStyle",
-            configuration_layout.default_style_tuple_field(),
-            "Style.",
-        ),
-    ] {
+    let reference_kind = |id: FieldId| {
+        let spec = cfg::CONFIGURATION.fields.iter().find(|spec| spec.id == id);
+        match spec.map(|spec| &spec.value_kind) {
+            Some(ValueKind::DesignTimeRef {
+                expected_kind: Some(kind),
+            }) => Ok(*kind),
+            _ => Err(ExtensionRootRejection::new(
+                uuid,
+                "extension_root_missing_reference_kind",
+                id.0,
+            )),
+        }
+    };
+    for property_id in [cfg::F_DEFAULT_SEARCH_FORM, cfg::F_DEFAULT_STYLE] {
+        let name = property_id.0;
         if !controlled(name) {
             continue;
         }
+        let index = property_index(property_id)?;
+        let expected = reference_kind(property_id)?;
         let id = field(index, name)?;
         let reference = if id == super::NIL_UUID {
             ""
@@ -375,18 +378,20 @@ pub(crate) fn extension_root_xml(
                     )
                 })?
         };
-        if !reference.is_empty() && !reference.starts_with(expected) {
+        if !reference.is_empty()
+            && reference.split_once('.').map(|(kind, _)| kind) != Some(expected)
+        {
             return Err(ExtensionRootRejection::new(
                 uuid,
                 "extension_root_mismatched_default_reference",
                 format!(
-                    "{name} reference `{reference}` does not match expected prefix `{expected}`"
+                    "{name} reference `{reference}` does not match expected prefix `{expected}.`"
                 ),
             ));
         }
         push_optional_simple_property_xml(&mut insert, name, Some(reference));
     }
-    if controlled("DefaultLanguage") {
+    if controlled(cfg::F_DEFAULT_LANGUAGE.0) {
         let language_id = property(cfg::F_DEFAULT_LANGUAGE)?;
         let language = object_refs.get(language_id).ok_or_else(|| {
             ExtensionRootRejection::new(
@@ -395,7 +400,9 @@ pub(crate) fn extension_root_xml(
                 format!("unresolved DefaultLanguage reference {language_id} in field[10]"),
             )
         })?;
-        if !language.starts_with("Language.") {
+        if language.split_once('.').map(|(kind, _)| kind)
+            != Some(reference_kind(cfg::F_DEFAULT_LANGUAGE)?)
+        {
             return Err(ExtensionRootRejection::new(
                 uuid,
                 "extension_root_invalid_default_language",
@@ -770,6 +777,50 @@ mod tests {
                     Some(title)
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_root_checks_controlled_reference_kinds() -> anyhow::Result<()> {
+        use crate::mssql_dump::configuration_interface_pair_tests::tuple_mut;
+        use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize};
+
+        let target = "22222222-2222-4222-8222-222222222222";
+        for (id, guid, name) in [
+            (
+                cfg::F_DEFAULT_SEARCH_FORM,
+                cfg::DEFAULT_SEARCH_FORM_GUID,
+                "CommonForm.Search",
+            ),
+            (cfg::F_DEFAULT_STYLE, cfg::DEFAULT_STYLE_GUID, "Style.Basic"),
+        ] {
+            let (text, mut context) = compiled_extension_root("2.22", "Version8_5_4", "79")?;
+            context
+                .adopted
+                .values_mut()
+                .next()
+                .unwrap()
+                .properties
+                .push((guid.into(), super::super::STATE_RECORDED));
+            let mut row = parse_row(text.as_bytes())?;
+            tuple_mut(&mut row)[cfg::property_slot(id).unwrap()] = Brace::uuid(target);
+            let text = serialize(&row);
+            let export = |reference: &str| {
+                extension_root_xml(
+                    &context,
+                    &text,
+                    ROOT_UUID,
+                    &BTreeMap::from([(target.to_owned(), reference.to_owned())]),
+                    InfobaseConfigSourceVersion::V2_22,
+                )
+            };
+            let xml = export(name).unwrap().unwrap();
+            assert!(xml.contains(&format!("<{0}>{name}</{0}>", id.0)));
+            assert_eq!(
+                export("Catalog.Other").unwrap_err().signature(),
+                "extension_root_mismatched_default_reference"
+            );
         }
         Ok(())
     }
