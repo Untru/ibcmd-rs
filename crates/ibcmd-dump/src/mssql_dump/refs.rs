@@ -1119,6 +1119,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_inputs(
         rows,
         &child_references_by_row(rows),
         inputs,
+        None,
     )
 }
 
@@ -1128,17 +1129,27 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     rows: &[MetadataTextRow],
     children: &[Option<RowChildReferences>],
     inputs: &DescriptorInputs,
+    eds: Option<&super::eds_export::EdsExport<'_>>,
 ) -> MetadataObjectReferenceIndexes {
     let mut index = MetadataObjectReferenceIndexes::default();
     let subsystem_refs = build_subsystem_source_reference_index_from_texts(rows);
     let recalculation_refs = build_calculation_recalculation_reference_index(rows);
     // EDS children are named by their whole chain, not by `kind.name`.
-    let eds_names = super::eds_export::owner_names(rows);
+    // An incomplete graph cannot drive the XML writer. Still retain the
+    // owners recoverable from a partial inventory in that case.
+    let partial = eds.is_none().then(|| super::eds_export::owner_names(rows));
     // Each row's references are read on their own, in parallel, and applied
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
     let per_row = |(row, children): (&MetadataTextRow, &Option<RowChildReferences>)| {
-        object_references_of_row(row, &subsystem_refs, &eds_names, children.as_ref(), inputs)
+        let owner = match eds {
+            Some(eds) => eds.descriptor_name(&row.file_name),
+            None => partial
+                .as_ref()
+                .and_then(|names| names.get(&row.file_name))
+                .map(String::as_str),
+        };
+        object_references_of_row(row, &subsystem_refs, owner, children.as_ref(), inputs)
     };
     let found = parallel::install(|| {
         rows.par_iter()
@@ -1166,7 +1177,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
 fn object_references_of_row(
     row: &MetadataTextRow,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
-    eds_names: &BTreeMap<String, String>,
+    eds_name: Option<&str>,
     children: Option<&RowChildReferences>,
     inputs: &DescriptorInputs,
 ) -> ReferenceOps {
@@ -1180,8 +1191,8 @@ fn object_references_of_row(
             return index;
         };
         let _brace_jumps = register_brace_jumps([row.text.as_str()]);
-        let reference = if let Some(full) = eds_names.get(&row.file_name) {
-            full.clone()
+        let reference = if let Some(full) = eds_name {
+            full.to_owned()
         } else if kind == "Subsystem" {
             subsystem_refs
                 .get(&header.uuid)

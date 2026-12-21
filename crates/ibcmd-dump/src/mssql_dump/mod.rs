@@ -3462,8 +3462,12 @@ fn dump_table_rows_with_options_mode(
         reused_references,
         resolutions: _object_ref_resolutions,
     } = if extract_metadata_xml || needs_source_layout_refs {
-        let mut indexes =
-            build_metadata_object_reference_indexes_with_inputs(metadata_texts, &descriptor_inputs);
+        let mut indexes = build_metadata_object_reference_indexes_with_children(
+            metadata_texts,
+            &child_references_by_row(metadata_texts),
+            &descriptor_inputs,
+            eds_export.as_ref(),
+        );
         if let Some(foreign) = foreign {
             for (uuid, reference) in &foreign.objects {
                 indexes.or_insert(uuid.clone(), reference.clone());
@@ -5001,6 +5005,7 @@ fn dump_table_rows_streamed(
             &index_metadata_texts,
             children,
             inputs,
+            eds_export.as_ref(),
         )
     } else if needs_standalone_refs {
         MetadataObjectReferenceIndexes::from_legacy(

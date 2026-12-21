@@ -249,6 +249,13 @@ impl EdsExport<'_> {
         self.eds_names.name(uuid)
     }
 
+    /// Unlike ConfigDumpInfo the object index handles forms, commands and
+    /// templates separately, so it needs only the four descriptor families.
+    pub(super) fn descriptor_name(&self, uuid: &str) -> Option<&str> {
+        self.descriptors.get(uuid)?;
+        self.reference_name(uuid)
+    }
+
     /// The model still needs these rows for names and path collision checks.
     /// It need not prepare a second XML document for the ordinary writer.
     pub(super) fn take_rendering_from(&self, inputs: &mut DescriptorInputs) {
@@ -541,13 +548,43 @@ mod tests {
 
     #[test]
     fn owner_names_carry_the_whole_external_data_source_chain() {
-        let rows = vec![
-            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
-            row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
-            row("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
-            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
-        ];
+        let rows = [
+            ("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            ("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
+            ("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
+            ("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+        ]
+        .map(|(id, text)| {
+            let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+            metadata::metadata_text_row_from_blob(id, &stored).unwrap()
+        });
+        let export = build(&rows, "2.20", &DescriptorInputs::default()).unwrap();
         let names = owner_names(&rows);
+        let full = super::super::build_metadata_object_reference_indexes_with_children(
+            &rows,
+            &super::super::child_references_by_row(&rows),
+            &DescriptorInputs::default(),
+            Some(&export),
+        );
+        for row in &rows {
+            assert_eq!(
+                full.references.get(&row.file_name),
+                Some(&names[&row.file_name])
+            );
+            assert_eq!(
+                export.descriptor_name(&row.file_name),
+                Some(names[&row.file_name].as_str())
+            );
+        }
+        let partial = &rows[..3];
+        assert!(build(partial, "2.20", &DescriptorInputs::default()).is_none());
+        let indexes = super::super::build_metadata_object_reference_indexes_from_texts(partial);
+        for child in &partial[1..] {
+            assert_eq!(
+                indexes.references.get(&child.file_name),
+                Some(&names[&child.file_name])
+            );
+        }
         assert_eq!(
             names
                 .get("959bb0a7-39af-49f7-97cd-b9702bcf6cf0")
@@ -621,6 +658,7 @@ mod tests {
             export.reference_name(FORM),
             Some("ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.Form.Edit")
         );
+        assert_eq!(export.descriptor_name(FORM), None);
         rows[1].text = cube.to_string();
         let changed = build(&rows, "2.20", &inputs).unwrap();
         assert_eq!(changed.reference_name(FORM), None);
