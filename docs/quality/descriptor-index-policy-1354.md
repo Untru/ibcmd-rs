@@ -86,3 +86,82 @@ The changes below are relative to the first table. No scanner rules changed.
 | `refs.rs` | `3fc647523d05c93161727930a4ca2b86791f1f6e9392f5c4272a37a6994d2113` | 1 | 0 |
 | `refs.rs` | `d56c082ef5cfeccdda6ff1d329d309521270dcaf956ab3365df08114e2b39f3a` | 1 | 0 |
 | `refs.rs` | `f52eb5c0186d251493439d05141914024474aaf07630c33cc0a007e20a3f5a1b` | 0 | 1 |
+
+## External data sources and descriptor projections
+
+The EDS migration removes 16 occurrences across 15 fingerprints from
+`ibcmd-metadata-model`. The descriptor projections remove another 30 and
+add 14. The combined limit falls from 7,210 to 7,178. The scanner and
+its scope stay unchanged. The table records each affected fingerprint
+relative to the previous section. Here `lib.rs` belongs to
+`ibcmd-metadata-blob`, and `root.rs` is the CFE dump adapter.
+
+The 14 additions reflect changes in the surrounding expressions. The
+owner dispatch still selects the schema by metadata class. Code type,
+folder hierarchy and recorder subordination are comparisons against the
+XML values of schema enums. The journal checks its existing envelope tag
+`1` with the collection count taken from the schema. The declaration
+index accepts only the canonical owner revision. No check uses an
+individual configuration name or UUID.
+
+| File | SHA-256 fingerprint | Before | After |
+|---|---|---:|---:|
+| `attribute_export.rs` | `170b03bcb4192c52f3ef2f02b52d304e3b7dbef1f20fc0f95b6f5dd24e74c8fa` | 1 | 0 |
+| `external_data_source.rs` | `08d1a14504176dfee279a1c431cd73131e71d5a94ff8474e1f8ec01844e8e6e1` | 1 | 0 |
+| `external_data_source.rs` | `2e5015586057997a0278a5916ba7166f39f1c0a726eb8ccd24cd0a9bc17170f7` | 1 | 0 |
+| `external_data_source.rs` | `398134c6956655d176bcf85222eca96aabb3e334fcb9686aec76be55711771ec` | 1 | 0 |
+| `external_data_source.rs` | `717f7dd5ab154b52a3d7246ff4bff9b533ff5132da8a648f0d1464745a27e1a9` | 1 | 0 |
+| `external_data_source.rs` | `812c9b38fde7bb01294e50f184d3f2e33c376f3833ffb5c446e11d6ffe1eacc7` | 1 | 0 |
+| `external_data_source.rs` | `8fdd511a2aaa8ce07a3bf19da990a58568b559fdb6ee0135874017097b02b603` | 1 | 0 |
+| `external_data_source.rs` | `93f03ae51b66bb2fce94df66aace638fabed124671530d01fd9a3db78ca9a341` | 1 | 0 |
+| `external_data_source.rs` | `f28fd062bf32246e8a6935a67555fe278e74fc410308326203c7e7d89d581117` | 1 | 0 |
+| `external_data_source_children.rs` | `153c25195c9f8c81ee554f6f32d4bd05b7d3985b0b47ae67af40235af540a369` | 1 | 0 |
+| `external_data_source_children.rs` | `1e8b08c4cd9c91705e7d8d9d86eb965396f5e941d7fca028345277738e8c5f31` | 1 | 0 |
+| `external_data_source_children.rs` | `2ac31d6bbe6265fbdc867ad43dfb3b289d96eccb8c3729eb9f615dde9ed498a7` | 1 | 0 |
+| `external_data_source_children.rs` | `37ff8c3d31ad85a53fc3764424942d9d09d66965fc04a02c7d8c307b7dfc81cf` | 1 | 0 |
+| `external_data_source_children.rs` | `84ca080899fcbff148662c36bf5e85b03f7a0efcc1ba0b417c98d25c642a3e61` | 2 | 0 |
+| `external_data_source_children.rs` | `ff8aabb9b4abfb127ae3f1a82b5e3dd76b89dae875ebf4e73da45e8f7d72c3da` | 1 | 0 |
+| `root.rs` | `cad39012d095662c8922f33c55fd248d9c0df34d3cdae07fdb27261276300a7d` | 1 | 0 |
+| `mod.rs` | `054784407d166066fded4e1e7ee33ac346d9e72ea251e3f12fb64bf017b53465` | 1 | 0 |
+| `mod.rs` | `1e1199747661ecf6ed537d84b46adb9c61fddd8bec8b8a2fe7b1019a4002a9bd` | 1 | 0 |
+| `mod.rs` | `44bf0ceb83259299b6c703f0658cd1eeb7a17ffb0e46fcd276591fe8d1379a57` | 1 | 0 |
+| `mod.rs` | `493c3503732f08da1233cb55778b4c59e87fa3e7dc549c4287da5cadc422b1ae` | 0 | 1 |
+| `mod.rs` | `5df63770340f643fd3b02c336d5353d653ee60e5b401ae990bc029d2d1288519` | 3 | 2 |
+| `mod.rs` | `96c883086bcd4179c2a5b394d673bd35eb38abb63c3ab486362d84e38850dc50` | 1 | 0 |
+| `mod.rs` | `c7253592a0d250d411623f973c90a2f99352b1b29d7418e22cc85f230c178769` | 0 | 1 |
+| `mod.rs` | `c80f29a8310bbd33e8084104dd905b62bfeb839ccf379d4379f5cfeb0a86f480` | 0 | 1 |
+| `mod.rs` | `d8e65410244e0f995f92d2c674b1282836bb399e7343851376582045c1185e84` | 1 | 0 |
+| `mod.rs` | `f63978c7a38ee84ad1623bd06f652ac572c946d7faf887612c728d2d141ef9d3` | 0 | 1 |
+| `refs.rs` | `0a06c61ca2166e82ebfd2789f8e4c083949dde636a2b4db352db6035fe8033d1` | 1 | 0 |
+| `refs.rs` | `0c33ed932c64b05883bc4e2e8f2876dfbcee4f5124336ffbd20b92aa5a83f41a` | 0 | 1 |
+| `refs.rs` | `1544ca494af9d86776df5246c972f135c6ee74095ab7051aa64e57ef37237553` | 0 | 1 |
+| `refs.rs` | `1f9ccfe71becac98854207151c861347847baf94b51d7da2fd7a92910ad10ea9` | 0 | 1 |
+| `refs.rs` | `20c872492f2f5bb3e62453d299690ad9fe19b084891f56cf1c96df25a0dc8386` | 1 | 0 |
+| `refs.rs` | `2735f6c0585f0c86628e4b58399a5cadc4d0e345820577e7f4c6b699c68ee1f4` | 1 | 0 |
+| `refs.rs` | `3b37f85f25c81b643d0d5533d897fd76589ed57355ede2d1eec896cb89ff4c1a` | 1 | 0 |
+| `refs.rs` | `3c2befc3d8a6145a118f4c00e33e740b194e509a162010622e344c079d8b0b75` | 1 | 0 |
+| `refs.rs` | `4e798e88fb139cd481e89b995ff8aeba58935184cdf31af29f6a451d7059ef43` | 1 | 0 |
+| `refs.rs` | `5028d31ed5f80baa8a386b270958a0abc96d8a54e3e6355ac2198c0cf1678526` | 0 | 1 |
+| `refs.rs` | `5bf2d92d7ae0698397a8f9b7c090afa9c9a5c9af879fd1fa3b467178a0ef2bea` | 0 | 1 |
+| `refs.rs` | `6d29ae5954a3a5acfa0daa7b6f67b920ee949ca16ff1cfff27802b6cc77b6d03` | 1 | 0 |
+| `refs.rs` | `6f1d00c89abcc27d264a1bb94b5b743b6130f6faccd521b273f30020d6d6cfd9` | 0 | 1 |
+| `refs.rs` | `7aeca1ea5e0ef888a79545feb26ef856fe7f70cb403cf20918dbb00afceb650f` | 1 | 0 |
+| `refs.rs` | `869f3601046cee789463eed2c056cf2bedc2054666d7fb9451d04a7f526a42f0` | 1 | 0 |
+| `refs.rs` | `9e5a40393e4fcbd9022685df468ad322b8cacc46c033fb092d1458b01818ea03` | 0 | 1 |
+| `refs.rs` | `9fef17b5bf7aa053cda476f41daae19c830b3ec8e609b0796969a5de6f018456` | 0 | 1 |
+| `refs.rs` | `a5c1ede9c458a0133126eece5099da087adcee23ad4c1f95719a4e9cbd01cc5f` | 1 | 0 |
+| `refs.rs` | `a5eaff48f5a216adadf097e3e2de5d33b6d46378b35d2bb68a73da8404d0ab5d` | 1 | 0 |
+| `refs.rs` | `c78af9846471b37cd23670f04c42520f775ce44e8da470d6558dc0389f230139` | 1 | 0 |
+| `refs.rs` | `ccd51779a5c37c342438ca887fd6a4433ba3dc93f1b700f598edb4ae87788f96` | 1 | 0 |
+| `refs.rs` | `d56d5f0d0c269368c4910b5f4c5d812feb94710a70c3ce96aa50c846a9bb29e3` | 1 | 0 |
+| `refs.rs` | `e08e96ec0d0a385ec7efaeeb8b359b0b7edc4e545a78dcddcfa160448389dcc3` | 1 | 0 |
+| `refs.rs` | `e1a0d5b49541cf23ff904f241acaf299861a13e7ae3be66bea22a39777880a71` | 1 | 0 |
+| `refs.rs` | `e20ac58ead7a1a429b8f193f0ad6cc04b99b439c12946a5018d4a632a67dc140` | 1 | 0 |
+| `refs.rs` | `e4eaddfb29b431afaf3457551090ba9fcc2ea75c51354c02ec9334a1976fd0bb` | 0 | 1 |
+| `refs.rs` | `f206886dd21f7c16800cfad03b6fd7032a9ef9cd3e486d02464671c10d08f007` | 1 | 0 |
+| `refs.rs` | `f575d424e3d5fce5a0dd72f2dd45a08fde8916b9939f605c1fb9fa41dc3ae492` | 1 | 0 |
+| `refs.rs` | `fdc7f26fb0b88e06d0028b6333e8fdf02001df123b78d505b51245ea125f40e3` | 0 | 1 |
+| `lib.rs` | `116bbcfcd7839d354a6c2ab972d39c8a084ebfbf0b5e5c4ca7770abbc2fec723` | 1 | 0 |
+| `lib.rs` | `42bb9153b552fd88e372fa153f09672faea79d257e01a48efe0bab200c09bd6d` | 1 | 0 |
+| `lib.rs` | `944e345a91da9b06e750d16b781dbcb64c152ed1cbd804c0d9068c9b17be057e` | 1 | 0 |
+| `lib.rs` | `c90d01d5a0286bd8bbf407fb3bb59606af47ff33b145855e180fb43af65b367b` | 1 | 0 |

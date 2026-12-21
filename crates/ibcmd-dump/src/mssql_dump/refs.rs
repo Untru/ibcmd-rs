@@ -586,6 +586,7 @@ fn document_journal_registered_documents_from_text(
     )
 }
 
+#[cfg(test)]
 #[test]
 fn journal_index_checks_typed_document_references_before_expanding_names() {
     let own = "10000000-0000-4000-8000-000000000001";
