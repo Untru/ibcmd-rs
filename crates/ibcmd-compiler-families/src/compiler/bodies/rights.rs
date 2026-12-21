@@ -385,7 +385,7 @@ fn validate_layout(
     // 8.3.27.2214 dumps `false`).
     let set_for_attributes_by_default =
         match required_token(&fields[4], "setForAttributesByDefault")? {
-            "2" if !plain_export => false,
+            Layout::ADOPTED_UNSET if !plain_export => false,
             _ => parse_root_bool(&fields[4], "setForAttributesByDefault", extension_active)?,
         };
     let independent_rights_of_child_objects = parse_root_bool(
@@ -609,9 +609,9 @@ fn parse_root_bool(
 fn parse_role_bool(value: &NativeValue, plain_export: bool) -> Result<bool, RightsCodecError> {
     match required_token(value, "Role right value")? {
         // `2`: a right an adopted role leaves unset (fixture `adopted/role`).
-        "2" if !plain_export => Ok(false),
-        "-1" | "0" => Ok(false),
-        "1" => Ok(true),
+        Layout::ADOPTED_UNSET if !plain_export => Ok(false),
+        Layout::UNSET | Layout::ZERO => Ok(false),
+        Layout::ONE => Ok(true),
         _ => Err(RightsCodecError::InvalidShape("Role right value")),
     }
 }

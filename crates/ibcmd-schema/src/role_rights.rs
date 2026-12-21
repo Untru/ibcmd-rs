@@ -61,6 +61,7 @@ impl RoleRightsLayout {
     pub const ONE: &'static str = "1";
     pub const FALSE_SENTINEL: &'static str = "4294967295";
     pub const UNSET: &'static str = "-1";
+    pub const ADOPTED_UNSET: &'static str = "2";
     pub const FIELD_CATEGORIES: [&'static str; 7] = [
         "Attribute",
         "Dimension",
