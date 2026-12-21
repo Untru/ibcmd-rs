@@ -737,11 +737,22 @@ enum OutputReport {
 
 impl OutputReport {
     fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
+        Self::for_paths([output], path, protected)
+    }
+
+    fn for_paths<'a>(
+        paths: impl IntoIterator<Item = &'a Path>,
+        path: Option<&Path>,
+        protected: bool,
+    ) -> anyhow::Result<Self> {
         match path {
             None => Ok(Self::None),
-            Some(path) if protected => Ok(Self::Protected(
-                protected_report::ProtectedReport::prepare(output, path)?,
-            )),
+            Some(path) if protected => {
+                Ok(Self::Protected(protected_report::ProtectedReport::prepare(
+                    path,
+                    paths.into_iter().map(Path::to_owned).collect(),
+                )?))
+            }
             Some(path) => Ok(Self::Ordinary(path.to_owned())),
         }
     }
@@ -867,7 +878,12 @@ fn run_export(mut request: ExportRequest) -> i32 {
                 args.output_dir.display()
             );
             eprintln!("[ERROR] {message}");
-            crate::error_report::record_error(Some(operation.command), &message);
+            // An ordinary report could create the missing sync directory.
+            if matches!(report, OutputReport::Protected(_)) {
+                report.record_failure(operation, &message);
+            } else {
+                crate::error_report::record_error(Some(operation.command), &message);
+            }
             return EXIT_FAILED;
         }
         args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));

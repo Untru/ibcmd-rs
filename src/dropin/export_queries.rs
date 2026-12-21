@@ -35,10 +35,15 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
     // not itself write a failure report into the rejected destination.
     let mut report = super::OutputReport::None;
     let result = (|| -> Result<()> {
-        report = super::OutputReport::prepare(
-            Path::new(&request.export.path),
+        // stdout has no output path, but status still reads the previous dump.
+        report = super::OutputReport::for_paths(
+            request
+                .out
+                .as_deref()
+                .into_iter()
+                .chain(request.export.base.as_deref()),
             request.export.common.report.as_deref(),
-            request.export.extension.is_some() && request.out.is_some(),
+            request.export.extension.is_some(),
         )?;
         super::read_requested_password(&mut request.export.common).map_err(anyhow::Error::msg)?;
         if let Some(threads) = request.export.threads {

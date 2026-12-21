@@ -74,7 +74,7 @@ mod tests {
         let scratch = crate::test_scratch::TestScratch::new("extension-protected-report");
         let output = scratch.join("out");
         let report = scratch.join("reports/new.json");
-        let prepared = ProtectedReport::prepare(&output, &report).unwrap();
+        let prepared = ProtectedReport::prepare(&report, vec![output.clone()]).unwrap();
         fs::create_dir(&output).unwrap();
         let descriptor = output.join("Configuration.xml");
         fs::write(&descriptor, b"source").unwrap();
@@ -88,7 +88,7 @@ mod tests {
         );
 
         let raced = scratch.join("reports/raced.json");
-        let prepared = ProtectedReport::prepare(&output, &raced).unwrap();
+        let prepared = ProtectedReport::prepare(&raced, vec![output]).unwrap();
         fs::write(&raced, b"foreign").unwrap();
         assert!(
             prepared
@@ -142,6 +142,17 @@ pub(super) fn require_scratch_outside(source: &Path, scratch: &Path) -> Result<(
     Ok(())
 }
 
+fn check_report_paths(projected: &Path, paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let (protected, _) = project(path)?;
+        ensure!(
+            !prefix_of(&protected, projected) && !prefix_of(projected, &protected),
+            "extension report overlaps a protected input or output destination"
+        );
+    }
+    Ok(())
+}
+
 fn absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -151,8 +162,7 @@ fn absent(path: &Path) -> Result<()> {
 }
 
 pub(super) struct ProtectedReport {
-    output: PathBuf,
-    protected_sources: Vec<PathBuf>,
+    protected_paths: Vec<PathBuf>,
     report: PathBuf,
     projected: PathBuf,
     ancestor: PathBuf,
@@ -161,24 +171,18 @@ pub(super) struct ProtectedReport {
 }
 
 impl ProtectedReport {
-    pub(super) fn prepare(output: &Path, report: &Path) -> Result<Self> {
-        Self::prepare_with_sources(output, report, Vec::new())
-    }
-
     pub(super) fn prepare_with_sources(
         output: &Path,
         report: &Path,
-        protected_sources: Vec<PathBuf>,
+        mut protected_sources: Vec<PathBuf>,
     ) -> Result<Self> {
-        for source in &protected_sources {
-            require_disjoint(source, report)?;
-        }
-        let (output_projected, _) = project(output)?;
+        protected_sources.push(output.to_owned());
+        Self::prepare(report, protected_sources)
+    }
+
+    pub(super) fn prepare(report: &Path, protected_paths: Vec<PathBuf>) -> Result<Self> {
         let (projected, ancestor) = project(report)?;
-        ensure!(
-            !prefix_of(&output_projected, &projected) && !prefix_of(&projected, &output_projected),
-            "extension report overlaps the protected output destination"
-        );
+        check_report_paths(&projected, &protected_paths)?;
         // Even a hard-linked outside report could alias an existing source
         // file. A named protected export only creates a new report file.
         absent(&projected)?;
@@ -189,8 +193,7 @@ impl ProtectedReport {
         let guard = open_parent_guard(&ancestor)?;
         let ancestor_identity = file_identity(&guard)?;
         Ok(Self {
-            output: output.to_owned(),
-            protected_sources,
+            protected_paths,
             report: report.to_owned(),
             projected,
             ancestor,
@@ -200,16 +203,11 @@ impl ProtectedReport {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
-        for source in &self.protected_sources {
-            require_disjoint(source, &self.report)?;
-        }
-        let (output, _) = project(&self.output)?;
         let (report, _) = project(&self.report)?;
+        check_report_paths(&report, &self.protected_paths)?;
         ensure!(
-            same_path(&report, &self.projected)
-                && !prefix_of(&output, &report)
-                && !prefix_of(&report, &output),
-            "extension export report destination changed or overlaps the source destination"
+            same_path(&report, &self.projected),
+            "extension export report destination changed"
         );
         ensure!(
             file_identity(&open_parent_guard(&self.ancestor)?)? == self.ancestor_identity,

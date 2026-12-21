@@ -2238,6 +2238,29 @@ fn named_extension_sync_reports_missing_directory() {
 }
 
 #[test]
+fn ordinary_sync_does_not_create_the_missing_directory_for_a_report() {
+    let root = TempDir::new("ordinary-sync-report");
+    let missing = root.path().join("missing");
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "export",
+        "--sync",
+        &format!("--db-path={}", root.path().join("missing-db").display()),
+        &format!("--report={}", missing.join("sync.json").display()),
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!missing.exists());
+}
+
+#[test]
 fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
     let root = TempDir::new("extension-cfe-report");
     let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
