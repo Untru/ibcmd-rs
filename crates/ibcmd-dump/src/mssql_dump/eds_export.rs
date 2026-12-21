@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use ibcmd_ir::md_header::IndexedHeaders;
 use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
 use ibcmd_metadata_model::metadata_model::export::{
@@ -18,7 +19,10 @@ use ibcmd_metadata_model::metadata_model::external_data_source_children;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 
 use super::model_export::{DescriptorInput, DescriptorInputs};
-use super::{ExtractedMetadataSourceXml, MetadataTextRow, inflate_raw_deflate, metadata};
+use super::{
+    ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic, MetadataSourceFailureClass,
+    MetadataTextRow, inflate_raw_deflate, metadata,
+};
 
 pub(crate) struct EdsExport<'a> {
     context: ExportContext,
@@ -210,6 +214,36 @@ fn child_names(tree: &Brace, uuid: &str, owner: &str) -> Option<(&'static str, O
     Some((kind, object))
 }
 
+type ExtractedEds = Result<ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic>;
+
+/// The dump can collect individual codec diagnostics, but a changed SQL row
+/// invalidates the entire owner index, including the names in ConfigDumpInfo.
+pub(super) fn extract_eds_row(
+    export: Option<&EdsExport<'_>>,
+    file_name: &str,
+    bytes: &[u8],
+) -> anyhow::Result<Option<ExtractedEds>> {
+    let Some(export) = export else {
+        return Ok(None);
+    };
+    let Some(descriptor) = export.descriptors.get(file_name) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        descriptor
+            .matches(file_name, bytes)
+            .with_context(|| format!("cannot verify indexed EDS descriptor {file_name}"))?,
+        "EDS descriptor changed after indexing: {file_name}"
+    );
+    Ok(Some(export.render(file_name, descriptor).map_err(|_| {
+        MetadataSourceExtractionDiagnostic::legacy_option_none(
+            MetadataSourceFailureClass::Unknown,
+            ibcmd_schema::external_data_source::KIND,
+            "eds_export_failed",
+        )
+    })))
+}
+
 impl EdsExport<'_> {
     pub(super) fn reference_name(&self, uuid: &str) -> Option<&str> {
         self.eds_names.name(uuid)
@@ -225,25 +259,11 @@ impl EdsExport<'_> {
         }
     }
 
-    pub(crate) fn export_row(
-        &self,
-        file_name: &str,
-        stored: &[u8],
-    ) -> Option<anyhow::Result<ExtractedMetadataSourceXml>> {
-        let descriptor = self.descriptors.get(file_name)?;
-        Some(self.render(file_name, descriptor, stored))
-    }
-
     fn render(
         &self,
         file_name: &str,
         descriptor: &EdsDescriptor<'_>,
-        stored: &[u8],
     ) -> anyhow::Result<ExtractedMetadataSourceXml> {
-        anyhow::ensure!(
-            descriptor.matches(file_name, stored)?,
-            "EDS descriptor changed after indexing: {file_name}"
-        );
         let decode = |tree: &Brace| {
             if descriptor.kind == ibcmd_schema::external_data_source::KIND {
                 external_data_source::decode(tree, &self.context.names)
@@ -441,10 +461,10 @@ mod tests {
         drop(inputs);
         for (uuid, fixture, expected_path) in fixtures {
             let row = stored.iter().find(|row| row.file_name == *uuid).unwrap();
-            let out = export
-                .export_row(uuid, &row.binary_bytes().unwrap())
+            let out = extract_eds_row(Some(&export), uuid, &row.binary_bytes().unwrap())
+                .unwrap()
                 .unwrap_or_else(|| panic!("{uuid} was not exported"))
-                .unwrap_or_else(|error| panic!("{uuid}: {error}"));
+                .unwrap();
             let expected = std::fs::read(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
@@ -492,20 +512,28 @@ mod tests {
         );
         let original = ibcmd_module_blob::deflate_raw(CUBE.as_bytes()).unwrap();
         drop(inputs);
-        let xml = export.export_row(cube, &original).unwrap().unwrap().xml;
+        let xml = extract_eds_row(Some(&export), cube, &original)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .xml;
         let mut repacked = Vec::new();
         DeflateEncoder::new(CUBE.as_bytes(), Compression::none())
             .read_to_end(&mut repacked)
             .unwrap();
         assert_ne!(repacked, original);
         assert_eq!(
-            export.export_row(cube, &repacked).unwrap().unwrap().xml,
+            extract_eds_row(Some(&export), cube, &repacked)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .xml,
             xml
         );
         let changed = CUBE.replace("Куб1", "Renamed");
         let changed = ibcmd_module_blob::deflate_raw(changed.as_bytes()).unwrap();
         for bytes in [changed.as_slice(), b"invalid"] {
-            let result = super::super::extract_eds_row(Some(&export), cube, bytes);
+            let result = extract_eds_row(Some(&export), cube, bytes);
             let error = result.err().expect("a stale index must abort the dump");
             assert!(error.to_string().contains(cube));
         }
@@ -599,8 +627,13 @@ mod tests {
         let current = ibcmd_module_blob::deflate_raw(cube.as_bytes()).unwrap();
         let previous = ibcmd_module_blob::deflate_raw(with_form.as_bytes()).unwrap();
         let id = &rows[1].file_name;
-        assert!(changed.export_row(id, &current).unwrap().is_ok());
-        assert!(changed.export_row(id, &previous).unwrap().is_err());
+        assert!(
+            extract_eds_row(Some(&changed), id, &current)
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(extract_eds_row(Some(&changed), id, &previous).is_err());
     }
 
     #[test]
