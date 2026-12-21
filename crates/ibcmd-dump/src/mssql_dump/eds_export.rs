@@ -504,8 +504,11 @@ mod tests {
         );
         let changed = CUBE.replace("Куб1", "Renamed");
         let changed = ibcmd_module_blob::deflate_raw(changed.as_bytes()).unwrap();
-        assert!(export.export_row(cube, &changed).unwrap().is_err());
-        assert!(export.export_row(cube, b"invalid").unwrap().is_err());
+        for bytes in [changed.as_slice(), b"invalid"] {
+            let result = super::super::extract_eds_row(Some(&export), cube, bytes);
+            let error = result.err().expect("a stale index must abort the dump");
+            assert!(error.to_string().contains(cube));
+        }
     }
 
     #[test]

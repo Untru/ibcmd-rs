@@ -6684,6 +6684,24 @@ fn dump_table_binary_row(context: &DumpRowContext<'_>, row: &BinaryConfigRow) ->
     )
 }
 
+fn extract_eds_row(
+    export: Option<&eds_export::EdsExport<'_>>,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<Option<Result<ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic>>> {
+    Ok(export
+        .and_then(|eds| eds.export_row(file_name, bytes))
+        .map(|result| {
+            result.map_err(|_message| {
+                MetadataSourceExtractionDiagnostic::legacy_option_none(
+                    MetadataSourceFailureClass::Unknown,
+                    "ExternalDataSource",
+                    "eds_export_failed",
+                )
+            })
+        }))
+}
+
 fn dump_table_row_bytes(
     context: &DumpRowContext<'_>,
     file_name: &str,
@@ -6773,9 +6791,7 @@ fn dump_table_row_bytes(
     let mut model_fallback = None;
     let metadata_xml_relative = if context.extract_metadata_xml {
         let started = Instant::now();
-        let eds = context
-            .eds_export
-            .and_then(|eds| eds.export_row(file_name, bytes));
+        let eds = extract_eds_row(context.eds_export, file_name, bytes)?;
         let modelled = context
             .metadata_texts_by_file_name
             .get(file_name)
@@ -6827,13 +6843,7 @@ fn dump_table_row_bytes(
         }
         let modelled = context.model_export.and(modelled);
         let extracted = if let Some(result) = eds {
-            result.map_err(|_message| {
-                MetadataSourceExtractionDiagnostic::legacy_option_none(
-                    MetadataSourceFailureClass::Unknown,
-                    "ExternalDataSource",
-                    "eds_export_failed",
-                )
-            })
+            result
         } else if context
             .refused_output_paths
             .metadata_xml
