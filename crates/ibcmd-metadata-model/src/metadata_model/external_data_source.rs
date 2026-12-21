@@ -513,16 +513,28 @@ pub fn parse(text: &str) -> Result<Brace> {
 /// ScheduledJob classification. Unsupported recognized shapes return no kind.
 #[doc(hidden)]
 pub fn source_family(text: &str, expected_uuid: &str) -> Option<(&'static str, &'static str)> {
-    source_names(text, expected_uuid).map(|_| (schema::KIND, schema::COLLECTION))
+    source_family_from_row(&parse_row(text.as_bytes()).ok()?, expected_uuid)
+}
+
+#[doc(hidden)]
+pub fn source_family_from_row(
+    row: &Brace,
+    expected_uuid: &str,
+) -> Option<(&'static str, &'static str)> {
+    source_names_from_row(row, expected_uuid).map(|_| (schema::KIND, schema::COLLECTION))
 }
 
 /// Classify a root and retain its names from the same validated tree.
 #[doc(hidden)]
 pub fn source_names(text: &str, expected_uuid: &str) -> Option<ObjectNames> {
+    source_names_from_row(&parse_row(text.as_bytes()).ok()?, expected_uuid)
+}
+
+#[doc(hidden)]
+pub fn source_names_from_row(row: &Brace, expected_uuid: &str) -> Option<ObjectNames> {
     // A non-empty root carries an inline function body deeper than the empty
     // family's `MAX_VALUE_DEPTH`; `from_brace` is the admission here.
-    let row = parse_row(text.as_bytes()).ok()?;
-    let found = names(&row).ok()?;
+    let found = names(row).ok()?;
     (found.uuid == expected_uuid).then_some(found)
 }
 

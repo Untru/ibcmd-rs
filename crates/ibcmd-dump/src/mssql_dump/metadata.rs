@@ -611,8 +611,9 @@ fn classify_object_fields(
         && fields.len() == ibcmd_schema::external_data_source::BODY_ARITY
         && field_starts_with(fields.get(1), "{0,")
     {
-        return ibcmd_metadata_model::metadata_model::external_data_source::source_family(
-            text, uuid,
+        let tree = descriptor_tree(text, input).ok()?;
+        return ibcmd_metadata_model::metadata_model::external_data_source::source_family_from_row(
+            &tree, uuid,
         );
     }
 
