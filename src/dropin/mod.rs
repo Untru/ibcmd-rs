@@ -754,6 +754,28 @@ impl OutputReport {
         Self::prepare(&source, report, true)
     }
 
+    fn for_import_files(request: &ImportFilesRequest) -> anyhow::Result<Self> {
+        let path = request.common.report.as_deref();
+        if let Some(archive) = request.archive.as_deref() {
+            return Self::for_input(archive, path);
+        }
+        let root = &request.base_dir;
+        let report = Self::for_input(root, path)?;
+        if let Self::Protected(pending) = &report
+            && root.is_dir()
+        {
+            let canonical = root.canonicalize()?;
+            for given in &request.files {
+                if let Some(relative) =
+                    crate::mssql::files_stage::relative_inside(root, &canonical, given)
+                {
+                    pending.check_selected_input(&root.join(relative))?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
     fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
         Self::for_paths([output], path, protected)
     }
@@ -1045,8 +1067,7 @@ fn run_import(mut request: ImportRequest) -> i32 {
 fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     use crate::mssql::files_stage::{FilesRefused, select_native, select_native_file};
     // Bind the report to the original input before extraction replaces base_dir.
-    let source = request.archive.as_deref().unwrap_or(&request.base_dir);
-    let report = match OutputReport::for_input(source, request.common.report.as_deref()) {
+    let report = match OutputReport::for_import_files(&request) {
         Ok(report) => report,
         Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
     };

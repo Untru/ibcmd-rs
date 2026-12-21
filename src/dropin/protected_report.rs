@@ -45,7 +45,10 @@ fn project(path: &Path) -> Result<(PathBuf, PathBuf)> {
         }
     }
     validate_unlinked_path(&normalized)?;
-    let mut ancestor = normalized.as_path();
+    project_from_ancestor(&normalized)
+}
+
+fn project_from_ancestor(mut ancestor: &Path) -> Result<(PathBuf, PathBuf)> {
     let mut missing = Vec::new();
     loop {
         match fs::symlink_metadata(ancestor) {
@@ -369,6 +372,17 @@ pub(super) struct ProtectedReport {
 }
 
 impl ProtectedReport {
+    // A selected file can cross several linked directories. Resolve its
+    // existing prefix even when --partial will skip a missing leaf.
+    pub(super) fn check_selected_input(&self, input: &Path) -> Result<()> {
+        let (target, _) = project_from_ancestor(input)?;
+        ensure!(
+            !same_path(&self.projected, &target) && !aliases_input(&self.projected, &target)?,
+            "configuration report overlaps a selected input"
+        );
+        Ok(())
+    }
+
     pub(super) fn replace_input_report(source: &Path, report: &Path) -> Result<Self> {
         Self::bind(report, vec![source.to_owned()], true)
     }
