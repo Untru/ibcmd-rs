@@ -18713,11 +18713,10 @@ fn information_register_master_index_respects_wrapper_revisions() {
     let decode = |rev: &str, tail: &str| {
         let record = format!("{{{rev},{common},{tail}}}");
         let fields = split_1c_braced_fields(&record, 0).unwrap();
-        let (_, p) = parse_information_register_child_payload_from_fields(
+        let (_, p) = parse_information_register_dimension_payload_from_fields(
             &fields,
             &header,
             "Rates",
-            "Dimension",
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -18789,11 +18788,10 @@ fn information_register_first_master_accepts_deny_and_refuses_unknown_modes() {
     let decode = |mode: &str| {
         let record = format!("{{10,{common},1,0,0,1,1,1,{mode}}}");
         let fields = split_1c_braced_fields(&record, 0).unwrap();
-        parse_information_register_child_payload_from_fields(
+        parse_information_register_dimension_payload_from_fields(
             &fields,
             &header,
             "Rates",
-            "Dimension",
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -18824,11 +18822,10 @@ fn information_register_child_payload_fails_closed_on_shape_errors() {
     let unrelated_code9 = format!("{{9,{common},1,0,0,1,1,1,0,0}}");
     let fields = split_1c_braced_fields(&unrelated_code9, 0).unwrap();
     assert!(
-        parse_information_register_child_payload_from_fields(
+        parse_information_register_dimension_payload_from_fields(
             &fields,
             &header,
             "Rates",
-            "Dimension",
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),

@@ -12940,12 +12940,11 @@ fn parse_data_processor_design_time_fill_reference(value: &str) -> Option<(Strin
     clippy::too_many_arguments,
     reason = "moved verbatim in #559; cleanup later"
 )]
-fn parse_information_register_child_payload(
+fn parse_information_register_dimension_payload(
     text: &str,
     marker_start: usize,
     child_header: &MetadataHeader,
     owner_name: &str,
-    tag: &str,
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     form_refs: &BTreeMap<String, FormSourceReference>,
@@ -12955,11 +12954,10 @@ fn parse_information_register_child_payload(
         metadata_object_field_candidates_around_header(text, marker_start, &child_header.uuid)
             .into_iter()
             .filter_map(|fields| {
-                parse_information_register_child_payload_from_fields(
+                parse_information_register_dimension_payload_from_fields(
                     &fields,
                     child_header,
                     owner_name,
-                    tag,
                     type_index,
                     object_refs,
                     form_refs,
@@ -12973,59 +12971,41 @@ fn parse_information_register_child_payload(
     Some(value)
 }
 
-/// Older information-register child wrappers respelled as the current ones.
-///
-/// One 8.3.27 corpus (version 29 and 30 owners) writes a resource as
-/// `{5, common, indexing, fts}` or `{6, common, indexing, fts, history}`, an
-/// attribute as `{2, common, indexing, fts}` and a dimension as `{6, common,
-/// master, deny, indexing, main filter, fts}`: the current `{7}`, `{4}` and
-/// `{9}` layouts, the version 29 ones without the trailing data-history slot,
-/// which the platform dumps as `Use`.
-fn information_register_child_fields_current<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
-    let mut current = fields.to_vec();
-    let marker = match (fields.first()?.trim(), fields.len()) {
-        ("5", 4) => {
-            current.push("1");
-            "7"
-        }
-        ("6", 5) => "7",
-        ("2", 4) => {
-            current.push("1");
-            "4"
-        }
-        ("6", 7) => {
-            current.push("1");
-            "9"
-        }
-        _ => return Some(current),
+/// Only the dimension index needs the wrapper's properties. The other
+/// index consumers request just the type from the shared attribute body.
+fn information_register_index_wrapper(
+    fields: &[&str],
+    tag: &str,
+) -> Option<&'static ibcmd_format_schema::RevisionSpec> {
+    use ibcmd_format_schema::{ObjectKind, basic_feature::attribute_wrapper_revision};
+    let revision = fields.first()?.trim();
+    let kind = match tag {
+        "Resource" => ObjectKind::InformationRegisterResource,
+        // Revision 3 has no witness in this index. Keep its existing refusal.
+        "Attribute" if revision != "3" => ObjectKind::InformationRegisterAttribute,
+        "Dimension" => ObjectKind::InformationRegisterDimension,
+        _ => return None,
     };
-    current[0] = marker;
-    Some(current)
+    attribute_wrapper_revision(kind, revision, fields.len())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "moved verbatim in #559; cleanup later"
-)]
-fn parse_information_register_child_payload_from_fields(
+fn parse_information_register_dimension_payload_from_fields(
     fields: &[&str],
     child_header: &MetadataHeader,
     owner_name: &str,
-    tag: &str,
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     form_refs: &BTreeMap<String, FormSourceReference>,
     preserve_raw_data_paths: bool,
 ) -> Option<(Vec<ConstantValueType>, MetadataChildProperties)> {
-    let fields = &information_register_child_fields_current(fields)?[..];
-    let value_types = parse_information_register_child_value_types_from_fields(
-        fields,
-        child_header,
-        tag,
-        type_index,
-    )?;
-    let common_field = fields.get(1)?;
-    let common_fields = split_1c_braced_fields(common_field, 0)?;
+    use ibcmd_format_schema::{
+        SlotAccounting, basic_db_object as db, basic_feature as feature, basic_register,
+        information_register as register,
+    };
+
+    let revision = information_register_index_wrapper(fields, "Dimension")?;
+    let common_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
+    let value_types = information_register_child_types(&common_fields, child_header, type_index)?;
     let mut properties = parse_information_register_common_child_properties(
         &common_fields,
         OwnedFormFamily::InformationRegister.as_str(),
@@ -13036,70 +13016,41 @@ fn parse_information_register_child_payload_from_fields(
         preserve_raw_data_paths,
     )?;
 
-    match (fields.first()?.trim(), fields.len()) {
-        ("7", 5) | ("4", 5) => {
-            properties.indexing = information_register_indexing(fields.get(2)?);
-            properties.full_text_search = information_register_full_text_search(fields.get(3)?);
-            properties.data_history = information_register_data_history(fields.get(4)?);
-        }
-        ("8", 7) | ("5", 7) => {
-            if !information_register_new_child_tail_is_valid(fields.get(6)?) {
-                return None;
+    // The oldest wrapper omits DataHistory and both older ones omit
+    // TypeReductionMode. A present but invalid field must still reject the
+    // whole declaration, so the master index cannot move later dimensions up.
+    properties.data_history = Some("Use");
+    properties.type_reduction_mode = Some("TransformValues");
+    for (slot, raw) in revision.slots.iter().zip(fields) {
+        let value = raw.trim();
+        match *slot {
+            SlotAccounting::RevisionTag | SlotAccounting::IgnoredWithoutOutput => {}
+            SlotAccounting::Field(register::F_MASTER) => {
+                properties.master = Some(parse_1c_bool_field(Some(value))?);
             }
-            // Slot 5 is not a reserved zero: it is the field's own
-            // `<BinaryDataStorageLocationUse>` slot. Refusing every non-zero
-            // value there discarded the whole property block of the one field
-            // on the stand that writes one -- Документооборот КОРП
-            // 3.0.21.3's `InformationRegisters/ОчередьОбновленияАдреснойКниги`
-            // resource `ПараметрыОбновления` -- leaving a header-only
-            // `<Resource>`. Only the two values the stand shows are read; any
-            // other still fails closed.
-            properties.binary_data_storage_location_use = match fields.get(5)?.trim() {
-                "0" => None,
-                "1" => Some("DontUse"),
-                _ => return None,
-            };
-            properties.indexing = information_register_indexing(fields.get(2)?);
-            properties.full_text_search = information_register_full_text_search(fields.get(3)?);
-            properties.data_history = information_register_data_history(fields.get(4)?);
-        }
-        ("9", 8) => {
-            properties.master = Some(parse_1c_bool_field(Some(fields.get(2)?))?);
-            properties.deny_incomplete_values = Some(parse_1c_bool_field(Some(fields.get(3)?))?);
-            properties.indexing = information_register_indexing(fields.get(4)?);
-            properties.main_filter = Some(parse_1c_bool_field(Some(fields.get(5)?))?);
-            properties.full_text_search = information_register_full_text_search(fields.get(6)?);
-            properties.data_history = information_register_data_history(fields.get(7)?);
-            properties.type_reduction_mode = Some("TransformValues");
-        }
-        ("10", 9) => {
-            properties.master = Some(parse_1c_bool_field(Some(fields.get(2)?))?);
-            properties.deny_incomplete_values = Some(parse_1c_bool_field(Some(fields.get(3)?))?);
-            properties.indexing = information_register_indexing(fields.get(4)?);
-            properties.main_filter = Some(parse_1c_bool_field(Some(fields.get(5)?))?);
-            properties.full_text_search = information_register_full_text_search(fields.get(6)?);
-            properties.data_history = information_register_data_history(fields.get(7)?);
-            let raw = fields.get(8)?.trim();
-            let ordinal = raw.parse::<i64>().ok()?;
-            if raw != ordinal.to_string() {
-                return None;
+            SlotAccounting::Field(basic_register::F_DENY_INCOMPLETE_VALUES) => {
+                properties.deny_incomplete_values = Some(parse_1c_bool_field(Some(value))?);
             }
-            properties.type_reduction_mode = Some(
-                ibcmd_schema::information_register_policy::TYPE_REDUCTION_MODE
-                    .iter()
-                    .find(|(_, code)| *code == ordinal)?
-                    .0,
-            );
+            SlotAccounting::Field(feature::F_INDEXING) => {
+                properties.indexing = Some(feature::INDEXING_VALUES.from_brace(value)?.xml?);
+            }
+            SlotAccounting::Field(register::F_MAIN_FILTER) => {
+                properties.main_filter = Some(parse_1c_bool_field(Some(value))?);
+            }
+            SlotAccounting::Field(feature::F_FULL_TEXT_SEARCH) => {
+                properties.full_text_search = Some(db::USE_DONT_USE_VALUES.from_brace(value)?.xml?);
+            }
+            SlotAccounting::Field(db::F_DATA_HISTORY) => {
+                properties.data_history = Some(db::USE_DONT_USE_VALUES.from_brace(value)?.xml?);
+            }
+            SlotAccounting::Field(register::F_TYPE_REDUCTION_MODE) => {
+                properties.type_reduction_mode =
+                    Some(feature::TYPE_REDUCTION_MODE_VALUES.from_brace(value)?.xml?);
+            }
+            _ => return None,
         }
-        _ => return None,
     }
-
-    if properties.indexing.is_none()
-        || properties.full_text_search.is_none()
-        || properties.data_history.is_none()
-    {
-        return None;
-    }
+    properties.master?;
     Some((value_types, properties))
 }
 
@@ -13134,18 +13085,16 @@ fn parse_information_register_child_value_types_from_fields(
     tag: &str,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    let fields = &information_register_child_fields_current(fields)?[..];
-    let (expected_tag, common_field) = match (fields.first()?.trim(), fields.len()) {
-        ("7", 5) | ("8", 7) => ("Resource", fields.get(1)?),
-        ("4", 5) | ("5", 7) => ("Attribute", fields.get(1)?),
-        ("9", 8) | ("10", 9) => ("Dimension", fields.get(1)?),
-        _ => return None,
-    };
-    if expected_tag != tag {
-        return None;
-    }
+    information_register_index_wrapper(fields, tag)?;
+    let common_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
+    information_register_child_types(&common_fields, child_header, type_index)
+}
 
-    let common_fields = split_1c_braced_fields(common_field, 0)?;
+fn information_register_child_types(
+    common_fields: &[&str],
+    child_header: &MetadataHeader,
+    type_index: &BTreeMap<String, String>,
+) -> Option<Vec<ConstantValueType>> {
     if common_fields.len() != 23 || common_fields.first()?.trim() != "27" {
         return None;
     }
@@ -13449,30 +13398,6 @@ fn parse_information_register_common_child_properties(
         update_data_history_immediately_after_write: None,
         execute_after_write_data_history_version_processing: None,
     })
-}
-
-fn information_register_indexing(value: &str) -> Option<&'static str> {
-    metadata_attribute_indexing_xml(value.trim())
-}
-
-fn information_register_full_text_search(value: &str) -> Option<&'static str> {
-    register_child_full_text_search_xml(value.trim())
-}
-
-fn information_register_data_history(value: &str) -> Option<&'static str> {
-    metadata_data_history_xml(value.trim())
-}
-
-fn information_register_new_child_tail_is_valid(value: &str) -> bool {
-    let Some(fields) = split_1c_braced_fields(value, 0) else {
-        return false;
-    };
-    fields.len() == 2
-        && fields.first().map(|field| field.trim()) == Some("1")
-        && fields
-            .get(1)
-            .and_then(|field| parse_uuid_field(field.trim()))
-            .is_some_and(|uuid| information_register_uuid_is_zero(&uuid))
 }
 
 fn parse_information_register_localized_value(value: &str) -> Option<Vec<(String, String)>> {
@@ -14286,14 +14211,6 @@ fn owner_data_path_standard_attribute(owner_kind: &str, code: &str) -> Option<&'
     }
 }
 
-fn register_child_full_text_search_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "0" => Some("DontUse"),
-        "1" => Some("Use"),
-        _ => None,
-    }
-}
-
 fn metadata_object_field_candidates_around_header<'a>(
     text: &'a str,
     marker_start: usize,
@@ -14337,23 +14254,6 @@ fn metadata_object_field_candidates_around_header<'a>(
     }
     candidates.sort_by_key(|(span, _)| *span);
     candidates.into_iter().map(|(_, fields)| fields).collect()
-}
-
-fn metadata_data_history_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "1" => Some("Use"),
-        "0" => Some("DontUse"),
-        _ => None,
-    }
-}
-
-fn metadata_attribute_indexing_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "0" => Some("DontIndex"),
-        "1" => Some("Index"),
-        "2" => Some("IndexWithAdditionalOrder"),
-        _ => None,
-    }
 }
 
 fn parse_metadata_type_pattern_from_child_field_with_builtin(

@@ -29,7 +29,7 @@ use super::{
     parse_defined_type_properties_from_text, parse_document_journal_registered_documents,
     parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
     parse_help_blob_pages, parse_http_service_url_templates_from_text,
-    parse_information_register_child_payload, parse_information_register_child_value_types,
+    parse_information_register_child_value_types, parse_information_register_dimension_payload,
     parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
     parse_information_register_owner_header, parse_information_register_uuid,
     parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
@@ -2505,7 +2505,7 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
 /// a dimension positionally.
 ///
 /// Order and flag both come from the metadata emitter's own calls -- the same
-/// header walk and the same `parse_information_register_child_payload` that
+/// header walk and the same `parse_information_register_dimension_payload` that
 /// decides what the register's `Dimension` elements say -- so the index cannot
 /// name a dimension the export does not write, nor order them differently.
 pub(super) fn build_information_register_master_dimension_index_from_texts(
@@ -2582,12 +2582,11 @@ fn information_register_master_dimension_entry(
             if !declared_dimension {
                 continue;
             }
-            let Some((_, properties)) = parse_information_register_child_payload(
+            let Some((_, properties)) = parse_information_register_dimension_payload(
                 &row.text,
                 marker_start,
                 &field,
                 &register.name,
-                "Dimension",
                 type_index,
                 object_refs,
                 form_refs,
