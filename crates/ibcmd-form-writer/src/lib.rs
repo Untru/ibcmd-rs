@@ -5390,7 +5390,6 @@ fn native_field_payload(
                 .get(FormFieldSchema::OUTPUT_XML_TAG)
                 .map(String::as_str),
             back_color: &native_scalar_color(item, "BackColor", source)?,
-            border_color: &native_scalar_color(item, "BorderColor", source)?,
             font: &native_item_font(item, source)?,
             auto_max_width: item.auto_max_width.unwrap_or(true),
             max_width: item.max_width.as_deref().unwrap_or("0"),
