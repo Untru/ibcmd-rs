@@ -2,19 +2,103 @@ use super::*;
 use ibcmd_metadata_model::metadata_model::index::kind_of_collection;
 use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
+// A descriptor with an unrecognized FormType must retain its identity so
+// the asset router can refuse it instead of treating the body as managed.
+struct FormDeclaration {
+    kind: Option<DeclaredFormType>,
+}
+
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
-    use ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout;
     matches!(parse_metadata_object_code(text), Some(0 | 1 | 4 | 13))
-        && metadata_header_identities(text).any(|(identity, id)| {
-            // The identity opens the header, which opens the form record.
-            // A reference elsewhere in a bot or picture must not claim its stream.
-            id == uuid
-                && enclosing_counted_block_start(text, identity.start)
-                    .and_then(|header| enclosing_counted_block_start(text, header))
-                    .and_then(|form| split_1c_braced_fields(text, form))
-                    .and_then(|fields| FormMetadataRecordLayout::from_fields(&fields))
-                    .is_some_and(|layout| layout.application_purposes_slot.is_none())
-        })
+        && wrapped_form_declaration(text, uuid).is_some()
+}
+
+pub(super) fn is_direct_code14_form_metadata_text(text: &str, uuid: &str) -> bool {
+    matches!(parse_metadata_object_code(text), Some(12 | 14 | 15))
+        && direct_form_declaration(text, uuid).is_some()
+}
+
+fn wrapped_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
+    metadata_header_identities(text).find_map(|(identity, id)| {
+        // A reference elsewhere in a bot or picture must not claim its stream.
+        if id != uuid {
+            return None;
+        }
+        let header = enclosing_counted_block_start(text, identity.start)?;
+        let start = enclosing_counted_block_start(text, header)?;
+        let fields = split_1c_braced_fields(text, start)?;
+        if fields.first()?.trim() == ibcmd_format_schema::basic_form::LEGACY_FORM_TAG {
+            // Only the owned and common wrappers were observed with this
+            // older spelling. A regular CommonModule also has revision 12.
+            let wrapper = enclosing_counted_block_start(text, start)?;
+            let outer = split_1c_braced_fields(text, wrapper)?;
+            if !matches!(outer.first()?.trim().parse::<u32>(), Ok(0 | 4)) {
+                return None;
+            }
+        }
+        form_declaration(&fields, false)
+    })
+}
+
+fn direct_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
+    let fields = metadata_object_fields(text)?;
+    // A short 14 is supported only under an owner wrapper. Direct forms
+    // compete with CommonModule and FilterCriterion for the same codes.
+    if !ibcmd_schema::metadata_storage_facts::direct_form_header_layout(
+        fields.first().map(|field| field.trim()),
+        fields.len(),
+    ) || metadata_header_field_index(&fields, uuid) != Some(1)
+    {
+        return None;
+    }
+    form_declaration(&fields, true)
+}
+
+/// Route by the schema's slots without materializing another brace tree.
+/// The full descriptor decoder remains responsible for XML and diagnostics.
+fn form_declaration(fields: &[&str], direct: bool) -> Option<FormDeclaration> {
+    use ibcmd_format_schema::SlotAccounting::{ConstDefault, Field};
+    use ibcmd_format_schema::basic_form as form;
+
+    let rev = form::form_descriptor_revision(fields.first()?.trim(), fields.len())?;
+    let mut kind = None;
+    for (&slot, field) in rev.slots.iter().zip(fields) {
+        let value = field.trim();
+        match slot {
+            Field(form::F_FORM_TYPE) => {
+                kind = match form::FORM_TYPE_VALUES.from_brace(value) {
+                    Some(form::MANAGED_FORM) => Some(DeclaredFormType::Managed),
+                    Some(form::ORDINARY_FORM) => Some(DeclaredFormType::Ordinary),
+                    _ if direct => return None,
+                    _ => None,
+                };
+            }
+            Field(form::F_INCLUDE_HELP_IN_CONTENTS) if direct => {
+                parse_1c_bool_flag(value)?;
+            }
+            Field(form::F_USE_PURPOSES) if direct || rev.revision_tag == form::LEGACY_FORM_TAG => {
+                // Only this counted field needs a tree. The same IR reader
+                // validates its class, entry count and codes during export.
+                let purposes = ibcmd_restructure::brace::parse_row_strict(value.as_bytes()).ok()?;
+                let schema = ibcmd_format_schema::ResolvedSchema::resolve_cached(
+                    ibcmd_format_schema::ObjectKind::FormDescriptor,
+                    ibcmd_format_schema::ProfileId::V8_3_27,
+                );
+                ibcmd_ir::brace_codec::decode_record_field(
+                    &purposes,
+                    schema.field(form::F_USE_PURPOSES)?,
+                    &ibcmd_ir::ir::MapResolver::default(),
+                )
+                .ok()?;
+            }
+            Field(form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE) if direct => {
+                form::INTERFACE_COMPATIBILITY_MODE_VALUES.from_brace(value)?;
+            }
+            ConstDefault(expected) if value != expected => return None,
+            _ => {}
+        }
+    }
+    Some(FormDeclaration { kind })
 }
 
 pub(super) fn owned_form_uuid_values_matching(
@@ -202,89 +286,27 @@ impl DeclaredFormType {
     }
 }
 
-/// Reads slot 3 of the form's own metadata block. `None` means the record
-/// declared no form type this reader can name, which the callers turn into a
-/// typed refusal rather than into an assumed `Managed`.
-pub(super) fn parse_declared_form_type(text: &str, uuid: &str) -> Option<DeclaredFormType> {
-    let (form_fields, _) = form_metadata_fields_and_extended_presentation_from_text(text, uuid)?;
-    match form_fields.get(3).map(|field| field.trim()) {
-        Some("0") => Some(DeclaredFormType::Ordinary),
-        Some("1") => Some(DeclaredFormType::Managed),
+fn row_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
+    let text = text.trim_start_matches('\u{feff}');
+    match parse_metadata_object_code(text)? {
+        0 | 1 | 4 | 13 => wrapped_form_declaration(text, uuid),
+        12 | 14 | 15 => direct_form_declaration(text, uuid),
         _ => None,
     }
 }
 
-/// Identifies the form storage declared by a descriptor with a body.
+pub(super) fn parse_declared_form_type(text: &str, uuid: &str) -> Option<DeclaredFormType> {
+    row_form_declaration(text, uuid)?.kind
+}
+
 /// Unfamiliar form declarations cannot participate in a type-update proof.
 pub fn declared_form_type_for_dependency_scan(
     text: &str,
     uuid: &str,
 ) -> Result<Option<DeclaredFormType>> {
-    match parse_declared_form_type(text, uuid) {
-        Some(kind) => Ok(Some(kind)),
-        None if is_form_metadata_text(text, uuid)
-            || is_direct_code14_form_metadata_text(text, uuid) =>
-        {
-            bail!("form body has no recognized declaration")
-        }
+    match row_form_declaration(text, uuid) {
+        Some(FormDeclaration { kind: None }) => bail!("form body has no recognized declaration"),
+        Some(declaration) => Ok(declaration.kind),
         None => Ok(None),
     }
-}
-
-fn form_metadata_fields_and_extended_presentation_from_text<'a>(
-    text: &'a str,
-    uuid: &str,
-) -> Option<(Vec<&'a str>, Option<&'a str>)> {
-    form_metadata_fields_and_extended_presentation_in_block(
-        text.trim_start_matches('\u{feff}'),
-        uuid,
-    )
-}
-
-fn form_metadata_fields_and_extended_presentation_in_block<'a>(
-    block: &'a str,
-    uuid: &str,
-) -> Option<(Vec<&'a str>, Option<&'a str>)> {
-    let fields = split_1c_braced_fields(block, 0)?;
-    if ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout::from_fields(&fields)
-        .is_some_and(|layout| match layout.application_purposes_slot {
-            Some(slot) => direct_form_application_purposes_are_valid(fields[slot]),
-            None => true,
-        })
-        && metadata_header_field_index(&fields, uuid).is_some()
-    {
-        return Some((fields, None));
-    }
-
-    for (index, field) in fields.iter().enumerate() {
-        let Some(child_fields) = split_1c_braced_fields(field.trim(), 0) else {
-            continue;
-        };
-        if ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout::from_fields(
-            &child_fields,
-        )
-        .is_some_and(|layout| match layout.application_purposes_slot {
-            Some(slot) => direct_form_application_purposes_are_valid(child_fields[slot]),
-            None => true,
-        }) && metadata_header_field_index(&child_fields, uuid).is_some()
-        {
-            let extended_presentation = fields
-                .get(index + 1)
-                .copied()
-                .filter(|field| split_1c_braced_fields(field.trim(), 0).is_some());
-            return Some((child_fields, extended_presentation));
-        }
-    }
-
-    for field in fields {
-        if !field.trim_start().starts_with('{') {
-            continue;
-        }
-        if let Some(found) =
-            form_metadata_fields_and_extended_presentation_in_block(field.trim(), uuid)
-        {
-            return Some(found);
-        }
-    }
-    None
 }

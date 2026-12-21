@@ -2,6 +2,7 @@
 //! typed use purposes and interface mode, is decoded by ibcmd-ir.
 
 use anyhow::{Context, Result, bail};
+use ibcmd_format_schema::basic_form::{BASE_FORM_TAG, LEGACY_FORM_TAG};
 use ibcmd_format_schema::{ObjectKind, ProfileId};
 use ibcmd_ir::brace_codec::decode_form_descriptor_row;
 use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
@@ -51,6 +52,24 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
                         bail!("bad form wrapper {}", short(body));
                     };
                     if zero.as_atom() != Some("0") {
+                        bail!("bad form wrapper {}", short(body));
+                    }
+                    extra.push(localized_element("ExtendedPresentation", presentation)?);
+                    record
+                }
+                // The older processor wrapper stores the empty presentation
+                // one level higher. The observed 12 -> 13 rewrite retains it.
+                [one, inner, presentation] if one.as_atom() == Some("1") => {
+                    let ([zero, record], [empty]) = (list(inner)?, list(presentation)?) else {
+                        bail!("bad form wrapper {}", short(body));
+                    };
+                    if zero.as_atom() != Some("0")
+                        || empty.as_atom() != Some("0")
+                        || !matches!(
+                            list(record)?.first().and_then(Brace::as_atom),
+                            Some(LEGACY_FORM_TAG | BASE_FORM_TAG)
+                        )
+                    {
                         bail!("bad form wrapper {}", short(body));
                     }
                     extra.push(localized_element("ExtendedPresentation", presentation)?);
@@ -363,6 +382,44 @@ mod tests {
             ibcmd_ir::brace_codec::encode_template_descriptor_row(&adopted, ProfileId::V8_3_27)
                 .unwrap();
         assert!(super::super::Template::from_owned_brace(&adopted).is_err());
+    }
+
+    #[test]
+    fn nested_form_with_external_empty_presentation_keeps_the_record() {
+        use crate::metadata_model::brace::parse_row;
+        use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+
+        let id = "10000000-0000-4000-8000-000000000745";
+        let header = format!(r#"{{1,{{0,0,{id}}},"Edit",{{0}},"",0,0}}"#);
+        let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},2}}}}"##);
+        let export = ExportContext {
+            names: NameIndex::default(),
+            version: "2.20".to_owned(),
+            compat: Compat(8, 3, 27),
+        };
+        let read = |body: &str| {
+            let raw = format!("{{1,{body},0}}");
+            decode("Form", &parse_row(raw.as_bytes())?, &export)
+        };
+        for tag in ["12", "13"] {
+            let record = format!("{{{tag},{header},1,1,{purposes}}}");
+            let nested = read(&format!("{{1,{{0,{record}}},{{0}}}}")).unwrap();
+            let current = read(&format!("{{1,{{0,{record},{{0}}}}}}")).unwrap();
+            let xml = write_document(&nested, "2.20");
+            assert_eq!(xml, write_document(&current, "2.20"));
+            assert!(xml.contains("MobilePlatformApplication"));
+            assert!(xml.contains("<FormType>Managed</FormType>"));
+            assert!(xml.contains("<ExtendedPresentation/>"));
+            assert!(xml.contains(id));
+            for invalid in [
+                format!("{{1,{{0,{record}}},{{1}}}}"),
+                format!("{{1,{{0,{record}}},{{0,1}}}}"),
+                format!("{{1,{{0,{record},{{0}}}},{{0}}}}"),
+                format!("{{1,{{4,{record}}},{{0}}}}"),
+            ] {
+                assert!(read(&invalid).is_err(), "{invalid}");
+            }
+        }
     }
 
     #[test]

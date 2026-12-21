@@ -344,8 +344,6 @@ const METADATA_OBJECT_REF_TYPE_UUID: &str = "157fa490-4ce9-11d4-9415-008048da11f
 const MAX_METADATA_CHOICE_PARAMETER_VALUE_DEPTH: usize = 64;
 const WEB_SERVICE_PARAMETER_COLLECTION_UUID: &str = "b78a00b2-2260-4ef5-a70c-17889cfee695";
 
-const FORM_APPLICATION_USE_PURPOSE_TYPE_UUID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MssqlDumpConfigReport {
     pub database: String,
@@ -6493,54 +6491,6 @@ fn form_metadata_file_names(rows: &[MetadataTextRow]) -> BTreeSet<String> {
         })
         .map(|row| row.file_name.clone())
         .collect()
-}
-
-fn is_direct_code14_form_metadata_text(text: &str, uuid: &str) -> bool {
-    if !matches!(parse_metadata_object_code(text), Some(12 | 14 | 15)) {
-        return false;
-    }
-    let Some(fields) = metadata_object_fields(text) else {
-        return false;
-    };
-    ibcmd_schema::metadata_storage_facts::direct_form_header_layout(
-        fields.first().map(|field| field.trim()),
-        fields.len(),
-    ) && metadata_header_field_index(&fields, uuid) == Some(1)
-        && parse_1c_bool_field(Some(fields[2])).is_some()
-        && parse_1c_bool_field(Some(fields[3])).is_some()
-        && direct_form_application_purposes_are_valid(fields[4])
-        && ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout::interface_mode(
-            &fields,
-        )
-        .is_some()
-}
-
-fn direct_form_application_purposes_are_valid(value: &str) -> bool {
-    let Some(fields) = split_1c_braced_fields(value, 0) else {
-        return false;
-    };
-    let Some(count) = fields
-        .first()
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return false;
-    };
-    if count.checked_add(1) != Some(fields.len()) {
-        return false;
-    }
-    fields.iter().skip(1).all(|field| {
-        let Some(item) = split_1c_braced_fields(field, 0) else {
-            return false;
-        };
-        item.len() == 3
-            && item.first().map(|field| field.trim()) == Some(r##""#""##)
-            && item
-                .get(1)
-                .and_then(|field| parse_uuid_field(field.trim()))
-                .as_deref()
-                == Some(FORM_APPLICATION_USE_PURPOSE_TYPE_UUID)
-            && matches!(item.get(2).map(|field| field.trim()), Some("1" | "2"))
-    })
 }
 
 fn selected_form_owner_metadata_rows(

@@ -95,9 +95,6 @@ impl LegacyMetadataRecordLayout {
     pub fn common_command_record(tag: &str, members: usize) -> bool {
         matches!(tag, "7" | "8") && members == 12
     }
-    pub fn form_has_nested_wrapper(tag: &str, members: usize) -> bool {
-        tag == "1" && matches!(members, 2 | 3)
-    }
 }
 
 /// The form record fields shared by the 8.3 and 8.5 descriptors.

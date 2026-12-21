@@ -1,75 +1,5 @@
-//! Metadata records stored in older record versions, upgraded the way the
-//! platform upgrades them when it loads a configuration.
-//!
-//! A configuration saved by an older platform keeps its records in the
-//! object-record versions of that platform; 8.3.27 reads them and, on save,
-//! writes the current version. The readers of this crate know the current
-//! versions (and some older ones); a rule here rewrites a record from an older
-//! version into one they read, member by member, only where the platform's own
-//! upgrade is evidenced:
-//!
-//! - pairs of a corpus as stored and the same configuration re-serialized by
-//!   8.3.27 (`_onecdec/reserialize.py`: its native XML loaded back and saved),
-//!   compared record by record (`_onecdec/upgrade_rules.py`);
-//! - fixtures derived from a platform-built configuration by the inverse
-//!   rewrite, which the platform itself loads and dumps to the XML of the
-//!   original (`_onecdec/make_upgrade_fixtures.py`).
-//!
-//! Other versions reach their schema readers as stored. Unknown layouts
-//! remain errors.
-
-use ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout;
-use std::ops::Range;
-
-/// Every rule that reads a record by its shape alone (no kind needed), in the
-/// order they apply; `None` when none does.
-pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
-    let upgraded = upgrade_root_section_identities(text, uuid);
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    upgrade_form_record(text_now).or(upgraded)
-}
-
-/// A form's metadata record `{12,<header>,…}` (5 members; an owned form under
-/// `{0,…}`, a common form under `{4,…}`) -> `{13,…}`, members unchanged.
-///
-/// Evidence: re-serialized by 8.3.27, the 93 forms of two real
-/// configurations stored as 12 came back as 13 with nothing else changed but
-/// their header (upgraded on its own); the 2 common forms likewise.
-fn upgrade_form_record(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if root.len() != 3 || member(text, &root[0]) != "1" {
-        return None;
-    }
-    let wrapper_open = list_open(text, &root[1])?;
-    let (mut wrapper, _) = members(text, wrapper_open)?;
-    // One form record of 1C:Документооборот sits a level deeper,
-    // `{1,{0,{12,…}},{0}}`.
-    if LegacyMetadataRecordLayout::form_has_nested_wrapper(
-        member(text, wrapper.first()?),
-        wrapper.len(),
-    ) {
-        let inner_open = list_open(text, &wrapper[1])?;
-        wrapper = members(text, inner_open)?.0;
-        if member(text, wrapper.first()?) != "0" {
-            return None;
-        }
-    }
-    if !matches!(member(text, wrapper.first()?), "0" | "4") {
-        return None;
-    }
-    let form_open = list_open(text, wrapper.get(1)?)?;
-    let (form, _) = members(text, form_open)?;
-    if form.len() != 5
-        || member(text, &form[0]).trim().parse::<u32>().ok() != Some(12)
-        || !super::metadata::is_metadata_header_text(member(text, &form[1]))
-        || list_open(text, &form[4]).is_none()
-    {
-        return None;
-    }
-    let tag = trimmed(text, &form[0]);
-    Some(format!("{}13{}", &text[..tag.start], &text[tag.end..]))
-}
+//! Compatibility spelling of stored Configuration section identities.
+//! Metadata descriptor revisions are read as stored by their schema codecs.
 
 fn is_uuid(value: &str) -> bool {
     value.len() == 36
@@ -79,9 +9,6 @@ fn is_uuid(value: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-
 /// The configuration root record `uuid` with its sections' object identities
 /// `{0,0,<id>}` in the current spelling `{1,0,<id>}`, or `None`.
 ///
@@ -89,7 +16,7 @@ const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 /// version 216) spells them `{0,0,…}`; the platform's own dump of it names
 /// the same ids as `<xr:ObjectId>` (and every root 8.3.27 writes spells them
 /// `{1,0,…}`).
-pub(super) fn upgrade_root_section_identities(text: &str, uuid: &str) -> Option<String> {
+pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
     let body = text.trim_start_matches('\u{feff}').trim_start();
     let rest = body.strip_prefix("{2,")?.trim_start();
     let rest = rest.strip_prefix('{')?.trim_start();
@@ -118,65 +45,6 @@ pub(super) fn upgrade_root_section_identities(text: &str, uuid: &str) -> Option<
     Some(out)
 }
 
-/// The byte ranges of the members of the brace list opening at `open`
-/// (separators excluded, surrounding whitespace kept) and the index of its
-/// closing brace.
-fn members(text: &str, open: usize) -> Option<(Vec<Range<usize>>, usize)> {
-    let bytes = text.as_bytes();
-    if bytes.get(open) != Some(&b'{') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let (mut depth, mut start, mut quoted) = (0usize, open + 1, false);
-    let mut index = open + 1;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quoted {
-            if byte == b'"' {
-                if bytes.get(index + 1) == Some(&b'"') {
-                    index += 1;
-                } else {
-                    quoted = false;
-                }
-            }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'{' => depth += 1,
-                b'}' if depth == 0 => {
-                    out.push(start..index);
-                    return Some((out, index));
-                }
-                b'}' => depth -= 1,
-                b',' if depth == 0 => {
-                    out.push(start..index);
-                    start = index + 1;
-                }
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-fn trimmed(text: &str, range: &Range<usize>) -> Range<usize> {
-    let slice = &text[range.clone()];
-    let start = range.start + (slice.len() - slice.trim_start().len());
-    let end = range.end - (slice.len() - slice.trim_end().len());
-    start..end.max(start)
-}
-
-fn member<'a>(text: &'a str, range: &Range<usize>) -> &'a str {
-    &text[trimmed(text, range)]
-}
-
-/// The opening brace of a member that is itself a list.
-fn list_open(text: &str, range: &Range<usize>) -> Option<usize> {
-    let range = trimmed(text, range);
-    (text.as_bytes().get(range.start) == Some(&b'{')).then_some(range.start)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,20 +58,6 @@ mod tests {
         assert_eq!(upgrade_record_by_shape(&actual, U), None);
     }
 
-    #[test]
-    fn upgrades_form_inside_two_member_legacy_wrapper() {
-        let header = format!(
-            "{{3,{{1,0,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}},\"Form\",{{0}},\"\",0,0,{NIL_UUID},0}}"
-        );
-        for extra in ["", ",{0}"] {
-            let old = format!("{{1,{{1,{{0,{{12,{header},0,1,{{2,1,2}}}},{{0}}}}{extra}}},{{0}}}}");
-            assert_eq!(
-                upgrade_form_record(&old),
-                Some(old.replacen("{12,", "{13,", 1))
-            );
-        }
-    }
-
     fn plan(tag: &str, count: usize) -> String {
         let owner = std::iter::once(tag.to_string())
             .chain((1..count).map(|index| format!("{{\"a,}}\",{index}}}")))
@@ -213,43 +67,6 @@ mod tests {
     }
 
     const U: &str = "0133535f-082a-4e61-a891-4b939fd004a0";
-    const P: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
-
-    #[test]
-    fn a_12_form_record_reads_as_13() {
-        let old = format!(
-            "{{1,\r\n{{0,\r\n{{12,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
-        );
-        let new = format!(
-            "{{1,\r\n{{0,\r\n{{13,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
-        );
-        assert_eq!(upgrade_record_by_shape(&old, U).unwrap(), new);
-        let common = old.replace("{1,\r\n{0,\r\n{12,", "{1,\r\n{4,\r\n{12,");
-        assert!(
-            upgrade_record_by_shape(&common, U)
-                .unwrap()
-                .starts_with("{1,\r\n{4,\r\n{13,")
-        );
-        // Another wrapper, or a count that is no form's, has no rule.
-        let other = old.replace("{1,\r\n{0,\r\n{12,", "{1,\r\n{7,\r\n{12,");
-        assert!(other.contains("{12,"));
-        assert_eq!(upgrade_record_by_shape(&other, U), None);
-    }
-
-    /// Evidence: 1C:Документооборот stores one form record one level deeper,
-    /// `{1,{1,{0,{12,…}},{0}},0}`; re-serialized by 8.3.27 it comes back as
-    /// `{1,{1,{0,{13,…}},{0}},0}`, like its five siblings stored as 13.
-    #[test]
-    fn a_nested_12_form_record_reads_as_13() {
-        let old = format!(
-            "{{1,\r\n{{1,\r\n{{0,\r\n{{12,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},\r\n{{0}}\r\n}},0}}"
-        );
-        let upgraded = upgrade_record_by_shape(&old, U).unwrap();
-        assert!(
-            upgraded.starts_with("{1,\r\n{1,\r\n{0,\r\n{13,"),
-            "{upgraded}"
-        );
-    }
 
     #[test]
     fn application_owners_are_left_as_stored_for_schema_decoding() {

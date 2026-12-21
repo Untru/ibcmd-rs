@@ -52,15 +52,14 @@ pub const MANAGED_FORM: EnumEntry = EnumEntry {
     edt: Some("Managed"),
 };
 
+pub const ORDINARY_FORM: EnumEntry = EnumEntry {
+    brace: "0",
+    xml: Some("Ordinary"),
+    edt: Some("Ordinary"),
+};
+
 /// `FormType` (`Ordinary` 0, `Managed` 1).
-pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[
-    EnumEntry {
-        brace: "0",
-        xml: Some("Ordinary"),
-        edt: Some("Ordinary"),
-    },
-    MANAGED_FORM,
-]);
+pub const FORM_TYPE_VALUES: ValueMap = ValueMap::new(&[ORDINARY_FORM, MANAGED_FORM]);
 
 pub(crate) const PLATFORM_APPLICATION: EnumEntry = EnumEntry {
     brace: "1",
@@ -301,6 +300,10 @@ const REV_15_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::ConstDefault("1"),
 ];
 
+/// Five-field records found with a separate presentation in older wrappers.
+pub const LEGACY_FORM_TAG: &str = "12";
+pub const BASE_FORM_TAG: &str = "13";
+
 pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "15",
@@ -320,12 +323,12 @@ pub const FORM_DESCRIPTOR_REVISIONS: &[RevisionSpec] = &[
         slots: REV_13_SLOTS,
     },
     RevisionSpec {
-        revision_tag: "13",
+        revision_tag: BASE_FORM_TAG,
         arity: 5,
         slots: REV_13_SLOTS,
     },
     RevisionSpec {
-        revision_tag: "12",
+        revision_tag: LEGACY_FORM_TAG,
         arity: 5,
         slots: REV_13_SLOTS,
     },
@@ -360,7 +363,7 @@ const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
         kind,
         base_profile: ProfileId::V8_3_27,
         revision: RevisionSpec {
-            revision_tag: "13",
+            revision_tag: BASE_FORM_TAG,
             arity: 5,
             slots: REV_13_SLOTS,
         },
