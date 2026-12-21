@@ -575,6 +575,71 @@ fn metadata_child_declares_password_mode(
 
 #[cfg(test)]
 #[test]
+fn common_attribute_field_index_applies_auto_use_and_content_overrides() {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, common_attribute, md_object};
+    use ibcmd_ir::ir::CommonAttributeContentItemIr;
+    use ibcmd_ir::{IrObject, IrValue, MapResolver};
+
+    let attribute = "10000000-0000-4000-8000-000000000001";
+    let catalog = "10000000-0000-4000-8000-000000000002";
+    let table = "Catalog.Items";
+    let mut resolver = MapResolver::default();
+    resolver.insert(table, catalog);
+    let names = BTreeMap::from([
+        (attribute.to_owned(), "CommonAttribute.Shared".to_owned()),
+        (catalog.to_owned(), table.to_owned()),
+    ]);
+
+    // The form reader uses covers() to decide whether List.Shared gets a '~'.
+    // Keep AuthenticationSeparation at its default while changing AutoUse.
+    for (auto_use, usage, expected) in [
+        ("Use", None, true),
+        ("DontUse", None, false),
+        ("Use", Some("Auto"), true),
+        ("DontUse", Some("Auto"), false),
+        ("Use", Some("DontUse"), false),
+        ("DontUse", Some("Use"), true),
+    ] {
+        let mut object = IrObject::new(ObjectKind::CommonAttribute, attribute);
+        object.set(md_object::F_NAME, IrValue::Str("Shared".into()));
+        object.set(
+            common_attribute::F_AUTO_USE,
+            IrValue::Enum(Some(auto_use.into())),
+        );
+        if let Some(mode) = usage {
+            object.set(
+                common_attribute::F_CONTENT,
+                IrValue::CommonAttributeContent(vec![CommonAttributeContentItemIr {
+                    metadata: table.into(),
+                    use_mode: mode.into(),
+                    conditional_separation: String::new(),
+                }]),
+            );
+        }
+        let tree = ibcmd_ir::brace_codec::encode_common_attribute_row(
+            &object,
+            ProfileId::V8_3_27,
+            &resolver,
+        )
+        .unwrap();
+        let text = ibcmd_restructure::brace::serialize(&tree);
+        let row = super::metadata_text_row_from_text(attribute, text).unwrap();
+        let index = build_metadata_field_declaration_index_from_texts(
+            &[row],
+            &names,
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            index.common_attribute("Shared").unwrap().covers(table),
+            expected,
+            "AutoUse={auto_use}, Content.Use={usage:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn adopted_register_period_uses_base_only_when_uncontrolled() {
     use super::extension::{AdoptedHeader, ExtensionContext, ResolvedIndexes, properties};
     use super::tests::{
