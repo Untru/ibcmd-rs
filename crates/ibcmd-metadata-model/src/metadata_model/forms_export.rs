@@ -2,13 +2,13 @@
 //! typed use purposes and interface mode, is decoded by ibcmd-ir.
 
 use anyhow::{Context, Result, bail};
-use ibcmd_format_schema::basic_form::{BASE_FORM_TAG, LEGACY_FORM_TAG};
-use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_format_schema::basic_form::{BASE_FORM_TAG, FORM_DESCRIPTOR_BASE, LEGACY_FORM_TAG};
+use ibcmd_format_schema::{ObjectKind, SlotAccounting};
 use ibcmd_ir::brace_codec::decode_form_descriptor_row;
 use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{bool_text, localized_element};
+use crate::metadata_model::export::values::{bool_text, header, localized_element};
 use crate::metadata_model::export::{ExportContext, ObjectNames, leaf};
 use crate::metadata_model::xml::Element;
 use crate::metadata_model::{ir_codec, profile_for_version};
@@ -113,10 +113,21 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     match kind {
         COMMON_FORM_KIND => {
             let (record, ..) = common_form_fields(row)?;
-            let form =
-                decode_form_descriptor_row(record, ObjectKind::FormDescriptor, ProfileId::V8_5_1)?;
+            // The root needs only the stable BasicForm header. Keep body
+            // revision checks in decode(), where the form itself is written.
+            let slot = FORM_DESCRIPTOR_BASE
+                .revision
+                .slots
+                .iter()
+                .position(|field| *field == SlotAccounting::Header)
+                .context("BasicForm has no header slot")?;
+            let form = header(
+                wrapper_fields(record)?
+                    .get(slot)
+                    .context("missing CommonForm header")?,
+            )?;
             Ok(ObjectNames {
-                full_name: format!("{kind}.{}", form.name()),
+                full_name: format!("{kind}.{}", form.name),
                 uuid: form.uuid,
                 ..ObjectNames::default()
             })
@@ -131,6 +142,8 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use ibcmd_format_schema::ProfileId;
 
     use super::*;
     use crate::metadata_model::ObjectXml;
