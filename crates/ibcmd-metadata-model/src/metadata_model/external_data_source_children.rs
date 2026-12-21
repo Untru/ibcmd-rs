@@ -731,8 +731,12 @@ fn inline_children(kind: &str, row: &Row<'_>, full_name: &str) -> Result<Vec<(St
 /// The cube and table UUIDs a root ExternalDataSource row lists.
 #[doc(hidden)]
 pub fn root_children(text: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let row = parse_row(text.as_bytes())?;
-    let root = list(&row)?;
+    root_children_from_row(&parse_row(text.as_bytes())?)
+}
+
+#[doc(hidden)]
+pub fn root_children_from_row(row: &Brace) -> Result<(Vec<String>, Vec<String>)> {
+    let root = list(row)?;
     let count = usize::try_from(super::export::number(item(root, 2)?)?)
         .map_err(|_| anyhow!("root collection count"))?;
     let mut cubes = Vec::new();
