@@ -152,20 +152,8 @@ mod reference_alias_tests {
         for (script_code, reference, description) in
             [("0", "Ref", "Description"), ("1", "Ссылка", "Наименование")]
         {
-            let mut fields = ["0"; 61];
-            fields[0] = "68";
-            fields[3] = script_code;
-            let root = MetadataTextRow {
-                file_name: "11111111-1111-4111-8111-111111111111".into(),
-                text: format!(
-                    "{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{{}}}}}",
-                    fields.join(",")
-                ),
-                object_code: None,
-                header: None,
-                kind: None,
-                folder: None,
-            };
+            let root =
+                super::super::tests::configuration_properties_row(68, 61, &[(3, script_code)]);
             let declarations = refs::build_metadata_field_declaration_index_from_texts(
                 &[root],
                 &BTreeMap::new(),

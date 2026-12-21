@@ -8421,7 +8421,7 @@ fn writes_template_metadata_xml_to_owner_or_common_template_layout() {
     );
     let owned_template_metadata = deflate_for_test(
             format!(
-                "{{1,\r\n{{2,0,\r\n{{3,\r\n{{1,0,{owned_template_uuid}}},\"Print\",{{1,\"en\",\"Print\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n,0}}\r\n}}"
+                "{{1,\r\n{{2,0,\r\n{{3,\r\n{{1,0,{owned_template_uuid}}},\"Print\",{{1,\"en\",\"Print\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n}},0}}"
             )
             .as_bytes(),
         );
@@ -23624,17 +23624,24 @@ fn root_index_reads_compatibility_from_each_configuration_revision() {
     }
 }
 
+pub(super) fn configuration_properties_row(
+    tag: u32,
+    arity: usize,
+    replacements: &[(usize, &str)],
+) -> MetadataTextRow {
+    let (uuid, text) = flat_configuration_properties_text(tag, arity, replacements);
+    let text = text.replace(
+        "10000000-0000-4000-8000-000000000001",
+        ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID,
+    );
+    metadata::metadata_text_row_from_text(&uuid, text).unwrap()
+}
+
 #[test]
 fn root_index_uses_the_extension_mode_of_an_adopted_configuration() {
     let header = r#"{0,{3,{1,0,20000000-0000-4000-8000-000000000001},"DemoApp",{0},"",1,0,00000000-0000-0000-0000-000000000000,0}}"#;
     for (tag, arity) in [(67, 60), (68, 61), (76, 77), (79, 81)] {
-        let (uuid, text) =
-            flat_configuration_properties_text(tag, arity, &[(1, header), (43, "80314")]);
-        let text = text.replace(
-            "10000000-0000-4000-8000-000000000001",
-            ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID,
-        );
-        let row = metadata::metadata_text_row_from_text(&uuid, text).unwrap();
+        let row = configuration_properties_row(tag, arity, &[(1, header), (43, "80314")]);
         assert_eq!(
             configuration_compatibility_mode_from_texts(&[row], InfobaseConfigSourceVersion::V2_22)
                 .as_deref(),
