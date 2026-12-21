@@ -692,10 +692,13 @@ fn bootstrap(
     if target_unspecified {
         args.target_profile = DEFAULT_BOOTSTRAP_TARGET_PROFILE.to_owned();
     }
-    let package =
-        crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
-            bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
-        })?;
+    let package = crate::compiler::artifact::discover_source_package_with_xml_limit(
+        &args.source_dir,
+        ibcmd_xml::source_tree::MAX_SOURCE_FILE_BYTES as u64,
+    )
+    .map_err(|source| {
+        bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
+    })?;
     if args.source_limits != Default::default()
         && (args.base_free
             || edt.is_some()
