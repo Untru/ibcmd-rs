@@ -3359,6 +3359,7 @@ fn dump_table_rows_with_options_mode(
     if let Some(eds) = &eds_export {
         eds.take_rendering_from(&mut descriptor_inputs);
     }
+    let sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     let (
@@ -3370,7 +3371,7 @@ fn dump_table_rows_with_options_mode(
                 rayon::join(
                     || {
                         if extract_module_text {
-                            module_body_paths_from_texts(&rows, metadata_texts)
+                            module_body_paths_from_texts_with_forms(&rows, &sources, None)
                         } else {
                             BTreeMap::new()
                         }
@@ -3410,7 +3411,7 @@ fn dump_table_rows_with_options_mode(
                         rayon::join(
                             || {
                                 if refs_for_standalone {
-                                    build_complete_form_source_reference_index(metadata_texts)
+                                    build_form_refs_for_rows(&sources)
                                 } else {
                                     BTreeMap::new()
                                 }
@@ -3419,10 +3420,7 @@ fn dump_table_rows_with_options_mode(
                                 rayon::join(
                                     || {
                                         if refs_for_standalone {
-                                            build_template_source_reference_index_from_texts(
-                                                &rows,
-                                                metadata_texts,
-                                            )
+                                            build_template_refs_for_rows(&rows, &sources)
                                         } else {
                                             BTreeMap::new()
                                         }
@@ -3623,8 +3621,8 @@ fn dump_table_rows_with_options_mode(
                                     },
                                     || {
                                         if extract_metadata_xml || needs_source_layout_refs {
-                                            build_body_owner_source_index_from_texts(
-                                                metadata_texts,
+                                            build_body_owner_source_index_for_rows(
+                                                &sources,
                                                 &subsystem_refs,
                                             )
                                         } else {
@@ -3658,7 +3656,7 @@ fn dump_table_rows_with_options_mode(
     };
     let source_assets = source_asset_paths_with_indexes(
         &rows,
-        metadata_texts,
+        &sources,
         &command_refs,
         &metadata_refs,
         &object_refs,
@@ -3677,7 +3675,7 @@ fn dump_table_rows_with_options_mode(
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
-        metadata_texts,
+        &sources,
         &file_names_owned.iter().map(String::as_str).collect(),
         &rows_by_file_name,
         &command_refs,
@@ -3785,7 +3783,7 @@ fn dump_table_rows_with_options_mode(
     )?;
     let mut configuration_module_groups = configuration_module_groups(&file_names_owned);
     // An extension keeps only the root modules it extends; its configuration
-    // row names the header they hang off (see `module_body_paths_from_texts`).
+    // row names the header they hang off (see `module_body_paths_from_texts_with_forms`).
     configuration_module_groups.extend(
         metadata_audit
             .rows
@@ -4873,6 +4871,7 @@ fn dump_table_rows_streamed(
     let eds_export = (extract_metadata_xml && !inventory_only)
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
+    let sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -4934,7 +4933,7 @@ fn dump_table_rows_streamed(
             || build_selected_local_refs))
         || needs_standalone_refs
     {
-        build_complete_form_source_reference_index(&index_metadata_texts)
+        build_form_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
     };
@@ -4952,7 +4951,7 @@ fn dump_table_rows_streamed(
     let module_text_paths = if extract_module_text {
         module_body_paths_from_texts_with_forms(
             &write_index_rows,
-            &index_metadata_texts,
+            &sources,
             form_refs_complete.then_some(&form_refs),
         )
     } else {
@@ -4966,7 +4965,7 @@ fn dump_table_rows_streamed(
         && (source_reference_needs.template_refs || build_selected_local_refs))
         || needs_standalone_refs
     {
-        build_template_source_reference_index_from_texts(&metadata_rows, &index_metadata_texts)
+        build_template_refs_for_rows(&metadata_rows, &sources)
     } else {
         BTreeMap::new()
     };
@@ -5171,13 +5170,12 @@ fn dump_table_rows_streamed(
     );
     timings.prepare_field_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.field_refs", index_part_cpu);
-    let source_asset_metadata_texts = &index_metadata_texts;
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let detail_started = PartClock::start();
     let mut source_assets = source_asset_paths_with_indexes(
         &write_index_rows,
-        source_asset_metadata_texts,
+        &sources,
         &command_refs,
         &metadata_refs,
         &object_refs,
@@ -5228,7 +5226,7 @@ fn dump_table_rows_streamed(
     );
     let detail_started = PartClock::start();
     let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(source_asset_metadata_texts, None);
+        build_form_owner_resolution_diagnostics_from_texts(sources.texts, None);
     detail_ms(
         &mut timings,
         "source_assets.form_owner_diagnostics",
@@ -5239,12 +5237,12 @@ fn dump_table_rows_streamed(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
+    // Only a broader fetch can supply different owners from the selected rows.
+    let selected_sources = (!selected_file_names.is_empty()
+        && matches!(index_metadata_texts, Cow::Owned(_)))
+    .then(|| eds_export::SourceRows::new(selected_metadata_texts, None));
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
-        if !selected_file_names.is_empty() {
-            selected_metadata_texts
-        } else {
-            source_asset_metadata_texts
-        },
+        selected_sources.as_ref().unwrap_or(&sources),
         &file_names.iter().map(String::as_str).collect(),
         &write_rows_by_file_name,
         &command_refs,
@@ -5318,7 +5316,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.standalone_refs", index_part_cpu);
     let mut configuration_module_groups = configuration_module_groups(&file_names);
     // An extension keeps only the root modules it extends; its configuration
-    // row names the header they hang off (see `module_body_paths_from_texts`).
+    // row names the header they hang off (see `module_body_paths_from_texts_with_forms`).
     configuration_module_groups.extend(
         index_metadata_texts
             .iter()
@@ -5425,7 +5423,7 @@ fn dump_table_rows_streamed(
         && (source_reference_needs.body_owners || build_selected_local_refs))
         || needs_source_layout_refs
     {
-        build_body_owner_source_index_from_texts(&index_metadata_texts, &subsystem_refs)
+        build_body_owner_source_index_for_rows(&sources, &subsystem_refs)
     } else {
         BTreeMap::new()
     };
@@ -9723,23 +9721,18 @@ fn push_flowchart_connection_end_xml(
 #[allow(dead_code)]
 fn module_body_paths(rows: &[ConfigRow]) -> BTreeMap<String, PathBuf> {
     let metadata_texts = build_metadata_text_rows(rows);
-    module_body_paths_from_texts(rows, &metadata_texts)
+    let sources = eds_export::SourceRows::new(&metadata_texts, None);
+    module_body_paths_from_texts_with_forms(rows, &sources, None)
 }
 
-fn module_body_paths_from_texts(
-    rows: &[ConfigRow],
-    metadata_texts: &[MetadataTextRow],
-) -> BTreeMap<String, PathBuf> {
-    module_body_paths_from_texts_with_forms(rows, metadata_texts, None)
-}
-
-/// [`module_body_paths_from_texts`], reading `form_refs` when the caller
+/// [`module_body_paths`], reading `form_refs` when the caller
 /// already built the complete form index of these texts.
 fn module_body_paths_from_texts_with_forms(
     rows: &[ConfigRow],
-    metadata_texts: &[MetadataTextRow],
+    sources: &eds_export::SourceRows<'_>,
     form_refs: Option<&BTreeMap<String, FormSourceReference>>,
 ) -> BTreeMap<String, PathBuf> {
+    let metadata_texts = sources.texts;
     let file_names = rows
         .iter()
         .map(|row| row.file_name.as_str())
@@ -9759,10 +9752,10 @@ fn module_body_paths_from_texts_with_forms(
 
     // Read in parallel, added in row order.
     // EDS children have a nested owner directory their folder does not name.
-    let eds_dirs = eds_export::owner_dirs(metadata_texts);
+    let eds_dirs = sources.owner_dirs();
     let per_row = |row: &MetadataTextRow| {
         let _brace_jumps = register_brace_jumps([row.text.as_str()]);
-        parse_module_body_source_paths_from_metadata_text(row, &file_names, &eds_dirs)
+        parse_module_body_source_paths_from_metadata_text(row, &file_names, eds_dirs)
     };
     let found = parallel::install(|| metadata_texts.par_iter().map(per_row).collect::<Vec<_>>())
         .unwrap_or_else(|_| metadata_texts.iter().map(per_row).collect());
@@ -9773,7 +9766,7 @@ fn module_body_paths_from_texts_with_forms(
     let form_refs = match form_refs {
         Some(form_refs) => form_refs,
         None => {
-            built = build_complete_form_source_reference_index(metadata_texts);
+            built = build_form_refs_for_rows(sources);
             &built
         }
     };

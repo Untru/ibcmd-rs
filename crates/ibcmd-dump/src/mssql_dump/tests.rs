@@ -584,7 +584,7 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let rows_by_file_name = BTreeMap::from([(body_id.as_str(), &body_row)]);
 
     let misses = source_asset_discovery_misses(
-        &[metadata],
+        &eds_export::SourceRows::new(&[metadata], None),
         &file_names,
         &rows_by_file_name,
         &BTreeMap::new(),
@@ -2529,7 +2529,7 @@ fn maps_selected_configuration_ext_headers_without_module_group() {
 
     let paths = source_asset_paths_with_indexes(
         &rows,
-        &[],
+        &eds_export::SourceRows::new(&[], None),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2582,7 +2582,7 @@ fn does_not_treat_orphan_picture_suffix_as_configuration_splash() {
 
     let paths = source_asset_paths_with_indexes(
         &rows,
-        &[],
+        &eds_export::SourceRows::new(&[], None),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2630,7 +2630,7 @@ fn publishes_the_plain_row_when_superseded_generations_claim_its_path() {
 
     let paths = source_asset_paths_with_indexes(
         &rows,
-        &[],
+        &eds_export::SourceRows::new(&[], None),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),

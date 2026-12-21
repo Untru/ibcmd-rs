@@ -1,3 +1,4 @@
+use super::eds_export::SourceRows;
 use super::model_export::{DescriptorInput, DescriptorInputs};
 use super::{
     BTreeMap, BTreeSet, ConfigRow, ConfigurationContainedObject, ConfigurationFamily,
@@ -2973,6 +2974,13 @@ pub(super) fn build_form_source_reference_index(
 pub(super) fn build_complete_form_source_reference_index(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, FormSourceReference> {
+    build_form_refs_for_rows(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_form_refs_for_rows(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, FormSourceReference> {
+    let rows = sources.texts;
     // Both direct and wrapped forms use the same owner index.
     let is_form = |row: &MetadataTextRow| {
         is_form_metadata_text(&row.text, &row.file_name)
@@ -2998,7 +3006,7 @@ pub(super) fn build_complete_form_source_reference_index(
     // the order they are added in does not matter.
     // The owner directory of an EDS child carries its own chain, which the
     // row's folder alone does not name.
-    let eds_dirs = super::eds_export::owner_dirs(rows);
+    let eds_dirs = sources.owner_dirs();
     let owned = |(row, is_form): (&MetadataTextRow, &bool)| {
         if *is_form {
             return None;
@@ -3165,17 +3173,25 @@ pub(super) fn build_template_source_reference_index(
     build_template_source_reference_index_from_texts(rows, &metadata_texts)
 }
 
-pub(super) fn build_template_source_reference_index_from_texts<'a>(
+pub(super) fn build_template_source_reference_index_from_texts(
     rows: &[ConfigRow],
-    metadata_texts: &'a [MetadataTextRow],
+    metadata_texts: &[MetadataTextRow],
 ) -> BTreeMap<String, TemplateSourceReference> {
+    build_template_refs_for_rows(rows, &SourceRows::new(metadata_texts, None))
+}
+
+pub(super) fn build_template_refs_for_rows<'a>(
+    rows: &[ConfigRow],
+    sources: &SourceRows<'a>,
+) -> BTreeMap<String, TemplateSourceReference> {
+    let metadata_texts = sources.texts;
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     // The owner directory of an EDS child carries its own chain, which the
     // row's folder alone does not name.
-    let eds_dirs = super::eds_export::owner_dirs(metadata_texts);
+    let eds_dirs = sources.owner_dirs();
     // Which rows are templates and which can own one, in parallel; then only
     // the uuid-like values that name a template are kept for the owners (the
     // index below asks for nothing else), in row order.
