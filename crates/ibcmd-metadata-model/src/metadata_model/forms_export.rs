@@ -2,13 +2,13 @@
 //! typed use purposes and interface mode, is decoded by ibcmd-ir.
 
 use anyhow::{Context, Result, bail};
-use ibcmd_format_schema::basic_form::{BASE_FORM_TAG, LEGACY_FORM_TAG};
-use ibcmd_format_schema::{ObjectKind, ProfileId};
+use ibcmd_format_schema::basic_form::{BASE_FORM_TAG, FORM_DESCRIPTOR_BASE, LEGACY_FORM_TAG};
+use ibcmd_format_schema::{ObjectKind, SlotAccounting};
 use ibcmd_ir::brace_codec::decode_form_descriptor_row;
 use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
 use crate::metadata_model::brace::Brace;
-use crate::metadata_model::export::values::{bool_text, localized_element};
+use crate::metadata_model::export::values::{bool_text, header, localized_element};
 use crate::metadata_model::export::{ExportContext, ObjectNames, leaf};
 use crate::metadata_model::xml::Element;
 use crate::metadata_model::{ir_codec, profile_for_version};
@@ -113,10 +113,21 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     match kind {
         COMMON_FORM_KIND => {
             let (record, ..) = common_form_fields(row)?;
-            let form =
-                decode_form_descriptor_row(record, ObjectKind::FormDescriptor, ProfileId::V8_5_1)?;
+            // The root needs only the stable BasicForm header. Keep body
+            // revision checks in decode(), where the form itself is written.
+            let slot = FORM_DESCRIPTOR_BASE
+                .revision
+                .slots
+                .iter()
+                .position(|field| *field == SlotAccounting::Header)
+                .context("BasicForm has no header slot")?;
+            let form = header(
+                wrapper_fields(record)?
+                    .get(slot)
+                    .context("missing CommonForm header")?,
+            )?;
             Ok(ObjectNames {
-                full_name: format!("{kind}.{}", form.name()),
+                full_name: format!("{kind}.{}", form.name),
                 uuid: form.uuid,
                 ..ObjectNames::default()
             })
@@ -131,6 +142,8 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use ibcmd_format_schema::ProfileId;
 
     use super::*;
     use crate::metadata_model::ObjectXml;
@@ -341,6 +354,33 @@ mod tests {
             "2.20",
             r##"<Form uuid="5f0bd9b1-0000-4000-8000-000000000011"><Properties><Name>Старая</Name><Synonym/><Comment/><FormType>Ordinary</FormType><IncludeHelpInContents>true</IncludeHelpInContents><UsePurposes/></Properties></Form>"##,
         );
+    }
+
+    #[test]
+    fn common_form_index_requires_a_valid_header_but_not_a_known_body() {
+        use crate::metadata_model::brace::parse_row;
+
+        // The root still references a common form when only the form's
+        // descriptor revision is unknown (export_notes/wrong_kind.cf).
+        let id = "5f0bd9b1-0000-4000-8000-000000000020";
+        let record = |name: &str| {
+            let header = format!(
+                r#"{{3,{{1,0,{id}}},{name},{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+            );
+            let raw = format!("{{1,{{4,{{99,{header},1,0,{{0}}}},{{0}},{{0}},1}},0}}");
+            parse_row(raw.as_bytes()).unwrap()
+        };
+        let row = record(r#""Sample""#);
+        let index = names(COMMON_FORM_KIND, &row).unwrap();
+        assert_eq!(index.full_name, "CommonForm.Sample");
+        assert_eq!(index.uuid, id);
+        let export = ExportContext {
+            names: NameIndex::default(),
+            version: "2.20".to_string(),
+            compat: Compat(8, 3, 27),
+        };
+        assert!(decode(COMMON_FORM_KIND, &row, &export).is_err());
+        assert!(names(COMMON_FORM_KIND, &record("Sample")).is_err());
     }
 
     #[test]
