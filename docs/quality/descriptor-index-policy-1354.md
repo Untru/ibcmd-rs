@@ -248,3 +248,16 @@ No allowances were added to the policy.
 | `types_export.rs` | `ee3fc9b43a0cb0a7a3e4d1e5de01ea2885d7531d3409892bbb9d409922bf28b7` | 1 | 0 |
 | `types_export.rs` | `f23a21015ad465f5e702ea7110fa901e4fbc95a1baebad7cda15df46a8bd36d2` | 1 | 0 |
 | `types_export.rs` | `f31512f93b3c398cb4fae0a915fbd4e53b463ff26e84311b95552e6a4b201130` | 1 | 0 |
+
+## Shared metadata reference constructors
+
+After #1413 the inventory drops from 7,129 to 7,127. The two metadata model
+adapters re-export the IR constructor for a resolved `xr:MDObjectRef`.
+Counted lists use the same constructor. Each caller still decides which
+kinds and explicit UUIDs it accepts. The two removed allowances cover the
+old constructors. No new allowances are required.
+
+| File | SHA-256 fingerprint | Before | After |
+|---|---|---:|---:|
+| `common.rs` | `f198fd0928b0d1fef52333770bb83cb499e1669459387b557cdd88279029e180` | 1 | 0 |
+| `types.rs` | `2fffacf21f423a8efba2ebee53523ed2478a973dac3308eb72890b22457925f3` | 1 | 0 |
