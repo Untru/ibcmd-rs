@@ -426,6 +426,12 @@ mod tests {
         assert_eq!(fields.description_length, Some(25));
         assert_eq!(fields.owned, Some(false));
         assert_eq!(fields.hierarchical, Some(false));
+        let (uuid, _) = indexes
+            .object_refs
+            .iter()
+            .find(|(_, name)| name.as_str() == "InformationRegister.CovAdoptedRegister")
+            .expect("register in native base fixture");
+        assert_eq!(indexes.catalog_fields[uuid].periodical, Some(false));
     }
 
     #[test]

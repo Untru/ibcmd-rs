@@ -18081,7 +18081,7 @@ fn information_register_owner_object_for_test(register_uuid: &str, tail: &str) -
     )
 }
 
-fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> String {
+pub(super) fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> String {
     let owner = information_register_owner_object_for_test(register_uuid, tail);
     format!(
         "{{1,{owner},6,\
@@ -18094,7 +18094,7 @@ fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> 
     )
 }
 
-fn information_register_default_owner_tail_for_test() -> &'static str {
+pub(super) fn information_register_default_owner_tail_for_test() -> &'static str {
     "00000000-0000-0000-0000-000000000000,\
 00000000-0000-0000-0000-000000000000,0,0,1,1,0,0,1,0,\
 {0},00000000-0000-0000-0000-000000000000,\

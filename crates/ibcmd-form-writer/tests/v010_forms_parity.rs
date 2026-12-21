@@ -857,6 +857,11 @@ fn automatic_register_list_marks_only_missing_fields_with_an_indexed_base() -> R
                     <ContextMenu name="MissingContextMenu" id="18"/>
                     <ExtendedTooltip name="MissingExtendedTooltip" id="19"/>
                 </LabelField>
+                <LabelField name="Date" id="20">
+                    <DataPath>List.Period</DataPath>
+                    <ContextMenu name="DateContextMenu" id="21"/>
+                    <ExtendedTooltip name="DateExtendedTooltip" id="22"/>
+                </LabelField>
             </ChildItems>
         </Table>
     </ChildItems>
@@ -883,11 +888,26 @@ fn automatic_register_list_marks_only_missing_fields_with_an_indexed_base() -> R
         form_body_module_text_bytes(&parsed).as_deref(),
         Some(&module[..])
     );
-    for (table, path) in [
-        (register, "~List.OldKey"),
-        ("InformationRegister.Other", "List.OldKey"),
+    for (table, path, periodical, period_path) in [
+        (register, "~List.OldKey", Some(true), "List.Period"),
+        (register, "~List.OldKey", None, "List.Period"),
+        (register, "~List.OldKey", Some(false), "~List.Period"),
+        (
+            "InformationRegister.Other",
+            "List.OldKey",
+            None,
+            "List.Period",
+        ),
     ] {
         let index = FormObjectRefIndex::new(&refs).with_inherited_tables([table.to_owned()].into());
+        let mut declarations = MetadataFieldDeclarationIndex::default();
+        declarations.tables.insert(
+            register.into(),
+            ibcmd_form_body::MetadataTableStandardAttributes {
+                periodical,
+                ..Default::default()
+            },
+        );
         let exported = extract_form_body_xml_from_body_timed(
             &parsed,
             &FormParseContext::new(
@@ -903,7 +923,8 @@ fn automatic_register_list_marks_only_missing_fields_with_an_indexed_base() -> R
                     extended_compatibility_mode: None,
                 }),
             )
-            .with_object_ref_index(&index),
+            .with_object_ref_index(&index)
+            .with_metadata_field_declarations(&declarations),
             None,
         )
         .ok_or_else(|| anyhow!("expected dynamic list to export cleanly"))?;
@@ -913,6 +934,10 @@ fn automatic_register_list_marks_only_missing_fields_with_an_indexed_base() -> R
         );
         assert!(
             exported.contains(&format!("<DataPath>{path}</DataPath>")),
+            "{exported}"
+        );
+        assert!(
+            exported.contains(&format!("<DataPath>{period_path}</DataPath>")),
             "{exported}"
         );
     }

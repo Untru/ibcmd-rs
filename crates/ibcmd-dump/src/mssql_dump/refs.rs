@@ -568,6 +568,75 @@ fn metadata_child_declares_password_mode(
 
 #[cfg(test)]
 #[test]
+fn adopted_register_period_uses_base_only_when_uncontrolled() {
+    use super::extension::{AdoptedHeader, ExtensionContext, ResolvedIndexes, properties};
+    use super::tests::{
+        exact_information_register_root_for_test, information_register_default_owner_tail_for_test,
+    };
+    use std::sync::Arc;
+
+    let own = "10000000-0000-4000-8000-000000000001";
+    let base_id = "10000000-0000-4000-8000-000000000002";
+    let text = exact_information_register_root_for_test(
+        own,
+        information_register_default_owner_tail_for_test(),
+    );
+    let row = MetadataTextRow {
+        file_name: own.into(),
+        header: Some(super::parse_metadata_header_from_text(&text, own).unwrap()),
+        text,
+        kind: Some("InformationRegister".into()),
+        object_code: None,
+        folder: Some("InformationRegisters"),
+    };
+    let property =
+        properties::guid_for("InformationRegister", "InformationRegisterPeriodicity").unwrap();
+    let names = BTreeMap::from([(own.to_owned(), "InformationRegister.Prices".to_owned())]);
+    let effective = |state: Option<u8>, periodical: Option<bool>| {
+        let header = AdoptedHeader {
+            uuid: own.into(),
+            properties: state
+                .into_iter()
+                .map(|s| (property.to_owned(), s))
+                .collect(),
+            extended_object: Some(base_id.into()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [(base_id.into(), "InformationRegister.Original".into())].into(),
+            main_source_root: Some("base".into()),
+            catalog_fields: [(
+                base_id.into(),
+                MetadataTableStandardAttributes {
+                    periodical,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let context = ExtensionContext::new([header])
+            .with_base_provider(Some(Arc::new(move || Some(base.clone()))));
+        let fields = field_declarations_of_row(&row, &names, &BTreeMap::new(), Some(&context));
+        let Some(RowFieldDeclaration::Table(name, fields)) = fields.declared else {
+            panic!("missing information register declarations");
+        };
+        let mut declarations = MetadataFieldDeclarationIndex::default();
+        declarations.tables.insert(name, fields);
+        context
+            .inherit_catalog_fields(&mut declarations, &names)
+            .unwrap();
+        declarations.tables["InformationRegister.Prices"].periodical
+    };
+    // The extension owner stores Nonperiodical even when the base declares Day.
+    assert_eq!(effective(None, Some(true)), Some(true));
+    assert_eq!(effective(Some(0), Some(false)), Some(false));
+    assert_eq!(effective(None, None), None);
+    assert_eq!(effective(Some(2), Some(true)), Some(false));
+}
+
+#[cfg(test)]
+#[test]
 fn adopted_catalogue_without_base_distinguishes_inherited_and_explicit_zero_length() {
     use super::extension::{AdoptedHeader, ExtensionContext, properties};
 
