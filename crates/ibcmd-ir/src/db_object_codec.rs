@@ -1237,24 +1237,18 @@ fn encode_db_field_value(
             brace_list![Brace::num(0), Brace::num(0), Brace::num(0)]
         ]);
     }
+    let reference_list = |names: &[String]| {
+        crate::typed_value::encode_metadata_ref_list(names, |name| {
+            resolve_uuid_or_explicit(name, resolver)
+        })
+    };
     if spec.id == eds::F_KEY_FIELDS {
         let fields = match value {
             Some(IrValue::FieldRefList(fields)) => fields.as_slice(),
             None => &[],
             _ => bail!("invalid KeyFields"),
         };
-        let mut items = vec![Brace::num(0), Brace::atom(fields.len())];
-        for field in fields {
-            items.push(brace_list![
-                Brace::str("#"),
-                Brace::uuid(DESIGN_TIME_REFERENCE_CLASS_ID),
-                brace_list![
-                    Brace::num(1),
-                    Brace::uuid(&resolve_uuid_or_explicit(field, resolver)?)
-                ]
-            ]);
-        }
-        return Ok(Brace::List(items));
+        return reference_list(fields);
     }
     match (value, spec.value_kind) {
         (Some(IrValue::Bool(b)), ValueKind::Bool) => Ok(Brace::flag(*b)),
@@ -1279,23 +1273,8 @@ fn encode_db_field_value(
             }
         }
         (None, ValueKind::DesignTimeRef { .. }) => Ok(Brace::nil_uuid()),
-        (Some(IrValue::RefList(refs)), ValueKind::DesignTimeRefList { .. }) => {
-            let mut items = Vec::with_capacity(2 + refs.len());
-            items.push(Brace::num(0));
-            items.push(Brace::num(refs.len() as i64));
-            for r in refs {
-                let uuid = resolve_uuid_or_explicit(r, resolver)?;
-                items.push(brace_list![
-                    Brace::str("#"),
-                    Brace::uuid(DESIGN_TIME_REFERENCE_CLASS_ID),
-                    brace_list![Brace::num(1), Brace::uuid(&uuid)],
-                ]);
-            }
-            Ok(Brace::List(items))
-        }
-        (None, ValueKind::DesignTimeRefList { .. }) => {
-            Ok(brace_list![Brace::num(0), Brace::num(0)])
-        }
+        (Some(IrValue::RefList(refs)), ValueKind::DesignTimeRefList { .. }) => reference_list(refs),
+        (None, ValueKind::DesignTimeRefList { .. }) => reference_list(&[]),
         (Some(IrValue::FieldRefList(fields)), ValueKind::FieldRefList) => {
             encode_field_ref_list_brace(fields, resolver)
         }

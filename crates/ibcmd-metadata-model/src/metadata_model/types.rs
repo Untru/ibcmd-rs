@@ -42,10 +42,11 @@ pub(crate) mod export;
 pub(crate) use ibcmd_1c_vocab::builtin_type_id;
 pub use ibcmd_1c_vocab::{FIXED_ARRAY_TYPE, builtin_type_qname};
 
-pub use ibcmd_ir::typed_value::{DESIGN_TIME_REF_TYPE, is_uuid, ref_family, ref_type_prefix};
+pub use ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID as METADATA_OBJECT_REF_TYPE;
+pub use ibcmd_ir::typed_value::{
+    DESIGN_TIME_REF_TYPE, is_uuid, metadata_ref_uuid, ref_family, ref_type_prefix,
+};
 
-/// `{"#",<this>,{1,<uuid>}}`: a metadata object reference (`xr:MDObjectRef`).
-pub const METADATA_OBJECT_REF_TYPE: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
 /// `{"#",<this>,<pattern>}`: a `v8:TypeDescription` value.
 pub const TYPE_DESCRIPTION_TYPE: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
 /// `{"#",<this>,<0 active | 1 passive | 2 active-passive>}`: `ent:AccountType`.
@@ -251,15 +252,6 @@ fn read_predefined(path: &PathBuf) -> Result<HashMap<String, String>> {
 /// `{"#",157fa490-...,{1,<uuid>}}`: a metadata object reference by full name.
 pub fn metadata_ref(full_name: &str, context: &DescriptorContext) -> Result<Brace> {
     Ok(metadata_ref_uuid(&object_uuid(full_name, context)?))
-}
-
-/// `{"#",157fa490-...,{1,<uuid>}}` for a known uuid.
-pub fn metadata_ref_uuid(uuid: &str) -> Brace {
-    brace_list![
-        Brace::str("#"),
-        Brace::uuid(METADATA_OBJECT_REF_TYPE),
-        brace_list![Brace::num(1), Brace::uuid(uuid)],
-    ]
 }
 
 /// uuid of an object or a child object by full name; a bare uuid is itself.
@@ -776,6 +768,11 @@ pub(crate) mod tests {
             value(r##"<V xsi:type="xs:dateTime">0001-01-01T23:59:59</V>"##),
             r##"{"D",00010101235959}"##
         );
+        assert_eq!(
+            value(r##"<V xsi:type="xr:MDObjectRef">Catalog.Счета.Attribute.Банк</V>"##),
+            format!(r##"{{"#",{METADATA_OBJECT_REF_TYPE},{{1,{ATTRIBUTE}}}}}"##)
+        );
+        assert!(metadata_ref("Catalog.Счета.Attribute.Unknown", &context).is_err());
         assert_eq!(
             value(r##"<V xsi:type="xr:DesignTimeRef">Catalog.Валюты.EmptyRef</V>"##),
             format!(r##"{{"#",{DESIGN_TIME_REF_TYPE},{{0,{VALUTA_TYPE},{NIL_UUID}}}}}"##)
