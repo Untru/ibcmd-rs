@@ -625,6 +625,8 @@ mod xml_copy_tests {
 
     #[test]
     fn an_import_locks_both_tables_before_reading_its_base() {
+        // Stage verification reads an ordinary root through the process-wide export context.
+        let _export = crate::test_scratch::extension_export_lock();
         let args = xml_args();
         assert_locked_stage(&wire_queries(CopyReply::Complete, |config| {
             import(config, &args).map(|_| ())
