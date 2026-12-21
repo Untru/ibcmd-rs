@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use ibcmd_metadata_model::metadata_model::brace::parse_row;
+use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
 use ibcmd_metadata_model::metadata_model::export::{
     ExportContext, NameIndex, ObjectNames, write_document,
 };
@@ -16,7 +16,8 @@ use ibcmd_metadata_model::metadata_model::external_data_source;
 use ibcmd_metadata_model::metadata_model::external_data_source_children;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 
-use super::{ExtractedMetadataSourceXml, MetadataTextRow};
+use super::model_export::DescriptorInputs;
+use super::{ExtractedMetadataSourceXml, MetadataTextRow, metadata};
 
 pub(crate) struct EdsExport {
     names: NameIndex,
@@ -37,7 +38,11 @@ fn root_names(row: &MetadataTextRow) -> Option<ObjectNames> {
     external_data_source::source_names(&row.text, &row.file_name)
 }
 
-pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport> {
+pub(super) fn build(
+    rows: &[MetadataTextRow],
+    version: &str,
+    inputs: &DescriptorInputs,
+) -> Option<EdsExport> {
     let by_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
@@ -56,18 +61,26 @@ pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport
     if roots.is_empty() {
         return None;
     }
+    let mut add_child = |uuid: &str, owner: &str| {
+        let row = by_name.get(uuid)?;
+        let tree = metadata::descriptor_tree(&row.text, inputs.get(uuid)).ok()?;
+        let (kind, object) = child_names(&tree, uuid, owner)?;
+        names.add(&object);
+        kinds.insert(uuid.to_string(), kind);
+        Some(object.full_name)
+    };
     for (file_name, root_full) in &roots {
         let text = &by_name.get(file_name.as_str())?.text;
         let (cubes, tables) = external_data_source_children::root_children(text).ok()?;
         for uuid in tables {
-            add_child(&mut names, &mut kinds, &by_name, &uuid, root_full)?;
+            add_child(&uuid, root_full)?;
         }
         for uuid in cubes {
-            let (_, cube_full) = add_child(&mut names, &mut kinds, &by_name, &uuid, root_full)?;
+            let cube_full = add_child(&uuid, root_full)?;
             let cube_text = &by_name.get(uuid.as_str())?.text;
             let dimensions = external_data_source_children::dimension_table_refs(cube_text).ok()?;
             for dimension in dimensions {
-                add_child(&mut names, &mut kinds, &by_name, &dimension, &cube_full)?;
+                add_child(&dimension, &cube_full)?;
             }
         }
     }
@@ -112,20 +125,10 @@ pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport
     })
 }
 
-fn add_child(
-    names: &mut NameIndex,
-    kinds: &mut HashMap<String, &'static str>,
-    by_name: &HashMap<&str, &MetadataTextRow>,
-    uuid: &str,
-    owner: &str,
-) -> Option<(String, String)> {
-    let row = by_name.get(uuid)?;
-    let (kind, _) = external_data_source_children::family(&row.text, uuid)?;
-    let tree = parse_row(row.text.as_bytes()).ok()?;
-    let object = external_data_source_children::owned_names(kind, &tree, owner).ok()?;
-    names.add(&object);
-    kinds.insert(uuid.to_string(), kind);
-    Some((kind.to_string(), object.full_name))
+fn child_names(tree: &Brace, uuid: &str, owner: &str) -> Option<(&'static str, ObjectNames)> {
+    let (kind, _) = external_data_source_children::family_from_row(tree, uuid)?;
+    let object = external_data_source_children::owned_names(kind, tree, owner).ok()?;
+    Some((kind, object))
 }
 
 impl EdsExport {
@@ -263,9 +266,8 @@ fn child_full_name(
     owner: &str,
 ) -> Option<String> {
     let row = by_name.get(uuid)?;
-    let (kind, _) = external_data_source_children::family(&row.text, uuid)?;
     let tree = parse_row(row.text.as_bytes()).ok()?;
-    let object = external_data_source_children::owned_names(kind, &tree, owner).ok()?;
+    let (_, object) = child_names(&tree, uuid, owner)?;
     names.insert(uuid.to_string(), object.full_name.clone());
     Some(object.full_name)
 }
@@ -292,7 +294,16 @@ mod tests {
     }
 
     fn assert_case(directory: &str, rows: Vec<MetadataTextRow>, fixtures: &[(&str, &str, &str)]) {
-        let export = build(&rows, "2.20").expect("EDS index");
+        let inputs = rows
+            .iter()
+            .map(|row| {
+                let binary = ibcmd_module_blob::deflate_raw(row.text.as_bytes()).unwrap();
+                let (_, input) =
+                    metadata::audit_with_original(&row.file_name, binary.into(), true, true);
+                (row.file_name.clone(), *input.unwrap())
+            })
+            .collect();
+        let export = build(&rows, "2.20", &inputs).expect("EDS index");
         for (uuid, fixture, expected_path) in fixtures {
             let row = rows.iter().find(|row| row.file_name == *uuid).unwrap();
             let out = export
@@ -367,7 +378,7 @@ mod tests {
                 .map(String::as_str),
             Some("ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1")
         );
-        assert!(build(&rows, "2.20").is_some());
+        assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_some());
     }
 
     #[test]

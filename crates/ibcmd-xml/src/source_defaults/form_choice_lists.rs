@@ -62,7 +62,7 @@ fn paired_value(item: &XmlElement) -> Option<(&XmlElement, &XmlElement)> {
 fn project_list(
     source: &XmlElement,
     actual: &XmlElement,
-    resolve_enum: &impl Fn(&str) -> Option<String>,
+    resolve_reference: &impl Fn(&str) -> Option<String>,
 ) -> Option<XmlElement> {
     if !source.attributes().is_empty() || !actual.attributes().is_empty() {
         return None;
@@ -100,8 +100,7 @@ fn project_list(
                 ([], []) => attr(observed, "xsi:nil") == Some("true"),
                 ([XmlNode::Text(named)], [XmlNode::Text(uuid_pair)]) => {
                     attr(observed, "xsi:type") == Some("xr:DesignTimeRef")
-                        && named.value().starts_with("Enum.")
-                        && resolve_enum(named.value()).as_deref() == Some(uuid_pair.value())
+                        && resolve_reference(named.value()).as_deref() == Some(uuid_pair.value())
                 }
                 _ => false,
             };
@@ -119,7 +118,7 @@ fn project_list(
 fn project_control_tree(
     source: &XmlElement,
     actual: &XmlElement,
-    resolve_enum: &impl Fn(&str) -> Option<String>,
+    resolve_reference: &impl Fn(&str) -> Option<String>,
     parent: &str,
 ) -> Option<XmlElement> {
     let mut changed = false;
@@ -153,14 +152,14 @@ fn project_control_tree(
             };
             let projected =
                 if tag == "ChoiceList" && matches!(parent, "InputField" | "RadioButtonField") {
-                    project_list(node, &other, resolve_enum)
+                    project_list(node, &other, resolve_reference)
                 } else if (parent == "Form" && tag == "BaseForm")
                     || tag == "ChildItems"
                     || (parent == "ChildItems"
                         && attr(node, "id").is_some()
                         && attr(node, "name").is_some())
                 {
-                    project_control_tree(node, &other, resolve_enum, tag)
+                    project_control_tree(node, &other, resolve_reference, tag)
                 } else {
                     None
                 };
@@ -175,12 +174,12 @@ fn project_control_tree(
     changed.then(|| source.with_children(children))
 }
 
-/// Project an empty design-time reference or an independently resolved enum value.
+/// Project empty references and resolved enum values or predefined items.
 /// The physical type and value UUIDs both have to match the source reference.
 pub fn project_choice_list_readback(
     expected: &[u8],
     actual: &[u8],
-    resolve_enum: impl Fn(&str) -> Option<String>,
+    resolve_reference: impl Fn(&str) -> Option<String>,
 ) -> Option<Vec<u8>> {
     let expected = XmlReader::from_slice(expected).ok()?;
     let actual = XmlReader::from_slice(actual).ok()?;
@@ -195,7 +194,7 @@ pub fn project_choice_list_readback(
     }) {
         return None;
     }
-    let result = project_control_tree(expected.root(), actual.root(), &resolve_enum, "Form")?;
+    let result = project_control_tree(expected.root(), actual.root(), &resolve_reference, "Form")?;
     XmlWriter::to_vec(&expected.with_root(result), LexicalPolicy::Preserve).ok()
 }
 

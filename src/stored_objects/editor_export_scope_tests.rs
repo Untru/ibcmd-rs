@@ -393,6 +393,8 @@ fn selected_validation_preserves_configuration_bytes_for_each_backend() {
         .map(|entry| (entry.name().to_owned(), Arc::new(entry.payload().to_vec())))
         .collect::<BTreeMap<_, _>>();
     let mut descriptors = Vec::new();
+    // Keep the same (ordinary) root context through export and both reads.
+    let _export = crate::test_scratch::extension_export_lock();
     for sql in [false, true] {
         let c = case();
         let source = if sql {

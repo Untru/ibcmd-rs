@@ -91,9 +91,9 @@ fn verify_chain(
     Ok(source.digest.finalize().into())
 }
 
-struct Expected {
-    header: Vec<u8>,
-    packed: Option<(u64, [u8; 32])>,
+pub(crate) struct Expected {
+    pub(crate) header: Vec<u8>,
+    pub(crate) packed: Option<(u64, [u8; 32])>,
 }
 
 /// Apply a raw-DEFLATE module overlay to a versions-bearing CF. Returns
@@ -230,6 +230,15 @@ fn validate(
 ) -> Result<RepackValidationReport, RepackValidationError> {
     let mut reader = StreamingReader::open(file, limits).map_err(RepackValidationError::Reader)?;
     validate_layout(&mut reader, metadata)?;
+    validate_entries(file, &mut reader, expected, limits)
+}
+
+pub(crate) fn validate_entries(
+    file: &File,
+    reader: &mut StreamingReader<&File>,
+    expected: &[Expected],
+    limits: ResourceLimits,
+) -> Result<RepackValidationReport, RepackValidationError> {
     if reader.index().entries.len() != expected.len() {
         return Err(RepackValidationError::EntryCountMismatch {
             expected: expected.len(),
@@ -263,7 +272,7 @@ fn validate(
         }
     }
     Ok(RepackValidationReport {
-        revision: metadata.revision(),
+        revision: reader.index().revision,
         entries_validated: expected.len(),
     })
 }

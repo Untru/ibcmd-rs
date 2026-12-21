@@ -14,6 +14,7 @@
 //! crate depends on nothing in the
 //! root, so a root rebuild reuses it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -6839,26 +6840,31 @@ const MOXEL_CHART_TYPE_UUID: &str = "a8b97779-1a4b-4059-b09c-807f86d2a461";
 const MOXEL_GANTT_CHART_TYPE_UUID: &str = "e5fdc112-5c84-4a16-9728-72b85692b6e2";
 const MOXEL_NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
-fn extract_moxel_chart_version_token(payload_text: &str) -> Option<&str> {
-    let payload = split_1c_braced_fields(payload_text, 0)?;
+fn moxel_chart_payload_fields(text: &str) -> Option<BracedFields<'_>> {
+    let payload = split_1c_braced_fields(text, 0)?;
     if payload.len() != 2 || compact_moxel_chart_token(payload.first()?) != "{11}" {
         return None;
     }
-    let data = split_1c_braced_fields(payload.get(1)?, 0)?;
+    split_1c_braced_fields(payload.get(1).copied()?, 0)
+}
+
+fn extract_moxel_chart_version_token(payload_text: &str) -> Option<&str> {
+    let data = moxel_chart_payload_fields(payload_text)?;
     let ver = data.first()?.trim();
     (!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit())).then_some(ver)
 }
 
-fn describe_undecodable_moxel_drawing(parts: &[&str], field: &str) -> String {
-    let snippet: String = field.chars().take(96).collect();
+fn describe_undecodable_moxel_drawing(parts: &[&str], field: &str, chart_stage: &str) -> String {
+    let snippet = || field.chars().take(96).collect::<String>();
     let kind_code = parts.get(1).map(|v| v.trim());
     if parts.len() == 14 && kind_code == Some("10") {
         let type_uuid = parts.get(11).map(|v| v.trim()).unwrap_or("");
         let payload = parts.get(12).copied().unwrap_or("");
-        if type_uuid.eq_ignore_ascii_case(MOXEL_CHART_TYPE_UUID)
-            && let Some(ver) = extract_moxel_chart_version_token(payload)
-        {
-            return format!("chart version {ver}: {snippet}");
+        if type_uuid.eq_ignore_ascii_case(MOXEL_CHART_TYPE_UUID) {
+            return match extract_moxel_chart_version_token(payload) {
+                Some(ver) => format!("chart version {ver}: {chart_stage}"),
+                None => format!("chart: {chart_stage}"),
+            };
         }
         if type_uuid.eq_ignore_ascii_case(MOXEL_GANTT_CHART_TYPE_UUID)
             && let Some(wrapped) = split_1c_braced_fields(payload, 0)
@@ -6868,6 +6874,7 @@ fn describe_undecodable_moxel_drawing(parts: &[&str], field: &str) -> String {
             && !gantt_ver.is_empty()
             && gantt_ver.bytes().all(|b| b.is_ascii_digit())
         {
+            let snippet = snippet();
             let nested_ver = gantt_fields
                 .get(1)
                 .and_then(|chart_slot| split_1c_braced_fields(chart_slot, 0))
@@ -6887,6 +6894,7 @@ fn describe_undecodable_moxel_drawing(parts: &[&str], field: &str) -> String {
             };
         }
     }
+    let snippet = snippet();
     if kind_code == Some("4")
         && let Some(type_uuid) = parts.get(11).map(|v| v.trim())
     {
@@ -6906,8 +6914,13 @@ fn moxel_undecodable_drawing(
         if !moxel_drawing_head(&parts) {
             continue;
         }
-        if parse_moxel_drawing(field, object_refs).is_none() {
-            return Some(describe_undecodable_moxel_drawing(&parts, field));
+        let mut chart_stage = Cow::Borrowed("drawing");
+        if parse_moxel_drawing_fields(&parts, object_refs, &mut chart_stage).is_none() {
+            return Some(describe_undecodable_moxel_drawing(
+                &parts,
+                field,
+                &chart_stage,
+            ));
         }
     }
     None
@@ -7080,6 +7093,14 @@ pub fn parse_moxel_drawing(
     object_refs: &BTreeMap<String, String>,
 ) -> Option<MoxelDrawing> {
     let fields = split_1c_braced_fields(text, 0)?;
+    parse_moxel_drawing_fields(&fields, object_refs, &mut Cow::default())
+}
+
+fn parse_moxel_drawing_fields(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+    chart_stage: &mut Cow<'static, str>,
+) -> Option<MoxelDrawing> {
     if !matches!(fields.len(), 12..=14) {
         return None;
     }
@@ -7160,7 +7181,11 @@ pub fn parse_moxel_drawing(
                 && fields.get(13)?.trim() == "0" =>
             {
                 (
-                    MoxelDrawingKind::Chart(parse_moxel_chart(fields.get(12)?, object_refs)?),
+                    MoxelDrawingKind::Chart(parse_moxel_chart_with_stage(
+                        fields.get(12)?,
+                        object_refs,
+                        chart_stage,
+                    )?),
                     false,
                 )
             }
@@ -7472,6 +7497,7 @@ fn parse_moxel_chart_v67_plus_post(
     real_extra_series: &mut MoxelChartSeries,
     real_points: &mut [MoxelChartPoint],
     object_refs: &BTreeMap<String, String>,
+    stage: &mut Cow<'static, str>,
 ) -> Option<MoxelChartPostDecoded> {
     let n_scale = series_count.checked_add(1)?;
     let id_count = parse_moxel_chart_usize(post.get(23)?)?;
@@ -7486,6 +7512,11 @@ fn parse_moxel_chart_v67_plus_post(
         .checked_add(point_count)?
         .checked_add(series_point_product)?;
     if post.len() != expected_post_len {
+        *stage = format!(
+            "post length (expected {expected_post_len}, got {})",
+            post.len()
+        )
+        .into();
         return None;
     }
     let axes_position = 26usize.checked_add(id_count)?.checked_add(series_count)?;
@@ -7625,14 +7656,21 @@ fn parse_moxel_chart_v67_plus_post(
 }
 
 fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelChart> {
+    parse_moxel_chart_with_stage(text, object_refs, &mut Cow::default())
+}
+
+// Keep the stage reached by the normal decoder on early return. Only a length
+// mismatch needs a formatted message; the chart's field values stay private.
+fn parse_moxel_chart_with_stage(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    stage: &mut Cow<'static, str>,
+) -> Option<MoxelChart> {
+    *stage = "header".into();
     if text.len() > MAX_MOXEL_CHART_BYTES {
         return None;
     }
-    let payload = split_1c_braced_fields(text, 0)?;
-    if payload.len() != 2 || compact_moxel_chart_token(payload.first()?) != "{11}" {
-        return None;
-    }
-    let data = split_1c_braced_fields(payload.get(1)?, 0)?;
+    let data = moxel_chart_payload_fields(text)?;
     let version = parse_moxel_chart_version(&data)?;
     if data.len() > MAX_MOXEL_CHART_POINTS * 16 {
         return None;
@@ -7669,6 +7707,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     // + 1` records (points first, then real series, then the mandatory extra
     // series) is what both seed pairs and the pre-existing 13-record corpus
     // (all `series_count == 1`) agree on.
+    *stage = "series".into();
     let series_count = parse_moxel_chart_usize(data.get(4)?)?;
     // The record's own length is the bound: each series owns eleven members
     // of it, so a count past `data.len()` names members the record does not
@@ -7690,6 +7729,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     let mut real_extra_series =
         parse_moxel_chart_series(data.get(cursor..cursor.checked_add(11)?)?)?;
     cursor += 11;
+    *stage = "points".into();
     let is_points_design = parse_moxel_chart_bool(data.get(cursor)?)?;
     // Same evidence as `series_count`: the same template chart also
     // publishes `realPointCount=0` rather than omitting the count.
@@ -7705,6 +7745,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         )?);
         cursor += 11;
     }
+    *stage = "front and data length".into();
     let tail = data.get(cursor..)?;
     let real_data_count = series_count.checked_mul(point_count)?;
     let real_data_slots = real_data_count.checked_mul(3)?;
@@ -7713,6 +7754,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         return None;
     }
 
+    *stage = "front".into();
     // A negative `curSeries` is native, not a parse failure: the empty-chart
     // template above publishes `<d3p1:curSeries>-1</d3p1:curSeries>` (no
     // series exists to be "current"), spelled `-1` in the raw tuple too.
@@ -7874,6 +7916,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     let auto_min_value = parse_moxel_chart_bool(tail.get(79)?)?;
     let user_min_value = normalize_moxel_chart_decimal(tail.get(80)?)?;
 
+    *stage = "data".into();
     let mut real_data_items = Vec::with_capacity(real_data_count);
     for item_index in 0..real_data_count {
         let item_start = 100 + item_index * 3;
@@ -7884,6 +7927,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         )?);
     }
 
+    *stage = "post".into();
     let post = tail.get(post_start..)?;
     let decoded_post = match version.post_base_len() {
         Some(post_base_len) => parse_moxel_chart_v67_plus_post(
@@ -7895,10 +7939,12 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
             &mut real_extra_series,
             &mut real_points,
             object_refs,
+            stage,
         )?,
         None => parse_moxel_chart_legacy_post(version, tail, post, is_show_title, is_show_legend)?,
     };
 
+    *stage = "front".into();
     Some(MoxelChart {
         border: parse_moxel_chart_border(tail.get(chart_layout::BORDER)?)?,
         border_color: parse_moxel_chart_color(tail.get(chart_layout::BORDER_COLOR)?)?,
@@ -16703,6 +16749,36 @@ e5fdc112-5c84-4a16-9728-72b85692b6e2,{{17,{0,{11},{99,0,0}},0}},0}";
         assert!(
             gantt_diag.contains("gantt chart version 17 (chart version 99)"),
             "missing gantt/nested chart version in diagnostic: {gantt_diag}"
+        );
+    }
+
+    #[test]
+    fn chart_rejection_reports_stage_without_drawing_contents() {
+        let seed = include_str!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-chart-series-count-zero/raw/empty-no-extended-scales.txt"
+        );
+        let payload = split_1c_braced_fields(seed, 0).unwrap();
+        let body = split_1c_braced_fields(payload[1], 0).unwrap();
+        let diagnostic = |fields: &[&str]| {
+            let payload = format!("{{{{11}},{{{}}}}}", fields.join(","));
+            let drawing =
+                format!("{{{{0,1}},10,0,0,0,0,1,1,0,0,1,{MOXEL_CHART_TYPE_UUID},{payload},0}}");
+            moxel_undecodable_drawing(&[&drawing], &BTreeMap::new())
+        };
+        assert_eq!(diagnostic(&body), None);
+
+        // This empty chart has one mandatory extra series and its tail starts at 18.
+        for (index, stage) in [(5, "series"), (18 + 40, "front")] {
+            let mut changed = body.to_vec();
+            changed[index] = "2";
+            assert_eq!(
+                diagnostic(&changed),
+                Some(format!("chart version 74: {stage}"))
+            );
+        }
+        assert_eq!(
+            diagnostic(&body[..body.len() - 1]).as_deref(),
+            Some("chart version 74: post length (expected 97, got 96)")
         );
     }
 

@@ -62,6 +62,30 @@ deltas belong to the declarative schema/profile layer or to an explicitly
 recorded vendor adaptation; they MUST NOT be resolved by an implicit fallback
 or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
 
+## Metadata descriptors and remaining adapters
+
+`ibcmd-format-schema` defines field IDs, record revisions and value maps.
+`ibcmd-ir` uses the resolved schema to decode and encode typed fields.
+`src/metadata_model.rs` re-exports the public compiler API.
+
+- **Configuration and CFE.** The root compiler and exporter in
+  `ibcmd-metadata-model` use the IR for the properties tuple. They still
+  assemble the sections, child lists and derived values. The schema module
+  `extension_properties` maps controls to class properties and blocks and
+  limits the accepted states. `ibcmd-dump` uses those rules for CFE export
+  and reads compatibility modes for the reference index in `refs.rs`.
+- **Forms and templates.** The IR handles the `BasicForm` and `Template`
+  records. Configuration and form descriptors share the typed `UsePurposes`
+  codec. `common.rs` and `forms_export.rs` in `ibcmd-metadata-model` handle
+  owner wrappers and extra properties such as `CommonForm.Explanation`.
+  `descriptor_for_dialect` applies the XML 2.22 storage layout, including
+  the [fixed header with tag `4`](../export/metadata-header.md).
+- **Historical records.** The IR reads form descriptor revision 12 and the
+  stored wrappers of tabular section attributes and task addressing
+  attributes. The index uses the parent collection to distinguish
+  ambiguous tags. `ibcmd-dump` retains adapters for root section identities
+  in `upgrade.rs` and for the shared child record 25 in `legacy_child.rs`.
+
 ## Lossless and opaque data
 
 The physical/logical `StorageImage` preserves ordered entries, multipart

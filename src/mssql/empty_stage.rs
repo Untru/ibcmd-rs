@@ -186,7 +186,9 @@ impl EmptyStageContext {
         }
         if descriptors.index.compatibility_mode.is_none() {
             descriptors.index.compatibility_mode = Some(
-                crate::metadata_model::root::export::version_text(facts.compatibility),
+                ibcmd_metadata_model::metadata_model::root::export::version_text(
+                    facts.compatibility,
+                ),
             );
         }
         Ok(Self {
@@ -509,6 +511,15 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
+    prepare_object(context, path, keep_plain, false)
+}
+
+fn prepare_object(
+    context: &EmptyStageContext,
+    path: &Path,
+    keep_plain: bool,
+    stream_template: bool,
+) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
     let _listing = source_listing::install(context.listing.clone());
@@ -556,6 +567,21 @@ pub(crate) fn prepare_empty_object(
             return object;
         }
     };
+    if stream_template {
+        let result = (|| -> Result<()> {
+            let kind = super::parse_template_type_from_xml(&xml)?;
+            if !matches!(properties.kind.as_str(), "CommonTemplate" | "Template")
+                || !matches!(kind.as_deref(), Some("BinaryData" | "AddIn"))
+            {
+                bail!("oversized Ext/Template.bin requires a BinaryData or AddIn template");
+            }
+            super::ensure_template_axes(&axes)
+        })();
+        if let Err(error) = result {
+            fail(&mut object, "kind body", error_text(&error));
+            return object;
+        }
+    }
     let kind = if stage_timing::enabled() {
         timing_kind(&properties.kind, &xml)
     } else {
@@ -635,7 +661,8 @@ pub(crate) fn prepare_empty_object(
         stage_timing::record(started, "model bodies", &kind, &relative);
         for family in MetadataBodyFamily::ALL {
             if family == MetadataBodyFamily::KindBody
-                && crate::metadata_model::bodies_rows::owns_kind_body(&properties.kind, &xml)
+                && (stream_template
+                    || crate::metadata_model::bodies_rows::owns_kind_body(&properties.kind, &xml))
             {
                 continue;
             }
@@ -847,11 +874,15 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
         overrides,
         reference_cfe,
         edt_stage,
-        source_listing::walk,
+        None,
     )
 }
 
-pub(super) fn prepare_cf_bootstrap(root: &Path, version: &str) -> Result<EmptyStage> {
+pub(super) fn prepare_cf_bootstrap(
+    root: &Path,
+    version: &str,
+    templates: &BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>,
+) -> Result<EmptyStage> {
     prepare_stage(
         root,
         Some(version),
@@ -859,7 +890,7 @@ pub(super) fn prepare_cf_bootstrap(root: &Path, version: &str) -> Result<EmptySt
         None,
         None,
         false,
-        source_listing::walk_cf_bootstrap,
+        Some(templates),
     )
 }
 
@@ -870,11 +901,16 @@ fn prepare_stage(
     overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
     reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
     edt_stage: bool,
-    walk: fn(&Path) -> source_listing::TreeWalk,
+    bootstrap_templates: Option<&BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>>,
 ) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
-    let walked = walk(root);
+    let walked = if bootstrap_templates.is_some() {
+        source_listing::walk_cf_bootstrap(root)
+    } else {
+        source_listing::walk(root)
+    };
+    let streams_body = |path: &Path| bootstrap_templates.is_some_and(|m| m.contains_key(path));
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
@@ -923,7 +959,7 @@ fn prepare_stage(
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
     let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_empty_object(&context, path, false)
+        prepare_object(&context, path, false, streams_body(path))
     })?;
     if stage_timing::enabled() {
         eprintln!(
@@ -937,6 +973,12 @@ fn prepare_stage(
     let names = objects
         .iter()
         .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
+        .chain(
+            objects
+                .iter()
+                .filter(|object| streams_body(&object.xml))
+                .map(|object| format!("{}.0", object.uuid)),
+        )
         .chain(stubs.rows.iter().map(|row| row.file_name.clone()))
         .collect::<Vec<_>>();
     let service = service_rows(&context, &names)?;

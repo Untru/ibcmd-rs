@@ -2110,6 +2110,62 @@ fn named_extension_report_cannot_alias_or_create_the_source_destination() {
 }
 
 #[test]
+fn named_extension_query_reports_preserve_outputs() {
+    let root = TempDir::new("extension-query-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let invoke = |query: &str, options: &[&str], out: &Path, report: &Path| {
+        let report_flag = format!("--report={}", report.display());
+        let mut args = vec![
+            "--telemetry",
+            "infobase",
+            "config",
+            "export",
+            query,
+            "-e",
+            "Missing",
+            &absent_db,
+            "-o",
+            out.to_str().unwrap(),
+            &report_flag,
+        ];
+        args.extend_from_slice(options);
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(FAILED),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    };
+
+    let archive = root.path().join("objects.zip");
+    let objects = ["-A", "Catalog.Items"];
+    fs::write(&archive, b"previous archive").unwrap();
+    invoke("objects", &objects, &archive, &archive);
+    assert_eq!(fs::read(&archive).unwrap(), b"previous archive");
+
+    let tree = root.path().join("tree");
+    let descriptor = tree.join("Catalogs/Items.xml");
+    invoke("objects", &["Catalog.Items"], &tree, &descriptor);
+    assert!(!tree.exists());
+
+    fs::create_dir(&tree).unwrap();
+    let info = tree.join("ConfigDumpInfo.xml");
+    invoke("info", &[], &tree, &info);
+    assert!(!info.exists());
+
+    let status = root.path().join("status.txt");
+    invoke("status", &["-b", info.to_str().unwrap()], &status, &status);
+    assert!(!status.exists());
+
+    let separate = root.path().join("report.json");
+    invoke("objects", &objects, &archive, &separate);
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(separate).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["operation"], "infobase config export objects");
+}
+
+#[test]
 fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
     let root = TempDir::new("extension-cfe-report");
     let absent_db = format!("--db-path={}", root.path().join("missing-db").display());

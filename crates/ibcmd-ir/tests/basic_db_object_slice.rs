@@ -1719,6 +1719,67 @@ fn attribute_characteristics_and_legacy_write_compat_roundtrip() {
 }
 
 #[test]
+fn invalid_form_use_purpose_reports_the_field_without_its_value() {
+    let xml = format!(
+        r#"{}<Form uuid="40000000-0000-4000-8000-000000000001">
+            <Properties>
+                <Name>MainForm</Name>
+                <FormType>Managed</FormType>
+                <UsePurposes><v8:Value>private-layout-bytes</v8:Value></UsePurposes>
+            </Properties>
+        </Form></MetaDataObject>"#,
+        xml_header("2.21")
+    );
+    let error = decode_metadata_xml_with_resolver(
+        xml.as_bytes(),
+        ObjectKind::FormDescriptor,
+        ProfileId::V8_5_1,
+        true,
+        &MapResolver::default(),
+    )
+    .expect_err("unknown use purpose");
+    let message = format!("{error:#}");
+    assert!(!message.contains("private-layout-bytes"), "{message}");
+    assert!(message.contains("FormDescriptor.UsePurposes"), "{message}");
+}
+
+#[test]
+fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() {
+    let class = ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
+    let wrong = ibcmd_format_schema::document_numerator::CLASS_ID;
+    let header = MdObjectHeader::native(
+        "40000000-0000-4000-8000-000000000001",
+        "MainForm",
+        vec![],
+        "",
+    )
+    .encode()
+    .unwrap();
+    let header = ibcmd_restructure::brace::serialize(&header);
+    let valid = format!(
+        r##"{{15,{header},0,1,{{1,{{"#",{},1}}}},2,1}}"##,
+        class.to_ascii_uppercase()
+    );
+    let row = parse_row(valid.as_bytes()).unwrap();
+    decode_form_descriptor_row(&row, ObjectKind::CatalogForm, ProfileId::V8_5_4)
+        .expect("a typed purpose uses a case-insensitive class UUID");
+    for (purposes, suffix) in [
+        (format!(r##"{{1,{{"#",{wrong},1}}}}"##), "1"),
+        (format!(r##"{{1,{{"!",{class},1}}}}"##), "1"),
+        (format!(r##"{{1,{{"#",{class},1,2}}}}"##), "1"),
+        (format!(r##"{{0,{{"#",{class},1}}}}"##), "1"),
+        ("{0}".to_string(), "0"),
+    ] {
+        let raw = format!("{{15,{header},0,1,{purposes},2,{suffix}}}");
+        let row = parse_row(raw.as_bytes()).unwrap();
+        assert!(
+            decode_form_descriptor_row(&row, ObjectKind::CatalogForm, ProfileId::V8_5_4).is_err(),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn form_and_template_descriptors_roundtrip_both_profiles() {
     // CatalogForm & DocumentForm descriptor-only round-trip across 8.3.27 (rev 13) & 8.5.1 (rev 14).
     for kind in [ObjectKind::CatalogForm, ObjectKind::DocumentForm] {
@@ -1756,8 +1817,13 @@ fn form_and_template_descriptors_roundtrip_both_profiles() {
                 "13"
             };
             assert_eq!(row.at(&[1, 0]).and_then(Brace::as_atom), Some(expected_tag));
+            assert_eq!(
+                row.at(&[1, 4, 1, 1]).and_then(Brace::as_atom),
+                Some(ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID)
+            );
             let decoded =
                 decode_form_descriptor_row(&row, kind, profile).expect("decode form descriptor");
+            assert_eq!(decoded.get(F_USE_PURPOSES), form.get(F_USE_PURPOSES));
             assert_eq!(decoded.name(), "MainForm");
             assert_eq!(
                 decoded

@@ -854,9 +854,36 @@ impl MetadataSourceContext {
             .join(owner_name)
             .join("Ext")
             .join("Predefined.xml");
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read Predefined XML {}", path.display()))?;
+        // An extension can name a main configuration item in a choice list
+        // without having a Predefined.xml of its own. A local file wins,
+        // including its errors. Never borrow by an unverified name alone.
+        let xml = self.read_source(&path);
+        if let Err(error) = &xml
+            && error.kind() == std::io::ErrorKind::NotFound
+            && let Some(base) = self.external_metadata_source.as_ref()
+            && let Some(id) = self.external_objects.get(owner_reference)
+            && self
+                .external_configuration_object(owner_reference, id)
+                .is_some()
+        {
+            let owner = self
+                .source_root
+                .join(folder)
+                .join(format!("{owner_name}.xml"));
+            let inherits = match self.read_source(&owner) {
+                Ok(bytes) => matches_adopted_owner(&bytes, prefix, owner_name, id)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed to read owner XML {}", owner.display()));
+                }
+            };
+            if inherits {
+                return base.resolve_predefined_item_id(owner_reference, item_name);
+            }
+        }
+        let xml =
+            xml.with_context(|| format!("failed to read Predefined XML {}", path.display()))?;
         let items = parse_predefined_data_xml(&xml)?;
         find_predefined_item_id(&items, item_name).ok_or_else(|| {
             anyhow!("{owner_reference} declares no predefined item named {item_name}")
@@ -3669,22 +3696,10 @@ impl MetadataSourceContext {
             if let Some(uuid) = find_nested_metadata_child_uuid(&xml, child_kind, child_name)? {
                 return Ok(uuid);
             }
-            if let Some((main_owner, main_child)) = main_binding {
-                let source_owner = parse_simple_metadata_xml_properties(&xml)?;
-                let declaration = parse_configuration_object_xml(&xml)?;
-                if source_owner.kind == prefix
-                    && source_owner.name == owner_name
-                    && let Some(adopted_uuid) =
-                        declaration.and_then(|owner| owner.extended_object_uuid)
-                {
-                    let adopted_uuid = Uuid::parse_str(adopted_uuid.trim())?;
-                    if !adopted_uuid.is_nil()
-                        && adopted_uuid == Uuid::parse_str(main_owner)?
-                        && adopted_uuid != Uuid::parse_str(&source_owner.uuid)?
-                    {
-                        return normalize_uuid_text(main_child);
-                    }
-                }
+            if let Some((main_owner, main_child)) = main_binding
+                && matches_adopted_owner(&xml, prefix, owner_name, main_owner)?
+            {
+                return normalize_uuid_text(main_child);
             }
             Err(anyhow!("{child_kind} {child_name} not found in owner XML"))
         };
@@ -6610,6 +6625,19 @@ fn inherit_configuration_fields(
             }
         }
     }
+}
+
+fn matches_adopted_owner(xml: &[u8], kind: &str, name: &str, main_id: &str) -> Result<bool> {
+    let owner = parse_simple_metadata_xml_properties(xml)?;
+    if owner.kind != kind || owner.name != name {
+        return Ok(false);
+    }
+    let Some(binding) = parse_configuration_object_xml(xml)?.and_then(|o| o.extended_object_uuid)
+    else {
+        return Ok(false);
+    };
+    let id = Uuid::parse_str(binding.trim())?;
+    Ok(!id.is_nil() && id == Uuid::parse_str(main_id)? && id != Uuid::parse_str(&owner.uuid)?)
 }
 
 fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObjectDeclaration>> {

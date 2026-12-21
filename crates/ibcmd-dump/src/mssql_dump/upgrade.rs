@@ -1,164 +1,5 @@
-//! Metadata records stored in older record versions, upgraded the way the
-//! platform upgrades them when it loads a configuration.
-//!
-//! A configuration saved by an older platform keeps its records in the
-//! object-record versions of that platform; 8.3.27 reads them and, on save,
-//! writes the current version. The readers of this crate know the current
-//! versions (and some older ones); a rule here rewrites a record from an older
-//! version into one they read, member by member, only where the platform's own
-//! upgrade is evidenced:
-//!
-//! - pairs of a corpus as stored and the same configuration re-serialized by
-//!   8.3.27 (`_onecdec/reserialize.py`: its native XML loaded back and saved),
-//!   compared record by record (`_onecdec/upgrade_rules.py`);
-//! - fixtures derived from a platform-built configuration by the inverse
-//!   rewrite, which the platform itself loads and dumps to the XML of the
-//!   original (`_onecdec/make_upgrade_fixtures.py`).
-//!
-//! Other versions reach their schema readers as stored. Unknown layouts
-//! remain errors.
-
-use ibcmd_schema::metadata_record_upgrades::{
-    ATTRIBUTE_WRAPPER_UPGRADES, LegacyMetadataRecordLayout,
-};
-use std::ops::Range;
-
-/// Every rule that reads a record by its shape alone (no kind needed), in the
-/// order they apply; `None` when none does.
-pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
-    let upgraded = upgrade_root_section_identities(text, uuid);
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    let upgraded = upgrade_old_attribute_wrappers(text_now).or(upgraded);
-    let text_now = upgraded.as_deref().unwrap_or(text);
-    upgrade_form_record(text_now).or(upgraded)
-}
-
-/// Attribute collections whose old wrapper is a current one without the
-/// trailing data-history slot: (collection, old tag, member count, new tag).
-///
-/// Evidence: one 8.3.27 corpus stores catalog attributes as `{3,<common>,
-/// <indexing>,<use>,<fts>}`, document attributes as `{3,<common>,<indexing>,
-/// <fts>}` and tabular-section attributes of both as `{6,<common>,<indexing>,
-/// <fts>}` next to current `{5,…,<history>}` and `{8,…,<history>}` ones;
-/// 8.3.27.2214 dumps the old ones with `<DataHistory>Use</DataHistory>` (`1`).
-fn upgrade_old_attribute_wrappers(text: &str) -> Option<String> {
-    let mut edits: Vec<(Range<usize>, &str)> = Vec::new();
-    for upgrade in ATTRIBUTE_WRAPPER_UPGRADES {
-        let collection = upgrade.collection_id;
-        let marker = format!("{{{collection},");
-        for open in unquoted_list_offsets(text, &marker) {
-            let Some((items, _)) = members(text, open) else {
-                continue;
-            };
-            for item in items.iter().skip(2) {
-                let Some((wrapper_item, _)) =
-                    list_open(text, item).and_then(|at| members(text, at))
-                else {
-                    continue;
-                };
-                let Some((wrapper, close)) = wrapper_item
-                    .first()
-                    .and_then(|first| list_open(text, first))
-                    .and_then(|at| members(text, at))
-                else {
-                    continue;
-                };
-                let common = wrapper
-                    .get(1)
-                    .map(|range| member(text, range))
-                    .unwrap_or("");
-                if wrapper.first().is_some_and(|field| {
-                    upgrade.accepts(member(text, field), wrapper.len(), common)
-                }) {
-                    edits.push((trimmed(text, &wrapper[0]), upgrade.target_revision));
-                    if !upgrade.appended_members.is_empty() {
-                        edits.push((close..close, upgrade.appended_members));
-                    }
-                }
-            }
-        }
-    }
-    if edits.is_empty() {
-        return None;
-    }
-    edits.sort_by_key(|(range, _)| range.start);
-    let mut out = String::with_capacity(text.len() + edits.len() * 2);
-    let mut copied = 0;
-    for (range, replacement) in edits {
-        out.push_str(&text[copied..range.start]);
-        out.push_str(replacement);
-        copied = range.end;
-    }
-    out.push_str(&text[copied..]);
-    Some(out)
-}
-
-/// Physical list starts only; record-shaped text in a quoted property is data.
-fn unquoted_list_offsets(text: &str, marker: &str) -> Vec<usize> {
-    // Only records containing this collection need the quote-aware scan.
-    if !text.contains(marker) {
-        return Vec::new();
-    }
-    let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let mut cursor = 0;
-    let mut in_string = false;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'"' {
-            if in_string && bytes.get(cursor + 1) == Some(&b'"') {
-                cursor += 2;
-                continue;
-            }
-            in_string = !in_string;
-        } else if !in_string && bytes[cursor..].starts_with(marker.as_bytes()) {
-            found.push(cursor);
-        }
-        cursor += 1;
-    }
-    found
-}
-
-/// A form's metadata record `{12,<header>,…}` (5 members; an owned form under
-/// `{0,…}`, a common form under `{4,…}`) -> `{13,…}`, members unchanged.
-///
-/// Evidence: re-serialized by 8.3.27, the 93 forms of two real
-/// configurations stored as 12 came back as 13 with nothing else changed but
-/// their header (upgraded on its own); the 2 common forms likewise.
-fn upgrade_form_record(text: &str) -> Option<String> {
-    let root_open = text.find('{')?;
-    let (root, _) = members(text, root_open)?;
-    if root.len() != 3 || member(text, &root[0]) != "1" {
-        return None;
-    }
-    let wrapper_open = list_open(text, &root[1])?;
-    let (mut wrapper, _) = members(text, wrapper_open)?;
-    // One form record of 1C:Документооборот sits a level deeper,
-    // `{1,{0,{12,…}},{0}}`.
-    if LegacyMetadataRecordLayout::form_has_nested_wrapper(
-        member(text, wrapper.first()?),
-        wrapper.len(),
-    ) {
-        let inner_open = list_open(text, &wrapper[1])?;
-        wrapper = members(text, inner_open)?.0;
-        if member(text, wrapper.first()?) != "0" {
-            return None;
-        }
-    }
-    if !matches!(member(text, wrapper.first()?), "0" | "4") {
-        return None;
-    }
-    let form_open = list_open(text, wrapper.get(1)?)?;
-    let (form, _) = members(text, form_open)?;
-    if form.len() != 5
-        || member(text, &form[0]).trim().parse::<u32>().ok() != Some(12)
-        || !super::metadata::is_metadata_header_text(member(text, &form[1]))
-        || list_open(text, &form[4]).is_none()
-    {
-        return None;
-    }
-    let tag = trimmed(text, &form[0]);
-    Some(format!("{}13{}", &text[..tag.start], &text[tag.end..]))
-}
+//! Compatibility spelling of stored Configuration section identities.
+//! Metadata descriptor revisions are read as stored by their schema codecs.
 
 fn is_uuid(value: &str) -> bool {
     value.len() == 36
@@ -168,9 +9,6 @@ fn is_uuid(value: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-
 /// The configuration root record `uuid` with its sections' object identities
 /// `{0,0,<id>}` in the current spelling `{1,0,<id>}`, or `None`.
 ///
@@ -178,7 +16,7 @@ const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 /// version 216) spells them `{0,0,…}`; the platform's own dump of it names
 /// the same ids as `<xr:ObjectId>` (and every root 8.3.27 writes spells them
 /// `{1,0,…}`).
-pub(super) fn upgrade_root_section_identities(text: &str, uuid: &str) -> Option<String> {
+pub(super) fn upgrade_record_by_shape(text: &str, uuid: &str) -> Option<String> {
     let body = text.trim_start_matches('\u{feff}').trim_start();
     let rest = body.strip_prefix("{2,")?.trim_start();
     let rest = rest.strip_prefix('{')?.trim_start();
@@ -207,65 +45,6 @@ pub(super) fn upgrade_root_section_identities(text: &str, uuid: &str) -> Option<
     Some(out)
 }
 
-/// The byte ranges of the members of the brace list opening at `open`
-/// (separators excluded, surrounding whitespace kept) and the index of its
-/// closing brace.
-fn members(text: &str, open: usize) -> Option<(Vec<Range<usize>>, usize)> {
-    let bytes = text.as_bytes();
-    if bytes.get(open) != Some(&b'{') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let (mut depth, mut start, mut quoted) = (0usize, open + 1, false);
-    let mut index = open + 1;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quoted {
-            if byte == b'"' {
-                if bytes.get(index + 1) == Some(&b'"') {
-                    index += 1;
-                } else {
-                    quoted = false;
-                }
-            }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'{' => depth += 1,
-                b'}' if depth == 0 => {
-                    out.push(start..index);
-                    return Some((out, index));
-                }
-                b'}' => depth -= 1,
-                b',' if depth == 0 => {
-                    out.push(start..index);
-                    start = index + 1;
-                }
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-fn trimmed(text: &str, range: &Range<usize>) -> Range<usize> {
-    let slice = &text[range.clone()];
-    let start = range.start + (slice.len() - slice.trim_start().len());
-    let end = range.end - (slice.len() - slice.trim_end().len());
-    start..end.max(start)
-}
-
-fn member<'a>(text: &'a str, range: &Range<usize>) -> &'a str {
-    &text[trimmed(text, range)]
-}
-
-/// The opening brace of a member that is itself a list.
-fn list_open(text: &str, range: &Range<usize>) -> Option<usize> {
-    let range = trimmed(text, range);
-    (text.as_bytes().get(range.start) == Some(&b'{')).then_some(range.start)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,37 +53,9 @@ mod tests {
     fn legacy_attribute_wrappers_inside_comments_stay_unchanged() {
         let body = "{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}}";
         let comment = format!(r#"{{1,"prefix ""quoted"" {body}"}}"#);
-        assert!(upgrade_old_attribute_wrappers(&comment).is_none());
+        assert_eq!(upgrade_record_by_shape(&comment, U), None);
         let actual = format!("{{x,{comment},{body}}}");
-        let upgraded = upgrade_old_attribute_wrappers(&actual).unwrap();
-        assert!(upgraded.contains(&comment));
-        assert_eq!(upgraded.matches("{{8,{27,c},0,1,1},0}").count(), 1);
-    }
-
-    #[test]
-    fn skips_ir_register_catalog_and_document_wrappers() {
-        let old = "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{6,{27,c},0,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}";
-        assert_eq!(
-            upgrade_old_attribute_wrappers(old).unwrap(),
-            "{x,{888744e1-b616-11d4-9436-004095e12fc7,1,{{8,{27,c},0,1,1},0}},{a2207540-1400-11d6-a3c7-0050bae0a776,1,{{2,{27,d},1,0},0}}}"
-        );
-        // Catalog and Document attribute wrappers are decoded declaratively in `ibcmd-ir`.
-        let cat_doc = "{x,{cf4abea7-37b2-11d4-940f-008048da11f9,1,{{3,{27,c},0,0,1},0}},{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{{3,{27,d},2,1},0}}}";
-        assert_eq!(upgrade_old_attribute_wrappers(cat_doc), None);
-    }
-
-    #[test]
-    fn upgrades_form_inside_two_member_legacy_wrapper() {
-        let header = format!(
-            "{{3,{{1,0,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}},\"Form\",{{0}},\"\",0,0,{NIL_UUID},0}}"
-        );
-        for extra in ["", ",{0}"] {
-            let old = format!("{{1,{{1,{{0,{{12,{header},0,1,{{2,1,2}}}},{{0}}}}{extra}}},{{0}}}}");
-            assert_eq!(
-                upgrade_form_record(&old),
-                Some(old.replacen("{12,", "{13,", 1))
-            );
-        }
+        assert_eq!(upgrade_record_by_shape(&actual, U), None);
     }
 
     fn plan(tag: &str, count: usize) -> String {
@@ -316,43 +67,6 @@ mod tests {
     }
 
     const U: &str = "0133535f-082a-4e61-a891-4b939fd004a0";
-    const P: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
-
-    #[test]
-    fn a_12_form_record_reads_as_13() {
-        let old = format!(
-            "{{1,\r\n{{0,\r\n{{12,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
-        );
-        let new = format!(
-            "{{1,\r\n{{0,\r\n{{13,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},0}}"
-        );
-        assert_eq!(upgrade_record_by_shape(&old, U).unwrap(), new);
-        let common = old.replace("{1,\r\n{0,\r\n{12,", "{1,\r\n{4,\r\n{12,");
-        assert!(
-            upgrade_record_by_shape(&common, U)
-                .unwrap()
-                .starts_with("{1,\r\n{4,\r\n{13,")
-        );
-        // Another wrapper, or a count that is no form's, has no rule.
-        let other = old.replace("{1,\r\n{0,\r\n{12,", "{1,\r\n{7,\r\n{12,");
-        assert!(other.contains("{12,"));
-        assert_eq!(upgrade_record_by_shape(&other, U), None);
-    }
-
-    /// Evidence: 1C:Документооборот stores one form record one level deeper,
-    /// `{1,{1,{0,{12,…}},{0}},0}`; re-serialized by 8.3.27 it comes back as
-    /// `{1,{1,{0,{13,…}},{0}},0}`, like its five siblings stored as 13.
-    #[test]
-    fn a_nested_12_form_record_reads_as_13() {
-        let old = format!(
-            "{{1,\r\n{{1,\r\n{{0,\r\n{{12,\r\n{{1,\r\n{{0,0,{U}}},\"Ф\",\r\n{{0}},\"\",0,1,{P},3}},0,1,\r\n{{2,a,b}}\r\n}}\r\n}},\r\n{{0}}\r\n}},0}}"
-        );
-        let upgraded = upgrade_record_by_shape(&old, U).unwrap();
-        assert!(
-            upgraded.starts_with("{1,\r\n{1,\r\n{0,\r\n{13,"),
-            "{upgraded}"
-        );
-    }
 
     #[test]
     fn application_owners_are_left_as_stored_for_schema_decoding() {
@@ -375,25 +89,5 @@ mod tests {
             let row = plan(tag, size);
             assert_eq!(upgrade_record_by_shape(&row, U), None, "{kind} rev {tag}");
         }
-    }
-
-    #[test]
-    fn upgrades_legacy_task_addressing_attribute_3_5_wrapper() {
-        let old = format!(
-            "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{3,{{27,a}},0,{U},1}},0}}}}}}"
-        );
-        assert_eq!(
-            upgrade_old_attribute_wrappers(&old).unwrap(),
-            format!(
-                "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{4,{{27,a}},0,{U},1,1}},0}}}}}}"
-            )
-        );
-        let modern = format!(
-            "{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{4,{{27,a}},0,{U},1,1}},0}}}}}}"
-        );
-        assert_eq!(upgrade_old_attribute_wrappers(&modern), None);
-        let bad_arity =
-            format!("{{x,{{e97c0570-251c-4566-b0f1-10686820f143,1,{{{{3,{{27,a}},0,{U}}},0}}}}}}");
-        assert_eq!(upgrade_old_attribute_wrappers(&bad_arity), None);
     }
 }

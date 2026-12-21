@@ -194,6 +194,13 @@ pub const ADMITTED_ROOT_KINDS: &[&str] = &[
     INTEGRATION_SERVICE_KIND,
 ];
 
+/// Form and template descriptor comments normalize XML line breaks before
+/// expanding character references. An explicit CR is part of the value.
+#[must_use]
+pub fn is_descriptor_comment(owner: &str, field: &str) -> bool {
+    field == "Comment" && matches!(owner, FORM_KIND | COMMON_FORM_KIND | TEMPLATE_KIND)
+}
+
 /// Whether `kind` is a top-level registry-only metadata kind.
 #[must_use]
 pub fn is_registry_only_root_kind(kind: &str) -> bool {

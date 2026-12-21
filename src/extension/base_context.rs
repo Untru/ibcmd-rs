@@ -146,18 +146,28 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
         }
     }
     let mut constant_type_patterns = BTreeMap::new();
-    let mut catalog_fields = BTreeMap::new();
+    let mut table_fields = BTreeMap::new();
     for entry in index
         .objects
         .values()
-        .filter(|entry| entry.kind == "Catalog")
+        .filter(|entry| matches!(entry.kind.as_str(), "Catalog" | "InformationRegister"))
     {
         let declaration = (|| -> Result<_> {
             let doc = MetadataXml::parse(&std::fs::read(&entry.path)?)?;
             let properties = doc
                 .object()?
                 .child("Properties")
-                .context("Catalog Properties")?;
+                .context("table Properties")?;
+            if entry.kind == "InformationRegister" {
+                let periodical = ibcmd_format_schema::information_register::PERIODICITY_VALUES
+                    .from_xml(properties.child_text("InformationRegisterPeriodicity"))
+                    .and_then(|entry| entry.xml)
+                    .map(|periodicity| periodicity != "Nonperiodical");
+                return Ok(ibcmd_form_body::MetadataTableStandardAttributes {
+                    periodical,
+                    ..Default::default()
+                });
+            }
             let boolean = |name: &str| match properties.child_text(name) {
                 Some("true") => Some(true),
                 Some("false") => Some(false),
@@ -183,7 +193,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
             })
         })();
         if let Ok(fields) = declaration {
-            catalog_fields.insert(entry.uuid.to_ascii_lowercase(), fields);
+            table_fields.insert(entry.uuid.to_ascii_lowercase(), fields);
         }
     }
     for entry in index
@@ -217,7 +227,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
         form_sources,
         common_form_types,
         main_source_root: Some(root),
-        catalog_fields,
+        table_fields,
         constant_type_patterns,
         compatibility_mode: index.compatibility_mode.clone(),
     })
@@ -419,13 +429,19 @@ mod tests {
             .find(|(_, name)| name.as_str() == "Catalog.CovBase")
             .expect("catalogue in native base fixture");
         let fields = indexes
-            .catalog_fields
+            .table_fields
             .get(uuid)
             .expect("catalogue declaration");
         assert_eq!(fields.code_length, Some(9));
         assert_eq!(fields.description_length, Some(25));
         assert_eq!(fields.owned, Some(false));
         assert_eq!(fields.hierarchical, Some(false));
+        let (uuid, _) = indexes
+            .object_refs
+            .iter()
+            .find(|(_, name)| name.as_str() == "InformationRegister.CovAdoptedRegister")
+            .expect("register in native base fixture");
+        assert_eq!(indexes.table_fields[uuid].periodical, Some(false));
     }
 
     #[test]

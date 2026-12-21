@@ -951,7 +951,7 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
                 record("Value");
             }
         }
-        if let Some(layout) = crate::metadata_model::objects::layout(&e.name) {
+        if let Some(layout) = ibcmd_restructure::descriptor::layout(&e.name) {
             if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
                 for slot in layout.slots {
                     fill_slot(p, slot, prefix, synthesized);
@@ -978,11 +978,11 @@ fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<S
 }
 fn fill_slot(
     p: &mut Element,
-    slot: &crate::metadata_model::objects::parts::Slot,
+    slot: &ibcmd_restructure::descriptor::Slot,
     prefix: &str,
     synthesized: &mut Vec<String>,
 ) {
-    use crate::metadata_model::objects::parts::Slot;
+    use ibcmd_restructure::descriptor::Slot;
     let (name, value) = match slot {
         Slot::Flag(name) => (*name, "false"),
         Slot::Number(name) => (*name, "0"),
@@ -1116,6 +1116,18 @@ pub(crate) fn verify_source(
         .into_iter()
         .filter(|n| match (expected.get(*n), actual.get(*n)) {
             (Some(expected), Some(actual)) if expected == actual => false,
+            // The managed form stores module text and exports no file for an
+            // empty string. Both XML files still undergo their own comparisons.
+            (Some(module), None)
+                if complete_export
+                    && (module.is_empty() || module.as_slice() == b"\xef\xbb\xbf") =>
+            {
+                !n.strip_suffix("/Ext/Form/Module.bsl").is_some_and(|owner| {
+                    [format!("{owner}.xml"), format!("{owner}/Ext/Form.xml")]
+                        .iter()
+                        .all(|path| expected.contains_key(path) && actual.contains_key(path))
+                })
+            }
             // The filesystem writer publishes BSL with a BOM and CRLF. Project
             // only the source, so any other change to the returned bytes fails.
             (Some(expected), Some(actual)) if n.ends_with(".bsl") => {
@@ -1234,7 +1246,17 @@ fn form_readback_diagnostic(
         .map(std::borrow::Cow::Owned)
         .unwrap_or(projected);
     let expected = crate::plan::parse_indexed_xml_values(&projected).ok()?;
-    let actual = crate::plan::parse_indexed_xml_values(actual).ok()?;
+    let exported = crate::plan::parse_indexed_xml_values(actual).ok()?;
+    let differences = crate::plan::diff_indexed_xml_values(&expected, &exported, &[]);
+    // Reordered siblings leave no indexed value differences. A root namespace
+    // declaration can then be the only entry, even when its prefix is unused.
+    if differences
+        .iter()
+        .all(|diff| diff.path.starts_with("Form[1]/@"))
+        && let Some(first) = ibcmd_xml::readback_difference(&projected, actual)
+    {
+        return Some(format!("projected form {first}"));
+    }
     let describe = |value: Option<&str>| {
         value.map_or_else(
             || "absent".to_string(),
@@ -1244,7 +1266,7 @@ fn form_readback_diagnostic(
             },
         )
     };
-    let details = crate::plan::diff_indexed_xml_values(&expected, &actual, &[])
+    let details = differences
         .into_iter()
         .take(6)
         .map(|diff| {
@@ -1365,6 +1387,120 @@ mod tests {
     }
 
     #[test]
+    fn cfe_readback_checks_base_predefined_choice_identity() -> Result<()> {
+        use crate::mssql_dump::extension::ResolvedIndexes;
+        use std::fs;
+
+        let root = source_fixture();
+        let mut context = DescriptorContext::new(&root.0, "2.20")?;
+        let main = crate::test_scratch::TestScratch::new("cfe-predefined-main");
+        let folder = main.join("ChartsOfCharacteristicTypes");
+        fs::create_dir_all(folder.join("Dimensions/Ext"))?;
+        let owner = "10000000-0000-4000-8000-000000000001";
+        let type_id = "10000000-0000-4000-8000-000000000002";
+        let item = "10000000-0000-4000-8000-000000000003";
+        fs::write(
+            folder.join("Dimensions.xml"),
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+                <ChartOfCharacteristicTypes uuid="{owner}"><Properties><Name>Dimensions</Name></Properties></ChartOfCharacteristicTypes>
+                </MetaDataObject>"#
+            ),
+        )?;
+        fs::write(
+            folder.join("Dimensions/Ext/Predefined.xml"),
+            format!(
+                r#"<PredefinedData><Item id="{item}"><Name>Bank</Name><Code/><Description/><IsFolder>false</IsFolder></Item></PredefinedData>"#
+            ),
+        )?;
+        let base = ResolvedIndexes {
+            object_refs: [(owner.into(), "ChartOfCharacteristicTypes.Dimensions".into())].into(),
+            type_index: [(
+                type_id.into(),
+                "cfg:ChartOfCharacteristicTypesRef.Dimensions".into(),
+            )]
+            .into(),
+            main_source_root: Some(main.to_path_buf()),
+            ..Default::default()
+        };
+        crate::extension::base_context::install_descriptor(&mut context, &base)?;
+        let form = |value: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"
+                xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"
+                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                <ChildItems><InputField name="Dimension" id="1"><ChoiceList>
+                <xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState>
+                <xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>
+                <Value xsi:type="xr:DesignTimeRef">{value}</Value></xr:Value></xr:Item>
+                </ChoiceList></InputField></ChildItems></Form>"#
+            )
+        };
+        // The CFE has no local predefined row, so export retains both UUIDs.
+        let compare = |name: &str, ty: &str, id: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                form(name).as_bytes(),
+                form(&format!("{ty}.{id}")).as_bytes(),
+                &context,
+            )
+        };
+        let name = "ChartOfCharacteristicTypes.Dimensions.Bank";
+        assert!(compare(name, type_id, item)?);
+        assert!(!compare(name, owner, item)?);
+        assert!(!compare(name, type_id, owner)?);
+        assert!(!compare(
+            "ChartOfCharacteristicTypes.Dimensions.Unknown",
+            type_id,
+            item
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn cfe_readback_locates_changed_order_behind_unused_namespace() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.20").unwrap();
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let expected = concat!(
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'",
+            " xmlns:dcssch='http://v8.1c.ru/8.1/data-composition-system/schema'>",
+            "<Width>12</Width><Height>7</Height></Form>"
+        );
+        let native = expected.replace(
+            " xmlns:dcssch='http://v8.1c.ru/8.1/data-composition-system/schema'",
+            "",
+        );
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                path,
+                expected.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        assert!(compare(&native));
+        let reordered = native.replace(
+            "<Width>12</Width><Height>7</Height>",
+            "<Height>7</Height><Width>12</Width>",
+        );
+        assert!(!compare(&reordered));
+        let detail = form_readback_diagnostic(
+            &root.0,
+            path,
+            expected.as_bytes(),
+            reordered.as_bytes(),
+            &context,
+        )
+        .unwrap();
+        assert!(detail.contains("element node=/Form/Width[1]"), "{detail}");
+        assert!(!detail.contains("dcssch"), "{detail}");
+    }
+
+    #[test]
     fn cfe_readback_combines_proven_form_spellings_and_checks_other_properties() {
         let root = source_fixture();
         let context = DescriptorContext::new(&root.0, "2.21").unwrap();
@@ -1453,6 +1589,29 @@ mod tests {
         context.source.enable_edt_form_projection();
         assert!(compare(&inherited, &context)?);
         assert!(!compare(&overridden, &context)?);
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_owned_command_uses_only_its_own_schema_defaults() -> Result<()> {
+        let xml = include_str!("../../tests/fixtures/external/adopted/orphan_no_base/Catalogs/OrphanByUuid.xml").replace(
+            "<ChildObjects/>",
+            r#"<ChildObjects><Command uuid="10000000-0000-4000-8000-000000000002">
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Print</Name>
+                  <ExtendedConfigurationObject>20000000-0000-4000-8000-000000000002</ExtendedConfigurationObject>
+                </Properties>
+              </Command></ChildObjects>"#,
+        );
+        let ctx = DescriptorContext::standalone("2.20");
+        let bytes = compile_descriptor(
+            "Catalog",
+            Path::new("Catalogs/OrphanByUuid.xml"),
+            xml.as_bytes(),
+            &ctx,
+        )?;
+        let row = String::from_utf8(bytes)?;
+        assert!(row.contains("Print"));
+        assert!(row.contains("20000000-0000-4000-8000-000000000002"));
         Ok(())
     }
 
@@ -1698,6 +1857,78 @@ mod tests {
         for forbidden in ["root", "version", "versions"] {
             assert!(!names.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn cfe_readback_accepts_only_empty_modules_of_exported_forms() -> Result<()> {
+        use std::fs;
+
+        let _export = crate::test_scratch::extension_export_lock();
+        let scratch = crate::test_scratch::TestScratch::new("cfe-empty-form-module");
+        let root = scratch.join("source");
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/adopted/catalog_modules/input.cfe");
+        let archive = ibcmd_cf::archive::decode_packed_archive(
+            fs::File::open(input)?,
+            ibcmd_core::limits::ResourceLimits::default(),
+            ibcmd_core::artifact::StorageProfileId::parse("storage:cfe-bootstrap")?,
+        )?;
+        let version = InfobaseConfigSourceVersion::V2_20;
+        crate::extension::export_packed_cf_archive_to_source(
+            archive.clone(),
+            &root,
+            false,
+            version,
+        )?;
+        let entries = archive
+            .into_parts()
+            .2
+            .into_iter()
+            .map(|entry| entry.into_parts())
+            .collect();
+        let context = DescriptorContext::new(&root, version.as_str())?;
+        let verify = || {
+            verify_source(
+                &root,
+                &entries,
+                version,
+                None,
+                &context,
+                &DescriptorOverrides::new(),
+                &ProjectedForms::new(),
+                Some(&scratch),
+            )
+        };
+
+        // The native fixture has the complete adopted form and no module text.
+        let module = "Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        assert!(!root.join(module).try_exists()?);
+        fs::create_dir_all(root.join(module).parent().unwrap())?;
+        fs::write(root.join(module), b"")?;
+        verify()?;
+
+        let missing = |path: &str| {
+            let error = verify().expect_err("missing source must fail verification");
+            let issues = &error.downcast_ref::<BuildFailures>().unwrap().issues;
+            assert_eq!(issues.len(), 1, "{error:#}");
+            assert_eq!(issues[0].code, "extension_roundtrip_file_missing");
+            assert_eq!(issues[0].element, path);
+        };
+        for text in ["\u{feff} \r\n", "// authored", "\u{feff}\u{feff}"] {
+            fs::write(root.join(module), text)?;
+            missing(module);
+        }
+        fs::write(root.join(module), "\u{feff}")?;
+        for path in [
+            "Catalogs/Справочник/Forms/Other/Ext/Form/Module.bsl",
+            "CommonModules/Other/Ext/Module.bsl",
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+            fs::write(root.join(path), b"")?;
+            missing(path);
+            fs::remove_file(root.join(path))?;
+        }
+        Ok(())
     }
 
     #[test]

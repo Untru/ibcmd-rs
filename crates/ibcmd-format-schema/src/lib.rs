@@ -326,6 +326,8 @@ pub enum ObjectKind {
     DataProcessorCommand,
     DataProcessorForm,
     ExternalDataProcessor,
+    /// Shared BasicForm metadata record, distinct from the Ext/Form.xml body.
+    FormDescriptor,
 }
 
 impl ObjectKind {
@@ -486,6 +488,7 @@ impl ObjectKind {
         ObjectKind::DataProcessorCommand,
         ObjectKind::DataProcessorForm,
         ObjectKind::ExternalDataProcessor,
+        ObjectKind::FormDescriptor,
     ];
 
     /// Canonical Designer XML element name.
@@ -583,6 +586,7 @@ impl ObjectKind {
             | Self::DocumentJournalForm
             | Self::ReportForm
             | Self::DataProcessorForm
+            | Self::FormDescriptor
             | Self::Form => "Form",
             Self::InformationRegister => "InformationRegister",
             Self::InformationRegisterResource => "Resource",
@@ -1527,6 +1531,7 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::CatalogAttribute => Some(md_object::MdClass::CatalogAttribute),
         ObjectKind::CatalogTabularSection => Some(md_object::MdClass::CatalogTabularSection),
         ObjectKind::CatalogCommand => Some(md_object::MdClass::CatalogCommand),
+        ObjectKind::FormDescriptor => Some(md_object::MdClass::BasicForm),
         ObjectKind::CatalogForm => Some(md_object::MdClass::CatalogForm),
         ObjectKind::Document => Some(md_object::MdClass::Document),
         ObjectKind::DocumentAttribute => Some(md_object::MdClass::DocumentAttribute),
@@ -1784,6 +1789,7 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
             &common_command::CATALOG_COMMAND_BASE,
             common_command::DELTAS,
         ),
+        ObjectKind::FormDescriptor => (&basic_form::FORM_DESCRIPTOR_BASE, basic_form::DELTAS),
         ObjectKind::CatalogForm => (&basic_form::CATALOG_FORM_BASE, basic_form::DELTAS),
         ObjectKind::Document => (&document::BASE, document::DELTAS),
         ObjectKind::DocumentAttribute => (

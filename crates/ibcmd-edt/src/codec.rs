@@ -1340,7 +1340,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
             .filter(|(path, _)| !descriptors.consumed_asset(path))
             .map(|(p, e)| {
-                let path = SourcePath::new(p).map_err(EdtError::source)?;
+                let path = SourcePath::new(descriptors.child_folders.counterpart(p))
+                    .map_err(EdtError::source)?;
                 if p == borrowed_languages::CONFIGURATION
                     && let Some(bytes) = &borrowed.codec_input
                 {
@@ -1362,7 +1363,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     drop(src_tree);
     drop(rebuilt);
     for a in &mut accounting {
-        a.path = SourcePath::new(format!("src/{}", a.path)).map_err(EdtError::source)?;
+        let original = descriptors.child_folders.counterpart(a.path.as_str());
+        a.path = SourcePath::new(format!("src/{original}")).map_err(EdtError::source)?;
     }
     for e in project
         .entries()

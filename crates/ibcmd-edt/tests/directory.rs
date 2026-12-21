@@ -1,5 +1,7 @@
 #[path = "support/adopted_chart.rs"]
 mod adopted_chart;
+#[path = "support/catalog_sidecars.rs"]
+mod catalog_sidecars;
 use adopted_chart::adopted_chart_input;
 use ibcmd_edt::{
     ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_project_intent,
@@ -1546,6 +1548,145 @@ fn adopted_common_module_preserves_multilingual_synonyms() {
     }
 }
 
+fn adoption_project_for(opts: &ConversionOptions) -> Project {
+    let fixture = extension_adoption_fixture().join("edt");
+    let source = read_xml_source(&fixture, ReaderLimits::default()).unwrap();
+    let mut project = Project::from_tree(source).unwrap();
+    for input in ["DT-INF/PROJECT.PMF", "src/Configuration/Configuration.mdo"] {
+        let text = std::fs::read_to_string(fixture.join(input))
+            .unwrap()
+            .replace("8.5.1", opts.runtime_version.as_deref().unwrap());
+        project = replace_fixture_source(project.tree(), input, text.as_bytes());
+    }
+    project
+}
+
+fn convert_adoption_both_routes(project: &Project, opts: &ConversionOptions) -> SourceTree {
+    let actual = edt_to_xml(project, opts).unwrap().tree;
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(project.tree(), &installed, ReaderLimits::default()).unwrap();
+    let directory = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(opts)
+        .unwrap();
+    assert_adoption_fixture(
+        &read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap(),
+        &actual,
+    );
+    actual
+}
+
+#[test]
+fn adopted_picture_keeps_the_extension_state_and_the_exact_image() {
+    let opts = chart_options();
+    let input = adoption_project_for(&opts);
+    let path = "src/CommonPictures/AdoptedPicture/AdoptedPicture.mdo";
+    let descriptor = include_str!(
+        "fixtures/extension-adoption/edt/src/CommonPictures/AdoptedPicture/AdoptedPicture.mdo"
+    );
+    let image = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+    let with_picture = |state: &str| {
+        let text = descriptor.replace(
+            "</extension>",
+            &format!("<picture>{state}</picture></extension>"),
+        );
+        let mut entries = replace_fixture_source(input.tree(), path, text.as_bytes())
+            .tree()
+            .entries()
+            .to_vec();
+        entries.push(
+            SourceEntry::from_bytes(
+                SourcePath::new("src/CommonPictures/AdoptedPicture/Picture.svg").unwrap(),
+                image.to_vec(),
+            )
+            .unwrap(),
+        );
+        Project::from_tree(SourceTree::new(entries).unwrap()).unwrap()
+    };
+    let project = with_picture("Extended");
+    let actual = convert_adoption_both_routes(&project, &opts);
+    let file = |path: &str| {
+        actual
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap()
+            .bytes()
+    };
+    let xml = std::str::from_utf8(file("CommonPictures/AdoptedPicture.xml")).unwrap();
+    assert!(xml.contains("<xr:Property>Picture</xr:Property>"));
+    assert!(xml.contains("<xr:State>Extended</xr:State>"));
+    assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+    assert!(
+        std::str::from_utf8(file("CommonPictures/AdoptedPicture/Ext/Picture.xml"))
+            .unwrap()
+            .contains("<xr:Abs>Picture.svg</xr:Abs>")
+    );
+    assert_eq!(
+        file("CommonPictures/AdoptedPicture/Ext/Picture/Picture.svg"),
+        image
+    );
+    let undeclared = replace_fixture_source(project.tree(), path, descriptor.as_bytes());
+    let mut ambiguous = project.tree().entries().to_vec();
+    ambiguous.push(
+        SourceEntry::from_bytes(
+            SourcePath::new("src/CommonPictures/AdoptedPicture/Picture.png").unwrap(),
+            vec![0],
+        )
+        .unwrap(),
+    );
+    let ambiguous = Project::from_tree(SourceTree::new(ambiguous).unwrap()).unwrap();
+    for (invalid, message) in [
+        (undeclared, "state and sidecar disagree"),
+        (ambiguous, "unsupported adopted picture body"),
+        (
+            with_picture("Unknown"),
+            "invalid adopted descriptor state for picture",
+        ),
+    ] {
+        let err = edt_to_xml(&invalid, &opts).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
+fn adopted_command_group_uses_the_edt_category_default_only_when_omitted() {
+    let fixture = extension_adoption_fixture().join("edt");
+    let path = "src/CommandGroups/AdoptedGroup/AdoptedGroup.mdo";
+    let descriptor = std::fs::read_to_string(fixture.join(path)).unwrap();
+    let category = "<category>FormCommandBar</category>";
+    for opts in [chart_options(), options()] {
+        let project = adoption_project_for(&opts);
+        let omitted = replace_fixture_source(
+            project.tree(),
+            path,
+            descriptor.replace(category, "").as_bytes(),
+        );
+        let explicit = replace_fixture_source(
+            project.tree(),
+            path,
+            descriptor
+                .replace(category, "<category>NavigationPanel</category>")
+                .as_bytes(),
+        );
+        let expected = edt_to_xml(&explicit, &opts).unwrap().tree;
+        let actual = convert_adoption_both_routes(&omitted, &opts);
+        let group = actual
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == "CommandGroups/AdoptedGroup.xml")
+            .unwrap();
+        let xml = std::str::from_utf8(group.bytes()).unwrap();
+        assert!(
+            xml.contains("<Category>NavigationPanel</Category>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert_adoption_fixture(&actual, &expected);
+    }
+}
+
 #[test]
 fn edt_extension_adoption_rejects_contradictory_fixture_controls() {
     let fixture = extension_adoption_fixture();
@@ -1629,7 +1770,13 @@ fn edt_extension_adoption_rejects_contradictory_fixture_controls() {
     for (path, replacement, diagnostic) in [
         (
             "src/CommandGroups/AdoptedGroup/AdoptedGroup.mdo",
-            missing_category.to_vec(),
+            std::str::from_utf8(missing_category)
+                .unwrap()
+                .replace(
+                    "</mdclass:CommandGroup>",
+                    "<category/></mdclass:CommandGroup>",
+                )
+                .into_bytes(),
             "adopted command group has no category value",
         ),
         (

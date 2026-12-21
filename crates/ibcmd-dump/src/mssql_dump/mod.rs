@@ -106,6 +106,7 @@ mod config_dump_info;
 mod config_rows;
 pub mod config_save;
 mod data_separation;
+#[cfg(test)]
 use ibcmd_dump_readers::configuration_properties_evidence;
 mod dcs;
 // The 8.5 picture-value rewrite of a schema template: `ibcmd-compiler`'s,
@@ -342,8 +343,6 @@ const METADATA_OBJECT_REF_TYPE_UUID: &str = "157fa490-4ce9-11d4-9415-008048da11f
 // below.
 const MAX_METADATA_CHOICE_PARAMETER_VALUE_DEPTH: usize = 64;
 const WEB_SERVICE_PARAMETER_COLLECTION_UUID: &str = "b78a00b2-2260-4ef5-a70c-17889cfee695";
-
-const FORM_APPLICATION_USE_PURPOSE_TYPE_UUID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MssqlDumpConfigReport {
@@ -3354,7 +3353,7 @@ fn dump_table_rows_with_options_mode(
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     let eds_export = extract_metadata_xml
-        .then(|| eds_export::build(metadata_texts, source_version.as_str()))
+        .then(|| eds_export::build(metadata_texts, source_version.as_str(), &descriptor_inputs))
         .flatten();
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
@@ -3479,7 +3478,8 @@ fn dump_table_rows_with_options_mode(
     } else {
         MetadataObjectReferenceIndexes::default()
     };
-    if let Some(extension) = extension::active() {
+    let field_extension = extension::active();
+    if let Some(extension) = field_extension.as_deref() {
         extension.note_indexes(&type_index, &object_refs);
     }
     let (
@@ -3582,6 +3582,7 @@ fn dump_table_rows_with_options_mode(
                                                 metadata_texts,
                                                 &object_refs,
                                                 &type_index,
+                                                field_extension.as_deref(),
                                             )
                                             .written_as(source_version)
                                             .withholding_register_dimensions(
@@ -3634,8 +3635,8 @@ fn dump_table_rows_with_options_mode(
         externalize_help_references(&mut help_refs, owner);
     }
     let mut metadata_field_declarations = metadata_field_declarations;
-    if let Some(extension) = extension::active() {
-        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    if let Some(extension) = field_extension {
+        extension.inherit_table_fields(&mut metadata_field_declarations, &object_refs)?;
     }
     let information_register_field_refs = if extract_metadata_xml {
         build_information_register_field_reference_index_from_texts(
@@ -4846,7 +4847,7 @@ fn dump_table_rows_streamed(
                 &index_metadata_texts,
                 source_version,
                 false,
-                descriptor_inputs,
+                std::mem::take(&mut descriptor_inputs),
             )
         });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);
@@ -4858,8 +4859,15 @@ fn dump_table_rows_streamed(
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
     let eds_export = (extract_metadata_xml && !inventory_only)
-        .then(|| eds_export::build(&index_metadata_texts, source_version.as_str()))
+        .then(|| {
+            let inputs = model_plan
+                .as_ref()
+                .map_or(&descriptor_inputs, |plan| &plan.inputs);
+            eds_export::build(&index_metadata_texts, source_version.as_str(), inputs)
+        })
         .flatten();
+    // A partial export without a model plan needs no more audited trees.
+    drop(descriptor_inputs);
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -5118,11 +5126,13 @@ fn dump_table_rows_streamed(
     );
     let field_part_started = Instant::now();
     let field_part_cpu = process_cpu_ms();
+    let field_extension = extension::active();
     let mut metadata_field_declarations = if build_field_conversion_indexes {
         build_metadata_field_declaration_index_from_texts(
             &index_metadata_texts,
             &object_refs,
             &type_index,
+            field_extension.as_deref(),
         )
         .written_as(source_version)
         .withholding_register_dimensions(
@@ -5132,8 +5142,8 @@ fn dump_table_rows_streamed(
     } else {
         MetadataFieldDeclarationIndex::default()
     };
-    if let Some(extension) = extension::active() {
-        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    if let Some(extension) = field_extension {
+        extension.inherit_table_fields(&mut metadata_field_declarations, &object_refs)?;
     }
     timings.prepare_field_declarations_ms += elapsed_ms(field_part_started);
     cpu_add(
@@ -6284,19 +6294,12 @@ fn audit_model_rows(
                 {
                     return Some((MetadataTextRowAudit::Extracted(text.clone()), None));
                 }
-                let (result, original) = metadata::audit_with_original(&row.file_name, &bytes);
-                let input = if prepare_xml && !matches!(result, MetadataTextRowAudit::Miss(_)) {
-                    original.map(|raw| {
-                        Box::new(model_export::DescriptorInput::new(
-                            bytes.into_owned(),
-                            raw,
-                            reused.is_none(),
-                        ))
-                    })
-                } else {
-                    None
-                };
-                Some((result, input))
+                Some(metadata::audit_with_original(
+                    &row.file_name,
+                    bytes,
+                    prepare_xml,
+                    reused.is_none(),
+                ))
             })
             .collect::<Vec<_>>()
     });
@@ -6492,54 +6495,6 @@ fn form_metadata_file_names(rows: &[MetadataTextRow]) -> BTreeSet<String> {
         })
         .map(|row| row.file_name.clone())
         .collect()
-}
-
-fn is_direct_code14_form_metadata_text(text: &str, uuid: &str) -> bool {
-    if !matches!(parse_metadata_object_code(text), Some(12 | 14 | 15)) {
-        return false;
-    }
-    let Some(fields) = metadata_object_fields(text) else {
-        return false;
-    };
-    ibcmd_schema::metadata_storage_facts::direct_form_header_layout(
-        fields.first().map(|field| field.trim()),
-        fields.len(),
-    ) && metadata_header_field_index(&fields, uuid) == Some(1)
-        && parse_1c_bool_field(Some(fields[2])).is_some()
-        && parse_1c_bool_field(Some(fields[3])).is_some()
-        && direct_form_application_purposes_are_valid(fields[4])
-        && ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout::interface_mode(
-            &fields,
-        )
-        .is_some()
-}
-
-fn direct_form_application_purposes_are_valid(value: &str) -> bool {
-    let Some(fields) = split_1c_braced_fields(value, 0) else {
-        return false;
-    };
-    let Some(count) = fields
-        .first()
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return false;
-    };
-    if count.checked_add(1) != Some(fields.len()) {
-        return false;
-    }
-    fields.iter().skip(1).all(|field| {
-        let Some(item) = split_1c_braced_fields(field, 0) else {
-            return false;
-        };
-        item.len() == 3
-            && item.first().map(|field| field.trim()) == Some(r##""#""##)
-            && item
-                .get(1)
-                .and_then(|field| parse_uuid_field(field.trim()))
-                .as_deref()
-                == Some(FORM_APPLICATION_USE_PURPOSE_TYPE_UUID)
-            && matches!(item.get(2).map(|field| field.trim()), Some("1" | "2"))
-    })
 }
 
 fn selected_form_owner_metadata_rows(
@@ -10482,108 +10437,6 @@ struct StyleBodyItem {
     value_xml: String,
     /// Written after every other item (the 8.5 brand colour).
     trailing: bool,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Default)]
-struct ConfigurationProperties {
-    name_prefix: Option<String>,
-    configuration_extension_compatibility_mode: Option<String>,
-    default_run_mode: Option<&'static str>,
-    use_purposes: Vec<&'static str>,
-    localized_properties: Option<ConfigurationLocalizedProperties>,
-    brief_information: Vec<(String, String)>,
-    detailed_information: Vec<(String, String)>,
-    copyright: Vec<(String, String)>,
-    vendor_information_address: Vec<(String, String)>,
-    configuration_information_address: Vec<(String, String)>,
-    default_style: Option<String>,
-    default_language: Option<String>,
-    script_variant: Option<&'static str>,
-    default_roles: Vec<String>,
-    vendor: Option<String>,
-    version: Option<String>,
-    update_catalog_address: Option<String>,
-    common_settings_storage: Option<ConfigurationRootReference>,
-    reports_user_settings_storage: Option<ConfigurationRootReference>,
-    reports_variants_storage: Option<ConfigurationRootReference>,
-    form_data_settings_storage: Option<ConfigurationRootReference>,
-    /// `<Content>`, decoded from tuple field 27 on the CF-container decode
-    /// path and emitted by the evidenced branch of the writer.
-    content: Vec<String>,
-    /// The three default report forms, decoded from tuple fields 30/31/32.
-    /// Populated only by the CF-container decode path, and emitted only by
-    /// the evidenced branch of the writer that owns that span.
-    default_report_form: Option<ConfigurationRootReference>,
-    default_report_variant_form: Option<ConfigurationRootReference>,
-    default_report_settings_form: Option<ConfigurationRootReference>,
-    /// `<DefaultSearchForm>`, decoded from tuple field 37 on the same terms.
-    default_search_form: Option<ConfigurationRootReference>,
-    used_mobile_application_functionalities: Vec<ConfigurationMobileApplicationFunctionality>,
-    used_mobile_application_permission_messages:
-        Vec<ConfigurationMobileApplicationPermissionMessage>,
-    /// `<AllowedIncomingShareRequestTypes>`, decoded from the tuple field the
-    /// schema policy names. Populated only by the CF-container decode path,
-    /// and emitted only by the evidenced branch of the writer that owns the
-    /// span this element sits in.
-    allowed_incoming_share_request_types: Vec<ConfigurationAllowedIncomingShareRequestType>,
-    compatibility_mode: Option<String>,
-    /// Set only by the CF-container decode path
-    /// (`extract_configuration_source_xml`'s own raw config-body text),
-    /// after `parse_configuration_properties_evidenced_default_block`
-    /// fail-closed-proves the tuple's unmapped span matches the evidenced
-    /// all-default reference. When present, the writer emits the entire
-    /// `DefaultRoles`..`DefaultConstantsForm` span from this evidence
-    /// instead of from the (currently always-empty, for this decode path)
-    /// struct fields above that cover that same span
-    /// (`default_roles`/`default_style`/
-    /// `used_mobile_application_functionalities`/`compatibility_mode`'s
-    /// sibling fields near `DataLockControlMode`) -- existing callers that
-    /// never populate this field see no change in behavior.
-    configuration_properties_evidenced_default_block:
-        Option<configuration_properties_evidence::ConfigurationPropertiesEvidencedFields>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationLocalizedProperties {
-    brief_information: Vec<(String, String)>,
-    detailed_information: Vec<(String, String)>,
-    copyright: Vec<(String, String)>,
-    vendor_information_address: Vec<(String, String)>,
-    configuration_information_address: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationMobileApplicationFunctionality {
-    name: &'static str,
-    use_functionality: bool,
-}
-
-/// One `<app:permissionMessage>` of the same block: the OS permission the
-/// message explains, and its localized text.
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationMobileApplicationPermissionMessage {
-    permission: &'static str,
-    description: Vec<(String, String)>,
-}
-
-/// One `<v8:Value xsi:type="app:AllowedIncomingShareRequestType">` of
-/// `<AllowedIncomingShareRequestTypes>`. Each member names the incoming
-/// content by exactly one of the three identifiers; the other two are
-/// written empty.
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationAllowedIncomingShareRequestType {
-    mime: String,
-    uti: String,
-    ext: String,
-    /// `<app:processingVariant xsi:type="xs:decimal">`, printed verbatim from
-    /// the stored decimal the way every other `xs:decimal` of this exporter is.
-    processing_variant: String,
-    is_custom: bool,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ConfigurationRootReference {
-    value: Option<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

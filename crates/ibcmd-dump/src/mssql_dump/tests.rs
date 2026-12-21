@@ -3644,6 +3644,94 @@ fn extracts_owned_form_refs_from_counted_uuid_blocks() {
 }
 
 #[test]
+fn form_routing_reads_stored_revision_12_in_each_owner_wrapper() {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+
+    let id = "10000000-0000-4000-8000-000000000641";
+    let parent = "10000000-0000-4000-8000-000000000642";
+    let forms = owner_metadata_collection_for_test("d5b0e5ed-256d-401c-9c36-f630cafd8a62", &[id]);
+    let processor = format!(r#"{{1,{{17,{{1,{{1,0,{parent}}},"Work",{{0}},"",0,0}}}},1,{forms}}}"#);
+    let header = format!(r#"{{1,{{0,0,{id}}},"Edit",{{0}},"",0,0}}"#);
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},2}}}}"##);
+    let record = format!("{{12,{header},0,1,{purposes}}}");
+    for body in [
+        format!("{{0,{record}}}"),
+        format!("{{1,{{0,{record},{{0}}}}}}"),
+        format!("{{1,{{0,{record}}},{{0}}}}"),
+        format!("{{4,{record},{{0}},{{0}},1}}"),
+    ] {
+        let text = format!("{{1,{body},0}}");
+        let row = metadata_text_row_from_text(id, text.clone()).unwrap();
+        assert_eq!(row.text, text);
+        assert!(is_form_metadata_text(&row.text, id));
+        assert_eq!(
+            parse_declared_form_type(&row.text, id),
+            Some(DeclaredFormType::Managed)
+        );
+        let mut rows = vec![row];
+        let directory = if body.starts_with("{4,") {
+            assert_eq!(rows[0].kind.as_deref(), Some("CommonForm"));
+            "CommonForms/Edit"
+        } else {
+            rows.push(metadata_text_row_from_text(parent, processor.clone()).unwrap());
+            "DataProcessors/Work/Forms/Edit"
+        };
+        let refs = build_complete_form_source_reference_index(&rows);
+        assert_eq!(
+            refs[id].relative_path,
+            Path::new(directory).with_extension("xml")
+        );
+        let stream = format!("{id}.0");
+        let files = BTreeSet::from([stream.as_str()]);
+        let assets = form_body_asset_paths(&refs, &files, &declared_form_types(&rows));
+        assert_eq!(
+            assets[&stream].primary_path,
+            Path::new(directory).join("Ext/Form.xml")
+        );
+    }
+}
+
+#[test]
+fn form_routing_distinguishes_direct_records_from_other_kinds() {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+
+    let id = "10000000-0000-4000-8000-000000000643";
+    let header = format!(r#"{{1,{{1,0,{id}}},"Edit",{{0}},"",0,0}}"#);
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},1}}}}"##);
+    let form = |rev, tail: &str| format!("{{1,{{{rev},{header},0,0,{purposes}{tail}}},0}}");
+    for (rev, tail) in [(12, ""), (14, ",1"), (15, ",2,1")] {
+        let text = form(rev, tail);
+        assert!(is_direct_code14_form_metadata_text(&text, id));
+        assert_eq!(
+            declared_form_type_for_dependency_scan(&text, id).unwrap(),
+            Some(DeclaredFormType::Ordinary)
+        );
+    }
+    let short = format!("{{1,{{0,{{14,{header},0,1,{{0}}}}}},0}}");
+    assert!(is_form_metadata_text(&short, id));
+    assert_eq!(
+        parse_declared_form_type(&short, id),
+        Some(DeclaredFormType::Managed)
+    );
+    for invalid in [
+        form(14, ""),
+        form(14, ",3"),
+        form(15, ",0,0"),
+        form(12, "").replace(USE_PURPOSE_CLASS, id),
+        form(12, "").replace(&purposes, "{1}"),
+        form(12, "").replace(&purposes, &purposes.replace(",1}", ",3}")),
+        format!("{{1,{{12,{header},0,1,0,0,0,0,0,0}},0}}"),
+        format!("{{1,{{7,{{12,{header},0,1,{purposes}}}}},0}}"),
+    ] {
+        assert!(
+            !is_direct_code14_form_metadata_text(&invalid, id),
+            "{invalid}"
+        );
+        assert!(!is_form_metadata_text(&invalid, id), "{invalid}");
+    }
+}
+
+#[test]
 fn recognizes_wrapped_code1_owned_form_metadata() {
     let form_uuid = "72abba2e-e78a-44a5-9879-4944113429eb";
     let text = format!(
@@ -8333,7 +8421,7 @@ fn writes_template_metadata_xml_to_owner_or_common_template_layout() {
     );
     let owned_template_metadata = deflate_for_test(
             format!(
-                "{{1,\r\n{{2,0,\r\n{{3,\r\n{{1,0,{owned_template_uuid}}},\"Print\",{{1,\"en\",\"Print\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n,0}}\r\n}}"
+                "{{1,\r\n{{2,0,\r\n{{3,\r\n{{1,0,{owned_template_uuid}}},\"Print\",{{1,\"en\",\"Print\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n}},0}}"
             )
             .as_bytes(),
         );
@@ -18081,7 +18169,7 @@ fn information_register_owner_object_for_test(register_uuid: &str, tail: &str) -
     )
 }
 
-fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> String {
+pub(super) fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> String {
     let owner = information_register_owner_object_for_test(register_uuid, tail);
     format!(
         "{{1,{owner},6,\
@@ -18094,12 +18182,18 @@ fn exact_information_register_root_for_test(register_uuid: &str, tail: &str) -> 
     )
 }
 
-fn information_register_default_owner_tail_for_test() -> &'static str {
-    "00000000-0000-0000-0000-000000000000,\
-00000000-0000-0000-0000-000000000000,0,0,1,1,0,0,1,0,\
-{0},00000000-0000-0000-0000-000000000000,\
-00000000-0000-0000-0000-000000000000,\
-{0},{0},{0},{0},{0},0,0,0,0,0"
+pub(super) fn information_register_owner_tail_for_test(periodicity: &str) -> String {
+    let code = ibcmd_format_schema::information_register::PERIODICITY_VALUES
+        .from_xml(Some(periodicity))
+        .unwrap()
+        .brace;
+    format!(
+        "00000000-0000-0000-0000-000000000000,\
+         00000000-0000-0000-0000-000000000000,{code},0,1,1,0,0,1,0,\
+         {{0}},00000000-0000-0000-0000-000000000000,\
+         00000000-0000-0000-0000-000000000000,\
+         {{0}},{{0}},{{0}},{{0}},{{0}},0,0,0,0,0"
+    )
 }
 
 /// Owner version 32 has the 37 fields of version 30. ЗУП 3.1.18 stores 73
@@ -18108,7 +18202,7 @@ fn information_register_default_owner_tail_for_test() -> &'static str {
 #[test]
 fn reads_information_register_owner_version_32_like_version_30() {
     let register_uuid = "11111111-1111-4111-8111-111111111111";
-    let full_tail = information_register_default_owner_tail_for_test();
+    let full_tail = information_register_owner_tail_for_test("Nonperiodical");
     let short_tail = full_tail.strip_suffix(",0,0").unwrap();
     for version in ["30", "32"] {
         let raw = exact_information_register_root_for_test(register_uuid, short_tail).replacen(
@@ -18127,7 +18221,7 @@ fn parses_only_exact_information_register_physical_owner_shape() {
     let register_uuid = "11111111-1111-4111-8111-111111111111";
     let raw = exact_information_register_root_for_test(
         register_uuid,
-        information_register_default_owner_tail_for_test(),
+        &information_register_owner_tail_for_test("Nonperiodical"),
     );
     let header = parse_metadata_header_from_text(&raw, register_uuid).unwrap();
     let owner = parse_information_register_owner_fields(&raw, &header).unwrap();
@@ -18161,7 +18255,7 @@ aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb}",
         "{{1,{}}}",
         information_register_owner_object_for_test(
             register_uuid,
-            information_register_default_owner_tail_for_test(),
+            &information_register_owner_tail_for_test("Nonperiodical"),
         )
     );
     assert!(parse_information_register_owner_fields(&short_root, &header).is_none());
@@ -23513,6 +23607,53 @@ fn type_spelling_rebases_form_filter_without_named_aliases() {
             reference: name.to_owned(),
         }]);
         assert!(xml.contains(&format!(">{name}</v8:Type>")), "{xml}");
+    }
+}
+
+#[test]
+fn root_index_reads_compatibility_from_each_configuration_revision() {
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+    for (tag, arity, dialect, stored, expected) in [
+        (67, 60, V2_20, "80321", "Version8_3_21"),
+        (68, 61, V2_21, "80327", "Version8_3_27"),
+        (76, 77, V2_21, "80501", "Version8_5_1"),
+        (79, 81, V2_22, "80504", "Version8_5_4"),
+    ] {
+        let (uuid, text) =
+            flat_configuration_properties_text(tag, arity, &[(26, stored), (43, "80324")]);
+        let row = metadata::metadata_text_row_from_text(&uuid, text).unwrap();
+        assert_eq!(
+            configuration_compatibility_mode_from_texts(&[row], dialect).as_deref(),
+            Some(expected),
+            "revision {tag}"
+        );
+    }
+}
+
+pub(super) fn configuration_properties_row(
+    tag: u32,
+    arity: usize,
+    replacements: &[(usize, &str)],
+) -> MetadataTextRow {
+    let (uuid, text) = flat_configuration_properties_text(tag, arity, replacements);
+    let text = text.replace(
+        "10000000-0000-4000-8000-000000000001",
+        ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID,
+    );
+    metadata::metadata_text_row_from_text(&uuid, text).unwrap()
+}
+
+#[test]
+fn root_index_uses_the_extension_mode_of_an_adopted_configuration() {
+    let header = r#"{0,{3,{1,0,20000000-0000-4000-8000-000000000001},"DemoApp",{0},"",1,0,00000000-0000-0000-0000-000000000000,0}}"#;
+    for (tag, arity) in [(67, 60), (68, 61), (76, 77), (79, 81)] {
+        let row = configuration_properties_row(tag, arity, &[(1, header), (43, "80314")]);
+        assert_eq!(
+            configuration_compatibility_mode_from_texts(&[row], InfobaseConfigSourceVersion::V2_22)
+                .as_deref(),
+            Some("Version8_3_14"),
+            "adopted revision {tag}"
+        );
     }
 }
 

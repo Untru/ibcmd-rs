@@ -36,7 +36,7 @@ use crate::{
     preamble::{Format16ArchiveWriterError, PreambleError, PreambleMode, write_format16_archive},
 };
 
-mod streamed;
+pub(crate) mod streamed;
 pub use streamed::try_publish_streamed_overlay;
 
 const TEMPORARY_ATTEMPTS: u32 = 1_024;

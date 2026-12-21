@@ -31,7 +31,15 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
     if logged {
         println!("[INFO] {title}...");
     }
+    // Admit the report before opening the database. A failed preflight must
+    // not itself write a failure report into the rejected destination.
+    let mut report = super::OutputReport::None;
     let result = (|| -> Result<()> {
+        report = super::OutputReport::prepare(
+            Path::new(&request.export.path),
+            request.export.common.report.as_deref(),
+            request.export.extension.is_some() && request.out.is_some(),
+        )?;
         super::read_requested_password(&mut request.export.common).map_err(anyhow::Error::msg)?;
         if let Some(threads) = request.export.threads {
             crate::parallel::request_workers(threads);
@@ -102,10 +110,7 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
     })();
     match result {
         Ok(()) => {
-            if let Some(path) = request.export.common.report.as_deref()
-                && let Err(error) =
-                    super::write_json(path, &serde_json::json!({"operation":command,"ok":true}))
-            {
+            if let Err(error) = report.write(&serde_json::json!({"operation":command,"ok":true})) {
                 let message = format!("{error:#}");
                 eprintln!("[ERROR] {message}");
                 crate::error_report::record_error(Some(command), &message);
@@ -143,15 +148,13 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
             };
             eprintln!("[ERROR] {message}");
             crate::error_report::record_error(Some(command), &message);
-            if let Some(path) = request.export.common.report.as_deref() {
-                let failure = super::FailureReport {
-                    operation: command,
-                    ok: false,
-                    error: message,
-                };
-                if let Err(report_error) = super::write_json(path, &failure) {
-                    eprintln!("[ERROR] {report_error:#}");
-                }
+            let failure = super::FailureReport {
+                operation: command,
+                ok: false,
+                error: message,
+            };
+            if let Err(report_error) = report.write(&failure) {
+                eprintln!("[ERROR] {report_error:#}");
             }
             exit_code
         }

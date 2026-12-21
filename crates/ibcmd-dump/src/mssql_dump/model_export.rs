@@ -211,7 +211,7 @@ fn model_tree(
 /// What each metadata row is, from the rows alone.
 pub(super) struct ModelPlan {
     /// Includes dependencies for names. Only selected rows can render early.
-    inputs: DescriptorInputs,
+    pub(super) inputs: DescriptorInputs,
     #[cfg(test)]
     descriptor_decodes: std::sync::atomic::AtomicUsize,
     version: String,
@@ -251,10 +251,8 @@ impl ModelPlan {
                 .is_some_and(|bytes| input.matches(&bytes))
         });
         let root = root_text_row(texts);
-        let compatibility_mode = root.and_then(|row| {
-            parse_configuration_properties_from_text(&row.text, &BTreeMap::new(), source_version)
-                .and_then(|properties| properties.compatibility_mode)
-        });
+        let compatibility_mode =
+            root.and_then(|row| configuration_modes(&row.text, source_version)?.own);
         // A row that names no compatibility runs in the platform's own: the
         // release the registry maps the XML format to.
         let compat = compatibility_mode
@@ -1283,8 +1281,8 @@ impl ModelExport {
         })
     }
 
-    /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the
-    /// model (preserving supported legacy form upgrades such as rev 12 -> 13).
+    /// Exports a pre-inflated [`MetadataTextRow`] through the model.
+    /// The IR decodes form descriptors at their stored revision.
     pub(super) fn export_text_row(
         &self,
         row: &MetadataTextRow,
@@ -1894,6 +1892,97 @@ mod tests {
     }
 
     #[test]
+    fn historical_attribute_wrappers_reach_the_ir_and_name_index_as_stored() -> Result<()> {
+        use ibcmd_format_schema::{
+            ObjectKind::{AddressingAttribute, TabularSectionAttribute},
+            ProfileId, basic_db_object, task,
+        };
+        use ibcmd_ir::{
+            db_object_codec::decode_attribute_item, ir::MapResolver, typed_value::OwnerContext,
+        };
+
+        let owner = OwnerContext {
+            kind: "Task",
+            full_name: "Task.Sample",
+        };
+        let owner_id = "11111111-1111-4111-8111-111111111111";
+        let id = "22222222-2222-4222-8222-222222222222";
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let head = owner_header(id, "Item");
+        let body = format!(
+            r#"{{2,{head},{{"Pattern",{{"B"}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,{nil},2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"U"}},0"#
+        );
+        let resolver = MapResolver::default();
+        for raw_body in [format!("{{25,{body}}}"), format!("{{27,{body},0,0}}")] {
+            for (kind, tag, tail, history) in [
+                (TabularSectionAttribute, "6", "0,1", Some("Use")),
+                (TabularSectionAttribute, "7", "0,1,0", Some("DontUse")),
+                (TabularSectionAttribute, "7", "0,1", None),
+                (
+                    AddressingAttribute,
+                    "3",
+                    "0,00000000-0000-0000-0000-000000000000,1",
+                    Some("Use"),
+                ),
+                (
+                    AddressingAttribute,
+                    "3",
+                    "0,00000000-0000-0000-0000-000000000000",
+                    None,
+                ),
+            ] {
+                let class = if kind == AddressingAttribute {
+                    task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS
+                } else {
+                    basic_db_object::TS_ATTRIBUTES_COLLECTION_CLASS
+                };
+                let item = format!("{{{{{tag},{raw_body},{tail}}},0}}");
+                let collection = format!("{{{class},1,{item}}}");
+                let audited = metadata_text_row_from_text(owner_id, collection.clone()).unwrap();
+                let upgraded = upgrade_inflated_row(collection.as_bytes(), owner_id);
+                let indexed = upgraded.as_deref().unwrap_or(collection.as_bytes());
+                assert_eq!(audited.text.as_bytes(), indexed);
+                assert!(audited.text.contains(&format!("{{{tag},{{27,")));
+                let decode =
+                    |row| decode_attribute_item(row, kind, ProfileId::V8_3_27, owner, &resolver);
+                let stored = parse_row(item.as_bytes())?;
+                let Some(expected) = history else {
+                    assert!(decode(&stored).is_err());
+                    continue;
+                };
+                let raw = decode(&stored)?;
+                let adapted = parse_row(indexed)?;
+                let indexed_item = adapted.at(&[2]).unwrap();
+                assert_eq!(raw, decode(indexed_item)?);
+                assert_eq!(
+                    raw.get(basic_db_object::F_DATA_HISTORY)
+                        .and_then(|v| v.as_str()),
+                    Some(expected)
+                );
+                if kind == AddressingAttribute {
+                    let child = parse_metadata_header_from_text(&audited.text, id).unwrap();
+                    let offset = audited.text.find(&format!("{{1,0,{id}}}")).unwrap();
+                    let name = standalone_child_reference(
+                        owner.kind,
+                        "Sample",
+                        owner_id,
+                        &audited.text,
+                        offset,
+                        &child,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                    );
+                    assert_eq!(
+                        name.as_deref(),
+                        Some("Task.Sample.AddressingAttribute.Item")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn historical_owner_references_reach_the_dcs_index() {
         let id = "11111111-1111-4111-8111-111111111111";
         for (tag, arity, header, kind) in [
@@ -2114,6 +2203,46 @@ mod tests {
     }
 
     #[test]
+    fn eds_audit_shares_the_stored_tree_and_preserves_family_rejections() {
+        use ibcmd_schema::external_data_source_children as eds;
+
+        let id = "11111111-1111-4111-8111-111111111111";
+        let mut service = owner_fields(id, "0", 5, 1);
+        service[2] = "22222222-2222-4222-8222-222222222222".into();
+        service[3] = "33333333-3333-4333-8333-333333333333".into();
+        service[4] = r#""""#.into();
+        // A cube-shaped row without the header wrapper must not fall through
+        // to IntegrationService, which shares the code and header position.
+        let malformed = owner_fields(id, "0", eds::CUBE_BODY_ARITY, 1);
+        let mut cube = malformed.clone();
+        cube[1] = format!("{{0,{}}}", cube[1]);
+        let mut table = owner_fields(id, "11", eds::TABLE_BODY_ARITY, 1);
+        table[1] = format!("{{0,{}}}", table[1]);
+
+        for (fields, expected) in [
+            (service, Some("IntegrationService")),
+            (cube, Some(eds::CUBE_KIND)),
+            (table, Some(eds::TABLE_KIND)),
+            (malformed, None),
+        ] {
+            let text = format!("{{1,{{{}}},0}}", fields.join(","));
+            let tree = parse_row(text.as_bytes()).unwrap();
+            let rows = [descriptor_row(id.to_owned(), &tree)];
+            let (audit, inputs) = audit_for_model(&rows, true);
+            assert_eq!(audit.rows[0].kind.as_deref(), expected);
+            if expected.is_none() {
+                assert_eq!(audit.misses[id], MetadataExtractionMissReason::Family);
+            }
+            let input = &inputs[id];
+            let Some(Ok(audited)) = input.tree.get() else {
+                panic!("EDS classification discarded the stored tree for {expected:?}");
+            };
+            let indexed = model_tree(Some(input), input.raw.as_bytes(), false).unwrap();
+            assert!(std::sync::Arc::ptr_eq(audited, &indexed));
+        }
+    }
+
+    #[test]
     fn index_reuses_the_selection_only_for_identical_stored_rows() {
         let xml = include_str!("../../../ibcmd-ir/tests/golden/common_module_2_20.xml");
         let profile = ibcmd_format_schema::ProfileId::V8_3_27;
@@ -2164,7 +2293,7 @@ mod tests {
             assert_eq!(command.kind, "CommonModule");
             assert_eq!(command.name, "Модуль");
             assert!(command.use_standard_commands);
-            assert!(eds_export::build(&texts, version.as_str()).is_none());
+            assert!(eds_export::build(&texts, version.as_str(), &plan.inputs).is_none());
             assert!(eds_export::owner_names(&texts).is_empty());
             let stored = rows[0].binary_bytes().unwrap();
             assert!(plan.inputs[id].matches(&stored));

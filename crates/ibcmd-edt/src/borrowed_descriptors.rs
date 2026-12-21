@@ -156,6 +156,12 @@ const COMMON_COMMAND_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
     input: "CommandModule.bsl",
     output: "CommandModule.bsl",
 }];
+const PICTURE_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
+    edt: "picture",
+    designer: "Picture",
+    input: "Picture",
+    output: "Picture.xml",
+}];
 
 fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
     match kind {
@@ -163,6 +169,7 @@ fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
         "ChartOfCharacteristicTypes" => CHART_BLOCKS,
         "Enum" => MANAGER_BLOCKS,
         "CommonCommand" => COMMON_COMMAND_BLOCKS,
+        "CommonPicture" => PICTURE_BLOCKS,
         "Constant" => CONSTANT_BLOCKS,
         _ => &[],
     }
@@ -170,6 +177,7 @@ fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
 
 #[derive(Default)]
 pub(crate) struct BorrowedDescriptors {
+    pub(crate) child_folders: crate::child_folders::ChildFolders,
     descriptors: BTreeMap<String, Descriptor>,
     compounds: BTreeMap<String, (String, Compound)>,
     staged_inputs: BTreeMap<String, Vec<u8>>,
@@ -253,7 +261,16 @@ impl BorrowedDescriptors {
                 {
                     let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
                     let profile = crate::ir_pipeline::profile_from_format_version(version)?;
-                    match Compound::read(family, name, &bytes, directory, &paths, root, profile) {
+                    let owner = format!("{directory}/{name}");
+                    match Compound::read(
+                        family,
+                        &owner,
+                        &bytes,
+                        &paths,
+                        root,
+                        profile,
+                        &mut result.child_folders,
+                    ) {
                         Ok(Some(mut compound)) => {
                             result
                                 .staged_inputs
@@ -312,17 +329,6 @@ impl BorrowedDescriptors {
                 result
                     .adopted_compound_assets
                     .append(&mut descriptor.forms.consumed);
-                if shape.kind == "CommonPicture"
-                    && fs::read_dir(root.join(directory).join(folder))
-                        .map_err(EdtError::source)?
-                        .any(|entry| {
-                            entry.is_err() || entry.is_ok_and(|entry| entry.file_name() != file)
-                        })
-                {
-                    return Err(EdtError::new(format!(
-                        "{path}: unsupported adopted picture body"
-                    )));
-                }
                 if descriptor.shape.kind == "CommonForm" {
                     let relative = format!("{directory}/{folder}/BaseForm/Form.form");
                     if !paths.contains(relative.as_str()) {
@@ -363,7 +369,15 @@ impl BorrowedDescriptors {
                 }
                 for block in known_blocks(shape.kind) {
                     let sidecar = format!("{directory}/{folder}/{}", block.input);
-                    let present = paths.contains(sidecar.as_str());
+                    let present = if shape.kind == "CommonPicture" {
+                        adopted_picture_present(
+                            &root.join(directory).join(folder),
+                            file,
+                            block.input,
+                        )?
+                    } else {
+                        paths.contains(sidecar.as_str())
+                    };
                     let blocks = &mut descriptor.controls.extended_blocks;
                     // EDT synchronizes a chart's manager module as Extended even if empty,
                     // and stores an explicit state independently of the optional module.
@@ -447,6 +461,7 @@ impl BorrowedDescriptors {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.descriptors.is_empty()
+            && self.child_folders.is_empty()
             && self.compounds.is_empty()
             && self.staged_inputs.is_empty()
             && self.ide_suppressions.is_empty()
@@ -497,7 +512,7 @@ impl BorrowedDescriptors {
         for path in self.consumed_asset_paths() {
             fs::remove_file(root.join(path)).map_err(EdtError::source)?;
         }
-        Ok(())
+        self.child_folders.align_stage(root)
     }
 
     pub(crate) fn write_designer(
@@ -594,6 +609,30 @@ impl BorrowedDescriptors {
         }
         Ok(())
     }
+}
+
+// The image codec owns the format and bytes. Only one Picture.<ext>
+// can back this descriptor's state.
+fn adopted_picture_present(dir: &Path, descriptor: &str, stem: &str) -> Result<bool, EdtError> {
+    let mut found = false;
+    for entry in fs::read_dir(dir).map_err(EdtError::source)? {
+        let entry = entry.map_err(EdtError::source)?;
+        if entry.file_name() == descriptor {
+            continue;
+        }
+        let path = entry.path();
+        if found
+            || !entry.file_type().map_err(EdtError::source)?.is_file()
+            || path.file_stem().and_then(|s| s.to_str()) != Some(stem)
+            || path.extension().is_none_or(|ext| ext.is_empty())
+        {
+            return Err(EdtError::new(format!(
+                "{descriptor}: unsupported adopted picture body"
+            )));
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 fn adopted_role_rights(xml: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
@@ -1093,6 +1132,9 @@ impl Descriptor {
         if shape.kind == "CommandGroup" {
             let category = child(root, "category")?.map(leaf_text).transpose()?;
             match category.as_deref() {
+                // EDT omits the default NavigationPanel. Leave it to the same
+                // category projection as an owned group, retaining Checked.
+                None => (),
                 Some(
                     "NavigationPanel" | "FormNavigationPanel" | "ActionsPanel" | "FormCommandBar",
                 ) => (),
@@ -1101,7 +1143,9 @@ impl Descriptor {
                         "unsupported adopted command group category {value}"
                     )));
                 }
-                _ => return Err(EdtError::new("adopted command group has no category value")),
+                Some(_) => {
+                    return Err(EdtError::new("adopted command group has no category value"));
+                }
             }
         }
         if shape.kind == "CommonCommand" {
@@ -1147,6 +1191,7 @@ impl Descriptor {
                 source,
                 paths,
                 version,
+                &crate::child_folders::ChildFolders::default(),
             )?
         } else {
             (codec_root.clone(), Forms::default())
