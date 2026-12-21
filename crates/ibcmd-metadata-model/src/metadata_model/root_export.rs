@@ -2,28 +2,25 @@
 //! `<Configuration>` element of `Configuration.xml`, and the objects the row
 //! lists -- what a name index built from rows needs first.
 //!
-//! The row is read back field by field the way `root.rs` compiles it: every
-//! field `root.rs` derives or keeps constant is checked, so a row this file
-//! decodes compiles back to itself, and a row holding a value no corpus has
-//! shown is refused instead of printed wrong. Properties the row does not
-//! carry at all (`ScriptVariant`, `DataLockControlMode`, ...) are printed at
-//! the only value every corpus has, which is what `root.rs` accepts.
+//! The shared Configuration schema decodes the property tuple. The enclosing
+//! sections, edition-dependent projections and derived fields are checked here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
 
 use super::{
-    ConfigurationShape, DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, SECTIONS,
-    SHARE_REQUEST_TYPE_CLASS_ID, USE_PURPOSE_CLASS_ID, VERSION_8_1_PACKED, Wrapper,
-    permission_flags, permission_table, permissions_of,
+    ConfigurationShape, FUNCTIONALITIES, SECTIONS, SHARE_REQUEST_TYPE_CLASS_ID, VERSION_8_1_PACKED,
+    Wrapper, permission_flags, permission_table, permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize, serialize_row};
-use crate::metadata_model::export::values::{Header, header, localized_element, reference_name};
+use crate::metadata_model::export::values::{Header, header, localized_element};
 use crate::metadata_model::export::{
     Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string, xml_text,
 };
 use crate::metadata_model::xml::Element;
+use ibcmd_format_schema::{FieldId, configuration as cfg};
+use ibcmd_ir::ir::IrValue;
 use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
 
 /// The row taken apart: its identity, the seven sections' contained objects
@@ -784,18 +781,22 @@ fn expect(tuple: &[Brace], index: usize, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn nil_or_reference(
-    tuple: &[Brace],
-    index: usize,
-    kind: &str,
-    context: &ExportContext,
-) -> Result<String> {
-    let uuid = atom(item(tuple, index)?)?.to_ascii_lowercase();
-    let name = reference_name(&uuid, &context.names)?;
-    if !name.is_empty() && !name.starts_with(&format!("{kind}.")) {
-        bail!("Configuration field {index} names {name}, not a {kind}");
+/// Configuration Content follows the explicit export policy. The general
+/// ExportResolver permits raw IDs for a number of unrelated metadata lists.
+struct RootResolver<'a>(&'a crate::metadata_model::export::NameIndex);
+
+impl ibcmd_ir::RefResolver for RootResolver<'_> {
+    fn uuid_of(&self, _name: &str) -> Option<&str> {
+        None
     }
-    Ok(name)
+
+    fn name_of(&self, uuid: &str) -> Option<&str> {
+        self.0.name(uuid)
+    }
+
+    fn allow_raw_unresolved_refs(&self) -> bool {
+        self.0.raw_unresolved_refs()
+    }
 }
 
 fn flag(tuple: &[Brace], index: usize) -> Result<&'static str> {
@@ -1017,62 +1018,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     let compatibility = version_text(compat_26);
     let extension_compatibility = platform.compatibility_mode();
 
-    // Default roles (field 39; field 12 keeps the first of them) and
-    // Configuration <Content> (field 27). Both store design-time reference lists.
-    let read_design_time_references =
-        |index: usize, label: &str| -> Result<(Vec<String>, Vec<String>)> {
-            let node = list(item(t, index)?)?;
-            if number(item(node, 0)?)? != 0 {
-                bail!("the {label} list does not open with 0");
-            }
-            let count = usize::try_from(number(item(node, 1)?)?)
-                .map_err(|_| anyhow!("the {label} list declares a negative item count"))?;
-            if node.len() != 2 + count {
-                bail!(
-                    "the {label} list declares {count} items and holds {}",
-                    node.len() - 2
-                );
-            }
-            let mut resolved = Vec::with_capacity(count);
-            let mut uuids = Vec::with_capacity(count);
-            for entry in &node[2..] {
-                let fields = list(entry)?;
-                if fields.len() != 3 {
-                    bail!(
-                        "a {label} entry has {} fields instead of 3: {}",
-                        fields.len(),
-                        short(entry)
-                    );
-                }
-                if string(item(fields, 0)?)? != "#"
-                    || atom(item(fields, 1)?)? != DESIGN_TIME_REFERENCE_CLASS_ID
-                {
-                    bail!(
-                        "a {label} entry is not a design-time reference: {}",
-                        short(entry)
-                    );
-                }
-                let target = list(item(fields, 2)?)?;
-                if target.len() != 2 || number(item(target, 0)?)? != 1 {
-                    bail!("a {label} reference does not open with 1");
-                }
-                let uuid = atom(item(target, 1)?)?.to_ascii_lowercase();
-                let name = reference_name(&uuid, &context.names)?;
-                uuids.push(uuid);
-                resolved.push(name);
-            }
-            Ok((resolved, uuids))
-        };
-    let (roles, role_uuids) = read_design_time_references(39, "default roles")?;
-    for (uuid, name) in role_uuids.iter().zip(&roles) {
-        if !name.starts_with("Role.") {
-            bail!("default role {uuid} is {name}");
-        }
-    }
-    let main_role = role_uuids.first().map_or(NIL_UUID, String::as_str);
-    expect(t, 12, main_role)?;
-
-    let (mut content_refs, _) = read_design_time_references(27, "content")?;
     // 8.5.4 keeps the legacy design-time links in storage, but
     // publishes an empty Content in both ordinary and managed modes.
     let elevated_legacy = shape == ConfigurationShape::V76
@@ -1082,34 +1027,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
             atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
         );
-    if elevated_legacy {
-        content_refs.clear();
-    }
-
-    // Use purposes.
-    let purposes = list(item(t, 33)?)?;
-    let purpose_count = usize::try_from(number(item(purposes, 0)?)?)
-        .map_err(|_| anyhow!("negative use purpose count"))?;
-    if purpose_count.checked_add(1) != Some(purposes.len()) {
-        bail!(
-            "the use purposes declare {purpose_count} and hold {}",
-            purposes.len() - 1
-        );
-    }
-    let mut use_purposes = el("UsePurposes");
-    for purpose in &purposes[1..] {
-        let fields = list(purpose)?;
-        if string(item(fields, 0)?)? != "#" || atom(item(fields, 1)?)? != USE_PURPOSE_CLASS_ID {
-            bail!("a use purpose is not typed: {}", short(purpose));
-        }
-        let name = match atom(item(fields, 2)?)? {
-            "1" => "PlatformApplication",
-            other => bail!("use purpose {other} has no known name"),
-        };
-        use_purposes
-            .children
-            .push(leaf("v8:Value", name).attr("type", "app:ApplicationUsePurpose"));
-    }
 
     // Mobile functionalities, and the permission fields derived from them.
     let table = list(item(t, 53)?)?;
@@ -1323,86 +1240,129 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             ],
         )?,
     };
-    let modes = [("Use", "0"), ("UseWithWarnings", "1"), ("DontUse", "2")];
+
+    let schema = shape
+        .schema(t.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG));
+    let revision = if shape == ConfigurationShape::V67 {
+        &cfg::V67
+    } else {
+        &schema.revision
+    };
+    let model = ibcmd_ir::brace_codec::decode_tuple_members(
+        t,
+        schema,
+        revision,
+        &RootResolver(&context.names),
+    )?;
+    let refs = |id: FieldId| -> Result<&[String]> {
+        model
+            .get(id)
+            .and_then(IrValue::as_ref_list)
+            .ok_or_else(|| anyhow!("missing {}", id.0))
+    };
+    let roles = refs(cfg::F_DEFAULT_ROLES)?;
+    // Slot 12 mirrors the first UUID of the validated design-time list.
+    let first = if roles.is_empty() {
+        NIL_UUID
+    } else {
+        let slot = cfg::property_slot(cfg::F_DEFAULT_ROLES)
+            .ok_or_else(|| anyhow!("missing default role slot"))?;
+        item(t, slot)?
+            .at(&[2, 2, 1])
+            .and_then(Brace::as_atom)
+            .ok_or_else(|| anyhow!("missing default role UUID"))?
+    };
+    expect(t, 12, &first.to_ascii_lowercase())?;
+    let content = refs(cfg::F_CONTENT)?;
+    let content_refs = if elevated_legacy { &[][..] } else { content };
+
+    let property = |id: FieldId| -> Result<Element> {
+        let name = schema
+            .field(id)
+            .ok_or_else(|| anyhow!("missing field {}", id.0))?
+            .xml
+            .tag;
+        let value = model
+            .get(id)
+            .ok_or_else(|| anyhow!("missing Configuration {name}"))?;
+        match value {
+            IrValue::Ref(value) if crate::metadata_model::types::is_uuid(value) => {
+                bail!("Configuration {name} requires a resolved object name, got {value}");
+            }
+            IrValue::Bool(flag) => Ok(leaf(name, if *flag { "true" } else { "false" })),
+            IrValue::Localized(pairs) => {
+                Ok(el(name).children(pairs.iter().map(|(language, text)| {
+                    el("v8:item")
+                        .child(leaf("v8:lang", language))
+                        .child(leaf("v8:content", text))
+                })))
+            }
+            _ => Ok(leaf(
+                name,
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("expected scalar Configuration {name}"))?,
+            )),
+        }
+    };
 
     let mut p = el("Properties");
     let mut push = |element: Element| p.children.push(element);
     push(leaf("Name", head.name.clone()));
     push(localized_element("Synonym", &head.synonym)?);
     push(leaf("Comment", xml_text(&head.comment)));
-    push(leaf("NamePrefix", xml_text(string(item(t, 2)?)?)));
+    push(property(cfg::F_NAME_PREFIX)?);
     push(leaf(
         "ConfigurationExtensionCompatibilityMode",
         extension_compatibility,
     ));
-    push(leaf(
-        "DefaultRunMode",
-        code(
-            t,
-            21,
-            &[("OrdinaryApplication", "0"), ("ManagedApplication", "1")],
-        )?,
-    ));
-    push(use_purposes);
-    // Field 3 (`1` Russian, `0` English; see the compiler's root layout).
-    push(leaf(
-        "ScriptVariant",
-        code(t, 3, &[("English", "0"), ("Russian", "1")])?,
-    ));
+    super::validate_stored_controls(&model, false)?;
+    push(property(cfg::F_DEFAULT_RUN_MODE)?);
+    let Some(IrValue::EnumList(purposes)) = model.get(cfg::F_USE_PURPOSES) else {
+        bail!("missing Configuration UsePurposes");
+    };
+    push(
+        el("UsePurposes").children(
+            purposes
+                .iter()
+                .map(|name| leaf("v8:Value", name).attr("type", "app:ApplicationUsePurpose")),
+        ),
+    );
+    push(property(cfg::F_SCRIPT_VARIANT)?);
     push(
         el("DefaultRoles").children(
             roles
-                .into_iter()
+                .iter()
                 .map(|role| leaf("xr:Item", role).attr("type", "xr:MDObjectRef")),
         ),
     );
-    push(leaf("Vendor", xml_text(string(item(t, 14)?)?)));
-    push(leaf("Version", xml_text(string(item(t, 15)?)?)));
-    push(leaf(
-        "UpdateCatalogAddress",
-        xml_text(string(item(t, 16)?)?),
-    ));
-    push(leaf("IncludeHelpInContents", include_help_flag(t)?));
-    push(leaf("UseManagedFormInOrdinaryApplication", flag(t, 28)?));
-    push(leaf("UseOrdinaryFormInManagedApplication", flag(t, 29)?));
+    for id in [
+        cfg::F_VENDOR,
+        cfg::F_VERSION,
+        cfg::F_UPDATE_CATALOG_ADDRESS,
+        cfg::F_INCLUDE_HELP_IN_CONTENTS,
+        cfg::F_USE_MANAGED_IN_ORDINARY,
+        cfg::F_USE_ORDINARY_IN_MANAGED,
+    ] {
+        push(property(id)?);
+    }
     push(el("AdditionalFullTextSearchDictionaries"));
-    push(leaf(
-        "CommonSettingsStorage",
-        nil_or_reference(t, 22, "SettingsStorage", context)?,
-    ));
-    push(leaf(
-        "ReportsUserSettingsStorage",
-        nil_or_reference(t, 23, "SettingsStorage", context)?,
-    ));
-    push(leaf(
-        "ReportsVariantsStorage",
-        nil_or_reference(t, 24, "SettingsStorage", context)?,
-    ));
-    push(leaf(
-        "FormDataSettingsStorage",
-        nil_or_reference(t, 25, "SettingsStorage", context)?,
-    ));
+    push(property(cfg::F_COMMON_SETTINGS_STORAGE)?);
+    push(property(cfg::F_REPORTS_USER_SETTINGS_STORAGE)?);
+    push(property(cfg::F_REPORTS_VARIANTS_STORAGE)?);
+    push(property(cfg::F_FORM_DATA_SETTINGS_STORAGE)?);
     push(el("DynamicListsUserSettingsStorage"));
     push(el("URLExternalDataStorage"));
     push(
         el("Content").children(
             content_refs
-                .into_iter()
+                .iter()
                 .map(|item| leaf("xr:Item", item).attr("type", "xr:MDObjectRef")),
         ),
     );
-    push(leaf(
-        "DefaultReportForm",
-        nil_or_reference(t, 30, "CommonForm", context)?,
-    ));
-    push(leaf(
-        "DefaultReportVariantForm",
-        nil_or_reference(t, 31, "CommonForm", context)?,
-    ));
-    push(leaf(
-        "DefaultReportSettingsForm",
-        nil_or_reference(t, 32, "CommonForm", context)?,
-    ));
+    push(property(cfg::F_DEFAULT_REPORT_FORM)?);
+    push(property(cfg::F_DEFAULT_REPORT_VARIANT_FORM)?);
+    push(property(cfg::F_DEFAULT_REPORT_SETTINGS_FORM)?);
     for name in [
         "DefaultReportAppearanceTemplate",
         "DefaultDynamicListSettingsForm",
@@ -1411,10 +1371,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     // Field 37, written by `root.rs` (Управление задачами names
     // `CommonForm.ФормаПоиска` there).
-    push(leaf(
-        "DefaultSearchForm",
-        nil_or_reference(t, 37, "CommonForm", context)?,
-    ));
+    push(property(cfg::F_DEFAULT_SEARCH_FORM)?);
     for name in [
         "DefaultDataHistoryChangeHistoryForm",
         "DefaultDataHistoryVersionDataForm",
@@ -1467,62 +1424,28 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(el("DefaultInterface"));
     if xml_2_21 {
         if shape == ConfigurationShape::V76 {
-            push(localized_element(
-                "Caption",
-                item(t, ConfigurationRecordLayout::V76_CAPTION)?,
-            )?);
-            push(localized_element(
-                "ShortCaption",
-                item(t, ConfigurationRecordLayout::V76_SHORT_CAPTION)?,
-            )?);
+            push(property(cfg::F_CAPTION)?);
+            push(property(cfg::F_SHORT_CAPTION)?);
         } else {
             push(el("Caption"));
             push(el("ShortCaption"));
         }
     }
-    push(leaf(
-        "DefaultStyle",
-        nil_or_reference(t, 9, "Style", context)?,
-    ));
-    push(leaf(
-        "DefaultLanguage",
-        nil_or_reference(
-            t,
-            ibcmd_schema::configuration_root::DEFAULT_LANGUAGE_SLOT,
-            "Language",
-            context,
-        )?,
-    ));
-    // Field 4 is the detailed text, 5 the brief one.
-    push(localized_element("BriefInformation", item(t, 5)?)?);
-    push(localized_element("DetailedInformation", item(t, 4)?)?);
-    push(localized_element("Copyright", item(t, 6)?)?);
-    push(localized_element("VendorInformationAddress", item(t, 7)?)?);
-    push(localized_element(
-        "ConfigurationInformationAddress",
-        item(t, 8)?,
-    )?);
-    push(leaf(
-        "DataLockControlMode",
-        code(
-            t,
-            17,
-            &[
-                ("Automatic", "0"),
-                ("Managed", "1"),
-                ("AutomaticAndManaged", "2"),
-            ],
-        )?,
-    ));
-    push(leaf(
-        "ObjectAutonumerationMode",
-        code(t, 19, &[("AutoFree", "0"), ("NotAutoFree", "1")])?,
-    ));
-    push(leaf("ModalityUseMode", code(t, 36, &modes)?));
-    push(leaf(
-        "SynchronousPlatformExtensionAndAddInCallUseMode",
-        code(t, 41, &modes)?,
-    ));
+    push(property(cfg::F_DEFAULT_STYLE)?);
+    push(property(cfg::F_DEFAULT_LANGUAGE)?);
+    for id in [
+        cfg::F_BRIEF_INFORMATION,
+        cfg::F_DETAILED_INFORMATION,
+        cfg::F_COPYRIGHT,
+        cfg::F_VENDOR_INFO_ADDRESS,
+        cfg::F_CONFIG_INFO_ADDRESS,
+        cfg::F_DATA_LOCK_CONTROL_MODE,
+        cfg::F_OBJECT_AUTONUMERATION_MODE,
+        cfg::F_MODALITY_USE_MODE,
+        cfg::F_SYNC_CALL_USE_MODE,
+    ] {
+        push(property(id)?);
+    }
     push(leaf("InterfaceCompatibilityMode", interface_compatibility));
     if xml_2_21 {
         push(leaf(

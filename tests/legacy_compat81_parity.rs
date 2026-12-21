@@ -877,7 +877,8 @@ fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
         if legacy {
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("Несоответствие режима совместимости")
+                    .contains("Несоответствие режима совместимости"),
+                "{output:?}"
             );
             assert!(database.config_rows("CONFIG").unwrap().is_empty());
             assert!(!database.config_rows("CONFIGSAVE").unwrap().is_empty());

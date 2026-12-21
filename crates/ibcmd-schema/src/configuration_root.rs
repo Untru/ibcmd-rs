@@ -157,11 +157,9 @@ impl ExtensionRootVersionLayout {
     pub const BRIEF_INFORMATION: usize = 5;
     pub const VERSION: usize = 15;
     pub const DEFAULT_ROLES: usize = 39;
-    pub const DEFAULT_ROLES_PROPERTY_GUID: &'static str = "6a447e3f-d9d7-4c97-a239-87e3fe6d8055";
-    pub const ROLE_CLASS_GUID: &'static str = "157fa490-4ce9-11d4-9415-008048da11f9";
 
-    /// The complete V68 legacy tuple and the native V76 8.5 tuple are
-    /// independently witnessed. The discriminator is not a member count.
+    /// V79 adds one collection to V76 and four fields to its properties.
+    /// The discriminator is not a member count.
     pub fn accepts(
         payload_fields: usize,
         members: &str,
@@ -170,7 +168,7 @@ impl ExtensionRootVersionLayout {
     ) -> bool {
         matches!(
             (payload_fields, members, properties_fields, tag),
-            (28, "25", 61, "68") | (29, "26", 77, "76")
+            (28, "25", 61, "68") | (29, "26", 77, "76") | (30, "27", 81, "79")
         )
     }
 }

@@ -450,18 +450,8 @@ pub(crate) fn compile_descriptor_with_reference(
                 });
         }
     }
-    // Auto has a third extension-only representation; the ordinary root
-    // encoder accepts the first two. Replace its field after encoding.
-    if kind == "Configuration" {
-        if let Some(p) = element.children.iter_mut().find(|e| e.name == "Properties") {
-            if let Some(mode) = p
-                .children
-                .iter_mut()
-                .find(|e| e.name == "DefaultRunMode" && e.text == "Auto")
-            {
-                mode.text = "ManagedApplication".into();
-            }
-        }
+    if kind == "Configuration" && !is_extension_root(original) {
+        bail!("missing extension purpose or implicit patch markers");
     }
     let object = ObjectXml {
         element: &element,
@@ -488,56 +478,11 @@ pub(crate) fn compile_descriptor_with_reference(
         if let Some(header) = headers.remove(&object.uuid) {
             headers.insert(module.to_string(), header);
         }
-        let fields = at_mut(&mut row, &[3, 1, 1])?
-            .as_list_mut()
-            .context("configuration properties tuple")?;
-        let p = original
-            .child("Properties")
-            .context("configuration properties")?;
-        fields[42] = Brace::str(p.child_text("NamePrefix").unwrap_or_default());
-        fields[43] = Brace::num(packed_version(
-            p.child_text("ConfigurationExtensionCompatibilityMode")
-                .unwrap_or_default(),
-        )? as i64);
-        fields[44] = Brace::num(match p.child_text("ConfigurationExtensionPurpose") {
-            Some("Patch") => 0,
-            None if implicit_patch_root(original) => 0,
-            Some("Customization") => 1,
-            Some("AddOn") => 2,
-            other => bail!("unknown extension purpose {other:?}"),
-        });
-        fields[49] = Brace::flag(
-            p.child_text("KeepMappingToExtendedConfigurationObjectsByIDs") == Some("true"),
-        );
-        if p.child_text("DefaultRunMode") == Some("Auto") {
-            fields[21] = Brace::num(2);
-        }
     }
     replace_headers(&mut row, &headers)?;
     Ok((serialize_row(&row), warnings))
 }
 
-fn packed_version(text: &str) -> Result<u32> {
-    let parts = text
-        .strip_prefix("Version")
-        .context("extension compatibility must be VersionX_Y_Z")?
-        .split('_')
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if parts.len() != 3 || parts[1] > 99 || parts[2] > 99 {
-        bail!("invalid extension compatibility {text}");
-    }
-    Ok(parts[0] * 10000 + parts[1] * 100 + parts[2])
-}
-fn at_mut<'a>(mut row: &'a mut Brace, path: &[usize]) -> Result<&'a mut Brace> {
-    for &i in path {
-        row = row
-            .as_list_mut()
-            .and_then(|l| l.get_mut(i))
-            .ok_or_else(|| anyhow!("missing compiled tuple at {path:?}"))?;
-    }
-    Ok(row)
-}
 fn normalize_values(e: &mut Element) {
     for child in &mut e.children {
         normalize_values(child);

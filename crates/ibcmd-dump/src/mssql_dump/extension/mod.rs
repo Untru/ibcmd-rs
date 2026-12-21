@@ -77,11 +77,7 @@ const STATE_NOTIFY: u8 = 4;
 
 /// Property id every adopted object lists when the platform prints
 /// `ExtendedConfigurationObject` for it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "moved verbatim in #559; cleanup later")
-)]
-pub(crate) const EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
+pub(crate) use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
 
 /// The adoption state of one md header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -551,7 +547,7 @@ impl ExtensionContext {
 
     pub(crate) fn inherited_common_form_type(&self, uuid: &str) -> Option<super::DeclaredFormType> {
         let form = self.adopted(uuid)?;
-        if form.controls(ibcmd_schema::metadata_kind::COMMON_FORM_TYPE_PROPERTY_ID) {
+        if form.controls(properties::guid_for("CommonForm", "FormType")?) {
             return None;
         }
         let main_uuid = form
@@ -1978,7 +1974,7 @@ pub fn normalize_reference_descriptor(
         for (guid, state) in header.properties {
             if state == STATE_NOT_CONTROLLED {
                 uncontrolled.push(guid);
-            } else if guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY) {
+            } else if guid.eq_ignore_ascii_case(EXTENDED_OBJECT_PROPERTY) {
                 implicit_base = None;
             }
         }
@@ -2288,6 +2284,36 @@ fn project_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controlled_common_form_type_does_not_inherit_the_base_declaration() {
+        use super::super::DeclaredFormType::Ordinary;
+        use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+        let form = "10000000-0000-4000-8000-000000000001";
+        let base = "10000000-0000-4000-8000-000000000002";
+        let guid = "e3331ed0-3854-478d-b6b5-4f14acdd6edb";
+        let indexes = ResolvedIndexes {
+            common_form_types: [(base.to_owned(), Ordinary)].into(),
+            ..Default::default()
+        };
+        for (state, expected) in [("0", Some(Ordinary)), ("2", None), ("3", None)] {
+            let header = adopted_header_from_fields(
+                form,
+                &["1", "1", guid, state, base, "0"],
+                MdHeaderRevision::V3,
+            )
+            .unwrap();
+            let indexes = indexes.clone();
+            let provider: BaseIndexProvider = Arc::new(move || Some(indexes.clone()));
+            let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+            assert_eq!(
+                context.inherited_common_form_type(form),
+                expected,
+                "{state}"
+            );
+        }
+    }
 
     #[test]
     fn conflicting_uncontrolled_properties_are_rejected_before_root_projection() {
