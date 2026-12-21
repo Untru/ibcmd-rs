@@ -390,40 +390,38 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
             continue;
         };
         for uuid in tables {
-            child_full_name(&mut names, &by_name, &uuid, &root.full_name);
+            index_child(&mut names, &by_name, &uuid, &root.full_name);
         }
         for uuid in cubes {
-            let Some(cube_full) = child_full_name(&mut names, &by_name, &uuid, &root.full_name)
+            let Some((cube_full, cube)) = index_child(&mut names, &by_name, &uuid, &root.full_name)
             else {
-                continue;
-            };
-            let Some(cube_row) = by_name.get(uuid.as_str()) else {
                 continue;
             };
             let Ok(dimensions) =
-                external_data_source_children::dimension_table_refs(&cube_row.text)
+                external_data_source_children::dimension_table_refs_from_row(&cube)
             else {
                 continue;
             };
+            drop(cube);
             for dimension in dimensions {
-                child_full_name(&mut names, &by_name, &dimension, &cube_full);
+                index_child(&mut names, &by_name, &dimension, &cube_full);
             }
         }
     }
     names
 }
 
-fn child_full_name(
+fn index_child(
     names: &mut BTreeMap<String, String>,
     by_name: &HashMap<&str, &MetadataTextRow>,
     uuid: &str,
     owner: &str,
-) -> Option<String> {
+) -> Option<(String, Brace)> {
     let row = by_name.get(uuid)?;
     let tree = parse_row(row.text.as_bytes()).ok()?;
     let (_, object) = child_names(&tree, uuid, owner)?;
     names.insert(uuid.to_string(), object.full_name.clone());
-    Some(object.full_name)
+    Some((object.full_name, tree))
 }
 
 #[cfg(test)]
@@ -611,6 +609,44 @@ mod tests {
                 assert_eq!(dirs.len(), if complete { 4 } else { 2 });
             }
         }
+    }
+
+    #[test]
+    fn partial_owners_follow_the_current_cube_dimension_list() {
+        use ibcmd_schema::external_data_source_children::CUBE_DIMENSION_TABLES_COLLECTION;
+
+        const CUBE_ID: &str = "959bb0a7-39af-49f7-97cd-b9702bcf6cf0";
+        const DIM_ID: &str = "79581bb0-b72d-43bb-b988-8f45c602139a";
+        // The missing table prevents a full export, but the cube chain is intact.
+        let mut rows = [
+            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            row(CUBE_ID, CUBE),
+            row(DIM_ID, DIMENSION),
+        ];
+        assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_none());
+        let indexes = super::super::build_metadata_object_reference_indexes_from_texts(&rows);
+        assert_eq!(
+            indexes.references[DIM_ID],
+            "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.DimensionTable.ТаблицаИзмерения1"
+        );
+        let sources = SourceRows::new(&rows, None);
+        let cube_dir = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1");
+        assert_eq!(
+            sources.owner_dirs()[DIM_ID],
+            cube_dir.join("DimensionTables/ТаблицаИзмерения1")
+        );
+
+        let list = format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},1,{DIM_ID}}}");
+        rows[1].text = CUBE.replace(&list, &format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},0}}"));
+        let sources = SourceRows::new(&rows, None);
+        assert_eq!(sources.owner_dirs()[CUBE_ID], cube_dir);
+        assert!(!sources.owner_dirs().contains_key(DIM_ID));
+
+        rows[1].text = CUBE.replace(
+            &list,
+            &format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},2,{DIM_ID}}}"),
+        );
+        assert!(!owner_names(&rows).contains_key(DIM_ID));
     }
 
     #[test]
