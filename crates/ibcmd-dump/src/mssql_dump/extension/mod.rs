@@ -1691,7 +1691,7 @@ pub fn read_base_descriptor_sources(
     let rows = super::fetch::fetch_metadata_rows(sql, database, "Config")?;
     let (audit, mut inputs) = super::audit_for_model(&rows, !ids.is_empty());
     let texts = audit.rows;
-    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    let objects = super::refs::build_metadata_object_reference_indexes_with_inputs(&texts, &inputs);
     if ids.is_empty() {
         return Ok(BaseDescriptorSources {
             references: objects.references,

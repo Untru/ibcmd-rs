@@ -1,3 +1,4 @@
+use super::model_export::{DescriptorInput, DescriptorInputs};
 use super::{
     BTreeMap, BTreeSet, ConfigRow, ConfigurationContainedObject, ConfigurationRootChildObject,
     ConfigurationRootLayout, ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
@@ -21,19 +22,18 @@ use super::{
     nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
     owned_form_uuid_values_matching, parallel, parse_1c_bool_field, parse_1c_quoted_string,
     parse_chart_direct_object_reference, parse_document_journal_registered_documents,
-    parse_enum_values_from_text, parse_exchange_plan_u32, parse_generated_metadata_reference_owner,
-    parse_help_blob_pages, parse_http_service_url_templates_from_text,
-    parse_information_register_child_value_types, parse_information_register_dimension_payload,
-    parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_information_register_uuid,
-    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
-    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
-    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
-    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
-    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
-    uuid_like_values,
+    parse_exchange_plan_u32, parse_generated_metadata_reference_owner, parse_help_blob_pages,
+    parse_http_service_url_templates_from_text, parse_information_register_child_value_types,
+    parse_information_register_dimension_payload, parse_information_register_non_zero_uuid,
+    parse_information_register_owner_fields, parse_information_register_owner_header,
+    parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
+    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
+    parse_uuid_field, preceding_metadata_header_for_code,
+    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
+    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
-use ibcmd_format_schema::{basic_db_object as db, catalog, constant};
+use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 #[allow(dead_code)]
@@ -1042,6 +1042,23 @@ impl ReferenceSink for ReferenceOps {
     }
 }
 
+/// Enum commands and values share an owner, but only the collection class
+/// identifies which kind of name each child contributes. The name pass
+/// checks the complete collection framing before exposing any of them.
+fn enum_child_names(
+    row: &MetadataTextRow,
+    input: Option<&DescriptorInput>,
+) -> Vec<(String, String)> {
+    use ibcmd_metadata_model::metadata_model::export::object_names;
+
+    match super::metadata::descriptor_tree(&row.text, input)
+        .and_then(|tree| object_names(enum_object::KIND, &tree))
+    {
+        Ok(names) if names.uuid.eq_ignore_ascii_case(&row.file_name) => names.children,
+        _ => Vec::new(),
+    }
+}
+
 /// A row's nested children, each with its marker offset and the reference
 /// [`standalone_child_reference`] gives it without form or template
 /// references (what the object reference index reads). The standalone
@@ -1056,6 +1073,10 @@ pub(super) fn child_references_by_row(rows: &[MetadataTextRow]) -> Vec<Option<Ro
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             return None;
         };
+        if kind == enum_object::KIND {
+            // Both indexes already get these children from enum_child_names.
+            return Some(Vec::new());
+        }
         let empty_form_refs = BTreeMap::new();
         let empty_template_refs = BTreeMap::new();
         let _brace_jumps = register_brace_jumps([row.text.as_str()]);
@@ -1085,7 +1106,18 @@ pub(super) fn child_references_by_row(rows: &[MetadataTextRow]) -> Vec<Option<Ro
 pub(super) fn build_metadata_object_reference_indexes_from_texts(
     rows: &[MetadataTextRow],
 ) -> MetadataObjectReferenceIndexes {
-    build_metadata_object_reference_indexes_with_children(rows, &child_references_by_row(rows))
+    build_metadata_object_reference_indexes_with_inputs(rows, &DescriptorInputs::default())
+}
+
+pub(super) fn build_metadata_object_reference_indexes_with_inputs(
+    rows: &[MetadataTextRow],
+    inputs: &DescriptorInputs,
+) -> MetadataObjectReferenceIndexes {
+    build_metadata_object_reference_indexes_with_children(
+        rows,
+        &child_references_by_row(rows),
+        inputs,
+    )
 }
 
 /// [`build_metadata_object_reference_indexes_from_texts`] over children
@@ -1093,6 +1125,7 @@ pub(super) fn build_metadata_object_reference_indexes_from_texts(
 pub(super) fn build_metadata_object_reference_indexes_with_children(
     rows: &[MetadataTextRow],
     children: &[Option<RowChildReferences>],
+    inputs: &DescriptorInputs,
 ) -> MetadataObjectReferenceIndexes {
     let mut index = MetadataObjectReferenceIndexes::default();
     let subsystem_refs = build_subsystem_source_reference_index_from_texts(rows);
@@ -1103,7 +1136,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
     let per_row = |(row, children): (&MetadataTextRow, &Option<RowChildReferences>)| {
-        object_references_of_row(row, &subsystem_refs, &eds_names, children.as_ref())
+        object_references_of_row(row, &subsystem_refs, &eds_names, children.as_ref(), inputs)
     };
     let found = parallel::install(|| {
         rows.par_iter()
@@ -1133,6 +1166,7 @@ fn object_references_of_row(
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
     eds_names: &BTreeMap<String, String>,
     children: Option<&RowChildReferences>,
+    inputs: &DescriptorInputs,
 ) -> ReferenceOps {
     let mut index = ReferenceOps::default();
     {
@@ -1155,13 +1189,11 @@ fn object_references_of_row(
             format!("{kind}.{}", header.name)
         };
         index.insert(row.file_name.clone(), reference.clone());
-        if kind == "Enum" {
-            for value in parse_enum_values_from_text(&row.text) {
-                index.insert(
-                    value.uuid,
-                    format!("Enum.{}.EnumValue.{}", header.name, value.name),
-                );
+        if kind == enum_object::KIND {
+            for (name, uuid) in enum_child_names(row, inputs.get(&row.file_name)) {
+                index.insert(uuid, name);
             }
+            return index;
         }
         for command in nested_command_headers_for_owner_from_text(kind, &row.text, &row.file_name) {
             index.insert(
@@ -1644,15 +1676,13 @@ pub(super) fn build_standalone_object_reference_index_from_texts(
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             continue;
         };
-        if kind == "Enum" {
-            for value in parse_enum_values_from_text(&row.text) {
-                if required_refs.contains(&value.uuid) {
-                    index.insert(
-                        value.uuid,
-                        format!("Enum.{}.EnumValue.{}", header.name, value.name),
-                    );
+        if kind == enum_object::KIND {
+            for (name, uuid) in enum_child_names(row, None) {
+                if required_refs.contains(&uuid) {
+                    index.insert(uuid, name);
                 }
             }
+            continue;
         }
         if kind == "HTTPService" {
             insert_required_http_service_child_role_refs(
@@ -1745,6 +1775,9 @@ pub(super) fn build_standalone_content_references_for_uuids(
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             continue;
         };
+        if kind == enum_object::KIND {
+            continue;
+        }
         for (child, marker_start) in
             nested_headers_with_offsets_matching_uuids(&row.text, &row.file_name, required_refs)
         {

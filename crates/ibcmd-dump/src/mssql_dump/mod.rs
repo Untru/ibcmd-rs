@@ -3459,7 +3459,8 @@ fn dump_table_rows_with_options_mode(
         reused_references,
         resolutions: _object_ref_resolutions,
     } = if extract_metadata_xml || needs_source_layout_refs {
-        let mut indexes = build_metadata_object_reference_indexes_from_texts(metadata_texts);
+        let mut indexes =
+            build_metadata_object_reference_indexes_with_inputs(metadata_texts, &descriptor_inputs);
         if let Some(foreign) = foreign {
             for (uuid, reference) in &foreign.objects {
                 indexes.or_insert(uuid.clone(), reference.clone());
@@ -4859,16 +4860,12 @@ fn dump_table_rows_streamed(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
+    let inputs = model_plan
+        .as_ref()
+        .map_or(&descriptor_inputs, |plan| &plan.inputs);
     let eds_export = (extract_metadata_xml && !inventory_only)
-        .then(|| {
-            let inputs = model_plan
-                .as_ref()
-                .map_or(&descriptor_inputs, |plan| &plan.inputs);
-            eds_export::build(&index_metadata_texts, source_version.as_str(), inputs)
-        })
+        .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
-    // A partial export without a model plan needs no more audited trees.
-    drop(descriptor_inputs);
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -4997,7 +4994,11 @@ fn dump_table_rows_streamed(
     {
         let children = row_children();
         detail_ms(&mut timings, "object_refs.children", detail_started);
-        build_metadata_object_reference_indexes_with_children(&index_metadata_texts, children)
+        build_metadata_object_reference_indexes_with_children(
+            &index_metadata_texts,
+            children,
+            inputs,
+        )
     } else if needs_standalone_refs {
         MetadataObjectReferenceIndexes::from_legacy(
             &build_standalone_object_reference_index_from_texts(
@@ -5011,6 +5012,8 @@ fn dump_table_rows_streamed(
     } else {
         MetadataObjectReferenceIndexes::default()
     };
+    // A partial export without a model plan needs no more audited trees.
+    drop(descriptor_inputs);
     detail_ms(&mut timings, "object_refs.index", detail_started);
     let detail_started = PartClock::start();
     let configuration_root_object_refs = if extract_metadata_xml {
@@ -14388,50 +14391,6 @@ fn parse_document_journal_registered_documents(
 /// The two standard attributes every enumeration declares; the record stores
 /// `Order` and `Ref` in that order under these markers.
 const ENUM_STANDARD_ATTRIBUTES: [(&str, &str); 2] = [("-3", "Order"), ("-2", "Ref")];
-
-fn parse_enum_values_from_text(text: &str) -> Vec<MetadataHeader> {
-    let Some(root_fields) = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0) else {
-        return Vec::new();
-    };
-    root_fields
-        .iter()
-        .rev()
-        .find_map(|field| parse_enum_values(field))
-        .unwrap_or_default()
-}
-
-fn parse_enum_values(text: &str) -> Option<Vec<MetadataHeader>> {
-    let fields = split_1c_braced_fields(text, 0)?;
-    let count = fields.get(1)?.trim().parse::<usize>().ok()?;
-    if count == 0 || fields.len() < count + 2 {
-        return None;
-    }
-    let values = fields
-        .iter()
-        .skip(2)
-        .take(count)
-        .filter_map(|field| parse_enum_value_header(field))
-        .collect::<Vec<_>>();
-    if values.len() == count {
-        Some(values)
-    } else {
-        None
-    }
-}
-
-fn parse_enum_value_header(text: &str) -> Option<MetadataHeader> {
-    // Both header-tuple spellings `parse_metadata_header_from_text` reads:
-    // `{1,0,<uuid>}` and the older `{0,0,<uuid>}`.
-    let uuid_start = ["{1,0,", "{0,0,"]
-        .into_iter()
-        .find_map(|marker| text.find(marker).map(|start| start + marker.len()))?;
-    let uuid_end = uuid_start + 36;
-    let uuid = text.get(uuid_start..uuid_end)?;
-    if !is_uuid_text(uuid) {
-        return None;
-    }
-    parse_metadata_header_from_text(text, uuid)
-}
 
 /// A bound that is not a string (`{"N",0}`) travels as the string bound does,
 /// behind this marker, the XML type and the marker again.
