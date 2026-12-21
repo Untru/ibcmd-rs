@@ -228,6 +228,10 @@ pub const REGISTER_RESOURCE: ClassSchema = ClassSchema {
     edt_order: None,
 };
 
+/// The wrapped header follows seven generated type pairs in every
+/// `InformationRegister` owner revision.
+pub const INFORMATION_REGISTER_HEADER_INDEX: usize = 15;
+
 /// Classifies a register metadata owner record by its numeric revision code,
 /// slot count, and wrapped-header slot index (`(kind_name, source_folder)`),
 /// covering both current and historical revisions cleanly without colliding
@@ -240,7 +244,8 @@ pub fn owner_kind_and_folder(
     header_index: Option<usize>,
 ) -> Option<(&'static str, &'static str)> {
     let tag = code.to_string();
-    if header_index == Some(15) && crate::information_register::is_known_owner_revision(&tag, arity)
+    if header_index == Some(INFORMATION_REGISTER_HEADER_INDEX)
+        && crate::information_register::is_known_owner_revision(&tag, arity)
     {
         return Some(("InformationRegister", "InformationRegisters"));
     }

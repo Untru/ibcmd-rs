@@ -39,9 +39,10 @@ mod strings;
 mod xml;
 
 pub use braced::{
-    BRACE_JUMPS_MIN_TEXT, BraceJumpsGuard, expect_comma_at, for_each_1c_braced_field,
-    register_brace_jumps, registered_header_marker, scan_1c_braced_value, skip_ascii_ws_at,
-    split_1c_braced_fields, split_1c_braced_fields_bounded, split_1c_braced_sequence,
+    BRACE_JUMPS_MIN_TEXT, BraceJumpsGuard, CURRENT_HEADER_PREFIX, LEGACY_HEADER_PREFIX,
+    expect_comma_at, for_each_1c_braced_field, register_brace_jumps, registered_header_marker,
+    scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields, split_1c_braced_fields_bounded,
+    split_1c_braced_sequence,
 };
 pub use fields::{
     base64_value, decode_base64_mime, decode_base64_mime_lenient, encode_base64,

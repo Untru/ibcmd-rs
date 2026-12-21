@@ -444,18 +444,20 @@ const IR_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
     CHOICE_HISTORY_ON_INPUT_FIELD,
 ];
 
+pub(crate) const MASTER_FIELD: FieldSpec = bool_field(
+    F_MASTER,
+    "25160ea0-0ab1-11d6-a3c7-0050bae0a776",
+    "Master",
+    "master",
+    "false",
+    "false",
+);
+
 const IR_DIMENSION_OWN_FIELDS: &[FieldSpec] = &[
     FILL_FROM_FILLING_VALUE_FIELD,
     FILL_VALUE_FIELD,
     CHOICE_HISTORY_ON_INPUT_FIELD,
-    bool_field(
-        F_MASTER,
-        "25160ea0-0ab1-11d6-a3c7-0050bae0a776",
-        "Master",
-        "master",
-        "false",
-        "false",
-    ),
+    MASTER_FIELD,
     bool_field(
         F_MAIN_FILTER,
         "4125495d-294b-4cf7-85d3-0809d578fe07",

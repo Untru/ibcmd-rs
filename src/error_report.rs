@@ -1507,15 +1507,17 @@ impl FailureOutput<'_> {
     ) -> Option<&'a str> {
         // A private upload offer would make redirected JSON invalid and
         // expose the upload capability in the caller's diagnostic logs.
-        // The native export protocol also requires byte-exact redirected stderr.
-        let export = matches!(
+        // Native apply and export diagnostics must end with the platform's
+        // final status line when consumed by a script.
+        let native_diagnostics = matches!(
             command,
-            "infobase config export"
+            "infobase config apply"
+                | "infobase config export"
                 | "infobase config export info"
                 | "infobase config export status"
                 | "infobase config export objects"
         );
-        if !terminal && (matches!(self, Self::JsonStderr(_)) || export) {
+        if !terminal && (matches!(self, Self::JsonStderr(_)) || native_diagnostics) {
             return None;
         }
         response.upload_token.as_deref()
@@ -1637,15 +1639,16 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn redirected_export_queries_keep_their_original_diagnostics() {
+    fn redirected_config_commands_keep_their_original_diagnostics() {
         let reply: RunResponse =
             serde_json::from_str(r#"{"ok":true,"upload_token":"example"}"#).unwrap();
         for command in [
+            "infobase config apply",
             "infobase config export status",
             "infobase config export info",
             "infobase config export objects",
         ] {
-            let output = FailureOutput::Text("export query error");
+            let output = FailureOutput::Text("configuration error");
             assert_eq!(
                 output.telemetry_upload_token(&reply, command, false),
                 None,

@@ -1,10 +1,20 @@
 use super::*;
+use ibcmd_metadata_model::metadata_model::index::kind_of_collection;
+use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
+    use ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout;
     matches!(parse_metadata_object_code(text), Some(0 | 1 | 4 | 13))
-        && (contains_wrapped_metadata_object_code(text, 13, uuid)
-            || contains_wrapped_metadata_object_code(text, 14, uuid)
-            || contains_wrapped_metadata_object_code(text, 15, uuid))
+        && metadata_header_identities(text).any(|(identity, id)| {
+            // The identity opens the header, which opens the form record.
+            // A reference elsewhere in a bot or picture must not claim its stream.
+            id == uuid
+                && enclosing_counted_block_start(text, identity.start)
+                    .and_then(|header| enclosing_counted_block_start(text, header))
+                    .and_then(|form| split_1c_braced_fields(text, form))
+                    .and_then(|fields| FormMetadataRecordLayout::from_fields(&fields))
+                    .is_some_and(|layout| layout.application_purposes_slot.is_none())
+        })
 }
 
 pub(super) fn owned_form_uuid_values_matching(
@@ -100,31 +110,41 @@ pub(super) fn metadata_kind_uses_simple_form_template_child_objects(kind: &str) 
     )
 }
 pub(super) fn form_source_reference_name(form_ref: &FormSourceReference) -> Option<String> {
-    let parts = form_ref
-        .relative_path
-        .iter()
-        .filter_map(|part| part.to_str())
-        .collect::<Vec<_>>();
-    if parts.len() == 2 && parts.first() == Some(&"CommonForms") {
-        let form_name = Path::new(parts[1]).file_stem()?.to_str()?;
-        return Some(format!("CommonForm.{form_name}"));
+    let path = &form_ref.relative_path;
+    let name = path.file_stem()?.to_str()?;
+    if kind_of_collection(path.parent()?.to_str()?) == Some(COMMON_FORM_KIND) {
+        return Some(format!("{COMMON_FORM_KIND}.{name}"));
     }
-    if parts.len() == 4 && parts.get(2) == Some(&"Forms") {
-        let owner_kind = metadata_kind_for_source_folder(parts[0])?;
-        let owner_name = parts[1];
-        let form_name = Path::new(parts[3]).file_stem()?.to_str()?;
-        return Some(format!("{owner_kind}.{owner_name}.Form.{form_name}"));
-    }
-    None
+    let owner = form_owner_reference_name(form_ref)?;
+    Some(format!("{owner}.Form.{name}"))
 }
+
 pub(super) fn form_owner_reference_name(form_ref: &FormSourceReference) -> Option<String> {
-    let reference = form_source_reference_name(form_ref)?;
-    let parts = reference.split('.').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [owner_kind, owner_name, "Form", _] => Some(format!("{owner_kind}.{owner_name}")),
-        _ => None,
+    let forms = form_ref.relative_path.parent()?;
+    if kind_of_collection(forms.file_name()?.to_str()?) != Some(FORM_KIND) {
+        return None;
     }
+    let mut parts = forms.parent()?.iter();
+    let folder = parts.next()?.to_str()?;
+    let name = parts.next()?.to_str()?;
+    if folder != ibcmd_schema::external_data_source::COLLECTION {
+        let kind = metadata_kind_for_source_folder(folder)?;
+        return parts.next().is_none().then(|| format!("{kind}.{name}"));
+    }
+
+    // EDS forms keep the same owner chain as the descriptor directory.
+    let mut owner = format!("{}.{name}", ibcmd_schema::external_data_source::KIND);
+    while let Some(child) = parts.next() {
+        let kind = kind_of_collection(child.to_str()?)?;
+        if !ibcmd_schema::external_data_source_children::is_child_kind(kind) {
+            return None;
+        }
+        let child_name = parts.next()?.to_str()?;
+        owner.push_str(&format!(".{kind}.{child_name}"));
+    }
+    Some(owner)
 }
+
 pub(super) fn metadata_kind_for_source_folder(folder: &str) -> Option<&'static str> {
     match folder {
         "Catalogs" => Some("Catalog"),

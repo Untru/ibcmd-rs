@@ -48,6 +48,14 @@ pub const F_TASK: FieldId = FieldId("BusinessProcess.Task");
 pub const F_CREATE_TASK_IN_PRIVILEGED_MODE: FieldId =
     FieldId("BusinessProcess.CreateTaskInPrivilegedMode");
 
+pub(crate) const TASK_FIELD: FieldSpec = ref_field(
+    F_TASK,
+    "e0084c38-04d3-4089-a4f0-40735edd1528",
+    Some("Task"),
+    "Task",
+    "task",
+);
+
 const OWN_FIELDS: &[FieldSpec] = &[
     EDIT_TYPE_FIELD,
     DEFAULT_OBJECT_FORM_FIELD,
@@ -93,13 +101,7 @@ const OWN_FIELDS: &[FieldSpec] = &[
         "Nonperiodical",
         "Nonperiodical",
     ),
-    ref_field(
-        F_TASK,
-        "e0084c38-04d3-4089-a4f0-40735edd1528",
-        Some("Task"),
-        "Task",
-        "task",
-    ),
+    TASK_FIELD,
     bool_field(
         F_CREATE_TASK_IN_PRIVILEGED_MODE,
         "02d45043-49d5-4de9-bc4e-9dce8415e464",

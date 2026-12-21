@@ -289,6 +289,19 @@ pub const OWNER_REVISIONS: &[RevisionSpec] = &[
     },
 ];
 
+/// These stored plans share the generated type pairs, ThisNode and header.
+/// Keep their unverified property tails out of `OWNER_REVISIONS`, which also
+/// drives full descriptor decoding and writing.
+pub fn identity_only_slots(tag: &str, arity: usize) -> Option<&'static [SlotAccounting]> {
+    if !matches!((tag, arity), ("31" | "32", 45) | ("33", 46)) {
+        return None;
+    }
+    let header = OWNER_REV_37_SLOTS
+        .iter()
+        .position(|slot| matches!(slot, SlotAccounting::Header))?;
+    OWNER_REV_37_SLOTS.get(..=header)
+}
+
 /// UUID-sorted collections on an `ExchangePlan` row.
 pub const COLLECTIONS: &[DbCollectionSpec] = &[
     DbCollectionSpec {

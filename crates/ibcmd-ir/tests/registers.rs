@@ -185,6 +185,69 @@ fn accounting_attribute_requires_the_reserved_tail_only_in_modern_rows() -> Resu
 }
 
 #[test]
+fn accumulation_resource_revision_four_preserves_the_full_xml() -> Result<()> {
+    use ibcmd_format_schema::{accumulation_register as accum, basic_feature::F_TYPE};
+
+    fn wrapper(row: &mut Brace) -> &mut Vec<Brace> {
+        let resources = row
+            .as_list_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| {
+                item.at(&[0]).and_then(Brace::as_atom)
+                    == Some(accum::ACCUMULATION_REGISTER_RESOURCE_CLASS)
+            })
+            .unwrap();
+        resources.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0]
+            .as_list_mut()
+            .unwrap()
+    }
+
+    let profile = ProfileId::V8_3_27;
+    let resolver = MapResolver::default();
+    for adopted in [false, true] {
+        let mut register = descriptor(Kind::AccumulationRegister, 1, profile)?;
+        if adopted {
+            register.set(F_OBJECT_BELONGING, IrValue::Str("Adopted".into()));
+            register.set(F_EXTENDED_OBJECT, IrValue::Uuid(id(42)));
+        }
+        let mut resource = descriptor(Kind::AccumulationRegisterResource, 2, profile)?;
+        resource.set(F_NAME, IrValue::Str("Amount".into()));
+        resource.set(
+            F_TYPE,
+            IrValue::TypePattern(ibcmd_restructure::brace::parse_row(
+                br#"{"Pattern",{"N",15,2,0}}"#,
+            )?),
+        );
+        register.children.push(resource);
+        let spec = db_wire_spec(register.kind).unwrap();
+        let mut row = encode_db_object_row(
+            &register,
+            spec,
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &resolver,
+        )?;
+        row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[0] = Brace::num(26);
+        assert_eq!(wrapper(&mut row)[0], Brace::num(5));
+        let render = |row: &Brace| {
+            let object = decode_db_object_row(row, spec, profile, &resolver)?;
+            encode_metadata_xml_with_resolver(&object, profile, &resolver)
+        };
+        let expected = render(&row)?;
+        assert!(expected.contains("<Name>Amount</Name>"));
+        wrapper(&mut row)[0] = Brace::num(4);
+        assert_eq!(render(&row)?, expected);
+        wrapper(&mut row).push(Brace::num(0));
+        let error = render(&row).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported attribute wrapper revision 4 with 4 slots")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn accumulation_calculation_and_recalculation() -> Result<()> {
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let mut resolver = MapResolver::default();

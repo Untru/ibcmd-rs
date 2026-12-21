@@ -6542,80 +6542,6 @@ fn direct_form_application_purposes_are_valid(value: &str) -> bool {
     })
 }
 
-fn build_direct_code14_form_source_reference_index(
-    rows: &[MetadataTextRow],
-) -> BTreeMap<String, FormSourceReference> {
-    let forms = rows
-        .iter()
-        .filter(|row| is_direct_code14_form_metadata_text(&row.text, &row.file_name))
-        .filter_map(|row| row.header.clone())
-        .collect::<Vec<_>>();
-    let form_uuids = forms
-        .iter()
-        .map(|form| form.uuid.clone())
-        .collect::<BTreeSet<_>>();
-    if form_uuids.is_empty() {
-        return BTreeMap::new();
-    }
-
-    let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
-    for row in rows {
-        if is_form_metadata_text(&row.text, &row.file_name)
-            || is_direct_code14_form_metadata_text(&row.text, &row.file_name)
-        {
-            continue;
-        }
-        let (Some(kind), Some(folder), Some(header)) =
-            (row.kind.as_deref(), row.folder, row.header.as_ref())
-        else {
-            continue;
-        };
-        if !metadata_kind_can_own_forms(kind) {
-            continue;
-        }
-        let Some(references) = owned_form_uuid_values_matching(&row.text, &form_uuids) else {
-            continue;
-        };
-        let owner_path = PathBuf::from(folder).join(sanitize_source_path_segment(&header.name));
-        for reference in references {
-            owner_paths_by_ref
-                .entry(reference)
-                .or_default()
-                .insert(owner_path.clone());
-        }
-    }
-
-    forms
-        .into_iter()
-        .filter_map(|form| {
-            let owner_paths = owner_paths_by_ref.get(&form.uuid)?;
-            let mut owners = owner_paths.iter();
-            let owner = owners.next()?;
-            if owners.next().is_some() {
-                return None;
-            }
-            Some((
-                form.uuid,
-                FormSourceReference {
-                    relative_path: owner
-                        .join("Forms")
-                        .join(sanitize_source_path_segment(&form.name))
-                        .with_extension("xml"),
-                    kind: "Form",
-                },
-            ))
-        })
-        .collect()
-}
-
-fn build_complete_form_source_reference_index(
-    rows: &[MetadataTextRow],
-) -> BTreeMap<String, FormSourceReference> {
-    let mut refs = build_form_source_reference_index_from_texts(rows);
-    refs.extend(build_direct_code14_form_source_reference_index(rows));
-    refs
-}
-
 fn selected_form_owner_metadata_rows(
     rows: &[ConfigRow],
     form_file_names: &BTreeSet<String>,
@@ -7408,13 +7334,13 @@ struct FlowchartLineRecord {
     gap: bool,
 }
 
-/// The picture slot of an item. `Ref` is a platform standard picture named
+/// The picture slot of an item. `Ref` is a standard or common picture named
 /// by UUID; `Embedded` carries the image bytes inline and is published as a
 /// sidecar file next to the scheme.
 enum FlowchartPicture {
     Empty,
     Ref {
-        reference: &'static str,
+        reference: String,
         load_transparent: bool,
     },
     Embedded {
@@ -8390,7 +8316,10 @@ fn parse_flowchart_picture_size(value: &str) -> Option<&'static str> {
 /// names a standard platform picture by UUID; kind `3` carries the image inline as
 /// base64 and is published beside the scheme as `Items/<item>/Picture.<ext>`.
 /// Any other kind, version, or length refuses the whole scheme rather than dropping the picture.
-fn parse_flowchart_picture(text: &str) -> Result<FlowchartPicture> {
+fn parse_flowchart_picture(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Result<FlowchartPicture> {
     use ibcmd_schema::graphical_scheme as layout;
     let fields = split_1c_braced_fields(text, 0)
         .ok_or_else(|| anyhow!("invalid flowchart picture tuple"))?;
@@ -8447,12 +8376,15 @@ fn parse_flowchart_picture(text: &str) -> Result<FlowchartPicture> {
             }
             let payload = split_1c_braced_fields(fields[2], 0)
                 .ok_or_else(|| anyhow!("invalid reference flowchart picture payload"))?;
-            if payload.len() != 2 || parse_canonical_i64(payload[0]) != Some(0) {
+            let [mask, uuid] = payload.as_slice() else {
+                bail!("invalid reference flowchart picture payload");
+            };
+            if parse_canonical_i64(mask) != Some(0) {
                 bail!("invalid reference flowchart picture payload");
             }
             Ok(FlowchartPicture::Ref {
-                reference: standard_picture_name(payload[1].trim())
-                    .ok_or_else(|| anyhow!("unknown standard flowchart picture"))?,
+                reference: resolve_picture_reference(uuid.trim(), object_refs)
+                    .ok_or_else(|| anyhow!("unknown flowchart picture {uuid}"))?,
                 load_transparent: parse_1c_bool_field(Some(fields[6]))
                     .ok_or_else(|| anyhow!("invalid flowchart picture transparency flag"))?,
             })
@@ -8623,7 +8555,7 @@ fn parse_flowchart_shape_graphics_with_tail<'a>(
             geometry[rest].trim()
         )
     })?;
-    properties.picture = parse_flowchart_picture(geometry[rest + 1])?;
+    properties.picture = parse_flowchart_picture(geometry[rest + 1], object_refs)?;
     properties.border = Some(
         parse_flowchart_line_record(geometry[rest + 2])
             .ok_or_else(|| anyhow!("invalid flowchart shape border"))?,
@@ -8686,7 +8618,7 @@ fn parse_flowchart_decoration_graphics(
     });
     properties.picture_size = parse_flowchart_picture_size(geometry[6])
         .ok_or_else(|| anyhow!("unsupported decoration picture size {}", geometry[6].trim()))?;
-    properties.picture = parse_flowchart_picture(geometry[7])?;
+    properties.picture = parse_flowchart_picture(geometry[7], object_refs)?;
     properties.shape = Some(
         ibcmd_metadata_model::metadata_model::bodies_flowchart::decoration_shape_name(
             geometry[9].trim(),
@@ -9105,13 +9037,17 @@ pub(super) fn order_flowchart_addressing_attributes(
         else {
             continue;
         };
+        // A reference in the task's properties can precede its declaration.
+        // Use the same header identities as the object reference index.
+        let mut declared = BTreeMap::new();
+        for (identity, uuid) in metadata_header_identities(text) {
+            if let Some(reference) = object_refs.get(uuid) {
+                declared.entry(reference).or_insert(identity.start);
+            }
+        }
         let positions = attributes
             .iter()
-            .map(|attribute| {
-                // The attribute's own header `{1,0,<uuid>}`: the bare uuid also
-                // stands earlier, in the task's own properties.
-                uuid_of(&attribute.reference).and_then(|uuid| text.find(&format!("1,0,{uuid}}}")))
-            })
+            .map(|attribute| declared.get(&attribute.reference).copied())
             .collect::<Option<Vec<_>>>();
         let Some(positions) = positions else {
             continue;
@@ -10168,34 +10104,24 @@ fn nested_headers_with_offsets_from_text(
     owner_uuid: &str,
     accepts_marker: impl Fn(usize) -> bool,
 ) -> Vec<(MetadataHeader, usize)> {
+    nested_headers_matching(text, owner_uuid, |_, offset| accepts_marker(offset))
+}
+
+fn nested_headers_matching(
+    text: &str,
+    owner_uuid: &str,
+    accepts: impl Fn(&str, usize) -> bool,
+) -> Vec<(MetadataHeader, usize)> {
     let mut headers = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut offset = 0usize;
-    let marker = "{1,0,";
-
-    while let Some(relative) = text[offset..].find(marker) {
-        let marker_start = offset + relative;
-        let uuid_start = marker_start + marker.len();
-        let uuid_end = uuid_start + 36;
-        offset = uuid_start;
-
-        let Some(uuid) = text.get(uuid_start..uuid_end) else {
-            continue;
-        };
-        if uuid == owner_uuid || !is_uuid_text(uuid) || !is_metadata_header_marker(text, uuid_end) {
+    for (identity, uuid) in metadata_header_identities(text) {
+        if uuid == owner_uuid || !accepts(uuid, identity.start) || !seen.insert(uuid) {
             continue;
         }
-        if !accepts_marker(marker_start) {
-            continue;
-        }
-        if !seen.insert(uuid.to_string()) {
-            continue;
-        }
-        if let Some(header) = parse_metadata_header_from_text(text, uuid) {
-            headers.push((header, marker_start));
+        if let Some(header) = parse_metadata_header_after_identity(text, uuid, identity.end) {
+            headers.push((header, identity.start));
         }
     }
-
     headers
 }
 
@@ -10913,16 +10839,20 @@ fn parse_indexed_generated_types_from_text(
     let mut entries = Vec::new();
     let header_index = metadata_header_field_index(&fields, &row.file_name);
 
-    // Historical charts and registers keep their generated type pairs. Use
-    // the matching schema for both the slots and the DCS type-set policy.
+    // Historical owners keep their generated type pairs. The header position
+    // distinguishes shared revisions, e.g. Document and ExchangePlan at 37.
     use ibcmd_format_schema::{
-        basic_db_object, basic_register, chart_of_characteristic_types as chart, enum_object,
+        basic_db_object, basic_register, catalog, chart_of_characteristic_types as chart, document,
+        enum_object, exchange_plan,
     };
-    let schema_code = match basic_db_object::owner_kind_and_folder_with_header(
-        object_code,
-        fields.len(),
-        header_index,
-    ) {
+    use ibcmd_schema::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
+    let owner = header_index.and_then(|index| {
+        basic_db_object::owner_kind_and_folder_with_header(object_code, fields.len(), Some(index))
+    });
+    let schema_code = match owner {
+        Some((CATALOG_KIND, _)) => catalog::BASE.revision.revision_tag.parse().ok()?,
+        Some((DOCUMENT_KIND, _)) => document::BASE.revision.revision_tag.parse().ok()?,
+        Some((exchange_plan::KIND, _)) => exchange_plan::BASE.revision.revision_tag.parse().ok()?,
         Some((chart::KIND, _)) => chart::BASE.revision.revision_tag.parse().ok()?,
         Some((enum_object::KIND, _)) => enum_object::BASE.revision.revision_tag.parse().ok()?,
         _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
@@ -11435,7 +11365,12 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
     },
     RawGeneratedTypeSchema {
         object_codes: &[33],
-        conditions: &[RawGeneratedTypeCondition::FieldUuid(1)],
+        conditions: &[
+            RawGeneratedTypeCondition::FieldUuid(1),
+            RawGeneratedTypeCondition::HeaderIndex(
+                ibcmd_format_schema::basic_register::INFORMATION_REGISTER_HEADER_INDEX,
+            ),
+        ],
         slots: &[
             RawGeneratedTypeSlot {
                 field_index: 1,
