@@ -35100,9 +35100,9 @@ pub(super) fn format_form_child_item_xml(
     // directly behind the width, ahead of everything the shared geometry run
     // emits after it -- harmless only while the calendar's own caps and
     // stretch flags were unread.
-    if FormFieldSchema::emits_document_output_after_stretch(item.tag)
-        && let Some(output) = item.document_field_output
-    {
+    let document_output_before_colours =
+        FormFieldSchema::emits_document_output_after_stretch(item.tag);
+    if document_output_before_colours && let Some(output) = item.document_field_output {
         xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
             indent + 1,
             FormFieldSchema::OUTPUT_XML_TAG,
@@ -35942,7 +35942,7 @@ pub(super) fn format_form_child_item_xml(
     // Both document fields write their colours after stretch and Output.
     // Among 287 native TextDocumentField records the single non-default
     // background follows Height directly when neither intervening flag is set.
-    if matches!(item.tag, "FormattedDocumentField" | "TextDocumentField") {
+    if document_output_before_colours {
         if let Some(back_color) = &item.back_color {
             xml.push_str(&format!(
                 "{tab}\t<BackColor>{}</BackColor>\r\n",
