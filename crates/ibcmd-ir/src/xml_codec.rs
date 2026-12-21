@@ -320,6 +320,15 @@ fn root_prefix(uri: &str) -> Option<&'static str> {
 // and nested typed values retain their literal CRLF.
 fn push_xml_text(stack: &mut [XmlNode], text: &str) {
     if let Some((node, parents)) = stack.split_last_mut() {
+        // Normalize physical line endings while a character reference is
+        // still a distinct event. A later pass cannot distinguish &#xD; + LF.
+        if text.contains('\r')
+            && let [_, owner, _] = parents
+            && ibcmd_schema::metadata_kind::is_descriptor_comment(&owner.local, &node.local)
+        {
+            node.text.push_str(&to_lf(text));
+            return;
+        }
         if text.contains('\r')
             && node.local == "content"
             && let [root, owner, props, _, item] = parents
@@ -1170,11 +1179,17 @@ fn decode_xml_field(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
         ValueKind::Str | ValueKind::WrappedStr { .. } => {
-            Ok(IrValue::Str(if owner_kind == ObjectKind::Interface {
-                node.text.clone()
-            } else {
-                to_lf(&node.text)
-            }))
+            let parsed_comment = ibcmd_schema::metadata_kind::is_descriptor_comment(
+                owner_kind.xml_name(),
+                &node.local,
+            );
+            Ok(IrValue::Str(
+                if owner_kind == ObjectKind::Interface || parsed_comment {
+                    node.text.clone()
+                } else {
+                    to_lf(&node.text)
+                },
+            ))
         }
         other => IrValue::parse_text(other, Some(&node.text))
             .map_err(|error| anyhow!("{owner_kind:?}.{}: {error:#}", node.local)),

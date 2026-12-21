@@ -404,7 +404,9 @@ fn decode_use_purposes(
         let [marker, class, code] = as_list(entry, label)? else {
             bail!("{label}: malformed entry");
         };
-        if as_str(marker, label)? != "#" || as_atom(class, label)? != USE_PURPOSE_CLASS_ID {
+        if as_str(marker, label)? != "#"
+            || !as_atom(class, label)?.eq_ignore_ascii_case(USE_PURPOSE_CLASS_ID)
+        {
             bail!("{label}: unexpected entry type");
         }
         values.push(crate::typed_value::decode_enum_xml_str(code, map)?);

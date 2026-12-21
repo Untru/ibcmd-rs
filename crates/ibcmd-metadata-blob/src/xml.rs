@@ -89,7 +89,7 @@ impl MetadataXml {
     /// `Catalogs/узКонфигурации` (a two-line tooltip) loaded back with LF and
     /// dumped 10 bytes short when the reader normalized them.
     pub fn parse(xml: &[u8]) -> Result<Self> {
-        let mut root = parse_element_tree_raw_line_breaks(xml)?;
+        let mut root = parse_element_tree_with(xml, LineBreaks::Metadata)?;
         spell_stored_cr_lf(&mut root);
         Ok(Self { root })
     }
@@ -165,13 +165,13 @@ fn spell_stored_cr_lf(element: &mut Element) {
 
 /// Parses a whole document into its root element.
 pub fn parse_element_tree(xml: &[u8]) -> Result<Element> {
-    parse_element_tree_with(xml, true)
+    parse_element_tree_with(xml, LineBreaks::Xml)
 }
 
 /// [`parse_element_tree`] keeping a text's line breaks as the file has them
 /// (CR LF stays CR LF): where the platform dumps a CR the string holds.
 pub fn parse_element_tree_raw_line_breaks(xml: &[u8]) -> Result<Element> {
-    parse_element_tree_with(xml, false)
+    parse_element_tree_with(xml, LineBreaks::Raw)
 }
 
 /// Ordered lexical text events from the compact reader. Names are local names;
@@ -196,18 +196,41 @@ pub fn parse_element_forest_raw_line_breaks_with_events(
     xml: &[u8],
     events: impl FnMut(ElementTextEvent<'_>),
 ) -> Result<Vec<Element>> {
-    parse_element_forest_with(xml, false, true, events)
+    parse_element_forest_with(xml, LineBreaks::Raw, true, events)
 }
 
-fn parse_element_tree_with(xml: &[u8], normalize_line_breaks: bool) -> Result<Element> {
-    parse_element_forest_with(xml, normalize_line_breaks, false, |_| {})?
+#[derive(Clone, Copy)]
+enum LineBreaks {
+    Xml,
+    Raw,
+    Metadata,
+}
+
+fn parse_element_tree_with(xml: &[u8], breaks: LineBreaks) -> Result<Element> {
+    parse_element_forest_with(xml, breaks, false, |_| {})?
         .pop()
         .ok_or_else(|| anyhow!("XML has no root element"))
 }
 
+/// Apply XML normalization to physical text only. Character references
+/// arrive in their own events and must retain a CR even next to an LF.
+fn append_text(stack: &mut [Element], value: &str, breaks: LineBreaks) {
+    if let Some((field, parents)) = stack.split_last_mut() {
+        if matches!(breaks, LineBreaks::Metadata)
+            && value.contains('\r')
+            && let [_, owner, _] = parents
+            && ibcmd_schema::metadata_kind::is_descriptor_comment(&owner.name, &field.name)
+        {
+            field.text.push_str(&value.replace("\r\n", "\n"));
+        } else {
+            field.text.push_str(value);
+        }
+    }
+}
+
 fn parse_element_forest_with(
     xml: &[u8],
-    normalize_line_breaks: bool,
+    breaks: LineBreaks,
     retain_unfinished: bool,
     mut events: impl FnMut(ElementTextEvent<'_>),
 ) -> Result<Vec<Element>> {
@@ -256,8 +279,8 @@ fn parse_element_forest_with(
                 }
             }
             Ok(Event::Text(text)) => {
-                if let Some(current) = stack.last_mut() {
-                    let value = if normalize_line_breaks {
+                if !stack.is_empty() {
+                    let value = if matches!(breaks, LineBreaks::Xml) {
                         text.xml_content().context("bad XML text")?
                     } else {
                         text.decode().context("bad XML text")?
@@ -265,14 +288,14 @@ fn parse_element_forest_with(
                     let value = quick_xml::escape::unescape(value.as_ref())
                         .context("bad XML text escape")?;
                     events(ElementTextEvent::Text(&value));
-                    current.text.push_str(&value);
+                    append_text(&mut stack, &value, breaks);
                 }
             }
             Ok(Event::CData(data)) => {
-                if let Some(current) = stack.last_mut() {
+                if !stack.is_empty() {
                     let value = String::from_utf8_lossy(data.as_ref());
                     events(ElementTextEvent::Text(&value));
-                    current.text.push_str(&value);
+                    append_text(&mut stack, &value, breaks);
                 }
             }
             Ok(Event::GeneralRef(reference)) => {

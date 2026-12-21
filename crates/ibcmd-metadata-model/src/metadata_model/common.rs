@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 
 use super::brace::Brace;
 use super::xml::{Element, MetadataXml};
@@ -494,7 +494,6 @@ pub use ibcmd_format_schema::metadata_kind::OwnerFormWrapper as FormWrapper;
 fn form_record(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
-    kind: ObjectKind,
     envelope_fields: &[&str],
 ) -> Result<Brace> {
     // CommonForm and the report/data processor wrappers carry properties
@@ -515,7 +514,7 @@ fn form_record(
     let profile = super::profile_for_version(&context.version)?;
     let form = super::decode_metadata_element_with_profile(
         element,
-        kind,
+        ObjectKind::FormDescriptor,
         profile.max(ProfileId::V8_5_1),
         context,
     )?;
@@ -544,36 +543,19 @@ fn owner_folder(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<S
         .ok_or_else(|| anyhow!("{} {} has no owner folder", object.kind, object.name))
 }
 
-/// The layout is shared, but a known DB owner determines the concrete MdClass.
+/// The owner determines the wrapper around the shared BasicForm record.
 fn owned_form(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    use ibcmd_format_schema::basic_db_object::DbCollectionKind;
-    use ibcmd_format_schema::metadata_kind::{
-        configuration_object_source_folder, form_wrapper_for_owner_folder,
-    };
+    use ibcmd_format_schema::metadata_kind::form_wrapper_for_owner_folder;
 
     let folder = owner_folder(object, context)?;
     let wrapper = form_wrapper_for_owner_folder(&folder)
         .with_context(|| format!("no form wrapper for owner folder {folder}"))?;
-    let kind = ObjectKind::ALL
-        .iter()
-        .copied()
-        .find(|owner| configuration_object_source_folder(owner.xml_name()) == Some(folder.as_str()))
-        .and_then(ibcmd_ir::db_object_codec::db_wire_spec)
-        .and_then(|spec| {
-            spec.collections
-                .iter()
-                .find_map(|collection| match collection.kind {
-                    DbCollectionKind::Forms(kind) => Some(kind),
-                    _ => None,
-                })
-        })
-        .unwrap_or(ObjectKind::FormDescriptor);
     let extra: &[&str] = if wrapper == FormWrapper::WithPresentation {
         &["ExtendedPresentation"]
     } else {
         &[]
     };
-    let record = form_record(object, context, kind, extra)?;
+    let record = form_record(object, context, extra)?;
     let body = match wrapper {
         FormWrapper::Bare => record,
         FormWrapper::Versioned => brace_list![Brace::num(0), record],
@@ -623,7 +605,6 @@ fn common_form(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
     let record = form_record(
         object,
         context,
-        ObjectKind::FormDescriptor,
         &["UseStandardCommands", "ExtendedPresentation", "Explanation"],
     )?;
     Ok(brace_list![
@@ -681,6 +662,17 @@ mod tests {
                  {properties}</Properties></{kind}></MetaDataObject>"
             );
             let row = compile_descriptor(kind, Path::new(path), xml.as_bytes(), &context)?;
+            // CFE compilation uses the already parsed document.
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let object = ObjectXml {
+                element: doc.object()?,
+                kind,
+                uuid: "11111111-1111-4111-8111-111111111111".into(),
+                name: "Example".into(),
+                path: Path::new(path),
+            };
+            let cfe = crate::metadata_model::compile_object(&object, &context)?;
+            assert_eq!(ibcmd_restructure::brace::serialize_row(&cfe), row, "{kind}");
             let restored = export_descriptor(kind, &row, &export)?;
             assert!(
                 restored.contains("<Comment>A\nB&#xD;\nC</Comment>"),
