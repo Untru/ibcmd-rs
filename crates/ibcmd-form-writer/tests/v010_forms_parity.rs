@@ -820,6 +820,105 @@ fn main_table_less_dynamic_list_root_command_set_preserves_find_by_current_value
     Ok(())
 }
 
+#[test]
+fn automatic_register_list_marks_only_missing_fields_with_an_indexed_base() -> Result<()> {
+    use ibcmd_form_body::FormObjectRefIndex;
+    use ibcmd_form_body::form_body::{FormExtensionExport, form_body_module_text_bytes};
+
+    let id = "40000000-0000-4000-8000-000000000001";
+    let register = "InformationRegister.Log";
+    let mut source = StubMetadataSource::default();
+    source.ref_uuids.insert(register.into(), id.into());
+    let refs = BTreeMap::from([
+        (id.to_owned(), register.to_owned()),
+        (
+            "40000000-0000-4000-8000-000000000002".into(),
+            format!("{register}.Dimension.ActiveKey"),
+        ),
+    ]);
+    let xml = format!(
+        r#"{FORM_HEADER}
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <ChildItems>
+        <Table name="List" id="1">
+            <DataPath>List</DataPath>
+            <ContextMenu name="ListContextMenu" id="2"/>
+            <AutoCommandBar name="ListCommandBar" id="3"/>
+            <ExtendedTooltip name="ListExtendedTooltip" id="4"/>
+{additions}
+            <ChildItems>
+                <LabelField name="Key" id="14">
+                    <DataPath>List.ActiveKey</DataPath>
+                    <ContextMenu name="KeyContextMenu" id="15"/>
+                    <ExtendedTooltip name="KeyExtendedTooltip" id="16"/>
+                </LabelField>
+                <LabelField name="Missing" id="17">
+                    <DataPath>~List.OldKey</DataPath>
+                    <ContextMenu name="MissingContextMenu" id="18"/>
+                    <ExtendedTooltip name="MissingExtendedTooltip" id="19"/>
+                </LabelField>
+            </ChildItems>
+        </Table>
+    </ChildItems>
+    <Attributes>
+        <Attribute name="List" id="1">
+            <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+            <MainAttribute>true</MainAttribute>
+            <Settings xsi:type="DynamicList">
+                <ManualQuery>false</ManualQuery>
+                <DynamicDataRead>true</DynamicDataRead>
+                <MainTable>{register}</MainTable>
+                <ListSettings/>
+            </Settings>
+        </Attribute>
+    </Attributes>
+</Form>"#,
+        additions = table_additions("List", 5),
+    );
+    let module = b"\xEF\xBB\xBF// Form module\r\n";
+    let compiled =
+        compile_native_form_body_through(xml.as_bytes(), Some(module), Some(&source), None)?;
+    let parsed = parse_form_body_plain(&compiled)?;
+    assert_eq!(
+        form_body_module_text_bytes(&parsed).as_deref(),
+        Some(&module[..])
+    );
+    for (table, path) in [
+        (register, "~List.OldKey"),
+        ("InformationRegister.Other", "List.OldKey"),
+    ] {
+        let index = FormObjectRefIndex::new(&refs).with_inherited_tables([table.to_owned()].into());
+        let exported = extract_form_body_xml_from_body_timed(
+            &parsed,
+            &FormParseContext::new(
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &refs,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                None,
+                Some(FormExtensionExport {
+                    extended_compatibility_mode: None,
+                }),
+            )
+            .with_object_ref_index(&index),
+            None,
+        )
+        .ok_or_else(|| anyhow!("expected dynamic list to export cleanly"))?;
+        assert!(
+            exported.contains("<DataPath>List.ActiveKey</DataPath>"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains(&format!("<DataPath>{path}</DataPath>")),
+            "{exported}"
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Issue #1331: ManualQuery=true DynamicList ~ DataPath must not emit shadowing entry
 // ---------------------------------------------------------------------------

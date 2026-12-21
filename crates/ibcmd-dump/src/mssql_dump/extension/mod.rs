@@ -661,6 +661,7 @@ impl ExtensionContext {
                     family,
                     ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog
                         | ibcmd_schema::GeneratedMetadataOwnerFamily::Document
+                        | ibcmd_schema::GeneratedMetadataOwnerFamily::InformationRegister
                 )
             {
                 tables.insert(name.clone());
@@ -822,7 +823,7 @@ mod effective_catalog_fields_regression {
     }
 
     #[test]
-    fn inherited_form_data_paths_resolve_exact_documents_and_data_processors() {
+    fn inherited_form_data_paths_resolve_exact_owners_and_index_list_tables() {
         let own = "10000000-0000-4000-8000-000000000001";
         let base_id = "10000000-0000-4000-8000-000000000002";
         let child_id = "10000000-0000-4000-8000-000000000003";
@@ -831,6 +832,8 @@ mod effective_catalog_fields_regression {
             ("Document", "TabularSection.Lines.Attribute.Product"),
             ("DataProcessor", "Attribute.Options"),
             ("InformationRegister", "Dimension.Product"),
+            ("InformationRegister", "Resource.Amount"),
+            ("InformationRegister", "Attribute.Tag"),
         ] {
             let header = AdoptedHeader {
                 uuid: own.to_owned(),
@@ -854,7 +857,7 @@ mod effective_catalog_fields_regression {
             let tables = context.inherit_form_metadata_children(&mut names).unwrap();
             assert_eq!(
                 tables.contains(&format!("{family}.Renamed")),
-                family == "Document"
+                matches!(family, "Document" | "InformationRegister")
             );
             assert!(!tables.contains(&format!("{family}.Original")));
             assert_eq!(names[child_id], format!("{family}.Renamed.{suffix}"));
