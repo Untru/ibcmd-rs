@@ -4986,8 +4986,8 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.subsystem_refs", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    // Each row's nested children read once, for the object references here
-    // and the standalone content references below.
+    // Reuse the object index's nested headers for field names and
+    // standalone content without forcing the scan for narrower exports.
     let child_references = std::cell::OnceCell::new();
     let row_children =
         || child_references.get_or_init(|| child_references_by_row(&index_metadata_texts));
@@ -5060,7 +5060,10 @@ fn dump_table_rows_streamed(
     let field_part_started = Instant::now();
     let field_part_cpu = process_cpu_ms();
     let field_refs = if extract_metadata_xml && source_reference_needs.field_refs {
-        build_metadata_field_reference_index_from_texts(&index_metadata_texts)
+        build_metadata_field_reference_index_with_children(
+            &index_metadata_texts,
+            child_references.get().map(Vec::as_slice),
+        )
     } else {
         BTreeMap::new()
     };

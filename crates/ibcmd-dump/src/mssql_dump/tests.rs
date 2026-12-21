@@ -19511,6 +19511,46 @@ fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute
 }
 
 #[test]
+fn field_names_reuse_nested_headers_and_keep_uncached_rows_in_order() {
+    let child = "11111111-1111-4111-8111-111111111111";
+    let value = "22222222-2222-4222-8222-222222222222";
+    let other = "33333333-3333-4333-8333-333333333333";
+    let row = |kind: Option<&str>, id: &str, name: &str| {
+        let owner = uuid::Uuid::new_v4().to_string();
+        MetadataTextRow {
+            file_name: owner.clone(),
+            text: format!(
+                r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+            ),
+            object_code: None,
+            header: Some(MetadataHeader {
+                uuid: owner,
+                name: "Owner".to_string(),
+                synonyms: Vec::new(),
+                comment: String::new(),
+            }),
+            kind: kind.map(str::to_owned),
+            folder: None,
+        }
+    };
+    let rows = [
+        row(Some("Catalog"), child, "First"),
+        row(Some("Enum"), value, "Active"),
+        row(None, other, "Unknown"),
+        row(Some("Document"), child, "Last"),
+    ];
+    let children = child_references_by_row(&rows);
+    let names = build_metadata_field_reference_index_with_children(&rows, Some(&children));
+    assert_eq!(
+        names,
+        build_metadata_field_reference_index_from_texts(&rows)
+    );
+    assert_eq!(names[child], "Last");
+    assert_eq!(names[value], "Active");
+    assert_eq!(names[other], "Unknown");
+}
+
+#[test]
 fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
     let catalog_uuid = "11111111-1111-4111-8111-111111111111";
     let tabular_uuid = "22222222-2222-4222-8222-222222222222";

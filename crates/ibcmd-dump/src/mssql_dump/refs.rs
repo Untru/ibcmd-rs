@@ -1068,14 +1068,14 @@ fn enum_child_names(
 pub(super) type RowChildReferences = Vec<(MetadataHeader, usize, Option<String>)>;
 
 /// [`RowChildReferences`] of every row with a kind and a header, read in
-/// parallel; `None` for the others. One reading for both indexes.
+/// parallel; `None` for the others.
 pub(super) fn child_references_by_row(rows: &[MetadataTextRow]) -> Vec<Option<RowChildReferences>> {
     let per_row = |row: &MetadataTextRow| {
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             return None;
         };
         if kind == enum_object::KIND {
-            // Both indexes already get these children from enum_child_names.
+            // Object references get these children from enum_child_names.
             return Some(Vec::new());
         }
         let empty_form_refs = BTreeMap::new();
@@ -2413,16 +2413,31 @@ pub(super) fn build_metadata_field_reference_index(rows: &[ConfigRow]) -> BTreeM
 pub(super) fn build_metadata_field_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, String> {
-    // Rows are parsed in parallel and inserted in their own order, so a later
-    // row still wins a shared key exactly as the sequential walk had it.
-    let per_row = |row: &MetadataTextRow| {
+    build_metadata_field_reference_index_with_children(rows, None)
+}
+
+pub(super) fn build_metadata_field_reference_index_with_children(
+    rows: &[MetadataTextRow],
+    row_children: Option<&[Option<RowChildReferences>]>,
+) -> BTreeMap<String, String> {
+    // Keep row order so a later owner still wins a shared UUID.
+    let per_row = |(i, row): (usize, &MetadataTextRow)| {
+        // Enum children are deliberately absent from child_references_by_row.
+        if row.kind.as_deref() != Some(enum_object::KIND)
+            && let Some(Some(children)) = row_children.and_then(|all| all.get(i))
+        {
+            return children
+                .iter()
+                .map(|(header, _, _)| (header.uuid.clone(), header.name.clone()))
+                .collect::<Vec<_>>();
+        }
         nested_metadata_headers_from_text(&row.text, &row.file_name)
             .into_iter()
             .map(|header| (header.uuid, header.name))
             .collect::<Vec<_>>()
     };
-    let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
-        .unwrap_or_else(|_| rows.iter().map(per_row).collect());
+    let found = parallel::install(|| rows.par_iter().enumerate().map(per_row).collect::<Vec<_>>())
+        .unwrap_or_else(|_| rows.iter().enumerate().map(per_row).collect());
     let mut index = BTreeMap::new();
     for pairs in found {
         index.extend(pairs);
