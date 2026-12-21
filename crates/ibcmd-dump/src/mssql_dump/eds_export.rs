@@ -445,6 +445,11 @@ mod tests {
             .unwrap_or_else(|| panic!("row {file_name} was not classified"))
     }
 
+    fn stored_row(id: &str, text: &str) -> MetadataTextRow {
+        let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+        metadata::metadata_text_row_from_blob(id, &stored).unwrap()
+    }
+
     fn audited_inputs(rows: &[MetadataTextRow]) -> DescriptorInputs {
         rows.iter()
             .map(|row| {
@@ -583,16 +588,12 @@ mod tests {
         );
         let header = format!(r#"{{1,{{0,0,{FORM}}},"Edit",{{0}},"",0,0}}"#);
         let form = format!("{{1,{{14,{header},0,1,{{0}},0}},0}}");
-        let row = |id: &str, text: &str| {
-            let binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
-            metadata::metadata_text_row_from_blob(id, &binary).unwrap()
-        };
         let rows = [
-            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
-            row("87f7ae12-3120-4257-92a1-11beacd7b790", &table),
-            row(FORM, &form),
-            row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
-            row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+            stored_row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            stored_row("87f7ae12-3120-4257-92a1-11beacd7b790", &table),
+            stored_row(FORM, &form),
+            stored_row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
+            stored_row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
         ];
         let directory = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1");
         for version in ["2.20", "2.21"] {
@@ -619,9 +620,9 @@ mod tests {
         const DIM_ID: &str = "79581bb0-b72d-43bb-b988-8f45c602139a";
         // The missing table prevents a full export, but the cube chain is intact.
         let mut rows = [
-            row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
-            row(CUBE_ID, CUBE),
-            row(DIM_ID, DIMENSION),
+            stored_row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", ROOT),
+            stored_row(CUBE_ID, CUBE),
+            stored_row(DIM_ID, DIMENSION),
         ];
         assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_none());
         let indexes = super::super::build_metadata_object_reference_indexes_from_texts(&rows);
@@ -657,10 +658,7 @@ mod tests {
             ("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
             ("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
         ]
-        .map(|(id, text)| {
-            let stored = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
-            metadata::metadata_text_row_from_blob(id, &stored).unwrap()
-        });
+        .map(|(id, text)| stored_row(id, text));
         let export = build(&rows, "2.20", &DescriptorInputs::default()).unwrap();
         let names = owner_names(&rows);
         let full = super::super::build_metadata_object_reference_indexes_with_children(
