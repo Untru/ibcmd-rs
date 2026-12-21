@@ -468,10 +468,12 @@ mod tests {
         drop(inputs);
         for (uuid, fixture, expected_path) in fixtures {
             let row = stored.iter().find(|row| row.file_name == *uuid).unwrap();
-            let out = extract_eds_row(Some(&export), uuid, &row.binary_bytes().unwrap())
-                .unwrap()
-                .unwrap_or_else(|| panic!("{uuid} was not exported"))
-                .unwrap();
+            let Some(result) =
+                extract_eds_row(Some(&export), uuid, &row.binary_bytes().unwrap()).unwrap()
+            else {
+                panic!("{uuid} was not exported");
+            };
+            let out = result.unwrap();
             let expected = std::fs::read(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
