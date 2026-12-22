@@ -475,6 +475,19 @@ const ACCUM_DIM_REV_8_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_USE_IN_TOTALS),
 ];
 
+/// Only the measured revision 6 tuple is interchangeable with revision 8.
+/// In particular a stored final zero still exported UseInTotals=true on 8.3.27.
+pub fn measured_dimension_flag(revision: &str, field: FieldId) -> Option<&'static str> {
+    if revision != "6" {
+        return None;
+    }
+    match field {
+        F_DENY_INCOMPLETE_VALUES | F_INDEXING => Some("0"),
+        F_FEATURE_FULL_TEXT_SEARCH | F_USE_IN_TOTALS => Some("1"),
+        _ => None,
+    }
+}
+
 pub const DIMENSION_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "8",

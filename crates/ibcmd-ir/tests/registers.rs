@@ -685,6 +685,13 @@ fn accumulation_wrapper_1438_preserves_dimension_and_resource() -> Result<()> {
         assert!(expected.contains("<Resource uuid="));
         wrapper(&mut row)[0] = Brace::num(6);
         assert_eq!(render(&row)?, expected);
+        for index in 2..6 {
+            let previous = wrapper(&mut row)[index].clone();
+            wrapper(&mut row)[index] = Brace::num(if index < 4 { 1 } else { 0 });
+            let error = render(&row).unwrap_err();
+            assert!(format!("{error:#}").contains("unmeasured revision 6 dimension"));
+            wrapper(&mut row)[index] = previous;
+        }
         wrapper(&mut row).push(Brace::num(0));
         let error = render(&row).unwrap_err();
         assert!(
