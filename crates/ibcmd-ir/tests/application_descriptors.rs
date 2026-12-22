@@ -372,6 +372,7 @@ fn legacy_layouts_are_read_without_rewriting_the_stored_rows() -> Result<()> {
         (K::ChartOfCharacteristicTypes, 33, 57),
         (K::BusinessProcess, 28, 46),
         (K::BusinessProcess, 29, 47),
+        (K::Task, 31, 49),
         (K::Enum, 18, 19),
         (K::Enum, 19, 20),
         (K::DocumentJournal, 25, 17),
