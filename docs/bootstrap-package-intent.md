@@ -62,18 +62,27 @@ selector and keeps its own compatibility at field 43. Their native XML
 projections use the existing platform policy; package admission does not
 reinterpret either value or remove the ordinary property.
 
+## Mobile functionality flags
 
-Ordinary `UsedMobileApplicationFunctionalities` values now use the root's own
-named boolean flags in both source compiler routes. One shared schema roster
-owns the existing native name/ID mapping; XML parsing resolves expanded names
-before the base-free route's compact view discards namespace prefixes. A present
-block must contain the complete ordered roster (37 entries in 2.17, 38 in
-2.20/2.21), with one `functionality` name and one `use` value per entry. Names,
-values, duplicates, extra fields and foreign namespaces are checked; malformed
-or missing entries are refused before publication. Namespace aliases and the
-existing unqualified legacy envelope are accepted. Omission of the entire
-property retains the minimal Configuration contract. No missing flag is
-replaced by the all-default reference block.
+Both ordinary Configuration compilers read `UsedMobileApplicationFunctionalities`
+by name, using the schema's native IDs. XML 2.20 and 2.22 require the complete
+ordered list of 38 flags when the property is present. XML 2.21 also accepts
+three forms from the 8.5.1.189 XDTO model and generator.
+
+- An empty element explicitly disables every flag.
+- A 36-entry list omits exactly `SpeechToText` and `TextToSpeech`. Both are off.
+  Later entries keep their IDs, so `Geofences` still has ID 38.
+- The generator's short form lists one or two enabled entries in schema order.
+  Each must have `use=true`. All unlisted flags are off.
+
+Each entry must have one `functionality` name followed by one boolean `use`.
+Permission messages can follow the 36 or 38 flags. They are counted separately
+and are excluded from the generator's short form.
+The parser rejects unknown, repeated or misordered names, malformed values,
+foreign namespaces and other partial lists. Prefix aliases and wholly
+unqualified legacy envelopes remain valid. Omitting the entire property
+retains the minimal Configuration contract. XML 2.21 export writes all 38 flags
+with the selected values.
 
 Generated allfalse, alltrue and mixed controls check physical tuple 53,
 including the `{67,...}` trailing TextToSpeech scalar, and full returned XML
@@ -82,7 +91,9 @@ layouts and other property scopes that still admit only evidenced defaults are
 unchanged. This source atom does not establish native-platform acceptance or
 complete CFE/EPF/ERF builders.
 
-XML 2.21 also projects fourteen 8.5 properties from older Configuration
+## XML 2.21 projection of older layouts
+
+XML 2.21 projects fourteen 8.5 properties from older Configuration
 layouts 67 and 68: eight empty auxiliary form references, empty captions,
 and the evidenced navigation, theme, window-opening and migration defaults.
 Their schema vocabulary is separate from the global Configuration default
@@ -97,3 +108,53 @@ the native layout. XML 2.21 does not by itself select a 76 tuple. Generated
 round-trip controls preserve the complete returned XML; additional negative
 controls preserve both absent and preexisting output files. These controls do
 not establish universal native-platform acceptance for 8.5 configurations.
+
+## XML 2.21 root differences reported in [#1436](https://github.com/Untru/ibcmd-rs/issues/1436)
+
+The issue reports that the original 116 cases all stopped at the mobile
+list check. The counts below come from the reporter's comparison **after**
+expanding the lists to 38 entries. The original matrix was unavailable for
+a rerun. The regression tests use generated inputs.
+
+**92 cases exported by both tools.** The comparison used native 8.5.1.189
+and `ibcmd-rs --platform 8.5.1`. The release selects the XML 2.21 format
+shared by the bundled 8.5.1.1150 and 8.5.1.1529 profiles. There is no exact
+8.5.1.189 profile. Bootstrap normalizes these explicit early XML 2.21 names
+to the vocabulary used on export.
+
+| 8.5.1.189 input | Canonical XML 2.21 output |
+| --- | --- |
+| `AuxiliaryDefault*Form` | `Auxiliary*Form` for the eight known empty form references |
+| `ClientApplicationWindowsOpeningVariant` | `ClientApplicationWindowsOpenVariant` |
+| `InterfaceVersion85ConvertationMode` | `Version85InterfaceMigrationMode` |
+| `BinaryDataStorageMode`, `BinaryDataBlockStorageUseMode` | Omitted. Only the reported value `Use` is accepted. |
+
+An alias and its canonical name cannot occur together. An explicit
+`OpenDataInDialogs` / `DontUse` pair survives normalization. Layouts 67 and 68
+project that pair. Layout 76 also stores `OpenDataInTabs` / `Use` and rejects
+mixed pairs. When both properties are absent, the 8.5.1 layout 76 writer
+keeps the `OpenDataInTabs` / `Use` pair observed on 8.5.1.1150. That differs
+from the pair reported for 8.5.1.189. The issue also reports differences in
+two `CommonForms` files and `ConfigDumpInfo.xml`. Those files are outside the
+root comparison and remain unverified.
+
+**1 case accepted only by ibcmd-rs.** The writer can encode the
+`CompatibilityMode=Version8_1` sentinel in a current layout. The reported
+8.5.1.189 import rejected its combination with `ManagedApplication`.
+That combination remains a platform validation gap.
+
+**23 cases accepted only by the platform.** The writer reports unsupported
+storage for the following 22 root settings and one standalone content case.
+The limits apply to ordinary configurations.
+
+| Reported input | Reason for refusal |
+| --- | --- |
+| `DefaultRunMode=Auto` | Only extension roots have a known encoding for `Auto`. |
+| `UsePurposes` including `MobilePlatformApplication` | The ordinary root writer only maps `PlatformApplication`. |
+| `AdditionalFullTextSearchDictionaries`, `StandaloneConfigurationRestrictionRoles`, `RequiredMobileApplicationPermissions` (including `Camera`), `MobileApplicationURLs` | The writer can only preserve empty collections. |
+| `DynamicListsUserSettingsStorage`, `URLExternalDataStorage`, `DefaultReportAppearanceTemplate`, `DefaultInterface` | Only empty references have a known representation. |
+| `DefaultDynamicListSettingsForm`, `DefaultDataHistoryChangeHistoryForm`, `DefaultDataHistoryVersionDataForm`, `DefaultDataHistoryVersionDifferencesForm`, `DefaultCollaborationSystemUsersChoiceForm`, `DefaultConstantsForm` | The writer can only preserve empty form references. |
+| `ClientApplicationTheme=Light`, `MainClientApplicationWindowMode=Workplace`, `MainClientApplicationWindowInterfaceVariant=NavigationTop`, `DatabaseTablespacesUseMode=Use` | The supported values are `Auto`, `Normal`, `NavigationLeft` and `DontUse`, respectively. |
+| `InterfaceCompatibilityMode=Version8_5` | No known layout 76 pair represents this value. |
+| `CompatibilityMode=DontUse` | The writer has no packed version for this mode. |
+| `Content=minimal` (`StandaloneConfigurationContent.bin`) | Export emits `DataExchangeSettings` exactly when there are `UnusedItem` entries. A mismatch would add or drop settings on export. |

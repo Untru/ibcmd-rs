@@ -47,7 +47,9 @@ pub use configuration_mobile::{
     ConfigurationMobilePermissionMessage, ConfigurationMobileSettings,
     parse_configuration_mobile_functionalities, parse_configuration_mobile_settings,
 };
-pub use configuration_v85_projection::validate_older_configuration_v85_defaults;
+pub use configuration_v85_projection::{
+    validate_configuration_v85_projection, validate_older_configuration_v85_defaults,
+};
 pub use constant::{bundled_metadata_registry, register_constant_codec};
 pub use defined_type::register_defined_type_codec;
 pub use external_data_source::{

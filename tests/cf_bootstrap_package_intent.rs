@@ -566,6 +566,100 @@ fn own_mobile_values_keep_exact_tuple_and_native_xml_through_both_compilers() {
 }
 
 #[test]
+fn early_xml_221_root_properties_and_mobile_flags_survive_bootstrap_and_export() {
+    use clap::{Args, FromArgMatches};
+    use ibcmd_rs::cli::CfArgs;
+    use ibcmd_rs::commands::cf::{CfCommandReport, run};
+
+    let enabled = vec![18, 27, 32, 36, 38, 39, 40];
+    let mut mobile = mobile_block(&enabled);
+    for name in ["SpeechToText", "TextToSpeech"] {
+        mobile = mobile.replace(
+            &format!("<app:functionality><app:functionality>{name}</app:functionality><app:use>false</app:use></app:functionality>"),
+            "",
+        );
+    }
+    assert_eq!(mobile.matches("<app:use>").count(), 36);
+    let early = concat!(
+        "<ClientApplicationWindowsOpeningVariant>OpenDataInDialogs</ClientApplicationWindowsOpeningVariant>",
+        "<InterfaceVersion85ConvertationMode>DontUse</InterfaceVersion85ConvertationMode>",
+        "<AuxiliaryDefaultReportForm/>",
+        "<BinaryDataStorageMode>Use</BinaryDataStorageMode>",
+        "<BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode>",
+    );
+    let one = concat!(
+        "<UsedMobileApplicationFunctionalities xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\">",
+        "<app:functionality><app:functionality>Biometrics</app:functionality><app:use>true</app:use></app:functionality>",
+        "</UsedMobileApplicationFunctionalities>",
+    );
+    for (properties, flags, expected, windows, migration) in [
+        (
+            early,
+            mobile.as_str(),
+            enabled.clone(),
+            "OpenDataInDialogs",
+            "DontUse",
+        ),
+        ("", mobile.as_str(), enabled, "OpenDataInTabs", "Use"),
+        (
+            "",
+            "<UsedMobileApplicationFunctionalities/>",
+            vec![],
+            "OpenDataInTabs",
+            "Use",
+        ),
+        ("", one, vec![0], "OpenDataInTabs", "Use"),
+    ] {
+        let xml = configuration()
+            .replace("version=\"2.20\"", "version=\"2.21\"")
+            .replace("Version8_3_24", "Version8_5_1")
+            .replace("English", "Russian")
+            .replace("<Comment/>", &format!("<Comment/>{properties}{flags}"));
+        let scratch = Scratch::new();
+        let source = scratch.source("Configuration.xml", &xml);
+        let cf = scratch.0.join("early.cf");
+        let output = scratch.0.join("export");
+        let execute = |action: &str, input: &Path, output: &Path| {
+            let matches = CfArgs::augment_args(clap::Command::new("cf"))
+                .try_get_matches_from([
+                    "cf".as_ref(),
+                    action.as_ref(),
+                    input.as_os_str(),
+                    output.as_os_str(),
+                    "--platform".as_ref(),
+                    "8.5.1".as_ref(),
+                ])
+                .unwrap();
+            run(CfArgs::from_arg_matches(&matches).unwrap()).unwrap()
+        };
+        assert!(execute("bootstrap", &source, &cf).ok());
+        let CfCommandReport::Export(report) = execute("export", &cf, &output) else {
+            panic!("expected a CF export report");
+        };
+        assert_eq!(report.source_version, "2.21");
+        assert_eq!(report.export.unwrap().storage.failed, 0);
+        let root = fs::read_to_string(output.join("Configuration.xml")).unwrap();
+        for property in [
+            format!(
+                "<ClientApplicationWindowsOpenVariant>{windows}</ClientApplicationWindowsOpenVariant>"
+            ),
+            format!(
+                "<Version85InterfaceMigrationMode>{migration}</Version85InterfaceMigrationMode>"
+            ),
+            "<AuxiliaryReportForm/>".to_owned(),
+        ] {
+            assert!(root.contains(&property), "missing {property}: {root}");
+        }
+        assert_eq!(root.matches("<app:use>").count(), 38);
+        let doc = XmlReader::from_slice(root.as_bytes()).unwrap();
+        assert_eq!(
+            ibcmd_xml::metadata::parse_configuration_mobile_functionalities(&doc).unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn malformed_mobile_values_refuse_both_routes_before_fresh_or_existing_publication() {
     let valid = configuration().replacen(
         "<Comment/>",

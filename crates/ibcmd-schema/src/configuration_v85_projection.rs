@@ -24,6 +24,26 @@ pub const THEME: &str = "Auto";
 pub const WINDOWS_OPEN_VARIANT: &str = "OpenDataInDialogs";
 pub const MIGRATION_MODE: &str = "DontUse";
 
+/// XML 2.21 from 8.5.1.189 used earlier spellings for the same root
+/// properties. Match the finite set, not arbitrary AuxiliaryDefault names.
+pub fn early_221_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "ClientApplicationWindowsOpeningVariant" => Some("ClientApplicationWindowsOpenVariant"),
+        "InterfaceVersion85ConvertationMode" => Some("Version85InterfaceMigrationMode"),
+        _ => {
+            let suffix = name.strip_prefix("AuxiliaryDefault")?;
+            AUXILIARY_FORM_NAMES
+                .into_iter()
+                .find(|canonical| canonical.strip_prefix("Auxiliary") == Some(suffix))
+        }
+    }
+}
+
+/// The 8.5.1.189 root reports Use for both storage properties. Later
+/// builds no longer emit these elements. Do not infer any other mapping.
+pub const EARLY_221_STORAGE: [&str; 2] = ["BinaryDataStorageMode", "BinaryDataBlockStorageUseMode"];
+pub const EARLY_221_STORAGE_MODE: &str = "Use";
+
 /// Exact values retained by an older-layout round trip. Absence of a property
 /// is permitted; a named property must carry this value without attributes or
 /// nested content. These facts are not part of the global default table.

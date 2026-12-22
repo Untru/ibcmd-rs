@@ -3,6 +3,7 @@
 use super::MetadataDecodeError;
 use super::common::{MD_NAMESPACE, V8_NAMESPACE, resolve_namespaces, typed, uri_of};
 use crate::{AttributeKind, XmlDocument, XmlElement, XmlNode};
+use ibcmd_schema::configuration_mobile::{XML_221_OMITTED_SPEECH_IDS, source_functionalities};
 
 const PROPERTY: &str = "UsedMobileApplicationFunctionalities";
 const APP_NAMESPACE: &str = "http://v8.1c.ru/8.2/managed-application/core";
@@ -60,9 +61,9 @@ fn text(element: &XmlElement) -> Result<String, MetadataDecodeError> {
 }
 
 /// Returns the IDs whose *own XML* use flag is true. Absence of the whole
-/// property retains the existing minimal Configuration contract. A present
-/// block must carry the complete ordered roster of its measured source dialect;
-/// missing or malformed flags never become factory defaults. Prefix spelling
+/// property retains the existing minimal Configuration contract. In addition
+/// to complete ordered rosters, XML 2.21 allows an empty block or one or two
+/// enabled flags in schema order without permission messages. Prefix spelling
 /// is irrelevant, but every expanded entry/leaf name must have the same APP URI.
 /// Wholly unqualified legacy metadata also admits wholly unqualified values.
 pub fn parse_configuration_mobile_settings(
@@ -109,12 +110,24 @@ pub fn parse_configuration_mobile_settings(
         matches!(attribute.kind(), AttributeKind::Ordinary(name) if name.raw() == "version")
             .then_some(attribute.value())
     });
-    let roster = ibcmd_schema::configuration_mobile::source_functionalities(version)
+    let roster = source_functionalities(version)
         .ok_or_else(|| invalid("mobile functionality source dialect is not measured"))?;
     let entries = elements(block)?;
-    if entries.len() < roster.len() {
+    if version == Some("2.21") && entries.is_empty() {
+        return Ok(Some(ConfigurationMobileSettings::default()));
+    }
+    // Permission messages follow the flags and do not determine the roster.
+    let flag_count = entries
+        .iter()
+        .take_while(|entry| entry.name().local() == "functionality")
+        .count();
+    let omit_speech =
+        version == Some("2.21") && flag_count == roster.len() - XML_221_OMITTED_SPEECH_IDS.len();
+    let enabled_only =
+        version == Some("2.21") && matches!(flag_count, 1 | 2) && flag_count == entries.len();
+    if !omit_speech && !enabled_only && flag_count != roster.len() {
         return Err(invalid(
-            "mobile functionality block is not the complete dialect roster",
+            "mobile functionality block does not match a known dialect layout",
         ));
     }
     let app = uri_of(entries[0], &uris);
@@ -122,7 +135,10 @@ pub fn parse_configuration_mobile_settings(
         return Err(invalid("mobile functionality application namespace"));
     }
     let mut enabled = Vec::new();
-    for (entry, (id, expected_name)) in entries.iter().take(roster.len()).zip(roster) {
+    let mut expected = roster
+        .iter()
+        .filter(|(id, _)| !omit_speech || !XML_221_OMITTED_SPEECH_IDS.contains(id));
+    for entry in &entries[..flag_count] {
         if !typed(entry, "functionality", app, &uris) {
             return Err(invalid("mobile functionality entry expanded name"));
         }
@@ -136,20 +152,28 @@ pub fn parse_configuration_mobile_settings(
                 "mobile functionality entry requires one name then one use",
             ));
         }
-        if text(leaves[0])? != *expected_name {
+        let name = text(leaves[0])?;
+        // Consume matches in schema order. For a complete roster the counts
+        // are equal, so skipping even one name prevents a complete match.
+        let Some((id, _)) = expected.find(|(_, candidate)| *candidate == name) else {
             return Err(invalid(
                 "mobile functionality name is unknown, duplicated or out of order",
             ));
-        }
+        };
         match text(leaves[1])?.as_str() {
             "true" => enabled.push(*id),
+            "false" if enabled_only => {
+                return Err(invalid(
+                    "mobile functionality selection contains a disabled flag",
+                ));
+            }
             "false" => {}
             _ => return Err(invalid("mobile functionality use is not true or false")),
         }
     }
     let mut messages = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for entry in entries.iter().skip(roster.len()) {
+    for entry in entries.iter().skip(flag_count) {
         if !typed(entry, "permissionMessage", app, &uris) {
             return Err(invalid("mobile permission message expanded name"));
         }
@@ -312,7 +336,7 @@ mod tests {
 
     #[test]
     fn own_flags_and_older_roster_project_without_factory_substitution() {
-        for version in ["2.17", "2.20", "2.21"] {
+        for version in ["2.17", "2.20", "2.21", "2.22"] {
             let all = ibcmd_schema::configuration_mobile::source_functionalities(Some(version))
                 .unwrap()
                 .iter()
@@ -331,6 +355,114 @@ mod tests {
             None
         );
     }
+
+    fn entries_8_5_1_189(enabled: &[u32]) -> String {
+        entries("2.21", enabled)
+            .replace(&entry("SpeechToText", "false"), "")
+            .replace(&entry("TextToSpeech", "false"), "")
+    }
+
+    #[test]
+    fn xml_221_short_roster_preserves_ids_and_trailing_permission_messages() {
+        let enabled = vec![18, 19, 36, 38, 39, 40];
+        let mut body = entries_8_5_1_189(&enabled);
+        assert_eq!(
+            parse(&document("2.21", &body)).unwrap(),
+            Some(enabled.clone())
+        );
+
+        // 36 flags plus two messages must not be mistaken for 38 flags.
+        for name in ["Camera", "Microphone"] {
+            body.push_str(&format!(
+                "<a:permissionMessage><a:permission>{name}</a:permission><a:description/></a:permissionMessage>"
+            ));
+        }
+        let xml = document("2.21", &body);
+        let doc = XmlReader::from_slice(xml.as_bytes()).unwrap();
+        let settings = parse_configuration_mobile_settings(&doc).unwrap().unwrap();
+        assert_eq!(settings.enabled, enabled);
+        assert_eq!(
+            settings
+                .messages
+                .iter()
+                .map(|m| m.permission)
+                .collect::<Vec<_>>(),
+            [12, 13]
+        );
+    }
+
+    #[test]
+    fn xml_221_enabled_only_values_preserve_the_generator_selection() {
+        let first = entry("Biometrics", "true");
+        let second = entry("Location", "true");
+        let both = format!("{first}{second}");
+        assert_eq!(parse(&document("2.21", &first)).unwrap(), Some(vec![0]));
+        assert_eq!(parse(&document("2.21", &both)).unwrap(), Some(vec![0, 1]));
+        let sparse = format!("{second}{}", entry("Geofences", "true"));
+        assert_eq!(
+            parse(&document("2.21", &sparse)).unwrap(),
+            Some(vec![1, 38])
+        );
+
+        for version in ["2.20", "2.22"] {
+            assert!(parse(&document(version, &first)).is_err());
+        }
+        for bad in [
+            entry("Future", "true"),
+            entry("Biometrics", "false"),
+            first.replace("<a:use>", "<a:use xmlns:a=\"urn:foreign\">"),
+            format!("{first}{first}"),
+            format!("{second}{first}"),
+            format!("{both}{}", entry("BackgroundLocation", "true")),
+            format!("{first}{}", entry("Location", "false")),
+            format!(
+                "{first}<a:permissionMessage><a:permission>Camera</a:permission><a:description/></a:permissionMessage>"
+            ),
+        ] {
+            assert!(parse(&document("2.21", &bad)).is_err());
+        }
+
+        // A complete roster with one lost flag must still fail, even if all flags were on.
+        let all = entries("2.21", &[]).replace(">false<", ">true<");
+        let early = entries_8_5_1_189(&[]).replace(">false<", ">true<");
+        for roster in [all, early] {
+            let incomplete = roster.replace(&entry("Camera", "true"), "");
+            assert!(parse(&document("2.21", &incomplete)).is_err());
+        }
+    }
+
+    #[test]
+    fn xml_221_empty_property_explicitly_disables_all_flags() {
+        let xml = document("2.21", "").replace(
+            "<m:UsedMobileApplicationFunctionalities></m:UsedMobileApplicationFunctionalities>",
+            "<m:UsedMobileApplicationFunctionalities/>",
+        );
+        assert_eq!(parse(&xml).unwrap(), Some(vec![]));
+    }
+
+    #[test]
+    fn xml_221_short_roster_requires_exact_names_flags_and_dialect() {
+        let short = entries_8_5_1_189(&[38]);
+        for version in ["2.20", "2.22"] {
+            assert!(parse(&document(version, &short)).is_err());
+            assert!(parse(&document(version, "")).is_err());
+        }
+        let geofences = entry("Geofences", "true");
+        let incoming = entry("IncomingShareRequests", "false");
+        for bad in [
+            short.replace("Geofences", "SpeechToText"),
+            short.replace("Geofences", "Future"),
+            short.replace(&geofences, ""),
+            short.replace(&format!("{geofences}{incoming}"), &format!("{incoming}{geofences}")),
+            short.replacen("<a:use>", "<a:use xmlns:a=\"urn:foreign\">", 1),
+            short.replace("<a:use>true</a:use>", "<a:use>1</a:use>"),
+            short + &entry("TextToSpeech", "false"),
+            "<a:permissionMessage><a:permission>Camera</a:permission><a:description/></a:permissionMessage>".to_owned(),
+        ] {
+            assert!(parse(&document("2.21", &bad)).is_err());
+        }
+    }
+
     #[test]
     fn namespace_aliases_local_declarations_and_legacy_unqualified_values() {
         let xml = document("2.20", &entries("2.20", &[1, 41]));

@@ -1002,10 +1002,14 @@ fn compile_descriptor_with_layout(
             .unwrap_or_default(),
         path: xml_path,
     };
-    if let Some(document) = configuration_document.as_ref()
-        && root::configuration_shape(&object, context)? != root::ConfigurationShape::V76
-    {
-        ibcmd_xml::metadata::validate_older_configuration_v85_defaults(document, &context.version)?;
+    if let Some(document) = configuration_document.as_ref() {
+        let older_layout =
+            root::configuration_shape(&object, context)? != root::ConfigurationShape::V76;
+        ibcmd_xml::metadata::validate_configuration_v85_projection(
+            document,
+            &context.version,
+            older_layout,
+        )?;
     }
     let tree = if let Some(canonical) = external_data_source.as_ref() {
         if matches!(&layout, Layout::InitialExternalSource { .. }) {
