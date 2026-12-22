@@ -741,6 +741,56 @@ fn common_attribute_data_separation_and_content_round_trip() {
     assert_eq!(id, U_CA);
     assert_eq!(name, "TenantSeparator");
     assert!(separates);
+
+    // Historical rev 3 (13 slots) and rev 4 (14 slots) project the omitted
+    // fields to their revision-specific defaults.
+    let fresh = encode_common_attribute_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
+    let full_payload = fresh.as_list().unwrap()[1].as_list().unwrap().to_vec();
+    for (tag, arity) in [("3", 13), ("4", 14)] {
+        let mut old_root = fresh.as_list().unwrap().to_vec();
+        let mut payload = vec![Brace::atom(tag)];
+        payload.extend(full_payload[1..arity].iter().cloned());
+        old_root[1] = Brace::List(payload);
+        let decoded =
+            decode_common_attribute_row(&Brace::List(old_root), ProfileId::V8_3_27, &resolver)
+                .unwrap();
+        assert_eq!(decoded.name(), "TenantSeparator");
+        assert_eq!(
+            decoded.get(common_attribute::F_CONFIGURATION_EXTENSIONS_SEPARATION),
+            Some(&IrValue::Enum(Some("Separate".to_owned())))
+        );
+        assert_eq!(
+            decoded.get(ibcmd_format_schema::basic_db_object::F_DATA_HISTORY),
+            Some(&IrValue::Enum(Some("Use".to_owned())))
+        );
+    }
+
+    // Content header versions 1 and 2 use the same validated item layout as 3.
+    for version in [1, 2] {
+        let mut root = fresh.as_list().unwrap().to_vec();
+        let mut payload = root[1].as_list().unwrap().to_vec();
+        let mut content = payload[2].as_list().unwrap().to_vec();
+        content[0] = Brace::num(version);
+        payload[2] = Brace::List(content);
+        root[1] = Brace::List(payload);
+        let decoded =
+            decode_common_attribute_row(&Brace::List(root), ProfileId::V8_3_27, &resolver).unwrap();
+        assert_eq!(
+            decoded.get(common_attribute::F_CONTENT),
+            obj.get(common_attribute::F_CONTENT),
+            "content version {version}"
+        );
+    }
+    let mut bad_content = fresh.as_list().unwrap().to_vec();
+    let mut payload = bad_content[1].as_list().unwrap().to_vec();
+    let mut content = payload[2].as_list().unwrap().to_vec();
+    content[0] = Brace::num(4);
+    payload[2] = Brace::List(content);
+    bad_content[1] = Brace::List(payload);
+    assert!(
+        decode_common_attribute_row(&Brace::List(bad_content), ProfileId::V8_3_27, &resolver)
+            .is_err()
+    );
 }
 
 #[test]
