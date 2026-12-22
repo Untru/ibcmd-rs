@@ -475,13 +475,21 @@ pub(super) fn contained_objects(element: &Element, config_uuid: &str) -> Vec<(St
     SECTIONS
         .iter()
         .map(|section| {
-            let derived = ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
-                b"configuration-contained-object",
-                &[config_uuid.as_bytes(), section.class_id.as_bytes()],
-            );
-            (section.class_id.to_owned(), derived.to_string())
+            let derived = derived_contained_object_id(config_uuid, section.class_id);
+            (section.class_id.to_owned(), derived)
         })
         .collect()
+}
+
+/// Stable identity for a contained object a stored Configuration row omits.
+/// A six-section 2.0..2.9.1 row predates the IntegrationService section; the
+/// target XML still lists its ContainedObject entry.
+pub(super) fn derived_contained_object_id(config_uuid: &str, class_id: &str) -> String {
+    ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
+        b"configuration-contained-object",
+        &[config_uuid.as_bytes(), class_id.as_bytes()],
+    )
+    .to_string()
 }
 
 /// `<ChildObjects>` by kind, uuids in document order.
@@ -914,6 +922,13 @@ fn properties_tuple(
     if shape == ConfigurationShape::V67 {
         // 8.3.27 with older compatibility omits just the V68 terminal flag.
         let fields = tuple.as_list_mut().context("configuration properties")?;
+        let default = cfg::BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES
+            .from_xml(Some("DontUse"))
+            .context("BinaryDataBlockStorageUseMode has no DontUse default")?
+            .brace;
+        if fields.last().and_then(Brace::as_atom) != Some(default) {
+            bail!("Configuration BinaryDataBlockStorageUseMode requires the V68 tuple shape");
+        }
         fields.pop();
         fields[0] = Brace::num(shape.tag());
     }
@@ -1138,10 +1153,12 @@ fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &B
     Brace::List(items)
 }
 
-// Only the three complete legacy prefixes proven by external/old_roots
-// can be viewed as V68. Never promote a row during a write or a shape query.
+// Complete legacy prefixes measured in the all-kinds corpus and
+// external/old_roots. A prefix is a field-for-field prefix of the V68
+// properties tuple; its missing capability tables and tail take the values
+// declared for V68. Never promote a row during a write; only the export
+// reader projects the historical physical revision to the target XML.
 fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
-    use ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD;
     use ibcmd_schema::metadata_record_upgrades::{
         ConfigurationPrefix, ConfigurationRecordLayout as Layout,
     };
@@ -1149,93 +1166,200 @@ fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
     let Some(prefix) = Layout::export_prefix(tag, tuple.len()) else {
         return Ok(None);
     };
-    let nil = Brace::nil_uuid;
-    let pair = || brace_list![Brace::num(0), Brace::num(0)];
-    let used = BTreeSet::from([0, 25]);
+    let mut fields = tuple.to_vec();
+    // Before the 62 prefix the old row stored only legacy permission bits;
+    // the platform's current reader projects the default mobile mask.
+    let used = if matches!(
+        prefix,
+        ConfigurationPrefix::V62
+            | ConfigurationPrefix::V63
+            | ConfigurationPrefix::V64
+            | ConfigurationPrefix::V66
+    ) {
+        legacy_functionality_table_used(
+            fields
+                .get(Layout::FUNCTIONALITY_TABLE_SLOT)
+                .context("missing legacy functionality table")?,
+        )?
+    } else {
+        BTreeSet::from([0, 25])
+    };
     let permissions = permissions_of(&used);
     let flags = permission_flags(&permissions, &BTreeMap::new());
     let table = permission_table(&permissions);
     let functions = functionality_table(&used, ConfigurationShape::V68, &[]);
-    let tail = [
-        // 46, 47, 48
-        nil(),
-        nil(),
-        nil(),
-        // 49, 50
-        Brace::num(1),
-        nil(),
-        // 51
-        flags.clone(),
-        // 52
-        pair(),
-        // 53
-        functions.clone(),
-        // 54 .. 58
-        brace_list![Brace::num(0)],
-        nil(),
-        Brace::str(""),
-        Brace::num(0),
-        Brace::num(1),
-        // Empty share request types, then the V68 terminal flag.
-        brace_list![Brace::num(0)],
-        Brace::num(1),
-    ];
-    // Historical writers had shorter capability tables. Accept only
-    // their measured defaults, using the same IDs as the V68 writer.
-    let mut fields = tuple.to_vec();
-    if prefix == ConfigurationPrefix::V52 {
-        let mut entries = vec![Brace::num(13)];
-        for id in [0, 3, 11, 1, 2, 10, 4, 5, 6, 7, 8, 9, 12] {
-            entries.push(brace_list![
-                brace_list![
-                    Brace::str("#"),
-                    Brace::atom(PERMISSION_CLASS_ID),
-                    Brace::num(id)
-                ],
-                brace_list![Brace::str("B"), Brace::num(0)],
-            ]);
-        }
-        if fields[Layout::PERMISSION_TABLE_SLOT] != Brace::List(entries) {
-            bail!("unknown {prefix:?} permission or functionality table");
-        }
-        fields[Layout::PERMISSION_TABLE_SLOT] = table;
-    } else if prefix == ConfigurationPrefix::V59 {
-        let mut legacy = vec![Brace::num(1), Brace::num(24)];
-        legacy.extend(
-            flags
-                .as_list()
-                .context("missing permission flags")?
-                .iter()
-                .skip(2)
-                .take(24)
-                .cloned(),
-        );
-        if fields[LEGACY_PERMISSION_TABLE_FIELD] != Brace::List(legacy) {
-            bail!("unknown {prefix:?} permission or functionality table");
-        }
-        fields[LEGACY_PERMISSION_TABLE_FIELD] = flags;
-    } else {
-        let mut legacy = vec![Brace::num(1), Brace::num(33)];
-        legacy.extend(
-            functions
-                .as_list()
-                .context("missing functionality flags")?
-                .iter()
-                .skip(2)
-                .take(33)
-                .cloned(),
-        );
-        legacy.push(Brace::num(0));
-        if fields[Layout::FUNCTIONALITY_TABLE_SLOT] != Brace::List(legacy) {
-            bail!("unknown {prefix:?} permission or functionality table");
-        }
-        fields[Layout::FUNCTIONALITY_TABLE_SLOT] = functions;
+    validate_legacy_permission_map(
+        fields
+            .get(Layout::PERMISSION_TABLE_SLOT)
+            .context("missing legacy permission table")?,
+    )?;
+    fields[Layout::PERMISSION_TABLE_SLOT] = table;
+    if fields.len() > ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD {
+        validate_legacy_permission_flags(
+            &fields[ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD],
+        )?;
+        fields[ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD] = flags.clone();
+    }
+    if fields.len() > Layout::FUNCTIONALITY_TABLE_SLOT {
+        fields[Layout::FUNCTIONALITY_TABLE_SLOT] = functions.clone();
     }
     *fields.first_mut().context("missing Configuration tag")? =
         Brace::num(ConfigurationShape::V68.tag());
-    let skip = tuple.len() - (61 - tail.len());
-    fields.extend(tail.into_iter().skip(skip));
+    while fields.len() < 61 {
+        let index = fields.len();
+        let value = match index {
+            // 8.3.6 rows predate ConfigurationExtensionCompatibilityMode; the
+            // reader takes the configuration's own compatibility as its seed.
+            43 => fields.get(26).cloned().context("missing compatibility")?,
+            44 => Brace::num(1),
+            45 => Brace::num(0),
+            46..=48 => Brace::nil_uuid(),
+            49 => Brace::num(1),
+            50 => Brace::nil_uuid(),
+            51 => flags.clone(),
+            52 => brace_list![Brace::num(0), Brace::num(0)],
+            53 => functions.clone(),
+            54 => brace_list![Brace::num(0)],
+            55 => Brace::nil_uuid(),
+            56 => Brace::str(""),
+            57 => Brace::num(0),
+            58 => Brace::num(1),
+            59 => brace_list![Brace::num(0)],
+            60 => Brace::num(1),
+            _ => bail!("cannot extend {prefix:?} Configuration tuple at slot {index}"),
+        };
+        fields.push(value);
+    }
     Ok(Some(fields))
+}
+
+fn legacy_boolean(node: &Brace, label: &str) -> Result<bool> {
+    match node.as_atom() {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => bail!("{label} holds {other}, not a flag"),
+        None => bail!("{label} is not an atom"),
+    }
+}
+
+fn legacy_number(node: &Brace, label: &str) -> Result<u32> {
+    node.as_atom()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| anyhow!("{label} is not a non-negative integer"))
+}
+
+/// Validate the pre-V68 typed permission map at field 40.
+fn validate_legacy_permission_map(node: &Brace) -> Result<()> {
+    let items = node
+        .as_list()
+        .context("legacy permission map is not a list")?;
+    let [count, entries @ ..] = items else {
+        bail!("legacy permission map is empty");
+    };
+    if legacy_number(count, "legacy permission map count")? as usize != entries.len() {
+        bail!("legacy permission map count mismatch");
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let [key, value] = entry.as_list().context("legacy permission entry")? else {
+            bail!("legacy permission entry has unknown shape");
+        };
+        let key = key.as_list().context("legacy permission key")?;
+        let id = match key {
+            [marker] if marker.as_str() == Some("U") => None,
+            [marker, class, id] if marker.as_str() == Some("#") => {
+                if class.as_atom() != Some(PERMISSION_CLASS_ID) {
+                    bail!("legacy permission key has an unknown class");
+                }
+                Some(legacy_number(id, "legacy permission id")?)
+            }
+            _ => bail!("legacy permission key has unknown shape"),
+        };
+        if !seen.insert(id) {
+            bail!("legacy permission map repeats an id");
+        }
+        let [flag, value] = value.as_list().context("legacy permission value")? else {
+            bail!("legacy permission value has unknown shape");
+        };
+        if flag.as_str() != Some("B") || value.as_list().is_some() {
+            bail!("legacy permission value is not a boolean atom");
+        }
+        legacy_boolean(value, "legacy permission value")?;
+    }
+    Ok(())
+}
+
+/// Validate the pre-V68 permission flags list at field 51.
+fn validate_legacy_permission_flags(node: &Brace) -> Result<()> {
+    let items = node.as_list().context("legacy permission flags")?;
+    let [version, count, entries @ ..] = items else {
+        bail!("legacy permission flags header is incomplete");
+    };
+    let version = version
+        .as_atom()
+        .context("legacy permission flags version")?;
+    if !matches!(version, "0" | "1" | "2") {
+        bail!("legacy permission flags version {version} is unknown");
+    }
+    if legacy_number(count, "legacy permission flags count")? as usize != entries.len() {
+        bail!("legacy permission flags count mismatch");
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let [id, flag, described] = entry.as_list().context("legacy permission flag entry")? else {
+            bail!("legacy permission flag entry has unknown shape");
+        };
+        let id = legacy_number(id, "legacy permission flag id")?;
+        if !seen.insert(id) {
+            bail!("legacy permission flags repeat id {id}");
+        }
+        legacy_boolean(flag, "legacy permission flag")?;
+        if described.as_atom() != Some("0") {
+            bail!("legacy permission flag entry {id} carries unsupported description data");
+        }
+    }
+    Ok(())
+}
+
+/// Decode the pre-V68 mobile functionality table at field 53 into used ids.
+fn legacy_functionality_table_used(node: &Brace) -> Result<BTreeSet<u32>> {
+    let items = node.as_list().context("legacy functionality table")?;
+    let [version, count, rest @ ..] = items else {
+        bail!("legacy functionality table header is incomplete");
+    };
+    let version = version.as_atom().context("legacy functionality version")?;
+    if !matches!(version, "0" | "1" | "2") {
+        bail!("legacy functionality version {version} is unknown");
+    }
+    let count = legacy_number(count, "legacy functionality count")? as usize;
+    if count + 3 != items.len() {
+        bail!("legacy functionality table count mismatch");
+    }
+    let (pairs, tail) = rest.split_at(count);
+    let [tail_flag] = tail else {
+        bail!("legacy functionality table tail has unknown shape");
+    };
+    if !matches!(tail_flag.as_atom(), Some("0")) {
+        bail!("legacy functionality table tail is not zero");
+    }
+    let mut used = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for pair in pairs {
+        let [id, flag] = pair.as_list().context("legacy functionality pair")? else {
+            bail!("legacy functionality pair has unknown shape");
+        };
+        let id = legacy_number(id, "legacy functionality id")?;
+        if !FUNCTIONALITIES.iter().any(|(known, _)| *known == id) {
+            bail!("legacy functionality table has unknown id {id}");
+        }
+        if !seen.insert(id) {
+            bail!("legacy functionality table repeats id {id}");
+        }
+        if legacy_boolean(flag, "legacy functionality flag")? {
+            used.insert(id);
+        }
+    }
+    Ok(used)
 }
 
 /// Field 40: the same flags for ids up to 31 as a typed-value map, in the
@@ -1583,13 +1707,15 @@ mod tests {
         };
         let old_defaults = "<AuxiliaryReportForm/><ClientApplicationWindowsOpenVariant>OpenDataInDialogs</ClientApplicationWindowsOpenVariant><Version85InterfaceMigrationMode>DontUse</Version85InterfaceMigrationMode><Caption/><ShortCaption/>";
         let early = "<AuxiliaryDefaultReportForm/><ClientApplicationWindowsOpeningVariant>OpenDataInDialogs</ClientApplicationWindowsOpeningVariant><InterfaceVersion85ConvertationMode>DontUse</InterfaceVersion85ConvertationMode><BinaryDataStorageMode>Use</BinaryDataStorageMode><BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode><Caption/><ShortCaption/>";
-        for shape in [
-            ConfigurationShape::V67,
-            ConfigurationShape::V68,
-            ConfigurationShape::V76,
-        ] {
+        let explicit = format!(
+            "{old_defaults}<BinaryDataStorageMode>Use</BinaryDataStorageMode><BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode>"
+        );
+        // The 60-field V67 tuple has no BinaryDataBlockStorageUseMode slot:
+        // a non-default Use value cannot be represented and fails closed.
+        assert!(tuple(early, ConfigurationShape::V67).is_err());
+        for shape in [ConfigurationShape::V68, ConfigurationShape::V76] {
             let actual = tuple(early, shape).unwrap();
-            let canonical = tuple(old_defaults, shape).unwrap();
+            let canonical = tuple(&explicit, shape).unwrap();
             assert!(
                 actual == canonical,
                 "wrong early XML 2.21 pair in {shape:?}"

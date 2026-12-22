@@ -113,8 +113,15 @@ impl FormDescriptorRecordLayout {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigurationPrefix {
+    V49,
+    V50,
     V52,
+    V53,
+    V56,
     V59,
+    V62,
+    V63,
+    V64,
     V66,
 }
 
@@ -165,8 +172,15 @@ impl ConfigurationRecordLayout {
     /// A tag alone cannot distinguish these from truncated native rows.
     pub fn export_prefix(tag: &str, fields: usize) -> Option<ConfigurationPrefix> {
         match (tag, fields) {
+            ("49", 43) => Some(ConfigurationPrefix::V49),
+            ("50", 44) => Some(ConfigurationPrefix::V50),
             ("52", 46) => Some(ConfigurationPrefix::V52),
+            ("53", 49) => Some(ConfigurationPrefix::V53),
+            ("56", 52) => Some(ConfigurationPrefix::V56),
             ("59", 53) => Some(ConfigurationPrefix::V59),
+            ("62", 55) => Some(ConfigurationPrefix::V62),
+            ("63", 56) => Some(ConfigurationPrefix::V63),
+            ("64", 57) => Some(ConfigurationPrefix::V64),
             ("66", 59) => Some(ConfigurationPrefix::V66),
             _ => None,
         }

@@ -89,16 +89,20 @@ fn read_row(row: &Brace) -> Result<RootRow<&[Brace]>> {
     read_descriptor(row, false)
 }
 
-fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
+fn read_descriptor(row: &Brace, _export: bool) -> Result<RootRow<&[Brace]>> {
     let items = list(row)?;
     if atom(item(items, 0)?)? != "2" {
         bail!("the Configuration row does not open with 2");
     }
     let uuid = atom(item(list(item(items, 1)?)?, 0)?)?.to_ascii_lowercase();
     let count = number(item(items, 2)?)? as usize;
-    if count != SECTIONS.len() || items.len() != 3 + count + 1 {
+    let omitted = SECTIONS
+        .len()
+        .checked_sub(count)
+        .ok_or_else(|| anyhow!("the Configuration row holds {count} sections"))?;
+    if omitted > 1 || items.len() != 3 + count + 1 {
         bail!(
-            "the Configuration row holds {count} sections in {} members; every corpus has 7 in 11",
+            "the Configuration row holds {count} sections in {} members; every corpus has 7 in 11 or 6 in 10",
             items.len()
         );
     }
@@ -107,6 +111,13 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     let mut tuple = None;
     let mut properties_header = None;
     for (index, section) in SECTIONS.iter().enumerate() {
+        if index >= count {
+            contained.push((
+                section.class_id,
+                super::derived_contained_object_id(&uuid, section.class_id),
+            ));
+            continue;
+        }
         let node = list(item(items, 3 + index)?)?;
         let class_id = atom(item(node, 0)?)?;
         if class_id != section.class_id {
@@ -216,7 +227,7 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     }
     let tuple = tuple.ok_or_else(|| anyhow!("the Configuration row has no properties"))?;
     let shape = match (atom(item(tuple, 0)?)?, tuple.len()) {
-        (tag, len) if export && ConfigurationRecordLayout::export_prefix(tag, len).is_some() => {
+        (tag, len) if ConfigurationRecordLayout::export_prefix(tag, len).is_some() => {
             ConfigurationShape::V68
         }
         ("67", 60) => ConfigurationShape::V67,
@@ -954,16 +965,15 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         (54, "{0}"),
         (55, nil),
         (56, "\"\""),
-        (57, "0"),
         (58, "1"),
     ] {
         expect(t, index, expected)?;
     }
     match shape {
         ConfigurationShape::V67 => {}
-        ConfigurationShape::V68 => expect(t, 60, "1")?,
+        ConfigurationShape::V68 => {}
         ConfigurationShape::V76 => {
-            for (index, expected) in [(60, "1"), (61, "0"), (63, "0"), (66, "0")] {
+            for (index, expected) in [(61, "0"), (63, "0"), (66, "0")] {
                 expect(t, index, expected)?;
             }
             // 67 and 68 are read below (`v76_defaults_of_8_3`).
@@ -1022,9 +1032,11 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         bail!("the mobile functionality table does not open with 2");
     }
     let pairs = number(item(table, 1)?)? as usize;
-    let expected_pairs = match shape {
-        ConfigurationShape::V67 => FUNCTIONALITIES.len() - 1,
-        _ => FUNCTIONALITIES.len(),
+    let legacy_short_table = shape == ConfigurationShape::V67 && pairs == FUNCTIONALITIES.len() - 1;
+    let expected_pairs = if legacy_short_table {
+        FUNCTIONALITIES.len() - 1
+    } else {
+        FUNCTIONALITIES.len()
     };
     if pairs != expected_pairs || table.len() < 2 + pairs + 1 {
         bail!(
@@ -1052,7 +1064,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         .get(tail_start..)
         .ok_or_else(|| anyhow!("missing mobile tail"))?;
     let mut messages = Vec::new();
-    if shape == ConfigurationShape::V67 {
+    if legacy_short_table {
         let [flag] = tail else {
             bail!("legacy mobile tail has extra members");
         };
@@ -1191,12 +1203,23 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     } else {
         &schema.revision
     };
-    let model = ibcmd_ir::brace_codec::decode_tuple_members(
+    let mut model = ibcmd_ir::brace_codec::decode_tuple_members(
         t,
         schema,
         revision,
         &RootResolver(&context.names),
     )?;
+    // The 60-field V67 tuple predates BinaryDataBlockStorageUseMode; its
+    // declared default is DontUse and Designer XML omits it.
+    if model
+        .get(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
+        .is_none()
+    {
+        model.set(
+            cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+            IrValue::Enum(Some("DontUse".into())),
+        );
+    }
     let refs = |id: FieldId| -> Result<&[String]> {
         model
             .get(id)
@@ -1383,6 +1406,24 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         cfg::F_VENDOR_INFO_ADDRESS,
         cfg::F_CONFIG_INFO_ADDRESS,
         cfg::F_DATA_LOCK_CONTROL_MODE,
+    ] {
+        push(property(id)?);
+    }
+    for id in [
+        cfg::F_BINARY_DATA_STORAGE_MODE,
+        cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+    ] {
+        let spec = schema
+            .field(id)
+            .ok_or_else(|| anyhow!("missing field {}", id.0))?;
+        let value = model
+            .get(id)
+            .ok_or_else(|| anyhow!("missing Configuration {}", spec.xml.tag))?;
+        if value.as_str() != spec.xml.default_xml {
+            push(property(id)?);
+        }
+    }
+    for id in [
         cfg::F_OBJECT_AUTONUMERATION_MODE,
         cfg::F_MODALITY_USE_MODE,
         cfg::F_SYNC_CALL_USE_MODE,

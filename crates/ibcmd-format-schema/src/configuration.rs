@@ -46,6 +46,8 @@ pub const F_COPYRIGHT: FieldId = FieldId("Copyright");
 pub const F_VENDOR_INFO_ADDRESS: FieldId = FieldId("VendorInformationAddress");
 pub const F_CONFIG_INFO_ADDRESS: FieldId = FieldId("ConfigurationInformationAddress");
 pub const F_DATA_LOCK_CONTROL_MODE: FieldId = FieldId("DataLockControlMode");
+pub const F_BINARY_DATA_STORAGE_MODE: FieldId = FieldId("BinaryDataStorageMode");
+pub const F_BINARY_DATA_BLOCK_STORAGE_USE_MODE: FieldId = FieldId("BinaryDataBlockStorageUseMode");
 pub const F_OBJECT_AUTONUMERATION_MODE: FieldId = FieldId("ObjectAutonumerationMode");
 pub const F_MODALITY_USE_MODE: FieldId = FieldId("ModalityUseMode");
 pub const F_SYNC_CALL_USE_MODE: FieldId =
@@ -83,6 +85,32 @@ pub static DATA_LOCK_CONTROL_MODE_VALUES: ValueMap = ValueMap::new(&[
         brace: "2",
         xml: Some("AutomaticAndManaged"),
         edt: Some("AutomaticAndManaged"),
+    },
+]);
+
+pub static BINARY_DATA_STORAGE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+]);
+
+pub static BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
     },
 ]);
 
@@ -255,67 +283,67 @@ const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Complete 61-slot accounting for `Configuration` rev `68` (`8.3.27`).
 const SLOTS_V68: &[SlotAccounting] = &[
-    SlotAccounting::RevisionTag,                            // 0: 68
-    SlotAccounting::WrappedHeader,                          // 1: header
-    SlotAccounting::Field(F_NAME_PREFIX),                   // 2
-    SlotAccounting::Field(F_SCRIPT_VARIANT),                // 3
-    SlotAccounting::Field(F_DETAILED_INFORMATION),          // 4
-    SlotAccounting::Field(F_BRIEF_INFORMATION),             // 5
-    SlotAccounting::Field(F_COPYRIGHT),                     // 6
-    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),           // 7
-    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),           // 8
-    SlotAccounting::Field(F_DEFAULT_STYLE),                 // 9
-    SlotAccounting::Field(F_DEFAULT_LANGUAGE),              // 10
-    SlotAccounting::IgnoredWithDefault(NIL),                // 11
-    SlotAccounting::DeferredUnmodeled,                      // 12: first default role mirror
-    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),      // 13
-    SlotAccounting::Field(F_VENDOR),                        // 14
-    SlotAccounting::Field(F_VERSION),                       // 15
-    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),        // 16
-    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),        // 17
-    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 18
-    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),    // 19
-    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 20
-    SlotAccounting::Field(F_DEFAULT_RUN_MODE),              // 21
-    SlotAccounting::Field(F_COMMON_SETTINGS_STORAGE),       // 22
-    SlotAccounting::Field(F_REPORTS_USER_SETTINGS_STORAGE), // 23
-    SlotAccounting::Field(F_REPORTS_VARIANTS_STORAGE),      // 24
-    SlotAccounting::Field(F_FORM_DATA_SETTINGS_STORAGE),    // 25
-    SlotAccounting::Field(F_COMPATIBILITY_MODE),            // 26
-    SlotAccounting::Field(F_CONTENT),                       // 27
-    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),       // 28
-    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),       // 29
-    SlotAccounting::Field(F_DEFAULT_REPORT_FORM),           // 30
-    SlotAccounting::Field(F_DEFAULT_REPORT_VARIANT_FORM),   // 31
-    SlotAccounting::Field(F_DEFAULT_REPORT_SETTINGS_FORM),  // 32
-    SlotAccounting::Field(F_USE_PURPOSES),                  // 33
-    SlotAccounting::IgnoredWithDefault(NIL),                // 34
-    SlotAccounting::IgnoredWithDefault(NIL),                // 35
-    SlotAccounting::Field(F_MODALITY_USE_MODE),             // 36
-    SlotAccounting::Field(F_DEFAULT_SEARCH_FORM),           // 37
-    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),         // 38
-    SlotAccounting::Field(F_DEFAULT_ROLES),                 // 39
-    SlotAccounting::DeferredUnmodeled,                      // 40
-    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),            // 41
-    SlotAccounting::DeferredUnmodeled,                      // 42
-    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),        // 43
-    SlotAccounting::Field(F_EXTENSION_PURPOSE),             // 44
-    SlotAccounting::IgnoredWithDefault("0"),                // 45
-    SlotAccounting::IgnoredWithDefault(NIL),                // 46
-    SlotAccounting::IgnoredWithDefault(NIL),                // 47
-    SlotAccounting::IgnoredWithDefault(NIL),                // 48
-    SlotAccounting::Field(F_KEEP_MAPPING),                  // 49
-    SlotAccounting::IgnoredWithDefault(NIL),                // 50
-    SlotAccounting::DeferredUnmodeled,                      // 51
-    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 52
+    SlotAccounting::RevisionTag,                                 // 0: 68
+    SlotAccounting::WrappedHeader,                               // 1: header
+    SlotAccounting::Field(F_NAME_PREFIX),                        // 2
+    SlotAccounting::Field(F_SCRIPT_VARIANT),                     // 3
+    SlotAccounting::Field(F_DETAILED_INFORMATION),               // 4
+    SlotAccounting::Field(F_BRIEF_INFORMATION),                  // 5
+    SlotAccounting::Field(F_COPYRIGHT),                          // 6
+    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),                // 7
+    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),                // 8
+    SlotAccounting::Field(F_DEFAULT_STYLE),                      // 9
+    SlotAccounting::Field(F_DEFAULT_LANGUAGE),                   // 10
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 11
+    SlotAccounting::DeferredUnmodeled,                           // 12: first default role mirror
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),           // 13
+    SlotAccounting::Field(F_VENDOR),                             // 14
+    SlotAccounting::Field(F_VERSION),                            // 15
+    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),             // 16
+    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),             // 17
+    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 18
+    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),         // 19
+    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 20
+    SlotAccounting::Field(F_DEFAULT_RUN_MODE),                   // 21
+    SlotAccounting::Field(F_COMMON_SETTINGS_STORAGE),            // 22
+    SlotAccounting::Field(F_REPORTS_USER_SETTINGS_STORAGE),      // 23
+    SlotAccounting::Field(F_REPORTS_VARIANTS_STORAGE),           // 24
+    SlotAccounting::Field(F_FORM_DATA_SETTINGS_STORAGE),         // 25
+    SlotAccounting::Field(F_COMPATIBILITY_MODE),                 // 26
+    SlotAccounting::Field(F_CONTENT),                            // 27
+    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),            // 28
+    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),            // 29
+    SlotAccounting::Field(F_DEFAULT_REPORT_FORM),                // 30
+    SlotAccounting::Field(F_DEFAULT_REPORT_VARIANT_FORM),        // 31
+    SlotAccounting::Field(F_DEFAULT_REPORT_SETTINGS_FORM),       // 32
+    SlotAccounting::Field(F_USE_PURPOSES),                       // 33
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 34
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 35
+    SlotAccounting::Field(F_MODALITY_USE_MODE),                  // 36
+    SlotAccounting::Field(F_DEFAULT_SEARCH_FORM),                // 37
+    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),              // 38
+    SlotAccounting::Field(F_DEFAULT_ROLES),                      // 39
+    SlotAccounting::DeferredUnmodeled,                           // 40
+    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),                 // 41
+    SlotAccounting::DeferredUnmodeled,                           // 42
+    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),             // 43
+    SlotAccounting::Field(F_EXTENSION_PURPOSE),                  // 44
+    SlotAccounting::IgnoredWithDefault("0"),                     // 45
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 46
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 47
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 48
+    SlotAccounting::Field(F_KEEP_MAPPING),                       // 49
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 50
+    SlotAccounting::DeferredUnmodeled,                           // 51
+    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 52
     SlotAccounting::DeferredUnmodeled, // 53: UsedMobileApplicationFunctionalities
     SlotAccounting::IgnoredWithDefault("{0}"), // 54
     SlotAccounting::IgnoredWithDefault(NIL), // 55
     SlotAccounting::IgnoredWithDefault("\"\""), // 56
-    SlotAccounting::IgnoredWithDefault("0"), // 57
+    SlotAccounting::Field(F_BINARY_DATA_STORAGE_MODE), // 57
     SlotAccounting::IgnoredWithDefault("1"), // 58
     SlotAccounting::DeferredUnmodeled, // 59: AllowedIncomingShareRequestTypes
-    SlotAccounting::IgnoredWithDefault("1"), // 60
+    SlotAccounting::Field(F_BINARY_DATA_BLOCK_STORAGE_USE_MODE), // 60
 ];
 
 /// Older compatibility on 8.3.27 omits the terminal V68 flag.
@@ -960,6 +988,46 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         edt: Some(EdtBinding {
             tag: "dataLockControlMode",
             implicit_default: Some("Automatic"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_BINARY_DATA_STORAGE_MODE,
+        property_id: Some("e20689a6-b18e-43af-8490-49476b8f216e"),
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&BINARY_DATA_STORAGE_MODE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "BinaryDataStorageMode",
+            namespace: None,
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("DontUse"),
+        },
+        edt: Some(EdtBinding {
+            tag: "binaryDataStorageMode",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+        property_id: Some("26af5caf-772e-478e-9fe5-156642df6d53"),
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "BinaryDataBlockStorageUseMode",
+            namespace: None,
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("DontUse"),
+        },
+        edt: Some(EdtBinding {
+            tag: "binaryDataBlockStorageUseMode",
+            implicit_default: Some("DontUse"),
             list_mode: EdtListMode::None,
         }),
         si: None,
