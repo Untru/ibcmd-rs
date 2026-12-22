@@ -31,7 +31,8 @@ const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 5] =
 const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 3] = [80_327, 80_501, 80_504];
 /// Older standalone CFE inputs, including observed 216 and 217 manifests
 /// with 80317 (#1108, #1109). This list only governs reading containers.
-const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 4] = [80_317, 80_318, 80_319, 80_322];
+const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 5] =
+    [80_312, 80_317, 80_318, 80_319, 80_322];
 /// Older stored SQL manifests observed during extension dependency scans.
 const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
@@ -1743,10 +1744,13 @@ mod tests {
     fn reads_legacy_container_formats_without_authorizing_sql_staging() {
         let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
         let text = String::from_utf8(plain).unwrap();
-        for format in READABLE_LEGACY_CONTAINER_STORAGE_FORMATS {
+        for format in [80_312, 80_317, 80_318, 80_319, 80_322] {
             let legacy = text.replace("80321", &format.to_string());
             let parsed = validate_container_configinfo_manifest(legacy.as_bytes()).unwrap();
             assert_eq!(parsed.storage_format, format);
+            if format == 80_312 {
+                assert!(validate_read_only_sql_configinfo_manifest(legacy.as_bytes()).is_err());
+            }
             assert_eq!(
                 parsed.identity.configuration_id,
                 identity().configuration_id
