@@ -111,6 +111,15 @@ pub fn line_number_marker(kind: &str) -> i64 {
     ibcmd_restructure::descriptor::line_number_marker(kind)
 }
 
+/// The negative code a data path names a standard attribute by, per owner
+/// kind. Tabular section line markers are handled separately.
+pub fn standard_attribute_code(owner_kind: &str, name: &str) -> Option<i64> {
+    standard_attribute_codes(owner_kind)?
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, code)| *code)
+}
+
 pub fn standard_attribute_name(base: &str, code: i64) -> Result<String> {
     let kind = base.split('.').next().unwrap_or_default();
     if base.contains(".TabularSection.") && code == line_number_marker(kind) {
@@ -219,12 +228,7 @@ pub fn encode_field_ref(path: &str, resolver: &dyn RefResolver) -> Result<Brace>
         let marker = if owner.contains(".TabularSection.") && name == "LineNumber" {
             line_number_marker(kind)
         } else {
-            standard_attribute_codes(kind)
-                .and_then(|table| {
-                    table
-                        .iter()
-                        .find_map(|(candidate, v)| (*candidate == name).then_some(*v))
-                })
+            standard_attribute_code(kind, name)
                 .ok_or_else(|| anyhow!("no standard attribute marker for {path}"))?
         };
         return Ok(brace_list![Brace::num(marker)]);
@@ -360,11 +364,7 @@ pub fn encode_data_path(text: &str, resolver: &dyn RefResolver) -> Result<Vec<Br
             let code = if in_section {
                 (member == "LineNumber").then(|| line_number_marker(owner_kind))
             } else {
-                standard_attribute_codes(owner_kind).and_then(|table| {
-                    table
-                        .iter()
-                        .find_map(|(candidate, v)| (*candidate == member).then_some(*v))
-                })
+                standard_attribute_code(owner_kind, member)
             }
             .ok_or_else(|| {
                 anyhow!("unknown standard attribute {member} of {owner_kind} in {text}")
@@ -468,7 +468,8 @@ fn format_date_text(digits: &str) -> Result<String> {
     ))
 }
 
-fn parse_date_digits(text: &str) -> Result<String> {
+/// `0001-01-01T00:00:00` -> `00010101000000`.
+pub fn parse_date_digits(text: &str) -> Result<String> {
     let digits: String = text.chars().filter(|ch| ch.is_ascii_digit()).collect();
     if digits.len() != 14 {
         bail!("bad dateTime value {text:?}");
