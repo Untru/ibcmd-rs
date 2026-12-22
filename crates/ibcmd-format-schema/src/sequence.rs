@@ -218,14 +218,20 @@ const REV_6_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),
 ];
 
+const REV_6_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "6",
+    arity: 12,
+    slots: REV_6_SLOTS,
+};
+
+/// Declarative owner revisions: current 6 and historical 5; both use the same
+/// 12-slot layout and differ only in the revision tag and nested header.
+pub const OWNER_REVISIONS: &[RevisionSpec] = &[REV_6_SPEC, REV_5_SPEC];
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::Sequence,
     base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "6",
-        arity: 12,
-        slots: REV_6_SLOTS,
-    },
+    revision: REV_6_SPEC,
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
@@ -233,8 +239,8 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 pub fn record_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
-    [&BASE.revision, &REV_5_SPEC]
-        .into_iter()
+    OWNER_REVISIONS
+        .iter()
         .find(|spec| spec.revision_tag == tag && spec.arity == arity)
 }
 

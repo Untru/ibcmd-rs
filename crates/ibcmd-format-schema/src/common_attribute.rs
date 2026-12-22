@@ -511,14 +511,20 @@ pub const REV_4_SPEC: RevisionSpec = RevisionSpec {
     slots: REV_4_SLOTS,
 };
 
+const REV_5_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "5",
+    arity: 15,
+    slots: SLOTS,
+};
+
+/// Declarative owner revisions: current 5 (15 slots), historical 4 (14 slots)
+/// and 3 (13 slots); the older rows are layout prefixes.
+pub const OWNER_REVISIONS: &[RevisionSpec] = &[REV_5_SPEC, REV_4_SPEC, REV_3_SPEC];
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::CommonAttribute,
     base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "5",
-        arity: 15,
-        slots: SLOTS,
-    },
+    revision: REV_5_SPEC,
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
@@ -526,8 +532,8 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 pub fn record_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
-    [&BASE.revision, &REV_4_SPEC, &REV_3_SPEC]
-        .into_iter()
+    OWNER_REVISIONS
+        .iter()
         .find(|spec| spec.revision_tag == tag && spec.arity == arity)
 }
 
