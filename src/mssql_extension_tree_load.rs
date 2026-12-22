@@ -1291,7 +1291,8 @@ fn root_properties_ranges(
     use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
     let root = scan_braced_fields(&text, start)?;
     if root.len() != L::ROOT_FIELDS
-        || &text[root[L::ROOT_TAG].clone()] != "2"
+        || &text[root[L::ROOT_TAG].clone()]
+            != ibcmd_format_schema::configuration_root::ROOT_ENVELOPE_TAG
         || &text[root[L::ROOT_SECTIONS].clone()] != "7"
     {
         bail!("unsupported extension root envelope");

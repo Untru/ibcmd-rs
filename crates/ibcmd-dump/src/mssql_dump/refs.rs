@@ -33,7 +33,9 @@ use super::{
     register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
     split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
-use ibcmd_format_schema::configuration_root::{ROOT_SECTIONS, root_class_kind};
+use ibcmd_format_schema::configuration_root::{
+    ROOT_ENVELOPE_TAG, ROOT_NON_SECTION_FIELDS, ROOT_SECTIONS, root_class_kind,
+};
 use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -3799,9 +3801,6 @@ struct ConfigurationRootEnvelope<'a> {
     footer: ConfigurationRootFooter,
 }
 
-// Tag, identity, section count and footer.
-const ROOT_NON_SECTION_FIELDS: usize = 4;
-
 /// Root discovery visits ordinary descriptors too. Stop at their first field
 /// before allocating a vector or scanning their nested metadata.
 fn configuration_root_members(text: &str) -> Option<(String, Vec<&str>)> {
@@ -3809,7 +3808,7 @@ fn configuration_root_members(text: &str) -> Option<(String, Vec<&str>)> {
     ibcmd_1c_text::for_each_1c_braced_field(text.trim_start(), 0, |field, _| {
         let field = field.trim();
         if root.is_empty() {
-            if field != "2" {
+            if field != ROOT_ENVELOPE_TAG {
                 return false;
             }
             root.reserve(ROOT_SECTIONS.len() + ROOT_NON_SECTION_FIELDS);
