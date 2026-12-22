@@ -2250,6 +2250,11 @@ mod tests {
         for id in [root, cube] {
             assert!(matches!(inputs[id].tree.get(), Some(Ok(_))), "{id}");
         }
+        // Diagnostics for a selected root share the trees, never the wider owner map.
+        let selected = eds_export::SourceRows::new(&audit.rows[..1], None);
+        selected.prepare_owner_index(&inputs);
+        assert!(selected.owner_dirs().contains_key(root));
+        assert!(!selected.owner_dirs().contains_key(cube));
     }
 
     #[test]

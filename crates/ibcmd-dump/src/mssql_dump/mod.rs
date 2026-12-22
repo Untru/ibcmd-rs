@@ -5245,7 +5245,13 @@ fn dump_table_rows_streamed(
     // Only a broader fetch can supply different owners from the selected rows.
     let selected_sources = (!selected_file_names.is_empty()
         && matches!(index_metadata_texts, Cow::Owned(_)))
-    .then(|| eds_export::SourceRows::new(selected_metadata_texts, None));
+    .then(|| {
+        let selected = eds_export::SourceRows::new(selected_metadata_texts, None);
+        if let Some(plan) = model_plan.as_ref() {
+            selected.prepare_owner_index(&plan.inputs);
+        }
+        selected
+    });
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         selected_sources.as_ref().unwrap_or(&sources),
         &file_names.iter().map(String::as_str).collect(),
