@@ -490,6 +490,28 @@ fn edt_owners_retain_generated_types_and_non_default_properties() -> Result<()> 
 }
 
 #[test]
+fn historical_accounting_register_rev21_short_tuple_projects_period_default() -> Result<()> {
+    let profile = ProfileId::V8_3_27;
+    let resolver = MapResolver::default();
+    let register = descriptor(Kind::AccountingRegister, 1, profile)?;
+    let (row, _) = round_trip(&register, profile, &resolver)?;
+    let spec = db_wire_spec(Kind::AccountingRegister).unwrap();
+    let mut short = row.clone();
+    let owner = short.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+    assert_eq!(owner.len(), 30);
+    owner.truncate(29);
+    owner[0] = Brace::num(21);
+    let decoded = decode_db_object_row(&short, spec, profile, &resolver)?;
+    assert_eq!(
+        decoded
+            .get(accounting::F_PERIOD_ADJUSTMENT_LENGTH)
+            .and_then(IrValue::as_int),
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
 fn accounting_standard_attributes_distinguish_absent_empty_and_unmeasured() -> Result<()> {
     let profile = ProfileId::V8_3_27;
     let resolver = MapResolver::default();
