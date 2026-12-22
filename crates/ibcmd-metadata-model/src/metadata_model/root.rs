@@ -1266,8 +1266,18 @@ fn validate_legacy_permission_map(node: &Brace) -> Result<()> {
         };
         let key = key.as_list().context("legacy permission key")?;
         let id = match key {
-            [marker] if marker.as_str() == Some("U") => None,
-            [marker, class, id] if marker.as_str() == Some("#") => {
+            [marker]
+                if marker.as_str().is_some_and(
+                    ibcmd_schema::configuration_mobile::legacy_permission_key_undefined,
+                ) =>
+            {
+                None
+            }
+            [marker, class, id]
+                if marker.as_str().is_some_and(
+                    ibcmd_schema::configuration_mobile::legacy_permission_key_typed,
+                ) =>
+            {
                 if class.as_atom() != Some(PERMISSION_CLASS_ID) {
                     bail!("legacy permission key has an unknown class");
                 }
@@ -1281,7 +1291,11 @@ fn validate_legacy_permission_map(node: &Brace) -> Result<()> {
         let [flag, value] = value.as_list().context("legacy permission value")? else {
             bail!("legacy permission value has unknown shape");
         };
-        if flag.as_str() != Some("B") || value.as_list().is_some() {
+        if !flag
+            .as_str()
+            .is_some_and(ibcmd_schema::configuration_mobile::legacy_permission_boolean)
+            || value.as_list().is_some()
+        {
             bail!("legacy permission value is not a boolean atom");
         }
         legacy_boolean(value, "legacy permission value")?;
@@ -1298,7 +1312,7 @@ fn validate_legacy_permission_flags(node: &Brace) -> Result<()> {
     let version = version
         .as_atom()
         .context("legacy permission flags version")?;
-    if !matches!(version, "0" | "1" | "2") {
+    if !ibcmd_schema::configuration_mobile::legacy_table_version_supported(version) {
         bail!("legacy permission flags version {version} is unknown");
     }
     if legacy_number(count, "legacy permission flags count")? as usize != entries.len() {
@@ -1328,7 +1342,7 @@ fn legacy_functionality_table_used(node: &Brace) -> Result<BTreeSet<u32>> {
         bail!("legacy functionality table header is incomplete");
     };
     let version = version.as_atom().context("legacy functionality version")?;
-    if !matches!(version, "0" | "1" | "2") {
+    if !ibcmd_schema::configuration_mobile::legacy_table_version_supported(version) {
         bail!("legacy functionality version {version} is unknown");
     }
     let count = legacy_number(count, "legacy functionality count")? as usize;
@@ -1339,7 +1353,10 @@ fn legacy_functionality_table_used(node: &Brace) -> Result<BTreeSet<u32>> {
     let [tail_flag] = tail else {
         bail!("legacy functionality table tail has unknown shape");
     };
-    if !matches!(tail_flag.as_atom(), Some("0")) {
+    if !tail_flag
+        .as_atom()
+        .is_some_and(ibcmd_schema::configuration_mobile::legacy_zero_marker)
+    {
         bail!("legacy functionality table tail is not zero");
     }
     let mut used = BTreeSet::new();

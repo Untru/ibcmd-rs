@@ -91,3 +91,30 @@ pub const LEGACY_PERMISSION_TABLE_FIELD: usize = 51;
 pub fn functionality_tail_start(pair_count: usize) -> Option<usize> {
     pair_count.checked_add(2)
 }
+
+/// Physical markers of the pre-V68 permission map stored at Configuration
+/// tuple field 40 (`{"U"}` undefined key, `{"#", class, id}` typed key).
+pub fn legacy_permission_key_undefined(marker: &str) -> bool {
+    marker == "U"
+}
+
+/// Typed key marker of the pre-V68 permission map.
+pub fn legacy_permission_key_typed(marker: &str) -> bool {
+    marker == "#"
+}
+
+/// Boolean value marker of the pre-V68 permission map.
+pub fn legacy_permission_boolean(marker: &str) -> bool {
+    marker == "B"
+}
+
+/// Version tag accepted by the pre-V68 permission flags and functionality
+/// tables.
+pub fn legacy_table_version_supported(version: &str) -> bool {
+    matches!(version, "0" | "1" | "2")
+}
+
+/// Zero marker of the pre-V68 functionality table tail.
+pub fn legacy_zero_marker(value: &str) -> bool {
+    value == "0"
+}
