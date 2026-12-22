@@ -422,6 +422,32 @@ fn predefined_choice_uses_the_verified_main_owner_only_when_the_local_file_is_mi
         .into(),
         [(owner.to_owned(), CATALOG.to_owned())].into(),
     );
+    // A form in an extension can refer to a predefined item declared only
+    // by the main configuration. Check the IDs actually written to the CFE.
+    let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"
+        xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+        <AutoCommandBar name="FormCommandBar" id="-1"/>
+        <ChildItems><InputField name="Dimension" id="1">
+        <ChoiceList><xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState>
+        <xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>
+        <Value xsi:type="xr:DesignTimeRef">ChartOfCharacteristicTypes.Dimensions.Bank</Value>
+        </xr:Value></xr:Item></ChoiceList>
+        <ContextMenu name="DimensionMenu" id="2"/>
+        <ExtendedTooltip name="DimensionTip" id="3"/>
+        </InputField></ChildItems></Form>"#;
+    let packed = ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+        xml,
+        None,
+        Some(&source),
+        None,
+        None,
+    )?;
+    let plain = String::from_utf8(super::inflate_raw(&packed.blob)?)?;
+    let body = super::compact_1c_value(&plain);
+    let expected = format!(r#"{{0,0,{{"U"}},{CATALOG_REF},{PREDEFINED},{{1,0}}}}"#);
+    assert_eq!(body.matches(expected.as_str()).count(), 1);
+
     assert_eq!(
         super::native_choice_list_reference(
             "ChartOfCharacteristicTypes.Dimensions.Bank",

@@ -1594,24 +1594,75 @@ mod tests {
 
     #[test]
     fn adopted_owned_command_uses_only_its_own_schema_defaults() -> Result<()> {
-        let xml = include_str!("../../tests/fixtures/external/adopted/orphan_no_base/Catalogs/OrphanByUuid.xml").replace(
-            "<ChildObjects/>",
-            r#"<ChildObjects><Command uuid="10000000-0000-4000-8000-000000000002">
-                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Print</Name>
-                  <ExtendedConfigurationObject>20000000-0000-4000-8000-000000000002</ExtendedConfigurationObject>
-                </Properties>
-              </Command></ChildObjects>"#,
-        );
+        use crate::extension::adoption;
+        use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
+        use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+
+        const COMMAND: &str = "10000000-0000-4000-8000-000000000002";
+        const BASE: &str = "20000000-0000-4000-8000-000000000002";
         let ctx = DescriptorContext::standalone("2.20");
-        let bytes = compile_descriptor(
-            "Catalog",
-            Path::new("Catalogs/OrphanByUuid.xml"),
-            xml.as_bytes(),
-            &ctx,
-        )?;
-        let row = String::from_utf8(bytes)?;
-        assert!(row.contains("Print"));
-        assert!(row.contains("20000000-0000-4000-8000-000000000002"));
+        let mut errors = Vec::new();
+        for owner in [
+            ObjectKind::BusinessProcess,
+            ObjectKind::Catalog,
+            ObjectKind::DataProcessor,
+            ObjectKind::Document,
+            ObjectKind::DocumentJournal,
+            ObjectKind::InformationRegister,
+            ObjectKind::Report,
+            ObjectKind::Task,
+        ] {
+            let kind = owner.xml_name();
+            let schema = ResolvedSchema::resolve_cached(owner, ProfileId::V8_3_27);
+            let types: String = schema
+                .produced_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    format!(
+                        r#"<xr:GeneratedType name="{}.Example" category="{}">
+                        <xr:TypeId>30000000-0000-4000-8000-{i:012}</xr:TypeId>
+                        <xr:ValueId>40000000-0000-4000-8000-{i:012}</xr:ValueId>
+                    </xr:GeneratedType>"#,
+                        ty.designer_type_prefix, ty.category,
+                    )
+                })
+                .collect();
+            let xml = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+                <{kind} uuid="10000000-0000-4000-8000-000000000001">
+                  <InternalInfo>{types}</InternalInfo>
+                  <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/>
+                    <ExtendedConfigurationObject>20000000-0000-4000-8000-000000000001</ExtendedConfigurationObject>
+                  </Properties>
+                  <ChildObjects><Command uuid="{COMMAND}">
+                    <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Print</Name>
+                      <ExtendedConfigurationObject>{BASE}</ExtendedConfigurationObject>
+                    </Properties>
+                  </Command></ChildObjects>
+                </{kind}></MetaDataObject>"#
+            );
+            let path = Path::new("Example.xml");
+            let bytes = match compile_descriptor(kind, path, xml.as_bytes(), &ctx) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    errors.push(format!("{kind}: {err:#}"));
+                    continue;
+                }
+            };
+            let row = String::from_utf8(bytes)?;
+            let header = adoption::header_of(&row, COMMAND).context(kind)?;
+            assert!(header.contains("\"Print\""), "{kind}");
+            let binding = adoption::parse(header).context(kind)?;
+            assert!(binding.adopted, "{kind}");
+            assert_eq!(binding.extended_object, BASE, "{kind}");
+            assert_eq!(
+                binding.properties,
+                [(EXTENDED_OBJECT_PROPERTY.to_owned(), 2)],
+                "{kind}"
+            );
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
         Ok(())
     }
 
