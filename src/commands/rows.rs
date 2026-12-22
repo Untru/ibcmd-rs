@@ -12,7 +12,7 @@ use ibcmd_core::limits::ResourceLimits;
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
 use ibcmd_metadata_blob::{pack_form_body_blob_from_form_xml, validate_form_xml_document};
 use ibcmd_xml::{
-    AttributeKind, XmlReader,
+    AttributeKind, XmlNode, XmlReader,
     source_tree::{SourceEntry, SourcePath, SourceTree, publish_new},
 };
 
@@ -54,6 +54,27 @@ fn check_form(xml: &[u8], version: &str) -> Result<()> {
         ),
         "Form.xml does not match platform XML version {version}"
     );
+    // The overlay writer dispatches by local name. A foreign property
+    // must not override a property in the managed form namespace.
+    let mut auto_title_seen = false;
+    for node in root.children() {
+        let XmlNode::Element(child) = node else {
+            continue;
+        };
+        ensure!(
+            child.name().prefix().is_none()
+                && !child.attributes().iter().any(|a| {
+                    matches!(a.kind(), AttributeKind::Namespace(None))
+                        && a.value() != FORM_NAMESPACE
+                }),
+            "expected unqualified Form property {} in the logform namespace",
+            child.name().raw()
+        );
+        if child.name().local() == "AutoTitle" {
+            ensure!(!auto_title_seen, "duplicate Form property AutoTitle");
+            auto_title_seen = true;
+        }
+    }
     validate_form_xml_document(xml)
 }
 

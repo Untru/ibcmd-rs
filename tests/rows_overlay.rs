@@ -85,6 +85,19 @@ fn assert_overlay(base: &[u8]) {
         String::from_utf8_lossy(&same.stderr)
     );
     assert_eq!(fs::read(root.join("same").join(FILE)).unwrap(), original);
+    for property in [
+        r#"<AutoTitle xmlns="urn:other">false</AutoTitle>"#,
+        r#"<other:AutoTitle xmlns:other="urn:other">false</other:AutoTitle>"#,
+        "<AutoTitle>false</AutoTitle>",
+        r#"<Title xmlns="urn:other"/>"#,
+    ] {
+        let ambiguous = FORM.replace("</Form>", &format!("{property}</Form>"));
+        fs::write(root.join("Form.xml"), ambiguous).unwrap();
+        let rejected = run(&root, KEY, "ambiguous");
+        assert!(!rejected.status.success(), "{property}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("Form property"));
+        assert!(!root.join("ambiguous").exists());
+    }
     let edit = FORM.replace("true", "false");
     fs::write(root.join("Form.xml"), &edit).unwrap();
     let expected = pack_form_body_blob_from_form_xml(&original, edit.as_bytes(), None).unwrap();
