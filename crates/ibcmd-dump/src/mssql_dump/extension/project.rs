@@ -357,7 +357,7 @@ impl Projector<'_> {
                 }
             }
         }
-        if self.xml_2_22 && !header.manual_checks_complete(&states) {
+        if self.xml_2_22 && !header.manual_checks_complete(&element, &states) {
             bail!(
                 "adopted {element} {}: cannot project all CheckedManual properties",
                 header.uuid
@@ -1374,6 +1374,23 @@ mod tests {
             "{projected}"
         );
         assert!(projected.contains("<xr:Property>Module</xr:Property>"));
+    }
+
+    #[test]
+    fn repeated_recorded_property_cannot_hide_an_unmapped_manual_check() {
+        let mut adopted = module_header();
+        let server =
+            ibcmd_format_schema::extension_properties::guid_for("CommonModule", "Server").unwrap();
+        adopted.properties.push((server.into(), STATE_RECORDED));
+        adopted.manual_check_properties =
+            vec![server.into(), "10000000-0000-4000-8000-0000000000b1".into()];
+        let error =
+            project_object_xml(&MODULE_XML.replace("2.20", "2.22"), &context(adopted)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot project all CheckedManual")
+        );
     }
 
     #[test]

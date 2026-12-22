@@ -3683,144 +3683,84 @@ pub(super) fn configuration_v76_interface_mode(
         .ok_or("unknown_v76_interface_pair")
 }
 
-fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
-    let Some(wrapper) = split_1c_braced_fields(field, 0) else {
-        return false;
+#[cfg(test)]
+#[test]
+fn configuration_root_validates_added_values() {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let id = "11111111-1111-4111-8111-111111111111";
+    let property = "22222222-2222-4222-8222-222222222222";
+    let accepts = |revision, tail: &str| {
+        let field = format!(r#"{{0,{{{revision},{{1,0,{id}}},"Root",{{0}},"",0,{tail}}}}}"#);
+        is_configuration_root_property_header(&field, id)
     };
-    if wrapper.len() != 2 || wrapper.first().map(|field| field.trim()) != Some("0") {
-        return false;
+    assert!(accepts(2, &format!("1,{property},3,{NIL_UUID}")));
+    assert!(!accepts(2, &format!("1,{NIL_UUID},3,{NIL_UUID}")));
+    assert!(!accepts(2, &format!("1,{property},0,{NIL_UUID}")));
+    for (revision, suffix) in [(3, ""), (4, ",0,3")] {
+        assert!(accepts(revision, &format!("0,{NIL_UUID},0{suffix}")));
+        for triplet in [
+            "not-a-guid,3,0".to_owned(),
+            format!("{property},1,0"),
+            // Even well-formed additions belong to adopted headers only.
+            format!(r#"{property},3,{{"Pattern"}}"#),
+        ] {
+            let tail = format!("0,{NIL_UUID},1,{triplet}{suffix}");
+            assert!(!accepts(revision, &tail), "V{revision}: {tail}");
+        }
     }
-    let Some(header) = wrapper
-        .get(1)
-        .and_then(|field| split_1c_braced_fields(field.trim(), 0))
-    else {
-        return false;
-    };
-    // Same short-wrapper omission `parse_information_register_owner_header`
-    // (`0575505`) and `innermost_metadata_object_fields_around_header`
-    // (this pass) document for this exact generic
-    // `{1,0,<uuid>},Name,Synonym,Comment,0,0,NilUuid,0` header shape: the
-    // platform drops the trailing default `0` (and the wrapper's own
-    // leading count from `3` to `2`) whenever the Configuration root's own
-    // header leaves that slot at default. One object per config, so a
-    // small blast radius, but a total-parse failure if hit (the whole
-    // Configuration.xml's default roles/use-purposes/localized properties
-    // read depends on this header resolving).
-    // After the comment: `0` (the configuration's own, not adopted), a count
-    // of `(property uuid, state)` pairs, the nil uuid. MONITOR-TRIAL-2.cf's
-    // root counts two (its command interfaces, state 3) under a `{2,…}`
-    // header; 8.3.27.2214 prints no trace of them for a configuration (its
-    // native Configuration.xml, and the root it saves back is `…,0,0,<nil>,0`).
-    let Some(pairs) = header
-        .get(6)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return false;
-    };
-    let Some(extended_at) = pairs.checked_mul(2).and_then(|len| len.checked_add(7)) else {
-        return false;
-    };
-    if header.get(extended_at).map(|field| field.trim()) != Some(ibcmd_restructure::brace::NIL_UUID)
-    {
-        return false;
-    }
-    let Some(revision) = header
-        .first()
-        .map(|field| field.trim())
-        .and_then(ibcmd_format_schema::md_object::MdHeaderRevision::from_tag)
-    else {
-        return false;
-    };
-    let tail_valid = match revision {
-        ibcmd_format_schema::md_object::MdHeaderRevision::V2 => header.len() == extended_at + 1,
-        ibcmd_format_schema::md_object::MdHeaderRevision::V3 => header
-            .get(extended_at + 1)
-            .and_then(|field| field.trim().parse::<usize>().ok())
-            .and_then(|added| {
-                added
-                    .checked_mul(3)
-                    .and_then(|len| len.checked_add(extended_at + 2))
-            })
-            .is_some_and(|end| header.len() == end),
-        ibcmd_format_schema::md_object::MdHeaderRevision::V4 => (|| {
-            let added = header.get(extended_at + 1)?.trim().parse::<usize>().ok()?;
-            let manual_at = extended_at
-                .checked_add(2)?
-                .checked_add(added.checked_mul(3)?)?;
-            let manual = header.get(manual_at)?.trim().parse::<usize>().ok()?;
-            let action_at = manual_at.checked_add(1)?.checked_add(manual)?;
-            let action = header.get(action_at)?.trim();
-            if header.len() != action_at + 1
-                || ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::parse(action)
-                    .is_none()
-            {
-                return None;
-            }
-            if !header
-                .get(manual_at + 1..action_at)?
-                .iter()
-                .all(|field| parse_non_zero_uuid(field.trim()).is_some())
-            {
-                return None;
-            }
-            Some(header.len())
-        })()
-        .is_some(),
-        _ => false,
-    };
-    let pairs_are_states = (0..pairs).all(|index| {
-        header
-            .get(7 + 2 * index)
-            .is_some_and(|field| parse_non_zero_uuid(field.trim()).is_some())
-            && header
-                .get(8 + 2 * index)
-                .is_some_and(|field| matches!(field.trim(), "2" | "3"))
-    });
-    if !tail_valid
-        || header
-            .get(2)
-            .and_then(|field| parse_1c_quoted_string(field.trim()))
-            .is_none()
-        || !is_configuration_root_synonym_field(header.get(3).copied())
-        || header
-            .get(4)
-            .and_then(|field| parse_1c_quoted_string(field.trim()))
-            .is_none()
-        || header.get(5).map(|field| field.trim()) != Some("0")
-        || !pairs_are_states
-    {
-        return false;
-    }
-    let Some(identity) = header
-        .get(1)
-        .and_then(|field| split_1c_braced_fields(field.trim(), 0))
-    else {
-        return false;
-    };
-    identity.len() == 3
-        && identity.first().map(|field| field.trim()) == Some("1")
-        && identity.get(1).map(|field| field.trim()) == Some("0")
-        && identity.get(2).map(|field| field.trim()) == Some(object_id)
 }
 
-fn is_configuration_root_synonym_field(field: Option<&str>) -> bool {
-    let Some(fields) = field.and_then(|field| split_1c_braced_fields(field.trim(), 0)) else {
+fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+    use ibcmd_ir::{MdObjectHeader, ObjectBelonging, PropertyState};
+    use ibcmd_restructure::brace::{Brace, NIL_UUID, parse_row_strict};
+
+    let Ok(wrapper) = parse_row_strict(field.as_bytes()) else {
         return false;
     };
-    let Some(count) = fields
-        .first()
-        .and_then(|field| field.trim().parse::<usize>().ok())
+    let Some([_, inner]) = wrapper.as_list() else {
+        return false;
+    };
+    // Extension roots have already been normalized to native headers here.
+    // The codec checks the wrapper tag and the entire revision-specific tail,
+    // including the rule that only adopted objects can carry added values.
+    let Ok((revision, header)) = MdObjectHeader::decode_with_revision(&wrapper) else {
+        return false;
+    };
+    if !matches!(
+        revision,
+        MdHeaderRevision::V2 | MdHeaderRevision::V3 | MdHeaderRevision::V4
+    ) || header.belonging != ObjectBelonging::Native
+        || !header.uuid.eq_ignore_ascii_case(object_id)
+    {
+        return false;
+    }
+    // Native decoding drops legacy property states. Preserve the narrower
+    // root check on the original pairs (e.g. V2 command interfaces, state 3).
+    let Some(fields) = inner.as_list() else {
+        return false;
+    };
+    let Some(pairs) = fields
+        .get(6)
+        .and_then(Brace::as_atom)
+        .and_then(|count| count.parse::<usize>().ok())
     else {
         return false;
     };
-    let Some(expected_len) = count.checked_mul(2).and_then(|value| value.checked_add(1)) else {
-        return false;
-    };
-    fields.len() == expected_len
-        && fields
-            .iter()
-            .skip(1)
-            .all(|field| parse_1c_quoted_string(field.trim()).is_some())
+    (0..pairs).all(|index| {
+        fields
+            .get(7 + 2 * index)
+            .and_then(Brace::as_atom)
+            .is_some_and(|guid| guid != NIL_UUID)
+            && matches!(
+                fields
+                    .get(8 + 2 * index)
+                    .and_then(Brace::as_atom)
+                    .and_then(|state| PropertyState::parse(state).ok()),
+                Some(PropertyState::Recorded | PropertyState::Extended)
+            )
+    })
 }
 
 /// The evidenced Configuration root envelope shared by every root consumer:

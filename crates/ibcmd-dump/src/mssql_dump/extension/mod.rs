@@ -122,13 +122,23 @@ impl AdoptedHeader {
             .any(|manual| manual.eq_ignore_ascii_case(guid))
     }
 
-    fn manual_checks_complete(&self, states: &[(&str, &str)]) -> bool {
-        use ibcmd_format_schema::extension_properties::CHECKED_MANUAL_STATE;
-        states
-            .iter()
-            .filter(|(_, state)| *state == CHECKED_MANUAL_STATE)
-            .count()
-            == self.manual_check_properties.len()
+    fn manual_checks_complete(&self, element: &str, states: &[(&str, &str)]) -> bool {
+        use ibcmd_format_schema::extension_properties::{CHECKED_MANUAL_STATE, guid_for};
+        // Each XML name must recover a distinct member of the stored K list.
+        // Repeated entries cannot compensate for a missing property.
+        let mut projected = std::collections::BTreeSet::new();
+        for &(name, state) in states {
+            if state != CHECKED_MANUAL_STATE {
+                continue;
+            }
+            let Some(guid) = guid_for(element, name) else {
+                return false;
+            };
+            if !self.checks_manually(guid) || !projected.insert(guid) {
+                return false;
+            }
+        }
+        projected.len() == self.manual_check_properties.len()
     }
 
     pub(super) fn controls(&self, guid: &str) -> bool {

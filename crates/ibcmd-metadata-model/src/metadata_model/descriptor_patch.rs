@@ -44,7 +44,7 @@ pub fn compile_common_module_descriptor_blob(
         .ok_or_else(|| anyhow!("metadata tuple not found for {}", properties.uuid))?;
 
     let mut tree = super::encode_common_module_row_from_ir(&object, profile)?;
-    apply_header(&mut tree, &properties.uuid, &base_header, element);
+    apply_header(&mut tree, &properties.uuid, &base_header, element)?;
 
     let plain = serialize_row(&tree);
     let blob = deflate_raw(&plain)?;
@@ -138,7 +138,7 @@ pub fn compile_or_patch_descriptor_blob(
     };
 
     common::crlf_strings(&mut tree);
-    apply_header(&mut tree, &properties.uuid, &base_header, element);
+    apply_header(&mut tree, &properties.uuid, &base_header, element)?;
 
     let plain = serialize_row(&tree);
     let blob = deflate_raw(&plain)?;
@@ -324,24 +324,36 @@ fn replace_header(
     node: &mut Brace,
     uuid: &str,
     update: &mut dyn FnMut(&mut ibcmd_ir::md_header::MdObjectHeader),
-) -> bool {
+) -> Result<bool> {
+    use ibcmd_format_schema::md_object::{ActionOnConfigurationObjectMissing, MdHeaderRevision};
+
     if let Ok((revision, mut header)) =
         ibcmd_ir::md_header::MdObjectHeader::decode_with_revision(node)
         && header_matches_uuid(&header, uuid)
     {
         update(&mut header);
-        if let Ok(encoded) = header.encode_to(revision) {
-            *node = encoded;
-            return true;
+        // Unlike a full export, a patch must preserve the active adoption tail.
+        if revision != MdHeaderRevision::V4
+            && (!header.manual_check_properties.is_empty()
+                || header.action_on_configuration_object_missing
+                    != ActionOnConfigurationObjectMissing::Auto)
+        {
+            bail!(
+                "metadata header V{} cannot preserve CheckedManual or ActionOnConfigurationObjectMissing for {uuid}",
+                revision.tag()
+            );
         }
-        return false;
+        *node = header.encode_to(revision)?;
+        return Ok(true);
     }
-    let Some(items) = node.as_list_mut() else {
-        return false;
-    };
-    items
-        .iter_mut()
-        .any(|child| replace_header(child, uuid, update))
+    if let Some(items) = node.as_list_mut() {
+        for child in items {
+            if replace_header(child, uuid, update)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn extract_header(node: &Brace, uuid: &str) -> Option<ibcmd_ir::md_header::MdObjectHeader> {
@@ -353,13 +365,13 @@ fn apply_header(
     uuid: &str,
     base: &ibcmd_ir::md_header::MdObjectHeader,
     element: &Element,
-) -> bool {
+) -> Result<()> {
     use ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_FIELD;
 
     let action = element
         .child("Properties")
         .and_then(|props| props.child(ACTION_ON_CONFIGURATION_OBJECT_MISSING_FIELD.xml.tag));
-    replace_header(node, uuid, &mut |header| {
+    let replaced = replace_header(node, uuid, &mut |header| {
         header.belonging = base.belonging;
         header.extended_configuration_object = base.extended_configuration_object.clone();
         header.property_states = base.property_states.clone();
@@ -369,5 +381,9 @@ fn apply_header(
             header.action_on_configuration_object_missing =
                 base.action_on_configuration_object_missing;
         }
-    })
+    })?;
+    if !replaced {
+        bail!("compiled metadata tuple not found for {uuid}");
+    }
+    Ok(())
 }

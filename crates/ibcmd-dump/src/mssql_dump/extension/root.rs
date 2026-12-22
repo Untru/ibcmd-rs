@@ -208,7 +208,7 @@ pub(crate) fn extension_root_xml(
             }
         }
     }
-    if xml_222 && !adopted.manual_checks_complete(&states) {
+    if xml_222 && !adopted.manual_checks_complete("Configuration", &states) {
         return Err(ExtensionRootRejection::new(
             uuid,
             "extension_root_unsupported_manual_check",

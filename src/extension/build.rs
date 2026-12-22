@@ -15,7 +15,11 @@ use ibcmd_core::storage::{
     StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_format_schema::extension_properties::{
-    allows_uncontrolled_property, control_for_xml, is_manual_check_property, meaning_for_state,
+    allows_uncontrolled_property, control_for_xml, is_form_element, is_manual_check_property,
+    meaning_for_state,
+};
+use ibcmd_format_schema::md_object::{
+    ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
@@ -540,18 +544,18 @@ fn collect_headers(
                 .to_ascii_lowercase();
             let v4 = ctx.version == ibcmd_platform::XmlFormat::V2_22.as_str();
             let action_on_missing = match p.child_text("ActionOnConfigurationObjectMissing") {
-                Some(value) => {
-                    ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::from_xml(
-                        value,
-                    )
+                Some(_) if !v4 => bail!(
+                    "adopted {} {uuid}: ActionOnConfigurationObjectMissing requires XML 2.22",
+                    e.name
+                ),
+                Some(value) => ActionOnConfigurationObjectMissing::from_xml(value)
                     .with_context(|| {
                         format!(
                             "adopted {} {uuid}: invalid ActionOnConfigurationObjectMissing `{value}`",
                             e.name
                         )
-                    })?
-                }
-                None => ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::Auto,
+                    })?,
+                None => ActionOnConfigurationObjectMissing::Auto,
             };
             let hidden = inherited.get(&uuid);
             let mut states = BTreeMap::<String, u8>::new();
@@ -585,13 +589,23 @@ fn collect_headers(
                 "ConfigurationInformationAddress",
             ];
             for prop in &p.children {
+                if v4
+                    && prop.name == "ActionOnConfigurationExtensionChangeError"
+                    && (is_form_element(&e.name) || e.name == "CommonTemplate")
+                {
+                    ActionOnConfigurationExtensionChangeError::from_xml(&prop.text).with_context(
+                        || {
+                            format!(
+                                "adopted {} {uuid}: invalid {} `{}`",
+                                e.name, prop.name, prop.text
+                            )
+                        },
+                    )?;
+                    continue;
+                }
                 if matches!(
                     prop.name.as_str(),
-                    "ObjectBelonging"
-                        | "Name"
-                        | "Comment"
-                        | "ActionOnConfigurationObjectMissing"
-                        | "ActionOnConfigurationExtensionChangeError"
+                    "ObjectBelonging" | "Name" | "Comment" | "ActionOnConfigurationObjectMissing"
                 ) || (e.name == "Document" && prop.name == "RegisterRecords")
                     || (matches!(e.name.as_str(), "Template" | "CommonTemplate")
                         && prop.name == "TemplateType")
@@ -639,13 +653,18 @@ fn collect_headers(
                                     e.name
                                 );
                             }
+                            let prop = p.child(name).with_context(|| {
+                                format!(
+                                    "adopted {} {uuid}: CheckedManual property {name} has no XML value",
+                                    e.name
+                                )
+                            })?;
                             if !manual_checks.iter().any(|known: &String| known == id) {
                                 manual_checks.push(id.to_owned());
                             }
-                            let prop = p.child(name);
-                            if prop.and_then(|p| p.child("CheckValue")).is_some() {
-                                2
-                            } else if prop.and_then(|p| p.child("ExtendValue")).is_some() {
+                            if prop.child("ExtendValue").is_some()
+                                && prop.child("CheckValue").is_none()
+                            {
                                 3
                             } else {
                                 2
@@ -1756,6 +1775,50 @@ mod tests {
         Ok(())
     }
 
+    fn adopted_action_header(version: &str, kind: &str, props: &str) -> Result<Vec<Brace>> {
+        const ID: &str = "e3000000-0000-4000-8000-0000000000a1";
+        let xml = format!(
+            r#"<MetaDataObject version="{version}"><{kind} uuid="{ID}"><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/>{props}
+            </Properties></{kind}></MetaDataObject>"#
+        );
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let ctx = DescriptorContext::standalone(version);
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        Ok(headers.remove(ID).context("adopted header")?.1)
+    }
+
+    #[test]
+    fn adopted_missing_action_requires_xml_222() -> Result<()> {
+        let tag = "ActionOnConfigurationObjectMissing";
+        let props = format!("<{tag}>Warning</{tag}>");
+        let err = adopted_action_header("2.21", "Configuration", &props).unwrap_err();
+        assert!(err.to_string().contains(tag));
+        let tail = adopted_action_header("2.22", "Configuration", "")?;
+        assert_eq!(tail.last().and_then(Brace::as_atom), Some("3"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_change_action_requires_a_supported_kind_and_value() -> Result<()> {
+        let tag = "ActionOnConfigurationExtensionChangeError";
+        let valid = format!("<{tag}>Warning</{tag}>");
+        let invalid = format!("<{tag}>Bogus</{tag}>");
+        for value in [&invalid, &valid] {
+            let err = adopted_action_header("2.22", "Configuration", value).unwrap_err();
+            assert!(err.to_string().contains(tag));
+        }
+        for kind in ["Form", "CommonForm", "CommonTemplate"] {
+            adopted_action_header("2.22", kind, &valid)?;
+            let err = adopted_action_header("2.22", kind, &invalid).unwrap_err();
+            assert!(err.to_string().contains(tag));
+            let err = adopted_action_header("2.21", kind, &valid).unwrap_err();
+            assert!(err.to_string().contains(tag));
+        }
+        Ok(())
+    }
+
     #[test]
     fn adopted_module_v4_recovers_the_checked_scalar_guid() -> Result<()> {
         let id = "e3000000-0000-4000-8000-0000000000a1";
@@ -1780,6 +1843,12 @@ mod tests {
         let (guid, _) = property_control("CommonModule", "Server")?;
         assert!(*v4);
         assert!(tail.ends_with(&[Brace::num(1), Brace::uuid(guid), Brace::num(3)]));
+
+        let missing = xml.replace("<Server>true</Server>", "");
+        let doc = MetadataXml::parse(missing.as_bytes())?;
+        let err = collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut BTreeMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("CheckedManual property Server"));
         Ok(())
     }
 
