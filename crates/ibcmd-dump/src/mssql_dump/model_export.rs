@@ -2336,7 +2336,7 @@ mod tests {
             assert_eq!(command.name, "Модуль");
             assert!(command.use_standard_commands);
             assert!(eds_export::build(&texts, version.as_str(), &plan.inputs).is_none());
-            assert!(eds_export::owner_names(&texts).is_empty());
+            assert!(eds_export::owner_names(&texts, &DescriptorInputs::default()).is_empty());
             let stored = rows[0].binary_bytes().unwrap();
             assert!(plan.inputs[id].matches(&stored));
             assert!(matches!(

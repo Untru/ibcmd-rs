@@ -1180,7 +1180,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
     // owners recoverable from a partial inventory in that case.
-    let partial = eds.is_none().then(|| sources.partial_names());
+    let partial = eds.is_none().then(|| sources.partial_names(inputs));
     // Each row's references are read on their own, in parallel, and applied
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.

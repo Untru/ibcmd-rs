@@ -3451,14 +3451,16 @@ fn dump_table_rows_with_options_mode(
     } = metadata_type_indexes;
     let moxel_generated_types =
         build_moxel_generated_type_index(&type_index, &type_index_collisions);
+    let children = (extract_metadata_xml || needs_source_layout_refs)
+        .then(|| child_references_by_row(metadata_texts));
     let MetadataObjectReferenceIndexes {
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
-    } = if extract_metadata_xml || needs_source_layout_refs {
+    } = if let Some(children) = children.as_deref() {
         let mut indexes = build_metadata_object_reference_indexes_with_children(
             &sources,
-            &child_references_by_row(metadata_texts),
+            children,
             &descriptor_inputs,
             eds_export.as_ref(),
         );
@@ -3482,6 +3484,8 @@ fn dump_table_rows_with_options_mode(
         MetadataObjectReferenceIndexes::default()
     };
     sources.finish_owner_index();
+    // Only XML output also needs the nested headers for the field index.
+    let field_children = children.filter(|_| extract_metadata_xml);
     let field_extension = extension::active();
     if let Some(extension) = field_extension.as_deref() {
         extension.note_indexes(&type_index, &object_refs);
@@ -3524,8 +3528,11 @@ fn dump_table_rows_with_options_mode(
                                 }
                             },
                             || {
-                                if extract_metadata_xml {
-                                    build_metadata_field_reference_index_from_texts(metadata_texts)
+                                if let Some(children) = field_children.as_deref() {
+                                    build_metadata_field_reference_index_with_children(
+                                        metadata_texts,
+                                        Some(children),
+                                    )
                                 } else {
                                     BTreeMap::new()
                                 }
@@ -3634,6 +3641,7 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    drop(field_children);
     let mut help_refs = help_refs;
     if let Some(owner) = foreign.and_then(|refs| refs.external_help_owner.as_deref()) {
         externalize_help_references(&mut help_refs, owner);

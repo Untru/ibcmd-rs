@@ -374,8 +374,8 @@ impl<'a> SourceRows<'a> {
         }
     }
 
-    pub(super) fn partial_names(&self) -> &BTreeMap<String, String> {
-        self.partial.get_or_init(|| owner_names(self.texts))
+    pub(super) fn partial_names(&self, inputs: &DescriptorInputs) -> &BTreeMap<String, String> {
+        self.partial.get_or_init(|| owner_names(self.texts, inputs))
     }
 
     /// The object index owns its references now. Later asset readers need only paths.
@@ -388,7 +388,7 @@ impl<'a> SourceRows<'a> {
 
     pub(super) fn owner_dirs(&self) -> &BTreeMap<String, PathBuf> {
         self.dirs.get_or_init(|| {
-            self.partial_names()
+            self.partial_names(&DescriptorInputs::default())
                 .iter()
                 .filter_map(|(uuid, full)| Some((uuid.clone(), dir_from_full(full)?)))
                 .collect()
@@ -401,14 +401,17 @@ impl<'a> SourceRows<'a> {
 /// A reference to a cube, table or dimension table is spelled with its whole
 /// chain (`ExternalDataSource.<root>.Cube.<cube>`), which the row's own kind
 /// and name alone cannot produce.
-pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> {
+pub(crate) fn owner_names(
+    rows: &[MetadataTextRow],
+    inputs: &DescriptorInputs,
+) -> BTreeMap<String, String> {
     let by_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<HashMap<_, _>>();
     let mut names = BTreeMap::new();
     for row in rows {
-        let Some(tree) = root_tree(row, None) else {
+        let Some(tree) = root_tree(row, inputs.get(&row.file_name)) else {
             continue;
         };
         let Some(root) = external_data_source::source_names_from_row(&tree, &row.file_name) else {
@@ -420,10 +423,11 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
             continue;
         };
         for uuid in tables {
-            index_child(&mut names, &by_name, &uuid, &root.full_name);
+            index_child(&mut names, &by_name, &uuid, &root.full_name, inputs);
         }
         for uuid in cubes {
-            let Some((cube_full, cube)) = index_child(&mut names, &by_name, &uuid, &root.full_name)
+            let Some((cube_full, cube)) =
+                index_child(&mut names, &by_name, &uuid, &root.full_name, inputs)
             else {
                 continue;
             };
@@ -434,7 +438,7 @@ pub(crate) fn owner_names(rows: &[MetadataTextRow]) -> BTreeMap<String, String> 
             };
             drop(cube);
             for dimension in dimensions {
-                index_child(&mut names, &by_name, &dimension, &cube_full);
+                index_child(&mut names, &by_name, &dimension, &cube_full, inputs);
             }
         }
     }
@@ -446,9 +450,10 @@ fn index_child(
     by_name: &HashMap<&str, &MetadataTextRow>,
     uuid: &str,
     owner: &str,
-) -> Option<(String, Brace)> {
+    inputs: &DescriptorInputs,
+) -> Option<(String, Arc<Brace>)> {
     let row = by_name.get(uuid)?;
-    let tree = parse_row(row.text.as_bytes()).ok()?;
+    let tree = metadata::descriptor_tree(&row.text, inputs.get(uuid)).ok()?;
     let (_, object) = child_names(&tree, uuid, owner)?;
     names.insert(uuid.to_string(), object.full_name.clone());
     Some((object.full_name, tree))
@@ -671,12 +676,27 @@ mod tests {
             stored_row(CUBE_ID, CUBE),
             stored_row(DIM_ID, DIMENSION),
         ];
-        assert!(build(&rows, "2.20", &DescriptorInputs::default()).is_none());
+        let inputs = audited_inputs(&rows);
+        assert!(build(&rows, "2.20", &inputs).is_none());
+        let by_name = rows.iter().map(|r| (r.file_name.as_str(), r)).collect();
+        let (_, cube) = index_child(
+            &mut BTreeMap::new(),
+            &by_name,
+            CUBE_ID,
+            "ExternalDataSource.ВнешнийИсточникДанных1",
+            &inputs,
+        )
+        .unwrap();
+        let original = inputs[CUBE_ID]
+            .normalized_tree(&rows[1].text)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&cube, &original));
         let references = |sources: &SourceRows<'_>| {
             super::super::build_metadata_object_reference_indexes_with_children(
                 sources,
                 &super::super::child_references_by_row(sources.texts),
-                &DescriptorInputs::default(),
+                &inputs,
                 None,
             )
             .references
@@ -694,7 +714,7 @@ mod tests {
             indexed[DIM_ID],
             "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.DimensionTable.ТаблицаИзмерения1"
         );
-        assert!(std::ptr::eq(names, sources.partial_names()));
+        assert!(std::ptr::eq(names, sources.partial_names(&inputs)));
         sources.finish_owner_index();
         assert!(sources.partial.get().is_none());
         assert!(sources.owner_dirs().contains_key(DIM_ID));
@@ -716,7 +736,7 @@ mod tests {
             &list,
             &format!("{{{CUBE_DIMENSION_TABLES_COLLECTION},2,{DIM_ID}}}"),
         );
-        assert!(!owner_names(&rows).contains_key(DIM_ID));
+        assert!(!owner_names(&rows, &inputs).contains_key(DIM_ID));
     }
 
     #[test]
@@ -729,7 +749,7 @@ mod tests {
         ]
         .map(|(id, text)| stored_row(id, text));
         let export = build(&rows, "2.20", &DescriptorInputs::default()).unwrap();
-        let names = owner_names(&rows);
+        let names = owner_names(&rows, &DescriptorInputs::default());
         let full = super::super::build_metadata_object_reference_indexes_with_children(
             &SourceRows::new(&rows, Some(&export)),
             &super::super::child_references_by_row(&rows),
@@ -793,7 +813,7 @@ mod tests {
             row("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
             row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
         ];
-        let names = owner_names(&rows);
+        let names = owner_names(&rows, &DescriptorInputs::default());
         assert_eq!(
             names
                 .get("959bb0a7-39af-49f7-97cd-b9702bcf6cf0")
