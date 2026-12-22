@@ -44,6 +44,9 @@ pub enum Commands {
     Translate(crate::commands::translate::TranslateArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.
     Cf(CfArgs),
+    /// Edit offline Config rows without a database or CF container.
+    #[command(subcommand)]
+    Rows(crate::commands::rows::RowsCommand),
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,
     /// `config apply` and `config save` in the platform ibcmd's syntax,
     /// against Microsoft SQL Server; other commands are refused.

@@ -7097,6 +7097,17 @@ pub fn form_root_trailer_optional_blocks(
     (trailer.len() == base_trailer_fields.checked_add(declared)?).then_some(declared)
 }
 
+/// An offline source row can retain the complete writer trailer under
+/// marker 49. Both classic layouts share the same prefix and optional
+/// block count. Only the overlay path may retain this extra member.
+pub fn source_overlay_trailer_marker<'a>(marker: &'a str, trailer: &[&str]) -> &'a str {
+    if marker == "49" && form_root_trailer_optional_blocks(Some("50"), trailer).is_some() {
+        "50"
+    } else {
+        marker
+    }
+}
+
 /// `ConversationsRepresentation` lives in trailer slot 19 of the `50` layout,
 /// not in the property bag.
 ///
