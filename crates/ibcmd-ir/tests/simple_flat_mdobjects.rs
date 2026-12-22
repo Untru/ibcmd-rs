@@ -966,6 +966,11 @@ fn absolute_font_revision_seven_zero_mask_preserves_explicit_fields() {
     assert_eq!(read(7, 0).unwrap(), expected);
     assert!(read(7, 1).is_err());
     assert!(read(8, 0).is_err());
+    for index in [4, 5, 6, 11, 12, 13, 14, 15, 17] {
+        let mut opaque = parse(r#"{7,0,0,120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100}"#);
+        opaque.as_list_mut().unwrap()[index] = parse("{999}");
+        assert!(decode_font_brace(&opaque, &MapResolver::default(), "StyleItem.Value").is_err());
+    }
     let extra = parse(r#"{7,0,0,120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100,0}"#);
     assert!(decode_font_brace(&extra, &MapResolver::default(), "StyleItem.Value").is_err());
 }
