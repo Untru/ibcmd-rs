@@ -485,6 +485,33 @@ pub(crate) fn compile_descriptor_with_reference(
 }
 
 fn normalize_values(e: &mut Element) {
+    // An extended type without a checked value lives entirely in the
+    // adoption header. Only clear its slot in the ordinary codec's copy.
+    if is_adopted(e)
+        && let Some(info) = e.child("InternalInfo")
+    {
+        let extended = info
+            .children_named("PropertyState")
+            .filter(|state| {
+                matches!(
+                    state.child_text("State"),
+                    Some("MultiState" | "CheckedManual")
+                )
+            })
+            .filter_map(|state| state.child_text("Property"))
+            .filter(|name| matches!(*name, "Type" | "CommandParameterType"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if let Some(properties) = e.children.iter_mut().find(|c| c.name == "Properties") {
+            for prop in &mut properties.children {
+                if extended.contains(&prop.name)
+                    && matches!(prop.children.as_slice(), [value] if value.name == "ExtendValue")
+                {
+                    prop.children.clear();
+                }
+            }
+        }
+    }
     for child in &mut e.children {
         normalize_values(child);
     }
@@ -1753,6 +1780,51 @@ mod tests {
         let (guid, _) = property_control("CommonModule", "Server")?;
         assert!(*v4);
         assert!(tail.ends_with(&[Brace::num(1), Brace::uuid(guid), Brace::num(3)]));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_v4_extended_type_keeps_added_value_without_a_check_value() -> Result<()> {
+        let xml = br#"<MetaDataObject version="2.22">
+          <DefinedType uuid="dddddddd-dddd-4ddd-dddd-dddddddddddd">
+            <InternalInfo>
+              <xr:GeneratedType name="DefinedType.Example" category="DefinedType">
+                <xr:TypeId>11111111-1111-4111-8111-111111111111</xr:TypeId>
+                <xr:ValueId>22222222-2222-4222-8222-222222222222</xr:ValueId>
+              </xr:GeneratedType>
+              <xr:PropertyState><xr:Property>Type</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+            </InternalInfo>
+            <Properties>
+              <ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/>
+              <ExtendedConfigurationObject>33333333-3333-4333-8333-333333333333</ExtendedConfigurationObject>
+              <ActionOnConfigurationObjectMissing>Auto</ActionOnConfigurationObjectMissing>
+              <Type><xr:ExtendValue xsi:type="v8:TypeDescription"><v8:Type>xs:boolean</v8:Type></xr:ExtendValue></Type>
+            </Properties>
+          </DefinedType></MetaDataObject>"#;
+        let bytes = compile_descriptor(
+            "DefinedType",
+            Path::new("DefinedTypes/Example.xml"),
+            xml,
+            &DescriptorContext::standalone("2.22"),
+        )?;
+        let tree = crate::metadata_model::brace::parse_row(&bytes)?;
+        let header = tree
+            .at(&[1, 3])
+            .and_then(Brace::as_list)
+            .context("DefinedType header")?;
+        let (guid, _) = property_control("DefinedType", "Type")?;
+        assert_eq!(header[0].as_atom(), Some("4"));
+        assert!(header.ends_with(&[Brace::num(1), Brace::uuid(guid), Brace::num(3)]));
+        let extended = [Brace::uuid(guid), Brace::num(3)];
+        assert_eq!(
+            header[..header.len() - 3]
+                .windows(2)
+                .filter(|pair| *pair == extended)
+                .count(),
+            2
+        );
+        let value = &header[header.len() - 4];
+        assert_eq!(value.at(&[2, 1, 0]).and_then(Brace::as_str), Some("B"));
         Ok(())
     }
 

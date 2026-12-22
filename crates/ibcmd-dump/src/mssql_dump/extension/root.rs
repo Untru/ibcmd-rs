@@ -821,6 +821,52 @@ mod tests {
     }
 
     #[test]
+    fn extension_root_222_recompiles_controlled_legacy_interface() -> anyhow::Result<()> {
+        use crate::mssql_dump::configuration_interface_pair_tests::tuple_mut;
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, ObjectXml,
+            brace::{Brace, parse_row, serialize},
+            root,
+            xml::MetadataXml,
+        };
+        use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
+
+        let (text, context) = compiled_extension_root("2.22", "Version8_5_4", "79")?;
+        let mut row = parse_row(text.as_bytes())?;
+        let fields = tuple_mut(&mut row);
+        fields[Layout::INTERFACE_MODE] = Brace::num(0);
+        fields[Layout::V76_INTERFACE_MODE] = Brace::num(0);
+        let xml = extension_root_xml(
+            &context,
+            &serialize(&row),
+            ROOT_UUID,
+            &BTreeMap::new(),
+            InfobaseConfigSourceVersion::V2_22,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .expect("compiled extension root");
+        let exported = MetadataXml::parse(xml.as_bytes())?;
+        let object = ObjectXml {
+            element: exported.object()?,
+            kind: "Configuration",
+            uuid: ROOT_UUID.into(),
+            name: "Probe".into(),
+            path: std::path::Path::new("Configuration.xml"),
+        };
+        let properties = object.element.child("Properties").unwrap();
+        assert!(properties.child("CompatibilityMode").is_none());
+        assert_eq!(
+            properties.child_text("InterfaceCompatibilityMode"),
+            Some("Version8_2")
+        );
+        let mut rebuilt = root::compile(&object, &DescriptorContext::standalone("2.22"))?;
+        let fields = tuple_mut(&mut rebuilt);
+        assert_eq!(fields[Layout::INTERFACE_MODE], Brace::num(0));
+        assert_eq!(fields[Layout::V76_INTERFACE_MODE], Brace::num(0));
+        Ok(())
+    }
+
+    #[test]
     fn extension_root_checks_controlled_reference_kinds() -> anyhow::Result<()> {
         use crate::mssql_dump::configuration_interface_pair_tests::tuple_mut;
         use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize};

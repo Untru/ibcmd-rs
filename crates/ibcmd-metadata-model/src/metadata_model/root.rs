@@ -898,7 +898,9 @@ fn validate_interface_layout(
         if text == Layout::LEGACY_INTERFACE_MODE
             && (text_of(p, "CompatibilityMode") == Layout::LEGACY_CONFIGURATION_MODE
                 || (format == ibcmd_platform::XmlFormat::V2_22
-                    && text_of(p, "CompatibilityMode") == Layout::ELEVATED_CONFIGURATION_MODE))
+                    && (text_of(p, "CompatibilityMode") == Layout::ELEVATED_CONFIGURATION_MODE
+                        || (p.child("CompatibilityMode").is_none()
+                            && p.child("ConfigurationExtensionCompatibilityMode").is_some()))))
         {
             return Ok(());
         }
