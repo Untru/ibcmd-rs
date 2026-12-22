@@ -2218,6 +2218,46 @@ mod tests {
     }
 
     #[test]
+    fn partial_eds_paths_use_descriptor_inputs_before_the_reference_index() {
+        let root = "35f0f3eb-6bc6-455e-8200-2a8c1664122b";
+        let cube = "959bb0a7-39af-49f7-97cd-b9702bcf6cf0";
+        let rows = [
+            descriptor_row(
+                root.into(),
+                &parse_row(include_bytes!(
+                    "../../../../tests/fixtures/eds-matrix/root.txt"
+                ))
+                .unwrap(),
+            ),
+            descriptor_row(
+                cube.into(),
+                &parse_row(include_bytes!(
+                    "../../../../tests/fixtures/eds-matrix/cube.txt"
+                ))
+                .unwrap(),
+            ),
+        ];
+        let (audit, mut inputs) = audit_for_model(&rows, true);
+        let export = eds_export::build(&audit.rows, "2.20", &inputs);
+        assert!(export.is_none());
+        // Start with cold cells so a direct parse bypassing the inputs is observable.
+        for input in inputs.values_mut() {
+            input.tree.take();
+        }
+        let sources = eds_export::SourceRows::new(&audit.rows, export.as_ref());
+        sources.prepare_owner_index(&inputs);
+        assert!(sources.owner_dirs().contains_key(cube));
+        for id in [root, cube] {
+            assert!(matches!(inputs[id].tree.get(), Some(Ok(_))), "{id}");
+        }
+        // Diagnostics for a selected root share the trees, never the wider owner map.
+        let selected = eds_export::SourceRows::new(&audit.rows[..1], None);
+        selected.prepare_owner_index(&inputs);
+        assert!(selected.owner_dirs().contains_key(root));
+        assert!(!selected.owner_dirs().contains_key(cube));
+    }
+
+    #[test]
     fn eds_root_audit_reuses_the_stored_tree_and_requires_its_own_uuid() {
         use ibcmd_schema::external_data_source as eds;
 
@@ -2336,7 +2376,7 @@ mod tests {
             assert_eq!(command.name, "Модуль");
             assert!(command.use_standard_commands);
             assert!(eds_export::build(&texts, version.as_str(), &plan.inputs).is_none());
-            assert!(eds_export::owner_names(&texts).is_empty());
+            assert!(eds_export::owner_names(&texts, &DescriptorInputs::default()).is_empty());
             let stored = rows[0].binary_bytes().unwrap();
             assert!(plan.inputs[id].matches(&stored));
             assert!(matches!(

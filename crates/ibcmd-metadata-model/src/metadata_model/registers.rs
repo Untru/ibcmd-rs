@@ -25,31 +25,24 @@ pub const INFORMATION_REGISTER_GENERATED_TYPES: &[&str] = &[
 const INFORMATION_REGISTER_PERIODICITY: &[(&str, i64)] =
     ibcmd_schema::information_register_policy::PERIODICITY;
 const WRITE_MODE: &[(&str, i64)] = ibcmd_schema::information_register_policy::WRITE_MODE;
-const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
-
-use ibcmd_format_schema::basic_db_object::DbCollectionKind;
 use ibcmd_format_schema::information_register::{
     INFORMATION_REGISTER_ATTRIBUTE_CLASS as IR_ATTRIBUTES,
     INFORMATION_REGISTER_DIMENSION_CLASS as IR_DIMENSIONS,
     INFORMATION_REGISTER_RESOURCE_CLASS as IR_RESOURCES,
 };
-
-const JOURNAL_COLUMNS: &str = "5aee69df-0513-4c6c-9815-103102471712";
-const JOURNAL_COMMANDS: &str = "a49a35ce-120a-4c80-8eea-b0618479cd70";
-const JOURNAL_FORMS: &str = "ec81ad10-ca07-11d5-b9a5-0050bae0a95d";
+use ibcmd_format_schema::{basic_db_object::DbCollectionKind, document_journal};
 
 pub(crate) fn owned_command_collection(kind: &str) -> Option<&'static str> {
-    match kind {
+    let collections = match kind {
         ibcmd_schema::metadata_storage_facts::INFORMATION_REGISTER_KIND => {
             ibcmd_format_schema::information_register::COLLECTIONS
-                .iter()
-                .find_map(|c| {
-                    matches!(c.kind, DbCollectionKind::Commands { .. }).then_some(c.class_uuid)
-                })
         }
-        ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND => Some(JOURNAL_COMMANDS),
-        _ => None,
-    }
+        ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND => document_journal::COLLECTIONS,
+        _ => return None,
+    };
+    collections
+        .iter()
+        .find_map(|c| matches!(c.kind, DbCollectionKind::Commands { .. }).then_some(c.class_uuid))
 }
 
 /// The complete journal's top-level collection order belongs to its own
@@ -63,7 +56,7 @@ pub fn journal_initial_forms(
     else {
         anyhow::bail!("journal descriptor envelope differs");
     };
-    let classes = [TEMPLATES, JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS];
+    let classes = document_journal::COLLECTIONS;
     ensure!(
         version.as_atom() == Some("1")
             && owner.as_list().is_some()
@@ -76,21 +69,21 @@ pub fn journal_initial_forms(
     );
     let mut identities = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for (group, expected) in groups.iter().zip(classes) {
+    for (group, collection) in groups.iter().zip(classes) {
         let [class, count, members @ ..] =
             group.as_list().context("journal collection envelope")?
         else {
             anyhow::bail!("journal collection envelope differs");
         };
         ensure!(
-            class.as_atom() == Some(expected)
+            class.as_atom() == Some(collection.class_uuid)
                 && count
                     .as_atom()
                     .and_then(|value| value.parse::<usize>().ok())
                     == Some(members.len()),
             "journal declaring class/count differs"
         );
-        if expected == JOURNAL_FORMS {
+        if matches!(collection.kind, DbCollectionKind::Forms(_)) {
             for member in members {
                 let id = member
                     .as_atom()
@@ -106,22 +99,19 @@ pub fn journal_initial_forms(
     }
     Ok(
         (!identities.is_empty()).then_some(ibcmd_restructure::descriptor::InitialForms {
-            class: JOURNAL_FORMS,
+            class: document_journal::FORMS_COLLECTION_CLASS,
             ids: identities,
         }),
     )
 }
 
-/// Existing canonical collection classes for body-owning register families.
+/// Existing canonical collection classes for journals and body-owning register families.
 pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)>> {
-    if kind == ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND {
-        return Some(vec![
-            (JOURNAL_FORMS, "Form"),
-            (TEMPLATES, "Template"),
-            (JOURNAL_COMMANDS, "Command"),
-        ]);
-    }
-    let spec = ibcmd_ir::register_codec::register_spec(kind)?;
+    let collections = if kind == ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND {
+        document_journal::COLLECTIONS
+    } else {
+        ibcmd_ir::register_codec::register_spec(kind)?.collections
+    };
     let mut classes = Vec::new();
     for tag in ["Form", "Template", "Command", "Recalculation"] {
         if tag == ibcmd_schema::metadata_kind::COMMAND_KIND
@@ -129,7 +119,7 @@ pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'stat
         {
             continue;
         }
-        if let Some(c) = spec.collections.iter().find(|c| c.xml_tag == tag) {
+        if let Some(c) = collections.iter().find(|c| c.xml_tag == tag) {
             classes.push((c.class_uuid, c.xml_tag));
         }
     }
@@ -147,6 +137,39 @@ mod tests {
     use crate::metadata_model::xml::MetadataXml;
     use ibcmd_metadata_blob::MetadataSourceContext;
     use ibcmd_restructure::brace_list;
+
+    #[test]
+    fn journal_forms_require_the_declared_collection_order() {
+        use ibcmd_format_schema::basic_db_object::TEMPLATES_COLLECTION_CLASS;
+        use ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND;
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut row = brace_list![
+            Brace::num(1),
+            Brace::List(vec![]),
+            Brace::num(4),
+            parts::collection(TEMPLATES_COLLECTION_CLASS, vec![]),
+            parts::collection(document_journal::COLUMNS_COLLECTION_CLASS, vec![]),
+            parts::collection(document_journal::COMMANDS_COLLECTION_CLASS, vec![]),
+            parts::collection(
+                document_journal::FORMS_COLLECTION_CLASS,
+                vec![Brace::uuid(&id)]
+            )
+        ];
+        let forms = journal_initial_forms(&row).unwrap().unwrap();
+        assert_eq!(forms.class, document_journal::FORMS_COLLECTION_CLASS);
+        assert_eq!(forms.ids, [id]);
+        assert_eq!(
+            owned_body_classes(DOCUMENT_JOURNAL_KIND).unwrap(),
+            [
+                (document_journal::FORMS_COLLECTION_CLASS, "Form"),
+                (TEMPLATES_COLLECTION_CLASS, "Template"),
+                (document_journal::COMMANDS_COLLECTION_CLASS, "Command"),
+            ]
+        );
+        row.as_list_mut().unwrap().swap(4, 5);
+        assert!(journal_initial_forms(&row).is_err());
+    }
 
     const NAMESPACES: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
 

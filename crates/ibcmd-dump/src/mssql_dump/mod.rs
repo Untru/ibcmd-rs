@@ -3358,6 +3358,9 @@ fn dump_table_rows_with_options_mode(
     let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
+    if refs_for_standalone || extract_module_text {
+        sources.prepare_owner_index(&descriptor_inputs);
+    }
     let (
         (module_text_paths, command_refs),
         ((metadata_refs, metadata_type_indexes), (form_refs, (template_refs, subsystem_refs))),
@@ -3451,14 +3454,16 @@ fn dump_table_rows_with_options_mode(
     } = metadata_type_indexes;
     let moxel_generated_types =
         build_moxel_generated_type_index(&type_index, &type_index_collisions);
+    let children = (extract_metadata_xml || needs_source_layout_refs)
+        .then(|| child_references_by_row(metadata_texts));
     let MetadataObjectReferenceIndexes {
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
-    } = if extract_metadata_xml || needs_source_layout_refs {
+    } = if let Some(children) = children.as_deref() {
         let mut indexes = build_metadata_object_reference_indexes_with_children(
             &sources,
-            &child_references_by_row(metadata_texts),
+            children,
             &descriptor_inputs,
             eds_export.as_ref(),
         );
@@ -3482,6 +3487,8 @@ fn dump_table_rows_with_options_mode(
         MetadataObjectReferenceIndexes::default()
     };
     sources.finish_owner_index();
+    // Only XML output also needs the nested headers for the field index.
+    let field_children = children.filter(|_| extract_metadata_xml);
     let field_extension = extension::active();
     if let Some(extension) = field_extension.as_deref() {
         extension.note_indexes(&type_index, &object_refs);
@@ -3524,11 +3531,12 @@ fn dump_table_rows_with_options_mode(
                                 }
                             },
                             || {
-                                if extract_metadata_xml {
-                                    build_metadata_field_reference_index_from_texts(metadata_texts)
-                                } else {
-                                    BTreeMap::new()
-                                }
+                                field_children.map_or_else(BTreeMap::new, |children| {
+                                    build_metadata_field_reference_index_with_children(
+                                        metadata_texts,
+                                        Some(&children),
+                                    )
+                                })
                             },
                         )
                     },
@@ -4924,25 +4932,26 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.type_index", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let form_refs = if (extract_metadata_xml
+    let form_refs_complete = (extract_metadata_xml
         && (source_reference_needs.form_refs
             || source_reference_needs.object_refs
             || build_selected_local_refs))
-        || needs_standalone_refs
-    {
+        || needs_standalone_refs;
+    let need_object_refs = (extract_metadata_xml || needs_source_layout_refs)
+        && (source_reference_needs.object_refs || build_selected_local_refs);
+    let need_template_refs = (extract_metadata_xml
+        && (source_reference_needs.template_refs || build_selected_local_refs))
+        || needs_standalone_refs;
+    if form_refs_complete || need_template_refs || need_object_refs || extract_module_text {
+        sources.prepare_owner_index(inputs);
+    }
+    let form_refs = if form_refs_complete {
         build_form_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
     };
     timings.prepare_form_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.form_refs", index_part_cpu);
-    // The module paths read the complete form index when the export built
-    // it above, instead of building it again.
-    let form_refs_complete = (extract_metadata_xml
-        && (source_reference_needs.form_refs
-            || source_reference_needs.object_refs
-            || build_selected_local_refs))
-        || needs_standalone_refs;
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let module_text_paths = if extract_module_text {
@@ -4958,10 +4967,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.module_paths", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let template_refs = if (extract_metadata_xml
-        && (source_reference_needs.template_refs || build_selected_local_refs))
-        || needs_standalone_refs
-    {
+    let template_refs = if need_template_refs {
         build_template_refs_for_rows(&metadata_rows, &sources)
     } else {
         BTreeMap::new()
@@ -4992,9 +4998,7 @@ fn dump_table_rows_streamed(
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
-    } = if (extract_metadata_xml || needs_source_layout_refs)
-        && (source_reference_needs.object_refs || build_selected_local_refs)
-    {
+    } = if need_object_refs {
         let children = row_children();
         detail_ms(&mut timings, "object_refs.children", detail_started);
         build_metadata_object_reference_indexes_with_children(
@@ -5241,7 +5245,13 @@ fn dump_table_rows_streamed(
     // Only a broader fetch can supply different owners from the selected rows.
     let selected_sources = (!selected_file_names.is_empty()
         && matches!(index_metadata_texts, Cow::Owned(_)))
-    .then(|| eds_export::SourceRows::new(selected_metadata_texts, None));
+    .then(|| {
+        let selected = eds_export::SourceRows::new(selected_metadata_texts, None);
+        if let Some(plan) = model_plan.as_ref() {
+            selected.prepare_owner_index(&plan.inputs);
+        }
+        selected
+    });
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         selected_sources.as_ref().unwrap_or(&sources),
         &file_names.iter().map(String::as_str).collect(),
