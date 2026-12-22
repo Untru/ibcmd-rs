@@ -33,7 +33,9 @@ use super::{
     register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
     split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
-use ibcmd_format_schema::configuration_root::{ROOT_SECTIONS, root_class_kind};
+use ibcmd_format_schema::configuration_root::{
+    ROOT_ENVELOPE_TAG, ROOT_NON_SECTION_FIELDS, ROOT_SECTIONS, root_class_kind,
+};
 use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -3799,25 +3801,34 @@ struct ConfigurationRootEnvelope<'a> {
     footer: ConfigurationRootFooter,
 }
 
-fn parse_configuration_root_identity(root: &[&str]) -> Option<String> {
-    if root.first()?.trim() != "2" {
-        return None;
-    }
-    let identity = root.get(1)?.trim().strip_prefix('{')?.strip_suffix('}')?;
-    parse_non_zero_uuid(identity.trim())
+/// Root discovery visits ordinary descriptors too. Stop at their first field
+/// before allocating a vector or scanning their nested metadata.
+fn configuration_root_members(text: &str) -> Option<(String, Vec<&str>)> {
+    let mut root = Vec::new();
+    ibcmd_1c_text::for_each_1c_braced_field(text.trim_start(), 0, |field, _| {
+        let field = field.trim();
+        if root.is_empty() {
+            if field != ROOT_ENVELOPE_TAG {
+                return false;
+            }
+            root.reserve(ROOT_SECTIONS.len() + ROOT_NON_SECTION_FIELDS);
+        }
+        root.push(field);
+        true
+    })?;
+    let identity = root.get(1)?.strip_prefix('{')?.strip_suffix('}')?;
+    Some((parse_non_zero_uuid(identity.trim())?, root))
 }
 
 /// The outer configuration UUID, distinct from the inner module-group header.
 pub(super) fn configuration_root_envelope_identity(text: &str) -> Option<String> {
-    let root = split_1c_braced_fields(text.trim_start(), 0)?;
-    parse_configuration_root_identity(&root)
+    configuration_root_members(text).map(|(identity, _)| identity)
 }
 
 fn parse_configuration_root_envelope(text: &str) -> Option<ConfigurationRootEnvelope<'_>> {
-    let root = split_1c_braced_fields(text.trim_start(), 0)?;
-    let identity = parse_configuration_root_identity(&root)?;
-    let section_count = root.get(2)?.trim().parse::<usize>().ok()?;
-    if section_count == 0 || section_count.checked_add(4)? != root.len() {
+    let (identity, root) = configuration_root_members(text)?;
+    let section_count = root.get(2)?.parse::<usize>().ok()?;
+    if section_count == 0 || section_count.checked_add(ROOT_NON_SECTION_FIELDS)? != root.len() {
         return None;
     }
     let footer = classify_configuration_root_footer(root.last()?.trim())?;

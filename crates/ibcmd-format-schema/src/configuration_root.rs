@@ -5,6 +5,11 @@
 //! Replaces 3-4x copy-pasted 48-entry class UUID tables across
 //! `ibcmd-metadata-model`, `ibcmd-restructure-engine`, and `ibcmd-dump`.
 
+/// First atom of a Configuration descriptor, before the identity and section count.
+pub const ROOT_ENVELOPE_TAG: &str = "2";
+/// Tag, identity, section count and footer around the variable set of sections.
+pub const ROOT_NON_SECTION_FIELDS: usize = 4;
+
 /// Empty slot introduced in the 8.5.4 properties section (V79).
 pub const V79_EMPTY_SLOT: &str = "c2d63c52-1e2e-45af-bb2d-490d6cf869bf";
 pub const V79_OPTION_CLASS: &str = "6a4b6382-60b7-4dee-8a24-9c72c8bf7b98";
