@@ -1039,6 +1039,9 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     let mut used = BTreeSet::new();
     for ((id, _), pair) in FUNCTIONALITIES.iter().zip(&table[2..2 + pairs]) {
         let fields = list(pair)?;
+        if physical_v67 && !matches!(fields, [_, _]) {
+            bail!("mobile functionality {id} must be an id and flag pair");
+        }
         if number(item(fields, 0)?)? != i64::from(*id) {
             bail!("mobile functionality {id} is out of order: {}", short(pair));
         }
@@ -1874,6 +1877,22 @@ mod tests {
                 assert_eq!(undefined.at(&[0, 0]), Some(&Brace::str("U")));
             }
             assert_eq!(render(&row).unwrap(), expected);
+            let mut opaque = row.clone();
+            let flags = opaque.as_list_mut().unwrap()[3 + index]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[53]
+                .as_list_mut()
+                .unwrap();
+            let last_pair = flags.len() - 2;
+            flags[last_pair]
+                .as_list_mut()
+                .unwrap()
+                .push(Brace::List(vec![Brace::num(99)]));
+            assert!(render(&opaque).is_err());
             if explicit {
                 let mut conflict = row.clone();
                 let flags = conflict.as_list_mut().unwrap()[3 + index]
