@@ -44,13 +44,10 @@ pub use ibcmd_1c_vocab::{FIXED_ARRAY_TYPE, builtin_type_qname};
 
 pub use ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID as METADATA_OBJECT_REF_TYPE;
 pub use ibcmd_ir::typed_value::{
-    DESIGN_TIME_REF_TYPE, is_uuid, metadata_ref_uuid, ref_family, ref_type_prefix,
+    ACCOUNT_TYPE_TYPE, DESIGN_TIME_REF_TYPE, TYPE_DESCRIPTION_TYPE, is_uuid, metadata_ref_uuid,
+    parse_date_digits as date_digits, ref_family, ref_type_prefix, standard_attribute_code,
+    standard_attribute_codes,
 };
-
-/// `{"#",<this>,<pattern>}`: a `v8:TypeDescription` value.
-pub const TYPE_DESCRIPTION_TYPE: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
-/// `{"#",<this>,<0 active | 1 passive | 2 active-passive>}`: `ent:AccountType`.
-pub const ACCOUNT_TYPE_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
 
 /// A type the configuration generates (`CatalogRef.X`, `DefinedType.Y`,
 /// `Characteristic.Z`, `CatalogObject.X`, ...) -> its TypeId.
@@ -152,15 +149,6 @@ pub fn undefined() -> Brace {
 /// `{"S",""}`: the empty string.
 pub fn empty_string_value() -> Brace {
     brace_list![Brace::str("S"), Brace::str("")]
-}
-
-/// `0001-01-01T00:00:00` -> `00010101000000`.
-pub fn date_digits(text: &str) -> Result<String> {
-    let digits: String = text.chars().filter(|ch| ch.is_ascii_digit()).collect();
-    if digits.len() != 14 {
-        bail!("bad dateTime value {text:?}");
-    }
-    Ok(digits)
 }
 
 /// `Catalog`, `X` -> the TypeId of `CatalogRef.X`.
@@ -277,101 +265,9 @@ pub fn form_uuid(full_name: &str, context: &DescriptorContext) -> Result<String>
     object_uuid(full_name, context)
 }
 
-/// A family's standard attributes by the code a data path or a
-/// standard-attribute block names them with.
-pub use ibcmd_ir::typed_value::standard_attribute_codes;
-
-/// The negative code a data path names a standard attribute by, per owner
-/// kind (`LineNumber` of a tabular section: the family's marker).
-pub fn standard_attribute_code(owner_kind: &str, name: &str) -> Option<i64> {
-    standard_attribute_codes(owner_kind)?
-        .iter()
-        .find(|(candidate, _)| *candidate == name)
-        .map(|(_, code)| *code)
-}
-
-/// An accounting register's `ExtDimensionN` / `ExtDimensionTypeN` standard
-/// attribute: `{N-1,<class>}`.
-fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
-    const EXT_DIMENSION: &str = "91162600-3161-4326-89a0-4a7cecd5092a";
-    const EXT_DIMENSION_TYPE: &str = "b3b48b29-d652-47ab-9d21-7e06768c31b5";
-    if owner_kind != "AccountingRegister" {
-        return None;
-    }
-    let (class, number) = match name.strip_prefix("ExtDimensionType") {
-        Some(number) => (EXT_DIMENSION_TYPE, number),
-        None => (EXT_DIMENSION, name.strip_prefix("ExtDimension")?),
-    };
-    let number: i64 = number.parse().ok()?;
-    Some(brace_list![Brace::num(number - 1), Brace::uuid(class)])
-}
-
 /// A field data path -> its segments.
 pub fn data_path(text: &str, context: &DescriptorContext) -> Result<Vec<Brace>> {
-    let text = text.trim();
-    if text == "0" || text.is_empty() {
-        return Ok(vec![brace_list![Brace::num(0)]]);
-    }
-    if let Ok(code) = text.parse::<i64>() {
-        return Ok(vec![brace_list![Brace::num(code)]]);
-    }
-    if text.contains('/') {
-        let mut segments = Vec::new();
-        for segment in text.split('/') {
-            segments.extend(data_path(segment, context)?);
-        }
-        return Ok(segments);
-    }
-    if let Some((kind, uuid)) = text.split_once(':') {
-        if !is_uuid(uuid) {
-            bail!("unsupported data path segment {text:?}");
-        }
-        return Ok(vec![brace_list![Brace::atom(kind), Brace::uuid(uuid)]]);
-    }
-    let parts = text.split('.').collect::<Vec<_>>();
-    if parts.len() < 2 || parts.len() % 2 != 0 {
-        bail!("unsupported data path {text}");
-    }
-    let owner = format!("{}.{}", parts[0], parts[1]);
-    if parts.len() == 2 {
-        return Ok(vec![brace_list![
-            Brace::num(0),
-            Brace::uuid(&object_uuid(&owner, context)?)
-        ]]);
-    }
-    let mut segments = Vec::new();
-    let mut prefix = owner;
-    let owner_kind = parts[0];
-    let mut in_section = false;
-    for pair in parts[2..].chunks(2) {
-        let (member_kind, member) = (pair[0], pair[1]);
-        if member_kind == "StandardAttribute" {
-            if let Some(segment) = ext_dimension_segment(owner_kind, member) {
-                segments.push(segment);
-                continue;
-            }
-            let code = if in_section {
-                (member == "LineNumber")
-                    .then(|| crate::metadata_model::objects::line_number_marker(owner_kind))
-            } else {
-                standard_attribute_code(owner_kind, member)
-            }
-            .ok_or_else(|| {
-                anyhow!("unknown standard attribute {member} of {owner_kind} in {text}")
-            })?;
-            segments.push(brace_list![Brace::num(code)]);
-        } else {
-            prefix = format!("{prefix}.{member_kind}.{member}");
-            segments.push(brace_list![
-                Brace::num(0),
-                Brace::uuid(&object_uuid(&prefix, context)?)
-            ]);
-            if member_kind == "TabularSection" {
-                in_section = true;
-            }
-        }
-    }
-    Ok(segments)
+    ibcmd_ir::typed_value::encode_data_path(text, &super::ContextResolver(context))
 }
 
 /// Offline measurement of [`type_pattern`] against every type description of
@@ -841,6 +737,37 @@ pub(crate) mod tests {
                 .is_none(),
             "the main configuration's type must not become a CFE object"
         );
+    }
+
+    #[test]
+    fn data_path_dimension_bounds_and_missing_references() {
+        use ibcmd_format_schema::accounting_register::{
+            EXT_DIMENSION_STANDARD_CLASS, EXT_DIMENSION_TYPE_STANDARD_CLASS,
+        };
+
+        let ctx = context();
+        for (prefix, class) in [
+            ("ExtDimension", EXT_DIMENSION_STANDARD_CLASS),
+            ("ExtDimensionType", EXT_DIMENSION_TYPE_STANDARD_CLASS),
+        ] {
+            let path = |n: i64| format!("AccountingRegister.R.StandardAttribute.{prefix}{n}");
+            for n in 1..=3 {
+                let segments = data_path(&path(n), &ctx).unwrap();
+                assert_eq!(segments.len(), 1);
+                assert_eq!(serialize(&segments[0]), format!("{{{},{class}}}", n - 1));
+            }
+            for n in [0, 4, i64::MIN] {
+                assert!(data_path(&path(n), &ctx).is_err(), "{}", path(n));
+            }
+        }
+        for name in ["Catalog.Missing", "Catalog.Счета.Attribute.Missing"] {
+            assert!(
+                data_path(name, &ctx)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(name)
+            );
+        }
     }
 
     #[test]
