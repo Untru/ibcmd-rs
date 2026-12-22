@@ -949,3 +949,23 @@ fn interface_round_trips_inverted_switchable_multiline_and_rejects_malformed() {
         );
     }
 }
+
+#[test]
+fn absolute_font_revision_seven_zero_mask_preserves_explicit_fields() {
+    use ibcmd_ir::style_codec::decode_font_brace;
+    let read = |rev, mask| {
+        let row = parse(&format!(
+            r#"{{{rev},0,{mask},120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100}}"#
+        ));
+        decode_font_brace(&row, &MapResolver::default(), "StyleItem.Value")
+    };
+    let expected = read(7, 575).unwrap();
+    assert_eq!(expected.height, Some(12));
+    assert_eq!(expected.face_name.as_deref(), Some("Arial"));
+    assert_eq!(expected.bold, Some(true));
+    assert_eq!(read(7, 0).unwrap(), expected);
+    assert!(read(7, 1).is_err());
+    assert!(read(8, 0).is_err());
+    let extra = parse(r#"{7,0,0,120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100,0}"#);
+    assert!(decode_font_brace(&extra, &MapResolver::default(), "StyleItem.Value").is_err());
+}

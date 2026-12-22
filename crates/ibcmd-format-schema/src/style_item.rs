@@ -24,6 +24,12 @@ pub const COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub const FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
 pub const BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
 
+/// Revision seven may use a zero mask only with the full absolute-font
+/// layout, including the face, unit and scale. Writers still emit 575.
+pub fn accepts_absolute_font_mask(revision: &str, arity: usize, mask: &str) -> bool {
+    mask == "575" || (revision, arity, mask) == ("7", 19, "0")
+}
+
 /// Default appearance UUID carried by border tuples.
 pub const DEFAULT_APPEARANCE_UUID: &str = "48312c09-257f-4b29-b280-284dd89efc1e";
 

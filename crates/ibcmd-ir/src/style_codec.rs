@@ -14,6 +14,7 @@ use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::form::FORM_WINDOWS_FONTS;
 use ibcmd_format_schema::style_item::{
     BORDER_TYPE_UUID, COLOR_TYPE_UUID, DEFAULT_APPEARANCE_UUID, FONT_TYPE_UUID,
+    accepts_absolute_font_mask,
 };
 use ibcmd_restructure::brace::Brace;
 use ibcmd_restructure::brace_list;
@@ -381,7 +382,8 @@ pub fn decode_font_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) 
     }
     let kind = as_atom(item(fields, 1, label)?, label)?;
     if kind == "0" {
-        if as_atom(item(fields, 2, label)?, label)? != "575" {
+        let mask = as_atom(item(fields, 2, label)?, label)?;
+        if !accepts_absolute_font_mask(rev, fields.len(), mask) {
             bail!("{label}: unsupported absolute font mask");
         }
         return Ok(FontIr {
