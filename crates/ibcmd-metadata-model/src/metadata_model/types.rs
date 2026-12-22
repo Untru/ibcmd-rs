@@ -279,63 +279,7 @@ pub fn form_uuid(full_name: &str, context: &DescriptorContext) -> Result<String>
 
 /// A family's standard attributes by the code a data path or a
 /// standard-attribute block names them with.
-pub fn standard_attribute_codes(kind: &str) -> Option<&'static [(&'static str, i64)]> {
-    Some(match kind {
-        "Catalog" => crate::metadata_model::objects::CATALOG_STANDARD,
-        "Document" => crate::metadata_model::objects::DOCUMENT_STANDARD,
-        "ExchangePlan" => crate::metadata_model::objects::EXCHANGE_PLAN_STANDARD,
-        "ChartOfCharacteristicTypes" => crate::metadata_model::objects::CCT_STANDARD,
-        "ChartOfAccounts" => crate::metadata_model::objects::COA_STANDARD,
-        "ChartOfCalculationTypes" => crate::metadata_model::objects::CCALC_STANDARD,
-        "BusinessProcess" => crate::metadata_model::objects::BUSINESS_PROCESS_STANDARD,
-        "Task" => crate::metadata_model::objects::TASK_STANDARD,
-        "Enum" => crate::metadata_model::objects::ENUM_STANDARD,
-        "InformationRegister" => &[
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "AccumulationRegister" => &[
-            ("RecordType", -9),
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "AccountingRegister" => &[
-            ("PeriodAdjustment", -30),
-            ("Account", -10),
-            ("RecordType", -9),
-            ("Active", -5),
-            ("LineNumber", -4),
-            ("Recorder", -3),
-            ("Period", -2),
-        ],
-        "CalculationRegister" => &[
-            ("RegistrationPeriod", -13),
-            ("ReversingEntry", -11),
-            ("Active", -10),
-            ("EndOfBasePeriod", -9),
-            ("BegOfBasePeriod", -8),
-            ("EndOfActionPeriod", -7),
-            ("BegOfActionPeriod", -6),
-            ("ActionPeriod", -5),
-            ("CalculationType", -4),
-            ("LineNumber", -3),
-            ("Recorder", -2),
-        ],
-        "DocumentJournal" => &[
-            ("Type", -60003),
-            ("Ref", -101),
-            ("Date", -100),
-            ("Posted", -7),
-            ("DeletionMark", -4),
-            ("Number", -2),
-        ],
-        _ => return None,
-    })
-}
+pub use ibcmd_ir::typed_value::standard_attribute_codes;
 
 /// The negative code a data path names a standard attribute by, per owner
 /// kind (`LineNumber` of a tabular section: the family's marker).
@@ -919,6 +863,12 @@ pub(crate) mod tests {
             format!("{{0,{SECTION}}}|{{0,{SECTION_ATTRIBUTE}}}")
         );
         assert_eq!(path("Catalog.Счета.StandardAttribute.Owner"), "{-5}");
+        assert_eq!(
+            path("InformationRegister.R.StandardAttribute.Period"),
+            "{-2}"
+        );
+        assert_eq!(path("DocumentJournal.J.StandardAttribute.Type"), "{-60003}");
+        assert_eq!(standard_attribute_code("Unknown", "Period"), None);
         assert_eq!(path("Document.Акт.StandardAttribute.Date"), "{-3}");
         assert_eq!(
             path("AccountingRegister.Хозрасчетный.StandardAttribute.ExtDimension2"),
