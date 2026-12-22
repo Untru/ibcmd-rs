@@ -1022,8 +1022,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         bail!("the mobile functionality table does not open with 2");
     }
     let pairs = number(item(table, 1)?)? as usize;
+    // Physical V67 can store the final functionality as a pair
+    // followed by a zero trailer instead of a separate boolean.
+    let physical_v67 = shape == ConfigurationShape::V67 && promoted.is_none();
+    let explicit_last = physical_v67 && pairs == FUNCTIONALITIES.len();
     let expected_pairs = match shape {
-        ConfigurationShape::V67 => FUNCTIONALITIES.len() - 1,
+        ConfigurationShape::V67 if !explicit_last => FUNCTIONALITIES.len() - 1,
         _ => FUNCTIONALITIES.len(),
     };
     if pairs != expected_pairs || table.len() < 2 + pairs + 1 {
@@ -1057,6 +1061,9 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             bail!("legacy mobile tail has extra members");
         };
         let enabled = crate::metadata_model::export::values::bool_text(flag)?.parse::<bool>()?;
+        if explicit_last && enabled {
+            bail!("unexpected nonzero trailer after the complete V67 functionality table");
+        }
         if enabled {
             used.insert(41);
         }
@@ -1103,8 +1110,20 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         }
     }
     let permissions = permissions_of(&used);
-    let expected_40 = serialize(&permission_table(&permissions)).replace("\r\n", "");
-    expect(t, 40, &expected_40)?;
+    let slot = ConfigurationRecordLayout::PERMISSION_TABLE_SLOT;
+    // The alternate map omits only the Undefined bucket. Compare every
+    // numeric key, value and position against the same derived permissions.
+    let actual = item(t, slot)?;
+    let canonical = permission_table(&permissions);
+    if actual != &canonical {
+        let numeric_only = physical_v67 && actual == &super::permission_map(&permissions, false);
+        if !numeric_only {
+            bail!(
+                "Configuration field {slot} holds unexpected permission map {}",
+                short(actual)
+            );
+        }
+    }
     let descriptions = messages
         .iter()
         .map(|(id, _, description)| {
@@ -1802,6 +1821,85 @@ mod tests {
             let compiled = compile(&without_language);
             let grafted = replace_child_roster(&original, &compiled).unwrap();
             assert_eq!(grafted, with_cf_footer(compiled), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn v67_1448_mobile_table_variants_preserve_permissions() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.3.27");
+        let path = root.join("Configuration.xml");
+        let context = DescriptorContext::new(&root, "2.20").unwrap();
+        let xml = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Version8_3_27", "Version8_3_12");
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+        let original = parse_row(&bytes).unwrap();
+        assert_eq!(stored_shape(&original).unwrap(), ConfigurationShape::V67);
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: "2.20".to_string(),
+            compat: compatibility(&context),
+        };
+        let render = |row: &Brace| {
+            let bytes = crate::metadata_model::brace::serialize_row(row);
+            export_descriptor("Configuration", &bytes, &export)
+        };
+        let expected = render(&original).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        for (explicit, omit_undefined) in [(false, true), (true, false), (true, true)] {
+            let mut row = original.clone();
+            let tuple = row.as_list_mut().unwrap()[3 + index].as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap();
+            if explicit {
+                let flags = tuple[53].as_list_mut().unwrap();
+                assert_eq!(flags[1], Brace::num(37));
+                flags[1] = Brace::num(38);
+                flags.insert(
+                    flags.len() - 1,
+                    Brace::List(vec![Brace::num(41), Brace::num(0)]),
+                );
+            }
+            if omit_undefined {
+                let map = tuple[40].as_list_mut().unwrap();
+                assert_eq!(map[0], Brace::num(28));
+                map[0] = Brace::num(27);
+                let undefined = map.remove(2);
+                assert_eq!(undefined.at(&[0, 0]), Some(&Brace::str("U")));
+            }
+            assert_eq!(render(&row).unwrap(), expected);
+            if explicit {
+                let mut conflict = row.clone();
+                let flags = conflict.as_list_mut().unwrap()[3 + index]
+                    .as_list_mut()
+                    .unwrap()[1]
+                    .as_list_mut()
+                    .unwrap()[1]
+                    .as_list_mut()
+                    .unwrap()[53]
+                    .as_list_mut()
+                    .unwrap();
+                *flags.last_mut().unwrap() = Brace::num(1);
+                assert!(render(&conflict).is_err());
+            }
+            let mut invalid = row.clone();
+            let map = invalid.as_list_mut().unwrap()[3 + index]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[40]
+                .as_list_mut()
+                .unwrap();
+            map[1] = map[3].clone();
+            assert!(render(&invalid).is_err());
         }
     }
 }

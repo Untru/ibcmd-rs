@@ -1243,6 +1243,10 @@ fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
 /// 17) and 14 (after 9) join it only when set, and either one moves 20
 /// before 7 -- every CF and database row shows exactly these three orders.
 fn permission_table(permissions: &BTreeSet<u32>) -> Brace {
+    permission_map(permissions, true)
+}
+
+fn permission_map(permissions: &BTreeSet<u32>, include_undefined: bool) -> Brace {
     const BASE: [Option<u32>; 28] = [
         Some(28),
         None,
@@ -1277,6 +1281,10 @@ fn permission_table(permissions: &BTreeSet<u32>) -> Brace {
     let with_14 = permissions.contains(&14);
     let mut order = Vec::with_capacity(BASE.len() + 2);
     for id in BASE {
+        // Only the base order has been observed as a numeric-only map.
+        if id.is_none() && !include_undefined && !with_13 && !with_14 {
+            continue;
+        }
         match id {
             Some(7) if with_13 || with_14 => order.push(Some(20)),
             Some(20) if with_13 || with_14 => order.push(Some(7)),
