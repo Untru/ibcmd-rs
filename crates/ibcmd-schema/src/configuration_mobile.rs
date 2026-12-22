@@ -44,6 +44,10 @@ pub const FUNCTIONALITIES: [(u32, &str); 38] = [
     (41, "TextToSpeech"),
 ];
 
+/// The 8.5.1.189 XDTO roster (XML 2.21) omits both SpeechToText and
+/// TextToSpeech. The remaining entries keep their physical IDs.
+pub const XML_221_OMITTED_SPEECH_IDS: [u32; 2] = [37, 41];
+
 /// The complete named XML roster already emitted by the native reader.
 /// 2.17 omits TextToSpeech; 2.20/2.21 include it even for older sparse rows.
 /// Unversioned legacy source retains the current complete roster contract.

@@ -120,7 +120,7 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
     let properties = object
         .child("Properties")
         .ok_or_else(|| anyhow!("<Configuration> has no <Properties>"))?;
-    let compatibility = compatibility_of(properties)?;
+    let compatibility = compatibility_of(properties, doc.version().unwrap_or("unspecified"))?;
     // The platform's feature "palette colors" (since 8.5.1; its uuid comes
     // from the platform registry). The platform keeps a registry of features
     // an older platform cannot use -- backend.dll 8.5.1.1150 builds it from
@@ -338,7 +338,7 @@ pub(super) fn v79_tail() -> [Brace; 4] {
 
 fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let properties = object.properties()?;
-    let compatibility = compatibility_of(properties)?;
+    let compatibility = compatibility_of(properties, &context.version)?;
     let shape = configuration_shape(object, context)?;
     let contained = contained_objects(object.element, &object.uuid);
     let children = child_objects(object, context)?;
@@ -510,19 +510,25 @@ fn child_objects(
 }
 
 /// `Version8_3_24` -> `80324`.
-fn compatibility_of(properties: &Element) -> Result<u32> {
+fn compatibility_of(properties: &Element, dialect: &str) -> Result<u32> {
     // An extension's root has no CompatibilityMode; its objects follow its
     // own ConfigurationExtensionCompatibilityMode (`cf load` of an object
     // added to an extension).
-    if properties.child_text("CompatibilityMode").map(str::trim)
-        == Some(ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::LEGACY_CONFIGURATION_MODE) {
-        return Ok(VERSION_8_1_PACKED);
-    }
-    let text = properties
-        .child_text("CompatibilityMode")
-        .or_else(|| properties.child_text("ConfigurationExtensionCompatibilityMode"))
-        .ok_or_else(|| anyhow!("Configuration has no <CompatibilityMode>"))?
-        .trim();
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
+    let text = match properties
+        .child_text(cfg::F_COMPATIBILITY_MODE.0)
+        .map(str::trim)
+    {
+        Some(Layout::LEGACY_CONFIGURATION_MODE) => return Ok(VERSION_8_1_PACKED),
+        Some(Layout::DISABLED_CONFIGURATION_MODE) => bail!(
+            "Configuration.CompatibilityMode DontUse has unsupported storage in XML {dialect}: no packed version is defined for this mode"
+        ),
+        Some(text) => text,
+        None => properties
+            .child_text(cfg::F_CONFIG_EXT_COMPAT_MODE.0)
+            .ok_or_else(|| anyhow!("Configuration.CompatibilityMode is missing in XML {dialect}"))?
+            .trim(),
+    };
     pack_version(text)
         .ok_or_else(|| anyhow!("Configuration <CompatibilityMode> {text:?} is not VersionX_Y_Z"))
 }
@@ -551,7 +557,12 @@ fn text_of<'a>(properties: &'a Element, name: &str) -> &'a str {
 
 /// An element that may be absent or empty, or else must hold one of
 /// `expected`.
-fn require_default(properties: &Element, name: &str, expected: &[&str]) -> Result<()> {
+fn require_default(
+    properties: &Element,
+    name: &str,
+    expected: &[&str],
+    dialect: &str,
+) -> Result<()> {
     let Some(element) = properties.child(name) else {
         return Ok(());
     };
@@ -564,8 +575,13 @@ fn require_default(properties: &Element, name: &str, expected: &[&str]) -> Resul
     } else {
         format!("<{} children>", element.children.len())
     };
+    let supported = if expected.is_empty() {
+        "an empty element".to_owned()
+    } else {
+        expected.join(" or ")
+    };
     bail!(
-        "Configuration <{name}> is {found:?}; no corpus shows where a value other than {expected:?} is stored"
+        "Configuration.{name} {found:?} has unsupported storage in XML {dialect}: the root writer can only preserve {supported}"
     )
 }
 
@@ -584,7 +600,7 @@ pub(super) fn configuration_shape(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
 ) -> Result<ConfigurationShape> {
-    let compatibility = compatibility_of(object.properties()?)?;
+    let compatibility = compatibility_of(object.properties()?, &context.version)?;
     // Old compatibility does not imply a legacy root layout. Both measured
     // Version8_1 configurations use the writing platform's current shape.
     if compatibility == VERSION_8_1_PACKED {
@@ -624,6 +640,44 @@ fn validate_stored_controls(model: &ibcmd_ir::IrObject, extension: bool) -> Resu
     Ok(())
 }
 
+/// Normalize the early XML vocabulary before projecting fields through
+/// the storage schema. Canonical input can keep borrowing the source DOM.
+fn source_properties<'a>(
+    input: &'a Element,
+    dialect: &str,
+) -> Result<std::borrow::Cow<'a, Element>> {
+    use ibcmd_schema::configuration_v85_projection::{EARLY_221_STORAGE, early_221_alias};
+    let mut result = std::borrow::Cow::Borrowed(input);
+    for (index, child) in input.children.iter().enumerate() {
+        let name = child.name.as_str();
+        let alias = early_221_alias(name);
+        if alias.is_none() && !EARLY_221_STORAGE.contains(&name) {
+            continue;
+        }
+        if dialect != ibcmd_platform::XmlFormat::V2_21.as_str()
+            || !child.attrs.is_empty()
+            || !child.children.is_empty()
+        {
+            bail!("Configuration.{name} requires a scalar property in XML 2.21");
+        }
+        if input.children_named(name).nth(1).is_some()
+            || alias.is_some_and(|key| input.child(key).is_some())
+        {
+            bail!("Configuration.{name} duplicates another property in XML 2.21");
+        }
+        if let Some(canonical) = alias {
+            result.to_mut().children[index].name = canonical.to_owned();
+        } else if child.text.trim()
+            != ibcmd_schema::configuration_v85_projection::EARLY_221_STORAGE_MODE
+        {
+            bail!(
+                "Configuration.{name} has unsupported storage in XML 2.21: only Use is supported"
+            );
+        }
+    }
+    Ok(result)
+}
+
 fn properties_tuple(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -631,27 +685,36 @@ fn properties_tuple(
     compatibility: u32,
     module_group: &str,
 ) -> Result<Brace> {
-    let p = object.properties()?;
-    // Properties no corpus shows at another value: accepted at that value only.
-    for (name, expected) in [
-        ("AdditionalFullTextSearchDictionaries", &[][..]),
-        ("DynamicListsUserSettingsStorage", &[][..]),
-        ("URLExternalDataStorage", &[][..]),
-        ("DefaultReportAppearanceTemplate", &[][..]),
-        ("DefaultDynamicListSettingsForm", &[][..]),
-        ("DefaultDataHistoryChangeHistoryForm", &[][..]),
-        ("DefaultDataHistoryVersionDataForm", &[][..]),
-        ("DefaultDataHistoryVersionDifferencesForm", &[][..]),
-        ("DefaultCollaborationSystemUsersChoiceForm", &[][..]),
-        ("RequiredMobileApplicationPermissions", &[][..]),
-        ("StandaloneConfigurationRestrictionRoles", &[][..]),
-        ("MobileApplicationURLs", &[][..]),
-        ("MainClientApplicationWindowMode", &["Normal"][..]),
-        ("DefaultInterface", &[][..]),
-        ("DatabaseTablespacesUseMode", &["DontUse"][..]),
-        ("DefaultConstantsForm", &[][..]),
+    let canonical = source_properties(object.properties()?, &context.version)?;
+    let p = canonical.as_ref();
+    // Only these properties are default-only. Other entries in the schema's
+    // default block already have their own codecs (for example DefaultRoles).
+    let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
+    for name in [
+        "AdditionalFullTextSearchDictionaries",
+        "DynamicListsUserSettingsStorage",
+        "URLExternalDataStorage",
+        "DefaultReportAppearanceTemplate",
+        "DefaultDynamicListSettingsForm",
+        "DefaultDataHistoryChangeHistoryForm",
+        "DefaultDataHistoryVersionDataForm",
+        "DefaultDataHistoryVersionDifferencesForm",
+        "DefaultCollaborationSystemUsersChoiceForm",
+        "RequiredMobileApplicationPermissions",
+        "StandaloneConfigurationRestrictionRoles",
+        "MobileApplicationURLs",
+        "MainClientApplicationWindowMode",
+        "DefaultInterface",
+        "DatabaseTablespacesUseMode",
+        "DefaultConstantsForm",
     ] {
-        require_default(p, name, expected)?;
+        use ibcmd_schema::ConfigurationPropertyEvidencedDefault::{Empty, Text};
+        let expected = match defaults.evidenced_default_property(name) {
+            Some(Empty) => None,
+            Some(Text(text)) => Some(text),
+            _ => bail!("Configuration.{name} has no scalar default in the schema"),
+        };
+        require_default(p, name, expected.as_slice(), &context.version)?;
     }
     if shape != ConfigurationShape::V76 {
         // The compact direct model must also refuse non-default values.
@@ -684,27 +747,23 @@ fn properties_tuple(
             }
         }
     } else {
+        use ibcmd_schema::configuration_v85_projection as v85;
+        for name in v85::AUXILIARY_FORM_NAMES {
+            require_default(p, name, &[], &context.version)?;
+        }
         for (name, expected) in [
-            ("AuxiliaryReportForm", &[][..]),
-            ("AuxiliaryReportVariantForm", &[][..]),
-            ("AuxiliaryReportSettingsForm", &[][..]),
-            ("AuxiliaryDynamicListSettingsForm", &[][..]),
-            ("AuxiliaryDataHistoryChangeHistoryForm", &[][..]),
-            ("AuxiliaryDataHistoryVersionDataForm", &[][..]),
-            ("AuxiliaryDataHistoryVersionDifferencesForm", &[][..]),
-            ("AuxiliaryCollaborationSystemUsersChoiceForm", &[][..]),
             (
                 "MainClientApplicationWindowInterfaceVariant",
-                &["NavigationLeft"][..],
+                &[v85::INTERFACE_VARIANT][..],
             ),
-            ("ClientApplicationTheme", &["Auto"][..]),
+            ("ClientApplicationTheme", &[v85::THEME][..]),
             (
                 "ClientApplicationWindowsOpenVariant",
                 &["OpenDataInTabs", "OpenDataInDialogs"][..],
             ),
             ("Version85InterfaceMigrationMode", &["Use", "DontUse"][..]),
         ] {
-            require_default(p, name, expected)?;
+            require_default(p, name, expected, &context.version)?;
         }
     }
 
@@ -723,7 +782,13 @@ fn properties_tuple(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     validate_interface_edition(p, &context.version)?;
-    validate_interface_layout(p, shape, context.platform().xml_format())?;
+    let unsupported = |reason: anyhow::Error| {
+        anyhow!(
+            "unsupported storage in XML {} for {shape:?}: {reason}",
+            context.version
+        )
+    };
+    validate_interface_layout(p, shape, context.platform().xml_format()).map_err(unsupported)?;
 
     let v79 = context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22;
     let schema = shape.schema(v79);
@@ -764,7 +829,7 @@ fn properties_tuple(
         &resolver,
     )?;
     let extension = ir.is_adopted() || ir.get(cfg::F_EXTENSION_PURPOSE).is_some();
-    validate_stored_controls(&ir, extension)?;
+    validate_stored_controls(&ir, extension).map_err(unsupported)?;
     let extension_compatibility = if extension {
         pack_version(text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0))
             .context("extension compatibility must be VersionX_Y_Z")?
@@ -1404,6 +1469,90 @@ mod tests {
     }
 
     #[test]
+    fn configuration_221_reports_unsupported_storage_separately_from_invalid_input() {
+        let root = std::path::PathBuf::from("unused-configuration-context");
+        let context = DescriptorContext {
+            root: root.clone(),
+            index: super::super::index::ConfigIndex::default(),
+            source: ibcmd_metadata_blob::MetadataSourceContext::new(root),
+            version: "2.21".into(),
+        };
+        let compile_root = |name: &str, value: &str| {
+            let uuid = "10000000-0000-4000-8000-000000000001";
+            let compatibility = if name == "CompatibilityMode" {
+                ""
+            } else {
+                "<CompatibilityMode>Version8_5_1</CompatibilityMode>"
+            };
+            let xml = format!(
+                r#"<MetaDataObject version="2.21"><Configuration uuid="{uuid}"><Properties>
+                <Name>Example</Name><{name}>{value}</{name}>{compatibility}
+                </Properties></Configuration></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let object = ObjectXml {
+                element: doc.object().unwrap(),
+                kind: "Configuration",
+                uuid: uuid.into(),
+                name: "Example".into(),
+                path: std::path::Path::new("Configuration.xml"),
+            };
+            compile(&object, &context)
+        };
+        compile_root("DefaultRunMode", "ManagedApplication").unwrap();
+        for (name, value) in [
+            ("DefaultRunMode", "Auto"),
+            ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
+            (
+                "AdditionalFullTextSearchDictionaries",
+                "<Item>Constant.A</Item>",
+            ),
+            ("DynamicListsUserSettingsStorage", "SettingsStorage.A"),
+            ("URLExternalDataStorage", "SettingsStorage.A"),
+            ("DefaultDynamicListSettingsForm", "CommonForm.A"),
+            ("DefaultDataHistoryChangeHistoryForm", "CommonForm.A"),
+            ("DefaultDataHistoryVersionDataForm", "CommonForm.A"),
+            ("DefaultDataHistoryVersionDifferencesForm", "CommonForm.A"),
+            ("DefaultCollaborationSystemUsersChoiceForm", "CommonForm.A"),
+            ("DefaultReportAppearanceTemplate", "CommonTemplate.A"),
+            ("DefaultConstantsForm", "CommonForm.A"),
+            (
+                "StandaloneConfigurationRestrictionRoles",
+                "<Item>Role.A</Item>",
+            ),
+            (
+                "RequiredMobileApplicationPermissions",
+                "<Value>Camera</Value>",
+            ),
+            (
+                "MobileApplicationURLs",
+                "<Value><baseUrl>https://example.org</baseUrl></Value>",
+            ),
+            ("ClientApplicationTheme", "Light"),
+            ("MainClientApplicationWindowMode", "Workplace"),
+            ("DefaultInterface", "Interface.A"),
+            ("InterfaceCompatibilityMode", "Version8_5"),
+            ("CompatibilityMode", "DontUse"),
+            ("DatabaseTablespacesUseMode", "Use"),
+            (
+                "MainClientApplicationWindowInterfaceVariant",
+                "NavigationTop",
+            ),
+        ] {
+            let error = compile_root(name, value).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("unsupported storage"), "{name}: {message}");
+            assert!(message.contains("XML 2.21"), "{name}: {message}");
+            assert!(
+                message.contains(&format!("Configuration.{name}")),
+                "{message}"
+            );
+        }
+        let invalid = compile_root("CompatibilityMode", "VersionX").unwrap_err();
+        assert!(invalid.to_string().contains("is not VersionX_Y_Z"));
+    }
+
+    #[test]
     fn configuration_v85_older_projection_never_discards_values_or_changes_76_pairs() {
         let root = std::path::PathBuf::from("unused-projection-context");
         let context = DescriptorContext {
@@ -1433,6 +1582,32 @@ mod tests {
             )
         };
         let old_defaults = "<AuxiliaryReportForm/><ClientApplicationWindowsOpenVariant>OpenDataInDialogs</ClientApplicationWindowsOpenVariant><Version85InterfaceMigrationMode>DontUse</Version85InterfaceMigrationMode><Caption/><ShortCaption/>";
+        let early = "<AuxiliaryDefaultReportForm/><ClientApplicationWindowsOpeningVariant>OpenDataInDialogs</ClientApplicationWindowsOpeningVariant><InterfaceVersion85ConvertationMode>DontUse</InterfaceVersion85ConvertationMode><BinaryDataStorageMode>Use</BinaryDataStorageMode><BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode><Caption/><ShortCaption/>";
+        for shape in [
+            ConfigurationShape::V67,
+            ConfigurationShape::V68,
+            ConfigurationShape::V76,
+        ] {
+            let actual = tuple(early, shape).unwrap();
+            let canonical = tuple(old_defaults, shape).unwrap();
+            assert!(
+                actual == canonical,
+                "wrong early XML 2.21 pair in {shape:?}"
+            );
+            for bad in [
+                format!(
+                    "{early}<ClientApplicationWindowsOpenVariant>OpenDataInTabs</ClientApplicationWindowsOpenVariant>"
+                ),
+                format!("{early}<AuxiliaryReportForm/>"),
+                early.replace(
+                    "<AuxiliaryDefaultReportForm/>",
+                    "<AuxiliaryDefaultReportForm>CommonForm.Own</AuxiliaryDefaultReportForm>",
+                ),
+                early.replace(">Use<", ">DontUse<"),
+            ] {
+                assert!(tuple(&bad, shape).is_err(), "lost early property: {bad}");
+            }
+        }
         for shape in [ConfigurationShape::V67, ConfigurationShape::V68] {
             assert_eq!(
                 tuple(old_defaults, shape).unwrap(),

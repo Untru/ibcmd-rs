@@ -38,13 +38,23 @@ fn no_value_attributes(element: &XmlElement) -> Result<(), MetadataDecodeError> 
     Ok(())
 }
 
-/// Validates only the fourteen properties native XML 2.21 adds to a proven
+/// Validates the properties native XML 2.21 adds to a proven
 /// older Configuration layout. Callers must choose this rule from their actual
 /// output layout, never from the XML edition alone. The separate 76 codec must
 /// retain its own values. No named non-default value can be discarded.
 pub fn validate_older_configuration_v85_defaults(
     document: &XmlDocument,
     source_dialect: &str,
+) -> Result<(), MetadataDecodeError> {
+    validate_configuration_v85_projection(document, source_dialect, true)
+}
+
+/// Check the early spellings before the compact model drops namespaces.
+/// For a current layout its own codec validates the actual form and enum values.
+pub fn validate_configuration_v85_projection(
+    document: &XmlDocument,
+    source_dialect: &str,
+    older_layout: bool,
 ) -> Result<(), MetadataDecodeError> {
     let root = document.root();
     let uris = resolve_namespaces(root)?;
@@ -73,7 +83,19 @@ pub fn validate_older_configuration_v85_defaults(
     let mut seen = BTreeSet::new();
     for element in elements(properties)? {
         let name = element.name().local();
-        let Some(expected) = configuration_v85_projection::default_property(name) else {
+        let alias = configuration_v85_projection::early_221_alias(name);
+        let storage = configuration_v85_projection::EARLY_221_STORAGE.contains(&name);
+        if !older_layout && alias.is_none() && !storage {
+            continue;
+        }
+        let canonical = alias.unwrap_or(name);
+        let Some(expected) = (if storage {
+            Some(ConfigurationPropertyEvidencedDefault::Text(
+                configuration_v85_projection::EARLY_221_STORAGE_MODE,
+            ))
+        } else {
+            configuration_v85_projection::default_property(canonical)
+        }) else {
             continue;
         };
         let actual_dialect = root.attributes().iter().find_map(|attribute| {
@@ -90,13 +112,16 @@ pub fn validate_older_configuration_v85_defaults(
         if !typed(element, name, md, &uris) {
             return Err(invalid("Configuration 8.5 older-layout property namespace"));
         }
-        if !seen.insert(name) {
+        if !seen.insert(canonical) {
             return Err(MetadataDecodeError::Duplicate(
                 "Configuration 8.5 older-layout property",
             ));
         }
         no_value_attributes(properties)?;
         no_value_attributes(element)?;
+        if !older_layout {
+            continue;
+        }
         let mut text = String::new();
         for node in element.children() {
             match node {
@@ -155,7 +180,17 @@ mod tests {
             &format!("<m:Caption xmlns:m=\"{MD_NAMESPACE}\"/>"),
         );
         assert!(validate_older_configuration_v85_defaults(&document(&alias), "2.21").is_ok());
+        let foreign = document("<AuxiliaryDefaultReportForm xmlns=\"urn:foreign\"/>");
+        assert!(validate_configuration_v85_projection(&foreign, "2.21", false).is_err());
+        let tabs = document(
+            "<ClientApplicationWindowsOpeningVariant>OpenDataInTabs</ClientApplicationWindowsOpeningVariant>",
+        );
+        assert!(validate_configuration_v85_projection(&tabs, "2.21", false).is_ok());
         for malformed in [
+            "<AuxiliaryDefaultReportForm xmlns=\"urn:foreign\"/>",
+            "<AuxiliaryDefaultReportForm/><AuxiliaryReportForm/>",
+            "<InterfaceVersion85ConvertationMode>Use</InterfaceVersion85ConvertationMode>",
+            "<BinaryDataStorageMode xmlns=\"urn:foreign\">Use</BinaryDataStorageMode>",
             "<AuxiliaryReportForm>CommonForm.Authored</AuxiliaryReportForm>",
             "<Caption><v8:item xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"/></Caption>",
             "<AuxiliaryReportForm xmlns=\"urn:foreign\"/>",

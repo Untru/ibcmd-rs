@@ -1132,11 +1132,19 @@ fn standalone_content_model(
     // exchange settings exactly when the unused list is not empty, and it
     // ends the file on a line break exactly when the record has no sections
     // beyond the used list.
-    ensure!(
-        settings.is_some() != unused.is_empty(),
-        "<DataExchangeSettings> is present without unused items, or missing with them"
-    );
-    let extended = if !unused.is_empty() || !local_server_priority.is_empty() {
+    let has_unused_items = !unused.is_empty();
+    if settings.is_some() != has_unused_items {
+        let reason = if settings.is_some() {
+            "export omits these settings without UnusedItem"
+        } else {
+            "export adds the missing DataExchangeSettings when UnusedItem is present"
+        };
+        bail!(
+            "StandaloneContent.DataExchangeSettings has unsupported storage in XML {}: {reason}",
+            root.attribute("version").unwrap_or("unspecified")
+        );
+    }
+    let extended = if has_unused_items || !local_server_priority.is_empty() {
         true
     } else {
         !xml.ends_with(b"\n")
@@ -1201,6 +1209,55 @@ pub fn command_interface_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
             )],
         },
     )
+}
+
+#[cfg(test)]
+mod standalone_content_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_content_reports_settings_that_cannot_round_trip() {
+        let root = PathBuf::from("in-memory-configuration");
+        let constant = br#"<MetaDataObject><Constant uuid="10000000-0000-4000-8000-000000000001"/></MetaDataObject>"#;
+        let files = HashMap::from([(root.join("Constants/A.xml"), Arc::new(constant.to_vec()))]);
+        let source = MetadataSourceContext::with_preloaded(root, Arc::new(files));
+        let write = |content: &str| {
+            let xml = format!(r#"<StandaloneContent version="2.20">{content}</StandaloneContent>"#);
+            interface_asset_plaintext(
+                InterfaceAssetSource::StandaloneContent,
+                xml.as_bytes(),
+                Some(&source),
+            )
+        };
+        let item = "<UsedItem><Metadata>Constant.A</Metadata></UsedItem>";
+        let settings = "<DataExchangeSettings>
+            <ExchangeOnChangeData>true</ExchangeOnChangeData>
+            <ExchangePeriod>300</ExchangePeriod>
+            <TransactionCount>1000</TransactionCount>
+            <InactiveNodesCleanupTimeout>0</InactiveNodesCleanupTimeout>
+        </DataExchangeSettings>";
+        let unused = item.replace("UsedItem", "UnusedItem");
+        write(item).unwrap();
+        write(&format!("{unused}{settings}")).unwrap();
+        let error = write(&format!("{item}{settings}")).unwrap_err().to_string();
+        for expected in [
+            "unsupported storage",
+            "StandaloneContent.DataExchangeSettings",
+            "XML 2.20",
+            "without UnusedItem",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        let missing = write(&unused).unwrap_err().to_string();
+        assert!(
+            missing.contains("missing DataExchangeSettings"),
+            "{missing}"
+        );
+        let broken = settings.replace("ExchangePeriod", "Unknown");
+        let invalid = write(&format!("{item}{broken}")).unwrap_err().to_string();
+        assert!(invalid.contains("ExchangePeriod"), "{invalid}");
+        assert!(!invalid.contains("unsupported storage"), "{invalid}");
+    }
 }
 
 #[cfg(test)]

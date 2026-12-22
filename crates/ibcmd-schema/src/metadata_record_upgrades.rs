@@ -122,6 +122,8 @@ pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
     pub const ELEVATED_CONFIGURATION_MODE: &str = "Version8_3_27";
     pub const LEGACY_CONFIGURATION_MODE: &str = "Version8_1";
+    /// Explicitly disabled compatibility has no measured packed version.
+    pub const DISABLED_CONFIGURATION_MODE: &str = "DontUse";
     pub const LEGACY_INTERFACE_MODE: &str = "Version8_2";
 
     /// No padding or alternate numeric spellings in the measured V76 pairs.
