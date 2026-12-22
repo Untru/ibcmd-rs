@@ -474,6 +474,9 @@ pub fn infobase_help(program: &str) -> String {
 
     --report=<file>
         Записать отчет о выполнении команды в файл JSON
+        Для config import и config import files укажите путь вне
+        каталога исходников. Отчёт не может заменить входной ZIP
+        или CF. Команда config load --extension не принимает --report.
 
     --platform=<version>
         Версия платформы базы: 8.3.27 или 8.5.1 (или сборка 8.3.27.2214,

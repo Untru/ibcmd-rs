@@ -18793,6 +18793,54 @@ fn dimension_for_test(record: &str, uuid: &str) -> Option<ibcmd_ir::IrObject> {
 }
 
 #[test]
+fn information_register_dimension_links_require_known_standard_attribute_markers() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let common = information_register_common_child_for_test(uuid);
+    let accepts = |empty: &str, link: &str| {
+        let body = common.replace(empty, link);
+        dimension_for_test(&format!("{{9,{body},1,0,0,1,1,1}}"), uuid).is_some()
+    };
+    for (segment, name) in [
+        ("{-2}", Some("Period")),
+        ("{-3}", Some("Recorder")),
+        ("{-4}", Some("LineNumber")),
+        ("{-5}", Some("Active")),
+        ("{-6}", None),
+        ("{-02}", None),
+    ] {
+        let choice = format!(r#"{{5006,1,"Filter.Value",1,{segment},0}}"#);
+        let by_type = format!("{{3,1,{segment},0}}");
+        assert_eq!(accepts("{5006,0}", &choice), name.is_some(), "{choice}");
+        assert_eq!(accepts("{3,0,0}", &by_type), name.is_some(), "{by_type}");
+        assert_eq!(
+            parse_information_register_data_path(
+                &[segment],
+                "InformationRegister",
+                "Rates",
+                &BTreeMap::new(),
+                false,
+            ),
+            name.map(|name| format!("InformationRegister.Rates.StandardAttribute.{name}")),
+            "{segment}"
+        );
+    }
+}
+
+#[test]
+fn information_register_data_paths_keep_foreign_dimension_references_raw() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let path = "InformationRegister.Rates.Dimension.Value";
+    let refs = BTreeMap::from([(uuid.to_owned(), path.to_owned())]);
+    let segment = format!("{{0,{uuid}}}");
+    let resolve = |owner: &str, field: &str| {
+        parse_information_register_data_path(&[field], "InformationRegister", owner, &refs, false)
+    };
+    assert_eq!(resolve("Rates", &segment).as_deref(), Some(path));
+    assert_eq!(resolve("Prices", &segment), Some(format!("0:{uuid}")));
+    assert_eq!(resolve("Rates", "{0}").as_deref(), Some("0"));
+}
+
+#[test]
 fn information_register_indexes_read_both_stored_attribute_bodies() {
     let uuid = "22222222-2222-4222-8222-222222222222";
     let header = information_register_child_header_for_test(uuid);
@@ -19464,7 +19512,6 @@ fn resolves_code27_tabular_section_attribute_reference() {
     let reference = standalone_child_reference(
         "DataProcessor",
         "SalesAssistant",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19497,7 +19544,6 @@ fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute
     let reference = standalone_child_reference(
         "ChartOfCharacteristicTypes",
         "Properties",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19510,6 +19556,46 @@ fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute
         reference,
         "ChartOfCharacteristicTypes.Properties.TabularSection.AdditionalAttributes.Attribute.Value"
     );
+}
+
+#[test]
+fn field_names_reuse_nested_headers_and_keep_uncached_rows_in_order() {
+    let child = "11111111-1111-4111-8111-111111111111";
+    let value = "22222222-2222-4222-8222-222222222222";
+    let other = "33333333-3333-4333-8333-333333333333";
+    let row = |kind: Option<&str>, id: &str, name: &str| {
+        let owner = uuid::Uuid::new_v4().to_string();
+        MetadataTextRow {
+            file_name: owner.clone(),
+            text: format!(
+                r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+            ),
+            object_code: None,
+            header: Some(MetadataHeader {
+                uuid: owner,
+                name: "Owner".to_string(),
+                synonyms: Vec::new(),
+                comment: String::new(),
+            }),
+            kind: kind.map(str::to_owned),
+            folder: None,
+        }
+    };
+    let rows = [
+        row(Some("Catalog"), child, "First"),
+        row(Some("Enum"), value, "Active"),
+        row(None, other, "Unknown"),
+        row(Some("Document"), child, "Last"),
+    ];
+    let children = child_references_by_row(&rows);
+    let names = build_metadata_field_reference_index_with_children(&rows, Some(&children));
+    assert_eq!(
+        names,
+        build_metadata_field_reference_index_from_texts(&rows)
+    );
+    assert_eq!(names[child], "Last");
+    assert_eq!(names[value], "Active");
+    assert_eq!(names[other], "Unknown");
 }
 
 #[test]
@@ -19575,7 +19661,6 @@ fn metadata_reference_index_maps_extended_catalog_tabular_attribute() {
         standalone_child_reference(
             "Catalog",
             "AdditionalProperties",
-            catalog_uuid,
             &rows[0].text,
             marker_start,
             &MetadataHeader {
@@ -19619,7 +19704,6 @@ fn resolves_register_resource_reference_from_resource_list_marker() {
     let reference = standalone_child_reference(
         "AccumulationRegister",
         "Sales",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19648,7 +19732,6 @@ fn resolves_register_code8_reference_as_dimension() {
     let reference = standalone_child_reference(
         "AccumulationRegister",
         "Sales",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19677,7 +19760,6 @@ fn resolves_dataprocessor_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "DataProcessor",
         "TopologyGenerator",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19694,7 +19776,6 @@ fn resolves_dataprocessor_code27_attribute_reference() {
 
 #[test]
 fn resolves_dataprocessor_code27_attribute_after_tabular_section_as_attribute() {
-    let owner_uuid = "55555555-6666-4666-8666-555555555555";
     let owner_inner_uuid = "77777777-8888-4888-8888-777777777777";
     let tabular_uuid = "11111111-2222-4222-8222-111111111111";
     let attribute_uuid = "33333333-4444-4444-8444-333333333333";
@@ -19712,7 +19793,6 @@ fn resolves_dataprocessor_code27_attribute_after_tabular_section_as_attribute() 
     let reference = standalone_child_reference(
         "DataProcessor",
         "TopologyGenerator",
-        owner_uuid,
         &text,
         marker_start,
         &child,
@@ -19744,7 +19824,6 @@ fn resolves_task_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "Task",
         "ExecutorTask",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19773,7 +19852,6 @@ fn resolves_task_code4_code27_addressing_attribute_reference() {
     let reference = standalone_child_reference(
         "Task",
         "ExecutorTask",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19802,7 +19880,6 @@ fn resolves_exchange_plan_code4_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "ExchangePlan",
         "SiteExchange",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19834,7 +19911,6 @@ fn resolves_register_code4_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "AccumulationRegister",
         "SupplierSettlements",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19866,7 +19942,6 @@ fn resolves_report_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "Report",
         "PurchaseBook",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19895,7 +19970,6 @@ fn resolves_business_process_code3_code27_attribute_reference() {
     let reference = standalone_child_reference(
         "BusinessProcess",
         "PurchaseApproval",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,
@@ -19928,7 +20002,6 @@ fn resolves_business_process_code8_tabular_attribute_reference() {
     let reference = standalone_child_reference(
         "BusinessProcess",
         "PurchaseApproval",
-        "55555555-6666-4666-8666-555555555555",
         &text,
         marker_start,
         &child,

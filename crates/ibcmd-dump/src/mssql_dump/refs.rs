@@ -11,8 +11,7 @@ use super::{
     PathBuf, Result, SourceAsset, SourceAssetKind, StandaloneContentReferences,
     SubsystemSourceReference, TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID,
     build_metadata_text_rows, builtin_type_reference,
-    chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
-    contains_metadata_header_uuid_between, enclosing_metadata_header_for_code,
+    chart_of_characteristic_types_declared_value_types, enclosing_metadata_header_for_code,
     form_source_reference_name, indexed_owner_fields, inflate_raw_deflate,
     information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
     is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
@@ -30,8 +29,7 @@ use super::{
     parse_information_register_owner_fields, parse_information_register_owner_header,
     parse_information_register_uuid, parse_metadata_child_value_types_with_builtin,
     parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
-    parse_uuid_field, preceding_metadata_header_for_code,
-    preceding_metadata_header_for_code_with_bounds, register_brace_jumps,
+    parse_uuid_field, preceding_metadata_header_for_code, register_brace_jumps,
     register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
     split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
 };
@@ -236,6 +234,50 @@ fn compact_catalog_indexes_follow_the_owner_graph_shape() {
             assert_eq!(command.owners_declared, Some(0));
             assert_eq!(command.based_on_declared, Some(0));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_owner_chain_requires_one_resolved_catalog_reference() {
+    use super::{metadata_text_row_from_text, tests::catalog_metadata_text_for_test};
+    let child = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let owner = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let class = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID.to_uppercase();
+    let member = format!(r##"{{"#",{class},{{1,{}}}}}"##, owner.to_uppercase());
+    let valid = format!("{{0,1,{member}}}");
+    let read = |list: &str| {
+        let parent = catalog_metadata_text_for_test("57", owner, "Products", &[], &[]);
+        let text = catalog_metadata_text_for_test("57", child, "Prices", &[], &[]);
+        let mut fields = metadata_object_fields(&text).unwrap();
+        fields[12] = list;
+        let root = split_1c_braced_fields(&text, 0).unwrap();
+        let text = text.replacen(root[1], &format!("{{{}}}", fields.join(",")), 1);
+        catalog_single_owner_type_entries(&[
+            metadata_text_row_from_text(owner, parent).unwrap(),
+            metadata_text_row_from_text(child, text).unwrap(),
+        ])
+    };
+    assert_eq!(
+        read(&valid),
+        vec![(
+            "owner-of:cfg:CatalogRef.Prices".to_owned(),
+            "cfg:CatalogRef.Products".to_owned()
+        )]
+    );
+    for invalid in [
+        "{0,0}".to_owned(),
+        format!("{{0,2,{member},{member}}}"),
+        valid.replace(&class, child),
+        valid.replace("{1,", "{0,"),
+        valid.replace("{0,1,", "{0,2,"),
+        valid.replace("{0,1,", "{0,+1,"),
+        valid.replace(
+            &owner.to_uppercase(),
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        ),
+    ] {
+        assert!(read(&invalid).is_empty(), "{invalid}");
     }
 }
 
@@ -1072,14 +1114,14 @@ fn enum_child_names(
 pub(super) type RowChildReferences = Vec<(MetadataHeader, usize, Option<String>)>;
 
 /// [`RowChildReferences`] of every row with a kind and a header, read in
-/// parallel; `None` for the others. One reading for both indexes.
+/// parallel; `None` for the others.
 pub(super) fn child_references_by_row(rows: &[MetadataTextRow]) -> Vec<Option<RowChildReferences>> {
     let per_row = |row: &MetadataTextRow| {
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             return None;
         };
         if kind == enum_object::KIND {
-            // Both indexes already get these children from enum_child_names.
+            // Object references get these children from enum_child_names.
             return Some(Vec::new());
         }
         let empty_form_refs = BTreeMap::new();
@@ -1092,7 +1134,6 @@ pub(super) fn child_references_by_row(rows: &[MetadataTextRow]) -> Vec<Option<Ro
                     let base = standalone_child_reference(
                         kind,
                         &header.name,
-                        &header.uuid,
                         &row.text,
                         marker_start,
                         &child,
@@ -1141,7 +1182,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
     // owners recoverable from a partial inventory in that case.
-    let partial = eds.is_none().then(|| sources.partial_names());
+    let partial = eds.is_none().then(|| sources.partial_names(inputs));
     // Each row's references are read on their own, in parallel, and applied
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
@@ -1718,7 +1759,6 @@ pub(super) fn build_standalone_object_reference_index_from_texts(
             if let Some(reference) = standalone_child_reference(
                 kind,
                 &header.name,
-                &header.uuid,
                 &row.text,
                 marker_start,
                 &child,
@@ -1803,7 +1843,6 @@ pub(super) fn build_standalone_content_references_for_uuids(
             if let Some(reference) = standalone_child_reference(
                 kind,
                 &header.name,
-                &header.uuid,
                 &row.text,
                 marker_start,
                 &child,
@@ -1865,14 +1904,9 @@ pub(super) fn nested_headers_with_offsets_matching_uuids(
     super::nested_headers_matching(text, owner_uuid, |uuid, _| uuids.contains(uuid))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 pub(super) fn standalone_child_reference(
     owner_kind: &str,
     owner_name: &str,
-    owner_uuid: &str,
     text: &str,
     marker_start: usize,
     child: &MetadataHeader,
@@ -1910,20 +1944,6 @@ pub(super) fn standalone_child_reference(
             child.name
         ));
     }
-    if is_offset_inside_metadata_object_code(text, marker_start, 11) {
-        if let Some(tabular_section) = enclosing_metadata_header_for_code(text, marker_start, 11)
-            && tabular_section.uuid != child.uuid
-        {
-            return Some(format!(
-                "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-                tabular_section.name, child.name
-            ));
-        }
-        return Some(format!(
-            "{owner_kind}.{owner_name}.TabularSection.{}",
-            child.name
-        ));
-    }
     if let Some(tabular_section) = enclosing_metadata_header_for_code(text, marker_start, 11)
         && tabular_section.uuid != child.uuid
     {
@@ -1932,15 +1952,20 @@ pub(super) fn standalone_child_reference(
             tabular_section.name, child.name
         ));
     }
-    if let Some(reference) = tabular_section_attribute_reference(
-        owner_kind,
-        owner_name,
-        owner_uuid,
-        text,
-        marker_start,
-        child,
-    ) {
-        return Some(reference);
+    if is_offset_inside_metadata_object_code(text, marker_start, 11) {
+        return Some(format!(
+            "{owner_kind}.{owner_name}.TabularSection.{}",
+            child.name
+        ));
+    }
+    if is_offset_inside_tabular_section_attribute_list(text, marker_start)
+        && let Some(tabular_section) = preceding_metadata_header_for_code(text, marker_start, 11)
+        && tabular_section.uuid != child.uuid
+    {
+        return Some(format!(
+            "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
+            tabular_section.name, child.name
+        ));
     }
     if owner_kind == "AccountingRegister"
         && is_offset_inside_register_dimension_list(text, marker_start)
@@ -2059,27 +2084,8 @@ pub(super) fn standalone_child_reference(
             ));
         }
     }
-    if owner_kind == "DataProcessor"
-        && is_offset_inside_attribute_body(text, marker_start)
-        && is_offset_inside_tabular_section_attribute_list(text, marker_start)
-        && let Some((tabular_section, tabular_end)) =
-            preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)
-        && tabular_section.uuid != child.uuid
-        && !contains_metadata_header_uuid_between(text, tabular_end, marker_start, owner_uuid)
-        && !contains_metadata_header_name_between(text, tabular_end, marker_start, owner_name)
-    {
-        return Some(format!(
-            "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-            tabular_section.name, child.name
-        ));
-    }
-    if owner_kind == "DataProcessor" && is_offset_inside_attribute_body(text, marker_start) {
-        return Some(format!(
-            "{owner_kind}.{owner_name}.Attribute.{}",
-            child.name
-        ));
-    }
-    if metadata_kind_uses_code27_attributes(owner_kind)
+    if (owner_kind == ibcmd_format_schema::data_processor::KIND
+        || metadata_kind_uses_code27_attributes(owner_kind))
         && is_offset_inside_attribute_body(text, marker_start)
     {
         return Some(format!(
@@ -2106,31 +2112,9 @@ pub(super) fn standalone_child_reference(
             child.name
         ));
     }
-    if is_offset_inside_metadata_object_code(text, marker_start, 5) {
-        return Some(format!(
-            "{owner_kind}.{owner_name}.Attribute.{}",
-            child.name
-        ));
-    }
-    if is_offset_inside_metadata_object_code(text, marker_start, 6) {
-        if let Some(tabular_section) = enclosing_metadata_header_for_code(text, marker_start, 11)
-            && tabular_section.uuid != child.uuid
-        {
-            return Some(format!(
-                "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-                tabular_section.name, child.name
-            ));
-        }
-        if is_offset_inside_tabular_section_attribute_list(text, marker_start)
-            && let Some(tabular_section) =
-                preceding_metadata_header_for_code(text, marker_start, 11)
-            && tabular_section.uuid != child.uuid
-        {
-            return Some(format!(
-                "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-                tabular_section.name, child.name
-            ));
-        }
+    if is_offset_inside_metadata_object_code(text, marker_start, 5)
+        || is_offset_inside_metadata_object_code(text, marker_start, 6)
+    {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
             child.name
@@ -2152,28 +2136,6 @@ pub(super) fn standalone_child_reference(
         ));
     }
     None
-}
-
-pub(super) fn tabular_section_attribute_reference(
-    owner_kind: &str,
-    owner_name: &str,
-    _owner_uuid: &str,
-    text: &str,
-    marker_start: usize,
-    child: &MetadataHeader,
-) -> Option<String> {
-    if !is_offset_inside_tabular_section_attribute_list(text, marker_start) {
-        return None;
-    }
-    let (tabular_section, _) =
-        preceding_metadata_header_for_code_with_bounds(text, marker_start, 11)?;
-    if tabular_section.uuid == child.uuid {
-        return None;
-    }
-    Some(format!(
-        "{owner_kind}.{owner_name}.TabularSection.{}.Attribute.{}",
-        tabular_section.name, child.name
-    ))
 }
 
 pub(super) fn metadata_kind_uses_register_resources(kind: &str) -> bool {
@@ -2497,16 +2459,31 @@ pub(super) fn build_metadata_field_reference_index(rows: &[ConfigRow]) -> BTreeM
 pub(super) fn build_metadata_field_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, String> {
-    // Rows are parsed in parallel and inserted in their own order, so a later
-    // row still wins a shared key exactly as the sequential walk had it.
-    let per_row = |row: &MetadataTextRow| {
+    build_metadata_field_reference_index_with_children(rows, None)
+}
+
+pub(super) fn build_metadata_field_reference_index_with_children(
+    rows: &[MetadataTextRow],
+    row_children: Option<&[Option<RowChildReferences>]>,
+) -> BTreeMap<String, String> {
+    // Keep row order so a later owner still wins a shared UUID.
+    let per_row = |(i, row): (usize, &MetadataTextRow)| {
+        // Enum children are deliberately absent from child_references_by_row.
+        if row.kind.as_deref() != Some(enum_object::KIND)
+            && let Some(Some(children)) = row_children.and_then(|all| all.get(i))
+        {
+            return children
+                .iter()
+                .map(|(header, _, _)| (header.uuid.clone(), header.name.clone()))
+                .collect::<Vec<_>>();
+        }
         nested_metadata_headers_from_text(&row.text, &row.file_name)
             .into_iter()
             .map(|header| (header.uuid, header.name))
             .collect::<Vec<_>>()
     };
-    let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
-        .unwrap_or_else(|_| rows.iter().map(per_row).collect());
+    let found = parallel::install(|| rows.par_iter().enumerate().map(per_row).collect::<Vec<_>>())
+        .unwrap_or_else(|_| rows.iter().enumerate().map(per_row).collect());
     let mut index = BTreeMap::new();
     for pairs in found {
         index.extend(pairs);
@@ -2571,7 +2548,6 @@ pub(super) fn build_metadata_field_type_reference_index_from_texts(
                 && let Some(path) = standalone_child_reference(
                     kind,
                     &owner.name,
-                    &owner.uuid,
                     &row.text,
                     marker_start,
                     &header,
@@ -2596,6 +2572,17 @@ pub(super) fn build_metadata_field_type_reference_index_from_texts(
     index
 }
 
+fn single_catalog_owner_uuid(value: &str) -> Option<String> {
+    let list = ibcmd_restructure::brace::parse_row_strict(value.trim().as_bytes()).ok()?;
+    let mut ids =
+        ibcmd_ir::db_object_codec::checked_reference_ids(&list, catalog::F_OWNERS).ok()?;
+    let owner = ids.next()?.ok()?;
+    if ids.next().is_some() {
+        return None;
+    }
+    parse_information_register_non_zero_uuid(owner)
+}
+
 /// `owner-of:cfg:CatalogRef.<catalogue>` -> `cfg:CatalogRef.<owner>` for every
 /// catalogue whose `<Owners>` names exactly one catalogue: the type a chain
 /// reaches through the catalogue's `Owner`, so that a further member of the
@@ -2612,18 +2599,10 @@ fn catalog_single_owner_type_entries(rows: &[MetadataTextRow]) -> Vec<(String, S
         let Some(header) = row.header.as_ref() else {
             continue;
         };
-        let Some(owners) = indexed_owner_fields("Catalog", &row.text, header)
+        let Some(owner_uuid) = indexed_owner_fields("Catalog", &row.text, header)
             .and_then(|fields| fields.get(catalog::F_OWNERS))
-            .filter(|field| metadata_reference_collection_len(field) == Some(1))
-            .and_then(split_information_register_braced_fields)
+            .and_then(single_catalog_owner_uuid)
         else {
-            continue;
-        };
-        let Some(owner_uuid) = owners.get(2).and_then(|owner| {
-            let typed = split_information_register_braced_fields(owner)?;
-            let payload = split_information_register_braced_fields(typed.get(2)?)?;
-            parse_information_register_non_zero_uuid(payload.get(1)?)
-        }) else {
             continue;
         };
         let Some(owner) = catalogs

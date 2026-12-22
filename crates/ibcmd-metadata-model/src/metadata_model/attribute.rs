@@ -2,14 +2,15 @@
 //! The shared wire layout and attribute writer live in ibcmd-format-schema
 //! and ibcmd-ir, including the fields that are implicit on EDS children.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 
 use super::brace::Brace;
-use super::types::{data_path, type_pattern, typed_value};
+use super::types::{type_pattern, typed_value};
 use super::xml::Element;
 use super::{ContextResolver, DescriptorContext, localized, md_base, native_text, parse_bool};
 use ibcmd_format_schema::{BraceSlot, ObjectKind, ResolvedSchema};
-use ibcmd_ir::{db_object_codec, ir::DbWriteCompat};
+use ibcmd_ir::ir::{ChoiceParameterLinkIr, DbWriteCompat, LinkByTypeIr};
+use ibcmd_ir::{db_object_codec, typed_value as value_codec};
 use ibcmd_restructure::brace_list;
 
 #[path = "attribute_export.rs"]
@@ -152,37 +153,28 @@ pub fn choice_parameter_links(
     links: Option<&Element>,
     context: &DescriptorContext,
 ) -> Result<Brace> {
-    let mut items = vec![Brace::num(5006), Brace::num(0)];
-    let mut count = 0;
-    if let Some(links) = links {
-        for link in links.children_named("Link") {
-            count += 1;
-            items.push(Brace::str(link.child_text("Name").unwrap_or_default()));
-            let segments = data_path(link.child_text("DataPath").unwrap_or_default(), context)?;
-            items.push(Brace::num(segments.len() as i64));
-            items.extend(segments);
-            items.push(match link.child_text("ValueChange").unwrap_or("Clear") {
-                "Clear" => Brace::num(0),
-                "DontChange" => Brace::num(1),
-                other => bail!("unknown ValueChange {other:?}"),
-            });
-        }
-    }
-    items[1] = Brace::num(count);
-    Ok(Brace::List(items))
+    let links = links
+        .into_iter()
+        .flat_map(|node| node.children_named("Link"))
+        .map(|link| ChoiceParameterLinkIr {
+            name: link.child_text("Name").unwrap_or_default().to_owned(),
+            data_path: link.child_text("DataPath").unwrap_or_default().to_owned(),
+            // Preserve the public adapter's exact spelling check.
+            value_change: link.child_text("ValueChange").unwrap_or("Clear").to_owned(),
+        })
+        .collect::<Vec<_>>();
+    value_codec::encode_choice_parameter_links_brace(&links, &ContextResolver(context))
 }
 
 /// `{3,<segment count>,<segment>...,<link item>}`; `{3,0,0}` when empty.
 pub fn link_by_type(link: Option<&Element>, context: &DescriptorContext) -> Result<Brace> {
-    let Some(link) = link.filter(|link| link.child("DataPath").is_some()) else {
-        return Ok(brace_list![Brace::num(3), Brace::num(0), Brace::num(0)]);
-    };
-    let segments = data_path(link.child_text("DataPath").unwrap_or_default(), context)?;
-    let mut items = vec![Brace::num(3), Brace::num(segments.len() as i64)];
-    items.extend(segments);
-    let link_item = link.child_text("LinkItem").unwrap_or("0").trim();
-    items.push(Brace::atom(link_item));
-    Ok(Brace::List(items))
+    let link = link.and_then(|link| {
+        Some(LinkByTypeIr {
+            data_path: link.child_text("DataPath")?.to_owned(),
+            link_item: link.child_text("LinkItem").unwrap_or("0").to_owned(),
+        })
+    });
+    value_codec::encode_link_by_type_brace(link.as_ref(), &ContextResolver(context))
 }
 
 /// `{0,<count>,"<name>",<typed value>,...}`; `{0,0}` when empty.
@@ -215,6 +207,29 @@ mod tests {
     fn body(properties: &str) -> String {
         let properties = element(properties);
         serialize(&attribute_body(UUID, &properties, &context()).unwrap()).replace("\r\n", "")
+    }
+
+    #[test]
+    fn data_path_links_keep_counts_flags_and_empty_defaults() {
+        let ctx = context();
+        let wire = |value: Result<Brace>| serialize(&value.unwrap()).replace("\r\n", "");
+        assert_eq!(wire(link_by_type(None, &ctx)), "{3,0,0}");
+        assert_eq!(wire(choice_parameter_links(None, &ctx)), "{5006,0}");
+        let link = element(
+            "<LinkByType><DataPath>Catalog.Счета.StandardAttribute.Owner</DataPath><LinkItem> 2 </LinkItem></LinkByType>",
+        );
+        assert_eq!(wire(link_by_type(Some(&link), &ctx)), "{3,1,{-5},2}");
+        let links = |change: &str| {
+            element(&format!(
+                "<ChoiceParameterLinks><Link><Name>A</Name><DataPath>Document.Акт.StandardAttribute.Date</DataPath></Link>\
+             <Link><Name>B</Name><DataPath>-5/-3</DataPath><ValueChange>{change}</ValueChange></Link></ChoiceParameterLinks>"
+            ))
+        };
+        assert_eq!(
+            wire(choice_parameter_links(Some(&links("DontChange")), &ctx)),
+            r#"{5006,2,"A",1,{-3},0,"B",2,{-5},{-3},1}"#
+        );
+        assert!(choice_parameter_links(Some(&links(" Clear ")), &ctx).is_err());
     }
 
     #[test]

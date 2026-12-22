@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use ibcmd_config_apply::portable::ExistingStructuralBuild;
+use ibcmd_config_apply::portable::{ExistingStructuralBuild, PublicationPlan};
 use ibcmd_config_apply::{file_apply, restructure::bootstrap::BootstrapProfile, snapshot::file};
 use ibcmd_filedb::{Cell, ConfigRow, FieldKind, FileDb, Mutation, Timestamp, open_for_write};
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
@@ -353,16 +353,15 @@ fn assert_cancelled_at_publication(path: &Path, profile: BootstrapProfile) {
     assert_eq!(reason, &ibcmd_cancel::Cancelled.to_string());
 }
 
-fn apply_catalog_plan(
-    mut session: ibcmd_filedb::WriteSession,
+fn catalog_plan(
+    session: &mut ibcmd_filedb::WriteSession,
     profile: BootstrapProfile,
-    flag: Option<Arc<AtomicBool>>,
-) -> anyhow::Result<file_apply::FileApplyReport> {
+) -> (file::FileSnapshot, PublicationPlan) {
     use ibcmd_config_apply::{portable::plan_change, snapshot::StoredTimestamp};
 
-    let source = file::read(&mut session).unwrap();
+    let source = file::read(session).unwrap();
     let context = file_apply::read_change_context_with_build(
-        &mut session,
+        session,
         &source,
         profile,
         Some(exact_build(profile)),
@@ -375,6 +374,15 @@ fn apply_catalog_plan(
     )
     .unwrap();
     assert!(plan.structural_plan().is_some());
+    (source, plan)
+}
+
+fn apply_catalog_plan(
+    mut session: ibcmd_filedb::WriteSession,
+    profile: BootstrapProfile,
+    flag: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<file_apply::FileApplyReport> {
+    let (source, plan) = catalog_plan(&mut session, profile);
     let _scope = flag.map(ibcmd_cancel::scope);
     file_apply::apply_plan(session, &source, &plan)
 }
@@ -518,6 +526,7 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
             .unwrap();
         let table = format!("_Reference{}", owner.number);
         let original_def = db.table(&table).unwrap().clone();
+        assert!(!original_def.indexes.is_empty());
         drop(db);
         let records = (0..2)
             .map(|ordinal| {
@@ -564,17 +573,22 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
         let backup = ibcmd_filedb::backup_file(&scratch.0);
         let before = fs::read(&image).unwrap();
         let prior_backup = fs::read(&backup).unwrap();
+        let check_pending = |path: &Path| {
+            let mut reopened = FileDb::open(path).unwrap();
+            assert!(!reopened.config_rows("CONFIGSAVE").unwrap().is_empty());
+            let pending = reopened.table(&table).unwrap();
+            assert_eq!(pending.fields, original_def.fields);
+            assert_eq!(pending.indexes, original_def.indexes);
+            assert_eq!(reopened.rows(&table).unwrap(), old);
+            reopened.verify_table_indexes(&table).unwrap();
+        };
         if let Attempt::RejectFirst(reject) = attempt {
             reject(&scratch.0, profile);
             assert!(!backup.with_extension("tmp").try_exists().unwrap());
             assert!(!backup.with_extension("bak.new").try_exists().unwrap());
             assert_eq!(fs::read(&image).unwrap(), before);
             assert_eq!(fs::read(&backup).unwrap(), prior_backup);
-            let mut reopened = FileDb::open(&scratch.0).unwrap();
-            assert!(!reopened.config_rows("CONFIGSAVE").unwrap().is_empty());
-            assert_eq!(reopened.table(&table).unwrap().fields, original_def.fields);
-            assert_eq!(reopened.rows(&table).unwrap(), old);
-            reopened.verify_table_indexes(&table).unwrap();
+            check_pending(&scratch.0);
         }
         let recovery = match attempt {
             Attempt::Direct | Attempt::RejectFirst(_) => {
@@ -635,6 +649,7 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
         let actual = db.rows(&table).unwrap();
         assert_eq!(actual.len(), old.len());
         assert_eq!(def.fields.len(), original_def.fields.len() + 1);
+        assert!(!def.indexes.is_empty());
         for (ordinal, (actual, old)) in actual.iter().zip(&old).enumerate() {
             for (field, cell) in def.fields.iter().zip(actual) {
                 if field.name == added_field {
@@ -708,11 +723,59 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
                 .unwrap()
                 .nothing_to_apply
         );
-        assert_eq!(fs::read(&image).unwrap(), published);
-        assert_eq!(fs::read(&recovery).unwrap(), before);
+        let check_publication = || {
+            assert_eq!(fs::read(&image).unwrap(), published);
+            assert_eq!(fs::read(&recovery).unwrap(), before);
+            if recovery != backup {
+                assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+            }
+        };
+        check_publication();
+
+        // Use the reported recovery path even when the previous .bak survived.
+        let restored = scratch.0.join("restored");
+        fs::create_dir(&restored).unwrap();
+        fs::copy(&recovery, restored.join("1Cv8.1CD")).unwrap();
+        check_pending(&restored);
+        let mut session = open_for_write(&restored).unwrap();
+        let (source, plan) = catalog_plan(&mut session, profile);
         if recovery != backup {
-            assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+            // The older backup has the same active configuration but no pending
+            // change. Read its own snapshot so the refusal checks the plan's
+            // source, independent of the filesystem identity of either copy.
+            let previous = scratch.0.join("previous");
+            fs::create_dir(&previous).unwrap();
+            let previous_image = previous.join("1Cv8.1CD");
+            fs::copy(&backup, &previous_image).unwrap();
+            let mut other = open_for_write(&previous).unwrap();
+            assert_eq!(other.rows(&table).unwrap(), old);
+            let stale = file::read(&mut other).unwrap();
+            assert_eq!(stale.configuration.active, source.configuration.active);
+            assert!(stale.configuration.staged.is_empty());
+            let error = file_apply::apply_plan(other, &stale, &plan).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "configuration publication source changed"
+            );
+            assert_eq!(fs::read(&previous_image).unwrap(), prior_backup);
+            assert_eq!(fs::read_dir(&previous).unwrap().count(), 1);
         }
+        let replay = file_apply::apply_plan(session, &source, &plan).unwrap();
+        assert_eq!(replay.restructured_tables, 1);
+        let mut recovered = open_for_write(&restored).unwrap();
+        let restored_def = recovered.table(&table).unwrap();
+        assert_eq!(restored_def.fields, def.fields);
+        assert_eq!(restored_def.indexes, def.indexes);
+        assert_eq!(recovered.rows(&table).unwrap(), actual);
+        recovered.verify_table_indexes(&table).unwrap();
+        let replayed = file::read(&mut recovered).unwrap().configuration;
+        assert!(replayed.staged.is_empty());
+        assert_eq!(replayed.active, after.configuration.active);
+        assert_eq!(
+            replayed.fingerprint().unwrap(),
+            plan.output().fingerprint().unwrap()
+        );
+        check_publication();
     }
 }
 

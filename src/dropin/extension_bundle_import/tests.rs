@@ -302,6 +302,7 @@ fn file_named_cycle(version: Version, original: &[u8]) {
 
 #[test]
 fn existing_file_bundle_and_named_cfe_stage_atomically() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     for version in [Version::V2_20, Version::V2_21] {
         let Some(bytes) = fixture(version) else {

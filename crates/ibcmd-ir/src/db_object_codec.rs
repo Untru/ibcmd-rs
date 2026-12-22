@@ -658,8 +658,11 @@ pub fn checked_reference_ids(
 ) -> Result<impl Iterator<Item = Result<&str>>> {
     use ibcmd_format_schema::document_journal::F_REGISTERED_DOCUMENTS;
     let label = field.0;
+    let catalog_or_journal = matches!(field, catalog_schema::F_OWNERS | F_REGISTERED_DOCUMENTS);
     let (list, class_id, ref_kind) = match field {
-        eds::F_KEY_FIELDS | F_REGISTERED_DOCUMENTS => (node, DESIGN_TIME_REFERENCE_CLASS_ID, 1),
+        _ if field == eds::F_KEY_FIELDS || catalog_or_journal => {
+            (node, DESIGN_TIME_REFERENCE_CLASS_ID, 1)
+        }
         F_INPUT_BY_STRING | F_DATA_LOCK_FIELDS => {
             let [tag, list] = as_list(node, label)? else {
                 bail!("invalid {label} wrapper")
@@ -674,9 +677,7 @@ pub fn checked_reference_ids(
     let [tag, count, refs @ ..] = as_list(list, label)? else {
         bail!("missing {label} list")
     };
-    if field == F_REGISTERED_DOCUMENTS
-        && !as_atom(count, label)?.bytes().all(|b| b.is_ascii_digit())
-    {
+    if catalog_or_journal && !as_atom(count, label)?.bytes().all(|b| b.is_ascii_digit()) {
         bail!("invalid {label} count")
     }
     if tag != &Brace::num(0) || as_i64(count, label)? != refs.len() as i64 {
@@ -690,8 +691,8 @@ pub fn checked_reference_ids(
             bail!("invalid {label} payload")
         };
         let class = as_atom(class, label)?;
-        // Journal references have always accepted either case of the UUID.
-        let matches_class = if field == F_REGISTERED_DOCUMENTS {
+        // The owner and journal indexes accept either case of the class UUID.
+        let matches_class = if catalog_or_journal {
             class.eq_ignore_ascii_case(class_id)
         } else {
             class == class_id

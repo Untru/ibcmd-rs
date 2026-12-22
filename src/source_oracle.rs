@@ -578,7 +578,7 @@ fn open_input_file(path: &Path) -> Result<File> {
     File::open(path).with_context(|| format!("failed to open {}", path.display()))
 }
 
-fn is_reparse_point(entry: &walkdir::DirEntry) -> Result<bool> {
+pub(crate) fn is_reparse_point(entry: &walkdir::DirEntry) -> Result<bool> {
     let metadata = entry
         .metadata()
         .with_context(|| format!("failed to stat {}", entry.path().display()))?;
@@ -598,21 +598,27 @@ fn metadata_is_reparse_point(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
+    file_identity_and_links(file).map(|(identity, _)| identity)
+}
+
+#[cfg(unix)]
+pub(crate) fn file_identity_and_links(file: &File) -> Result<(FileIdentity, u64)> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file
         .metadata()
         .context("failed to stat open file identity")?;
-    Ok(FileIdentity {
+    let identity = FileIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
-    })
+    };
+    Ok((identity, metadata.nlink()))
 }
 
 #[cfg(windows)]
-pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
+pub(crate) fn file_identity_and_links(file: &File) -> Result<(FileIdentity, u64)> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -627,11 +633,17 @@ pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
             .context("failed to read stable Windows file identity");
     }
     let information = unsafe { information.assume_init() };
-    Ok(FileIdentity {
+    let identity = FileIdentity {
         volume_serial_number: information.dwVolumeSerialNumber,
         file_index: (u64::from(information.nFileIndexHigh) << 32)
             | u64::from(information.nFileIndexLow),
-    })
+    };
+    Ok((identity, u64::from(information.nNumberOfLinks)))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_identity_and_links(_file: &File) -> Result<(FileIdentity, u64)> {
+    bail!("file link count is unavailable on this platform")
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1111,6 +1123,22 @@ mod tests {
     };
     #[cfg(windows)]
     use super::{ensure_same_path_state, open_input_file, stable_file_state};
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn open_file_keeps_identity_as_link_count_changes() {
+        let root = unique_test_root("link-count");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("report");
+        let file = fs::File::create_new(&path).unwrap();
+        let (identity, links) = super::file_identity_and_links(&file).unwrap();
+        assert_eq!(links, 1);
+        fs::hard_link(&path, root.join("alias")).unwrap();
+        assert_eq!(
+            super::file_identity_and_links(&file).unwrap(),
+            (identity, 2)
+        );
+    }
 
     #[test]
     fn agreement_classifier_covers_all_five_path_states() {
