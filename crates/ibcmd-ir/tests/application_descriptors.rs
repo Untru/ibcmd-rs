@@ -367,6 +367,7 @@ fn legacy_layouts_are_read_without_rewriting_the_stored_rows() -> Result<()> {
         (K::ExchangePlan, 34, 47),
         (K::ExchangePlan, 35, 49),
         (K::ExchangePlan, 36, 50),
+        (K::ChartOfAccounts, 30, 54),
         (K::ChartOfCharacteristicTypes, 32, 56),
         (K::ChartOfCharacteristicTypes, 33, 57),
         (K::BusinessProcess, 29, 47),
