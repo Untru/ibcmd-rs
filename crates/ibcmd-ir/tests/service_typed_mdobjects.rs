@@ -502,6 +502,28 @@ fn constant_rev16_round_trips_and_rev14_upgrades_or_fails_closed() {
         upgraded.get(ibcmd_format_schema::basic_db_object::F_DATA_HISTORY),
         Some(&IrValue::Enum(Some("DontUse".to_owned())))
     );
+
+    // Historical rev 15 keeps DataHistory and ValueKey but drops the two
+    // trailing data-history flags.
+    let mut rev15_payload = vec![Brace::num(15)];
+    rev15_payload.extend(rev16_payload[1..15].iter().cloned());
+    let rev15_row = Brace::List(vec![
+        Brace::num(1),
+        Brace::List(rev15_payload),
+        Brace::num(0),
+    ]);
+    let decoded_rev15 =
+        decode_constant_row_allowing_rev14(&rev15_row, ProfileId::V8_3_27, &resolver).unwrap();
+    assert_eq!(decoded_rev15.name(), "TenantFlag");
+    assert!(decoded_rev15.generated_type("ValueKey").is_some());
+    assert_eq!(
+        decoded_rev15.get(constant::F_UPDATE_DATA_HISTORY_IMMEDIATELY_AFTER_WRITE),
+        Some(&IrValue::Bool(false))
+    );
+    assert_eq!(
+        decoded_rev15.get(constant::F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING),
+        Some(&IrValue::Bool(false))
+    );
 }
 
 #[test]

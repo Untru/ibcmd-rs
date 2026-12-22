@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::{FieldId, ObjectKind, ProfileId};
 use ibcmd_ir::db_object_codec::{self, db_wire_spec};
 use ibcmd_ir::ir::{DbWriteCompat, IrObject, RefResolver};
@@ -307,9 +307,18 @@ fn decode_constant_row_for_export(
     resolver: &dyn ibcmd_ir::RefResolver,
 ) -> Result<IrObject> {
     use ibcmd_ir::ir::GeneratedTypeIr;
+    let record = row
+        .as_list()
+        .and_then(|root| root.get(1))
+        .and_then(Brace::as_list)
+        .ok_or_else(|| anyhow!("Constant descriptor has no record tuple"))?;
+    let is_rev14 = record.len() == 12 && record.first().and_then(Brace::as_atom) == Some("14");
     let mut object =
         ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(row, profile, resolver)?;
     if object.generated_type("ValueKey").is_none() {
+        if !is_rev14 {
+            bail!("Constant record omits ConstantValueKey outside rev 14");
+        }
         let derive = |domain: &[u8]| {
             ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
                 domain,

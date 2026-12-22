@@ -7,8 +7,8 @@
 //! - Historical rev `14` (12 slots):
 //!   Omits `DataHistory`, `ValueKey`, `UpdateDataHistoryImmediatelyAfterWrite`, and
 //!   `ExecuteAfterWriteDataHistoryVersionProcessing`. Decodable to canonical IR via
-//!   `decode_tuple_with_revision`, while 8.3.27 export fails closed on rev 14 because
-//!   `ConstantValueKey` is absent.
+//!   `decode_tuple_with_revision`; export synthesizes deterministic missing
+//!   `ConstantValueKey` ids while the strict decoder still refuses a missing key.
 
 use crate::basic_db_object::{
     CHOICE_HISTORY_ON_INPUT_FIELD, DATA_LOCK_CONTROL_MODE_VALUES, F_CHOICE_HISTORY_ON_INPUT,
