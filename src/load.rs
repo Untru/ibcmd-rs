@@ -1355,7 +1355,7 @@ pub(crate) fn update_configinfo_entry(
         digests.insert(key.clone(), encode_base64(&Sha1::digest(packed)));
     }
     let updated = with_configinfo_digests(text, &digests)?;
-    crate::mssql_extension_stage::validate_container_configinfo_manifest(updated.as_bytes())
+    crate::mssql_extension_stage::validate_overlay_configinfo_manifest(updated.as_bytes())
         .context("updated configinfo manifest is invalid")?;
     match base.compression().as_str() {
         "stored" => Ok(updated.into_bytes()),

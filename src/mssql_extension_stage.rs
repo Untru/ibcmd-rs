@@ -2,7 +2,7 @@
 //! extensions: the `ibcmd-mssql-extensions` crate's `mssql_extension_stage`,
 //! at its old path.
 //!
-//! The crate made two of its crate-visible functions `#[doc(hidden)] pub`
+//! The crate made three of its crate-visible functions `#[doc(hidden)] pub`
 //! for the root; the names below re-export each of them crate-visibly,
 //! which shadows the glob, so neither joins the root's public API.
 
@@ -20,3 +20,4 @@ pub(crate) use ibcmd_mssql_extensions::mssql_extension_stage::generate_container
     reason = "the re-export hides a widened item from the public glob"
 )]
 pub(crate) use ibcmd_mssql_extensions::mssql_extension_stage::validate_container_configinfo_manifest;
+pub(crate) use ibcmd_mssql_extensions::mssql_extension_stage::validate_overlay_configinfo_manifest;

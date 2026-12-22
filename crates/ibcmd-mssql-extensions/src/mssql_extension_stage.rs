@@ -31,8 +31,7 @@ const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 5] =
 const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 3] = [80_327, 80_501, 80_504];
 /// Older standalone CFE inputs, including observed 216 and 217 manifests
 /// with 80317 (#1108, #1109). This list only governs reading containers.
-const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 5] =
-    [80_312, 80_317, 80_318, 80_319, 80_322];
+const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 4] = [80_317, 80_318, 80_319, 80_322];
 /// Older stored SQL manifests observed during extension dependency scans.
 const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
@@ -440,11 +439,20 @@ pub fn validate_container_configinfo_manifest(
     validate_manifest(bytes, ManifestUse::Container, &mut || Ok(()))
 }
 
+/// Validate a rewritten standalone manifest without authorizing read-only formats.
+#[doc(hidden)]
+pub fn validate_overlay_configinfo_manifest(
+    bytes: &[u8],
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_manifest(bytes, ManifestUse::Overlay, &mut || Ok(()))
+}
+
 enum ManifestUse {
     Stage,
     Source,
     ReadOnlySql,
     Container,
+    Overlay,
 }
 
 fn validate_manifest(
@@ -535,7 +543,8 @@ fn validate_manifest(
     match usage {
         ManifestUse::ReadOnlySql
             if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) => {}
-        ManifestUse::Container
+        ManifestUse::Container if storage_format == 80_312 => {}
+        ManifestUse::Container | ManifestUse::Overlay
             if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) => {}
         _ => validate_readable_storage_format(storage_format)?,
     }
@@ -547,7 +556,7 @@ fn validate_manifest(
         }
         [marker, id]
             if marker.trim() == CONFIGINFO_IDENTITY_MARKER
-                && matches!(usage, ManifestUse::Container) =>
+                && matches!(usage, ManifestUse::Container | ManifestUse::Overlay) =>
         {
             (*id, "")
         }
@@ -1748,6 +1757,10 @@ mod tests {
             let legacy = text.replace("80321", &format.to_string());
             let parsed = validate_container_configinfo_manifest(legacy.as_bytes()).unwrap();
             assert_eq!(parsed.storage_format, format);
+            assert_eq!(
+                validate_overlay_configinfo_manifest(legacy.as_bytes()).is_ok(),
+                format != 80_312
+            );
             if format == 80_312 {
                 assert!(validate_read_only_sql_configinfo_manifest(legacy.as_bytes()).is_err());
             }
