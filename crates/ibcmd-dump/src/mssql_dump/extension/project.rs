@@ -27,7 +27,10 @@ use ibcmd_format_schema::extension_properties::{
 use super::properties::{
     Meaning, allows_uncontrolled_property, always_printed_states, suppresses_empty_extended_state,
 };
-use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
+use super::{
+    AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY,
+    STATE_RECORDED,
+};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
 /// object.
@@ -291,7 +294,7 @@ impl Projector<'_> {
                             .manual_check_properties
                             .iter()
                             .any(|manual| manual.eq_ignore_ascii_case(guid))
-                        && is_manual_check_property(name)
+                        && *state == STATE_RECORDED
                     {
                         states.push((name, CHECKED_MANUAL_STATE));
                     } else if matches!(meaning, Meaning::PropertyWithState(_))
@@ -336,7 +339,7 @@ impl Projector<'_> {
                             .manual_check_properties
                             .iter()
                             .any(|manual| manual.eq_ignore_ascii_case(guid))
-                        && is_manual_check_property(name);
+                        && is_manual_check_property(meaning);
                     match added {
                         // The extension adds to the value: it keeps the value
                         // it was made against beside the addition unless the
@@ -362,6 +365,18 @@ impl Projector<'_> {
                     printed.insert(name);
                 }
             }
+        }
+        if self.xml_2_22
+            && states
+                .iter()
+                .filter(|(_, state)| *state == CHECKED_MANUAL_STATE)
+                .count()
+                != header.manual_check_properties.len()
+        {
+            bail!(
+                "adopted {element} {}: cannot project all CheckedManual properties",
+                header.uuid
+            );
         }
         // The stored UUID still identifies the base for inherited metadata.
         // MdExtensionObjectWriter.isEnabledExtendedConfigurationObjectProperty
@@ -814,6 +829,10 @@ mod tests {
         )));
         assert!(projected.contains("<xr:Property>Template</xr:Property>"));
         assert!(projected.contains("<xr:State>Extended</xr:State>"));
+        let xml_222 = xml.replace("<MetaDataObject>", "<MetaDataObject version=\"2.22\">");
+        let nested = project_object_xml(&xml_222, &context(adopted.clone())).unwrap();
+        assert!(nested.contains("<ActionOnConfigurationObjectMissing>Auto"));
+        assert!(!nested.contains("ActionOnConfigurationExtensionChangeError"));
         assert!(
             project_object_xml(&xml.replace("Template", "Document"), &context(adopted)).is_err()
         );
@@ -1352,6 +1371,24 @@ mod tests {
             assert_eq!(meaning(kind, guid), Some(property), "{kind}.{name}");
             assert_eq!(guid_for(kind, name), Some(guid));
         }
+    }
+
+    #[test]
+    fn v4_checked_scalar_on_an_adopted_module_keeps_its_state() {
+        let mut adopted = module_header();
+        let server =
+            ibcmd_format_schema::extension_properties::guid_for("CommonModule", "Server").unwrap();
+        adopted.manual_check_properties = vec![server.to_owned()];
+        let xml = MODULE_XML.replace("2.20", "2.22");
+        let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+        assert!(projected.contains("<Server>true</Server>"));
+        assert!(
+            projected.contains(
+                "<xr:Property>Server</xr:Property>\r\n\t\t\t\t<xr:State>CheckedManual</xr:State>"
+            ),
+            "{projected}"
+        );
+        assert!(projected.contains("<xr:Property>Module</xr:Property>"));
     }
 
     #[test]

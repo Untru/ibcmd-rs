@@ -1586,22 +1586,35 @@ pub fn decode_common_template_row(
     )?;
     let rev = ibcmd_format_schema::common_template::record_revision(tag)
         .ok_or_else(|| anyhow!("unsupported CommonTemplate record revision `{tag}`"))?;
-    let stored_profile = if profile < ProfileId::V8_5_4 && rev.arity == 4 {
-        ProfileId::V8_5_4
+    let stored_profile = if rev == &ibcmd_format_schema::common_template::REV_5_SPEC {
+        profile.max(ProfileId::V8_5_4)
     } else {
         profile
     };
     let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonTemplate, stored_profile);
     let mut object = decode_tuple_with_revision(&root[1], schema, rev, resolver)?;
-    if profile < ProfileId::V8_5_4 {
-        object.fields.remove(
-            &ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
-        );
-    }
+    project_extension_actions(&mut object, profile);
     Ok(object)
 }
 
-/// Encodes an `IrObject` as the canonical rev `4` `CommonTemplate` descriptor row.
+// Both descriptor readers can use a newer schema than the requested profile.
+// Only project the public fields. Keep the stored header for later rewrites.
+pub(crate) fn project_extension_actions(object: &mut IrObject, profile: ProfileId) {
+    use ibcmd_format_schema::md_object::{
+        F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR, F_ACTION_ON_CONFIGURATION_OBJECT_MISSING,
+    };
+
+    if profile < ProfileId::V8_5_4 {
+        object
+            .fields
+            .remove(&F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR);
+        object
+            .fields
+            .remove(&F_ACTION_ON_CONFIGURATION_OBJECT_MISSING);
+    }
+}
+
+/// Encodes a `CommonTemplate` row using the revision selected by the profile.
 pub fn encode_common_template_row(
     object: &IrObject,
     profile: ProfileId,

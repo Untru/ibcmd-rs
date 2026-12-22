@@ -38,10 +38,15 @@ pub const EXTENDED_OBJECT_PREDECESSOR: &str = "Comment";
 /// XML state spelling for a V4 manual-check header property.
 pub const CHECKED_MANUAL_STATE: &str = "CheckedManual";
 
-/// Whether a V4 manual-check GUID projects to `CheckedManual` on this
-/// property name. Only the measured type-valued properties do.
-pub fn is_manual_check_property(name: &str) -> bool {
-    matches!(name, "Type" | "CommandParameterType")
+/// A recorded scalar has an unambiguous GUID and check value. Only type
+/// properties also have a measured projection of a widened value.
+pub fn is_manual_check_property(meaning: Meaning) -> bool {
+    matches!(
+        meaning,
+        Meaning::Property(_)
+            | Meaning::PropertyWithState(_)
+            | Meaning::Multi("Type" | "CommandParameterType")
+    )
 }
 
 /// Whether this Designer XML element is a form descriptor that carries the
@@ -53,7 +58,7 @@ pub fn is_form_element(element: &str) -> bool {
 /// Whether this designer XML element/tag pair is the template type property
 /// that precedes the trailing change-error action.
 pub fn is_template_type_element(element: &str, tag: &str) -> bool {
-    matches!(element, "Template" | "CommonTemplate") && tag == "TemplateType"
+    element == "CommonTemplate" && tag == "TemplateType"
 }
 
 /// Whether an XML document root declares Designer XML 2.22.

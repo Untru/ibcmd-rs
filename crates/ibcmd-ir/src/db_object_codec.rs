@@ -2208,11 +2208,7 @@ pub fn decode_form_descriptor_row(
             .fields
             .remove(&basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE);
     }
-    if profile < ProfileId::V8_5_4 {
-        object.fields.remove(
-            &ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
-        );
-    }
+    crate::brace_codec::project_extension_actions(&mut object, profile);
     Ok(object)
 }
 

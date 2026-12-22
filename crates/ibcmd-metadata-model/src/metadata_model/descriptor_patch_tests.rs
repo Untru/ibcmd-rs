@@ -12,19 +12,45 @@ fn compact(text: &str) -> String {
 
 #[test]
 fn compiles_common_module_and_preserves_adopted_header_tail() {
+    check_common_module_patch("2.20", "3", "", "", "");
+}
+
+#[test]
+fn common_module_patch_preserves_v4_manual_checks_and_missing_action() {
+    let tail = ",1,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,2";
+    check_common_module_patch("2.22", "4", tail, "", tail);
+    check_common_module_patch(
+        "2.22",
+        "4",
+        tail,
+        "<ObjectBelonging>Adopted</ObjectBelonging>
+         <ActionOnConfigurationObjectMissing>Auto</ActionOnConfigurationObjectMissing>",
+        ",1,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,3",
+    );
+}
+
+fn check_common_module_patch(
+    version: &str,
+    revision: &str,
+    tail: &str,
+    properties: &str,
+    expected_tail: &str,
+) {
     let adopted_tail = "1,0,99999999-9999-4999-8999-999999999999,0";
     let mut active = b"\xEF\xBB\xBF".to_vec();
     active.extend_from_slice(
         format!(
-            "{{1,\n{{12,\n{{3,\n{{1,0,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}},\"OldName\",\n{{1,\"ru\",\"Old synonym\"}},\"Old comment\",{adopted_tail}}},0,1,0,0,0,0,0,1}},0}}"
+            "{{1,\n{{12,\n{{{revision},\n{{1,0,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}},\"OldName\",\n{{1,\"ru\",\"Old synonym\"}},\"Old comment\",{adopted_tail}{tail}}},0,1,0,0,0,0,0,1}},0}}"
         )
         .as_bytes(),
     );
     let base_blob = deflate_raw(&active).unwrap();
-    let xml = br#"
-<MetaDataObject xmlns:v8="urn:v8">
+    let xml = format!(
+        r#"
+<MetaDataObject version="{version}" xmlns:v8="urn:v8">
   <CommonModule uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
     <Properties>
+      {properties}
       <Name>NewName</Name>
       <Synonym>
         <v8:item>
@@ -48,9 +74,10 @@ fn compiles_common_module_and_preserves_adopted_header_tail() {
     </Properties>
   </CommonModule>
 </MetaDataObject>
-"#;
+"#
+    );
 
-    let packed = compile_common_module_descriptor_blob(&base_blob, xml).unwrap();
+    let packed = compile_common_module_descriptor_blob(&base_blob, xml.as_bytes()).unwrap();
     let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
 
     assert_eq!(
@@ -61,7 +88,11 @@ fn compiles_common_module_and_preserves_adopted_header_tail() {
     assert!(inflated.contains("\"NewName\""));
     assert!(inflated.contains("{2,\"ru\",\"New \"\"quoted\"\" synonym\",\"en\",\"English\"}"));
     assert!(inflated.contains("\"New comment\""));
-    assert!(inflated.contains(adopted_tail), "{inflated}");
+    assert!(compact(&inflated).contains(&format!("{{12,{{{revision},")));
+    assert!(
+        inflated.contains(&format!("{adopted_tail}{expected_tail}}}")),
+        "{inflated}"
+    );
     assert!(inflated.contains(",0,1,1,1,1,0,2,0}"), "{inflated}");
 }
 

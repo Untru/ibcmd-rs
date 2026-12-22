@@ -1744,6 +1744,42 @@ fn invalid_form_use_purpose_reports_the_field_without_its_value() {
 }
 
 #[test]
+fn adopted_descriptors_project_both_actions_to_the_requested_profile() {
+    use ibcmd_format_schema::md_object::{
+        F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR, F_ACTION_ON_CONFIGURATION_OBJECT_MISSING,
+    };
+    use ibcmd_ir::brace_codec::decode_common_template_row;
+
+    let mut header =
+        MdObjectHeader::native("40000000-0000-4000-8000-000000000001", "Sample", vec![], "");
+    header.belonging = ObjectBelonging::Adopted;
+    header.extended_configuration_object = Some("40000000-0000-4000-8000-000000000002".into());
+    let stored = ibcmd_restructure::brace::serialize(&header.encode().unwrap());
+    let form = parse_row(format!("{{15,{stored},0,1,{{0}},0,1}}").as_bytes()).unwrap();
+    let template = parse_row(format!("{{1,{{5,{stored},0,1}},0}}").as_bytes()).unwrap();
+    for &profile in ProfileId::ALL {
+        for object in [
+            decode_form_descriptor_row(&form, ObjectKind::CatalogForm, profile).unwrap(),
+            decode_common_template_row(&template, profile, &MapResolver::default()).unwrap(),
+        ] {
+            assert_eq!(object.header.as_ref(), Some(&header));
+            ibcmd_ir::ir::check_profile_representability(&object, profile).unwrap();
+            for (field, value) in [
+                (F_ACTION_ON_CONFIGURATION_OBJECT_MISSING, "Auto"),
+                (F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR, "Warning"),
+            ] {
+                assert_eq!(
+                    object.get(field).and_then(IrValue::as_str),
+                    (profile >= ProfileId::V8_5_4).then_some(value),
+                    "{:?} {profile:?} {field:?}",
+                    object.kind
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() {
     let class = ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
     let wrong = ibcmd_format_schema::document_numerator::CLASS_ID;

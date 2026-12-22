@@ -604,7 +604,9 @@ fn collect_headers(
                                     e.name
                                 );
                             }
-                            if !is_manual_check_property(&name) {
+                            if !meaning_for_state(&e.name, id, 2)
+                                .is_some_and(is_manual_check_property)
+                            {
                                 bail!(
                                     "adopted {} {uuid}: unsupported CheckedManual property {name}",
                                     e.name
@@ -1724,6 +1726,33 @@ mod tests {
             );
         }
         assert!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_module_v4_recovers_the_checked_scalar_guid() -> Result<()> {
+        let id = "e3000000-0000-4000-8000-0000000000a1";
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><CommonModule uuid="{id}">
+            <InternalInfo>
+                <xr:PropertyState><xr:Property>Server</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+            </InternalInfo>
+            <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>M</Name><Comment/>
+                <ExtendedConfigurationObject>e3000000-0000-4000-8000-0000000000a2</ExtendedConfigurationObject>
+                <ActionOnConfigurationObjectMissing>Auto</ActionOnConfigurationObjectMissing>
+                <Server>true</Server>
+            </Properties>
+        </CommonModule></MetaDataObject>"#
+        );
+        let ctx = DescriptorContext::standalone("2.22");
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        let (v4, tail) = &headers[id];
+        let (guid, _) = property_control("CommonModule", "Server")?;
+        assert!(*v4);
+        assert!(tail.ends_with(&[Brace::num(1), Brace::uuid(guid), Brace::num(3)]));
         Ok(())
     }
 

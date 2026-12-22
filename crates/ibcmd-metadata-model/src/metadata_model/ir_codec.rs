@@ -853,6 +853,29 @@ mod tests {
     use ibcmd_ir::{IrValue, MapResolver};
 
     #[test]
+    fn common_template_names_validate_the_stored_action() -> Result<()> {
+        use crate::metadata_model::brace::parse_row;
+
+        let uuid = "11111111-0000-4000-8000-000000000001";
+        let header = ibcmd_ir::md_header::MdObjectHeader::native(uuid, "Sample", vec![], "");
+        let row = |tag, suffix: &str| {
+            let revision = if tag == 5 {
+                ibcmd_format_schema::md_object::MdHeaderRevision::V4
+            } else {
+                ibcmd_format_schema::md_object::MdHeaderRevision::V3
+            };
+            let stored = crate::metadata_model::brace::serialize(&header.encode_to(revision)?);
+            parse_row(format!("{{1,{{{tag},{stored},0{suffix}}},0}}").as_bytes())
+        };
+        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2")] {
+            let names = export::object_names("CommonTemplate", &row(tag, suffix)?)?;
+            assert_eq!(names.full_name, "CommonTemplate.Sample");
+        }
+        assert!(export::object_names("CommonTemplate", &row(5, ",3")?).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn style_revision_three_round_trips_as_an_independent_ir_leaf() -> Result<()> {
         use crate::metadata_model::{
             brace::parse_row, compile_descriptor, descriptor_for_dialect, types::tests::element,
