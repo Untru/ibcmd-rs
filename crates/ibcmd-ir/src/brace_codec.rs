@@ -2678,7 +2678,29 @@ pub fn decode_common_attribute_row(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    decode_standard_row(ObjectKind::CommonAttribute, row, profile, resolver)
+    use ibcmd_format_schema::common_attribute as schema;
+    let mut object = decode_inline_row_with_revision(
+        ObjectKind::CommonAttribute,
+        row,
+        profile,
+        resolver,
+        schema::record_revision,
+    )?;
+    let revision_tag = row
+        .as_list()
+        .and_then(|root| root.get(1))
+        .and_then(Brace::as_list)
+        .and_then(|payload| payload.first())
+        .and_then(Brace::as_atom)
+        .ok_or_else(|| anyhow!("CommonAttribute row has no revision tag"))?;
+    let resolved = ResolvedSchema::resolve_cached(ObjectKind::CommonAttribute, profile);
+    for spec in &resolved.fields {
+        if let Some(default_xml) = schema::omitted_field_value(revision_tag, spec.id) {
+            let value = default_ir_value(spec.value_kind, default_xml, spec.id.0)?;
+            object.set(spec.id, value);
+        }
+    }
+    Ok(object)
 }
 
 pub fn encode_common_attribute_row(
