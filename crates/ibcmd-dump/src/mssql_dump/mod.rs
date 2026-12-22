@@ -11723,6 +11723,12 @@ fn template_fields(fields: &[&str], uuid: &str) -> Option<TemplateDeclaration> {
                     .from_brace(value)
                     .and_then(|entry| entry.xml);
             }
+            Field(
+                ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
+            ) => {
+                ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_VALUES
+                    .from_brace(value)?;
+            }
             ConstDefault(expected) if value != expected => return None,
             _ => {}
         }

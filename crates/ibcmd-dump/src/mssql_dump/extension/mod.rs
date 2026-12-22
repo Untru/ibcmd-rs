@@ -75,9 +75,10 @@ const STATE_RECORDED: u8 = 2;
 const STATE_EXTENDED: u8 = 3;
 const STATE_NOTIFY: u8 = 4;
 
-/// Property id every adopted object lists when the platform prints
-/// `ExtendedConfigurationObject` for it.
 pub(crate) use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
+use ibcmd_format_schema::md_object::{
+    ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
+};
 
 /// The adoption state of one md header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,9 +92,55 @@ pub(crate) struct AdoptedHeader {
     pub extended_object: Option<String>,
     /// `(property guid, state, value as stored)` of the added values.
     pub added_values: Vec<(String, u8, String)>,
+    /// 8.5.4 V4 action when the extended configuration object is missing.
+    pub action_on_configuration_object_missing: ActionOnConfigurationObjectMissing,
+    /// 8.5.4 V4 properties checked manually (`CheckedManual`).
+    pub manual_check_properties: Vec<String>,
+    /// 8.5.4 trailing body action of adopted forms and common templates.
+    pub action_on_configuration_extension_change_error:
+        Option<ActionOnConfigurationExtensionChangeError>,
+}
+
+impl Default for AdoptedHeader {
+    fn default() -> Self {
+        Self {
+            uuid: String::new(),
+            properties: Vec::new(),
+            extended_object: None,
+            added_values: Vec::new(),
+            action_on_configuration_object_missing: ActionOnConfigurationObjectMissing::Auto,
+            manual_check_properties: Vec::new(),
+            action_on_configuration_extension_change_error: None,
+        }
+    }
 }
 
 impl AdoptedHeader {
+    fn checks_manually(&self, guid: &str) -> bool {
+        self.manual_check_properties
+            .iter()
+            .any(|manual| manual.eq_ignore_ascii_case(guid))
+    }
+
+    fn manual_checks_complete(&self, element: &str, states: &[(&str, &str)]) -> bool {
+        use ibcmd_format_schema::extension_properties::{CHECKED_MANUAL_STATE, guid_for};
+        // Each XML name must recover a distinct member of the stored K list.
+        // Repeated entries cannot compensate for a missing property.
+        let mut projected = std::collections::BTreeSet::new();
+        for &(name, state) in states {
+            if state != CHECKED_MANUAL_STATE {
+                continue;
+            }
+            let Some(guid) = guid_for(element, name) else {
+                return false;
+            };
+            if !self.checks_manually(guid) || !projected.insert(guid) {
+                return false;
+            }
+        }
+        projected.len() == self.manual_check_properties.len()
+    }
+
     pub(super) fn controls(&self, guid: &str) -> bool {
         self.properties.iter().any(|(id, state)| {
             id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
@@ -126,8 +173,15 @@ fn normalize_adopted_headers(text: &str, target: HeaderTarget) -> Result<Normali
 
     let had_bom = text.starts_with('\u{feff}');
     let root = parse_row(text.as_bytes()).context("descriptor row is not a brace record")?;
+    let mut change_actions = std::collections::BTreeMap::new();
+    collect_descriptor_change_actions(&root, &mut change_actions);
     let mut adopted = Vec::new();
     let normalized = normalize_brace_node(root, target, &mut adopted)?;
+    for header in &mut adopted {
+        header.action_on_configuration_extension_change_error = change_actions
+            .get(&header.uuid.to_ascii_lowercase())
+            .copied();
+    }
     if adopted.is_empty() {
         return Ok(NormalizedDescriptor {
             text: text.to_owned(),
@@ -220,6 +274,15 @@ fn normalized_ordinary_header(
             Brace::nil_uuid(),
             Brace::num(0),
         ]);
+    } else if revision == MdHeaderRevision::V4 {
+        out.extend([
+            Brace::num(0),
+            Brace::num(0),
+            Brace::nil_uuid(),
+            Brace::num(0),
+            Brace::num(0),
+            Brace::num(3),
+        ]);
     } else if revision == MdHeaderRevision::V2 {
         out.extend([Brace::num(0), Brace::num(0), Brace::nil_uuid()]);
     } else {
@@ -227,6 +290,44 @@ fn normalized_ordinary_header(
         out.extend([Brace::num(0), Brace::num(0)]);
     }
     Brace::List(out)
+}
+
+fn collect_descriptor_change_actions(
+    node: &ibcmd_restructure::brace::Brace,
+    out: &mut std::collections::BTreeMap<String, ActionOnConfigurationExtensionChangeError>,
+) {
+    use ibcmd_format_schema::SlotAccounting;
+    use ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR;
+    use ibcmd_restructure::brace::Brace;
+
+    let Brace::List(items) = node else { return };
+    if let Some(tag) = items.first().and_then(Brace::as_atom)
+        && let Some(spec) =
+            ibcmd_format_schema::basic_form::form_descriptor_revision(tag, items.len()).or_else(
+                || {
+                    ibcmd_format_schema::common_template::record_revision(tag)
+                        .filter(|spec| spec.arity == items.len())
+                },
+            )
+        && let Some(header_slot) = spec
+            .slots
+            .iter()
+            .position(|slot| *slot == SlotAccounting::Header)
+        && let Some(action_slot) = spec.slots.iter().position(|slot| {
+            *slot == SlotAccounting::Field(F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR)
+        })
+        && let Some(header) = items.get(header_slot)
+        && let Ok(header) = ibcmd_ir::md_header::MdObjectHeader::decode(header)
+        && let Some(action) = items
+            .get(action_slot)
+            .and_then(Brace::as_atom)
+            .and_then(ActionOnConfigurationExtensionChangeError::parse)
+    {
+        out.insert(header.uuid.to_ascii_lowercase(), action);
+    }
+    for item in items {
+        collect_descriptor_change_actions(item, out);
+    }
 }
 
 fn adopted_header_from_codec(
@@ -255,6 +356,9 @@ fn adopted_header_from_codec(
         properties,
         extended_object: header.extended_configuration_object.clone(),
         added_values,
+        action_on_configuration_object_missing: header.action_on_configuration_object_missing,
+        manual_check_properties: header.manual_check_properties.clone(),
+        action_on_configuration_extension_change_error: None,
     })
 }
 
@@ -304,6 +408,7 @@ pub(super) fn adopted_header_from_fields(
         MdHeaderRevision::V1 => ("1", "0"),
         MdHeaderRevision::V2 => ("2", "1"),
         MdHeaderRevision::V3 => ("3", "1"),
+        MdHeaderRevision::V4 => ("4", "1"),
         other => bail!("unsupported adopted header revision {}", other.tag()),
     };
     let text = format!(
@@ -806,6 +911,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some(base_id.to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let base = ResolvedIndexes {
             object_refs: [
@@ -845,6 +951,7 @@ mod effective_catalog_fields_regression {
                 properties: Vec::new(),
                 extended_object: Some(base_id.to_owned()),
                 added_values: Vec::new(),
+                ..Default::default()
             };
             let base = ResolvedIndexes {
                 main_source_root: Some("base".into()),
@@ -881,6 +988,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some(main_id.to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let base = ResolvedIndexes {
             object_refs: [
@@ -916,6 +1024,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some(original.to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let base = ResolvedIndexes {
             object_refs: [
@@ -957,6 +1066,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some(original.to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let base = ResolvedIndexes {
             object_refs: [
@@ -1001,6 +1111,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some("10000000-0000-4000-8000-000000000002".into()),
             added_values: Vec::new(),
+            ..Default::default()
         };
 
         let inherited = effective_catalog_fields(&base, &placeholder, &adopted).unwrap();
@@ -1025,6 +1136,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some(base_id.to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let fields = MetadataTableStandardAttributes {
             code_length: Some(36),
@@ -1069,6 +1181,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: Some(missing.to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         };
         let base = ResolvedIndexes {
             object_refs: [(other.to_owned(), "Catalog.Renamed".to_owned())].into(),
@@ -1102,12 +1215,14 @@ mod effective_catalog_fields_regression {
                 properties: Vec::new(),
                 extended_object: Some(missing_base.to_owned()),
                 added_values: Vec::new(),
+                ..Default::default()
             },
             AdoptedHeader {
                 uuid: own_by_name.to_owned(),
                 properties: Vec::new(),
                 extended_object: None,
                 added_values: Vec::new(),
+                ..Default::default()
             },
         ];
         let base = ResolvedIndexes::default();
@@ -1154,6 +1269,7 @@ mod effective_catalog_fields_regression {
             properties: Vec::new(),
             extended_object: None,
             added_values: Vec::new(),
+            ..Default::default()
         };
         let provider: BaseIndexProvider = Arc::new(|| None);
         let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
@@ -1274,6 +1390,7 @@ pub fn export_active_extension_rows_to_source(
     let observed = match identity.storage_format {
         80_327 => InfobaseConfigSourceVersion::V2_20,
         80_501 => InfobaseConfigSourceVersion::V2_21,
+        80_504 => InfobaseConfigSourceVersion::V2_22,
         _ => bail!("unclassified active CAS archive profile"),
     };
     anyhow::ensure!(
@@ -2352,6 +2469,51 @@ mod tests {
         let stripped = without_schema_namespace(text);
         assert!(stripped.contains("<Form xmlns=\"a\" version=\"2.20\">"));
         assert!(stripped.contains("<Item xmlns:dcssch="));
+    }
+
+    #[test]
+    fn a_v4_adopted_descriptor_preserves_manual_checks_and_change_action() {
+        const UUID: &str = "10000000-0000-4000-8000-0000000000a1";
+        const PROP: &str = "5f0bd9b1-0000-4000-8000-0000000000a2";
+        const BASE: &str = "10000000-0000-4000-8000-0000000000a3";
+        let text = format!(
+            "{{1,{{5,{{4,{{1,0,{UUID}}},\"Template\",{{0}},\"\",1,2,{PROP},2,{EXTENDED_OBJECT_PROPERTY},2,{BASE},1,{PROP},3,{{\"Pattern\"}},1,{PROP},1}},0,2}},0}}"
+        );
+        let normalized = normalize_descriptor(&text).unwrap();
+        assert_eq!(normalized.adopted.len(), 1);
+        let header = &normalized.adopted[0];
+        assert_eq!(
+            header.action_on_configuration_object_missing.xml_name(),
+            "Warning"
+        );
+        assert_eq!(header.manual_check_properties, vec![PROP.to_owned()]);
+        assert_eq!(
+            header.action_on_configuration_extension_change_error,
+            Some(ActionOnConfigurationExtensionChangeError::Ignore)
+        );
+        assert_eq!(
+            header.properties,
+            vec![
+                (PROP.to_owned(), 2),
+                (EXTENDED_OBJECT_PROPERTY.to_owned(), 2),
+            ]
+        );
+        assert_eq!(header.added_values.len(), 1);
+        let tree = ibcmd_restructure::brace::parse_row(normalized.text.as_bytes()).unwrap();
+        let expected_header = ibcmd_restructure::brace::parse_row(
+            format!("{{4,{{1,0,{UUID}}},\"Template\",{{0}},\"\",0,0,{NIL_UUID},0,0,3}}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(tree.at(&[1, 1]), Some(&expected_header));
+        assert_eq!(
+            tree.at(&[1, 3])
+                .and_then(ibcmd_restructure::brace::Brace::as_atom),
+            Some("2")
+        );
+        assert_eq!(
+            normalize_reference_descriptor(&text).unwrap().0,
+            normalized.text
+        );
     }
 
     #[test]

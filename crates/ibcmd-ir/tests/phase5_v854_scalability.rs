@@ -57,6 +57,15 @@ fn all_16_object_kinds_resolve_and_validate_cleanly_for_v8_5_4() {
             assert_eq!(s_222.revision.revision_tag, "79");
             assert_eq!(s_222.revision.arity, s_221.revision.arity + 4);
             assert!(s_222.revision.slots.starts_with(s_221.revision.slots));
+        } else if kind == ObjectKind::CommonTemplate {
+            assert_eq!(s_221.revision.revision_tag, "4");
+            assert_eq!(s_222.revision.revision_tag, "5");
+        } else if s_221
+            .field(ibcmd_format_schema::basic_form::F_FORM_TYPE)
+            .is_some()
+        {
+            assert_eq!(s_221.revision.revision_tag, "14");
+            assert_eq!(s_222.revision.revision_tag, "15", "{kind:?} form revision");
         } else {
             assert_eq!(
                 s_222.revision.revision_tag, s_221.revision.revision_tag,

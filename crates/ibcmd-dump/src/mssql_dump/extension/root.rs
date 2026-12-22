@@ -42,6 +42,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use ibcmd_format_schema::extension_properties::CHECKED_MANUAL_STATE;
 use ibcmd_format_schema::{FieldId, ValueKind, ValueMap, configuration as cfg};
 
 use super::properties::{Meaning, meaning};
@@ -169,6 +170,7 @@ pub(crate) fn extension_root_xml(
     };
 
     // What the header lists.
+    let xml_222 = source_version == InfobaseConfigSourceVersion::V2_22;
     let mut adopted_names = Vec::<&'static str>::new();
     let mut states = Vec::<(&'static str, &'static str)>::new();
     let mut unknown = Vec::new();
@@ -183,6 +185,9 @@ pub(crate) fn extension_root_xml(
             Meaning::Property(name) => {
                 if *state != STATE_NOT_CONTROLLED {
                     adopted_names.push(name);
+                }
+                if xml_222 && *state == super::STATE_RECORDED && adopted.checks_manually(guid) {
+                    states.push((name, CHECKED_MANUAL_STATE));
                 }
             }
             Meaning::Block(name) => {
@@ -203,6 +208,13 @@ pub(crate) fn extension_root_xml(
             }
         }
     }
+    if xml_222 && !adopted.manual_checks_complete("Configuration", &states) {
+        return Err(ExtensionRootRejection::new(
+            uuid,
+            "extension_root_unsupported_manual_check",
+            "cannot project all CheckedManual properties".to_owned(),
+        ));
+    }
     // Whatever the order of the header list, the platform writes the states of
     // the root's modules, command interfaces and root asset blocks in one order.
     sort_root_states(&mut states);
@@ -215,6 +227,13 @@ pub(crate) fn extension_root_xml(
         "extension_root_invalid_purpose",
     )?;
     push_optional_simple_property_xml(&mut insert, "ConfigurationExtensionPurpose", Some(purpose));
+    if xml_222 {
+        push_optional_simple_property_xml(
+            &mut insert,
+            "ActionOnConfigurationObjectMissing",
+            Some(adopted.action_on_configuration_object_missing.xml_name()),
+        );
+    }
     let keep_mapping_raw = property(cfg::F_KEEP_MAPPING)?;
     let keep_mapping = match keep_mapping_raw {
         "0" => "false",
@@ -439,7 +458,7 @@ pub(crate) fn extension_root_xml(
         let interface = if paired {
             // Native V76 stores a pair: (3,3) Taxi, (3,6) 8.5+Taxi,
             // (2,2) Taxi+8.2. Use the same evidenced authority as CF roots.
-            refs::configuration_v76_interface_mode(text, uuid)
+            let mode = refs::configuration_v76_interface_mode(text, uuid)
                 .map_err(|error| {
                     ExtensionRootRejection::new(
                         uuid,
@@ -453,8 +472,19 @@ pub(crate) fn extension_root_xml(
                         "extension_root_unsupported_interface_mode",
                         "missing v76 InterfaceCompatibilityMode coordinates",
                     )
-                })?
-                .xml_name()
+                })?;
+            if !mode.supports_xml_dialect(source_version.as_str()) {
+                return Err(ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_unsupported_interface_mode",
+                    format!(
+                        "InterfaceCompatibilityMode {} is not supported in XML {}",
+                        mode.xml_name(),
+                        source_version.as_str()
+                    ),
+                ));
+            }
+            mode.xml_name()
         } else {
             enum_property(
                 cfg::F_INTERFACE_COMPAT_MODE,
@@ -729,6 +759,9 @@ mod tests {
         header
             .properties
             .push((interface.into(), super::super::STATE_RECORDED));
+        if dialect == "2.22" {
+            header.manual_check_properties.push(interface.to_owned());
+        }
         let module = header.uuid.clone();
         let context = ExtensionContext::new(normalized.adopted).with_root_header(Some(module));
         Ok((normalized.text, context))
@@ -754,7 +787,13 @@ mod tests {
             .map_err(|error| anyhow::anyhow!("{error}"))?
             .expect("compiled extension root");
             let exported = MetadataXml::parse(out.as_bytes())?;
+            let manual = "<xr:Property>InterfaceCompatibilityMode</xr:Property>\r\n\t\t\t\t<xr:State>CheckedManual</xr:State>";
+            assert_eq!(out.contains(manual), dialect == "2.22");
             let properties = exported.object()?.child("Properties").unwrap();
+            assert_eq!(
+                properties.child_text("ActionOnConfigurationObjectMissing"),
+                Some("Auto")
+            );
             assert_eq!(
                 properties.child_text("ConfigurationExtensionCompatibilityMode"),
                 Some(compatibility)
@@ -778,6 +817,52 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_root_222_recompiles_controlled_legacy_interface() -> anyhow::Result<()> {
+        use crate::mssql_dump::configuration_interface_pair_tests::tuple_mut;
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, ObjectXml,
+            brace::{Brace, parse_row, serialize},
+            root,
+            xml::MetadataXml,
+        };
+        use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
+
+        let (text, context) = compiled_extension_root("2.22", "Version8_5_4", "79")?;
+        let mut row = parse_row(text.as_bytes())?;
+        let fields = tuple_mut(&mut row);
+        fields[Layout::INTERFACE_MODE] = Brace::num(0);
+        fields[Layout::V76_INTERFACE_MODE] = Brace::num(0);
+        let xml = extension_root_xml(
+            &context,
+            &serialize(&row),
+            ROOT_UUID,
+            &BTreeMap::new(),
+            InfobaseConfigSourceVersion::V2_22,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .expect("compiled extension root");
+        let exported = MetadataXml::parse(xml.as_bytes())?;
+        let object = ObjectXml {
+            element: exported.object()?,
+            kind: "Configuration",
+            uuid: ROOT_UUID.into(),
+            name: "Probe".into(),
+            path: std::path::Path::new("Configuration.xml"),
+        };
+        let properties = object.element.child("Properties").unwrap();
+        assert!(properties.child("CompatibilityMode").is_none());
+        assert_eq!(
+            properties.child_text("InterfaceCompatibilityMode"),
+            Some("Version8_2")
+        );
+        let mut rebuilt = root::compile(&object, &DescriptorContext::standalone("2.22"))?;
+        let fields = tuple_mut(&mut rebuilt);
+        assert_eq!(fields[Layout::INTERFACE_MODE], Brace::num(0));
+        assert_eq!(fields[Layout::V76_INTERFACE_MODE], Brace::num(0));
         Ok(())
     }
 

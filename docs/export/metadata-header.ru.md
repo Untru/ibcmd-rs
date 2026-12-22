@@ -1,6 +1,6 @@
 # Заголовок метаданных (`MdObject`): спецификация проводного формата и ревизий
 
-Статус: **подтверждено платформенными образцами и тестами** для ревизий V0–V3.
+Статус: **подтверждено платформенными образцами и тестами** для ревизий V0–V4.
 Область: заголовок метаданных (`MdObject`, далее md-header) в строках
 дескрипторов метаданных CF/1CD/SQL. Документ описывает формат, а не текущее
 состояние миграции production-кода.
@@ -56,6 +56,8 @@ struct MdObjectHeader {
     extended_configuration_object: Option<Uuid>, // None == NIL UUID
     property_states: Vec<(Uuid, PropertyState)>,
     added_values: Vec<(Uuid, PropertyState, Brace)>,
+    manual_check_properties: Vec<Uuid>,      // V4 CheckedManual GUIDs
+    action_on_configuration_object_missing: ActionOnConfigurationObjectMissing,
 }
 ```
 
@@ -63,12 +65,19 @@ struct MdObjectHeader {
 
 | Поле | XML / EDT | Представление на проводе |
 |---|---|---|
-| `uuid` | атрибут `uuid` корня | `{0,0,<uuid>}` в V0, `{1,0,<uuid>}` в V2, V3 и фиксированной раскладке с тегом `4`. В V1 допустимы оба варианта. |
+| `uuid` | атрибут `uuid` корня | `{0,0,<uuid>}` в V0, `{1,0,<uuid>}` в V1–V4. В V1 допустимы оба варианта. |
 | `name` | `<Name>` / `<name>` | элемент 2 заголовка, строка в кавычках |
 | `synonym` | `<Synonym>` / `<synonym>` | элемент 3, локализованная строка |
 | `comment` | `<Comment>` / `<comment>` | элемент 4, строка в кавычках |
-| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | Элемент хвоста `belonging` (`0` для собственного объекта, `1` для заимствованного) в V1–V3 и фиксированной раскладке с тегом `4`. |
-| `extendedConfigurationObject` | `<ExtendedConfigurationObject>` / `<extendedConfigurationObject>` | хвост V2/V3 `extendedUuid` (`NIL` означает маппинг по тому же UUID) |
+| `objectBelonging` | `<ObjectBelonging>` / `<objectBelonging>` | Элемент хвоста `belonging` (`0` для собственного объекта, `1` для заимствованного) в V1–V4. |
+| `extendedConfigurationObject` | `<ExtendedConfigurationObject>` / `<extendedConfigurationObject>` | хвост V2–V4 `extendedUuid` (`NIL` означает маппинг по тому же UUID) |
+| `manual_check_properties` | `<xr:PropertyState>` с `<xr:State>CheckedManual</xr:State>` | хвост V4 `K, (propertyGUID) * K` |
+| `actionOnConfigurationObjectMissing` | `<ActionOnConfigurationObjectMissing>` | замыкающий код enum V4: `Error=0`, `Warning=1`, `Ignore=2`, `Auto=3` |
+
+`ActionOnConfigurationExtensionChangeError` не входит в заголовок: это
+замыкающее enum-поле `CommonTemplate` ревизии 5 и `BasicForm` ревизии 15
+(`Error=0`, `Warning=1`, `Ignore=2`), проецируемое в XML 2.22 как
+`<ActionOnConfigurationExtensionChangeError>`.
 
 В архивной модели классов `MdClass.xcore` (сравнивались версии EDT с 2020.1 по
 2026.1):
@@ -103,28 +112,28 @@ struct MdObjectHeader {
 | Identity | Форма | Допустима в |
 |---|---|---|
 | legacy | `{0,0,<uuid>}` | V0, V1 |
-| current | `{1,0,<uuid>}` | V1, V2, V3, фиксированная раскладка 8.5.4 |
+| current | `{1,0,<uuid>}` | V1, V2, V3, V4 |
 
 Писатель канонизирует identity в `{1,0,<uuid>}`. Legacy identity принимается
 только при чтении.
 
 ## 4. Таблица ревизий
 
-Таблица `MD_HEADER_REVISIONS` описывает ревизии V0–V3. Адаптер 8.5.4
-приводит к V3 одну фиксированную раскладку с тегом `4`. Неизвестные
-раскладки отклоняются.
+Таблица `MD_HEADER_REVISIONS` описывает ревизии V0–V4. V4 — переменная
+раскладка 8.5.4; каждый счётный раздел может быть непустым. Неизвестные
+ревизии и некорректные длины отклоняются.
 
 | Ревизия | Тег | Политика identity | Хвост после `comment` | Запись |
 |---|---:|---|---|---|
 | V0 | `0` | только legacy | нет | только чтение |
 | V1 | `1` | legacy или current | `belonging, N, (guid, state) * N` | только чтение |
 | V2 | `2` | только current | `belonging, N, (guid, state) * N, extendedUuid` | V2/V3 |
-| V3 | `3` | только current | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M` | V3 (каноническая) |
-| V4 (8.5.4) | `4` | только current | `belonging, 0, extendedUuid, 0, 0, 3` | адаптер описаний XML 2.22 |
+| V3 | `3` | только current | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M` | V3 (старые профили) |
+| V4 (8.5.4) | `4` | только current | `belonging, N, (guid, state) * N, extendedUuid, M, (guid, state, value) * M, K, (guid) * K, action` | V4 (`V8_5_4`) |
 
-Поддержка записи намеренно уже, чем чтения: legacy V0/V1 никогда не пишутся;
-канонический вывод — V3; V2 может писаться, когда этого требует target и в
-модели нет added values, которые V2 не умеет представить.
+Поддержка записи намеренно уже, чем чтения: legacy V0/V1 никогда не пишутся.
+`MdHeaderRevision::for_profile` выбирает V4 для `V8_5_4` и V3 для более
+ранних профилей; `WriteTarget::V4` также выбирает V4 напрямую.
 
 ## 5. Ревизия V0
 
@@ -344,7 +353,6 @@ Legacy GUID состояний, наблюдавшиеся в обычных з�
 ### Читатель
 
 Читатель обрабатывает секции в порядке, заданном таблицей ревизий.
-Перед поиском в таблице он применяет описанное ниже правило для тега `4`.
 
 1. разворачивает двухэлементную обёртку Configuration `{0,{...}}`;
 2. читает тег ревизии и выбирает спецификацию ревизии;
@@ -357,6 +365,8 @@ Legacy GUID состояний, наблюдавшиеся в обычных з�
      `Native` legacy-пары проверяются и отбрасываются;
    - `ExtendedObject` — декодирование UUID, NIL → `None`;
    - `AddedValues` — чтение `M` троек;
+   - `ManualCheckProperties` — чтение `K` UUID;
+   - `ActionOnConfigurationObjectMissing` — декодирование одного из `0..=3`;
 5. отклоняет любые неиспользованные поля в конце;
 6. проверяет канонические инварианты (форма UUID, конфликты состояний, GUID
    уведомлений, отсутствие расширительного хвоста у `Native`).
@@ -375,18 +385,26 @@ Legacy GUID состояний, наблюдавшиеся в обычных з�
   (например, added values при записи в V2); отдельная логика понижения не
   нужна.
 
-### Тег `4` в описаниях объектов 8.5.4
+### Переменная раскладка V4 в описаниях объектов 8.5.4
 
-Для тега `4` метод `decode_with_revision` принимает ровно 11 элементов.
-Он проверяет суффикс `0,3`, разбирает первые девять элементов по правилам
-V3 и возвращает ревизию V3. Оба счётчика при такой длине равны нулю.
-Заголовок не содержит пар состояний свойств и добавленных значений.
+V4 — не фиксированная раскладка из 11 элементов. Её длина:
 
-Оба варианта `WriteTarget` (V3 и V4) записывают заголовок V3. Вариант V4
-выбирает другую ревизию схемы для отбора полей. При компиляции описаний
-из XML 2.22 функция `descriptor_for_dialect` меняет тег распознанных
-девятиэлементных заголовков V3 на `4` и добавляет `0,3`. Более длинные
-заголовки заимствованных объектов остаются в V3.
+```text
+фиксированные поля 5 + 2 (belonging, N) + 2*N + 1 (extendedUuid) + 1 (M) + 3*M
+                    + 1 (K) + K + 1 (action)
+                  = 11 + 2*N + 3*M + K
+```
+
+В образцах расширений встречаются заголовки из 11 элементов (`N=M=K=0`),
+15 элементов (`N=2`, заимствованные `CommonTemplate`/`Language`), 21 элемента
+(`N=5`, `Configuration`) и 30 элементов (`K=1`, заимствованный `CommonModule`).
+
+Писатель выдаёт V4 для профиля `V8_5_4` (или при `WriteTarget::V4`), перенося
+список ручной проверки и enum-действие в хвост. При компиляции описаний из
+XML 2.22 `descriptor_for_dialect` преобразует состояния свойств
+`CheckedManual` в список `K`, а `<ActionOnConfigurationObjectMissing>` — в
+замыкающий код. Старые target-профили используют V3 и отбрасывают
+V4-специфичные поля проекцией.
 
 ## 11. Поведение платформы при повышении ревизий
 
@@ -417,8 +435,8 @@ V3 и возвращает ревизию V3. Оба счётчика при т�
 
 Отклоняются:
 
-- неизвестный тег ревизии или заголовок с тегом `4` неверной длины либо
-  с неверным суффиксом.
+- неизвестный тег ревизии, неизвестный код действия V4 или некорректные
+  счётные списки;
 - V0 с current identity `{1,0,U}` или любыми полями хвоста;
 - V1/V2/V3 с identity, запрещённой этой ревизией;
 - некорректная identity (неверная длина, элемент 1 не `0`, плохой UUID);
@@ -460,13 +478,16 @@ V3 и возвращает ревизию V3. Оба счётчика при т�
   - некорректные/неизвестные заголовки отклоняются;
   - legacy-ревизии только для чтения;
   - поля пилота Style и transient `style`/`suppressObject`;
-  - запись заголовка V3 для обоих вариантов `WriteTarget`.
-- `crates/ibcmd-schema/src/metadata_record_upgrades.rs` задаёт раскладку
-  `file_854` для `crates/ibcmd-metadata-model/src/metadata_model/mod.rs`.
-- В `crates/ibcmd-ir/tests/simple_flat_mdobjects.rs` тест создаёт запись
-  `CommonTemplate` с тегом записи `5` и тегом заголовка `4`. Тесты кодеков
-  XML и EDT проверяют отбор полей на синтетических свойствах V4.
-  Платформенные образцы ниже охватывают ревизии V0–V3.
+  - переменные заголовки V4: native, adopted с `N`, `M` и `K`, round-trip
+    enum действия, проекция в V3 и выбор target-профилем.
+- В `crates/ibcmd-ir/tests/simple_flat_mdobjects.rs` тест создаёт записи
+  `CommonTemplate` с тегом записи `5` и заголовком `4`, а также проверяет
+  `Role` ревизии 6 в 8.5.4 с заголовком V4. Тесты кодеков XML и EDT проверяют
+  отбор полей на синтетических свойствах V4.
+- Тесты расширений в `crates/ibcmd-dump/src/mssql_dump/extension/` и
+  `src/extension/build.rs` покрывают XML 2.22 `ActionOnConfigurationObjectMissing`,
+  `ActionOnConfigurationExtensionChangeError`, `CheckedManual` и round-trip
+  заголовков V4.
 - Модульные тесты в `crates/ibcmd-format-schema/src/md_object.rs`:
   полнота таблицы ревизий, наследование/transient-поля Style, проекция
   ревизий схемы.
@@ -484,6 +505,7 @@ V3 и возвращает ревизию V3. Оба счётчика при т�
 | V2 образец A | `{2,{1,0,U},Name,Syn,Comment,0,N,pairs,<nil>}` | 85 заголовков (79 пустых, 6 с парами) | все декодируются; 85/85 сравнение с платформенной пересборкой; 0 расхождений |
 | V2 образец B | та же V2-раскладка, более новые версии записей | 85 заголовков | тот же результат; 0 расхождений |
 | V3 | `{3,{1,0,U},Name,Syn,Comment,0,0,<nil>,0}` | 85 заголовков | все канонические; 0 расхождений |
+| V4 образец (8.5.4) | `{4,{1,0,U},Name,Syn,Comment,0,0,<nil>,0,0,3}` и переменные adopted-хвосты с `K` и action | конфигурация из 6 ролей и CFE расширения | все декодируются/экспортируются; 6/6 XML `CommonTemplate` совпадают с эталоном, ревизия Role остаётся 6 |
 
 Evidence платформенного XML round-trip (StyleItem; приватные UUID опущены):
 

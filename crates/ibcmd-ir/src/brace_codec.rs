@@ -6,7 +6,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_format_schema::{
     BraceSlot, DESIGN_TIME_REFERENCE_CLASS_ID, ObjectKind, ProfileId, ResolvedSchema,
-    SlotAccounting, ValueKind, form as form_schema,
+    SlotAccounting, ValueKind, form as form_schema, role,
 };
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
 use ibcmd_restructure::brace_list;
@@ -1044,7 +1044,10 @@ pub fn encode_tuple(
         object,
         schema,
         resolver,
-        ibcmd_format_schema::md_object::WriteTarget::V3,
+        ibcmd_format_schema::md_object::WriteTarget {
+            schema: ibcmd_format_schema::SchemaRevision::V3,
+            header: ibcmd_format_schema::md_object::MdHeaderRevision::for_profile(schema.profile),
+        },
     )
 }
 
@@ -1081,7 +1084,10 @@ pub fn encode_configuration_storage(
         object,
         schema,
         resolver,
-        ibcmd_format_schema::md_object::WriteTarget::V3,
+        ibcmd_format_schema::md_object::WriteTarget {
+            schema: ibcmd_format_schema::SchemaRevision::V3,
+            header: ibcmd_format_schema::md_object::MdHeaderRevision::for_profile(schema.profile),
+        },
         deferred,
     )
 }
@@ -1132,8 +1138,11 @@ fn encode_tuple_with_deferred(
                 }
             }
             SlotAccounting::AttributeBody => {
-                tuple_items.push(crate::db_object_codec::encode_attribute_body(
-                    object, schema, resolver,
+                tuple_items.push(crate::db_object_codec::encode_attribute_body_to(
+                    object,
+                    schema,
+                    resolver,
+                    target.header,
                 )?);
             }
             SlotAccounting::HandlerModule(field_id) => {
@@ -1448,7 +1457,7 @@ pub fn encode_language_row(
     encode_standard_row(object, profile, resolver)
 }
 
-/// Decodes a complete `Role` descriptor row `{1, {6, <header>, 1, 0, 0|1}, 0}`.
+/// Decodes a complete `Role` descriptor row `{1, {6, <header>, b1, b2, b3}, 0}`.
 pub fn decode_role_row(
     row: &Brace,
     profile: ProfileId,
@@ -1464,21 +1473,49 @@ pub fn decode_role_row(
     }
     let schema = ResolvedSchema::resolve_cached(ObjectKind::Role, profile);
     let payload = as_list(&root[1], "Role payload")?;
-    let rev = if payload.get(4).and_then(Brace::as_atom) == Some("1") {
-        &ibcmd_format_schema::role::REV_6_ALT_SPEC
-    } else {
-        &ibcmd_format_schema::role::REV_6_SPEC
-    };
-    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+    if payload.len() != role::REV_6_SPEC.arity {
+        bail!("Role payload must have {} members", role::REV_6_SPEC.arity);
+    }
+    let mut decoded = decode_tuple_with_revision(&root[1], schema, &role::REV_6_SPEC, resolver)?;
+    let flags = &payload[role::INTERNAL_FLAGS_START..];
+    for (offset, (field, default)) in role::INTERNAL_FLAGS.into_iter().enumerate() {
+        let value = crate::typed_value::decode_bool_wire(&flags[offset])
+            .with_context(|| format!("Role internal flag {}", offset + 1))?;
+        if value != default {
+            decoded.set(field, IrValue::Bool(value));
+        }
+    }
+    Ok(decoded)
 }
 
-/// Encodes an `IrObject` as the canonical `Role` descriptor row `{1, {6, <header>, 1, 0, 0}, 0}`.
+/// Encodes an `IrObject` as a `Role` descriptor row
+/// `{1, {6, <header>, b1, b2, b3}, 0}`. Missing internal flags emit the
+/// canonical `1,0,0` defaults; flags decoded from a stored row are preserved.
 pub fn encode_role_row(
     object: &IrObject,
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    encode_standard_row(object, profile, resolver)
+    let mut row = encode_standard_row(object, profile, resolver)?;
+    let root = row
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("Role row must be a list"))?;
+    let [_, Brace::List(payload), _] = root.as_mut_slice() else {
+        bail!("Role payload must be a list");
+    };
+    if payload.len() != role::REV_6_SPEC.arity {
+        bail!("Role payload must have {} members", role::REV_6_SPEC.arity);
+    }
+    let flags = &mut payload[role::INTERNAL_FLAGS_START..];
+    for (slot, (field, default)) in flags.iter_mut().zip(role::INTERNAL_FLAGS) {
+        let value = match object.get(field) {
+            Some(IrValue::Bool(value)) => *value,
+            Some(other) => bail!("Role.{} must be a boolean, got {:?}", field.0, other),
+            None => default,
+        };
+        *slot = Brace::flag(value);
+    }
+    Ok(row)
 }
 
 /// Decodes a historical rev `3` or current rev `4` `CommonPicture` descriptor row
@@ -1537,11 +1574,35 @@ pub fn decode_common_template_row(
     )?;
     let rev = ibcmd_format_schema::common_template::record_revision(tag)
         .ok_or_else(|| anyhow!("unsupported CommonTemplate record revision `{tag}`"))?;
-    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonTemplate, profile);
-    decode_tuple_with_revision(&root[1], schema, rev, resolver)
+    let stored_profile = if rev == &ibcmd_format_schema::common_template::REV_5_SPEC {
+        profile.max(ProfileId::V8_5_4)
+    } else {
+        profile
+    };
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::CommonTemplate, stored_profile);
+    let mut object = decode_tuple_with_revision(&root[1], schema, rev, resolver)?;
+    project_extension_actions(&mut object, profile);
+    Ok(object)
 }
 
-/// Encodes an `IrObject` as the canonical rev `4` `CommonTemplate` descriptor row.
+// Both descriptor readers can use a newer schema than the requested profile.
+// Only project the public fields. Keep the stored header for later rewrites.
+pub(crate) fn project_extension_actions(object: &mut IrObject, profile: ProfileId) {
+    use ibcmd_format_schema::md_object::{
+        F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR, F_ACTION_ON_CONFIGURATION_OBJECT_MISSING,
+    };
+
+    if profile < ProfileId::V8_5_4 {
+        object
+            .fields
+            .remove(&F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR);
+        object
+            .fields
+            .remove(&F_ACTION_ON_CONFIGURATION_OBJECT_MISSING);
+    }
+}
+
+/// Encodes a `CommonTemplate` row using the revision selected by the profile.
 pub fn encode_common_template_row(
     object: &IrObject,
     profile: ProfileId,
@@ -2267,6 +2328,19 @@ fn populate_md_header_fields(
                     object.set(spec.id, IrValue::Uuid(base.clone()));
                 }
             }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing
+                if header.belonging == crate::md_header::ObjectBelonging::Adopted =>
+            {
+                object.set(
+                    spec.id,
+                    IrValue::Enum(Some(
+                        header
+                            .action_on_configuration_object_missing
+                            .xml_name()
+                            .to_owned(),
+                    )),
+                );
+            }
             _ => {}
         }
     }
@@ -2321,6 +2395,17 @@ fn build_md_header_from_ir(
                     && !value.is_empty()
                 {
                     header.extended_configuration_object = Some(value.to_owned());
+                }
+            }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing => {
+                if let Some(value) = object.get(spec.id).and_then(IrValue::as_str) {
+                    header.action_on_configuration_object_missing =
+                        crate::md_header::ActionOnConfigurationObjectMissing::from_xml(value)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown ActionOnConfigurationObjectMissing {value:?}"
+                                )
+                            })?;
                 }
             }
             _ => {}
@@ -3105,7 +3190,7 @@ fn patch_header_field(
     };
     if !matches!(
         inner.first(),
-        Some(Brace::Atom(a)) if matches!(a.as_str(), "0" | "1" | "2" | "3")
+        Some(Brace::Atom(a)) if matches!(a.as_str(), "0" | "1" | "2" | "3" | "4")
     ) || inner.len() < 5
     {
         bail!("{label}: malformed metadata header");

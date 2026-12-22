@@ -187,8 +187,6 @@ pub(crate) fn compile_admitted(
 /// and duplicate classes. EDS also requires exactly the declared classes,
 /// unsigned member counts and a wrapped native header with the literal tail.
 fn admit_root(row: &Brace, object: &IrObject) -> Result<()> {
-    use ibcmd_schema::metadata_record_upgrades::file_854::HEADER_MEMBERS;
-
     let Some([_, _, count, collections @ ..]) = row.as_list() else {
         bail!("ExternalDataSource invalid outer layout");
     };
@@ -206,13 +204,15 @@ fn admit_root(row: &Brace, object: &IrObject) -> Result<()> {
         .and_then(Brace::as_list)
         .filter(|fields| header_layout(fields))
         .context("ExternalDataSource invalid identity wrapper")?;
+    let decoded = ibcmd_ir::md_header::MdObjectHeader::decode(&Brace::List(header.to_vec()))?;
     ensure!(
-        header[..HEADER_MEMBERS].ends_with(&[
-            Brace::num(0),
-            Brace::num(0),
-            Brace::nil_uuid(),
-            Brace::num(0),
-        ]),
+        decoded.belonging == ibcmd_ir::md_header::ObjectBelonging::Native
+            && decoded.extended_configuration_object.is_none()
+            && decoded.property_states.is_empty()
+            && decoded.added_values.is_empty()
+            && decoded.manual_check_properties.is_empty()
+            && decoded.action_on_configuration_object_missing
+                == ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::Auto,
         "ExternalDataSource invalid header identity/tail"
     );
     let head = object.header.as_ref().context("missing EDS header")?;

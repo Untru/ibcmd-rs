@@ -567,6 +567,7 @@ pub(crate) fn db_control_id(kind: ObjectKind, field: &FieldSpec) -> Option<&'sta
             | BraceSlot::HeaderName
             | BraceSlot::HeaderComment
             | BraceSlot::HeaderBelonging
+            | BraceSlot::HeaderActionOnConfigurationObjectMissing
     ) || extension_properties::always_printed_properties(kind.xml_name())
         .contains(&field.xml.tag)
         || extension_properties::adopted_omitted_properties(kind.xml_name())
@@ -612,6 +613,13 @@ pub(crate) fn header_from_fields(
         && !value.eq_ignore_ascii_case("00000000-0000-0000-0000-000000000000")
     {
         header.extended_configuration_object = Some(value.to_ascii_lowercase());
+    }
+    if let Some(value) =
+        slot_value(BraceSlot::HeaderActionOnConfigurationObjectMissing).and_then(IrValue::as_str)
+    {
+        header.action_on_configuration_object_missing =
+            crate::md_header::ActionOnConfigurationObjectMissing::from_xml(value)
+                .unwrap_or_default();
     }
     if object.adopted_db_extension().is_some() {
         // In Designer XML a checked scalar is the property itself. State 0
@@ -764,8 +772,11 @@ impl IrObject {
         if extension.is_some()
             && let Some(header) = &self.header
         {
-            if !header.added_values.is_empty() {
-                bail!("{:?}: added values require the CFE projection", self.kind);
+            if !header.added_values.is_empty() || !header.manual_check_properties.is_empty() {
+                bail!(
+                    "{:?}: added values and manual checks require the CFE projection",
+                    self.kind
+                );
             }
             for (guid, state) in &header.property_states {
                 if *state == PropertyState::Extended

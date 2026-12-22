@@ -37,7 +37,8 @@ use ibcmd_format_schema::common_command::{
 use ibcmd_format_schema::extension_properties::tabular_section_inherits_line_number_length;
 use ibcmd_format_schema::external_data_source as eds;
 use ibcmd_format_schema::md_object::{
-    F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdHeaderRevision,
+    F_ACTION_ON_CONFIGURATION_OBJECT_MISSING, F_COMMENT, F_EXTENDED_OBJECT, F_NAME,
+    F_OBJECT_BELONGING, F_SYNONYM, MdHeaderRevision,
 };
 use ibcmd_format_schema::{
     BraceSlot, DESIGN_TIME_REFERENCE_CLASS_ID, FieldId, ObjectKind, ProducedTypeSpec, ProfileId,
@@ -791,12 +792,14 @@ pub fn encode_db_object_row_with_builtins(
                 owner_items.push(Brace::atom(revision.revision_tag));
             }
             SlotAccounting::Header => {
-                owner_items
-                    .push(build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?);
+                owner_items.push(
+                    build_header_from_ir(object, schema)?
+                        .encode_to(MdHeaderRevision::for_profile(profile))?,
+                );
             }
             SlotAccounting::WrappedHeader => {
-                let header =
-                    build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?;
+                let header = build_header_from_ir(object, schema)?
+                    .encode_to(MdHeaderRevision::for_profile(profile))?;
                 owner_items.push(brace_list![Brace::num(0), header]);
             }
             SlotAccounting::GeneratedTypeId(category) => {
@@ -1482,7 +1485,22 @@ pub fn encode_attribute_body(
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    let header = build_header_from_ir(object, schema)?.encode_to(MdHeaderRevision::V3)?;
+    encode_attribute_body_to(
+        object,
+        schema,
+        resolver,
+        MdHeaderRevision::for_profile(schema.profile),
+    )
+}
+
+/// Encodes the shared attribute body with an explicit header wire revision.
+pub fn encode_attribute_body_to(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    header_revision: MdHeaderRevision,
+) -> Result<Brace> {
+    let header = build_header_from_ir(object, schema)?.encode_to(header_revision)?;
     let pattern = match object.get(F_TYPE).and_then(IrValue::as_type_pattern) {
         Some(p) => p.clone(),
         None if object.kind == ObjectKind::Constant && object.is_adopted() => {
@@ -1947,7 +1965,10 @@ pub fn encode_tabular_section_item(
         Brace::uuid(&ts_gen.value_id),
         Brace::uuid(&row_gen.type_id),
         Brace::uuid(&row_gen.value_id),
-        brace_list![Brace::num(0), header.encode_to(MdHeaderRevision::V3)?],
+        brace_list![
+            Brace::num(0),
+            header.encode_to(MdHeaderRevision::for_profile(profile))?
+        ],
         fill_checking,
         std_attrs,
         tool_tip,
@@ -2175,8 +2196,10 @@ pub fn decode_form_descriptor_row(
         )
     })?;
     // A newer stored descriptor can be exported to 2.20 only if its
-    // interface mode can be omitted without loss.
-    let schema = ResolvedSchema::resolve_cached(kind, profile.max(ProfileId::V8_5_1));
+    // interface mode can be omitted without loss. The rev-15 trailing action
+    // is declared only by the V8_5_4 schema, so decode it before projecting.
+    let stored_profile = profile.max(ProfileId::V8_5_4);
+    let schema = ResolvedSchema::resolve_cached(kind, stored_profile);
     let mut object =
         decode_tuple_with_revision(inner, schema, rev, &crate::ir::MapResolver::default())?;
     if profile < ProfileId::V8_5_1 {
@@ -2185,6 +2208,7 @@ pub fn decode_form_descriptor_row(
             .fields
             .remove(&basic_form::F_USE_IN_INTERFACE_COMPATIBILITY_MODE);
     }
+    crate::brace_codec::project_extension_actions(&mut object, profile);
     Ok(object)
 }
 
@@ -2258,6 +2282,19 @@ fn populate_header_fields(object: &mut IrObject, header: &MdObjectHeader, schema
                     object.set(spec.id, IrValue::Uuid(base.clone()));
                 }
             }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing
+                if header.belonging == ObjectBelonging::Adopted =>
+            {
+                object.set(
+                    spec.id,
+                    IrValue::Enum(Some(
+                        header
+                            .action_on_configuration_object_missing
+                            .xml_name()
+                            .to_owned(),
+                    )),
+                );
+            }
             _ => {}
         }
     }
@@ -2302,6 +2339,18 @@ fn build_header_from_ir(object: &IrObject, schema: &ResolvedSchema) -> Result<Md
                     && !value.eq_ignore_ascii_case(NIL_UUID)
                 {
                     header.extended_configuration_object = Some(value.to_ascii_lowercase());
+                }
+            }
+            BraceSlot::HeaderActionOnConfigurationObjectMissing => {
+                if let Some(value) = object
+                    .get(F_ACTION_ON_CONFIGURATION_OBJECT_MISSING)
+                    .and_then(IrValue::as_str)
+                {
+                    header.action_on_configuration_object_missing =
+                        crate::md_header::ActionOnConfigurationObjectMissing::from_xml(value)
+                            .ok_or_else(|| {
+                                anyhow!("unknown ActionOnConfigurationObjectMissing {value:?}")
+                            })?;
                 }
             }
             _ => {}

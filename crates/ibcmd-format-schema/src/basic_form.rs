@@ -6,8 +6,8 @@
 
 use crate::basic_db_object::{bool_field, enum_field};
 use crate::md_object::{
-    ClassSchema, F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdClass,
-    TransientField,
+    ClassSchema, F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR, F_COMMENT, F_EXTENDED_OBJECT,
+    F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdClass, TransientField,
 };
 use crate::{
     BaseObjectSchema, BraceSlot, DeltaField, EdtBinding, EdtListMode, EnumEntry, FieldId,
@@ -323,7 +323,7 @@ const REV_15_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_FORM_TYPE),
     SlotAccounting::Field(F_USE_PURPOSES),
     SlotAccounting::Field(F_USE_IN_INTERFACE_COMPATIBILITY_MODE),
-    SlotAccounting::ConstDefault("1"),
+    SlotAccounting::Field(F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR),
 ];
 
 /// Five-field records found with a separate presentation in older wrappers.
@@ -372,17 +372,34 @@ const V8_5_1_ADDED: &[DeltaField] = &[DeltaField {
     edt_anchor: Some(OrderAnchor::After("usePurposes")),
 }];
 
-pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
-    profile: ProfileId::V8_5_1,
-    revision_override: Some(RevisionSpec {
-        revision_tag: "14",
-        arity: 6,
-        slots: REV_14_SLOTS,
-    }),
-    added_fields: V8_5_1_ADDED,
-    override_fields: &[],
-    compatibility_rules: &[],
-}];
+pub const DELTAS: &[ProfileDelta] = &[
+    ProfileDelta {
+        profile: ProfileId::V8_5_1,
+        revision_override: Some(RevisionSpec {
+            revision_tag: "14",
+            arity: 6,
+            slots: REV_14_SLOTS,
+        }),
+        added_fields: V8_5_1_ADDED,
+        override_fields: &[],
+        compatibility_rules: &[],
+    },
+    ProfileDelta {
+        profile: ProfileId::V8_5_4,
+        revision_override: Some(RevisionSpec {
+            revision_tag: "15",
+            arity: 7,
+            slots: REV_15_SLOTS,
+        }),
+        added_fields: &[DeltaField {
+            spec: crate::md_object::ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_FIELD,
+            xml_anchor: OrderAnchor::After("ActionOnConfigurationObjectMissing"),
+            edt_anchor: None,
+        }],
+        override_fields: &[],
+        compatibility_rules: &[],
+    },
+];
 
 const fn form_base(kind: ObjectKind) -> BaseObjectSchema {
     BaseObjectSchema {

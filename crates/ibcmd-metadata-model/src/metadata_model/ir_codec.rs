@@ -301,38 +301,6 @@ fn encode_db_row(
     db_object_codec::encode_db_object_row(object, spec, profile, compat, resolver)
 }
 
-/// Projects measured 8.5.4 rev-4 md headers (`{4, ..., 0, 3}`) inside a row
-/// down to canonical V3 (`{3, ...}`) before decoding through `ibcmd-ir`.
-fn normalize_854_headers(node: &Brace) -> Cow<'_, Brace> {
-    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
-    let Brace::List(items) = node else {
-        return Cow::Borrowed(node);
-    };
-    if items.first() == Some(&Brace::num(layout::NEW_HEADER_REVISION))
-        && export::values::header_layout(items)
-    {
-        let mut v3 = items[..layout::HEADER_MEMBERS].to_vec();
-        v3[0] = Brace::num(layout::HEADER_REVISION);
-        return Cow::Owned(Brace::List(v3));
-    }
-    // Normal headers need no allocation. Start copying the path only at
-    // the first changed child, keeping already visited siblings intact.
-    let mut out: Option<Vec<Brace>> = None;
-    for (index, item) in items.iter().enumerate() {
-        match normalize_854_headers(item) {
-            Cow::Borrowed(_) if out.is_none() => {}
-            normalized => out
-                .get_or_insert_with(|| {
-                    let mut children = Vec::with_capacity(items.len());
-                    children.extend_from_slice(&items[..index]);
-                    children
-                })
-                .push(normalized.into_owned()),
-        }
-    }
-    out.map_or(Cow::Borrowed(node), |items| Cow::Owned(Brace::List(items)))
-}
-
 pub(crate) fn decode_row_ir(
     codec: IrCodec,
     row: &Brace,
@@ -340,8 +308,6 @@ pub(crate) fn decode_row_ir(
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
     use ibcmd_ir::brace_codec as bc;
-    let normalized = normalize_854_headers(row);
-    let row = normalized.as_ref();
     match codec {
         IrCodec::CommonModule => bc::decode_common_module_row(row, profile, resolver),
         IrCodec::CommonCommand => bc::decode_common_command_row(row, profile, resolver),
@@ -609,11 +575,7 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             "an owned Template's full name starts with its owner's, which its row does not hold"
         ),
         IrCodec::Subsystem => {
-            let normalized = normalize_854_headers(row);
-            ibcmd_ir::brace_codec::decode_subsystem_header_only(
-                normalized.as_ref(),
-                ProfileId::V8_3_27,
-            )?
+            ibcmd_ir::brace_codec::decode_subsystem_header_only(row, ProfileId::V8_3_27)?
         }
         IrCodec::Db(kind) => db_object_codec::decode_db_object_names(
             row,
@@ -626,17 +588,17 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             &NamesPassStyleResolver::default(),
         )?,
         IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
-            normalize_854_headers(row).as_ref(),
+            row,
             ProfileId::V8_3_27,
             &RawUnresolvedResolver,
         )?,
         IrCodec::FilterCriterion => ibcmd_ir::brace_codec::decode_filter_criterion_names(
-            normalize_854_headers(row).as_ref(),
+            row,
             ProfileId::V8_3_27,
             &RawUnresolvedResolver,
         )?,
         IrCodec::SettingsStorage => ibcmd_ir::brace_codec::decode_settings_storage_names(
-            normalize_854_headers(row).as_ref(),
+            row,
             ProfileId::V8_3_27,
             &RawUnresolvedResolver,
         )?,
@@ -724,11 +686,9 @@ impl DeferredDescriptor {
             IrCodec::StyleItem | IrCodec::PaletteColor => {
                 decode_row_ir(codec, row, profile, &style)
             }
-            IrCodec::Subsystem => ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(
-                normalize_854_headers(row).as_ref(),
-                profile,
-                &capture,
-            ),
+            IrCodec::Subsystem => {
+                ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
+            }
             IrCodec::CommonCommand
             | IrCodec::CommandGroup
             | IrCodec::Bot
@@ -893,6 +853,29 @@ mod tests {
     use ibcmd_ir::{IrValue, MapResolver};
 
     #[test]
+    fn common_template_names_validate_the_stored_action() -> Result<()> {
+        use crate::metadata_model::brace::parse_row;
+
+        let uuid = "11111111-0000-4000-8000-000000000001";
+        let header = ibcmd_ir::md_header::MdObjectHeader::native(uuid, "Sample", vec![], "");
+        let row = |tag, suffix: &str| {
+            let revision = if tag == 5 {
+                ibcmd_format_schema::md_object::MdHeaderRevision::V4
+            } else {
+                ibcmd_format_schema::md_object::MdHeaderRevision::V3
+            };
+            let stored = crate::metadata_model::brace::serialize(&header.encode_to(revision)?);
+            parse_row(format!("{{1,{{{tag},{stored},0{suffix}}},0}}").as_bytes())
+        };
+        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2")] {
+            let names = export::object_names("CommonTemplate", &row(tag, suffix)?)?;
+            assert_eq!(names.full_name, "CommonTemplate.Sample");
+        }
+        assert!(export::object_names("CommonTemplate", &row(5, ",3")?).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn style_revision_three_round_trips_as_an_independent_ir_leaf() -> Result<()> {
         use crate::metadata_model::{
             brace::parse_row, compile_descriptor, descriptor_for_dialect, types::tests::element,
@@ -922,7 +905,8 @@ mod tests {
                 xml.as_bytes(),
                 &DescriptorContext::standalone(version),
             )?)?;
-            assert_eq!(row, descriptor_for_dialect(expected.clone(), version));
+            let expected_for_profile = descriptor_for_dialect(expected.clone(), version);
+            assert_eq!(row, expected_for_profile);
             let (names, rendered) = export::prepare_independent_xml("Style", &row, version)
                 .expect("Style exports without the name index");
             assert_eq!(names.full_name, "Style.Main");
@@ -936,7 +920,7 @@ mod tests {
             let decoded = decode_edt_mdo(edt.as_bytes(), ObjectKind::Style, profile)?;
             assert_eq!(
                 encode_row_ir(codec, &decoded, profile, &resolver)?,
-                expected
+                expected_for_profile
             );
         }
         Ok(())

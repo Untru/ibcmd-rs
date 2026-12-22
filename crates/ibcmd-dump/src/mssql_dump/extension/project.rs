@@ -17,20 +17,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_format_schema::extension_properties::{EXTENDED_OBJECT_PREDECESSOR, meaning_for_state};
+use ibcmd_format_schema::extension_properties::{
+    CHECKED_MANUAL_STATE, EXTENDED_OBJECT_PREDECESSOR,
+    action_on_configuration_extension_change_error_xml_line,
+    action_on_configuration_object_missing_xml_line, is_form_element, is_manual_check_property,
+    is_template_type_element, is_xml_2_22_document, meaning_for_state,
+};
 
 use super::properties::{
     Meaning, allows_uncontrolled_property, always_printed_states, suppresses_empty_extended_state,
 };
-use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY};
+use super::{
+    AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOT_CONTROLLED, STATE_NOTIFY,
+    STATE_RECORDED,
+};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
 /// object.
 pub(crate) fn project_object_xml(xml: &str, context: &ExtensionContext) -> Result<String> {
+    let xml_2_22 = is_xml_2_22_document(xml);
     let lines: Vec<&str> = xml.split("\r\n").collect();
     let projector = Projector {
         lines,
         context,
+        xml_2_22,
         adopted_seen: std::cell::Cell::new(0),
     };
     let mut output = Vec::with_capacity(projector.lines.len() + 16);
@@ -44,6 +54,7 @@ pub(crate) fn project_object_xml(xml: &str, context: &ExtensionContext) -> Resul
 struct Projector<'a> {
     lines: Vec<&'a str>,
     context: &'a ExtensionContext,
+    xml_2_22: bool,
     adopted_seen: std::cell::Cell<usize>,
 }
 
@@ -278,7 +289,10 @@ impl Projector<'_> {
                 Meaning::ExtendedObject => extended_object = true,
                 Meaning::Property(name) | Meaning::PropertyWithState(name) => {
                     printed.insert(name);
-                    if matches!(meaning, Meaning::PropertyWithState(_)) && *state == STATE_EXTENDED
+                    if self.xml_2_22 && header.checks_manually(guid) && *state == STATE_RECORDED {
+                        states.push((name, CHECKED_MANUAL_STATE));
+                    } else if matches!(meaning, Meaning::PropertyWithState(_))
+                        && *state == STATE_EXTENDED
                     {
                         // An empty controlled default form is written without
                         // an Extended state by the platform, even when its
@@ -314,14 +328,25 @@ impl Projector<'_> {
                         .added_values
                         .iter()
                         .find(|(added, _, _)| added == guid);
+                    let manual = self.xml_2_22
+                        && header.checks_manually(guid)
+                        && is_manual_check_property(meaning);
                     match added {
                         // The extension adds to the value: it keeps the value
                         // it was made against beside the addition unless the
                         // property is extended outright (state 3).
                         Some((_, _, value)) => {
                             multi_values.insert(name, (value.clone(), *state != STATE_EXTENDED));
-                            states.push((name, "MultiState"));
+                            states.push((
+                                name,
+                                if manual {
+                                    CHECKED_MANUAL_STATE
+                                } else {
+                                    "MultiState"
+                                },
+                            ));
                         }
+                        None if manual => states.push((name, CHECKED_MANUAL_STATE)),
                         None if *state == STATE_EXTENDED => bail!(
                             "adopted {element} {}: {name} is extended but the header holds no added value",
                             header.uuid
@@ -331,6 +356,12 @@ impl Projector<'_> {
                     printed.insert(name);
                 }
             }
+        }
+        if self.xml_2_22 && !header.manual_checks_complete(&element, &states) {
+            bail!(
+                "adopted {element} {}: cannot project all CheckedManual properties",
+                header.uuid
+            );
         }
         // The stored UUID still identifies the base for inherited metadata.
         // MdExtensionObjectWriter.isEnabledExtendedConfigurationObjectProperty
@@ -388,6 +419,7 @@ impl Projector<'_> {
             pad(2)
         ));
         let mut seen = BTreeSet::<String>::new();
+        let mut missing_action_written = false;
         let mut index = properties_start + 1;
         while index < properties_end {
             let line = self.lines[index];
@@ -445,6 +477,44 @@ impl Projector<'_> {
                 output.push(format!(
                     "{}<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>",
                     pad(2)
+                ));
+                if self.xml_2_22 {
+                    output.push(action_on_configuration_object_missing_xml_line(
+                        &pad(2),
+                        header.action_on_configuration_object_missing,
+                    ));
+                    missing_action_written = true;
+                    if is_form_element(&element) {
+                        output.push(action_on_configuration_extension_change_error_xml_line(
+                            &pad(2),
+                            header
+                                .action_on_configuration_extension_change_error
+                                .unwrap_or_default(),
+                        ));
+                    }
+                }
+            } else if tag == EXTENDED_OBJECT_PREDECESSOR && self.xml_2_22 && !missing_action_written
+            {
+                output.push(action_on_configuration_object_missing_xml_line(
+                    &pad(2),
+                    header.action_on_configuration_object_missing,
+                ));
+                missing_action_written = true;
+                if is_form_element(&element) {
+                    output.push(action_on_configuration_extension_change_error_xml_line(
+                        &pad(2),
+                        header
+                            .action_on_configuration_extension_change_error
+                            .unwrap_or_default(),
+                    ));
+                }
+            }
+            if self.xml_2_22 && is_template_type_element(&element, tag) {
+                output.push(action_on_configuration_extension_change_error_xml_line(
+                    &pad(2),
+                    header
+                        .action_on_configuration_extension_change_error
+                        .unwrap_or_default(),
                 ));
             }
             index = child_end + 1;
@@ -613,6 +683,9 @@ fn push_property_state(pad: &str, name: &str, state: &str, output: &mut Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mssql_dump::extension::{
+        ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
+    };
 
     fn context(header: AdoptedHeader) -> ExtensionContext {
         ExtensionContext::new([header])
@@ -628,6 +701,7 @@ mod tests {
             ],
             extended_object: Some("640d7486-8abd-40aa-a244-2ed899b7225a".to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -711,6 +785,7 @@ mod tests {
                 .collect(),
             extended_object: Some("640d7486-8abd-40aa-a244-2ed899b7225a".to_owned()),
             added_values: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -739,6 +814,10 @@ mod tests {
         )));
         assert!(projected.contains("<xr:Property>Template</xr:Property>"));
         assert!(projected.contains("<xr:State>Extended</xr:State>"));
+        let xml_222 = xml.replace("<MetaDataObject>", "<MetaDataObject version=\"2.22\">");
+        let nested = project_object_xml(&xml_222, &context(adopted.clone())).unwrap();
+        assert!(nested.contains("<ActionOnConfigurationObjectMissing>Auto"));
+        assert!(!nested.contains("ActionOnConfigurationExtensionChangeError"));
         assert!(
             project_object_xml(&xml.replace("Template", "Document"), &context(adopted)).is_err()
         );
@@ -1277,6 +1356,98 @@ mod tests {
             assert_eq!(meaning(kind, guid), Some(property), "{kind}.{name}");
             assert_eq!(guid_for(kind, name), Some(guid));
         }
+    }
+
+    #[test]
+    fn v4_checked_scalar_on_an_adopted_module_keeps_its_state() {
+        let mut adopted = module_header();
+        let server =
+            ibcmd_format_schema::extension_properties::guid_for("CommonModule", "Server").unwrap();
+        adopted.manual_check_properties = vec![server.to_owned()];
+        let xml = MODULE_XML.replace("2.20", "2.22");
+        let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+        assert!(projected.contains("<Server>true</Server>"));
+        assert!(
+            projected.contains(
+                "<xr:Property>Server</xr:Property>\r\n\t\t\t\t<xr:State>CheckedManual</xr:State>"
+            ),
+            "{projected}"
+        );
+        assert!(projected.contains("<xr:Property>Module</xr:Property>"));
+    }
+
+    #[test]
+    fn repeated_recorded_property_cannot_hide_an_unmapped_manual_check() {
+        let mut adopted = module_header();
+        let server =
+            ibcmd_format_schema::extension_properties::guid_for("CommonModule", "Server").unwrap();
+        adopted.properties.push((server.into(), STATE_RECORDED));
+        adopted.manual_check_properties =
+            vec![server.into(), "10000000-0000-4000-8000-0000000000b1".into()];
+        let error =
+            project_object_xml(&MODULE_XML.replace("2.20", "2.22"), &context(adopted)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot project all CheckedManual")
+        );
+    }
+
+    #[test]
+    fn xml_2_22_projects_missing_and_change_actions_and_manual_checks() {
+        let id = "10000000-0000-4000-8000-0000000000b1";
+        let base = "640d7486-8abd-40aa-a244-2ed899b7225a";
+        let xml = format!(
+            "<MetaDataObject version=\"2.22\">\r\n\t<Form uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>F</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<FormType>Managed</FormType>\r\n\t\t</Properties>\r\n\t</Form>\r\n</MetaDataObject>"
+        );
+        let form_type =
+            ibcmd_format_schema::extension_properties::guid_for("Form", "FormType").unwrap();
+        let mut adopted = header(id, &[EXTENDED_OBJECT, (form_type, 2)]);
+        adopted.action_on_configuration_object_missing =
+            ActionOnConfigurationObjectMissing::Warning;
+        adopted.action_on_configuration_extension_change_error =
+            Some(ActionOnConfigurationExtensionChangeError::Error);
+        let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+        let expected = format!(
+            "<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>\r\n\t\t\t<ActionOnConfigurationObjectMissing>Warning</ActionOnConfigurationObjectMissing>\r\n\t\t\t<ActionOnConfigurationExtensionChangeError>Error</ActionOnConfigurationExtensionChangeError>\r\n\t\t\t<FormType>Managed</FormType>"
+        );
+        assert!(projected.contains(&expected), "{projected}");
+
+        let template_id = "10000000-0000-4000-8000-0000000000b2";
+        let template_xml = format!(
+            "<MetaDataObject version=\"2.22\">\r\n\t<CommonTemplate uuid=\"{template_id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>T</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<TemplateType>SpreadsheetDocument</TemplateType>\r\n\t\t</Properties>\r\n\t</CommonTemplate>\r\n</MetaDataObject>"
+        );
+        let mut template = header(template_id, &[EXTENDED_OBJECT]);
+        template.action_on_configuration_extension_change_error =
+            Some(ActionOnConfigurationExtensionChangeError::Ignore);
+        let projected = project_object_xml(&template_xml, &context(template)).unwrap();
+        let missing = projected
+            .find("ActionOnConfigurationObjectMissing>Auto")
+            .unwrap();
+        let template_type = projected.find("<TemplateType>").unwrap();
+        let change = projected
+            .find("ActionOnConfigurationExtensionChangeError>Ignore")
+            .unwrap();
+        assert!(
+            missing < template_type && template_type < change,
+            "{projected}"
+        );
+
+        let type_property = ibcmd_format_schema::extension_properties::TYPE_PROPERTY;
+        let catalog_id = "10000000-0000-4000-8000-0000000000b3";
+        let catalog_xml = format!(
+            "<MetaDataObject version=\"2.22\">\r\n\t<Catalog uuid=\"{catalog_id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>C</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Type><v8:Type>xs:string</v8:Type></Type>\r\n\t\t</Properties>\r\n\t\t<ChildObjects/>\r\n\t</Catalog>\r\n</MetaDataObject>"
+        );
+        let mut catalog = header(catalog_id, &[(type_property, 2)]);
+        catalog.extended_object = None;
+        catalog.manual_check_properties = vec![type_property.to_owned()];
+        let projected = project_object_xml(&catalog_xml, &context(catalog)).unwrap();
+        assert!(
+            projected.contains(
+                "<xr:Property>Type</xr:Property>\r\n\t\t\t\t<xr:State>CheckedManual</xr:State>"
+            ),
+            "{projected}"
+        );
     }
 
     #[test]

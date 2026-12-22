@@ -40,6 +40,17 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
     }
 }
 
+/// Validate the complete header before a byte-preserving DefaultRoles edit.
+/// The lists following the property states depend on the wire revision.
+pub fn adopted_property_count(header: &str) -> Result<usize> {
+    let node = super::brace::parse_row_strict(header.as_bytes())?;
+    let header = ibcmd_ir::MdObjectHeader::decode(&node)?;
+    if header.belonging != ibcmd_ir::ObjectBelonging::Adopted {
+        bail!("extension root header is not adopted");
+    }
+    Ok(header.property_states.len())
+}
+
 /// The stored shape of the Configuration `<Properties>` tuple, ordered from
 /// the oldest shape to the newest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -898,7 +909,9 @@ fn validate_interface_layout(
         if text == Layout::LEGACY_INTERFACE_MODE
             && (text_of(p, "CompatibilityMode") == Layout::LEGACY_CONFIGURATION_MODE
                 || (format == ibcmd_platform::XmlFormat::V2_22
-                    && text_of(p, "CompatibilityMode") == Layout::ELEVATED_CONFIGURATION_MODE))
+                    && (text_of(p, "CompatibilityMode") == Layout::ELEVATED_CONFIGURATION_MODE
+                        || (p.child("CompatibilityMode").is_none()
+                            && p.child("ConfigurationExtensionCompatibilityMode").is_some()))))
         {
             return Ok(());
         }
@@ -1370,7 +1383,15 @@ mod tests {
                 assert_eq!(model.get(field).and_then(IrValue::as_str), Some(value));
             }
             if tag == "76" {
-                assert_eq!(decode_tuple(&row, shape.schema(true), &names)?, model);
+                let mut expected_model = model.clone();
+                expected_model.set(
+                    ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_OBJECT_MISSING,
+                    IrValue::Enum(Some("Auto".into())),
+                );
+                assert_eq!(
+                    decode_tuple(&row, shape.schema(true), &names)?,
+                    expected_model
+                );
                 let mut patch = IrObject::new(ObjectKind::Configuration, module);
                 patch.set(cfg::F_VERSION, IrValue::Str("1.1".into()));
                 let updated = patch_tuple_fields(&row, &patch, ProfileId::V8_5_4, &names)?;

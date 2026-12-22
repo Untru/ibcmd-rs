@@ -247,8 +247,11 @@ fn role_round_trips_and_accepts_alternate_trailing_flag() {
     );
     obj.set(md::F_COMMENT, IrValue::Str(String::new()));
 
-    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4] {
         let row = encode_role_row(&obj, profile, &resolver).unwrap();
+        assert_eq!(row.at(&[1, 2]).and_then(|n| n.as_atom()), Some("1"));
+        assert_eq!(row.at(&[1, 3]).and_then(|n| n.as_atom()), Some("0"));
+        assert_eq!(row.at(&[1, 4]).and_then(|n| n.as_atom()), Some("0"));
         let from_row = decode_role_row(&row, profile, &resolver).unwrap();
         assert_eq!(from_row.fields, obj.fields);
 
@@ -273,9 +276,9 @@ fn role_round_trips_and_accepts_alternate_trailing_flag() {
         assert_edt_fields_match(&from_mdo, &obj);
     }
 
-    // Both `{6, <header>, 1, 0, 0}` and `{6, <header>, 1, 0, 1}` decode and
-    // re-encode to canonical `1, 0, 0`, across V0–V3 headers.
-    for tail in ["1,0,0", "1,0,1"] {
+    // Revision 6 is unchanged across profiles; all three trailing booleans
+    // are accepted for any rev-6 header and preserved on re-encode.
+    for tail in ["1,0,0", "1,0,1", "0,0,0", "0,0,1", "1,1,1"] {
         for header in historical_headers(U1, "SampleRole") {
             let raw = parse(&format!("{{1,{{6,{header},{tail}}},0}}"));
             let decoded = decode_role_row(&raw, ProfileId::V8_3_27, &resolver).unwrap();
@@ -287,12 +290,28 @@ fn role_round_trips_and_accepts_alternate_trailing_flag() {
             assert_eq!(
                 reencoded,
                 parse(&format!(
-                    "{{1,{{6,{},1,0,0}},0}}",
+                    "{{1,{{6,{},{tail}}},0}}",
                     canonical_header(U1, "SampleRole")
                 ))
             );
         }
     }
+    // The 8.5.4 extension sample stores a V4 header with `0,0,0` on Role
+    // revision 6; the same codec accepts it and preserves the flags.
+    let extension_role = parse(&format!(
+        "{{1,{{6,{{4,{{1,0,{U1}}},\"SampleRole\",{{0}},\"\",0,0,{NIL},0,0,3}},0,0,0}},0}}"
+    ));
+    let decoded = decode_role_row(&extension_role, ProfileId::V8_5_4, &resolver).unwrap();
+    assert_eq!(
+        encode_role_row(&decoded, ProfileId::V8_5_4, &resolver).unwrap(),
+        extension_role
+    );
+    // Non-boolean trailing values fail closed.
+    let invalid = parse(&format!(
+        "{{1,{{6,{},2,0,0}},0}}",
+        canonical_header(U1, "SampleRole")
+    ));
+    assert!(decode_role_row(&invalid, ProfileId::V8_5_4, &resolver).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -396,21 +415,38 @@ fn common_template_round_trips_all_types_and_revisions() {
 
         for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4] {
             let row = encode_common_template_row(&obj, profile, &resolver).unwrap();
-            let expected = format!(
-                "{{1,{{4,{},{code}}},0}}",
-                canonical_header(U1, &format!("Sample{type_name}"))
-            );
+            let expected = if profile == ProfileId::V8_5_4 {
+                format!(
+                    "{{1,{{5,{{4,{{1,0,{U1}}},\"Sample{type_name}\",{{0}},\"\",0,0,{NIL},0,0,3}},{code},1}},0}}"
+                )
+            } else {
+                format!(
+                    "{{1,{{4,{},{code}}},0}}",
+                    canonical_header(U1, &format!("Sample{type_name}"))
+                )
+            };
             assert_eq!(row, parse(&expected));
 
             let from_row = decode_common_template_row(&row, profile, &resolver).unwrap();
-            assert_eq!(from_row.fields, obj.fields);
+            let mut expected_fields = obj.fields.clone();
+            if profile == ProfileId::V8_5_4 {
+                expected_fields.insert(
+                    ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
+                    IrValue::Enum(Some("Warning".to_owned())),
+                );
+            }
+            assert_eq!(from_row.fields, expected_fields);
 
             // Also verify 8.5.4 rev 5 `{1, {5, <V4 header>, code, 1}, 0}` decodes identically.
             let rev5_v4 = parse(&format!(
                 "{{1,{{5,{{4,{{1,0,{U1}}},\"Sample{type_name}\",{{0}},\"\",0,0,{NIL},0,0,3}},{code},1}},0}}"
             ));
             let from_rev5 = decode_common_template_row(&rev5_v4, profile, &resolver).unwrap();
-            assert_eq!(from_rev5.fields, obj.fields);
+            if profile == ProfileId::V8_5_4 {
+                assert_eq!(from_rev5.fields, expected_fields);
+            } else {
+                assert_eq!(from_rev5.fields, obj.fields);
+            }
 
             let xml = encode_metadata_xml_with_resolver(&obj, profile, &resolver).unwrap();
             assert!(xml.contains(&format!("<TemplateType>{type_name}</TemplateType>")));

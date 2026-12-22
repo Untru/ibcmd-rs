@@ -14,17 +14,29 @@ pub(crate) struct Header {
     pub comment: String,
 }
 
-/// Revision 4 retains the nine legacy members and appends two flags.
-/// Only the default pair measured in the 8.5.4 corpus can be projected.
+/// Whether `items` has the structural shape of a supported md header.
+/// Revision V4 is variable-length; its counts are validated by the codec.
 pub(crate) fn header_layout(items: &[Brace]) -> bool {
-    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
-    let Some(tag) = items.first() else {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+    let Some(tag) = items.first().and_then(Brace::as_atom) else {
         return false;
     };
-    (*tag == Brace::num(layout::HEADER_REVISION) && items.len() == layout::HEADER_MEMBERS)
-        || (*tag == Brace::num(layout::NEW_HEADER_REVISION)
-            && items.get(layout::HEADER_MEMBERS..)
-                == Some(layout::HEADER_SUFFIX.map(Brace::num).as_slice()))
+    match MdHeaderRevision::from_tag(tag) {
+        Some(MdHeaderRevision::V3) => items.len() == 9,
+        Some(MdHeaderRevision::V4) => {
+            items.len() >= 11
+                && items.get(1).and_then(Brace::as_list).is_some_and(|id| {
+                    id.len() == 3
+                        && id[1]
+                            .as_atom()
+                            .is_some_and(MdHeaderRevision::is_identity_zero)
+                })
+                && items.get(2).and_then(Brace::as_str).is_some()
+                && items.get(3).and_then(Brace::as_list).is_some()
+                && items.get(4).and_then(Brace::as_str).is_some()
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn header(node: &Brace) -> Result<Header> {
@@ -34,20 +46,7 @@ pub(crate) fn header(node: &Brace) -> Result<Header> {
     } else {
         raw
     };
-    let decoded = if header_layout(items)
-        && items.first()
-            == Some(&Brace::num(
-                ibcmd_schema::metadata_record_upgrades::file_854::NEW_HEADER_REVISION,
-            )) {
-        // Measured 8.5.4 revision-4 header (`{4, ..., [0, 3]}`): strip the verified
-        // default suffix and project through the canonical V3 header codec.
-        let mut v3 =
-            items[..ibcmd_schema::metadata_record_upgrades::file_854::HEADER_MEMBERS].to_vec();
-        v3[0] = Brace::num(ibcmd_schema::metadata_record_upgrades::file_854::HEADER_REVISION);
-        ibcmd_ir::md_header::MdObjectHeader::decode(&Brace::List(v3))?
-    } else {
-        ibcmd_ir::md_header::MdObjectHeader::decode(node)?
-    };
+    let decoded = ibcmd_ir::md_header::MdObjectHeader::decode(node)?;
     // The legacy exporter preserves the stored synonym bytes verbatim: a
     // multiline string may hold a stored CRLF (`\r\r\n` in the row), while the
     // canonical IR header value is LF-normalized.

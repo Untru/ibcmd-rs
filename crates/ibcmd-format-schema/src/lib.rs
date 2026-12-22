@@ -865,6 +865,7 @@ pub enum BraceSlot {
     HeaderComment,
     HeaderBelonging,
     HeaderExtendedObject,
+    HeaderActionOnConfigurationObjectMissing,
     /// Logical slot in a rev-59 Form 12-member root trailer (skipping optional panel slots).
     FormRootTrailer {
         slot: usize,
@@ -1194,6 +1195,26 @@ impl ResolvedSchema {
             });
         let mut compatibility_rules = Vec::new();
 
+        // 8.5.4 adds the V4 header property to every class that inherits MdObject.
+        if profile >= ProfileId::V8_5_4
+            && fields
+                .iter()
+                .any(|field| field.id == md_object::F_OBJECT_BELONGING)
+            && !fields
+                .iter()
+                .any(|field| field.id == md_object::F_ACTION_ON_CONFIGURATION_OBJECT_MISSING)
+        {
+            let spec = md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_FIELD;
+            fields.push(spec);
+            insert_at_anchor(
+                &mut xml_order,
+                &fields,
+                spec.id,
+                OrderAnchor::After("ExtendedConfigurationObject"),
+                true,
+            );
+        }
+
         for step in profile.lineage() {
             if step == base.base_profile {
                 continue;
@@ -1291,10 +1312,14 @@ impl ResolvedSchema {
         if let Some(&index) = self.xml_indices.get(tag)
             && let Some(spec) = self.fields.get(index)
             && spec.xml.tag == tag
+            && self.xml_order.contains(&spec.id)
         {
             return Some(spec);
         }
-        self.fields.iter().find(|f| f.xml.tag == tag)
+        self.xml_order
+            .iter()
+            .filter_map(|id| self.field(*id))
+            .find(|f| f.xml.tag == tag)
     }
 
     pub fn field_by_edt(&self, tag: &str) -> Option<&FieldSpec> {

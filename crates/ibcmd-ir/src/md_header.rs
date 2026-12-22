@@ -1,6 +1,6 @@
 //! Canonical `MdObject` metadata header and revision-aware codec.
 //!
-//! The reader accepts header wire revisions V0 through V3 directly and maps
+//! The reader accepts header wire revisions V0 through V4 directly and maps
 //! them into one canonical representation with defaults filled in. The writer
 //! emits the requested target revision (canonical output is V3); sections
 //! absent from the target revision are simply dropped.
@@ -9,6 +9,9 @@ mod indexed;
 
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
+pub use ibcmd_format_schema::md_object::{
+    ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
+};
 use ibcmd_format_schema::md_object::{HeaderSection, MD_HEADER_REVISIONS, MdHeaderRevision};
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
 pub use indexed::IndexedHeaders;
@@ -83,6 +86,10 @@ pub struct MdObjectHeader {
     pub extended_configuration_object: Option<String>,
     pub property_states: Vec<(String, PropertyState)>,
     pub added_values: Vec<(String, PropertyState, Brace)>,
+    /// Properties checked manually (`CheckedManual`) in the V4 header.
+    pub manual_check_properties: Vec<String>,
+    /// Action when the extended configuration object is missing (V4 header).
+    pub action_on_configuration_object_missing: ActionOnConfigurationObjectMissing,
 }
 
 impl MdObjectHeader {
@@ -106,6 +113,8 @@ impl MdObjectHeader {
             extended_configuration_object: None,
             property_states: Vec::new(),
             added_values: Vec::new(),
+            manual_check_properties: Vec::new(),
+            action_on_configuration_object_missing: ActionOnConfigurationObjectMissing::Auto,
         }
     }
 
@@ -137,21 +146,6 @@ impl MdObjectHeader {
             .first()
             .and_then(Brace::as_atom)
             .ok_or_else(|| anyhow!("md header: missing revision tag"))?;
-        // Measured 8.5.4 revision-4 header (`{4, <9 V3 members>, 0, 3}`): verify
-        // the exact default suffix and project through canonical V3 decoding.
-        let file_854_v4 = {
-            use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
-            tag == layout::NEW_HEADER_REVISION.to_string()
-                && items.len() == layout::HEADER_MEMBERS + layout::HEADER_SUFFIX.len()
-                && items.get(layout::HEADER_MEMBERS..)
-                    == Some(layout::HEADER_SUFFIX.map(Brace::num).as_slice())
-        };
-        let (items, tag) = if file_854_v4 {
-            use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
-            (&items[..layout::HEADER_MEMBERS], "3")
-        } else {
-            (items, tag)
-        };
         let revision = MdHeaderRevision::from_tag(tag)
             .ok_or_else(|| anyhow!("md header: unsupported revision {tag:?}"))?;
         let spec = revision
@@ -204,6 +198,8 @@ impl MdObjectHeader {
             extended_configuration_object: None,
             property_states: Vec::new(),
             added_values: Vec::new(),
+            manual_check_properties: Vec::new(),
+            action_on_configuration_object_missing: ActionOnConfigurationObjectMissing::Auto,
         };
 
         let mut cursor = TailCursor::new(items.get(5..).unwrap_or(&[]));
@@ -230,6 +226,18 @@ impl MdObjectHeader {
                 }
                 HeaderSection::AddedValues => {
                     header.added_values = cursor.read_added_values()?;
+                }
+                HeaderSection::ManualCheckProperties => {
+                    header.manual_check_properties = cursor.read_uuid_list()?;
+                }
+                HeaderSection::ActionOnConfigurationObjectMissing => {
+                    let code = cursor.field()?;
+                    header.action_on_configuration_object_missing =
+                        ActionOnConfigurationObjectMissing::parse(code).ok_or_else(|| {
+                            anyhow!(
+                                "md header: unknown ActionOnConfigurationObjectMissing {code:?}"
+                            )
+                        })?;
                 }
             }
         }
@@ -290,6 +298,17 @@ impl MdObjectHeader {
                         out.push(value.clone());
                     }
                 }
+                HeaderSection::ManualCheckProperties => {
+                    out.push(Brace::num(self.manual_check_properties.len() as i64));
+                    for guid in &self.manual_check_properties {
+                        out.push(Brace::uuid(guid));
+                    }
+                }
+                HeaderSection::ActionOnConfigurationObjectMissing => {
+                    out.push(Brace::atom(
+                        self.action_on_configuration_object_missing.brace_code(),
+                    ));
+                }
             }
         }
         Ok(Brace::List(out))
@@ -313,12 +332,18 @@ impl MdObjectHeader {
             parse_uuid(guid)?;
             validate_state_allowed(guid, *state)?;
         }
+        for guid in &self.manual_check_properties {
+            parse_uuid(guid)?;
+        }
 
         match self.belonging {
             ObjectBelonging::Native => {
                 if self.extended_configuration_object.is_some()
                     || !self.property_states.is_empty()
                     || !self.added_values.is_empty()
+                    || !self.manual_check_properties.is_empty()
+                    || self.action_on_configuration_object_missing
+                        != ActionOnConfigurationObjectMissing::Auto
                 {
                     bail!("native md object cannot carry adoption tail fields");
                 }
@@ -458,6 +483,18 @@ impl<'a> TailCursor<'a> {
                 .clone();
             self.at += 1;
             out.push((guid, state, value));
+        }
+        Ok(out)
+    }
+
+    fn read_uuid_list(&mut self) -> Result<Vec<String>> {
+        let count = self.count()?;
+        if count > self.fields.len().saturating_sub(self.at) {
+            bail!("md header: manual-check list ends early");
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(parse_uuid(self.field()?)?);
         }
         Ok(out)
     }

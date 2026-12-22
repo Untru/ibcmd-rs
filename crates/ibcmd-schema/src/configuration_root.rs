@@ -80,6 +80,9 @@ pub fn child_xml_kind(kind: &str) -> Option<(usize, &'static str)> {
 /// BSP's Version8_5EnableTaxi stores 3/6. This is not a general enum ordinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V76InterfaceCompatibility {
+    /// Legacy `0/0` pair stored in an 8.5-compatible tree and projected to
+    /// XML 2.22 only; the legacy XML spelling has separate layout rules.
+    Version8_2,
     Taxi,
     Version8_5EnableTaxi,
     TaxiEnableVersion8_5,
@@ -89,6 +92,7 @@ pub enum V76InterfaceCompatibility {
 impl V76InterfaceCompatibility {
     pub fn from_stored_codes(first: u8, second: u8) -> Option<Self> {
         match (first, second) {
+            (0, 0) => Some(Self::Version8_2),
             (3, 3) => Some(Self::Taxi),
             (3, 4) => Some(Self::TaxiEnableVersion8_5),
             (3, 6) => Some(Self::Version8_5EnableTaxi),
@@ -109,6 +113,7 @@ impl V76InterfaceCompatibility {
 
     pub fn xml_name(self) -> &'static str {
         match self {
+            Self::Version8_2 => "Version8_2",
             Self::Taxi => "Taxi",
             Self::TaxiEnableVersion8_5 => "TaxiEnableVersion8_5",
             Self::Version8_5EnableTaxi => "Version8_5EnableTaxi",
@@ -117,14 +122,21 @@ impl V76InterfaceCompatibility {
     }
 
     /// The 8.5 interface lexeme was added in XML 2.21. Common Taxi modes
-    /// retain the existing earlier-edition vocabulary.
+    /// retain the existing earlier-edition vocabulary. The legacy `0/0`
+    /// pair projects only to XML 2.22.
     pub fn supports_xml_dialect(self, dialect: &str) -> bool {
-        matches!(self, Self::Taxi | Self::TaxiEnableVersion8_2)
-            || matches!(dialect, "2.21" | "2.22")
+        match self {
+            Self::Version8_2 => dialect == "2.22",
+            Self::Taxi | Self::TaxiEnableVersion8_2 => true,
+            Self::Version8_5EnableTaxi | Self::TaxiEnableVersion8_5 => {
+                matches!(dialect, "2.21" | "2.22")
+            }
+        }
     }
 
     pub fn stored_codes(self) -> (u8, u8) {
         match self {
+            Self::Version8_2 => (0, 0),
             Self::Taxi => (3, 3),
             Self::TaxiEnableVersion8_5 => (3, 4),
             Self::Version8_5EnableTaxi => (3, 6),
@@ -193,14 +205,23 @@ mod tests {
             assert_eq!(mode.supports_xml_dialect("2.17"), b <= 3);
             assert_eq!(V76InterfaceCompatibility::from_xml_name(name), Some(mode));
         }
+        let legacy = V76InterfaceCompatibility::from_stored_codes(0, 0).unwrap();
+        assert_eq!(legacy, V76InterfaceCompatibility::Version8_2);
+        assert_eq!(legacy.xml_name(), "Version8_2");
+        assert_eq!(legacy.stored_codes(), (0, 0));
+        assert!(legacy.supports_xml_dialect("2.22"));
+        assert!(!legacy.supports_xml_dialect("2.21"));
+        // The legacy spelling is admitted only by the root export's
+        // compatibility-aware layout rules, not as a generic V76 XML lexeme.
+        assert_eq!(V76InterfaceCompatibility::from_xml_name("Version8_2"), None);
         for a in 0..=9 {
             for b in 0..=9 {
-                if !matches!((a, b), (3, 3) | (3, 4) | (3, 6) | (2, 2)) {
+                if !matches!((a, b), (0, 0) | (2, 2) | (3, 3) | (3, 4) | (3, 6)) {
                     assert_eq!(V76InterfaceCompatibility::from_stored_codes(a, b), None);
                 }
             }
         }
-        for name in ["Version8_2", "Version8_5", "Taxi ", "taxi", ""] {
+        for name in ["Version8_2EnableTaxi", "Version8_5", "Taxi ", "taxi", ""] {
             assert_eq!(V76InterfaceCompatibility::from_xml_name(name), None);
         }
     }

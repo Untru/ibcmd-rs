@@ -10,9 +10,9 @@
 //! older one by dropping properties.
 
 use crate::{
-    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, FieldId, FieldSpec,
+    BaseObjectSchema, BraceSlot, EdtBinding, EdtListMode, EnumEntry, FieldId, FieldSpec,
     InlineChildCollectionSpec, ObjectKind, ProducedTypeSpec, ProfileDelta, ProfileId, RevisionSpec,
-    SchemaRevision, SlotAccounting, ValueKind, XmlBinding, XmlEmptyStyle,
+    SchemaRevision, SlotAccounting, ValueKind, ValueMap, XmlBinding, XmlEmptyStyle,
 };
 
 /// Wire revision of an `MdObject` metadata header (`{N,...}`).
@@ -28,9 +28,21 @@ impl MdHeaderRevision {
     pub const V2: Self = Self("2");
     /// `{3,{1,0,<uuid>},Name,Synonym,Comment,belonging,N,(guid,state)*N,extended,M,(guid,state,value)*M}`.
     pub const V3: Self = Self("3");
+    /// `{4,{1,0,<uuid>},Name,Synonym,Comment,belonging,N,(guid,state)*N,extended,M,(guid,state,value)*M,K,(guid)*K,action}`.
+    pub const V4: Self = Self("4");
 
     /// Every known header revision in ascending order.
-    pub const ALL: &'static [MdHeaderRevision] = &[Self::V0, Self::V1, Self::V2, Self::V3];
+    pub const ALL: &'static [MdHeaderRevision] =
+        &[Self::V0, Self::V1, Self::V2, Self::V3, Self::V4];
+
+    /// Header wire revision written for `profile`: 8.5.4 uses V4, earlier
+    /// profiles keep canonical V3.
+    pub const fn for_profile(profile: ProfileId) -> Self {
+        match profile {
+            ProfileId::V8_5_4 => Self::V4,
+            ProfileId::V8_3_27 | ProfileId::V8_5_1 => Self::V3,
+        }
+    }
 
     /// Wire tag stored at header slot 0.
     pub const fn tag(self) -> &'static str {
@@ -43,6 +55,12 @@ impl MdHeaderRevision {
             .iter()
             .find(|spec| spec.revision.tag() == tag)
             .map(|spec| spec.revision)
+    }
+
+    /// Whether a stored header identity's second member has the required
+    /// literal zero (`{<identity_tag>,0,<uuid>}`).
+    pub fn is_identity_zero(field: &str) -> bool {
+        field == "0"
     }
 
     /// Declarative layout for this revision.
@@ -88,6 +106,10 @@ pub enum HeaderSection {
     ExtendedObject,
     /// `M,(property guid,state,value)*M`.
     AddedValues,
+    /// `K,(property guid)*K` — properties checked manually (`CheckedManual`).
+    ManualCheckProperties,
+    /// `ActionOnConfigurationObjectMissing` code (`0..=3`).
+    ActionOnConfigurationObjectMissing,
 }
 
 /// Declarative description of one md-header wire revision.
@@ -145,6 +167,19 @@ pub const MD_HEADER_REVISIONS: &[MdHeaderRevisionSpec] = &[
         ],
         writable: true,
     },
+    MdHeaderRevisionSpec {
+        revision: MdHeaderRevision::V4,
+        identity: HeaderIdentityPolicy::CurrentOnly,
+        tail: &[
+            HeaderSection::ObjectBelonging,
+            HeaderSection::PropertyStates,
+            HeaderSection::ExtendedObject,
+            HeaderSection::AddedValues,
+            HeaderSection::ManualCheckProperties,
+            HeaderSection::ActionOnConfigurationObjectMissing,
+        ],
+        writable: true,
+    },
 ];
 
 /// Fields inherited by every metadata class from EDT `MdObject`.
@@ -154,6 +189,186 @@ pub const F_SYNONYM: FieldId = FieldId("MdObject.synonym");
 pub const F_COMMENT: FieldId = FieldId("MdObject.comment");
 pub const F_OBJECT_BELONGING: FieldId = FieldId("MdObject.objectBelonging");
 pub const F_EXTENDED_OBJECT: FieldId = FieldId("MdObject.extendedConfigurationObject");
+pub const F_ACTION_ON_CONFIGURATION_OBJECT_MISSING: FieldId =
+    FieldId("MdObject.actionOnConfigurationObjectMissing");
+pub const F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR: FieldId =
+    FieldId("BasicForm.actionOnConfigurationExtensionChangeError");
+
+/// `ActionOnConfigurationObjectMissing` wire codes (`Error=0`, `Warning=1`,
+/// `Ignore=2`, `Auto=3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActionOnConfigurationObjectMissing {
+    Error,
+    Warning,
+    Ignore,
+    #[default]
+    Auto,
+}
+
+impl ActionOnConfigurationObjectMissing {
+    pub const fn brace_code(self) -> &'static str {
+        match self {
+            Self::Error => "0",
+            Self::Warning => "1",
+            Self::Ignore => "2",
+            Self::Auto => "3",
+        }
+    }
+
+    pub const fn xml_name(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warning => "Warning",
+            Self::Ignore => "Ignore",
+            Self::Auto => "Auto",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "0" => Some(Self::Error),
+            "1" => Some(Self::Warning),
+            "2" => Some(Self::Ignore),
+            "3" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn from_xml(name: &str) -> Option<Self> {
+        match name.trim() {
+            "Error" => Some(Self::Error),
+            "Warning" => Some(Self::Warning),
+            "Ignore" => Some(Self::Ignore),
+            "Auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// `ActionOnConfigurationExtensionChangeError` wire codes (`Error=0`,
+/// `Warning=1`, `Ignore=2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActionOnConfigurationExtensionChangeError {
+    Error,
+    #[default]
+    Warning,
+    Ignore,
+}
+
+impl ActionOnConfigurationExtensionChangeError {
+    pub const fn brace_code(self) -> &'static str {
+        match self {
+            Self::Error => "0",
+            Self::Warning => "1",
+            Self::Ignore => "2",
+        }
+    }
+
+    pub const fn xml_name(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warning => "Warning",
+            Self::Ignore => "Ignore",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "0" => Some(Self::Error),
+            "1" => Some(Self::Warning),
+            "2" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+
+    pub fn from_xml(name: &str) -> Option<Self> {
+        match name.trim() {
+            "Error" => Some(Self::Error),
+            "Warning" => Some(Self::Warning),
+            "Ignore" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+}
+
+pub const ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Error"),
+        edt: Some("Error"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Warning"),
+        edt: Some("Warning"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Ignore"),
+        edt: Some("Ignore"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("Auto"),
+        edt: Some("Auto"),
+    },
+]);
+
+pub const ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Error"),
+        edt: Some("Error"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Warning"),
+        edt: Some("Warning"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Ignore"),
+        edt: Some("Ignore"),
+    },
+]);
+
+/// `ActionOnConfigurationObjectMissing` is a 8.5.4 `MdObject` property stored
+/// only in the V4 header tail; XML 2.22 writes it for adopted objects.
+pub const ACTION_ON_CONFIGURATION_OBJECT_MISSING_FIELD: FieldSpec = FieldSpec {
+    id: F_ACTION_ON_CONFIGURATION_OBJECT_MISSING,
+    property_id: None,
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Enum(&ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES),
+    min_profile: ProfileId::V8_5_4,
+    brace: BraceSlot::HeaderActionOnConfigurationObjectMissing,
+    xml: XmlBinding {
+        tag: "ActionOnConfigurationObjectMissing",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: Some("Auto"),
+    },
+    edt: None,
+    si: None,
+};
+
+/// `ActionOnConfigurationExtensionChangeError` is the trailing enum field of
+/// `CommonTemplate` rev5 and `BasicForm` rev15 (8.5.4).
+pub const ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_FIELD: FieldSpec = FieldSpec {
+    id: F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR,
+    property_id: None,
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::Enum(&ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_VALUES),
+    min_profile: ProfileId::V8_5_4,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "ActionOnConfigurationExtensionChangeError",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenEmpty,
+        default_xml: Some("Warning"),
+    },
+    edt: None,
+    si: None,
+};
 
 pub const UUID_FIELD: FieldSpec = FieldSpec {
     id: F_UUID,
@@ -951,7 +1166,7 @@ impl WriteTarget {
     /// a distinct V4 header revision is added to the revision table.
     pub const V4: Self = Self {
         schema: SchemaRevision::V4,
-        header: MdHeaderRevision::V3,
+        header: MdHeaderRevision::V4,
     };
 }
 
@@ -980,13 +1195,14 @@ mod tests {
     }
 
     #[test]
-    fn revision_table_covers_v0_through_v3_without_duplicate_tags() {
-        assert_eq!(MdHeaderRevision::ALL.len(), 4);
+    fn revision_table_covers_v0_through_v4_without_duplicate_tags() {
+        assert_eq!(MdHeaderRevision::ALL.len(), 5);
         for revision in MdHeaderRevision::ALL {
             assert!(revision.spec().is_some(), "missing spec for {revision:?}");
             assert_eq!(MdHeaderRevision::from_tag(revision.tag()), Some(*revision));
         }
-        assert_eq!(MdHeaderRevision::from_tag("4"), None);
+        assert_eq!(MdHeaderRevision::from_tag("4"), Some(MdHeaderRevision::V4));
+        assert_eq!(MdHeaderRevision::from_tag("5"), None);
     }
 
     #[test]
@@ -997,7 +1213,7 @@ mod tests {
         let transient: Vec<&str> = STYLE.transient.iter().map(|f| f.edt_tag).collect();
         assert_eq!(transient, vec!["style", "suppressObject"]);
         assert!(STYLE.transient.iter().all(|f| f.xml_tag.is_none()));
-        assert_eq!(MD_OBJECT.header.unwrap().revisions.len(), 4);
+        assert_eq!(MD_OBJECT.header.unwrap().revisions.len(), 5);
     }
 
     #[test]

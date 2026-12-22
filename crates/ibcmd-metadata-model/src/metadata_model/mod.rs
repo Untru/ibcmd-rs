@@ -1053,25 +1053,38 @@ mod layout_8_5_4 {
     //! Descriptor revisions measured on native 8.5.4.2072.
     //! Only rewrite typed metadata records, never arbitrary numeric tuples.
     use super::Brace;
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+    use ibcmd_ir::md_header::MdObjectHeader;
     use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
 
-    fn header(fields: &[Brace]) -> bool {
-        matches!(fields, [tag, Brace::List(id), Brace::Str(_), Brace::List(_), Brace::Str(_), ..]
-        if fields.len() == layout::HEADER_MEMBERS && *tag == Brace::num(layout::HEADER_REVISION)
-            && matches!(id.as_slice(), [one, zero, uuid] if *one == Brace::num(1) && *zero == Brace::num(0)
-            && uuid.as_atom().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())))
+    fn upgrade_v3_header(node: &mut Brace) -> bool {
+        if node
+            .as_list()
+            .and_then(|fields| fields.first())
+            .and_then(Brace::as_atom)
+            != Some(MdHeaderRevision::V3.tag())
+        {
+            return false;
+        }
+        let Ok(header) = MdObjectHeader::decode(node) else {
+            return false;
+        };
+        let Ok(upgraded) = header.encode_to(MdHeaderRevision::V4) else {
+            return false;
+        };
+        *node = upgraded;
+        true
     }
 
     pub(super) fn upgrade_descriptor(node: &mut Brace) {
-        let Brace::List(fields) = node else { return };
-        let count = fields.len();
-        if header(fields) {
-            fields[0] = Brace::num(layout::NEW_HEADER_REVISION);
-            fields.extend(layout::HEADER_SUFFIX.map(Brace::num));
+        if upgrade_v3_header(node) {
             return;
         }
+        let Brace::List(fields) = node else { return };
+        let count = fields.len();
         if let [revision, Brace::List(record), ..] = fields.as_mut_slice()
-            && header(record)
+            && record.first().and_then(Brace::as_atom) == Some(MdHeaderRevision::V3.tag())
+            && MdObjectHeader::decode(&Brace::List(record.clone())).is_ok()
         {
             for (members, old, new) in [layout::FORM, layout::TEMPLATE] {
                 if count == members && *revision == Brace::num(old) {

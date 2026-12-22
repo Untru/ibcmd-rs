@@ -1387,18 +1387,13 @@ pub(crate) fn patch_root_default_roles(
     );
     let header = scan_braced_fields(&text, header_wrapper[1].start)
         .context("unsupported extension root header tuple")?;
-    ensure!(
-        header.len() >= 7 && text[header[5].clone()].trim() == "1",
-        "extension root header is not adopted"
-    );
-    let count: usize = text[header[6].clone()]
-        .trim()
-        .parse()
-        .context("invalid adopted property count in extension root header")?;
+    let count = ibcmd_metadata_model::metadata_model::root::adopted_property_count(
+        &text[header_wrapper[1].clone()],
+    )?;
     let pairs_end_index = 7 + count * 2;
     ensure!(
-        header.len() == pairs_end_index || header.len() == pairs_end_index + 2,
-        "unsupported adopted property list length in extension root header"
+        header.len() >= pairs_end_index,
+        "truncated adopted property list in extension root header"
     );
     let property =
         ibcmd_format_schema::extension_properties::guid_for("Configuration", "DefaultRoles")

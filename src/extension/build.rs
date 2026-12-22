@@ -15,7 +15,11 @@ use ibcmd_core::storage::{
     StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_format_schema::extension_properties::{
-    allows_uncontrolled_property, control_for_xml, meaning_for_state,
+    allows_uncontrolled_property, control_for_xml, is_form_element, is_manual_check_property,
+    meaning_for_state,
+};
+use ibcmd_format_schema::md_object::{
+    ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
@@ -480,10 +484,38 @@ pub(crate) fn compile_descriptor_with_reference(
         }
     }
     replace_headers(&mut row, &headers)?;
+    let row = crate::metadata_model::descriptor_for_dialect(row, &context.version);
     Ok((serialize_row(&row), warnings))
 }
 
 fn normalize_values(e: &mut Element) {
+    // An extended type without a checked value lives entirely in the
+    // adoption header. Only clear its slot in the ordinary codec's copy.
+    if is_adopted(e)
+        && let Some(info) = e.child("InternalInfo")
+    {
+        let extended = info
+            .children_named("PropertyState")
+            .filter(|state| {
+                matches!(
+                    state.child_text("State"),
+                    Some("MultiState" | "CheckedManual")
+                )
+            })
+            .filter_map(|state| state.child_text("Property"))
+            .filter(|name| matches!(*name, "Type" | "CommandParameterType"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if let Some(properties) = e.children.iter_mut().find(|c| c.name == "Properties") {
+            for prop in &mut properties.children {
+                if extended.contains(&prop.name)
+                    && matches!(prop.children.as_slice(), [value] if value.name == "ExtendValue")
+                {
+                    prop.children.clear();
+                }
+            }
+        }
+    }
     for child in &mut e.children {
         normalize_values(child);
     }
@@ -502,7 +534,7 @@ fn collect_headers(
     e: &Element,
     ctx: &DescriptorContext,
     inherited: &BTreeMap<String, InheritedHeader>,
-    out: &mut BTreeMap<String, Vec<Brace>>,
+    out: &mut BTreeMap<String, (bool, Vec<Brace>)>,
 ) -> Result<()> {
     if let Some(p) = e.child("Properties") {
         if p.child_text("ObjectBelonging") == Some("Adopted") {
@@ -510,6 +542,21 @@ fn collect_headers(
                 .attr("uuid")
                 .context("adopted object uuid")?
                 .to_ascii_lowercase();
+            let v4 = ctx.version == ibcmd_platform::XmlFormat::V2_22.as_str();
+            let action_on_missing = match p.child_text("ActionOnConfigurationObjectMissing") {
+                Some(_) if !v4 => bail!(
+                    "adopted {} {uuid}: ActionOnConfigurationObjectMissing requires XML 2.22",
+                    e.name
+                ),
+                Some(value) => ActionOnConfigurationObjectMissing::from_xml(value)
+                    .with_context(|| {
+                        format!(
+                            "adopted {} {uuid}: invalid ActionOnConfigurationObjectMissing `{value}`",
+                            e.name
+                        )
+                    })?,
+                None => ActionOnConfigurationObjectMissing::Auto,
+            };
             let hidden = inherited.get(&uuid);
             let mut states = BTreeMap::<String, u8>::new();
             // Explicit XML controls below replace any inherited state for the same GUID.
@@ -542,8 +589,24 @@ fn collect_headers(
                 "ConfigurationInformationAddress",
             ];
             for prop in &p.children {
-                if matches!(prop.name.as_str(), "ObjectBelonging" | "Name" | "Comment")
-                    || (e.name == "Document" && prop.name == "RegisterRecords")
+                if v4
+                    && prop.name == "ActionOnConfigurationExtensionChangeError"
+                    && (is_form_element(&e.name) || e.name == "CommonTemplate")
+                {
+                    ActionOnConfigurationExtensionChangeError::from_xml(&prop.text).with_context(
+                        || {
+                            format!(
+                                "adopted {} {uuid}: invalid {} `{}`",
+                                e.name, prop.name, prop.text
+                            )
+                        },
+                    )?;
+                    continue;
+                }
+                if matches!(
+                    prop.name.as_str(),
+                    "ObjectBelonging" | "Name" | "Comment" | "ActionOnConfigurationObjectMissing"
+                ) || (e.name == "Document" && prop.name == "RegisterRecords")
                     || (matches!(e.name.as_str(), "Template" | "CommonTemplate")
                         && prop.name == "TemplateType")
                     || ibcmd_format_schema::extension_properties::adopted_omitted_properties(
@@ -558,6 +621,7 @@ fn collect_headers(
                 states.insert(id.to_owned(), state);
             }
             let mut widened = Vec::new();
+            let mut manual_checks = Vec::new();
             if let Some(info) = e.child("InternalInfo") {
                 for s in info.children_named("PropertyState") {
                     let name = s.child_text("Property").context("property state name")?;
@@ -574,6 +638,38 @@ fn collect_headers(
                             }
                         }
                         "Controlled" | "Checked" => 2,
+                        "CheckedManual" => {
+                            if !v4 {
+                                bail!(
+                                    "adopted {} {uuid}: CheckedManual property state requires XML 2.22",
+                                    e.name
+                                );
+                            }
+                            if !meaning_for_state(&e.name, id, 2)
+                                .is_some_and(is_manual_check_property)
+                            {
+                                bail!(
+                                    "adopted {} {uuid}: unsupported CheckedManual property {name}",
+                                    e.name
+                                );
+                            }
+                            let prop = p.child(name).with_context(|| {
+                                format!(
+                                    "adopted {} {uuid}: CheckedManual property {name} has no XML value",
+                                    e.name
+                                )
+                            })?;
+                            if !manual_checks.iter().any(|known: &String| known == id) {
+                                manual_checks.push(id.to_owned());
+                            }
+                            if prop.child("ExtendValue").is_some()
+                                && prop.child("CheckValue").is_none()
+                            {
+                                3
+                            } else {
+                                2
+                            }
+                        }
                         "Notify"
                             if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
                         {
@@ -588,7 +684,10 @@ fn collect_headers(
                         );
                     }
                     states.insert(id.into(), code);
-                    if state == "MultiState" {
+                    if state == "MultiState"
+                        || (state == "CheckedManual"
+                            && p.child(name).and_then(|p| p.child("ExtendValue")).is_some())
+                    {
                         let prop = p.child(name).context("extended property")?;
                         let value = prop
                             .child("ExtendValue")
@@ -628,7 +727,14 @@ fn collect_headers(
             for (id, value) in widened {
                 tail.extend([Brace::uuid(id), Brace::num(3), value]);
             }
-            out.insert(uuid, tail);
+            if v4 {
+                tail.push(Brace::num(manual_checks.len() as i64));
+                for id in &manual_checks {
+                    tail.push(Brace::uuid(id));
+                }
+                tail.push(Brace::atom(action_on_missing.brace_code()));
+            }
+            out.insert(uuid, (v4, tail));
         }
     }
     for c in &e.children {
@@ -640,11 +746,11 @@ fn collect_headers(
     }
     Ok(())
 }
-fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> Result<()> {
+fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, (bool, Vec<Brace>)>) -> Result<()> {
     let Some(fields) = row.as_list_mut() else {
         return Ok(());
     };
-    if fields.first().and_then(Brace::as_atom) == Some("3")
+    if matches!(fields.first().and_then(Brace::as_atom), Some("3" | "4"))
         && fields
             .get(1)
             .and_then(|n| n.at(&[0]))
@@ -656,8 +762,11 @@ fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> R
             .and_then(|n| n.at(&[2]))
             .and_then(Brace::as_atom)
         {
-            if let Some(tail) = headers.get(uuid) {
+            if let Some((v4, tail)) = headers.get(uuid) {
                 fields.truncate(5);
+                if *v4 {
+                    fields[0] = Brace::atom("4");
+                }
                 fields.extend(tail.clone());
                 return Ok(());
             }
@@ -1666,6 +1775,216 @@ mod tests {
         Ok(())
     }
 
+    fn adopted_action_header(version: &str, kind: &str, props: &str) -> Result<Vec<Brace>> {
+        const ID: &str = "e3000000-0000-4000-8000-0000000000a1";
+        let xml = format!(
+            r#"<MetaDataObject version="{version}"><{kind} uuid="{ID}"><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/>{props}
+            </Properties></{kind}></MetaDataObject>"#
+        );
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let ctx = DescriptorContext::standalone(version);
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        Ok(headers.remove(ID).context("adopted header")?.1)
+    }
+
+    #[test]
+    fn adopted_missing_action_requires_xml_222() -> Result<()> {
+        let tag = "ActionOnConfigurationObjectMissing";
+        let props = format!("<{tag}>Warning</{tag}>");
+        let err = adopted_action_header("2.21", "Configuration", &props).unwrap_err();
+        assert!(err.to_string().contains(tag));
+        let tail = adopted_action_header("2.22", "Configuration", "")?;
+        assert_eq!(tail.last().and_then(Brace::as_atom), Some("3"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_change_action_requires_a_supported_kind_and_value() -> Result<()> {
+        let tag = "ActionOnConfigurationExtensionChangeError";
+        let valid = format!("<{tag}>Warning</{tag}>");
+        let invalid = format!("<{tag}>Bogus</{tag}>");
+        for value in [&invalid, &valid] {
+            let err = adopted_action_header("2.22", "Configuration", value).unwrap_err();
+            assert!(err.to_string().contains(tag));
+        }
+        for kind in ["Form", "CommonForm", "CommonTemplate"] {
+            adopted_action_header("2.22", kind, &valid)?;
+            let err = adopted_action_header("2.22", kind, &invalid).unwrap_err();
+            assert!(err.to_string().contains(tag));
+            let err = adopted_action_header("2.21", kind, &valid).unwrap_err();
+            assert!(err.to_string().contains(tag));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_module_v4_recovers_the_checked_scalar_guid() -> Result<()> {
+        let id = "e3000000-0000-4000-8000-0000000000a1";
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><CommonModule uuid="{id}">
+            <InternalInfo>
+                <xr:PropertyState><xr:Property>Server</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+            </InternalInfo>
+            <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>M</Name><Comment/>
+                <ExtendedConfigurationObject>e3000000-0000-4000-8000-0000000000a2</ExtendedConfigurationObject>
+                <ActionOnConfigurationObjectMissing>Auto</ActionOnConfigurationObjectMissing>
+                <Server>true</Server>
+            </Properties>
+        </CommonModule></MetaDataObject>"#
+        );
+        let ctx = DescriptorContext::standalone("2.22");
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        let (v4, tail) = &headers[id];
+        let (guid, _) = property_control("CommonModule", "Server")?;
+        assert!(*v4);
+        assert!(tail.ends_with(&[Brace::num(1), Brace::uuid(guid), Brace::num(3)]));
+
+        let missing = xml.replace("<Server>true</Server>", "");
+        let doc = MetadataXml::parse(missing.as_bytes())?;
+        let err = collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut BTreeMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("CheckedManual property Server"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_v4_extended_type_keeps_added_value_without_a_check_value() -> Result<()> {
+        let xml = br#"<MetaDataObject version="2.22">
+          <DefinedType uuid="dddddddd-dddd-4ddd-dddd-dddddddddddd">
+            <InternalInfo>
+              <xr:GeneratedType name="DefinedType.Example" category="DefinedType">
+                <xr:TypeId>11111111-1111-4111-8111-111111111111</xr:TypeId>
+                <xr:ValueId>22222222-2222-4222-8222-222222222222</xr:ValueId>
+              </xr:GeneratedType>
+              <xr:PropertyState><xr:Property>Type</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+            </InternalInfo>
+            <Properties>
+              <ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/>
+              <ExtendedConfigurationObject>33333333-3333-4333-8333-333333333333</ExtendedConfigurationObject>
+              <ActionOnConfigurationObjectMissing>Auto</ActionOnConfigurationObjectMissing>
+              <Type><xr:ExtendValue xsi:type="v8:TypeDescription"><v8:Type>xs:boolean</v8:Type></xr:ExtendValue></Type>
+            </Properties>
+          </DefinedType></MetaDataObject>"#;
+        let bytes = compile_descriptor(
+            "DefinedType",
+            Path::new("DefinedTypes/Example.xml"),
+            xml,
+            &DescriptorContext::standalone("2.22"),
+        )?;
+        let tree = crate::metadata_model::brace::parse_row(&bytes)?;
+        let header = tree
+            .at(&[1, 3])
+            .and_then(Brace::as_list)
+            .context("DefinedType header")?;
+        let (guid, _) = property_control("DefinedType", "Type")?;
+        assert_eq!(header[0].as_atom(), Some("4"));
+        assert!(header.ends_with(&[Brace::num(1), Brace::uuid(guid), Brace::num(3)]));
+        let extended = [Brace::uuid(guid), Brace::num(3)];
+        assert_eq!(
+            header[..header.len() - 3]
+                .windows(2)
+                .filter(|pair| *pair == extended)
+                .count(),
+            2
+        );
+        let value = &header[header.len() - 4];
+        assert_eq!(value.at(&[2, 1, 0]).and_then(Brace::as_str), Some("B"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_v4_xml_records_action_and_manual_checks() -> Result<()> {
+        const ID: &str = "e3000000-0000-4000-8000-0000000000a1";
+        const BASE: &str = "e3000000-0000-4000-8000-0000000000a2";
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let ctx = DescriptorContext::standalone("2.22");
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><Catalog uuid="{ID}">
+              <InternalInfo>
+                <xr:PropertyState><xr:Property>Type</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+              </InternalInfo>
+              <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Example</Name>
+                <Comment/>
+                <ExtendedConfigurationObject>{BASE}</ExtendedConfigurationObject>
+                <ActionOnConfigurationObjectMissing>Ignore</ActionOnConfigurationObjectMissing>
+                <Type><v8:Type>xs:string</v8:Type></Type>
+              </Properties>
+              <ChildObjects/>
+            </Catalog></MetaDataObject>"#
+        );
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        let (v4, tail) = &headers[ID];
+        let type_guid = guid_for("Catalog", "Type").unwrap();
+        let extended_guid = ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
+        assert!(*v4);
+        assert_eq!(
+            tail,
+            &vec![
+                Brace::num(1),
+                Brace::num(2),
+                Brace::uuid(extended_guid),
+                Brace::num(2),
+                Brace::uuid(type_guid),
+                Brace::num(2),
+                Brace::uuid(BASE),
+                Brace::num(0),
+                Brace::num(1),
+                Brace::uuid(type_guid),
+                Brace::num(2),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_common_template_222_compiles_trailing_change_action() -> Result<()> {
+        const ID: &str = "e3000000-0000-4000-8000-0000000000b1";
+        const BASE: &str = "e3000000-0000-4000-8000-0000000000b2";
+        let ctx = DescriptorContext::standalone("2.22");
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><CommonTemplate uuid="{ID}">
+              <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Sample</Name>
+                <Comment/>
+                <ExtendedConfigurationObject>{BASE}</ExtendedConfigurationObject>
+                <ActionOnConfigurationObjectMissing>Warning</ActionOnConfigurationObjectMissing>
+                <TemplateType>SpreadsheetDocument</TemplateType>
+                <ActionOnConfigurationExtensionChangeError>Ignore</ActionOnConfigurationExtensionChangeError>
+              </Properties>
+            </CommonTemplate></MetaDataObject>"#
+        );
+        let bytes = compile_descriptor(
+            "CommonTemplate",
+            Path::new("CommonTemplates/Sample.xml"),
+            xml.as_bytes(),
+            &ctx,
+        )?;
+        let text = std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))?;
+        let tree = crate::metadata_model::brace::parse_row(text.as_bytes())?;
+        let payload = tree.at(&[1]).and_then(|n| n.as_list()).unwrap();
+        assert_eq!(payload[0].as_atom(), Some("5"));
+        assert_eq!(payload[3].as_atom(), Some("2"));
+        let header = payload[1].as_list().unwrap();
+        assert_eq!(header[0].as_atom(), Some("4"));
+        assert_eq!(header.last().and_then(|n| n.as_atom()), Some("1"));
+        assert!(
+            header[5..]
+                .iter()
+                .any(|field| field.as_atom() == Some(BASE))
+        );
+        Ok(())
+    }
+
     #[test]
     fn adopted_property_states_from_xml_restore_the_native_header() -> Result<()> {
         const ID: &str = "e3000000-0000-4000-8000-000000000012";
@@ -1685,8 +2004,9 @@ mod tests {
             let doc = MetadataXml::parse(xml.as_bytes())?;
             let mut headers = BTreeMap::new();
             collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            assert_eq!(headers[ID].0, false);
             assert_eq!(
-                headers[ID],
+                headers[ID].1,
                 [
                     Brace::num(1),
                     Brace::num(1),
