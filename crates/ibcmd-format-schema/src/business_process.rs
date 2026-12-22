@@ -277,7 +277,8 @@ const OWNER_REV_30_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING), // 48
 ];
 
-/// Declarative owner revisions: current 30 (49 slots), historical 29 (47 slots).
+/// Declarative owner revisions: current 30 (49 slots), historical 29
+/// (47 slots, pre-data-history flags) and 28 (46 slots, pre-`DataHistory`).
 pub const OWNER_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "30",
@@ -288,6 +289,11 @@ pub const OWNER_REVISIONS: &[RevisionSpec] = &[
         revision_tag: "29",
         arity: 47,
         slots: OWNER_REV_30_SLOTS.split_at(47).0,
+    },
+    RevisionSpec {
+        revision_tag: "28",
+        arity: 46,
+        slots: OWNER_REV_30_SLOTS.split_at(46).0,
     },
 ];
 
