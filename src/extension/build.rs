@@ -1595,6 +1595,7 @@ mod tests {
     #[test]
     fn adopted_owned_command_uses_only_its_own_schema_defaults() -> Result<()> {
         use crate::extension::adoption;
+        use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
         use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
 
         const COMMAND: &str = "10000000-0000-4000-8000-000000000002";
@@ -1655,7 +1656,11 @@ mod tests {
             let binding = adoption::parse(header).context(kind)?;
             assert!(binding.adopted, "{kind}");
             assert_eq!(binding.extended_object, BASE, "{kind}");
-            assert!(binding.properties.is_empty(), "{kind}");
+            assert_eq!(
+                binding.properties,
+                [(EXTENDED_OBJECT_PROPERTY.to_owned(), 2)],
+                "{kind}"
+            );
         }
         assert!(errors.is_empty(), "{}", errors.join("\n"));
         Ok(())
