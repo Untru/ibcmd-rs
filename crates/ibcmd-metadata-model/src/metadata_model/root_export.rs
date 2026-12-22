@@ -89,7 +89,7 @@ fn read_row(row: &Brace) -> Result<RootRow<&[Brace]>> {
     read_descriptor(row, false)
 }
 
-fn read_descriptor(row: &Brace, _export: bool) -> Result<RootRow<&[Brace]>> {
+fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     let items = list(row)?;
     if atom(item(items, 0)?)? != "2" {
         bail!("the Configuration row does not open with 2");
@@ -100,7 +100,7 @@ fn read_descriptor(row: &Brace, _export: bool) -> Result<RootRow<&[Brace]>> {
         .len()
         .checked_sub(count)
         .ok_or_else(|| anyhow!("the Configuration row holds {count} sections"))?;
-    if omitted > 1 || items.len() != 3 + count + 1 {
+    if (!export && omitted != 0) || omitted > 1 || items.len() != 3 + count + 1 {
         bail!(
             "the Configuration row holds {count} sections in {} members; every corpus has 7 in 11 or 6 in 10",
             items.len()
@@ -227,7 +227,7 @@ fn read_descriptor(row: &Brace, _export: bool) -> Result<RootRow<&[Brace]>> {
     }
     let tuple = tuple.ok_or_else(|| anyhow!("the Configuration row has no properties"))?;
     let shape = match (atom(item(tuple, 0)?)?, tuple.len()) {
-        (tag, len) if ConfigurationRecordLayout::export_prefix(tag, len).is_some() => {
+        (tag, len) if export && ConfigurationRecordLayout::export_prefix(tag, len).is_some() => {
             ConfigurationShape::V68
         }
         ("67", 60) => ConfigurationShape::V67,
@@ -1209,15 +1209,18 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         revision,
         &RootResolver(&context.names),
     )?;
-    // The 60-field V67 tuple predates BinaryDataBlockStorageUseMode; its
-    // declared default is DontUse and Designer XML omits it.
+    // The 60-field V67 tuple predates BinaryDataBlockStorageUseMode; use its
+    // schema-declared default when the revision did not populate it.
     if model
         .get(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
         .is_none()
     {
+        let (value_kind, default) =
+            cfg::field_default(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
+                .ok_or_else(|| anyhow!("BinaryDataBlockStorageUseMode has no declared default"))?;
         model.set(
             cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
-            IrValue::Enum(Some("DontUse".into())),
+            IrValue::parse_text(value_kind, Some(default))?,
         );
     }
     let refs = |id: FieldId| -> Result<&[String]> {
@@ -1806,6 +1809,66 @@ mod tests {
                 variant
             );
         }
+
+        // Six-section historical roots are accepted for export only; the
+        // seventh contained object id is derived and non-export readers keep
+        // rejecting the shorter row.
+        let mut six = parse_row(&row).unwrap();
+        let members = six.as_list_mut().unwrap();
+        members.remove(3 + SECTIONS.len() - 1);
+        members[2] = Brace::num((SECTIONS.len() - 1) as i64);
+        let six_bytes = crate::metadata_model::brace::serialize_row(&six);
+        let six_row = parse_row(&six_bytes).unwrap();
+        assert!(stored_shape(&six_row).is_err());
+        assert!(top_level_objects(&six_row).is_err());
+        let exported = export_descriptor("Configuration", &six_bytes, &context).unwrap();
+        let derived = super::super::derived_contained_object_id(
+            "11111111-1111-1111-1111-111111111111",
+            SECTIONS[SECTIONS.len() - 1].class_id,
+        );
+        assert!(
+            exported.contains(&format!("<xr:ObjectId>{derived}</xr:ObjectId>")),
+            "{exported}"
+        );
+
+        // Non-default binary-data storage modes are decoded from their typed
+        // slots and printed in canonical XML order.
+        let mut storage_row = parse_row(&row).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        let tuple = storage_row.as_list_mut().unwrap()[3 + index]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        for (field, value) in [
+            (
+                ibcmd_format_schema::configuration::F_BINARY_DATA_STORAGE_MODE,
+                Brace::num(1),
+            ),
+            (
+                ibcmd_format_schema::configuration::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+                Brace::num(0),
+            ),
+        ] {
+            let slot = ibcmd_format_schema::configuration::property_slot(field).unwrap();
+            tuple[slot] = value;
+        }
+        let storage_bytes = crate::metadata_model::brace::serialize_row(&storage_row);
+        let storage_xml = export_descriptor("Configuration", &storage_bytes, &context).unwrap();
+        assert!(
+            storage_xml.contains("<BinaryDataStorageMode>Use</BinaryDataStorageMode>"),
+            "{storage_xml}"
+        );
+        assert!(
+            storage_xml
+                .contains("<BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode>"),
+            "{storage_xml}"
+        );
     }
 
     #[test]

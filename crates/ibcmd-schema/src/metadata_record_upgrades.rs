@@ -125,6 +125,159 @@ pub enum ConfigurationPrefix {
     V66,
 }
 
+/// Schema-owned ordered table of a pre-V68 Configuration capability field
+/// (permission flags at field 51 or mobile functionalities at field 53).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LegacyConfigurationTableSpec {
+    pub version: &'static str,
+    pub ids: &'static [u32],
+}
+
+const LEGACY_FLAGS_V56: &[u32] = &[
+    1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+];
+const LEGACY_FLAGS_V59: &[u32] = &[
+    1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+];
+const LEGACY_FLAGS_V62_V63: &[u32] = &[
+    1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    30, 31, 32,
+];
+const LEGACY_FLAGS_V64: &[u32] = &[
+    1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33,
+];
+const LEGACY_FLAGS_V66: &[u32] = &[
+    1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34,
+];
+const LEGACY_FUNCTIONS_V62: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 33,
+];
+const LEGACY_FUNCTIONS_V63: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 32, 33,
+];
+const LEGACY_FUNCTIONS_V64: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 32, 33, 34,
+];
+const LEGACY_FUNCTIONS_V66: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 32, 33, 34, 35, 36,
+];
+const LEGACY_FUNCTIONS_V66_FULL: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+];
+const LEGACY_FLAGS_V66_FULL: &[u32] = &[
+    1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38,
+];
+
+const LEGACY_FLAGS_V56_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "0",
+    ids: LEGACY_FLAGS_V56,
+};
+const LEGACY_FLAGS_V59_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "1",
+    ids: LEGACY_FLAGS_V59,
+};
+const LEGACY_FLAGS_V62_V63_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "2",
+    ids: LEGACY_FLAGS_V62_V63,
+};
+const LEGACY_FLAGS_V64_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "2",
+    ids: LEGACY_FLAGS_V64,
+};
+const LEGACY_FLAGS_V66_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "2",
+    ids: LEGACY_FLAGS_V66,
+};
+const LEGACY_FUNCTIONS_V62_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "0",
+    ids: LEGACY_FUNCTIONS_V62,
+};
+const LEGACY_FUNCTIONS_V63_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "0",
+    ids: LEGACY_FUNCTIONS_V63,
+};
+const LEGACY_FUNCTIONS_V64_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "1",
+    ids: LEGACY_FUNCTIONS_V64,
+};
+const LEGACY_FUNCTIONS_V66_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "1",
+    ids: LEGACY_FUNCTIONS_V66,
+};
+const LEGACY_FUNCTIONS_V66_FULL_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "2",
+    ids: LEGACY_FUNCTIONS_V66_FULL,
+};
+const LEGACY_FLAGS_V66_FULL_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
+    version: "2",
+    ids: LEGACY_FLAGS_V66_FULL,
+};
+
+const LEGACY_FLAGS_V56_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FLAGS_V56_SPEC];
+const LEGACY_FLAGS_V59_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FLAGS_V59_SPEC];
+const LEGACY_FLAGS_V62_V63_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FLAGS_V62_V63_SPEC];
+const LEGACY_FLAGS_V64_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FLAGS_V64_SPEC];
+const LEGACY_FLAGS_V66_SPECS: &[LegacyConfigurationTableSpec] =
+    &[LEGACY_FLAGS_V66_SPEC, LEGACY_FLAGS_V66_FULL_SPEC];
+const LEGACY_FUNCTIONS_V62_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FUNCTIONS_V62_SPEC];
+const LEGACY_FUNCTIONS_V63_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FUNCTIONS_V63_SPEC];
+const LEGACY_FUNCTIONS_V64_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FUNCTIONS_V64_SPEC];
+const LEGACY_FUNCTIONS_V66_SPECS: &[LegacyConfigurationTableSpec] =
+    &[LEGACY_FUNCTIONS_V66_SPEC, LEGACY_FUNCTIONS_V66_FULL_SPEC];
+
+/// Functionality ids projected by the platform for pre-V62 rows, which carry
+/// no functionality table of their own.
+pub const LEGACY_DEFAULT_FUNCTIONALITIES: &[u32] = &[0, 25];
+
+impl ConfigurationPrefix {
+    /// Highest legacy permission id whose bit may be stored in field 40 or 51.
+    pub const fn legacy_permission_max_id(self) -> u32 {
+        match self {
+            Self::V49 => 7,
+            Self::V50 => 8,
+            Self::V52 | Self::V53 => 12,
+            Self::V56 => 26,
+            // The platform-loaded V59 fixture retains the V68 map keys
+            // through 31; the older measured corpus stops at 28.
+            Self::V59 => 31,
+            Self::V62 | Self::V63 | Self::V64 | Self::V66 => 31,
+        }
+    }
+
+    /// Closed set of measured ordered permission-flags tables at field 51;
+    /// empty when the prefix predates that field.
+    pub const fn legacy_permission_flags(self) -> &'static [LegacyConfigurationTableSpec] {
+        match self {
+            Self::V56 => LEGACY_FLAGS_V56_SPECS,
+            Self::V59 => LEGACY_FLAGS_V59_SPECS,
+            Self::V62 | Self::V63 => LEGACY_FLAGS_V62_V63_SPECS,
+            Self::V64 => LEGACY_FLAGS_V64_SPECS,
+            Self::V66 => LEGACY_FLAGS_V66_SPECS,
+            Self::V49 | Self::V50 | Self::V52 | Self::V53 => &[],
+        }
+    }
+
+    /// Closed set of measured ordered functionality tables at field 53;
+    /// empty when the prefix predates that field.
+    pub const fn legacy_functionalities(self) -> &'static [LegacyConfigurationTableSpec] {
+        match self {
+            Self::V62 => LEGACY_FUNCTIONS_V62_SPECS,
+            Self::V63 => LEGACY_FUNCTIONS_V63_SPECS,
+            Self::V64 => LEGACY_FUNCTIONS_V64_SPECS,
+            Self::V66 => LEGACY_FUNCTIONS_V66_SPECS,
+            Self::V49 | Self::V50 | Self::V52 | Self::V53 | Self::V56 | Self::V59 => &[],
+        }
+    }
+}
+
 pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
     pub const ELEVATED_CONFIGURATION_MODE: &str = "Version8_3_27";

@@ -398,6 +398,93 @@ pub const V79: RevisionSpec = RevisionSpec {
     slots: SLOTS_V79,
 };
 
+/// Declared Designer default of a Configuration field: its value kind and XML
+/// text, or `None` when the schema declares none.
+pub fn field_default(id: FieldId) -> Option<(ValueKind, &'static str)> {
+    let spec = FIELDS_V8_3_27.iter().find(|spec| spec.id == id)?;
+    Some((spec.value_kind, spec.xml.default_xml?))
+}
+
+/// Default brace text of a Configuration field's declared Designer default.
+pub fn field_default_brace(id: FieldId) -> Option<&'static str> {
+    let spec = FIELDS_V8_3_27.iter().find(|spec| spec.id == id)?;
+    match spec.value_kind {
+        ValueKind::Bool => match spec.xml.default_xml? {
+            "true" => Some("1"),
+            "false" => Some("0"),
+            _ => None,
+        },
+        ValueKind::Int | ValueKind::UInt | ValueKind::Str => spec.xml.default_xml,
+        ValueKind::Enum(map) => map.from_xml(spec.xml.default_xml).map(|entry| entry.brace),
+        _ => None,
+    }
+}
+
+/// How a slot appended by a historical Configuration prefix is projected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoricalPrefixTailValue {
+    /// Copy the configuration compatibility field into the extension mode.
+    CopyCompatibility,
+    /// Literal brace field.
+    Literal(&'static str),
+    /// Declared default of a schema field.
+    FieldDefault(FieldId),
+    /// Canonical permission flags computed from the projected permissions.
+    PermissionFlags,
+    /// Canonical functionality table computed from the projected used set.
+    FunctionalityTable,
+}
+
+/// Tail slots missing from a measured pre-V68 Configuration prefix, in slot
+/// order, derived from the V68 schema slots and schema-owned defaults.
+pub fn historical_prefix_tail(tag: &str, arity: usize) -> Option<Vec<HistoricalPrefixTailValue>> {
+    if !matches!(
+        (tag, arity),
+        ("49", 43)
+            | ("50", 44)
+            | ("52", 46)
+            | ("53", 49)
+            | ("56", 52)
+            | ("59", 53)
+            | ("62", 55)
+            | ("63", 56)
+            | ("64", 57)
+            | ("66", 59)
+    ) || arity > SLOTS_V68.len()
+    {
+        return None;
+    }
+    let mut tail = Vec::with_capacity(SLOTS_V68.len() - arity);
+    for (index, slot) in SLOTS_V68.iter().enumerate().skip(arity) {
+        let value = match (index, slot) {
+            (_, SlotAccounting::IgnoredWithDefault(raw)) => HistoricalPrefixTailValue::Literal(raw),
+            (_, SlotAccounting::Field(id)) if *id == F_CONFIG_EXT_COMPAT_MODE => {
+                HistoricalPrefixTailValue::CopyCompatibility
+            }
+            (_, SlotAccounting::Field(id)) if *id == F_EXTENSION_PURPOSE => {
+                HistoricalPrefixTailValue::Literal("1")
+            }
+            (_, SlotAccounting::Field(id)) if *id == F_KEEP_MAPPING => {
+                HistoricalPrefixTailValue::Literal("1")
+            }
+            (_, SlotAccounting::Field(id))
+                if *id == F_BINARY_DATA_STORAGE_MODE
+                    || *id == F_BINARY_DATA_BLOCK_STORAGE_USE_MODE =>
+            {
+                HistoricalPrefixTailValue::FieldDefault(*id)
+            }
+            (51, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::PermissionFlags,
+            (53, SlotAccounting::DeferredUnmodeled) => {
+                HistoricalPrefixTailValue::FunctionalityTable
+            }
+            (59, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::Literal("{0}"),
+            _ => return None,
+        };
+        tail.push(value);
+    }
+    Some(tail)
+}
+
 /// The primary prefix lives in slot 2. Extension descriptors also store
 /// the effective prefix in the dedicated extension portion of the tuple.
 pub const EXTENSION_NAME_PREFIX_SLOT: usize = 42;

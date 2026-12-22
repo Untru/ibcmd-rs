@@ -108,12 +108,6 @@ pub fn legacy_permission_boolean(marker: &str) -> bool {
     marker == "B"
 }
 
-/// Version tag accepted by the pre-V68 permission flags and functionality
-/// tables.
-pub fn legacy_table_version_supported(version: &str) -> bool {
-    matches!(version, "0" | "1" | "2")
-}
-
 /// Zero marker of the pre-V68 functionality table tail.
 pub fn legacy_zero_marker(value: &str) -> bool {
     value == "0"
