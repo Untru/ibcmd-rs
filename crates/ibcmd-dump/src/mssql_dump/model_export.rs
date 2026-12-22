@@ -2218,6 +2218,40 @@ mod tests {
     }
 
     #[test]
+    fn partial_eds_paths_use_descriptor_inputs_before_the_reference_index() {
+        let root = "35f0f3eb-6bc6-455e-8200-2a8c1664122b";
+        let cube = "959bb0a7-39af-49f7-97cd-b9702bcf6cf0";
+        let rows = [
+            descriptor_row(
+                root.into(),
+                &parse_row(include_bytes!(
+                    "../../../../tests/fixtures/eds-matrix/root.txt"
+                ))
+                .unwrap(),
+            ),
+            descriptor_row(
+                cube.into(),
+                &parse_row(include_bytes!(
+                    "../../../../tests/fixtures/eds-matrix/cube.txt"
+                ))
+                .unwrap(),
+            ),
+        ];
+        let (audit, mut inputs) = audit_for_model(&rows, true);
+        let export = eds_export::build(&audit.rows, "2.20", &inputs);
+        assert!(export.is_none());
+        // Start with cold cells so a direct parse bypassing the inputs is observable.
+        for input in inputs.values_mut() {
+            input.tree.take();
+        }
+        let sources = eds_export::SourceRows::new(&audit.rows, export.as_ref());
+        assert!(sources.owner_dirs().contains_key(cube));
+        for id in [root, cube] {
+            assert!(matches!(inputs[id].tree.get(), Some(Ok(_))), "{id}");
+        }
+    }
+
+    #[test]
     fn eds_root_audit_reuses_the_stored_tree_and_requires_its_own_uuid() {
         use ibcmd_schema::external_data_source as eds;
 
