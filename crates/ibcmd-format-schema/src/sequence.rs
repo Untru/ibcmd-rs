@@ -4,8 +4,10 @@
 //! Native brace row:
 //! - Current rev `6` (12 slots):
 //!   `{1, {6, <Record ids>, <Manager ids>, <RecordSet ids>, {0, <md_header>}, Documents, RegisterRecords, MoveBoundaryOnPosting, DataLockControlMode}, 1, {437488c0-..., N, <dim>...}}`
-//! - Historical rev `5` (11 slots):
-//!   Omits `DataLockControlMode`, which projects declaratively to `Automatic`.
+//! - Historical rev `5` (12 slots):
+//!   Same slot layout as rev `6`: the platform re-serializes both revisions
+//!   from the same properties, and every slot including `DataLockControlMode`
+//!   is present in old rows.
 //! - Inline dimension:
 //!   `{{0, {2, <dim_header>, <Type>}, DocumentMap, RegisterRecordsMap}, 0}`.
 
@@ -177,7 +179,8 @@ pub const SEQUENCE: ClassSchema = ClassSchema {
     edt_order: None,
 };
 
-/// Historical revision `5` (11 slots, pre-`DataLockControlMode`).
+/// Historical revision `5` (12 slots): identical slot layout to rev `6`.
+/// The platform only changes the revision tag and nested header revision.
 pub const REV_5_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
     SlotAccounting::GeneratedTypeId("Record"),
@@ -190,11 +193,12 @@ pub const REV_5_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_DOCUMENTS),
     SlotAccounting::Field(F_REGISTER_RECORDS),
     SlotAccounting::Field(F_MOVE_BOUNDARY_ON_POSTING),
+    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),
 ];
 
 pub const REV_5_SPEC: RevisionSpec = RevisionSpec {
     revision_tag: "5",
-    arity: 11,
+    arity: 12,
     slots: REV_5_SLOTS,
 };
 

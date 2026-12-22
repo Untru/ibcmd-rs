@@ -904,7 +904,7 @@ fn document_numerator_round_trips_brace_xml_and_edt() {
 }
 
 #[test]
-fn sequence_rev6_dimensions_round_trip_and_rev5_upgrades() {
+fn sequence_rev6_dimensions_round_trip_and_rev5_decodes() {
     let resolver = synthetic_resolver();
     let mut obj = IrObject::new(ObjectKind::Sequence, U_SEQ);
     obj.generated_types = vec![
@@ -965,19 +965,29 @@ fn sequence_rev6_dimensions_round_trip_and_rev5_upgrades() {
 
     assert_full_round_trip(&obj, &resolver, encode_sequence_row, decode_sequence_row);
 
-    // Historical rev 5 (11-slot payload omitting DataLockControlMode) upgrades to Automatic:
+    // Historical rev 5 keeps the full rev 6 slot layout (including
+    // DataLockControlMode) and differs only in the tuple revision tag and
+    // the nested V1 metadata header:
     let rev6 = encode_sequence_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
     let mut rev5_root = rev6.as_list().unwrap().to_vec();
     let rev6_payload = rev5_root[1].as_list().unwrap();
-    let mut rev5_payload = vec![Brace::num(5)];
-    rev5_payload.extend(rev6_payload[1..11].iter().cloned());
+    let mut rev5_payload = rev6_payload.to_vec();
+    rev5_payload[0] = Brace::num(5);
+    rev5_payload[7] = parse_row(
+        format!(r#"{{0,{{1,{{0,0,{U_SEQ}}},"SyntheticLedger",{{0}},"",0,0}}}}"#).as_bytes(),
+    )
+    .unwrap();
     rev5_root[1] = Brace::List(rev5_payload);
     let rev5_row = Brace::List(rev5_root);
 
     let decoded_rev5 = decode_sequence_row(&rev5_row, ProfileId::V8_3_27, &resolver).unwrap();
     assert_eq!(
+        decoded_rev5.get(sequence::F_MOVE_BOUNDARY_ON_POSTING),
+        Some(&IrValue::Enum(Some("Move".to_owned())))
+    );
+    assert_eq!(
         decoded_rev5.get(sequence::F_DATA_LOCK_CONTROL_MODE),
-        Some(&IrValue::Enum(Some("Automatic".to_owned())))
+        Some(&IrValue::Enum(Some("Managed".to_owned())))
     );
     assert_eq!(decoded_rev5.children.len(), 1);
     assert_eq!(decoded_rev5.children[0].name(), "Owner");
