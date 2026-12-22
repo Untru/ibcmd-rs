@@ -275,8 +275,8 @@ pub fn versions_row(names: &[String], mut generation: impl FnMut() -> String) ->
 }
 
 use ibcmd_format_schema::configuration_root::{
-    ROOT_SECTIONS as SECTIONS, RootSectionWrapper as Wrapper, RootSlotSince as SlotSince,
-    RootSlotSpec as Slot,
+    ROOT_ENVELOPE_TAG, ROOT_SECTIONS as SECTIONS, RootSectionWrapper as Wrapper,
+    RootSlotSince as SlotSince, RootSlotSpec as Slot,
 };
 
 fn slot_in_shape(slot: &Slot, shape: ConfigurationShape) -> bool {
@@ -347,7 +347,7 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
     }
 
     let mut row = vec![
-        Brace::num(2),
+        Brace::atom(ROOT_ENVELOPE_TAG),
         brace_list![Brace::uuid(&object.uuid)],
         Brace::num(SECTIONS.len() as i64),
     ];

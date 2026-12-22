@@ -19266,6 +19266,26 @@ fn root_audit_corrects_only_known_families_from_valid_sections() {
 }
 
 #[test]
+fn configuration_root_probe_checks_the_whole_tag_with_and_without_brace_jumps() {
+    let (uuid, root, _) = flat_configuration_fixture();
+    let root = root.replace("Demo app", &"x".repeat(ibcmd_1c_text::BRACE_JUMPS_MIN_TEXT));
+    let spaced = root.replacen("{2,", "\r\n{ 2 \t,", 1);
+    let other = root.replacen("{2,", "{20,", 1);
+    let check = || {
+        assert_eq!(
+            configuration_root_envelope_identity(&spaced).as_deref(),
+            Some(uuid.as_str())
+        );
+        assert!(parse_configuration_root_layout(&spaced, &uuid).is_some());
+        assert!(configuration_root_envelope_identity(&other).is_none());
+        assert!(parse_configuration_root_layout(&other, &uuid).is_none());
+    };
+    check();
+    let _jumps = register_brace_jumps([spaced.as_str(), other.as_str()]);
+    check();
+}
+
+#[test]
 fn configuration_reference_requires_identity_and_exact_root_slots() {
     let identity = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let object_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

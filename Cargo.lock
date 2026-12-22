@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "ibcmd-rs"
-version = "0.0.12-alpha"
+version = "0.0.13-alpha"
 dependencies = [
  "anyhow",
  "clap",
