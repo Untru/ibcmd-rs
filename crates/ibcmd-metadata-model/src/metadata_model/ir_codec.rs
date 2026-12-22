@@ -301,6 +301,33 @@ fn encode_db_row(
     db_object_codec::encode_db_object_row(object, spec, profile, compat, resolver)
 }
 
+fn decode_constant_row_for_export(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn ibcmd_ir::RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_ir::ir::GeneratedTypeIr;
+    let mut object =
+        ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(row, profile, resolver)?;
+    if object.generated_type("ValueKey").is_none() {
+        let derive = |domain: &[u8]| {
+            ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
+                domain,
+                &[object.uuid.as_bytes(), object.name().as_bytes()],
+            )
+            .to_string()
+        };
+        let type_id = derive(b"constant-value-key-type");
+        let value_id = derive(b"constant-value-key-value");
+        object.generated_types.push(GeneratedTypeIr {
+            category: "ValueKey".to_owned(),
+            type_id,
+            value_id,
+        });
+    }
+    Ok(object)
+}
+
 pub(crate) fn decode_row_ir(
     codec: IrCodec,
     row: &Brace,
@@ -329,7 +356,7 @@ pub(crate) fn decode_row_ir(
         IrCodec::IntegrationService => bc::decode_integration_service_row(row, profile, resolver),
         IrCodec::Bot => bc::decode_bot_row(row, profile, resolver),
         IrCodec::WebSocketClient => bc::decode_websocket_client_row(row, profile, resolver),
-        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row(row, profile, resolver),
+        IrCodec::Constant => decode_constant_row_for_export(row, profile, resolver),
         IrCodec::DefinedType => {
             ibcmd_ir::brace_codec::decode_defined_type_row(row, profile, resolver)
         }
@@ -587,11 +614,9 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             ProfileId::V8_5_1,
             &NamesPassStyleResolver::default(),
         )?,
-        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
-            row,
-            ProfileId::V8_3_27,
-            &RawUnresolvedResolver,
-        )?,
+        IrCodec::Constant => {
+            decode_constant_row_for_export(row, ProfileId::V8_3_27, &RawUnresolvedResolver)?
+        }
         IrCodec::FilterCriterion => ibcmd_ir::brace_codec::decode_filter_criterion_names(
             row,
             ProfileId::V8_3_27,

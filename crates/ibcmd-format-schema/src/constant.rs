@@ -335,6 +335,33 @@ pub const REV_14_SPEC: RevisionSpec = RevisionSpec {
     slots: REV_14_SLOTS,
 };
 
+/// Historical revision `15` (15 slots): carries `DataHistory` and the
+/// `ValueKey` generated-type ids, but predates the two trailing data-history
+/// flags added in revision 16.
+const REV_15_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::AttributeBody,
+    SlotAccounting::GeneratedTypeId("Manager"),
+    SlotAccounting::GeneratedValueId("Manager"),
+    SlotAccounting::GeneratedTypeId("ValueManager"),
+    SlotAccounting::GeneratedValueId("ValueManager"),
+    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),
+    SlotAccounting::Field(F_USE_STANDARD_COMMANDS),
+    SlotAccounting::Field(F_EXTENDED_PRESENTATION),
+    SlotAccounting::Field(F_EXPLANATION),
+    SlotAccounting::Field(F_DEFAULT_FORM),
+    SlotAccounting::IgnoredWithDefault("0"),
+    SlotAccounting::Field(F_DATA_HISTORY),
+    SlotAccounting::GeneratedTypeId("ValueKey"),
+    SlotAccounting::GeneratedValueId("ValueKey"),
+];
+
+pub const REV_15_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "15",
+    arity: 15,
+    slots: REV_15_SLOTS,
+};
+
 /// Current revision `16` (17 slots).
 const REV_16_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
@@ -371,7 +398,7 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 pub fn record_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
-    [&BASE.revision, &REV_14_SPEC]
+    [&BASE.revision, &REV_15_SPEC, &REV_14_SPEC]
         .into_iter()
         .find(|spec| spec.revision_tag == tag && spec.arity == arity)
 }
