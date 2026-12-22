@@ -844,6 +844,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn data_path_dimension_bounds_and_missing_references() {
+        use ibcmd_format_schema::accounting_register::{
+            EXT_DIMENSION_STANDARD_CLASS, EXT_DIMENSION_TYPE_STANDARD_CLASS,
+        };
+
+        let ctx = context();
+        for (prefix, class) in [
+            ("ExtDimension", EXT_DIMENSION_STANDARD_CLASS),
+            ("ExtDimensionType", EXT_DIMENSION_TYPE_STANDARD_CLASS),
+        ] {
+            let path = |n: i64| format!("AccountingRegister.R.StandardAttribute.{prefix}{n}");
+            for n in 1..=3 {
+                let segments = data_path(&path(n), &ctx).unwrap();
+                assert_eq!(segments.len(), 1);
+                assert_eq!(serialize(&segments[0]), format!("{{{},{class}}}", n - 1));
+            }
+            for n in [0, 4, i64::MIN] {
+                assert!(data_path(&path(n), &ctx).is_err(), "{}", path(n));
+            }
+        }
+        for name in ["Catalog.Missing", "Catalog.Счета.Attribute.Missing"] {
+            assert!(
+                data_path(name, &ctx)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(name)
+            );
+        }
+    }
+
+    #[test]
     fn data_paths() {
         let context = context();
         let path = |text: &str| {
