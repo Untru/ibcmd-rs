@@ -185,6 +185,79 @@ fn accounting_attribute_requires_the_reserved_tail_only_in_modern_rows() -> Resu
 }
 
 #[test]
+fn accumulation_wrapper_1443_preserves_attribute_and_resource() -> Result<()> {
+    use ibcmd_format_schema::{accumulation_register as accum, basic_feature::F_TYPE};
+
+    fn wrapper(row: &mut Brace) -> &mut Vec<Brace> {
+        let collection = row
+            .as_list_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| {
+                item.at(&[0]).and_then(Brace::as_atom)
+                    == Some(accum::ACCUMULATION_REGISTER_ATTRIBUTE_CLASS)
+            })
+            .unwrap();
+        collection.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0]
+            .as_list_mut()
+            .unwrap()
+    }
+
+    let profile = ProfileId::V8_3_27;
+    let resolver = MapResolver::default();
+    let mut register = descriptor(Kind::AccumulationRegister, 1, profile)?;
+    let mut resource = descriptor(Kind::AccumulationRegisterResource, 2, profile)?;
+    resource.set(F_NAME, IrValue::Str("Amount".into()));
+    resource.set(
+        F_TYPE,
+        IrValue::TypePattern(ibcmd_restructure::brace::parse_row(
+            br#"{"Pattern",{"N",15,2,0}}"#,
+        )?),
+    );
+    register.children.push(resource);
+    let mut child = descriptor(Kind::AccumulationRegisterAttribute, 3, profile)?;
+    child.set(F_NAME, IrValue::Str("Quantity".into()));
+    child.set(
+        F_TYPE,
+        IrValue::TypePattern(ibcmd_restructure::brace::parse_row(
+            br#"{"Pattern",{"N",10,0,0}}"#,
+        )?),
+    );
+    register.children.push(child);
+    let spec = db_wire_spec(register.kind).unwrap();
+    let mut row = encode_db_object_row(
+        &register,
+        spec,
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &resolver,
+    )?;
+    row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[0] = Brace::num(26);
+    let fields = wrapper(&mut row);
+    fields.truncate(2);
+    fields[0] = Brace::num(3);
+    fields.extend([0, 1].map(Brace::num));
+    let render = |row: &Brace| {
+        let object = decode_db_object_row(row, spec, profile, &resolver)?;
+        encode_metadata_xml_with_resolver(&object, profile, &resolver)
+    };
+    let expected = render(&row)?;
+    assert!(expected.contains("<Name>Amount</Name>"));
+    assert!(expected.contains("<Attribute uuid="));
+    let attribute = expected.split_once("<Attribute uuid=").unwrap().1;
+    assert!(attribute.contains("<Indexing>DontIndex</Indexing>"));
+    assert!(attribute.contains("<FullTextSearch>Use</FullTextSearch>"));
+    assert!(expected.contains("<Name>Quantity</Name>"));
+    assert!(expected.contains("<Resource uuid="));
+    wrapper(&mut row)[0] = Brace::num(2);
+    assert_eq!(render(&row)?, expected);
+    wrapper(&mut row).push(Brace::num(0));
+    let error = render(&row).unwrap_err();
+    assert!(format!("{error:#}").contains("unsupported attribute wrapper revision 2 with 5 slots"));
+    Ok(())
+}
+
+#[test]
 fn accumulation_resource_revision_four_preserves_the_full_xml() -> Result<()> {
     use ibcmd_format_schema::{accumulation_register as accum, basic_feature::F_TYPE};
 
