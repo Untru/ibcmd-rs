@@ -2245,6 +2245,7 @@ mod tests {
             input.tree.take();
         }
         let sources = eds_export::SourceRows::new(&audit.rows, export.as_ref());
+        sources.prepare_owner_index(&inputs);
         assert!(sources.owner_dirs().contains_key(cube));
         for id in [root, cube] {
             assert!(matches!(inputs[id].tree.get(), Some(Ok(_))), "{id}");

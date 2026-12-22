@@ -3358,6 +3358,9 @@ fn dump_table_rows_with_options_mode(
     let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
+    if refs_for_standalone || extract_module_text {
+        sources.prepare_owner_index(&descriptor_inputs);
+    }
     let (
         (module_text_paths, command_refs),
         ((metadata_refs, metadata_type_indexes), (form_refs, (template_refs, subsystem_refs))),
@@ -3528,14 +3531,12 @@ fn dump_table_rows_with_options_mode(
                                 }
                             },
                             || {
-                                if let Some(children) = field_children.as_deref() {
+                                field_children.map_or_else(BTreeMap::new, |children| {
                                     build_metadata_field_reference_index_with_children(
                                         metadata_texts,
-                                        Some(children),
+                                        Some(&children),
                                     )
-                                } else {
-                                    BTreeMap::new()
-                                }
+                                })
                             },
                         )
                     },
@@ -3641,7 +3642,6 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
-    drop(field_children);
     let mut help_refs = help_refs;
     if let Some(owner) = foreign.and_then(|refs| refs.external_help_owner.as_deref()) {
         externalize_help_references(&mut help_refs, owner);
@@ -4932,25 +4932,26 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.type_index", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let form_refs = if (extract_metadata_xml
+    let form_refs_complete = (extract_metadata_xml
         && (source_reference_needs.form_refs
             || source_reference_needs.object_refs
             || build_selected_local_refs))
-        || needs_standalone_refs
-    {
+        || needs_standalone_refs;
+    let need_object_refs = (extract_metadata_xml || needs_source_layout_refs)
+        && (source_reference_needs.object_refs || build_selected_local_refs);
+    let need_template_refs = (extract_metadata_xml
+        && (source_reference_needs.template_refs || build_selected_local_refs))
+        || needs_standalone_refs;
+    if form_refs_complete || need_template_refs || need_object_refs || extract_module_text {
+        sources.prepare_owner_index(inputs);
+    }
+    let form_refs = if form_refs_complete {
         build_form_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
     };
     timings.prepare_form_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.form_refs", index_part_cpu);
-    // The module paths read the complete form index when the export built
-    // it above, instead of building it again.
-    let form_refs_complete = (extract_metadata_xml
-        && (source_reference_needs.form_refs
-            || source_reference_needs.object_refs
-            || build_selected_local_refs))
-        || needs_standalone_refs;
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let module_text_paths = if extract_module_text {
@@ -4966,10 +4967,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.module_paths", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let template_refs = if (extract_metadata_xml
-        && (source_reference_needs.template_refs || build_selected_local_refs))
-        || needs_standalone_refs
-    {
+    let template_refs = if need_template_refs {
         build_template_refs_for_rows(&metadata_rows, &sources)
     } else {
         BTreeMap::new()
@@ -5000,9 +4998,7 @@ fn dump_table_rows_streamed(
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
-    } = if (extract_metadata_xml || needs_source_layout_refs)
-        && (source_reference_needs.object_refs || build_selected_local_refs)
-    {
+    } = if need_object_refs {
         let children = row_children();
         detail_ms(&mut timings, "object_refs.children", detail_started);
         build_metadata_object_reference_indexes_with_children(

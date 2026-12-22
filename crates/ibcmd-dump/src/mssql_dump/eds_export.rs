@@ -374,6 +374,14 @@ impl<'a> SourceRows<'a> {
         }
     }
 
+    // Form and template paths can request directories before object references.
+    // Populate partial owners with audited inputs before that first lookup.
+    pub(super) fn prepare_owner_index(&self, inputs: &DescriptorInputs) {
+        if self.dirs.get().is_none() && !inputs.is_empty() {
+            self.partial_names(inputs);
+        }
+    }
+
     pub(super) fn partial_names(&self, inputs: &DescriptorInputs) -> &BTreeMap<String, String> {
         self.partial.get_or_init(|| owner_names(self.texts, inputs))
     }
@@ -702,6 +710,7 @@ mod tests {
             .references
         };
         let mut sources = SourceRows::new(&rows, None);
+        sources.prepare_owner_index(&inputs);
         let cube_dir = PathBuf::from("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1");
         assert_eq!(
             sources.owner_dirs()[DIM_ID],
