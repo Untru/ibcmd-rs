@@ -4820,10 +4820,12 @@ fn exercise_file_existing_module_apply(native_prefix: bool) {
             "{platform}: applied with an active reader"
         );
         let diagnostic = String::from_utf8_lossy(&blocked.stderr);
-        assert!(
-            diagnostic.contains("открыта платформой или другим процессом"),
-            "{platform}: {diagnostic}"
-        );
+        let busy = if cfg!(unix) {
+            "file database descriptor is busy"
+        } else {
+            "открыта платформой или другим процессом"
+        };
+        assert!(diagnostic.contains(busy), "{platform}: {diagnostic}");
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
         assert_eq!(fs::read(&backup).unwrap(), prior_backup);
         ok(&apply(&db));

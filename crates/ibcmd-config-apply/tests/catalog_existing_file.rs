@@ -526,6 +526,7 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
             .unwrap();
         let table = format!("_Reference{}", owner.number);
         let original_def = db.table(&table).unwrap().clone();
+        assert!(!original_def.indexes.is_empty());
         drop(db);
         let records = (0..2)
             .map(|ordinal| {
@@ -575,7 +576,9 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
         let check_pending = |path: &Path| {
             let mut reopened = FileDb::open(path).unwrap();
             assert!(!reopened.config_rows("CONFIGSAVE").unwrap().is_empty());
-            assert_eq!(reopened.table(&table).unwrap().fields, original_def.fields);
+            let pending = reopened.table(&table).unwrap();
+            assert_eq!(pending.fields, original_def.fields);
+            assert_eq!(pending.indexes, original_def.indexes);
             assert_eq!(reopened.rows(&table).unwrap(), old);
             reopened.verify_table_indexes(&table).unwrap();
         };
@@ -646,6 +649,7 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
         let actual = db.rows(&table).unwrap();
         assert_eq!(actual.len(), old.len());
         assert_eq!(def.fields.len(), original_def.fields.len() + 1);
+        assert!(!def.indexes.is_empty());
         for (ordinal, (actual, old)) in actual.iter().zip(&old).enumerate() {
             for (field, cell) in def.fields.iter().zip(actual) {
                 if field.name == added_field {
@@ -759,7 +763,9 @@ fn verify_catalog_addition(reference: Option<&str>, attempt: Attempt) {
         let replay = file_apply::apply_plan(session, &source, &plan).unwrap();
         assert_eq!(replay.restructured_tables, 1);
         let mut recovered = open_for_write(&restored).unwrap();
-        assert_eq!(recovered.table(&table).unwrap().fields, def.fields);
+        let restored_def = recovered.table(&table).unwrap();
+        assert_eq!(restored_def.fields, def.fields);
+        assert_eq!(restored_def.indexes, def.indexes);
         assert_eq!(recovered.rows(&table).unwrap(), actual);
         recovered.verify_table_indexes(&table).unwrap();
         let replayed = file::read(&mut recovered).unwrap().configuration;
