@@ -362,6 +362,9 @@ fn legacy_layouts_are_read_without_rewriting_the_stored_rows() -> Result<()> {
     let profile = ProfileId::V8_3_27;
     let refs = references();
     for (kind, tag, len) in [
+        (K::ExchangePlan, 32, 45),
+        (K::ExchangePlan, 33, 46),
+        (K::ExchangePlan, 34, 47),
         (K::ExchangePlan, 35, 49),
         (K::ExchangePlan, 36, 50),
         (K::ChartOfCharacteristicTypes, 32, 56),

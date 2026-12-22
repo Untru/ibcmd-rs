@@ -2034,7 +2034,7 @@ mod tests {
                 &parse_row(text.as_bytes())?,
             ))
         };
-        for (tag, arity) in [("35", 49), ("31", 45), ("32", 45), ("33", 46)] {
+        for (tag, arity) in [("32", 45), ("33", 46), ("34", 47), ("35", 49), ("31", 45)] {
             let fields = owner_fields(id, tag, arity, 12);
             let owner = format!(
                 "{{1,{{{}}},2,{{{TEMPLATES_COLLECTION_CLASS},1,{template}}},{{{FORMS_COLLECTION_CLASS},1,{form}}}}}",
@@ -2064,7 +2064,7 @@ mod tests {
             );
             let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
             assert_eq!(model.names().name(id), Some("ExchangePlan.Sample"), "{tag}");
-            if tag != "35" {
+            if tag == "31" {
                 let stored = rows[0].binary_bytes()?;
                 assert!(matches!(
                     model.export_row(&audit.rows[0], &stored),
