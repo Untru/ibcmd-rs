@@ -2229,13 +2229,20 @@ pub fn encode_web_service_row(
     encode_inline_row(object, profile, resolver)
 }
 
-/// Decodes an `HTTPService` descriptor row with inline `URLTemplate` -> `Method` children.
+/// Decodes an `HTTPService` descriptor row (rev `2` or historical rev `1`)
+/// with inline `URLTemplate` -> `Method` children.
 pub fn decode_http_service_row(
     row: &Brace,
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    decode_inline_row(ObjectKind::HTTPService, row, profile, resolver)
+    decode_inline_row_with_revision(
+        ObjectKind::HTTPService,
+        row,
+        profile,
+        resolver,
+        ibcmd_format_schema::http_service::record_revision,
+    )
 }
 
 /// Encodes an `HTTPService` [`IrObject`] with inline `URLTemplate` -> `Method` children.

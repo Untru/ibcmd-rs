@@ -28,6 +28,7 @@ use ibcmd_metadata_model::metadata_model::export::{
 };
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+use ibcmd_restructure::brace::Brace;
 
 fn round_trip_xml_brace_edt(
     kind: ObjectKind,
@@ -735,6 +736,42 @@ fn http_service_templates_and_methods_round_trip() {
             m2_id.to_owned()
         )));
     }
+}
+
+#[test]
+fn http_service_rev1_projects_default_session_properties() {
+    let svc_id = "44444444-4444-4444-8444-444444444411";
+    let mut svc = IrObject::new(ObjectKind::HTTPService, svc_id);
+    svc.set(F_NAME, IrValue::Str("LegacyGateway".to_owned()))
+        .set(F_SYNONYM, IrValue::Localized(Vec::new()))
+        .set(F_COMMENT, IrValue::Str(String::new()))
+        .set(http_service::F_ROOT_URL, IrValue::Str("legacy".to_owned()))
+        .set(
+            http_service::F_REUSE_SESSIONS,
+            IrValue::Enum(Some("AutoUse".to_owned())),
+        )
+        .set(http_service::F_SESSION_MAX_AGE, IrValue::UInt(99));
+
+    let resolver = MapResolver::default();
+    let canonical = encode_http_service_row(&svc, ProfileId::V8_3_27, &resolver).unwrap();
+    let mut root = canonical.as_list().unwrap().to_vec();
+    let payload = root[1].as_list().unwrap();
+    root[1] = Brace::List(vec![Brace::num(1), payload[1].clone(), payload[2].clone()]);
+
+    let decoded =
+        decode_http_service_row(&Brace::List(root), ProfileId::V8_3_27, &resolver).unwrap();
+    assert_eq!(
+        decoded.get(http_service::F_ROOT_URL),
+        Some(&IrValue::Str("legacy".to_owned()))
+    );
+    assert_eq!(
+        decoded.get(http_service::F_REUSE_SESSIONS),
+        Some(&IrValue::Enum(Some("DontUse".to_owned())))
+    );
+    assert_eq!(
+        decoded.get(http_service::F_SESSION_MAX_AGE),
+        Some(&IrValue::UInt(20))
+    );
 }
 
 #[test]
