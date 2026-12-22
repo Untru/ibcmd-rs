@@ -42,6 +42,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use ibcmd_format_schema::extension_properties::CHECKED_MANUAL_STATE;
 use ibcmd_format_schema::{FieldId, ValueKind, ValueMap, configuration as cfg};
 
 use super::properties::{Meaning, meaning};
@@ -169,6 +170,7 @@ pub(crate) fn extension_root_xml(
     };
 
     // What the header lists.
+    let xml_222 = source_version == InfobaseConfigSourceVersion::V2_22;
     let mut adopted_names = Vec::<&'static str>::new();
     let mut states = Vec::<(&'static str, &'static str)>::new();
     let mut unknown = Vec::new();
@@ -183,6 +185,9 @@ pub(crate) fn extension_root_xml(
             Meaning::Property(name) => {
                 if *state != STATE_NOT_CONTROLLED {
                     adopted_names.push(name);
+                }
+                if xml_222 && *state == super::STATE_RECORDED && adopted.checks_manually(guid) {
+                    states.push((name, CHECKED_MANUAL_STATE));
                 }
             }
             Meaning::Block(name) => {
@@ -203,6 +208,13 @@ pub(crate) fn extension_root_xml(
             }
         }
     }
+    if xml_222 && !adopted.manual_checks_complete(&states) {
+        return Err(ExtensionRootRejection::new(
+            uuid,
+            "extension_root_unsupported_manual_check",
+            "cannot project all CheckedManual properties".to_owned(),
+        ));
+    }
     // Whatever the order of the header list, the platform writes the states of
     // the root's modules, command interfaces and root asset blocks in one order.
     sort_root_states(&mut states);
@@ -215,7 +227,7 @@ pub(crate) fn extension_root_xml(
         "extension_root_invalid_purpose",
     )?;
     push_optional_simple_property_xml(&mut insert, "ConfigurationExtensionPurpose", Some(purpose));
-    if source_version == InfobaseConfigSourceVersion::V2_22 {
+    if xml_222 {
         push_optional_simple_property_xml(
             &mut insert,
             "ActionOnConfigurationObjectMissing",
@@ -747,6 +759,9 @@ mod tests {
         header
             .properties
             .push((interface.into(), super::super::STATE_RECORDED));
+        if dialect == "2.22" {
+            header.manual_check_properties.push(interface.to_owned());
+        }
         let module = header.uuid.clone();
         let context = ExtensionContext::new(normalized.adopted).with_root_header(Some(module));
         Ok((normalized.text, context))
@@ -772,6 +787,8 @@ mod tests {
             .map_err(|error| anyhow::anyhow!("{error}"))?
             .expect("compiled extension root");
             let exported = MetadataXml::parse(out.as_bytes())?;
+            let manual = "<xr:Property>InterfaceCompatibilityMode</xr:Property>\r\n\t\t\t\t<xr:State>CheckedManual</xr:State>";
+            assert_eq!(out.contains(manual), dialect == "2.22");
             let properties = exported.object()?.child("Properties").unwrap();
             assert_eq!(
                 properties.child_text("ActionOnConfigurationObjectMissing"),

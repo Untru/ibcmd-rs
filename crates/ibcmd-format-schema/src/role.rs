@@ -128,6 +128,14 @@ pub const REV_6_SPEC: RevisionSpec = RevisionSpec {
     slots: REV_6_SLOTS,
 };
 
+/// Trailing revision-6 flags in wire order with their canonical defaults.
+pub const INTERNAL_FLAGS: [(FieldId, bool); 3] = [
+    (F_ROLE_INTERNAL_FLAG_1, true),
+    (F_ROLE_INTERNAL_FLAG_2, false),
+    (F_ROLE_INTERNAL_FLAG_3, false),
+];
+pub const INTERNAL_FLAGS_START: usize = REV_6_SPEC.arity - INTERNAL_FLAGS.len();
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::Role,
     base_profile: ProfileId::V8_3_27,

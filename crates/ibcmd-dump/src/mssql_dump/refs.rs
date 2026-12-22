@@ -3751,10 +3751,8 @@ fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
             let action_at = manual_at.checked_add(1)?.checked_add(manual)?;
             let action = header.get(action_at)?.trim();
             if header.len() != action_at + 1
-                || !ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::parse(
-                    action,
-                )
-                .is_some()
+                || ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::parse(action)
+                    .is_none()
             {
                 return None;
             }

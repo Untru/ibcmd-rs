@@ -6,7 +6,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_format_schema::{
     BraceSlot, DESIGN_TIME_REFERENCE_CLASS_ID, ObjectKind, ProfileId, ResolvedSchema,
-    SlotAccounting, ValueKind, form as form_schema,
+    SlotAccounting, ValueKind, form as form_schema, role,
 };
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
 use ibcmd_restructure::brace_list;
@@ -1457,14 +1457,6 @@ pub fn encode_language_row(
     encode_standard_row(object, profile, resolver)
 }
 
-/// Trailing `Role` revision-6 boolean slots: canonical defaults and hidden
-/// IR field IDs used to preserve non-default stored values on rewrite.
-const ROLE_INTERNAL_FLAGS: [(ibcmd_format_schema::FieldId, bool); 3] = [
-    (ibcmd_format_schema::role::F_ROLE_INTERNAL_FLAG_1, true),
-    (ibcmd_format_schema::role::F_ROLE_INTERNAL_FLAG_2, false),
-    (ibcmd_format_schema::role::F_ROLE_INTERNAL_FLAG_3, false),
-];
-
 /// Decodes a complete `Role` descriptor row `{1, {6, <header>, b1, b2, b3}, 0}`.
 pub fn decode_role_row(
     row: &Brace,
@@ -1481,17 +1473,13 @@ pub fn decode_role_row(
     }
     let schema = ResolvedSchema::resolve_cached(ObjectKind::Role, profile);
     let payload = as_list(&root[1], "Role payload")?;
-    if payload.len() != 5 {
-        bail!("Role payload must have 5 members");
+    if payload.len() != role::REV_6_SPEC.arity {
+        bail!("Role payload must have {} members", role::REV_6_SPEC.arity);
     }
-    let mut decoded = decode_tuple_with_revision(
-        &root[1],
-        schema,
-        &ibcmd_format_schema::role::REV_6_SPEC,
-        resolver,
-    )?;
-    for (offset, (field, default)) in ROLE_INTERNAL_FLAGS.into_iter().enumerate() {
-        let value = crate::typed_value::decode_bool_wire(&payload[2 + offset])
+    let mut decoded = decode_tuple_with_revision(&root[1], schema, &role::REV_6_SPEC, resolver)?;
+    let flags = &payload[role::INTERNAL_FLAGS_START..];
+    for (offset, (field, default)) in role::INTERNAL_FLAGS.into_iter().enumerate() {
+        let value = crate::typed_value::decode_bool_wire(&flags[offset])
             .with_context(|| format!("Role internal flag {}", offset + 1))?;
         if value != default {
             decoded.set(field, IrValue::Bool(value));
@@ -1512,20 +1500,20 @@ pub fn encode_role_row(
     let root = row
         .as_list_mut()
         .ok_or_else(|| anyhow!("Role row must be a list"))?;
-    let payload = root
-        .get_mut(1)
-        .and_then(Brace::as_list_mut)
-        .ok_or_else(|| anyhow!("Role payload must be a list"))?;
-    if payload.len() != 5 {
-        bail!("Role payload must have 5 members");
+    let [_, Brace::List(payload), _] = root.as_mut_slice() else {
+        bail!("Role payload must be a list");
+    };
+    if payload.len() != role::REV_6_SPEC.arity {
+        bail!("Role payload must have {} members", role::REV_6_SPEC.arity);
     }
-    for (offset, (field, default)) in ROLE_INTERNAL_FLAGS.into_iter().enumerate() {
+    let flags = &mut payload[role::INTERNAL_FLAGS_START..];
+    for (slot, (field, default)) in flags.iter_mut().zip(role::INTERNAL_FLAGS) {
         let value = match object.get(field) {
             Some(IrValue::Bool(value)) => *value,
             Some(other) => bail!("Role.{} must be a boolean, got {:?}", field.0, other),
             None => default,
         };
-        payload[2 + offset] = Brace::flag(value);
+        *slot = Brace::flag(value);
     }
     Ok(row)
 }

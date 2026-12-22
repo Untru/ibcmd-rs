@@ -289,13 +289,7 @@ impl Projector<'_> {
                 Meaning::ExtendedObject => extended_object = true,
                 Meaning::Property(name) | Meaning::PropertyWithState(name) => {
                     printed.insert(name);
-                    if self.xml_2_22
-                        && header
-                            .manual_check_properties
-                            .iter()
-                            .any(|manual| manual.eq_ignore_ascii_case(guid))
-                        && *state == STATE_RECORDED
-                    {
+                    if self.xml_2_22 && header.checks_manually(guid) && *state == STATE_RECORDED {
                         states.push((name, CHECKED_MANUAL_STATE));
                     } else if matches!(meaning, Meaning::PropertyWithState(_))
                         && *state == STATE_EXTENDED
@@ -335,10 +329,7 @@ impl Projector<'_> {
                         .iter()
                         .find(|(added, _, _)| added == guid);
                     let manual = self.xml_2_22
-                        && header
-                            .manual_check_properties
-                            .iter()
-                            .any(|manual| manual.eq_ignore_ascii_case(guid))
+                        && header.checks_manually(guid)
                         && is_manual_check_property(meaning);
                     match added {
                         // The extension adds to the value: it keeps the value
@@ -366,13 +357,7 @@ impl Projector<'_> {
                 }
             }
         }
-        if self.xml_2_22
-            && states
-                .iter()
-                .filter(|(_, state)| *state == CHECKED_MANUAL_STATE)
-                .count()
-                != header.manual_check_properties.len()
-        {
+        if self.xml_2_22 && !header.manual_checks_complete(&states) {
             bail!(
                 "adopted {element} {}: cannot project all CheckedManual properties",
                 header.uuid

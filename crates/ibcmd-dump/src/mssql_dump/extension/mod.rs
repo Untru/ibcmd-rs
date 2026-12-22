@@ -116,6 +116,21 @@ impl Default for AdoptedHeader {
 }
 
 impl AdoptedHeader {
+    fn checks_manually(&self, guid: &str) -> bool {
+        self.manual_check_properties
+            .iter()
+            .any(|manual| manual.eq_ignore_ascii_case(guid))
+    }
+
+    fn manual_checks_complete(&self, states: &[(&str, &str)]) -> bool {
+        use ibcmd_format_schema::extension_properties::CHECKED_MANUAL_STATE;
+        states
+            .iter()
+            .filter(|(_, state)| *state == CHECKED_MANUAL_STATE)
+            .count()
+            == self.manual_check_properties.len()
+    }
+
     pub(super) fn controls(&self, guid: &str) -> bool {
         self.properties.iter().any(|(id, state)| {
             id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)

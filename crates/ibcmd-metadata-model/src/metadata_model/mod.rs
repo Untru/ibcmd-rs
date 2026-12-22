@@ -1055,13 +1055,14 @@ mod layout_8_5_4 {
     use super::Brace;
     use ibcmd_format_schema::md_object::MdHeaderRevision;
     use ibcmd_ir::md_header::MdObjectHeader;
+    use ibcmd_schema::metadata_record_upgrades::file_854 as layout;
 
     fn upgrade_v3_header(node: &mut Brace) -> bool {
         if node
             .as_list()
             .and_then(|fields| fields.first())
             .and_then(Brace::as_atom)
-            != Some("3")
+            != Some(MdHeaderRevision::V3.tag())
         {
             return false;
         }
@@ -1082,13 +1083,13 @@ mod layout_8_5_4 {
         let Brace::List(fields) = node else { return };
         let count = fields.len();
         if let [revision, Brace::List(record), ..] = fields.as_mut_slice()
-            && record.first().and_then(Brace::as_atom) == Some("3")
+            && record.first().and_then(Brace::as_atom) == Some(MdHeaderRevision::V3.tag())
             && MdObjectHeader::decode(&Brace::List(record.clone())).is_ok()
         {
-            for (members, old, new) in [(6usize, "14", "15"), (3, "4", "5")] {
-                if count == members && revision.as_atom() == Some(old) {
-                    *revision = Brace::atom(new);
-                    fields.push(Brace::num(1));
+            for (members, old, new) in [layout::FORM, layout::TEMPLATE] {
+                if count == members && *revision == Brace::num(old) {
+                    *revision = Brace::num(new);
+                    fields.push(Brace::num(layout::WRAPPER_SUFFIX));
                     break;
                 }
             }
