@@ -40,6 +40,17 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
     }
 }
 
+/// Validate the complete header before a byte-preserving DefaultRoles edit.
+/// The lists following the property states depend on the wire revision.
+pub fn adopted_property_count(header: &str) -> Result<usize> {
+    let node = super::brace::parse_row_strict(header.as_bytes())?;
+    let header = ibcmd_ir::MdObjectHeader::decode(&node)?;
+    if header.belonging != ibcmd_ir::ObjectBelonging::Adopted {
+        bail!("extension root header is not adopted");
+    }
+    Ok(header.property_states.len())
+}
+
 /// The stored shape of the Configuration `<Properties>` tuple, ordered from
 /// the oldest shape to the newest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
