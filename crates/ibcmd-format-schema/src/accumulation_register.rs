@@ -475,11 +475,18 @@ const ACCUM_DIM_REV_8_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_USE_IN_TOTALS),
 ];
 
-pub const DIMENSION_REVISIONS: &[RevisionSpec] = &[RevisionSpec {
-    revision_tag: "8",
-    arity: 6,
-    slots: ACCUM_DIM_REV_8_SLOTS,
-}];
+pub const DIMENSION_REVISIONS: &[RevisionSpec] = &[
+    RevisionSpec {
+        revision_tag: "8",
+        arity: 6,
+        slots: ACCUM_DIM_REV_8_SLOTS,
+    },
+    RevisionSpec {
+        revision_tag: "6",
+        arity: ACCUM_DIM_REV_8_SLOTS.len(),
+        slots: ACCUM_DIM_REV_8_SLOTS,
+    },
+];
 
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::AccumulationRegister,
