@@ -9,6 +9,20 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
+pub(super) struct Parses {
+    pub(super) stored: AtomicUsize,
+    pub(super) normalized: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Counts {
+    rows: usize,
+    stored: usize,
+    normalized: usize,
+    fields: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Trace {
     decoded: Mutex<Vec<String>>,
     prepared: BTreeMap<String, (&'static str, usize)>,
@@ -153,7 +167,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             .cloned()
             .collect::<Vec<_>>();
         prepare += start.elapsed();
-        let mut parses = BTreeMap::<String, Arc<AtomicUsize>>::new();
+        let mut parses = BTreeMap::<String, Arc<Parses>>::new();
         if check {
             plan.trace = Some(Trace::default());
             for (id, input) in &plan.inputs {
@@ -222,7 +236,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             ids.len()
         );
         let mut files = BTreeSet::new();
-        let mut counts = BTreeMap::new();
+        let mut counts = BTreeMap::<_, Counts>::new();
         for (id, (relative_path, xml)) in &rendered {
             assert!(files.insert(relative_path));
             let path = root.join("native").join(relative_path);
@@ -230,34 +244,59 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             if let Some(trace) = &model.plan.trace {
                 let kind = model.plan.kind_of(id).unwrap();
                 let (state, fields) = trace.prepared[id];
-                let parsed = parses[id].load(Ordering::Relaxed);
+                let parsed = parses[id].stored.load(Ordering::Relaxed);
+                let normalized = parses[id].normalized.load(Ordering::Relaxed);
+                if normalized > 0 {
+                    eprintln!("{platform}/{kind}/{id} stored={parsed} normalized={normalized}");
+                }
                 assert_eq!(parsed, 1, "{platform}/{kind}/{id}");
-                let row = counts.entry((kind, state)).or_insert((0, 0, 0));
-                row.0 += 1;
-                row.1 += parsed;
-                row.2 += fields;
+                let row = counts.entry((kind, state)).or_default();
+                row.rows += 1;
+                row.stored += parsed;
+                row.normalized += normalized;
+                row.fields += fields;
             }
         }
         if let Some(trace) = &model.plan.trace {
             check_inventory(&root.join("native"), files);
+            if platform == "8.5.1.1529" {
+                // Classifying the normalized color and rendering the stored
+                // record currently require two separate syntax trees.
+                let id = "24ea7a52-6a4f-5c84-884e-d280279fff9c";
+                assert_eq!(model.plan.kind_of(id), Some("PaletteColor"));
+                assert_eq!(
+                    parses[id].normalized.load(Ordering::Relaxed),
+                    1,
+                    "{platform}/PaletteColor/{id}"
+                );
+            }
             let decoded = trace.decoded.lock().unwrap();
             assert!(
                 exactly_once(&ids, &decoded),
                 "{platform}: missing or duplicate decode"
             );
             assert_eq!(ids, trace.prepared.keys().cloned().collect());
-            for ((kind, state), (count, parsed, fields)) in counts {
+            let normalized_total: usize = counts.values().map(|c| c.normalized).sum();
+            for ((kind, state), row) in counts {
+                let Counts {
+                    rows: count,
+                    stored,
+                    normalized,
+                    fields,
+                } = row;
+                let parsed = stored + normalized;
                 eprintln!(
-                    "{platform} {kind} registered_ir={} {state} rows={count} parses={parsed} decodes={count} fields={fields} files={count}",
+                    "{platform} {kind} registered_ir={} {state} rows={count} parses={parsed} stored={stored} normalized={normalized} decodes={count} fields={fields} files={count}",
                     has_ir_codec(kind)
                 );
             }
             eprintln!(
-                "{platform} archive={} texts={} descriptors={} outside_descriptors={}",
+                "{platform} archive={} texts={} descriptors={} outside_descriptors={} normalized={normalized_total} parses={}",
                 rows.len(),
                 texts.len(),
                 ids.len(),
-                rows.len() - ids.len()
+                rows.len() - ids.len(),
+                ids.len() + normalized_total
             );
         }
         retained.push((model, rendered));

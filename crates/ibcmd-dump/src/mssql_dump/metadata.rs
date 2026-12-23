@@ -15,7 +15,14 @@ pub(super) fn descriptor_tree(
 
     input
         .and_then(|input| input.normalized_tree(text))
-        .unwrap_or_else(|| parse_row(text.as_bytes()).map(std::sync::Arc::new))
+        .unwrap_or_else(|| {
+            // With a retained input, only a rewritten audit copy reaches this parser.
+            #[cfg(test)]
+            if let Some(input) = input {
+                input.count_normalized_parse();
+            }
+            parse_row(text.as_bytes()).map(std::sync::Arc::new)
+        })
 }
 
 pub(super) fn validate_interfaces_with_inputs(

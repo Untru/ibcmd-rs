@@ -137,7 +137,7 @@ mod measurements;
 
 pub(super) struct DescriptorInput {
     #[cfg(test)]
-    parses: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    parses: std::sync::Arc<measurements::Parses>,
     stored: std::sync::Arc<[u8]>,
     raw: String,
     pub(super) selected: bool,
@@ -178,6 +178,7 @@ impl DescriptorInput {
             .get_or_init(|| {
                 #[cfg(test)]
                 self.parses
+                    .stored
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 parse_row(self.raw.as_bytes())
                     .map(std::sync::Arc::new)
@@ -191,6 +192,13 @@ impl DescriptorInput {
     pub(super) fn select_text(&mut self, text: &str) -> bool {
         self.selected = self.raw.trim_start_matches('\u{feff}') == text;
         self.selected
+    }
+
+    #[cfg(test)]
+    pub(super) fn count_normalized_parse(&self) {
+        self.parses
+            .normalized
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(super) fn normalized_tree(&self, text: &str) -> Option<Result<std::sync::Arc<Brace>>> {
@@ -217,6 +225,7 @@ fn model_tree(
             if let Some(input) = input {
                 input
                     .parses
+                    .stored
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             parse_row(text).map(std::sync::Arc::new)
