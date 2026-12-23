@@ -132,6 +132,7 @@ fn compiled_v76_pairs_preserve_complete_xml_and_current_edits_in_admitted_profil
     let modes = [
         ("Taxi", 3, 3),
         ("TaxiEnableVersion8_5", 3, 4),
+        ("Version8_5", 3, 5),
         ("TaxiEnableVersion8_2", 2, 2),
         ("Version8_5EnableTaxi", 3, 6),
     ];
@@ -229,7 +230,7 @@ fn known_v76_invalid_pair_is_an_addressed_publication_failure_not_a_generic_root
             for invalid in [
                 Brace::num(0),
                 Brace::num(2),
-                Brace::num(5),
+                Brace::num(7),
                 Brace::atom("03"),
                 Brace::str("3"),
                 Brace::List(vec![Brace::num(3)]),
@@ -316,18 +317,21 @@ fn interface_export_keeps_the_stored_root_restrictions_on_schema_modes() {
         assert!(canonical(&row, &context, dialect).is_err());
     }
 
-    // The same 0/0 pair under 8.3.27 compatibility has a measured 8.5.4
-    // projection. The 8.5.1 reader still refuses it.
+    // The same 0/0 pair under 8.3.27 compatibility is accepted by the
+    // supported 8.5.1.1150 reader in XML 2.21 (native import/export witness)
+    // and also has a measured 8.5.4 XML 2.22 projection.
     let (mut row, context) = fixture("2.21", "Taxi", true);
     let fields = tuple_mut(&mut row);
     fields[38] = Brace::num(0);
     fields[62] = Brace::num(0);
-    assert!(canonical(&row, &context, "2.21").is_err());
-    let exported = canonical(&row, &context, "2.22").unwrap();
-    assert!(
-        exported.contains("<InterfaceCompatibilityMode>Version8_2</InterfaceCompatibilityMode>")
-    );
-    assert!(exported.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+    for dialect in ["2.21", "2.22"] {
+        let exported = canonical(&row, &context, dialect).unwrap();
+        assert!(
+            exported
+                .contains("<InterfaceCompatibilityMode>Version8_2</InterfaceCompatibilityMode>")
+        );
+        assert!(exported.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+    }
 }
 
 #[test]

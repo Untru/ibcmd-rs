@@ -131,8 +131,9 @@ impl V76InterfaceCompatibility {
     }
 
     /// The 8.5 interface lexeme was added in XML 2.21. Common Taxi modes
-    /// retain the existing earlier-edition vocabulary. The legacy `0/0`
-    /// pair projects only to XML 2.22.
+    /// retain the existing earlier-edition vocabulary. Both the paired `0/0`
+    /// form and the independent single-coordinate V68 `Version8_2` spelling
+    /// are admitted in the supported editions.
     pub fn supports_xml_dialect(self, dialect: &str) -> bool {
         match self {
             Self::Version8_2
@@ -143,6 +144,23 @@ impl V76InterfaceCompatibility {
                 matches!(dialect, "2.21" | "2.22")
             }
         }
+    }
+
+    /// Complete Configuration roots admit every shared schema enum spelling
+    /// except the paired-only `Version8_2EnableTaxi` marker.
+    pub fn admits_configuration_root(self) -> bool {
+        !matches!(self, Self::Version8_2EnableTaxi)
+    }
+
+    /// The V68 layout stores the mode as one coordinate, so its legacy
+    /// `Version8_2` spelling is not tied to the paired XML 2.22 projection.
+    pub fn supports_single_coordinate_xml_dialect(self, dialect: &str) -> bool {
+        matches!(dialect, "2.20" | "2.21" | "2.22")
+            && self.admits_configuration_root()
+            && !matches!(
+                self,
+                Self::Version8_5 | Self::Version8_5EnableTaxi | Self::TaxiEnableVersion8_5
+            )
     }
 
     pub fn stored_codes(self) -> (u8, u8) {
@@ -226,8 +244,12 @@ mod tests {
         assert_eq!(legacy.stored_codes(), (0, 0));
         assert!(legacy.supports_xml_dialect("2.22"));
         assert!(legacy.supports_xml_dialect("2.21"));
-        // The legacy spelling is admitted only by the root export's
-        // compatibility-aware layout rules, not as a generic V76 XML lexeme.
+        assert!(legacy.supports_single_coordinate_xml_dialect("2.20"));
+        assert!(legacy.supports_single_coordinate_xml_dialect("2.21"));
+        assert!(legacy.supports_single_coordinate_xml_dialect("2.22"));
+        assert!(!V76InterfaceCompatibility::Version8_2EnableTaxi.admits_configuration_root());
+        // The legacy spelling is admitted by the compatibility-aware layout
+        // rules and by the independent single-coordinate V68 form.
         assert_eq!(
             V76InterfaceCompatibility::from_xml_name("Version8_2"),
             Some(legacy)

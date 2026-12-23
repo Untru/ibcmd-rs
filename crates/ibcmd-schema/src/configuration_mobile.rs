@@ -79,6 +79,43 @@ pub const PERMISSIONS: [(u32, &str); 15] = [
     (20, "PostNotifications"),
 ];
 
+/// Capability map written by pre-capability-table `ibcmd-rs` releases.
+/// Accepted on export as a closed legacy read form because the platform
+/// loads and preserves such rows; writes always use the measured tables above.
+pub const LEGACY_WRITER_PERMISSIONS: &[(u32, &[u32])] = &[
+    (0, &[29]),
+    (3, &[30]),
+    (4, &[31]),
+    (7, &[5, 35]),
+    (8, &[6]),
+    (12, &[13, 16]),
+    (13, &[14]),
+    (14, &[17]),
+    (18, &[22]),
+    (19, &[23]),
+    (20, &[24]),
+    (21, &[7, 25]),
+    (22, &[26]),
+    (23, &[27]),
+    (24, &[27]),
+    (25, &[28]),
+    (34, &[33]),
+    (35, &[34]),
+    (36, &[18]),
+    (39, &[37]),
+];
+
+/// Native 8.3.21 tag-63 roots predate the extra phone and SMS permission bits.
+/// Both stored capability fields use this measured subset for prefix 62/63.
+pub const V63_PERMISSION_OVERRIDES: &[(u32, &[u32])] = &[
+    (12, &[16]),
+    (13, &[18]),
+    (14, &[14]),
+    (15, &[19]),
+    (16, &[20]),
+    (17, &[21]),
+];
+
 /// Distinct legacy capability IDs measured in the native message controls.
 pub fn legacy_permission_id(permission: u32) -> Option<u32> {
     match permission {

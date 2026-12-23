@@ -87,6 +87,38 @@ fn interface_preflight_uses_production_root_classification() {
 }
 
 #[test]
+fn interface_preflight_matches_uuid_descriptors_without_case_sensitivity() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, serialize};
+    use ibcmd_schema::interface::InterfaceLayout as Layout;
+    const ID: &str = "10000000-0000-4000-8000-0000000005ab";
+    fn declare(tree: &mut Brace) -> bool {
+        let Some(items) = tree.as_list_mut() else {
+            return false;
+        };
+        if items.len() == 2
+            && items[0].as_atom() == Some(Layout::FAMILY_UUID)
+            && items[1].as_atom() == Some("0")
+        {
+            items[1] = Brace::num(1);
+            items.push(Brace::uuid(ID));
+            return true;
+        }
+        items.iter_mut().any(declare)
+    }
+    let (mut tree, context) =
+        super::configuration_interface_pair_tests::fixture("2.21", "Taxi", true);
+    assert!(declare(&mut tree));
+    let id = &context.index.configuration_uuid.unwrap();
+    let root = metadata_text_row_from_text(id, serialize(&tree)).unwrap();
+    let text = format!(
+        r#"{{1,{{7,{},{{3,{{1,0,{ID}}},"OwnInterface",{{1,"en","Own title"}},"Own comment",0,0,00000000-0000-0000-0000-000000000000,0}},1}},0}}"#,
+        0
+    );
+    let interface = metadata_text_row_from_text(&ID.to_ascii_uppercase(), text).unwrap();
+    validate_interface_descriptors(&[root, interface]).unwrap();
+}
+
+#[test]
 fn legacy_form_root_sharing_the_interface_class_is_not_an_interface() {
     // Legacy configurations store a form's root record under the same numeric
     // class as the Interface descriptor. The preflight must leave such a row to

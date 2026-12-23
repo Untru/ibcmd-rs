@@ -11,7 +11,8 @@ use anyhow::{Result, anyhow, bail};
 
 use super::{
     ConfigurationShape, FUNCTIONALITIES, SECTIONS, SHARE_REQUEST_TYPE_CLASS_ID, VERSION_8_1_PACKED,
-    Wrapper, legacy_permissions_of, permission_flags, permission_table, permissions_of,
+    Wrapper, legacy_permissions_of, legacy_writer_permission_flags, legacy_writer_permissions_of,
+    permission_flags, permission_table, permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize, serialize_row};
 use crate::metadata_model::export::values::{Header, header, localized_element};
@@ -1124,17 +1125,10 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             messages.push((id, name, description));
         }
     }
-    let mut permissions = permissions_of(&used);
-    let mut legacy_permissions = legacy_permissions_of(&used);
-    for (id, _, _) in &messages {
-        if let Some(legacy) = ibcmd_schema::configuration_mobile::legacy_permission_id(*id) {
-            permissions.insert(legacy);
-            legacy_permissions.insert(legacy);
-        }
-    }
+    let permissions = permissions_of(&used);
+    let legacy_permissions = legacy_permissions_of(&used);
     let expected_40 =
         serialize(&permission_table(&permissions, used.contains(&40))).replace("\r\n", "");
-    expect(t, 40, &expected_40)?;
     let descriptions = messages
         .iter()
         .map(|(id, _, description)| {
@@ -1144,11 +1138,20 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let expected_permissions = permission_flags(&legacy_permissions, &descriptions);
-    if item(
+    let stored_40 = serialize(item(t, 40)?).replace("\r\n", "");
+    let stored_permissions = item(
         t,
         ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD,
-    )? != &expected_permissions
-    {
+    )?;
+    let current_matches = stored_40 == expected_40 && stored_permissions == &expected_permissions;
+
+    let old_permissions = legacy_writer_permissions_of(&used);
+    let old_expected_40 = serialize(&permission_table(&old_permissions, false)).replace("\r\n", "");
+    let old_expected_permissions = legacy_writer_permission_flags(&old_permissions, &descriptions);
+    let old_writer_matches =
+        stored_40 == old_expected_40 && stored_permissions == &old_expected_permissions;
+    if !current_matches && !old_writer_matches {
+        expect(t, 40, &expected_40)?;
         bail!(
             "legacy mobile permission flags or descriptions disagree with the functionality table"
         );
@@ -1465,8 +1468,8 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     // The enum also covers modes outside the supported root layouts.
     // The V79 projection to XML 2.20 already proved the legacy 0/0 pair
     // above. Its target edition cannot write that pair itself.
-    super::validate_interface_edition(&p, &context.version)?;
     if !legacy_projection {
+        super::validate_interface_edition(&p, &context.version, shape)?;
         super::validate_interface_layout(&p, shape, platform.xml_format())?;
     }
 
@@ -1888,6 +1891,59 @@ mod tests {
                 .contains("<BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode>"),
             "{storage_xml}"
         );
+        let compiled_storage = compile_descriptor(
+            "Configuration",
+            &path,
+            storage_xml.as_bytes(),
+            &descriptor_context,
+        )
+        .unwrap();
+        assert_eq!(parse_row(&compiled_storage).unwrap(), storage_row);
+
+        // A row written by a pre-capability-table ibcmd-rs release keeps its
+        // old closed permission map on export while new writes stay current.
+        let mut legacy_row = parse_row(&row).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        let tuple = legacy_row.as_list_mut().unwrap()[3 + index]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        let table = tuple[53].as_list_mut().unwrap();
+        let location = FUNCTIONALITIES.iter().position(|(id, _)| *id == 1).unwrap();
+        let pair = table[2 + location].as_list_mut().unwrap();
+        pair[1] = Brace::num(1);
+        let old_used = std::collections::BTreeSet::from([0, 1, 18, 25]);
+        let old_permissions = super::super::legacy_writer_permissions_of(&old_used);
+        tuple[40] = super::super::permission_table(&old_permissions, false);
+        tuple[51] = super::super::legacy_writer_permission_flags(
+            &old_permissions,
+            &std::collections::BTreeMap::new(),
+        );
+        let old_bytes = crate::metadata_model::brace::serialize_row(&legacy_row);
+        let old_xml = export_descriptor("Configuration", &old_bytes, &context).unwrap();
+        assert!(old_xml.contains(
+            "<app:functionality>Location</app:functionality>\r\n\t\t\t\t\t<app:use>true</app:use>"
+        ));
+        let mut mixed = legacy_row;
+        let mixed_tuple = mixed.as_list_mut().unwrap()[3 + index]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        mixed_tuple[51] = super::super::permission_flags(
+            &super::super::legacy_permissions_of(&old_used),
+            &std::collections::BTreeMap::new(),
+        );
+        let mixed_bytes = crate::metadata_model::brace::serialize_row(&mixed);
+        assert!(export_descriptor("Configuration", &mixed_bytes, &context).is_err());
     }
 
     #[test]

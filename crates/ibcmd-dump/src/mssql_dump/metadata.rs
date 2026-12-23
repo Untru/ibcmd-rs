@@ -37,20 +37,21 @@ pub(super) fn validate_interfaces_with_inputs(
         if let Ok(tree) = parsed(row, inputs)
             && let Ok(objects) = configuration_objects_for_export(&tree)
         {
-            declared.extend(
-                objects
-                    .into_iter()
-                    .filter_map(|(kind, id)| (kind == Layout::KIND).then_some(id)),
-            );
+            declared.extend(objects.into_iter().filter_map(|(kind, id)| {
+                (kind == Layout::KIND).then_some(id.to_ascii_lowercase())
+            }));
         }
     }
     for id in &declared {
-        if !rows.iter().any(|row| &row.file_name == id) {
+        if !rows
+            .iter()
+            .any(|row| row.file_name.eq_ignore_ascii_case(id))
+        {
             bail!("missing Interface descriptor {id}");
         }
     }
     for row in rows {
-        let declared_interface = declared.contains(&row.file_name);
+        let declared_interface = declared.contains(&row.file_name.to_ascii_lowercase());
         if !declared_interface
             && (row.file_name.contains('.') || row.object_code != Some(Layout::RECORD_CODE))
         {

@@ -655,15 +655,18 @@ fn source_properties<'a>(
     input: &'a Element,
     dialect: &str,
 ) -> Result<std::borrow::Cow<'a, Element>> {
-    use ibcmd_schema::configuration_v85_projection::{EARLY_221_STORAGE, early_221_alias};
+    use ibcmd_schema::configuration_v85_projection::{
+        BINARY_DATA_STORAGE_PROPERTIES, BINARY_DATA_STORAGE_XML_VALUES, early_221_alias,
+    };
     let mut result = std::borrow::Cow::Borrowed(input);
     for (index, child) in input.children.iter().enumerate() {
         let name = child.name.as_str();
         let alias = early_221_alias(name);
-        if alias.is_none() && !EARLY_221_STORAGE.contains(&name) {
+        let storage = BINARY_DATA_STORAGE_PROPERTIES.contains(&name);
+        if alias.is_none() && !storage {
             continue;
         }
-        if dialect != ibcmd_platform::XmlFormat::V2_21.as_str()
+        if (alias.is_some() && dialect != ibcmd_platform::XmlFormat::V2_21.as_str())
             || !child.attrs.is_empty()
             || !child.children.is_empty()
         {
@@ -672,15 +675,13 @@ fn source_properties<'a>(
         if input.children_named(name).nth(1).is_some()
             || alias.is_some_and(|key| input.child(key).is_some())
         {
-            bail!("Configuration.{name} duplicates another property in XML 2.21");
+            bail!("Configuration.{name} duplicates another property");
         }
         if let Some(canonical) = alias {
             result.to_mut().children[index].name = canonical.to_owned();
-        } else if child.text.trim()
-            != ibcmd_schema::configuration_v85_projection::EARLY_221_STORAGE_MODE
-        {
+        } else if !BINARY_DATA_STORAGE_XML_VALUES.contains(&child.text.trim()) {
             bail!(
-                "Configuration.{name} has unsupported storage in XML 2.21: only Use is supported"
+                "Configuration.{name} has unsupported storage in XML {dialect}: expected DontUse or Use"
             );
         }
     }
@@ -791,7 +792,7 @@ fn properties_tuple(
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    validate_interface_edition(p, &context.version)?;
+    validate_interface_edition(p, &context.version, shape)?;
     let unsupported = |reason: anyhow::Error| {
         anyhow!(
             "unsupported storage in XML {} for {shape:?}: {reason}",
@@ -960,17 +961,28 @@ fn v76_window_and_migration(p: &Element) -> Result<(i64, i64)> {
     }
 }
 
-/// Refuse a known interface lexeme unavailable in the selected XML edition;
-/// this is independent of the disk layout used to store the Configuration.
-pub(crate) fn validate_interface_edition(p: &Element, dialect: &str) -> Result<()> {
+/// Refuse a known interface lexeme unavailable in the selected XML edition.
+/// Paired V76 modes and single-coordinate legacy V68 modes have separate
+/// edition vocabularies.
+pub(crate) fn validate_interface_edition(
+    p: &Element,
+    dialect: &str,
+    shape: ConfigurationShape,
+) -> Result<()> {
     if let Some(mode) = ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(
         text_of(p, "InterfaceCompatibilityMode"),
-    ) && !mode.supports_xml_dialect(dialect)
-    {
-        bail!(
-            "Configuration <InterfaceCompatibilityMode> {} requires XML 2.21; selected edition is {dialect}",
-            mode.xml_name()
-        );
+    ) {
+        let supported = if shape == ConfigurationShape::V76 {
+            mode.supports_xml_dialect(dialect)
+        } else {
+            mode.supports_single_coordinate_xml_dialect(dialect)
+        };
+        if !supported {
+            bail!(
+                "Configuration <InterfaceCompatibilityMode> {} requires XML 2.21; selected edition is {dialect}",
+                mode.xml_name()
+            );
+        }
     }
     Ok(())
 }
@@ -997,8 +1009,8 @@ fn validate_interface_layout(
         {
             return Ok(());
         }
-        if ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
-            .is_none()
+        if !ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
+            .is_some_and(|mode| mode.admits_configuration_root())
         {
             bail!(
                 "Configuration.{} {text:?} has no known V76 pair",
@@ -1008,7 +1020,9 @@ fn validate_interface_layout(
     } else if text
         != ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::LEGACY_INTERFACE_MODE
         && !ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
-            .is_some_and(|mode| mode.supports_xml_dialect(ProfileId::V8_3_27.xml_version()))
+            .is_some_and(|mode| {
+                mode.supports_single_coordinate_xml_dialect(ProfileId::V8_3_27.xml_version())
+            })
     {
         bail!(
             "Configuration.{} {text:?} has no known stored code",
@@ -1092,95 +1106,97 @@ fn functionality_table(
 /// Field 40 only has buckets through 31; capabilities 32..38 are carried by
 /// field 51 alone. Measured on 8.3.27 and 8.5.1 by enabling one functionality
 /// at a time on the base root-matrix configuration.
-fn permissions_of(functionalities: &BTreeSet<u32>) -> BTreeSet<u32> {
-    const MAP: &[(u32, &[u32])] = &[
-        (0, &[29]),
-        (1, &[1]),
-        (2, &[10]),
-        (3, &[7, 30]),
-        (4, &[7, 31]),
-        (5, &[2]),
-        (6, &[3]),
-        (7, &[5]),
-        (8, &[6]),
-        (9, &[8]),
-        (10, &[12]),
-        (11, &[9]),
-        (12, &[13, 16]),
-        (13, &[14, 18]),
-        (14, &[14, 17]),
-        (15, &[15, 19]),
-        (16, &[15, 20]),
-        (17, &[15, 21]),
-        (18, &[22]),
-        (19, &[23]),
-        (20, &[24]),
-        (21, &[25]),
-        (22, &[26]),
-        (23, &[11]),
-        (24, &[27]),
-        (25, &[28]),
-        (26, &[]),
-        (27, &[22]),
-        (32, &[11]),
-        (33, &[]),
-        (34, &[22, 23]),
-        (35, &[]),
-        (36, &[22]),
-        (37, &[23]),
-        (38, &[]),
-        (39, &[]),
-        (40, &[]),
-        (41, &[26]),
-    ];
-    permission_set(functionalities, MAP)
-}
+const PERMISSION_MAP: &[(u32, &[u32])] = &[
+    (0, &[29]),
+    (1, &[1]),
+    (2, &[10]),
+    (3, &[7, 30]),
+    (4, &[7, 31]),
+    (5, &[2]),
+    (6, &[3]),
+    (7, &[5]),
+    (8, &[6]),
+    (9, &[8]),
+    (10, &[12]),
+    (11, &[9]),
+    (12, &[13, 16]),
+    (13, &[14, 18]),
+    (14, &[14, 17]),
+    (15, &[15, 19]),
+    (16, &[15, 20]),
+    (17, &[15, 21]),
+    (18, &[22]),
+    (19, &[23]),
+    (20, &[24]),
+    (21, &[25]),
+    (22, &[26]),
+    (23, &[11]),
+    (24, &[27]),
+    (25, &[28]),
+    (26, &[]),
+    (27, &[22]),
+    (32, &[11]),
+    (33, &[]),
+    (34, &[22, 23]),
+    (35, &[]),
+    (36, &[22]),
+    (37, &[23]),
+    (38, &[]),
+    (39, &[]),
+    (40, &[]),
+    (41, &[26]),
+];
 
 /// Field 51 is a superset of field 40: it also carries capability ids with no
 /// field-40 bucket (32..38). Measured the same way, one functionality at a
 /// time.
+const LEGACY_PERMISSION_MAP: &[(u32, &[u32])] = &[
+    (0, &[29]),
+    (1, &[1]),
+    (2, &[10, 35, 36]),
+    (3, &[7, 30]),
+    (4, &[7, 31]),
+    (5, &[2]),
+    (6, &[3]),
+    (7, &[5, 35]),
+    (8, &[6, 35]),
+    (9, &[8]),
+    (10, &[12]),
+    (11, &[9]),
+    (12, &[13, 16]),
+    (13, &[14, 18]),
+    (14, &[14, 17]),
+    (15, &[15, 19]),
+    (16, &[15, 20]),
+    (17, &[15, 21]),
+    (18, &[22]),
+    (19, &[23]),
+    (20, &[24]),
+    (21, &[25]),
+    (22, &[26]),
+    (23, &[11]),
+    (24, &[27]),
+    (25, &[28]),
+    (26, &[]),
+    (27, &[22]),
+    (32, &[11]),
+    (33, &[32]),
+    (34, &[22, 23, 33]),
+    (35, &[34]),
+    (36, &[22]),
+    (37, &[23]),
+    (38, &[35, 36]),
+    (39, &[37]),
+    (40, &[38]),
+    (41, &[26]),
+];
+
+fn permissions_of(functionalities: &BTreeSet<u32>) -> BTreeSet<u32> {
+    permission_set(functionalities, PERMISSION_MAP)
+}
+
 fn legacy_permissions_of(functionalities: &BTreeSet<u32>) -> BTreeSet<u32> {
-    const MAP: &[(u32, &[u32])] = &[
-        (0, &[29]),
-        (1, &[1]),
-        (2, &[10, 35, 36]),
-        (3, &[7, 30]),
-        (4, &[7, 31]),
-        (5, &[2]),
-        (6, &[3]),
-        (7, &[5, 35]),
-        (8, &[6, 35]),
-        (9, &[8]),
-        (10, &[12]),
-        (11, &[9]),
-        (12, &[13, 16]),
-        (13, &[14, 18]),
-        (14, &[14, 17]),
-        (15, &[15, 19]),
-        (16, &[15, 20]),
-        (17, &[15, 21]),
-        (18, &[22]),
-        (19, &[23]),
-        (20, &[24]),
-        (21, &[25]),
-        (22, &[26]),
-        (23, &[11]),
-        (24, &[27]),
-        (25, &[28]),
-        (26, &[]),
-        (27, &[22]),
-        (32, &[11]),
-        (33, &[32]),
-        (34, &[22, 23, 33]),
-        (35, &[34]),
-        (36, &[22]),
-        (37, &[23]),
-        (38, &[35, 36]),
-        (39, &[37]),
-        (40, &[38]),
-        (41, &[26]),
-    ];
-    permission_set(functionalities, MAP)
+    permission_set(functionalities, LEGACY_PERMISSION_MAP)
 }
 
 fn permission_set(functionalities: &BTreeSet<u32>, map: &[(u32, &[u32])]) -> BTreeSet<u32> {
@@ -1193,6 +1209,49 @@ fn permission_set(functionalities: &BTreeSet<u32>, map: &[(u32, &[u32])]) -> BTr
     permissions
 }
 
+fn permission_set_with_overrides(
+    functionalities: &BTreeSet<u32>,
+    map: &[(u32, &[u32])],
+    overrides: &[(u32, &[u32])],
+) -> BTreeSet<u32> {
+    let mut permissions = BTreeSet::new();
+    for (functionality, implied) in map {
+        if functionalities.contains(functionality)
+            && !overrides
+                .iter()
+                .any(|(overridden, _)| overridden == functionality)
+        {
+            permissions.extend(implied.iter().copied());
+        }
+    }
+    for (functionality, implied) in overrides {
+        if functionalities.contains(functionality) {
+            permissions.extend(implied.iter().copied());
+        }
+    }
+    permissions
+}
+
+fn legacy_writer_permissions_of(functionalities: &BTreeSet<u32>) -> BTreeSet<u32> {
+    permission_set(
+        functionalities,
+        ibcmd_schema::configuration_mobile::LEGACY_WRITER_PERMISSIONS,
+    )
+}
+
+fn v63_permissions_of(functionalities: &BTreeSet<u32>, legacy_field: bool) -> BTreeSet<u32> {
+    let base = if legacy_field {
+        LEGACY_PERMISSION_MAP
+    } else {
+        PERMISSION_MAP
+    };
+    permission_set_with_overrides(
+        functionalities,
+        base,
+        ibcmd_schema::configuration_mobile::V63_PERMISSION_OVERRIDES,
+    )
+}
+
 /// Field 51: `{2,<n>,{<id>,<flag>,0}...}` over ids 1..38 but 4; 13, 14 and
 /// 15 are listed only when their permission is set.
 fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &Brace>) -> Brace {
@@ -1200,6 +1259,27 @@ fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &B
         .filter(|id| *id != 4)
         .filter(|id| !matches!(id, 13 | 14 | 15) || permissions.contains(id))
         .collect::<Vec<_>>();
+    permission_flags_for_ids(ids, permissions, descriptions)
+}
+
+/// Field 51 shape written by pre-capability-table `ibcmd-rs` releases:
+/// capability 15 was omitted unconditionally and 13/14 only appeared when set.
+fn legacy_writer_permission_flags(
+    permissions: &BTreeSet<u32>,
+    descriptions: &BTreeMap<u32, &Brace>,
+) -> Brace {
+    let ids = (1..=38u32)
+        .filter(|id| !matches!(id, 4 | 15))
+        .filter(|id| !matches!(id, 13 | 14) || permissions.contains(id))
+        .collect::<Vec<_>>();
+    permission_flags_for_ids(ids, permissions, descriptions)
+}
+
+fn permission_flags_for_ids(
+    ids: Vec<u32>,
+    permissions: &BTreeSet<u32>,
+    descriptions: &BTreeMap<u32, &Brace>,
+) -> Brace {
     let mut items = vec![Brace::num(2), Brace::num(ids.len() as i64)];
     for id in ids {
         let description = descriptions.get(&id);
@@ -1299,8 +1379,12 @@ fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
     } else {
         default_used
     };
-    let permissions = permissions_of(&used);
-    let legacy_permissions = legacy_permissions_of(&used);
+    let v63 = matches!(prefix, ConfigurationPrefix::V62 | ConfigurationPrefix::V63);
+    let stored_legacy_domain = if v63 {
+        v63_permissions_of(&used, true)
+    } else {
+        legacy_permissions_of(&used)
+    };
     if !functionality_specs.is_empty() {
         let (stored_flags, flag_spec) = stored_flags
             .as_ref()
@@ -1314,29 +1398,28 @@ fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
         if stored_permissions != projected_map {
             bail!("legacy permission map disagrees with legacy functionality table");
         }
-        let flag_domain: BTreeSet<u32> = legacy_permissions
+        let flag_domain: BTreeSet<u32> = stored_legacy_domain
             .iter()
             .copied()
             .filter(|id| flag_spec.contains_id(*id))
             .collect();
-        let flags_valid = if matches!(prefix, ConfigurationPrefix::V62 | ConfigurationPrefix::V63) {
-            stored_flags.is_subset(&flag_domain)
-        } else {
-            stored_flags == &flag_domain
-        };
-        if !flags_valid {
+        if stored_flags != &flag_domain {
             bail!("legacy permission flags disagree with legacy functionality table");
         }
-    } else if !old_bit_prefix && !stored_permissions.is_subset(&legacy_permissions) {
+    } else if !old_bit_prefix && !stored_permissions.is_subset(&stored_legacy_domain) {
         bail!("legacy permission map carries a permission outside the default mobile mask");
     }
     if let Some((stored_flags, _)) = &stored_flags
         && functionality_specs.is_empty()
         && !old_bit_prefix
-        && !stored_flags.is_subset(&legacy_permissions)
+        && !stored_flags.is_subset(&stored_legacy_domain)
     {
         bail!("legacy permission flags carry a permission outside the default mobile mask");
     }
+    // The promoted V68 transport row is validated again with the current
+    // capability tables, so keep the measured current projection here.
+    let permissions = permissions_of(&used);
+    let legacy_permissions = legacy_permissions_of(&used);
     let flags = permission_flags(&legacy_permissions, &BTreeMap::new());
     let functions = functionality_table(&used, ConfigurationShape::V68, &[]);
     fields[Layout::PERMISSION_TABLE_SLOT] = permission_table(&permissions, used.contains(&40));
@@ -1925,10 +2008,11 @@ mod tests {
                     "<AuxiliaryDefaultReportForm/>",
                     "<AuxiliaryDefaultReportForm>CommonForm.Own</AuxiliaryDefaultReportForm>",
                 ),
-                early.replace(">Use<", ">DontUse<"),
             ] {
                 assert!(tuple(&bad, shape).is_err(), "lost early property: {bad}");
             }
+            let explicit_default = early.replace(">Use<", ">DontUse<");
+            assert!(tuple(&explicit_default, shape).is_ok());
         }
         for shape in [ConfigurationShape::V67, ConfigurationShape::V68] {
             assert_eq!(
@@ -2330,6 +2414,36 @@ mod legacy_prefix_tests {
             &[],
         );
         assert!(complete_export_prefix(&out_of_range).is_err());
+    }
+
+    #[test]
+    fn v63_permission_tables_require_the_measured_pre_8322_mapping() {
+        let (prefix, base) = legacy_tuple("63");
+        assert_eq!(prefix, ConfigurationPrefix::V63);
+        let flag_spec = &prefix.legacy_permission_flags()[0];
+        let map_layout =
+            &ibcmd_schema::metadata_record_upgrades::legacy_permission_map_layouts(prefix)[0];
+
+        let used = BTreeSet::from([0, 12, 25]);
+        let used_vec: Vec<u32> = used.iter().copied().collect();
+        let mut fields = base.clone();
+        fields[Layout::FUNCTIONALITY_TABLE_SLOT] =
+            legacy_functionality_table(&prefix.legacy_functionalities()[0], &used_vec);
+        fields[Layout::PERMISSION_TABLE_SLOT] = legacy_permission_map(map_layout, &[16, 28, 29]);
+        fields[ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD] =
+            legacy_permission_flags(flag_spec, &[16, 28, 29]);
+        assert!(complete_export_prefix(&fields).is_ok());
+
+        let used_camera = BTreeSet::from([0, 18, 25]);
+        let used_camera_vec: Vec<u32> = used_camera.iter().copied().collect();
+        let mut missing_camera = base;
+        missing_camera[Layout::FUNCTIONALITY_TABLE_SLOT] =
+            legacy_functionality_table(&prefix.legacy_functionalities()[0], &used_camera_vec);
+        missing_camera[Layout::PERMISSION_TABLE_SLOT] =
+            legacy_permission_map(map_layout, &[28, 29]);
+        missing_camera[ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD] =
+            legacy_permission_flags(flag_spec, &[28, 29]);
+        assert!(complete_export_prefix(&missing_camera).is_err());
     }
 }
 
