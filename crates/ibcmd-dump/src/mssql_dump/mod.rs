@@ -12911,7 +12911,10 @@ fn parse_information_register_dimension_payload(
 
 /// Only the dimension index needs the wrapper's properties. The other
 /// index consumers request just the type from the shared attribute body.
-fn information_register_index_body<'a>(fields: &[&'a str], tag: &str) -> Option<&'a str> {
+fn information_register_index_body<'a>(
+    fields: &[&'a str],
+    tag: &str,
+) -> Option<(&'a str, ibcmd_format_schema::ObjectKind)> {
     use ibcmd_format_schema::{
         ObjectKind, basic_db_object::DbCollectionKind, basic_feature::attribute_wrapper_revision,
         information_register::COLLECTIONS,
@@ -12928,6 +12931,7 @@ fn information_register_index_body<'a>(fields: &[&'a str], tag: &str) -> Option<
     attribute_wrapper_revision(kind, revision, fields.len())?
         .slot(fields, ibcmd_format_schema::SlotAccounting::AttributeBody)
         .copied()
+        .map(|body| (body, kind))
 }
 
 /// Only the Master flag is consumed. Resolve reference-bearing fields with
@@ -12959,9 +12963,9 @@ fn decode_information_register_dimension(
         }
     }
 
-    let common = information_register_index_body(wrapper, "Dimension")?;
+    let (common, kind) = information_register_index_body(wrapper, "Dimension")?;
     let fields = split_1c_braced_fields(common, 0)?;
-    information_register_child_types(&fields, child_header, type_index)?;
+    information_register_child_types(&fields, child_header, type_index, kind)?;
     let owner_kind = OwnedFormFamily::InformationRegister.as_str();
     let owner = OwnerContext {
         kind: owner_kind,
@@ -13051,14 +13055,16 @@ fn parse_information_register_child_value_types_from_fields(
     tag: &str,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    let common_fields = split_1c_braced_fields(information_register_index_body(fields, tag)?, 0)?;
-    information_register_child_types(&common_fields, child_header, type_index)
+    let (body, kind) = information_register_index_body(fields, tag)?;
+    let common_fields = split_1c_braced_fields(body, 0)?;
+    information_register_child_types(&common_fields, child_header, type_index, kind)
 }
 
 fn information_register_child_types(
     common_fields: &[&str],
     child_header: &MetadataHeader,
     type_index: &BTreeMap<String, String>,
+    kind: ibcmd_format_schema::ObjectKind,
 ) -> Option<Vec<ConstantValueType>> {
     use ibcmd_format_schema::md_object::MdHeaderRevision;
     use ibcmd_schema::common_attribute::HEADER_IDENTITY_SLOT;
@@ -13066,9 +13072,13 @@ fn information_register_child_types(
     let (header, pattern) = attribute_header_and_pattern(common_fields)?;
     let fields = split_1c_braced_fields(header, 0)?;
     let revision = MdHeaderRevision::from_tag(fields.first()?.trim())?;
-    // The index covers only the fixed V2/V3 spellings. Compare the original
-    // strings before the full header codec normalizes line endings.
-    if !matches!(revision, MdHeaderRevision::V2 | MdHeaderRevision::V3)
+    // A short dimension header uses the same master flag in the enclosing
+    // wrapper. Require the complete header codec to prove its identity.
+    let short_dimension = kind == ibcmd_format_schema::ObjectKind::InformationRegisterDimension
+        && revision == MdHeaderRevision::V1
+        && metadata::is_metadata_header_text(header);
+    // Compare original strings before the header codec normalizes line endings.
+    if (!short_dimension && !matches!(revision, MdHeaderRevision::V2 | MdHeaderRevision::V3))
         || fields.len() != revision.spec()?.fixed_arity()
         || metadata_header_field_index(&fields, &child_header.uuid) != Some(HEADER_IDENTITY_SLOT)
         || parse_metadata_header_from_text(header, &child_header.uuid)? != *child_header

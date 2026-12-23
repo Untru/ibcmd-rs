@@ -19,6 +19,32 @@ use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
 #[test]
+fn dimension_v1_keeps_the_master_flag() {
+    let uuid = "11111111-2222-4222-8222-111111111111";
+    let row = r#"{10,{27,{2,{1,{0,0,UUID},"Product",{0},"",0,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},1,0,0,1,1,1,0}"#.replace("UUID",uuid);
+    let master = |text: &str| {
+        let child = parse_metadata_header_from_text(text, uuid).unwrap();
+        let marker = text.find("{0,0,").unwrap();
+        parse_information_register_dimension_payload(
+            text,
+            marker,
+            &child,
+            "Costs",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        )
+    };
+    assert_eq!(master(&row), Some(true));
+    assert_eq!(
+        master(&row.replace("},1,0,0,1,1,1,0}", "},0,0,0,1,1,1,0}")),
+        Some(false)
+    );
+    assert_eq!(master(&row.replace("0,0},{", "0,0,0},{")), None);
+}
+
+#[test]
 fn information_register_master_dimension_scan_keeps_only_a_proven_prefix() {
     let complete = vec![
         Some(("First".to_string(), true)),
