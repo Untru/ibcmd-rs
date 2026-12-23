@@ -9,6 +9,7 @@
 
 mod application_codec;
 pub mod brace_codec;
+pub mod command_storage;
 pub mod db_object_codec;
 pub mod edt_codec;
 pub mod form_xml_codec;
