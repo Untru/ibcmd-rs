@@ -1,0 +1,77 @@
+"""Small, offline checks for the #1437 pilot recipe and its evidence."""
+from collections import Counter
+import tempfile
+from pathlib import Path
+import unittest
+
+import property_pilot as pilot
+
+
+class PropertyPilotTests(unittest.TestCase):
+    def test_six_operations(self):
+        cases = list(pilot.cases())
+        self.assertEqual(len(set(cases)), 90)
+        self.assertEqual(Counter(c.operation for c in cases), {
+            "new_cf": 19, "small_cf": 25, "saved_cf": 11,
+            "new_file": 19, "full_file": 12, "partial_file": 4,
+        })
+
+    def test_omissions_and_resets(self):
+        for field, server, first, second in pilot.transitions():
+            changes = {(c.old, c.new) for c in pilot.cases()
+                       if (c.operation, c.field, c.server) == ("small_cf", field, server)
+                       and c.old != c.new}
+            self.assertEqual(changes, {(first, None), (second, None),
+                                       (first, second), (second, first)})
+
+    def test_incorrect_independent_value_is_detected(self):
+        with tempfile.TemporaryDirectory() as work:
+            tree = Path(work)
+            pilot.small_tree(pilot.combined(pilot.BUILDS[0]) / "native", tree)
+            case = pilot.Case("small_cf", "CheckUnique", "true", None)
+            state = pilot.read(tree, case)
+            with self.assertRaisesRegex(ValueError, "CheckUnique"):
+                pilot.compare_reference(case, state, dict(state, value="false"))
+            pilot.edit(tree, case)
+            self.assertEqual(pilot.read(tree, case), dict(state, present=False, value=None))
+
+    def test_explicit_reset_is_distinct_from_omission(self):
+        for case in pilot.reset_probes():
+            with tempfile.TemporaryDirectory() as work:
+                tree = Path(work)
+                pilot.small_tree(pilot.combined(pilot.BUILDS[0]) / "native", tree)
+                pilot.edit(tree, case)
+                observed = pilot.read(tree, case)
+                self.assertTrue(observed["present"])
+                self.assertEqual(observed["value"], "")
+
+    def test_changed_export_after_refusal_is_detected(self):
+        from unittest.mock import patch
+
+        def simulate(binary, work, *args, measure=False):
+            if measure:
+                return {"exit": 255, "code": "file_error"}
+            if "export" in args:
+                tree = work / args[-1]
+                tree.mkdir()
+                (tree / "other.xml").write_text("lost" if args[-1] == "after" else "original")
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(pilot, "run", simulate):
+            work = Path(directory)
+            (work / "src").mkdir()
+            (work / "src/other.xml").write_text("original")
+            case = pilot.Case("full_file", "CheckUnique", "true", None)
+            with self.assertRaisesRegex(ValueError, "changed after refused import"):
+                pilot.measure_file("unused", work, pilot.BUILDS[0], case)
+
+    def test_refused_cf_cannot_publish_output(self):
+        from unittest.mock import patch
+
+        def simulate(binary, work, *args, measure=False):
+            (work / "out.cf").write_bytes(b"partial")
+            return {"exit": 2, "code": "base_free_compile_failed"}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(pilot, "run", simulate):
+            case = pilot.Case("new_cf", "CheckUnique", None, None)
+            with self.assertRaisesRegex(ValueError, "published after refusal"):
+                pilot.measure_cf("unused", Path(directory), pilot.BUILDS[0], case, None)
