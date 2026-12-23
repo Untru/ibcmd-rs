@@ -132,7 +132,12 @@ fn root_text_row(texts: &[MetadataTextRow]) -> Option<&MetadataTextRow> {
 /// original tree, even if the legacy text readers normalize their copy.
 pub(super) type DescriptorInputs = HashMap<String, DescriptorInput>;
 
+#[cfg(test)]
+mod measurements;
+
 pub(super) struct DescriptorInput {
+    #[cfg(test)]
+    parses: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stored: std::sync::Arc<[u8]>,
     raw: String,
     pub(super) selected: bool,
@@ -144,6 +149,8 @@ pub(super) struct DescriptorInput {
 impl DescriptorInput {
     pub(super) fn new(stored: Vec<u8>, raw: String, selected: bool) -> Self {
         Self {
+            #[cfg(test)]
+            parses: Default::default(),
             stored: stored.into(),
             raw,
             selected,
@@ -169,6 +176,9 @@ impl DescriptorInput {
     fn tree(&self) -> Result<std::sync::Arc<Brace>> {
         self.tree
             .get_or_init(|| {
+                #[cfg(test)]
+                self.parses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 parse_row(self.raw.as_bytes())
                     .map(std::sync::Arc::new)
                     .map_err(|error| format!("{error:#}"))
@@ -202,7 +212,15 @@ fn model_tree(
 ) -> Result<std::sync::Arc<Brace>> {
     match input {
         Some(input) if !upgraded && input.tree.get().is_some() => input.tree(),
-        _ => parse_row(text).map(std::sync::Arc::new),
+        _ => {
+            #[cfg(test)]
+            if let Some(input) = input {
+                input
+                    .parses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            parse_row(text).map(std::sync::Arc::new)
+        }
     }
 }
 
@@ -212,6 +230,8 @@ pub(super) struct ModelPlan {
     pub(super) inputs: DescriptorInputs,
     #[cfg(test)]
     descriptor_decodes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    trace: Option<measurements::Trace>,
     version: String,
     compatibility_mode: Option<String>,
     compat: Compat,
@@ -226,7 +246,10 @@ pub(super) struct ModelPlan {
 
 impl ModelPlan {
     #[cfg(test)]
-    fn count_decode(&self) {
+    fn count_decode(&self, id: &str) {
+        if let Some(trace) = &self.trace {
+            trace.record(id);
+        }
         self.descriptor_decodes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -370,6 +393,8 @@ impl ModelPlan {
             inputs,
             #[cfg(test)]
             descriptor_decodes: Default::default(),
+            #[cfg(test)]
+            trace: None,
             version: source_version.as_str().to_string(),
             compatibility_mode,
             compat,
@@ -631,7 +656,7 @@ impl ModelExport {
                                         && let Some((names, xml)) = input.validated_xml.as_deref()
                                     {
                                         #[cfg(test)]
-                                        plan.count_decode();
+                                        plan.count_decode(&row.file_name);
                                         return Ok((
                                             names.clone(),
                                             Some((
@@ -662,11 +687,11 @@ impl ModelExport {
                                                         )
                                                 {
                                                     #[cfg(test)]
-                                                    plan.count_decode();
+                                                    plan.count_decode(&row.file_name);
                                                     return Ok((names, Some(descriptor)));
                                                 }
                                                 #[cfg(test)]
-                                                plan.count_decode();
+                                                plan.count_decode(&row.file_name);
                                                 if upgraded
                                                     || !(selected
                                                         || (input.is_none() && has_ir_codec(kind)))
@@ -803,7 +828,7 @@ impl ModelExport {
                     {
                         let names = qualify_prepared_names(kind, names, &owner_name)?;
                         #[cfg(test)]
-                        plan.count_decode();
+                        plan.count_decode(uuid);
                         prepared_rows.insert(
                             uuid.clone(),
                             PreparedRow {
@@ -992,6 +1017,10 @@ impl ModelExport {
             version: plan.version.clone(),
             compat: plan.compat,
         };
+        #[cfg(test)]
+        if let Some(trace) = &mut plan.trace {
+            trace.capture(&prepared_rows);
+        }
         // Resolve and serialize each selected database descriptor in one
         // worker, freeing the IR before the next job. Keep any errors local
         // to this descriptor for the normal ordered validation/output pass.
@@ -1095,7 +1124,7 @@ impl ModelExport {
         upgraded: bool,
     ) -> Result<()> {
         #[cfg(test)]
-        self.plan.count_decode();
+        self.plan.count_decode(file_name);
         if try_decode_descriptor_ir(kind, tree, &self.context)?.is_some() {
             return Ok(());
         }
@@ -1111,7 +1140,7 @@ impl ModelExport {
         upgraded: bool,
     ) -> Result<RenderedRow> {
         #[cfg(test)]
-        self.plan.count_decode();
+        self.plan.count_decode(file_name);
         if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
             return Ok(RenderedRow::Xml(xml));
         }
@@ -1726,121 +1755,7 @@ mod tests {
 
     #[test]
     fn combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml() {
-        use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
-
-        for (platform, version) in [
-            ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
-            ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
-        ] {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/1c-fixtures/coverage")
-                .join(platform)
-                .join("combined");
-            let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
-            let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
-            let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
-            let archive = ibcmd_cf::archive::decode_packed_archive(
-                std::io::Cursor::new(bytes),
-                limits,
-                StorageProfileId::parse("storage:cf-cli").unwrap(),
-            )
-            .unwrap();
-            let rows = archive
-                .entries()
-                .iter()
-                .map(|entry| {
-                    config_row_from_binary(BinaryConfigRow {
-                        file_name: entry.name().to_string(),
-                        part_no: 0,
-                        data_size: entry.payload().len() as i64,
-                        binary: entry.payload().to_vec(),
-                    })
-                })
-                .collect::<Vec<_>>();
-            let (audit, mut inputs) = audit_for_model(&rows, true);
-            let texts = audit.rows;
-            validate_interfaces_with_inputs(&texts, &mut inputs, version.as_str()).unwrap();
-            let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
-            assert!(!plan.owned.is_empty());
-            for (owner, _, _) in &plan.owned {
-                assert!(
-                    matches!(plan.inputs[owner].tree.get(), Some(Ok(_))),
-                    "{platform}/{owner}: ownership must retain the stored tree for decoding"
-                );
-            }
-            let predefined = plan.predefined_body_file_names();
-            let items = rows
-                .iter()
-                .filter(|r| predefined.contains(&r.file_name))
-                .cloned()
-                .collect::<Vec<_>>();
-            let model = ModelExport::build(plan, &rows, &texts, &items, None, None, None).unwrap();
-            let raw = rows
-                .iter()
-                .map(|row| (row.file_name.as_str(), row))
-                .collect::<HashMap<_, _>>();
-            let mut compared = 0;
-            let mut ids = BTreeSet::new();
-            let mut unchanged = BTreeMap::new();
-            for text in &texts {
-                let id = text.file_name.as_str();
-                let Some(kind) = model.plan.kind_of(id) else {
-                    continue;
-                };
-                let stored = raw[id].binary_bytes().unwrap();
-                let prepared = &model.prepared_rows[id];
-                assert!(
-                    prepared.stored.as_ref() == stored.as_ref(),
-                    "{platform}/{kind}/{id}"
-                );
-                if is_independent_leaf(kind) {
-                    assert!(
-                        matches!(prepared.descriptor, PreparedDescriptor::Xml(_)),
-                        "{platform}/{kind}/{id}"
-                    );
-                }
-                if matches!(
-                    kind,
-                    "ScheduledJob"
-                        | "EventSubscription"
-                        | "DefinedType"
-                        | "SessionParameter"
-                        | "Constant"
-                        | "CommonAttribute"
-                        | "FunctionalOption"
-                        | "FunctionalOptionsParameter"
-                ) {
-                    assert!(
-                        matches!(prepared.descriptor, PreparedDescriptor::Deferred(_)),
-                        "{platform}/{kind}/{id}"
-                    );
-                }
-                assert!(
-                    !matches!(prepared.descriptor, PreparedDescriptor::Tree(..)),
-                    "{platform}/{kind}/{id} still needs a second descriptor reader"
-                );
-                assert!(ids.insert(id.to_owned()));
-                unchanged.insert(id, stored);
-            }
-            let rendered =
-                extension::render_base_descriptors(Some(&model), &texts, &ids, &unchanged).unwrap();
-            for (_, (relative_path, xml)) in rendered {
-                let path = root.join("native").join(relative_path);
-                assert!(std::fs::read(&path).unwrap() == xml, "{}", path.display());
-                compared += 1;
-            }
-            assert!(compared > 0);
-            assert_eq!(compared, model.prepared_rows.len());
-            eprintln!("{platform}: {compared} descriptors");
-            assert_eq!(
-                model
-                    .plan
-                    .descriptor_decodes
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                compared,
-                "{platform}"
-            );
-        }
+        measurements::check_combined();
     }
 
     fn common_module_row(xml: &[u8], profile: ibcmd_format_schema::ProfileId) -> ConfigRow {
@@ -2882,6 +2797,8 @@ mod tests {
         let plan = ModelPlan {
             inputs: DescriptorInputs::new(),
             descriptor_decodes: Default::default(),
+            #[cfg(test)]
+            trace: None,
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
@@ -2925,6 +2842,8 @@ mod tests {
         let plan = ModelPlan {
             inputs: DescriptorInputs::new(),
             descriptor_decodes: Default::default(),
+            #[cfg(test)]
+            trace: None,
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
@@ -2948,6 +2867,8 @@ mod tests {
         let plan = ModelPlan {
             inputs: DescriptorInputs::new(),
             descriptor_decodes: Default::default(),
+            #[cfg(test)]
+            trace: None,
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
