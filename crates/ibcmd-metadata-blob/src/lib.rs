@@ -6391,19 +6391,19 @@ fn patch_catalog_metadata_text(
             .with_context(|| format!("invalid Catalog.{name}"))?;
         let wire = match value {
             IrValue::Bool(b) if ibcmd_1c_text::parse_1c_bool_flag(old).is_some() => Brace::flag(b),
-            IrValue::Int(n) if n >= 0 => {
+            IrValue::Int(n) => {
+                // Both catalog integers use canonical u32 in the business
+                // object XML codec, while the general IR accepts i64.
+                ensure!(
+                    u32::try_from(n).is_ok() && n.to_string() == node.text,
+                    "Catalog.{name} must be a canonical u32"
+                );
                 let previous = old
                     .parse::<i64>()
                     .with_context(|| format!("invalid stored Catalog.{name}"))?;
                 ensure!(previous >= 0, "negative stored Catalog.{name}");
                 if previous == n {
                     continue;
-                }
-                // The standard-attribute index and predefined-item reader
-                // both require a u32 code length even though IR uses i64.
-                if field.id == catalog::F_CODE_LENGTH {
-                    u32::try_from(n)
-                        .context("Catalog.CodeLength exceeds the supported u32 range")?;
                 }
                 Brace::num(n)
             }
@@ -7641,7 +7641,7 @@ mod tests {
         // Include noncanonical whitespace and opaque values so rebuilding the
         // entire descriptor instead of changing its scalar spans would fail.
         for revision in catalog::OWNER_REVISIONS {
-            let row = |tag: &str, check: &str, length: &str| {
+            let row = |tag: &str, check: &str, length: &str, levels: &str| {
                 let owner = revision
                     .slots
                     .iter()
@@ -7650,31 +7650,51 @@ mod tests {
                         SlotAccounting::WrappedHeader => wrapped.as_str(),
                         SlotAccounting::Field(catalog::F_CHECK_UNIQUE) => check,
                         SlotAccounting::Field(catalog::F_CODE_LENGTH) => length,
+                        SlotAccounting::Field(catalog::F_LEVEL_COUNT) => levels,
                         _ => "0",
                     })
                     .collect::<Vec<_>>()
                     .join(",\r\n ");
                 format!("\u{feff}{{1,{{{owner}}},1,{{opaque,0}}}}")
             };
-            let original = row(revision.revision_tag, "1", "9");
+            let original = row(revision.revision_tag, "1", "9", "2");
             assert_eq!(
                 patch(
                     &original,
                     "<CheckUnique>false</CheckUnique><CodeLength>11</CodeLength>"
                 )?,
-                row(revision.revision_tag, "0", "11")
+                row(revision.revision_tag, "0", "11", "2")
             );
             assert_eq!(patch(&original, "")?, original);
+            let raised = patch(&original, "<LevelCount>3</LevelCount>")?;
+            assert_eq!(raised, row(revision.revision_tag, "1", "9", "3"));
+            assert_eq!(patch(&raised, "<LevelCount>2</LevelCount>")?, original);
+            for bound in ["0", "4294967295"] {
+                let edit =
+                    format!("<CodeLength>{bound}</CodeLength><LevelCount>{bound}</LevelCount>");
+                assert_eq!(
+                    patch(&original, &edit)?,
+                    row(revision.revision_tag, "1", bound, bound)
+                );
+            }
             for (name, value) in [
                 ("LevelCount", "bad"),
+                ("LevelCount", "-1"),
+                ("LevelCount", "03"),
+                ("LevelCount", "4294967296"),
                 ("Autonumbering", "other"),
                 ("CodeLength", "-1"),
+                ("CodeLength", "+11"),
                 ("CodeLength", "4294967296"),
             ] {
                 let err = patch(&original, &format!("<{name}>{value}</{name}>")).unwrap_err();
                 assert!(format!("{err:#}").contains(name));
             }
-            let err = patch(&row("999", "1", "9"), "<CheckUnique>false</CheckUnique>").unwrap_err();
+            let err = patch(
+                &row("999", "1", "9", "2"),
+                "<CheckUnique>false</CheckUnique>",
+            )
+            .unwrap_err();
             assert!(format!("{err:#}").contains("CheckUnique"));
         }
         Ok(())

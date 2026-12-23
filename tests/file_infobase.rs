@@ -6879,6 +6879,22 @@ fn explicit_catalog_edit_survives_reload() {
     ok(&run_file(&["config", "export"], &tree));
     let path = tree.join("Catalogs/CovTemplate.xml");
     let original = fs::read_to_string(&path).unwrap();
+    let invalid = original.replace(
+        "<LevelCount>2</LevelCount>",
+        "<LevelCount>4294967296</LevelCount>",
+    );
+    assert_ne!(original, invalid);
+    fs::write(&path, invalid).unwrap();
+    let rejected = run_file(&["config", "import"], &tree);
+    assert!(
+        !rejected.status.success(),
+        "accepted overflowing LevelCount"
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("LevelCount"));
+    fs::write(&path, &original).unwrap();
+    let unchanged = dir.join("unchanged");
+    ok(&run_file(&["config", "export"], &unchanged));
+    assert_same_tree(&tree, &unchanged, &["ConfigDumpInfo.xml"]);
     let edited = original.replace(
         "<CheckUnique>true</CheckUnique>",
         "<CheckUnique>false</CheckUnique>",

@@ -1256,19 +1256,21 @@ fn explicit_catalog_edit_survives_reload() {
     export(&base, &tree);
     let path = tree.join("Catalogs/CovTemplate.xml");
     let original = fs::read_to_string(&path).unwrap();
-    let invalid = original.replace(
-        "<CodeLength>9</CodeLength>",
-        "<CodeLength>4294967296</CodeLength>",
-    );
-    assert_ne!(original, invalid);
-    fs::write(&path, invalid).unwrap();
-    let rejected = load_edit();
-    assert!(!rejected.status.success());
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("CodeLength")
-            || String::from_utf8_lossy(&rejected.stdout).contains("CodeLength")
-    );
-    assert!(!out.exists());
+    for (field, value) in [("CodeLength", "9"), ("LevelCount", "2")] {
+        let invalid = original.replace(
+            &format!("<{field}>{value}</{field}>"),
+            &format!("<{field}>4294967296</{field}>"),
+        );
+        assert_ne!(original, invalid);
+        fs::write(&path, invalid).unwrap();
+        let rejected = load_edit();
+        assert!(!rejected.status.success(), "accepted overflowing {field}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(field)
+                || String::from_utf8_lossy(&rejected.stdout).contains(field)
+        );
+        assert!(!out.exists());
+    }
     let edited = original.replace(
         "<CheckUnique>true</CheckUnique>",
         "<CheckUnique>false</CheckUnique>",
