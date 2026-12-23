@@ -889,7 +889,11 @@ fn properties_tuple(
         first_role
             .as_deref()
             .map_or_else(Brace::nil_uuid, Brace::uuid),
-        permission_table(&permissions, functionalities.contains(&40)),
+        permission_table(
+            &permissions,
+            functionalities.contains(&40),
+            &legacy_messages,
+        ),
         Brace::str(if extension {
             text_of(p, "NamePrefix")
         } else {
@@ -972,7 +976,7 @@ pub(crate) fn validate_interface_edition(
     if let Some(mode) = ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(
         text_of(p, "InterfaceCompatibilityMode"),
     ) {
-        let supported = if shape == ConfigurationShape::V76 {
+        let supported = if dialect.is_empty() || shape == ConfigurationShape::V76 {
             mode.supports_xml_dialect(dialect)
         } else {
             mode.supports_single_coordinate_xml_dialect(dialect)
@@ -1009,8 +1013,8 @@ fn validate_interface_layout(
         {
             return Ok(());
         }
-        if !ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
-            .is_some_and(|mode| mode.admits_configuration_root())
+        if ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_xml_name(text)
+            .is_none()
         {
             bail!(
                 "Configuration.{} {text:?} has no known V76 pair",
@@ -1253,11 +1257,13 @@ fn v63_permissions_of(functionalities: &BTreeSet<u32>, legacy_field: bool) -> BT
 }
 
 /// Field 51: `{2,<n>,{<id>,<flag>,0}...}` over ids 1..38 but 4; 13, 14 and
-/// 15 are listed only when their permission is set.
+/// 15 are listed when their permission is set or a message describes them.
 fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &Brace>) -> Brace {
     let ids = (1..=38u32)
         .filter(|id| *id != 4)
-        .filter(|id| !matches!(id, 13 | 14 | 15) || permissions.contains(id))
+        .filter(|id| {
+            !matches!(id, 13 | 14 | 15) || permissions.contains(id) || descriptions.contains_key(id)
+        })
         .collect::<Vec<_>>();
     permission_flags_for_ids(ids, permissions, descriptions)
 }
@@ -1422,7 +1428,8 @@ fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
     let legacy_permissions = legacy_permissions_of(&used);
     let flags = permission_flags(&legacy_permissions, &BTreeMap::new());
     let functions = functionality_table(&used, ConfigurationShape::V68, &[]);
-    fields[Layout::PERMISSION_TABLE_SLOT] = permission_table(&permissions, used.contains(&40));
+    fields[Layout::PERMISSION_TABLE_SLOT] =
+        permission_table(&permissions, used.contains(&40), &BTreeMap::new());
     if fields.len() > LEGACY_PERMISSION_TABLE_FIELD {
         fields[LEGACY_PERMISSION_TABLE_FIELD] = flags.clone();
     }
@@ -1684,11 +1691,17 @@ fn parse_legacy_functionality_table(
 
 /// Field 40: the same flags for ids up to 31 as a typed-value map, in the
 /// schema-owned map order; `None` is the map's `Undefined` key and is set by
-/// the `AllIncomingShareRequestsTypesProcessing` functionality.
-fn permission_table(permissions: &BTreeSet<u32>, all_incoming_share_types: bool) -> Brace {
-    let with_13 = permissions.contains(&13);
-    let with_14 = permissions.contains(&14);
-    let with_15 = permissions.contains(&15);
+/// the `AllIncomingShareRequestsTypesProcessing` functionality. Keys 13, 14
+/// and 15 are present when their capability is enabled or described by a
+/// permission message, with the map value carrying only the enabled flag.
+fn permission_table(
+    permissions: &BTreeSet<u32>,
+    all_incoming_share_types: bool,
+    descriptions: &BTreeMap<u32, &Brace>,
+) -> Brace {
+    let with_13 = permissions.contains(&13) || descriptions.contains_key(&13);
+    let with_14 = permissions.contains(&14) || descriptions.contains_key(&14);
+    let with_15 = permissions.contains(&15) || descriptions.contains_key(&15);
     let order = ibcmd_schema::metadata_record_upgrades::configuration_permission_map_order(
         with_13, with_14, with_15,
     );
@@ -2288,7 +2301,7 @@ mod legacy_prefix_tests {
                 assert_eq!(projected[0], Brace::num(68), "{tag}");
                 assert_eq!(
                     projected[Layout::PERMISSION_TABLE_SLOT],
-                    permission_table(&permissions, false)
+                    permission_table(&permissions, false, &BTreeMap::new())
                 );
                 assert_eq!(
                     projected[ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD],
@@ -2345,7 +2358,7 @@ mod legacy_prefix_tests {
         let projected = complete_export_prefix(&fields).unwrap().unwrap();
         assert_eq!(
             projected[Layout::PERMISSION_TABLE_SLOT],
-            permission_table(&permissions, false)
+            permission_table(&permissions, false, &BTreeMap::new())
         );
         assert_eq!(
             projected[ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD],

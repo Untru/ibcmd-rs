@@ -146,17 +146,12 @@ impl V76InterfaceCompatibility {
         }
     }
 
-    /// Complete Configuration roots admit every shared schema enum spelling
-    /// except the paired-only `Version8_2EnableTaxi` marker.
-    pub fn admits_configuration_root(self) -> bool {
-        !matches!(self, Self::Version8_2EnableTaxi)
-    }
-
     /// The V68 layout stores the mode as one coordinate, so its legacy
-    /// `Version8_2` spelling is not tied to the paired XML 2.22 projection.
+    /// spellings, including `Version8_2EnableTaxi`, are independent of the
+    /// paired V76/V79 projection. The 8.5-only modes require the paired
+    /// layout.
     pub fn supports_single_coordinate_xml_dialect(self, dialect: &str) -> bool {
         matches!(dialect, "2.20" | "2.21" | "2.22")
-            && self.admits_configuration_root()
             && !matches!(
                 self,
                 Self::Version8_5 | Self::Version8_5EnableTaxi | Self::TaxiEnableVersion8_5
@@ -247,7 +242,21 @@ mod tests {
         assert!(legacy.supports_single_coordinate_xml_dialect("2.20"));
         assert!(legacy.supports_single_coordinate_xml_dialect("2.21"));
         assert!(legacy.supports_single_coordinate_xml_dialect("2.22"));
-        assert!(!V76InterfaceCompatibility::Version8_2EnableTaxi.admits_configuration_root());
+        for enable_taxi in [
+            V76InterfaceCompatibility::Version8_2EnableTaxi,
+            V76InterfaceCompatibility::from_stored_codes(1, 1).unwrap(),
+        ] {
+            assert_eq!(
+                enable_taxi,
+                V76InterfaceCompatibility::from_xml_name("Version8_2EnableTaxi").unwrap()
+            );
+            assert!(enable_taxi.supports_xml_dialect("2.20"));
+            assert!(enable_taxi.supports_xml_dialect("2.21"));
+            assert!(enable_taxi.supports_xml_dialect("2.22"));
+            assert!(enable_taxi.supports_single_coordinate_xml_dialect("2.20"));
+            assert!(enable_taxi.supports_single_coordinate_xml_dialect("2.21"));
+            assert!(enable_taxi.supports_single_coordinate_xml_dialect("2.22"));
+        }
         // The legacy spelling is admitted by the compatibility-aware layout
         // rules and by the independent single-coordinate V68 form.
         assert_eq!(

@@ -1127,8 +1127,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     let permissions = permissions_of(&used);
     let legacy_permissions = legacy_permissions_of(&used);
-    let expected_40 =
-        serialize(&permission_table(&permissions, used.contains(&40))).replace("\r\n", "");
     let descriptions = messages
         .iter()
         .map(|(id, _, description)| {
@@ -1137,6 +1135,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let expected_40 = serialize(&permission_table(
+        &permissions,
+        used.contains(&40),
+        &descriptions,
+    ))
+    .replace("\r\n", "");
     let expected_permissions = permission_flags(&legacy_permissions, &descriptions);
     let stored_40 = serialize(item(t, 40)?).replace("\r\n", "");
     let stored_permissions = item(
@@ -1146,7 +1150,8 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     let current_matches = stored_40 == expected_40 && stored_permissions == &expected_permissions;
 
     let old_permissions = legacy_writer_permissions_of(&used);
-    let old_expected_40 = serialize(&permission_table(&old_permissions, false)).replace("\r\n", "");
+    let old_expected_40 =
+        serialize(&permission_table(&old_permissions, false, &BTreeMap::new())).replace("\r\n", "");
     let old_expected_permissions = legacy_writer_permission_flags(&old_permissions, &descriptions);
     let old_writer_matches =
         stored_40 == old_expected_40 && stored_permissions == &old_expected_permissions;
@@ -1711,7 +1716,11 @@ mod tests {
         let used = std::collections::BTreeSet::from([0, 25]);
         let permissions = super::super::permissions_of(&used);
         let legacy_permissions = super::super::legacy_permissions_of(&used);
-        tuple[40] = super::super::permission_table(&permissions, used.contains(&40));
+        tuple[40] = super::super::permission_table(
+            &permissions,
+            used.contains(&40),
+            &std::collections::BTreeMap::new(),
+        );
         tuple[51] =
             super::super::permission_flags(&legacy_permissions, &std::collections::BTreeMap::new());
         tuple[index] = super::super::functionality_table(&used, ConfigurationShape::V68, &[]);
@@ -1920,7 +1929,11 @@ mod tests {
         pair[1] = Brace::num(1);
         let old_used = std::collections::BTreeSet::from([0, 1, 18, 25]);
         let old_permissions = super::super::legacy_writer_permissions_of(&old_used);
-        tuple[40] = super::super::permission_table(&old_permissions, false);
+        tuple[40] = super::super::permission_table(
+            &old_permissions,
+            false,
+            &std::collections::BTreeMap::new(),
+        );
         tuple[51] = super::super::legacy_writer_permission_flags(
             &old_permissions,
             &std::collections::BTreeMap::new(),
@@ -1981,6 +1994,132 @@ mod tests {
             let compiled = compile(&without_language);
             let grafted = replace_child_roster(&original, &compiled).unwrap();
             assert_eq!(grafted, with_cf_footer(compiled), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_permission_group_messages_keep_measured_legacy_tables() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase");
+        let message = |name: &str, content: &str| {
+            format!(
+                "\t\t\t\t<app:permissionMessage>\n\t\t\t\t\t<app:permission>{name}</app:permission>\n\t\t\t\t\t<app:description>\n\t\t\t\t\t\t<v8:item>\n\t\t\t\t\t\t\t<v8:lang>ru</v8:lang>\n\t\t\t\t\t\t\t<v8:content>{content}</v8:content>\n\t\t\t\t\t\t</v8:item>\n\t\t\t\t\t</app:description>\n\t\t\t\t</app:permissionMessage>\n"
+            )
+        };
+        let close = "\t\t\t</UsedMobileApplicationFunctionalities>";
+        for (dir, dialect) in [("empty-xml-8.3.27", "2.20"), ("empty-xml-8.5.1", "2.21")] {
+            let root = fixtures.join(dir);
+            let path = root.join("Configuration.xml");
+            let context = DescriptorContext::new(&root, dialect).unwrap();
+            let original = fs::read_to_string(&path).unwrap();
+            let cases = [
+                (
+                    "all groups",
+                    vec![
+                        ("PermissionGroupPhone", "msg Phone"),
+                        ("PermissionGroupCallLog", "msg CallLog"),
+                        ("PermissionGroupSMS", "msg SMS"),
+                    ],
+                    vec![13u32, 14, 15],
+                ),
+                (
+                    "phone only",
+                    vec![("PermissionGroupPhone", "msg Phone")],
+                    vec![13],
+                ),
+                (
+                    "SMS only",
+                    vec![("PermissionGroupSMS", "msg SMS")],
+                    vec![15],
+                ),
+            ];
+            for (label, messages, expected_optional) in cases {
+                let inserted = messages
+                    .iter()
+                    .map(|(name, content)| message(name, content))
+                    .collect::<String>();
+                let xml = original.replacen(close, &format!("{inserted}{close}"), 1);
+                assert_ne!(xml, original, "{dir}/{label}");
+                let bytes =
+                    compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+                let row = parse_row(&bytes).unwrap();
+                let index = SECTIONS
+                    .iter()
+                    .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+                    .unwrap();
+                let tuple = row.as_list().unwrap()[3 + index].as_list().unwrap()[1]
+                    .as_list()
+                    .unwrap()[1]
+                    .as_list()
+                    .unwrap();
+                let p40 = tuple[40].as_list().unwrap();
+                let mut keys = Vec::new();
+                let mut enabled = Vec::new();
+                for entry in &p40[1..] {
+                    let pair = entry.as_list().unwrap();
+                    let key = pair[0].as_list().unwrap();
+                    let id = if key.len() == 1 {
+                        None
+                    } else {
+                        Some(key[2].as_atom().unwrap().parse::<u32>().unwrap())
+                    };
+                    keys.push(id);
+                    let value = pair[1].as_list().unwrap();
+                    if value[1].as_atom() == Some("1")
+                        && let Some(id) = id
+                    {
+                        enabled.push(id);
+                    }
+                }
+                enabled.sort_unstable();
+                assert_eq!(enabled, vec![28, 29], "{dir}/{label}: enabled field 40");
+                let p51 = tuple[51].as_list().unwrap();
+                let entries = p51[2..]
+                    .iter()
+                    .map(|entry| {
+                        let fields = entry.as_list().unwrap();
+                        (
+                            fields[0].as_atom().unwrap().parse::<u32>().unwrap(),
+                            fields[1].as_atom() == Some("1"),
+                            fields[2].as_atom() == Some("1"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for id in [13u32, 14, 15] {
+                    let expected = expected_optional.contains(&id);
+                    assert_eq!(
+                        keys.contains(&Some(id)),
+                        expected,
+                        "{dir}/{label}: field 40 key {id}"
+                    );
+                    assert!(
+                        !enabled.contains(&id),
+                        "{dir}/{label}: disabled field 40 value {id}"
+                    );
+                    let entry = entries.iter().find(|(candidate, _, _)| *candidate == id);
+                    assert_eq!(entry.is_some(), expected, "{dir}/{label}: field 51 id {id}");
+                    if let Some((_, flag, described)) = entry {
+                        assert!(!flag, "{dir}/{label}: field 51 flag {id}");
+                        assert!(described, "{dir}/{label}: field 51 described {id}");
+                    }
+                }
+                let exported = export_descriptor(
+                    "Configuration",
+                    &bytes,
+                    &ExportContext {
+                        names: NameIndex::from_config_index(&context.index),
+                        version: dialect.to_owned(),
+                        compat: compatibility(&context),
+                    },
+                )
+                .unwrap();
+                for (name, _) in &messages {
+                    assert!(
+                        exported.contains(&format!("<app:permission>{name}</app:permission>")),
+                        "{dir}/{label}: re-export {name}"
+                    );
+                }
+            }
         }
     }
 }

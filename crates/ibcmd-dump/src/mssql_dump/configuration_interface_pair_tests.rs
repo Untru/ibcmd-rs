@@ -21,6 +21,35 @@ fn fixture_on_compatibility(
     compatibility_name: &str,
 ) -> (Brace, DescriptorContext) {
     let storage_dialect = if v76 { "2.21" } else { dialect };
+    fixture_with_version(
+        dialect,
+        mode,
+        v76,
+        compatibility_name,
+        Some(storage_dialect),
+    )
+}
+
+fn fixture_without_version(
+    dialect: &str,
+    mode: &str,
+    v76: bool,
+    compatibility_name: &str,
+) -> (Brace, DescriptorContext) {
+    fixture_with_version(dialect, mode, v76, compatibility_name, None)
+}
+
+fn fixture_with_version(
+    dialect: &str,
+    mode: &str,
+    v76: bool,
+    compatibility_name: &str,
+    declared_version: Option<&str>,
+) -> (Brace, DescriptorContext) {
+    let storage_dialect = if v76 { "2.21" } else { dialect };
+    let version_attribute = declared_version
+        .map(|version| format!(" version=\"{version}\""))
+        .unwrap_or_default();
     let info = [
         "9cd510cd-abfc-11d4-9434-004095e12fc7",
         "9fcd25a0-4822-11d4-9414-008048da11f9",
@@ -38,7 +67,7 @@ fn fixture_on_compatibility(
         ""
     };
     let source = format!(
-        "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" version=\"{storage_dialect}\"><Configuration uuid=\"{ROOT_UUID}\"><InternalInfo>{info}</InternalInfo><Properties><Name>OwnInterfacePair</Name><Synonym/><Comment/><DefaultRunMode>ManagedApplication</DefaultRunMode><ScriptVariant>Russian</ScriptVariant><CompatibilityMode>{compatibility_name}</CompatibilityMode><InterfaceCompatibilityMode>{mode}</InterfaceCompatibilityMode></Properties><ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"
+        "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\"{version_attribute}><Configuration uuid=\"{ROOT_UUID}\"><InternalInfo>{info}</InternalInfo><Properties><Name>OwnInterfacePair</Name><Synonym/><Comment/><DefaultRunMode>ManagedApplication</DefaultRunMode><ScriptVariant>Russian</ScriptVariant><CompatibilityMode>{compatibility_name}</CompatibilityMode><InterfaceCompatibilityMode>{mode}</InterfaceCompatibilityMode></Properties><ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"
     );
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
@@ -135,6 +164,7 @@ fn compiled_v76_pairs_preserve_complete_xml_and_current_edits_in_admitted_profil
         ("Version8_5", 3, 5),
         ("TaxiEnableVersion8_2", 2, 2),
         ("Version8_5EnableTaxi", 3, 6),
+        ("Version8_2EnableTaxi", 1, 1),
     ];
     for (name, a, b) in modes {
         let (row, context) = fixture(dialect, name, true);
@@ -281,7 +311,12 @@ fn older_single_coordinate_modes_keep_their_original_mapping_both_editions() {
         ("2.20", InfobaseConfigSourceVersion::V2_20),
         ("2.21", InfobaseConfigSourceVersion::V2_21),
     ] {
-        for (mode, value) in [("Version8_2", 0), ("TaxiEnableVersion8_2", 2), ("Taxi", 3)] {
+        for (mode, value) in [
+            ("Version8_2", 0),
+            ("Version8_2EnableTaxi", 1),
+            ("TaxiEnableVersion8_2", 2),
+            ("Taxi", 3),
+        ] {
             let (row, context) = fixture(dialect, mode, false);
             assert_eq!(tuple(&row).len(), 61);
             assert_eq!(tuple(&row)[0].as_atom(), Some("68"));
@@ -303,18 +338,28 @@ fn older_single_coordinate_modes_keep_their_original_mapping_both_editions() {
 }
 
 #[test]
-fn interface_export_keeps_the_stored_root_restrictions_on_schema_modes() {
-    // The shared enum also describes Version8_2EnableTaxi. Neither stored
-    // layout admits it in a complete configuration.
-    for (dialect, paired) in [("2.20", false), ("2.21", true)] {
+fn interface_export_accepts_measured_legacy_8_2_enable_taxi_modes() {
+    // Native 8.3.27.2170 in XML 2.20 and 8.5.1.1150 in XML 2.21 accept
+    // Version8_2EnableTaxi, store field 38 (and field 62 for V76) as 1, and
+    // export it back unchanged.
+    for (dialect, paired, version) in [
+        ("2.20", false, InfobaseConfigSourceVersion::V2_20),
+        ("2.21", true, InfobaseConfigSourceVersion::V2_21),
+    ] {
         let (mut row, context) = fixture(dialect, "Taxi", paired);
-        assert!(canonical(&row, &context, dialect).is_ok());
         let fields = tuple_mut(&mut row);
         fields[38] = Brace::num(1);
         if paired {
             fields[62] = Brace::num(1);
         }
-        assert!(canonical(&row, &context, dialect).is_err());
+        let exported = canonical(&row, &context, dialect).unwrap();
+        assert!(exported.contains(
+            "<InterfaceCompatibilityMode>Version8_2EnableTaxi</InterfaceCompatibilityMode>"
+        ));
+        assert_eq!(
+            physical(&row, &context, version).unwrap().xml,
+            exported.as_bytes()
+        );
     }
 
     // The same 0/0 pair under 8.3.27 compatibility is accepted by the
@@ -331,6 +376,24 @@ fn interface_export_keeps_the_stored_root_restrictions_on_schema_modes() {
                 .contains("<InterfaceCompatibilityMode>Version8_2</InterfaceCompatibilityMode>")
         );
         assert!(exported.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+    }
+}
+
+#[test]
+fn unversioned_interface_modes_use_the_declared_legacy_vocabulary() {
+    for (dialect, paired) in [("2.20", false), ("2.21", true)] {
+        for (mode, code) in [("Taxi", 3), ("Version8_2EnableTaxi", 1)] {
+            let (row, context) = fixture_without_version(dialect, mode, paired, "Version8_3_27");
+            let fields = tuple(&row);
+            assert_eq!(fields[38], Brace::num(code));
+            if paired {
+                assert_eq!(fields[62], Brace::num(code));
+            }
+            let exported = canonical(&row, &context, dialect).unwrap();
+            assert!(exported.contains(&format!(
+                "<InterfaceCompatibilityMode>{mode}</InterfaceCompatibilityMode>"
+            )));
+        }
     }
 }
 
