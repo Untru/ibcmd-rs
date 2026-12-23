@@ -7,6 +7,7 @@
 ```sh
 cargo test --locked -p ibcmd-dump combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml -- --nocapture
 cargo test --locked -p ibcmd-dump duplicate_cannot_offset_missing_descriptor
+cargo test --locked -p ibcmd-dump upgraded_retry_keeps_stored_parse_count
 ```
 
 По каждому виду и состоянию до разрешения ссылок тест печатает число строк,
@@ -14,8 +15,11 @@ cargo test --locked -p ibcmd-dump duplicate_cannot_offset_missing_descriptor
 идентификатора требуется один разбор исходной записи (`stored`) и одно
 декодирование. Когда классификатор получает изменённый текст, он отдельно
 разбирает нормализованную копию в `descriptor_tree`. Тест выводит такие
-разборы по ID и суммирует их по виду (`normalized`). Общее число вызовов
-парсера для описаний даёт `parses = stored + normalized`. Сверяются множества идентификаторов на входе модели,
+разборы по ID и суммирует их по виду (`normalized`). Повторный разбор текста
+после обновления формата учитывается отдельно (`upgraded`), в том числе
+при наличии исходного дерева в кэше. На обоих наборах `upgraded = 0`.
+Общее число вызовов парсера даёт `parses = stored + normalized + upgraded`.
+Сверяются множества идентификаторов на входе модели,
 до разрешения ссылок, после него и после вывода, а также байты каждого
 выведенного файла с сохранённым XML. Независимый обход всех XML под
 `combined/native` вне каталогов `Ext` проверяет полный набор путей, включая

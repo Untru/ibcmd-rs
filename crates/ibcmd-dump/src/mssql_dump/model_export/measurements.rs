@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Parses {
     pub(super) stored: AtomicUsize,
     pub(super) normalized: AtomicUsize,
+    pub(super) upgraded: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -19,6 +20,7 @@ struct Counts {
     rows: usize,
     stored: usize,
     normalized: usize,
+    upgraded: usize,
     fields: usize,
 }
 
@@ -84,6 +86,31 @@ fn exactly_once(expected: &BTreeSet<String>, actual: &[String]) -> bool {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .eq(expected)
+}
+
+#[test]
+fn upgraded_retry_keeps_stored_parse_count() {
+    for cached in [false, true] {
+        let raw = "{1,2}";
+        let input = DescriptorInput::new(raw.as_bytes().to_vec(), raw.to_owned(), true);
+        if cached {
+            input.tree().unwrap();
+        }
+        let stored = model_tree(Some(&input), raw.as_bytes(), false).unwrap();
+        let retry = model_tree(Some(&input), b"{1,2,3}", true).unwrap();
+        assert_ne!(stored, retry);
+        assert_eq!(
+            input.parses.upgraded.load(Ordering::Relaxed),
+            1,
+            "cached={cached}"
+        );
+        assert_eq!(input.parses.normalized.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            input.parses.stored.load(Ordering::Relaxed),
+            1,
+            "cached={cached}"
+        );
+    }
 }
 
 #[test]
@@ -246,14 +273,18 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                 let (state, fields) = trace.prepared[id];
                 let parsed = parses[id].stored.load(Ordering::Relaxed);
                 let normalized = parses[id].normalized.load(Ordering::Relaxed);
-                if normalized > 0 {
-                    eprintln!("{platform}/{kind}/{id} stored={parsed} normalized={normalized}");
+                let upgraded = parses[id].upgraded.load(Ordering::Relaxed);
+                if normalized + upgraded > 0 {
+                    eprintln!(
+                        "{platform}/{kind}/{id} stored={parsed} normalized={normalized} upgraded={upgraded}"
+                    );
                 }
                 assert_eq!(parsed, 1, "{platform}/{kind}/{id}");
                 let row = counts.entry((kind, state)).or_default();
                 row.rows += 1;
                 row.stored += parsed;
                 row.normalized += normalized;
+                row.upgraded += upgraded;
                 row.fields += fields;
             }
         }
@@ -277,26 +308,28 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             );
             assert_eq!(ids, trace.prepared.keys().cloned().collect());
             let normalized_total: usize = counts.values().map(|c| c.normalized).sum();
+            let upgraded_total: usize = counts.values().map(|c| c.upgraded).sum();
             for ((kind, state), row) in counts {
                 let Counts {
                     rows: count,
                     stored,
                     normalized,
+                    upgraded,
                     fields,
                 } = row;
-                let parsed = stored + normalized;
+                let parsed = stored + normalized + upgraded;
                 eprintln!(
-                    "{platform} {kind} registered_ir={} {state} rows={count} parses={parsed} stored={stored} normalized={normalized} decodes={count} fields={fields} files={count}",
+                    "{platform} {kind} registered_ir={} {state} rows={count} parses={parsed} stored={stored} normalized={normalized} upgraded={upgraded} decodes={count} fields={fields} files={count}",
                     has_ir_codec(kind)
                 );
             }
             eprintln!(
-                "{platform} archive={} texts={} descriptors={} outside_descriptors={} normalized={normalized_total} parses={}",
+                "{platform} archive={} texts={} descriptors={} outside_descriptors={} normalized={normalized_total} upgraded={upgraded_total} parses={}",
                 rows.len(),
                 texts.len(),
                 ids.len(),
                 rows.len() - ids.len(),
-                ids.len() + normalized_total
+                ids.len() + normalized_total + upgraded_total
             );
         }
         retained.push((model, rendered));

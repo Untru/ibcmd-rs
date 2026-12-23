@@ -223,10 +223,12 @@ fn model_tree(
         _ => {
             #[cfg(test)]
             if let Some(input) = input {
-                input
-                    .parses
-                    .stored
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let counter = if upgraded {
+                    &input.parses.upgraded
+                } else {
+                    &input.parses.stored
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             parse_row(text).map(std::sync::Arc::new)
         }
