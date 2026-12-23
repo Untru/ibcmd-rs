@@ -83,7 +83,7 @@ pub fn compile_new_common_module_descriptor_blob(
 ///
 /// `Constant`, `DefinedType`, `CommonCommand`, and `CommandGroup` compile
 /// through `ibcmd-metadata-model`; all other families use the minimal
-/// base-preserving header/version/recalculation patcher.
+/// base-preserving patcher, including explicit catalog owner scalars.
 pub fn compile_or_patch_descriptor_blob(
     base_blob: &[u8],
     xml: &[u8],
