@@ -7,8 +7,8 @@
 //! - Historical rev `14` (12 slots):
 //!   Omits `DataHistory`, `ValueKey`, `UpdateDataHistoryImmediatelyAfterWrite`, and
 //!   `ExecuteAfterWriteDataHistoryVersionProcessing`. Decodable to canonical IR via
-//!   `decode_tuple_with_revision`, while 8.3.27 export fails closed on rev 14 because
-//!   `ConstantValueKey` is absent.
+//!   `decode_tuple_with_revision`; export synthesizes deterministic missing
+//!   `ConstantValueKey` ids while the strict decoder still refuses a missing key.
 
 use crate::basic_db_object::{
     CHOICE_HISTORY_ON_INPUT_FIELD, DATA_LOCK_CONTROL_MODE_VALUES, F_CHOICE_HISTORY_ON_INPUT,
@@ -313,28 +313,6 @@ pub const CONSTANT: ClassSchema = ClassSchema {
 /// descriptor when staging an incremental patch.
 pub const UNREPRESENTED_SLOT: usize = 11;
 
-/// Historical revision `14` (12 slots, pre-`DataHistory` and pre-`ValueKey`).
-pub const REV_14_SLOTS: &[SlotAccounting] = &[
-    SlotAccounting::RevisionTag,
-    SlotAccounting::AttributeBody,
-    SlotAccounting::GeneratedTypeId("Manager"),
-    SlotAccounting::GeneratedValueId("Manager"),
-    SlotAccounting::GeneratedTypeId("ValueManager"),
-    SlotAccounting::GeneratedValueId("ValueManager"),
-    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),
-    SlotAccounting::Field(F_USE_STANDARD_COMMANDS),
-    SlotAccounting::Field(F_EXTENDED_PRESENTATION),
-    SlotAccounting::Field(F_EXPLANATION),
-    SlotAccounting::Field(F_DEFAULT_FORM),
-    SlotAccounting::IgnoredWithDefault("0"),
-];
-
-pub const REV_14_SPEC: RevisionSpec = RevisionSpec {
-    revision_tag: "14",
-    arity: 12,
-    slots: REV_14_SLOTS,
-};
-
 /// Current revision `16` (17 slots).
 const REV_16_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
@@ -356,14 +334,40 @@ const REV_16_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING),
 ];
 
+const REV_16_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "16",
+    arity: 17,
+    slots: REV_16_SLOTS,
+};
+
+/// Historical revision `14` (12 slots, pre-`DataHistory` and pre-`ValueKey`).
+pub const REV_14_SLOTS: &[SlotAccounting] = REV_16_SLOTS.split_at(12).0;
+
+pub const REV_14_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "14",
+    arity: 12,
+    slots: REV_14_SLOTS,
+};
+
+/// Historical revision `15` (15 slots): carries `DataHistory` and the
+/// `ValueKey` generated-type ids, but predates the two trailing data-history
+/// flags added in revision 16.
+const REV_15_SLOTS: &[SlotAccounting] = REV_16_SLOTS.split_at(15).0;
+
+pub const REV_15_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "15",
+    arity: 15,
+    slots: REV_15_SLOTS,
+};
+
+/// Declarative owner revisions: current 16 (17 slots), historical 15
+/// (15 slots) and 14 (12 slots); the older rows are layout prefixes.
+pub const OWNER_REVISIONS: &[RevisionSpec] = &[REV_16_SPEC, REV_15_SPEC, REV_14_SPEC];
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::Constant,
     base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "16",
-        arity: 17,
-        slots: REV_16_SLOTS,
-    },
+    revision: REV_16_SPEC,
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
@@ -371,8 +375,8 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 pub fn record_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
-    [&BASE.revision, &REV_14_SPEC]
-        .into_iter()
+    OWNER_REVISIONS
+        .iter()
         .find(|spec| spec.revision_tag == tag && spec.arity == arity)
 }
 

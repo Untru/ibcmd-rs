@@ -471,7 +471,8 @@ pub fn decode_db_object_row(
                     if owner_tag != "21"
                         || slot(F_CHART_OF_ACCOUNTS) != Some(&Brace::nil_uuid())
                         || slot(F_CORRESPONDENCE) != Some(&Brace::num(0))
-                        || slot(F_PERIOD_ADJUSTMENT_LENGTH) != Some(&Brace::num(0))
+                        || slot(F_PERIOD_ADJUSTMENT_LENGTH)
+                            .is_some_and(|value| value != &Brace::num(0))
                     {
                         bail!("unknown empty standard attribute set for this accounting register")
                     }

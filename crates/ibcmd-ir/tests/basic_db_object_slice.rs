@@ -1564,6 +1564,13 @@ fn historical_document_revisions_decode_declaratively() {
         Brace::List(new_root)
     };
 
+    // Rev 39 (51 slots: drops slots 51..53, second intermediate tag)
+    let mut owner_39 = owner_40[..51].to_vec();
+    owner_39[0] = Brace::num(39);
+    let dec_39 = decode_document_row(&wrap(owner_39), ProfileId::V8_3_27, &resolver)
+        .expect("decode Document rev 39");
+    assert_eq!(dec_39.name(), "DemoOrders");
+
     // Rev 38 (51 slots: drops slots 51..53)
     let mut owner_38 = owner_40[..51].to_vec();
     owner_38[0] = Brace::num(38);

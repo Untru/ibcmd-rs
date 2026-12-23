@@ -74,25 +74,56 @@ fn header_blocks_spelled_two_are_read() {
     same_tree("exchange_plan", "old_headers_2.cf");
 }
 
+fn without_value_key_generated_type(xml: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in xml.lines() {
+        if line.contains("<xr:GeneratedType name=\"ConstantValueKey.") {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if line.contains("</xr:GeneratedType>") {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 #[test]
-fn a_constant_stored_as_14_is_refused_not_stubbed() {
-    // `{14,…}` keeps no ValueKey type ids; the platform derives them on load
-    // (the same ids on every load, by a rule not known here), so the file
-    // cannot be written. Before, a header-only stub was.
+fn a_constant_stored_as_14_is_written_with_synthesized_value_key() {
+    // `{14,…}` keeps no ValueKey type ids. The platform derives them on load;
+    // export synthesizes deterministic ids, so the rest of the descriptor must
+    // match the platform tree exactly.
     let dir = common::fixture("upgrade").join("exchange_plan");
     let out = common::temp_dir("upgrade-constant-v14");
     let run = common::export(&dir.join("constant_v14.cf"), &out);
     let report = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{report}");
-    assert!(!out.join("Constants/КонстантаУзел.xml").exists());
+    let actual_constant = out.join("Constants/КонстантаУзел.xml");
+    assert!(actual_constant.exists(), "{report}");
+    let actual_constant_xml = String::from_utf8(std::fs::read(&actual_constant).unwrap()).unwrap();
     assert!(
-        report.contains("Constants/КонстантаУзел.xml not written"),
-        "{report}"
+        actual_constant_xml.contains("ConstantValueKey.КонстантаУзел"),
+        "{actual_constant_xml}"
     );
     let expected = common::files(&dir.join("expected"));
     let actual = common::files(&out);
     for (path, bytes) in &expected {
-        if path == "ConfigDumpInfo.xml" || path == "Constants/КонстантаУзел.xml" {
+        if path == "ConfigDumpInfo.xml" {
+            continue;
+        }
+        if path == "Constants/КонстантаУзел.xml" {
+            let expected_xml = String::from_utf8(bytes.clone()).unwrap();
+            assert_eq!(
+                without_value_key_generated_type(&actual_constant_xml),
+                without_value_key_generated_type(&expected_xml),
+                "{path} differs outside synthesized ValueKey ids"
+            );
             continue;
         }
         assert!(actual.get(path) == Some(bytes), "{path} differs");

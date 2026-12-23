@@ -24,7 +24,7 @@ pub(super) fn validate_interfaces_with_inputs(
     version: &str,
 ) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::{
-        export::configuration_objects, interface::Interface,
+        export::configuration_objects_for_export, interface::Interface,
     };
     use ibcmd_schema::interface::InterfaceLayout as Layout;
     let parsed = |row: &MetadataTextRow, inputs: &model_export::DescriptorInputs| {
@@ -35,22 +35,23 @@ pub(super) fn validate_interfaces_with_inputs(
         parse_configuration_reference_text_for_row(&row.text, &row.file_name).is_some()
     }) {
         if let Ok(tree) = parsed(row, inputs)
-            && let Ok(objects) = configuration_objects(&tree)
+            && let Ok(objects) = configuration_objects_for_export(&tree)
         {
-            declared.extend(
-                objects
-                    .into_iter()
-                    .filter_map(|(kind, id)| (kind == Layout::KIND).then_some(id)),
-            );
+            declared.extend(objects.into_iter().filter_map(|(kind, id)| {
+                (kind == Layout::KIND).then_some(id.to_ascii_lowercase())
+            }));
         }
     }
     for id in &declared {
-        if !rows.iter().any(|row| &row.file_name == id) {
+        if !rows
+            .iter()
+            .any(|row| row.file_name.eq_ignore_ascii_case(id))
+        {
             bail!("missing Interface descriptor {id}");
         }
     }
     for row in rows {
-        let declared_interface = declared.contains(&row.file_name);
+        let declared_interface = declared.contains(&row.file_name.to_ascii_lowercase());
         if !declared_interface
             && (row.file_name.contains('.') || row.object_code != Some(Layout::RECORD_CODE))
         {

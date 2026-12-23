@@ -84,26 +84,26 @@ pub fn validate_configuration_v85_projection(
     for element in elements(properties)? {
         let name = element.name().local();
         let alias = configuration_v85_projection::early_221_alias(name);
-        let storage = configuration_v85_projection::EARLY_221_STORAGE.contains(&name);
+        let storage = configuration_v85_projection::BINARY_DATA_STORAGE_PROPERTIES.contains(&name);
         if !older_layout && alias.is_none() && !storage {
             continue;
         }
         let canonical = alias.unwrap_or(name);
-        let Some(expected) = (if storage {
-            Some(ConfigurationPropertyEvidencedDefault::Text(
-                configuration_v85_projection::EARLY_221_STORAGE_MODE,
-            ))
+        let expected = if storage {
+            None
         } else {
-            configuration_v85_projection::default_property(canonical)
-        }) else {
-            continue;
+            let Some(expected) = configuration_v85_projection::default_property(canonical) else {
+                continue;
+            };
+            Some(expected)
         };
         let actual_dialect = root.attributes().iter().find_map(|attribute| {
             matches!(attribute.kind(), AttributeKind::Ordinary(name) if name.raw() == "version")
                 .then_some(attribute.value())
         });
-        if !configuration_v85_projection::supports_xml_dialect(source_dialect)
-            || actual_dialect != Some(source_dialect)
+        if !storage
+            && (!configuration_v85_projection::supports_xml_dialect(source_dialect)
+                || actual_dialect != Some(source_dialect))
         {
             return Err(invalid(
                 "Configuration 8.5 older-layout properties require XML 2.21",
@@ -119,6 +119,31 @@ pub fn validate_configuration_v85_projection(
         }
         no_value_attributes(properties)?;
         no_value_attributes(element)?;
+        if storage {
+            let mut text = String::new();
+            for node in element.children() {
+                match node {
+                    XmlNode::Text(value) => text.push_str(value.value()),
+                    XmlNode::CData(value) => text.push_str(value.value()),
+                    XmlNode::Comment(_) => {}
+                    _ => {
+                        return Err(invalid(
+                            "Configuration binary data storage property is not a simple value",
+                        ));
+                    }
+                }
+            }
+            if !configuration_v85_projection::BINARY_DATA_STORAGE_XML_VALUES.contains(&text.trim())
+            {
+                return Err(invalid(
+                    "Configuration binary data storage property has an unknown value",
+                ));
+            }
+            continue;
+        }
+        let Some(expected) = expected else {
+            continue;
+        };
         if !older_layout {
             continue;
         }

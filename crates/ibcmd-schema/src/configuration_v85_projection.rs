@@ -39,10 +39,14 @@ pub fn early_221_alias(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The 8.5.1.189 root reports Use for both storage properties. Later
-/// builds no longer emit these elements. Do not infer any other mapping.
-pub const EARLY_221_STORAGE: [&str; 2] = ["BinaryDataStorageMode", "BinaryDataBlockStorageUseMode"];
-pub const EARLY_221_STORAGE_MODE: &str = "Use";
+/// The binary-data storage properties are ordinary Configuration schema fields
+/// (slots 57 and 60), accepted in every supported XML dialect.
+pub const BINARY_DATA_STORAGE_PROPERTIES: [&str; 2] =
+    ["BinaryDataStorageMode", "BinaryDataBlockStorageUseMode"];
+
+/// Their complete XML enum vocabulary; the default `DontUse` may be omitted or
+/// written explicitly, and `Use` is the non-default value.
+pub const BINARY_DATA_STORAGE_XML_VALUES: [&str; 2] = ["DontUse", "Use"];
 
 /// Exact values retained by an older-layout round trip. Absence of a property
 /// is permitted; a named property must carry this value without attributes or

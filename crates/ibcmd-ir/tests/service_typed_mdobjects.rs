@@ -502,6 +502,28 @@ fn constant_rev16_round_trips_and_rev14_upgrades_or_fails_closed() {
         upgraded.get(ibcmd_format_schema::basic_db_object::F_DATA_HISTORY),
         Some(&IrValue::Enum(Some("DontUse".to_owned())))
     );
+
+    // Historical rev 15 keeps DataHistory and ValueKey but drops the two
+    // trailing data-history flags.
+    let mut rev15_payload = vec![Brace::num(15)];
+    rev15_payload.extend(rev16_payload[1..15].iter().cloned());
+    let rev15_row = Brace::List(vec![
+        Brace::num(1),
+        Brace::List(rev15_payload),
+        Brace::num(0),
+    ]);
+    let decoded_rev15 =
+        decode_constant_row_allowing_rev14(&rev15_row, ProfileId::V8_3_27, &resolver).unwrap();
+    assert_eq!(decoded_rev15.name(), "TenantFlag");
+    assert!(decoded_rev15.generated_type("ValueKey").is_some());
+    assert_eq!(
+        decoded_rev15.get(constant::F_UPDATE_DATA_HISTORY_IMMEDIATELY_AFTER_WRITE),
+        Some(&IrValue::Bool(false))
+    );
+    assert_eq!(
+        decoded_rev15.get(constant::F_EXECUTE_AFTER_WRITE_DATA_HISTORY_VERSION_PROCESSING),
+        Some(&IrValue::Bool(false))
+    );
 }
 
 #[test]
@@ -719,6 +741,56 @@ fn common_attribute_data_separation_and_content_round_trip() {
     assert_eq!(id, U_CA);
     assert_eq!(name, "TenantSeparator");
     assert!(separates);
+
+    // Historical rev 3 (13 slots) and rev 4 (14 slots) project the omitted
+    // fields to their revision-specific defaults.
+    let fresh = encode_common_attribute_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
+    let full_payload = fresh.as_list().unwrap()[1].as_list().unwrap().to_vec();
+    for (tag, arity) in [("3", 13), ("4", 14)] {
+        let mut old_root = fresh.as_list().unwrap().to_vec();
+        let mut payload = vec![Brace::atom(tag)];
+        payload.extend(full_payload[1..arity].iter().cloned());
+        old_root[1] = Brace::List(payload);
+        let decoded =
+            decode_common_attribute_row(&Brace::List(old_root), ProfileId::V8_3_27, &resolver)
+                .unwrap();
+        assert_eq!(decoded.name(), "TenantSeparator");
+        assert_eq!(
+            decoded.get(common_attribute::F_CONFIGURATION_EXTENSIONS_SEPARATION),
+            Some(&IrValue::Enum(Some("Separate".to_owned())))
+        );
+        assert_eq!(
+            decoded.get(ibcmd_format_schema::basic_db_object::F_DATA_HISTORY),
+            Some(&IrValue::Enum(Some("Use".to_owned())))
+        );
+    }
+
+    // Content header versions 1 and 2 use the same validated item layout as 3.
+    for version in [1, 2] {
+        let mut root = fresh.as_list().unwrap().to_vec();
+        let mut payload = root[1].as_list().unwrap().to_vec();
+        let mut content = payload[2].as_list().unwrap().to_vec();
+        content[0] = Brace::num(version);
+        payload[2] = Brace::List(content);
+        root[1] = Brace::List(payload);
+        let decoded =
+            decode_common_attribute_row(&Brace::List(root), ProfileId::V8_3_27, &resolver).unwrap();
+        assert_eq!(
+            decoded.get(common_attribute::F_CONTENT),
+            obj.get(common_attribute::F_CONTENT),
+            "content version {version}"
+        );
+    }
+    let mut bad_content = fresh.as_list().unwrap().to_vec();
+    let mut payload = bad_content[1].as_list().unwrap().to_vec();
+    let mut content = payload[2].as_list().unwrap().to_vec();
+    content[0] = Brace::num(4);
+    payload[2] = Brace::List(content);
+    bad_content[1] = Brace::List(payload);
+    assert!(
+        decode_common_attribute_row(&Brace::List(bad_content), ProfileId::V8_3_27, &resolver)
+            .is_err()
+    );
 }
 
 #[test]
@@ -904,7 +976,7 @@ fn document_numerator_round_trips_brace_xml_and_edt() {
 }
 
 #[test]
-fn sequence_rev6_dimensions_round_trip_and_rev5_upgrades() {
+fn sequence_rev6_dimensions_round_trip_and_rev5_decodes() {
     let resolver = synthetic_resolver();
     let mut obj = IrObject::new(ObjectKind::Sequence, U_SEQ);
     obj.generated_types = vec![
@@ -965,19 +1037,29 @@ fn sequence_rev6_dimensions_round_trip_and_rev5_upgrades() {
 
     assert_full_round_trip(&obj, &resolver, encode_sequence_row, decode_sequence_row);
 
-    // Historical rev 5 (11-slot payload omitting DataLockControlMode) upgrades to Automatic:
+    // Historical rev 5 keeps the full rev 6 slot layout (including
+    // DataLockControlMode) and differs only in the tuple revision tag and
+    // the nested V1 metadata header:
     let rev6 = encode_sequence_row(&obj, ProfileId::V8_3_27, &resolver).unwrap();
     let mut rev5_root = rev6.as_list().unwrap().to_vec();
     let rev6_payload = rev5_root[1].as_list().unwrap();
-    let mut rev5_payload = vec![Brace::num(5)];
-    rev5_payload.extend(rev6_payload[1..11].iter().cloned());
+    let mut rev5_payload = rev6_payload.to_vec();
+    rev5_payload[0] = Brace::num(5);
+    rev5_payload[7] = parse_row(
+        format!(r#"{{0,{{1,{{0,0,{U_SEQ}}},"SyntheticLedger",{{0}},"",0,0}}}}"#).as_bytes(),
+    )
+    .unwrap();
     rev5_root[1] = Brace::List(rev5_payload);
     let rev5_row = Brace::List(rev5_root);
 
     let decoded_rev5 = decode_sequence_row(&rev5_row, ProfileId::V8_3_27, &resolver).unwrap();
     assert_eq!(
+        decoded_rev5.get(sequence::F_MOVE_BOUNDARY_ON_POSTING),
+        Some(&IrValue::Enum(Some("Move".to_owned())))
+    );
+    assert_eq!(
         decoded_rev5.get(sequence::F_DATA_LOCK_CONTROL_MODE),
-        Some(&IrValue::Enum(Some("Automatic".to_owned())))
+        Some(&IrValue::Enum(Some("Managed".to_owned())))
     );
     assert_eq!(decoded_rev5.children.len(), 1);
     assert_eq!(decoded_rev5.children[0].name(), "Owner");

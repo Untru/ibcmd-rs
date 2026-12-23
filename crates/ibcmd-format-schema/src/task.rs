@@ -339,6 +339,11 @@ pub const OWNER_REVISIONS: &[RevisionSpec] = &[
         arity: 50,
         slots: OWNER_REV_33_SLOTS.split_at(50).0,
     },
+    RevisionSpec {
+        revision_tag: "31",
+        arity: 49,
+        slots: OWNER_REV_33_SLOTS.split_at(49).0,
+    },
 ];
 
 pub const COLLECTIONS: &[DbCollectionSpec] = &[
