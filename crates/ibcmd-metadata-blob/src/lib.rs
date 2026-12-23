@@ -6399,6 +6399,12 @@ fn patch_catalog_metadata_text(
                 if previous == n {
                     continue;
                 }
+                // The standard-attribute index and predefined-item reader
+                // both require a u32 code length even though IR uses i64.
+                if field.id == catalog::F_CODE_LENGTH {
+                    u32::try_from(n)
+                        .context("Catalog.CodeLength exceeds the supported u32 range")?;
+                }
                 Brace::num(n)
             }
             _ => bail!("unsupported stored value or edit for Catalog.{name}"),
@@ -7663,6 +7669,7 @@ mod tests {
                 ("LevelCount", "bad"),
                 ("Autonumbering", "other"),
                 ("CodeLength", "-1"),
+                ("CodeLength", "4294967296"),
             ] {
                 let err = patch(&original, &format!("<{name}>{value}</{name}>")).unwrap_err();
                 assert!(format!("{err:#}").contains(name));
