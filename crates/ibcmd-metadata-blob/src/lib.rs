@@ -1569,6 +1569,9 @@ pub fn patch_metadata_header_blob(
         ibcmd_schema::metadata_kind::RECALCULATION_KIND => {
             patch_recalculation_metadata_text(text, &properties, xml)?
         }
+        ibcmd_schema::metadata_kind::CATALOG_KIND => {
+            patch_catalog_metadata_text(text, &properties, xml)?
+        }
         _ => patch_simple_metadata_header_text(text, &properties)?,
     };
     let plain = patched.into_bytes();
@@ -6299,6 +6302,130 @@ fn patch_simple_metadata_header_text(
     Ok(text)
 }
 
+/// Patch only the named owner scalars. A full rebuild would discard parts
+/// of the stored row that a catalog XML does not describe.
+fn patch_catalog_metadata_text(
+    mut text: String,
+    properties: &SimpleMetadataXmlProperties,
+    xml: &[u8],
+) -> Result<String> {
+    use anyhow::bail;
+    use ibcmd_format_schema::{SlotAccounting, catalog};
+    use ibcmd_ir::{
+        ir::IrValue,
+        md_header::{MdObjectHeader, ObjectBelonging},
+    };
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize};
+
+    let doc = xml::MetadataXml::parse(xml)?;
+    let props = doc
+        .object()?
+        .child("Properties")
+        .context("Catalog.Properties missing")?;
+    let fields = catalog::CATALOG
+        .fields
+        .iter()
+        .filter(|field| {
+            matches!(
+                field.id,
+                catalog::F_CHECK_UNIQUE
+                    | catalog::F_AUTONUMBERING
+                    | catalog::F_CODE_LENGTH
+                    | catalog::F_LEVEL_COUNT
+            ) && props.child(field.xml.tag).is_some()
+        })
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return patch_simple_metadata_header_text(text, properties);
+    }
+    let names = fields
+        .iter()
+        .map(|field| field.xml.tag)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let error = || format!("cannot patch Catalog properties {names}");
+    let start = text.len() - text.trim_start_matches('\u{feff}').trim_start().len();
+    let root = scan_braced_fields(&text, start).with_context(error)?;
+    let [tag, owner, count, collections @ ..] = root.as_slice() else {
+        bail!("{}: malformed row", error());
+    };
+    ensure!(
+        &text[tag.clone()] == catalog::ROW_TAG
+            && text[count.clone()].parse::<usize>().ok() == Some(collections.len()),
+        "{}: invalid catalog envelope",
+        error()
+    );
+    let slots = scan_braced_fields(&text, owner.start).with_context(error)?;
+    let revision = slots
+        .first()
+        .and_then(|tag| catalog::owner_revision(&text[tag.clone()], slots.len()))
+        .with_context(|| format!("{}: unsupported catalog owner revision or arity", error()))?;
+    let header = revision
+        .slot(&slots, SlotAccounting::WrappedHeader)
+        .with_context(error)?;
+    let header = parse_row_strict(&text.as_bytes()[header.clone()]).with_context(error)?;
+    let header = MdObjectHeader::decode(&header).with_context(error)?;
+    ensure!(
+        header.uuid.eq_ignore_ascii_case(&properties.uuid),
+        "{}: owner UUID mismatch",
+        error()
+    );
+    if header.belonging == ObjectBelonging::Adopted {
+        return patch_simple_metadata_header_text(text, properties);
+    }
+
+    let mut edits = Vec::new();
+    for field in fields {
+        let name = field.xml.tag;
+        let mut nodes = props.children_named(name);
+        let node = nodes.next().context("missing catalog property")?;
+        ensure!(
+            nodes.next().is_none() && node.children.is_empty() && !node.is_nil(),
+            "expected one scalar Catalog.{name}"
+        );
+        let slot = revision
+            .slot(&slots, SlotAccounting::Field(field.id))
+            .with_context(|| format!("no stored slot for Catalog.{name}"))?;
+        let old = &text[slot.clone()];
+        let value = IrValue::parse_text(field.value_kind, Some(&node.text))
+            .with_context(|| format!("invalid Catalog.{name}"))?;
+        let wire = match value {
+            IrValue::Bool(b) if ibcmd_1c_text::parse_1c_bool_flag(old).is_some() => Brace::flag(b),
+            IrValue::Int(n) if n >= 0 => {
+                let previous = old
+                    .parse::<i64>()
+                    .with_context(|| format!("invalid stored Catalog.{name}"))?;
+                ensure!(previous >= 0, "negative stored Catalog.{name}");
+                if previous == n {
+                    continue;
+                }
+                Brace::num(n)
+            }
+            _ => bail!("unsupported stored value or edit for Catalog.{name}"),
+        };
+        let new = serialize(&wire);
+        if old != new {
+            edits.push((slot.clone(), new));
+        }
+    }
+    // Replacing right to left keeps offsets valid when a number changes width.
+    edits.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    for (span, new) in edits {
+        text.replace_range(span, &new);
+    }
+    if header.name == properties.name
+        && header.comment == properties.comment
+        && header
+            .synonym
+            .iter()
+            .map(|(lang, content)| (lang, content))
+            .eq(properties.synonyms.iter().map(|s| (&s.lang, &s.content)))
+    {
+        return Ok(text);
+    }
+    patch_simple_metadata_header_text(text, properties)
+}
+
 fn patch_recalculation_metadata_text(
     mut text: String,
     properties: &SimpleMetadataXmlProperties,
@@ -7481,6 +7608,69 @@ mod tests {
         assert!(inflated.contains("\"NewApp\""));
         assert!(inflated.contains("{1,\"en\",\"New app\"}"));
         assert!(inflated.contains("\"New comment\""));
+    }
+
+    #[test]
+    fn catalog_descriptor_patch_preserves_unedited_bytes_and_rejects_bad_values()
+    -> anyhow::Result<()> {
+        use ibcmd_format_schema::{SlotAccounting, catalog};
+        use ibcmd_ir::md_header::MdObjectHeader;
+        use ibcmd_restructure::brace::serialize;
+
+        let uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let header = MdObjectHeader::native(uuid, "Items", vec![], "");
+        let wrapped = format!("{{0,{}}}", serialize(&header.encode()?));
+        let input = |fields: &str| {
+            format!(
+                r#"<MetaDataObject version="2.20">
+            <Catalog uuid="{uuid}"><Properties><Name>Items</Name>{fields}</Properties></Catalog>
+            </MetaDataObject>"#
+            )
+        };
+        let patch = |row: &str, fields: &str| -> anyhow::Result<String> {
+            let base = deflate_raw(row.as_bytes())?;
+            let packed = super::patch_metadata_header_blob(&base, input(fields).as_bytes())?;
+            Ok(String::from_utf8(inflate_raw(&packed.blob)?)?)
+        };
+        // Include noncanonical whitespace and opaque values so rebuilding the
+        // entire descriptor instead of changing its scalar spans would fail.
+        for revision in catalog::OWNER_REVISIONS {
+            let row = |tag: &str, check: &str, length: &str| {
+                let owner = revision
+                    .slots
+                    .iter()
+                    .map(|slot| match slot {
+                        SlotAccounting::RevisionTag => tag,
+                        SlotAccounting::WrappedHeader => wrapped.as_str(),
+                        SlotAccounting::Field(catalog::F_CHECK_UNIQUE) => check,
+                        SlotAccounting::Field(catalog::F_CODE_LENGTH) => length,
+                        _ => "0",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",\r\n ");
+                format!("\u{feff}{{1,{{{owner}}},1,{{opaque,0}}}}")
+            };
+            let original = row(revision.revision_tag, "1", "9");
+            assert_eq!(
+                patch(
+                    &original,
+                    "<CheckUnique>false</CheckUnique><CodeLength>11</CodeLength>"
+                )?,
+                row(revision.revision_tag, "0", "11")
+            );
+            assert_eq!(patch(&original, "")?, original);
+            for (name, value) in [
+                ("LevelCount", "bad"),
+                ("Autonumbering", "other"),
+                ("CodeLength", "-1"),
+            ] {
+                let err = patch(&original, &format!("<{name}>{value}</{name}>")).unwrap_err();
+                assert!(format!("{err:#}").contains(name));
+            }
+            let err = patch(&row("999", "1", "9"), "<CheckUnique>false</CheckUnique>").unwrap_err();
+            assert!(format!("{err:#}").contains("CheckUnique"));
+        }
+        Ok(())
     }
 
     #[test]

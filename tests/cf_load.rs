@@ -1211,3 +1211,67 @@ fn cfe_common_form_uuid_replacement_refuses_collision_with_existing_object() {
     );
     assert!(!out.exists());
 }
+
+#[test]
+fn explicit_catalog_edit_survives_reload() {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/configuration.cf.b64"),
+    )
+    .unwrap();
+    let base = fresh_output("load-catalog-base", "cf");
+    fs::write(&*base, ibcmd_1c_text::decode_base64_mime(&source).unwrap()).unwrap();
+    let tree = common::temp_dir("load-catalog-tree");
+    let out = fresh_output("load-catalog-output", "cf");
+    let back = common::temp_dir("load-catalog-check");
+    let export = |from: &Path, to: &Path| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["--telemetry", "cf", "export", "--platform", "8.3.27.2214"])
+            .arg(from)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let load_edit = || {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "--telemetry",
+                "cf",
+                "load",
+                "--platform",
+                "8.3.27.2214",
+                "--base",
+            ])
+            .arg(&*base)
+            .arg(&*tree)
+            .arg(&*out)
+            .output()
+            .unwrap()
+    };
+    export(&base, &tree);
+    let path = tree.join("Catalogs/CovTemplate.xml");
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = original.replace(
+        "<CheckUnique>true</CheckUnique>",
+        "<CheckUnique>false</CheckUnique>",
+    );
+    assert_ne!(original, edited);
+    fs::write(&path, edited).unwrap();
+    let result = load_edit();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    export(&out, &back);
+    // ConfigDumpInfo tracks the changed generation of the edited object.
+    for dir in [&tree, &back] {
+        fs::remove_file(dir.join("ConfigDumpInfo.xml")).unwrap();
+    }
+    common::assert_tree_eq(&tree, &back);
+}
