@@ -1262,7 +1262,7 @@ fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &B
     let ids = (1..=38u32)
         .filter(|id| *id != 4)
         .filter(|id| {
-            !matches!(id, 13 | 14 | 15) || permissions.contains(id) || descriptions.contains_key(id)
+            !matches!(id, 13..=15) || permissions.contains(id) || descriptions.contains_key(id)
         })
         .collect::<Vec<_>>();
     permission_flags_for_ids(ids, permissions, descriptions)
