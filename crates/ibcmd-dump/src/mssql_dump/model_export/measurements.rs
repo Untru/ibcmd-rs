@@ -37,6 +37,32 @@ impl Trace {
     }
 }
 
+// Independent of audit and owner discovery: both could omit the same row.
+// In these pinned combined trees Ext directories contain object bodies.
+fn check_inventory(native: &Path, output: BTreeSet<&PathBuf>) {
+    let mut expected = BTreeSet::new();
+    for entry in walkdir::WalkDir::new(native)
+        .into_iter()
+        .filter_entry(|e| !e.file_type().is_dir() || e.file_name() != "Ext")
+    {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "xml") {
+            expected.insert(entry.path().strip_prefix(native).unwrap().to_owned());
+        }
+    }
+    for path in output {
+        assert!(
+            expected.remove(path),
+            "unexpected descriptor {}",
+            path.display()
+        );
+    }
+    assert!(
+        expected.is_empty(),
+        "missing native descriptors: {expected:?}"
+    );
+}
+
 fn exactly_once(expected: &BTreeSet<String>, actual: &[String]) -> bool {
     expected.len() == actual.len()
         && actual
@@ -213,6 +239,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             }
         }
         if let Some(trace) = &model.plan.trace {
+            check_inventory(&root.join("native"), files);
             let decoded = trace.decoded.lock().unwrap();
             assert!(
                 exactly_once(&ids, &decoded),
