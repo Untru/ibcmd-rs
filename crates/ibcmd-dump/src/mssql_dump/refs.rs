@@ -780,13 +780,25 @@ fn common_attribute_field_index_refuses_unknown_declarations() {
     let read = |row: &Brace| common_attribute_declared_content(&serialize(row), &BTreeMap::new());
     assert!(read(&row).is_some());
 
+    // Legacy content versions are valid even with no declared items.
+    for version in [
+        layout::LEGACY_CONTENT_VERSION,
+        layout::LEGACY_CONTENT_VERSION_2,
+    ] {
+        let mut legacy = row.clone();
+        legacy.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+            .as_list_mut()
+            .unwrap()[layout::CONTENT_SLOT] = Brace::list(vec![Brace::num(version), Brace::num(0)]);
+        assert!(read(&legacy).is_some());
+    }
+
     // Neither the content revision nor another separation switch can stand
     // in for an unknown AutoUse. A short record is not a known revision.
     for (slot, value) in [
         (layout::AutoUse::SLOT, Brace::num(99)),
         (
             layout::CONTENT_SLOT,
-            Brace::list(vec![Brace::num(1), Brace::num(0)]),
+            Brace::list(vec![Brace::num(99), Brace::num(0)]),
         ),
     ] {
         let mut invalid = row.clone();
