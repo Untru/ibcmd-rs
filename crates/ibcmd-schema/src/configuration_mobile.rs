@@ -59,14 +59,23 @@ pub fn source_functionalities(version: Option<&str>) -> Option<&'static [(u32, &
     }
 }
 
-/// Native message IDs are distinct from functionality IDs.
-pub const PERMISSIONS: [(u32, &str); 7] = [
+/// Native message IDs are distinct from functionality IDs. Measured on the
+/// full `UsedMobileApplicationFunctionalities` permission-message roster.
+pub const PERMISSIONS: [(u32, &str); 15] = [
     (0, "Biometrics"),
+    (1, "Location"),
+    (2, "BackgroundLocation"),
+    (3, "BluetoothPrinters"),
+    (4, "Contacts"),
+    (5, "Calendars"),
     (12, "Camera"),
     (13, "Microphone"),
     (14, "MusicLibrary"),
     (15, "PictureAndVideoLibraries"),
     (16, "AudioPlaybackAndVibration"),
+    (17, "PermissionGroupPhone"),
+    (18, "PermissionGroupCallLog"),
+    (19, "PermissionGroupSMS"),
     (20, "PostNotifications"),
 ];
 
@@ -74,11 +83,19 @@ pub const PERMISSIONS: [(u32, &str); 7] = [
 pub fn legacy_permission_id(permission: u32) -> Option<u32> {
     match permission {
         0 => Some(29),
+        1 => Some(1),
+        2 => Some(10),
+        3 => Some(30),
+        4 => Some(2),
+        5 => Some(3),
         12 => Some(22),
         13 => Some(23),
         14 => Some(24),
         15 => Some(25),
         16 => Some(26),
+        17 => Some(13),
+        18 => Some(14),
+        19 => Some(15),
         20 => Some(35),
         _ => None,
     }

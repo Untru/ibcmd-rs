@@ -620,6 +620,12 @@ pub fn configuration_objects(row: &Brace) -> Result<Vec<(String, String)>> {
     super::root::export::top_level_objects(row)
 }
 
+/// The same roster through the export-admitted Configuration reader, including
+/// six-section historical roots.
+pub fn configuration_objects_for_export(row: &Brace) -> Result<Vec<(String, String)>> {
+    super::root::export::export_top_level_objects(row)
+}
+
 /// Whether a `DefinedType` row's pattern lists a string member: an attribute
 /// typed by such a set writes an empty string fill value as `xs:string`, not
 /// `xsi:nil`. The row is `{1,{0,<type id>,<value id>,<header>,<pattern>}}`.

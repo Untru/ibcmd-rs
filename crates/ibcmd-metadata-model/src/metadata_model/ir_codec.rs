@@ -306,17 +306,12 @@ fn decode_constant_row_for_export(
     profile: ProfileId,
     resolver: &dyn ibcmd_ir::RefResolver,
 ) -> Result<IrObject> {
+    use ibcmd_format_schema::constant;
     use ibcmd_ir::ir::GeneratedTypeIr;
-    let record = row
-        .as_list()
-        .and_then(|root| root.get(1))
-        .and_then(Brace::as_list)
-        .ok_or_else(|| anyhow!("Constant descriptor has no record tuple"))?;
-    let is_rev14 = record.len() == 12 && record.first().and_then(Brace::as_atom) == Some("14");
-    let mut object =
-        ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(row, profile, resolver)?;
+    let (mut object, revision) =
+        ibcmd_ir::brace_codec::decode_constant_row_with_revision(row, profile, resolver)?;
     if object.generated_type("ValueKey").is_none() {
-        if !is_rev14 {
+        if *revision != constant::REV_14_SPEC {
             bail!("Constant record omits ConstantValueKey outside rev 14");
         }
         let derive = |domain: &[u8]| {

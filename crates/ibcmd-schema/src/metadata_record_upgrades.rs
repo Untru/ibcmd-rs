@@ -131,6 +131,16 @@ pub enum ConfigurationPrefix {
 pub struct LegacyConfigurationTableSpec {
     pub version: &'static str,
     pub ids: &'static [u32],
+    /// Ids that the platform inserts into the ordered table only when the
+    /// corresponding capability is enabled (permissions `13` and `14`).
+    pub optional_ids: &'static [u32],
+}
+
+impl LegacyConfigurationTableSpec {
+    /// Whether this table's schema can carry `id`.
+    pub fn contains_id(&self, id: u32) -> bool {
+        self.ids.contains(&id) || self.optional_ids.contains(&id)
+    }
 }
 
 const LEGACY_FLAGS_V56: &[u32] = &[
@@ -176,49 +186,62 @@ const LEGACY_FLAGS_V66_FULL: &[u32] = &[
     31, 32, 33, 34, 35, 36, 37, 38,
 ];
 
+const FLAGS_OPTIONAL_13_14_15: &[u32] = &[13, 14, 15];
+
 const LEGACY_FLAGS_V56_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "0",
     ids: LEGACY_FLAGS_V56,
+    optional_ids: &[],
 };
 const LEGACY_FLAGS_V59_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "1",
     ids: LEGACY_FLAGS_V59,
+    optional_ids: &[],
 };
 const LEGACY_FLAGS_V62_V63_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "2",
     ids: LEGACY_FLAGS_V62_V63,
+    optional_ids: &[],
 };
 const LEGACY_FLAGS_V64_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "2",
     ids: LEGACY_FLAGS_V64,
+    optional_ids: FLAGS_OPTIONAL_13_14_15,
 };
 const LEGACY_FLAGS_V66_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "2",
     ids: LEGACY_FLAGS_V66,
+    optional_ids: FLAGS_OPTIONAL_13_14_15,
 };
 const LEGACY_FUNCTIONS_V62_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "0",
     ids: LEGACY_FUNCTIONS_V62,
+    optional_ids: &[],
 };
 const LEGACY_FUNCTIONS_V63_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "0",
     ids: LEGACY_FUNCTIONS_V63,
+    optional_ids: &[],
 };
 const LEGACY_FUNCTIONS_V64_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "1",
     ids: LEGACY_FUNCTIONS_V64,
+    optional_ids: &[],
 };
 const LEGACY_FUNCTIONS_V66_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "1",
     ids: LEGACY_FUNCTIONS_V66,
+    optional_ids: &[],
 };
 const LEGACY_FUNCTIONS_V66_FULL_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "2",
     ids: LEGACY_FUNCTIONS_V66_FULL,
+    optional_ids: &[],
 };
 const LEGACY_FLAGS_V66_FULL_SPEC: LegacyConfigurationTableSpec = LegacyConfigurationTableSpec {
     version: "2",
     ids: LEGACY_FLAGS_V66_FULL,
+    optional_ids: FLAGS_OPTIONAL_13_14_15,
 };
 
 const LEGACY_FLAGS_V56_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FLAGS_V56_SPEC];
@@ -232,6 +255,269 @@ const LEGACY_FUNCTIONS_V63_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FUN
 const LEGACY_FUNCTIONS_V64_SPECS: &[LegacyConfigurationTableSpec] = &[LEGACY_FUNCTIONS_V64_SPEC];
 const LEGACY_FUNCTIONS_V66_SPECS: &[LegacyConfigurationTableSpec] =
     &[LEGACY_FUNCTIONS_V66_SPEC, LEGACY_FUNCTIONS_V66_FULL_SPEC];
+
+const PERMISSION_MAP_V49_KEYS: &[Option<u32>] = &[
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+];
+const PERMISSION_MAP_V50_KEYS: &[Option<u32>] = &[
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8),
+];
+const PERMISSION_MAP_V52_OLD_KEYS: &[Option<u32>] = &[
+    Some(0),
+    Some(3),
+    Some(11),
+    Some(1),
+    Some(2),
+    Some(10),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8),
+    Some(9),
+    Some(12),
+];
+const PERMISSION_MAP_V52_2_4_KEYS: &[Option<u32>] = &[
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8),
+    Some(9),
+];
+const PERMISSION_MAP_V53_KEYS: &[Option<u32>] = &[
+    Some(8),
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(4),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(9),
+    Some(10),
+    Some(11),
+    Some(12),
+];
+const PERMISSION_MAP_V56_KEYS: &[Option<u32>] = &[
+    Some(9),
+    Some(1),
+    Some(10),
+    Some(2),
+    Some(3),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8),
+    Some(11),
+    Some(12),
+    Some(16),
+    Some(17),
+    Some(18),
+    Some(19),
+    Some(20),
+    Some(21),
+    Some(22),
+    Some(23),
+    Some(24),
+    Some(25),
+    Some(26),
+];
+const PERMISSION_MAP_V59_CORPUS_KEYS: &[Option<u32>] = &[
+    Some(9),
+    Some(1),
+    Some(10),
+    Some(2),
+    Some(3),
+    Some(5),
+    Some(6),
+    Some(7),
+    Some(8),
+    Some(11),
+    Some(12),
+    Some(16),
+    Some(17),
+    Some(18),
+    Some(19),
+    Some(20),
+    Some(21),
+    Some(22),
+    Some(23),
+    Some(24),
+    Some(25),
+    Some(26),
+    Some(27),
+    Some(28),
+];
+/// Ordered keys of the universal pre-V68 permission map when permissions 13
+/// and 14 are absent. `None` is the map's undefined (`"U"`) key.
+const PERMISSION_MAP_ORDER_BASE: &[Option<u32>] = &[
+    Some(28),
+    None,
+    Some(25),
+    Some(30),
+    Some(24),
+    Some(22),
+    Some(21),
+    Some(19),
+    Some(18),
+    Some(17),
+    Some(12),
+    Some(27),
+    Some(10),
+    Some(31),
+    Some(26),
+    Some(9),
+    Some(8),
+    Some(7),
+    Some(20),
+    Some(29),
+    Some(16),
+    Some(6),
+    Some(5),
+    Some(3),
+    Some(2),
+    Some(11),
+    Some(23),
+    Some(1),
+];
+
+/// The same map order when permission 13, 14 or 15 is present: 13 inserts
+/// after 17, 14 after 9, 15 after 6, and the 20/7 pair swaps. Prefix
+/// `62`..`66`, `67`, `68` and `76` all serialize this order; the conditional
+/// keys are removed when their permission is absent.
+const PERMISSION_MAP_ORDER_EXTENDED: &[Option<u32>] = &[
+    Some(28),
+    None,
+    Some(25),
+    Some(30),
+    Some(24),
+    Some(22),
+    Some(21),
+    Some(19),
+    Some(18),
+    Some(17),
+    Some(13),
+    Some(12),
+    Some(27),
+    Some(10),
+    Some(31),
+    Some(26),
+    Some(9),
+    Some(14),
+    Some(8),
+    Some(20),
+    Some(7),
+    Some(29),
+    Some(16),
+    Some(6),
+    Some(15),
+    Some(5),
+    Some(3),
+    Some(2),
+    Some(11),
+    Some(23),
+    Some(1),
+];
+
+/// The typed permission map at Configuration tuple field 40, in its schema
+/// serialization order, with the undefined key included.
+pub fn configuration_permission_map_order(
+    with_13: bool,
+    with_14: bool,
+    with_15: bool,
+) -> Vec<Option<u32>> {
+    if !with_13 && !with_14 && !with_15 {
+        return PERMISSION_MAP_ORDER_BASE.to_vec();
+    }
+    PERMISSION_MAP_ORDER_EXTENDED
+        .iter()
+        .copied()
+        .filter(|key| match key {
+            Some(13) => with_13,
+            Some(14) => with_14,
+            Some(15) => with_15,
+            _ => true,
+        })
+        .collect()
+}
+
+/// Permitted complete key layouts of the pre-V68 permission map at field 40.
+/// Early prefixes have one measured writer order; prefixes `62`..`66` use the
+/// shared map order above, with the undefined key and permission keys `13`/
+/// `14` present only in the forms their platform builds write.
+pub fn legacy_permission_map_layouts(prefix: ConfigurationPrefix) -> Vec<Vec<Option<u32>>> {
+    fn fixed(keys: &[Option<u32>]) -> Vec<Vec<Option<u32>>> {
+        vec![keys.to_vec()]
+    }
+    fn with_undefined(keys: Vec<Option<u32>>, include: bool) -> Vec<Option<u32>> {
+        if include {
+            keys
+        } else {
+            keys.into_iter().filter(Option::is_some).collect()
+        }
+    }
+    match prefix {
+        ConfigurationPrefix::V49 => fixed(PERMISSION_MAP_V49_KEYS),
+        ConfigurationPrefix::V50 => fixed(PERMISSION_MAP_V50_KEYS),
+        ConfigurationPrefix::V52 => vec![
+            PERMISSION_MAP_V52_OLD_KEYS.to_vec(),
+            PERMISSION_MAP_V52_2_4_KEYS.to_vec(),
+            PERMISSION_MAP_V53_KEYS.to_vec(),
+        ],
+        ConfigurationPrefix::V53 => fixed(PERMISSION_MAP_V53_KEYS),
+        ConfigurationPrefix::V56 => fixed(PERMISSION_MAP_V56_KEYS),
+        ConfigurationPrefix::V59 => vec![
+            PERMISSION_MAP_V59_CORPUS_KEYS.to_vec(),
+            configuration_permission_map_order(false, false, false),
+        ],
+        ConfigurationPrefix::V62 | ConfigurationPrefix::V63 => {
+            let undefined_forms: &[bool] = if prefix == ConfigurationPrefix::V63 {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            let order = configuration_permission_map_order(false, true, false);
+            undefined_forms
+                .iter()
+                .map(|&undefined| with_undefined(order.clone(), undefined))
+                .collect()
+        }
+        ConfigurationPrefix::V64 | ConfigurationPrefix::V66 => {
+            let mut layouts = Vec::with_capacity(8);
+            for with_13 in [false, true] {
+                for with_14 in [false, true] {
+                    for with_15 in [false, true] {
+                        layouts.push(configuration_permission_map_order(
+                            with_13, with_14, with_15,
+                        ));
+                    }
+                }
+            }
+            layouts
+        }
+    }
+}
 
 /// Functionality ids projected by the platform for pre-V62 rows, which carry
 /// no functionality table of their own.

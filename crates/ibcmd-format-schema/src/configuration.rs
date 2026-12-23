@@ -214,6 +214,11 @@ pub static INTERFACE_COMPAT_MODE_VALUES_V8_5_1: ValueMap = ValueMap::new(&[
         edt: Some("TaxiEnableVersion8_5"),
     },
     EnumEntry {
+        brace: "3,5",
+        xml: Some("Version8_5"),
+        edt: Some("Version8_5"),
+    },
+    EnumEntry {
         brace: "3,6",
         xml: Some("Version8_5EnableTaxi"),
         edt: Some("Version8_5EnableTaxi"),

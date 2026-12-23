@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 
 use super::{
     ConfigurationShape, FUNCTIONALITIES, SECTIONS, SHARE_REQUEST_TYPE_CLASS_ID, VERSION_8_1_PACKED,
-    Wrapper, permission_flags, permission_table, permissions_of,
+    Wrapper, legacy_permissions_of, permission_flags, permission_table, permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize, serialize_row};
 use crate::metadata_model::export::values::{Header, header, localized_element};
@@ -305,11 +305,21 @@ pub fn fold_split_compatibility(row: &Brace) -> Option<(Brace, u32)> {
 /// (kind, uuid) of every object the configuration lists, in stored order.
 pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
     let row = read_row(row)?;
-    Ok(row
-        .objects
+    Ok(flatten_top_level_objects(row.objects))
+}
+
+/// (kind, uuid) of every object the export reader admits, including
+/// six-section historical roots whose omitted section identity is derived.
+pub fn export_top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
+    let row = read_descriptor(row, true)?;
+    Ok(flatten_top_level_objects(row.objects))
+}
+
+fn flatten_top_level_objects(objects: Vec<(&'static str, Vec<String>)>) -> Vec<(String, String)> {
+    objects
         .into_iter()
         .flat_map(|(kind, uuids)| uuids.into_iter().map(move |uuid| (kind.to_string(), uuid)))
-        .collect())
+        .collect()
 }
 
 /// Updates the roster of a supported stored Configuration descriptor while keeping
@@ -1114,8 +1124,16 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             messages.push((id, name, description));
         }
     }
-    let permissions = permissions_of(&used);
-    let expected_40 = serialize(&permission_table(&permissions)).replace("\r\n", "");
+    let mut permissions = permissions_of(&used);
+    let mut legacy_permissions = legacy_permissions_of(&used);
+    for (id, _, _) in &messages {
+        if let Some(legacy) = ibcmd_schema::configuration_mobile::legacy_permission_id(*id) {
+            permissions.insert(legacy);
+            legacy_permissions.insert(legacy);
+        }
+    }
+    let expected_40 =
+        serialize(&permission_table(&permissions, used.contains(&40))).replace("\r\n", "");
     expect(t, 40, &expected_40)?;
     let descriptions = messages
         .iter()
@@ -1125,7 +1143,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let expected_permissions = permission_flags(&permissions, &descriptions);
+    let expected_permissions = permission_flags(&legacy_permissions, &descriptions);
     if item(
         t,
         ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD,
@@ -1689,9 +1707,10 @@ mod tests {
         let index = ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::FUNCTIONALITY_TABLE_SLOT;
         let used = std::collections::BTreeSet::from([0, 25]);
         let permissions = super::super::permissions_of(&used);
-        tuple[40] = super::super::permission_table(&permissions);
+        let legacy_permissions = super::super::legacy_permissions_of(&used);
+        tuple[40] = super::super::permission_table(&permissions, used.contains(&40));
         tuple[51] =
-            super::super::permission_flags(&permissions, &std::collections::BTreeMap::new());
+            super::super::permission_flags(&legacy_permissions, &std::collections::BTreeMap::new());
         tuple[index] = super::super::functionality_table(&used, ConfigurationShape::V68, &[]);
         let functions = tuple[index].as_list_mut().unwrap();
         functions.truncate(35);

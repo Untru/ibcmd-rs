@@ -69,6 +69,21 @@ fn interface_preflight_uses_production_root_classification() {
             .to_string()
             .contains("unsupported Interface descriptor")
     );
+
+    let mut six = tree;
+    let members = six.as_list_mut().unwrap();
+    let count = members[2].as_atom().unwrap().parse::<usize>().unwrap();
+    assert!(count > 1);
+    members.remove(3 + count - 1);
+    members[2] = Brace::num((count - 1) as i64);
+    let six_root = metadata_text_row_from_text(id, serialize(&six)).unwrap();
+    let missing_six = validate_interface_descriptors(std::slice::from_ref(&six_root)).unwrap_err();
+    assert!(
+        missing_six
+            .to_string()
+            .contains("missing Interface descriptor"),
+        "{missing_six:#}"
+    );
 }
 
 #[test]
