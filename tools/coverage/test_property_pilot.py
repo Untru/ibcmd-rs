@@ -75,3 +75,24 @@ class PropertyPilotTests(unittest.TestCase):
             case = pilot.Case("new_cf", "CheckUnique", None, None)
             with self.assertRaisesRegex(ValueError, "published after refusal"):
                 pilot.measure_cf("unused", Path(directory), pilot.BUILDS[0], case, None)
+
+    def test_bootstrap_must_preserve_previous_value_before_load(self):
+        from unittest.mock import patch
+
+        def simulate(binary, work, *args, measure=False):
+            if "bootstrap" in args:
+                (work / "base.cf").write_bytes(b"base")
+            elif "export" in args:
+                tree = work / args[3]
+                tree.mkdir()
+                (tree / "catalog.xml").write_text("<CodeLength>9</CodeLength>")
+            else:
+                self.fail("attempted load with a different previous value")
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(pilot, "run", simulate):
+            work = Path(directory)
+            (work / "src").mkdir()
+            (work / "src/catalog.xml").write_text("<CodeLength>11</CodeLength>")
+            case = pilot.Case("small_cf", "CodeLength", "11", None)
+            with self.assertRaisesRegex(ValueError, "initial CF export differs"):
+                pilot.measure_cf("unused", work, pilot.BUILDS[0], case, None)

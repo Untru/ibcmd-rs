@@ -188,6 +188,9 @@ def measure_cf(binary, work, build, case, saved):
             base = saved / "base.cf"
         else:
             run(binary, work, "cf", "bootstrap", "--base-free", "src", base, *platform)
+            run(binary, work, "cf", "export", base, "before", *platform)
+            if tree_digest(work / "before") != tree_digest(work / "src"):
+                raise ValueError(f"{case}: initial CF export differs from source")
         original = digest(base)
         cmd = ("cf", "load", "edit", "out.cf", "--base", base)
     error = run(binary, work, *cmd, *platform, measure=True)
