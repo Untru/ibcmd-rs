@@ -644,6 +644,19 @@ pub struct IndexedDescriptor {
 }
 
 impl IndexedDescriptor {
+    #[cfg(feature = "test-fixtures")]
+    pub fn pending_count(&self) -> usize {
+        fn count(object: &IrObject) -> usize {
+            object
+                .fields
+                .values()
+                .filter(|v| matches!(v, ibcmd_ir::ir::IrValue::Pending(_)))
+                .count()
+                + object.children.iter().map(count).sum::<usize>()
+        }
+        count(&self.object)
+    }
+
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
         let (object, profile) = if kind == ibcmd_schema::external_data_source::KIND {
             let object = super::external_data_source::decode_indexed(row).ok()?;
@@ -699,6 +712,15 @@ pub struct DeferredDescriptor {
 }
 
 impl DeferredDescriptor {
+    /// Captures retained separately from ordinary identity-valued fields.
+    #[cfg(feature = "test-fixtures")]
+    pub fn capture_count(&self) -> usize {
+        self.attribute_fields.len()
+            + usize::from(self.handler_module.is_some())
+            + usize::from(self.picture_lookup)
+            + usize::from(self.style_uuid.is_some())
+    }
+
     /// These codecs can preserve every unresolved reference, including a
     /// command's type pattern, without guessing a qualified name.
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
