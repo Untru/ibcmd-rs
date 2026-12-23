@@ -252,3 +252,33 @@ export with it; its known gaps, each with its issue, are in
 `docs/test-audit.md`.
 Update the public corpus first, then its gitlink and converter code in a PR.
 Changing the corpus does not authorize removing an existing passing expectation.
+
+### Five-property pilot (#1437, #1468)
+
+Use an isolated checkout of the pinned fixtures. Verify the release archive
+and executable first, or build `cargo build --locked --profile iter` from a
+known revision and record the executable SHA-256. With Python 3.10+ run
+
+```text
+python3 -B -m unittest discover -s tools/coverage -p test_property_pilot.py
+python3 -B tools/coverage/property_pilot.py <ibcmd-rs> <new-report.json> --sha256 <executable-sha256>
+```
+
+All conversions use `ibcmd-rs --telemetry`. To replay one build add
+`--build 8.3.27.2214`, `--build 8.5.1.1150` or `--build 8.5.1.1529`.
+Each profile includes 90 cases and six additional empty-element probes
+(`reset_probes`). The latter test explicit empty input without assuming
+it means a reset. Select cases by operation, field, Server context,
+old and new value, and `short`. A null new value removes the tag.
+Tree digests cover the sorted mapping of relative paths to file SHA-256
+values, excluding only ConfigDumpInfo.xml. The report hashes this file
+separately when present. An additional saved-CF control omits it from
+the copied input to isolate its effect on no-op detection.
+
+Totals list exact trees, changed trees and refusals, in order. Even
+`no_changes` counts as a refusal when the CLI returns nonzero. Its
+unchanged controls also require a matching re-export of the base CF.
+The pilot totals are historical observations. Independent checks use
+the saved CF and corresponding native top-level catalog and common
+module XML. They cannot establish how the platform treats an edited
+input. Each such row identifies its missing operation-specific reference.

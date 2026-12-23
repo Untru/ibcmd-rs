@@ -6853,3 +6853,56 @@ fn a_cf_with_an_archived_deleted_row_loads_with_its_own_list() {
     ok(&export(&db, &out));
     assert_same_tree(&fixtures().join("tiny-xml"), &out, &["ConfigDumpInfo.xml"]);
 }
+
+#[test]
+fn explicit_catalog_edit_survives_reload() {
+    let dir = scratch("catalog-property");
+    let source = ordinary_first_source(&dir, true);
+    let db = dir.join("db");
+    let run_file = |args: &[&str], path: &Path| {
+        let mut command = vec!["--telemetry".into(), "infobase".into()];
+        command.extend(args.iter().map(std::ffi::OsString::from));
+        command.extend([db_path(&db), "--platform=8.5.1.1529".into()]);
+        if args == ["create"] {
+            command.extend([
+                "--locale=ru_RU".into(),
+                "--apply".into(),
+                format!("--import={}", path.display()).into(),
+            ]);
+        } else {
+            command.push(path.into());
+        }
+        run_without_platform(&command)
+    };
+    ok(&run_file(&["create"], &source));
+    let tree = dir.join("before");
+    ok(&run_file(&["config", "export"], &tree));
+    let path = tree.join("Catalogs/CovTemplate.xml");
+    let original = fs::read_to_string(&path).unwrap();
+    let invalid = original.replace(
+        "<LevelCount>2</LevelCount>",
+        "<LevelCount>4294967296</LevelCount>",
+    );
+    assert_ne!(original, invalid);
+    fs::write(&path, invalid).unwrap();
+    let rejected = run_file(&["config", "import"], &tree);
+    assert!(
+        !rejected.status.success(),
+        "accepted overflowing LevelCount"
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("LevelCount"));
+    fs::write(&path, &original).unwrap();
+    let unchanged = dir.join("unchanged");
+    ok(&run_file(&["config", "export"], &unchanged));
+    assert_same_tree(&tree, &unchanged, &["ConfigDumpInfo.xml"]);
+    let edited = original.replace(
+        "<CheckUnique>true</CheckUnique>",
+        "<CheckUnique>false</CheckUnique>",
+    );
+    assert_ne!(original, edited);
+    fs::write(path, edited).unwrap();
+    ok(&run_file(&["config", "import"], &tree));
+    let back = dir.join("after");
+    ok(&run_file(&["config", "export"], &back));
+    assert_same_tree(&tree, &back, &["ConfigDumpInfo.xml"]);
+}

@@ -545,6 +545,9 @@ pub fn is_known_owner_revision(tag: &str, arity: usize) -> bool {
     owner_revision(tag, arity).is_some()
 }
 
+/// Stored standalone catalog envelope `{tag, owner, count, collections...}`.
+pub const ROW_TAG: &str = "1";
+
 /// Stored collections on a `Catalog` row `{1, <owner>, 5, <collections>...}` (UUID-sorted).
 pub const COLLECTIONS: &[DbCollectionSpec] = &[
     DbCollectionSpec {
