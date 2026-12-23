@@ -1906,6 +1906,45 @@ pub(super) fn nested_headers_with_offsets_matching_uuids(
     super::nested_headers_matching(text, owner_uuid, |uuid, _| uuids.contains(uuid))
 }
 
+/// Revision three also names ordinary metadata headers. Only a declared
+/// catalog attribute whose typed header owns this identity is a field.
+fn catalog_short_attribute(text: &str, marker: usize, child: &MetadataHeader) -> Option<()> {
+    use ibcmd_format_schema::{basic_feature, catalog};
+
+    let start = text[..marker].rfind(&format!("{{{},", catalog::CATALOG_ATTRIBUTE_CLASS))?;
+    let group = split_1c_braced_fields(text, start)?;
+    let [_, count, entries @ ..] = group.as_slice() else {
+        return None;
+    };
+    if count.trim().parse::<usize>().ok()? != entries.len() {
+        return None;
+    }
+    let contains = |field: &str| {
+        field
+            .as_bytes()
+            .as_ptr_range()
+            .contains(&text[marker..].as_ptr())
+    };
+    let entry = entries.iter().find(|entry| contains(entry))?;
+    let parts = split_1c_braced_fields(entry.trim(), 0)?;
+    let [wrapper, _] = parts.as_slice() else {
+        return None;
+    };
+    let fields = split_1c_braced_fields(wrapper.trim(), 0)?;
+    let [tag, body, ..] = fields.as_slice() else {
+        return None;
+    };
+    if !basic_feature::is_short_catalog_attribute(tag.trim(), fields.len()) {
+        return None;
+    }
+    let body = split_1c_braced_fields(body.trim(), 0)?;
+    let (header, _) = super::attribute_header_and_pattern(&body)?;
+    (contains(header)
+        && super::metadata::is_metadata_header_text(header)
+        && super::parse_metadata_header_from_text(header, &child.uuid)? == *child)
+        .then_some(())
+}
+
 pub(super) fn standalone_child_reference(
     owner_kind: &str,
     owner_name: &str,
@@ -2116,6 +2155,14 @@ pub(super) fn standalone_child_reference(
     }
     if is_offset_inside_metadata_object_code(text, marker_start, 5)
         || is_offset_inside_metadata_object_code(text, marker_start, 6)
+    {
+        return Some(format!(
+            "{owner_kind}.{owner_name}.Attribute.{}",
+            child.name
+        ));
+    }
+    if owner_kind == ibcmd_format_schema::ObjectKind::Catalog.xml_name()
+        && catalog_short_attribute(text, marker_start, child).is_some()
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
