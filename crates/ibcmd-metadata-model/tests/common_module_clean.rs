@@ -123,8 +123,7 @@ fn common_module_replacement_requires_explicit_ordinary_flag() {
 
         let omitted = full.replace(reset, "");
         let error = compile_common_module_descriptor_blob(&base.blob, omitted.as_bytes())
-            .err()
-            .expect("an omitted flag cannot reset the stored bit");
+            .expect_err("an omitted flag cannot reset the stored bit");
         assert!(
             error.to_string().contains("ClientOrdinaryApplication"),
             "{error}"

@@ -16,7 +16,7 @@ from an unrelated shortened module.
 
 # Risks and checks
 
-A caller that inspects the sparse EDT input now sees absence instead of a
-fabricated false. Check the physical bit after encoding and the XML and EDT
+The separate decode_common_module_input entry point exposes sparse input.
+decode_edt_mdo still returns the complete effective model to existing callers. Check the physical bit after encoding and the XML and EDT
 outputs separately. Compare the module body after importing its descriptor.
 Record operation-specific reference gaps independently of converter outcomes.

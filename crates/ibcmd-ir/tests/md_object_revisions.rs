@@ -882,7 +882,14 @@ fn common_module_presence_survives_read_until_projection() {
             );
             for xml in [full, short] {
                 let module = decode_metadata_xml(xml.as_bytes(), kind, profile, true).unwrap();
-                let edt = encode_edt_mdo(&module, profile).unwrap();
+                let mut edt = encode_edt_mdo(&module, profile).unwrap();
+                if !server {
+                    // Hold Server explicit on both inputs despite EDT compaction.
+                    edt = edt.replace(
+                        "<clientOrdinaryApplication>",
+                        "<server>false</server><clientOrdinaryApplication>",
+                    );
+                }
                 for flag in [Some(true), Some(false), None] {
                     let edit = |source: &str, tag: &str| {
                         source.replace(
@@ -896,7 +903,14 @@ fn common_module_presence_survives_read_until_projection() {
                     let edt = edit(&edt, "clientOrdinaryApplication");
                     let from_xml =
                         decode_metadata_xml(xml.as_bytes(), kind, profile, true).unwrap();
-                    let from_edt = decode_edt_mdo(edt.as_bytes(), kind, profile).unwrap();
+                    let from_edt =
+                        ibcmd_ir::edt_codec::decode_common_module_input(edt.as_bytes(), profile)
+                            .unwrap();
+                    let model = decode_edt_mdo(edt.as_bytes(), kind, profile).unwrap();
+                    assert_eq!(
+                        model.get(CLIENT),
+                        Some(&IrValue::Bool(flag.unwrap_or(false)))
+                    );
                     for input in [from_xml, from_edt] {
                         assert_eq!(input.get(CLIENT), flag.map(IrValue::Bool).as_ref());
                         assert_eq!(input.get(F_SERVER), Some(&IrValue::Bool(server)));
