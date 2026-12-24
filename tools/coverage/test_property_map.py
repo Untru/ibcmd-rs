@@ -73,3 +73,30 @@ class ControlTests(TestCase):
         self.assertEqual(totals["pilot"]["change"]["verified"], 0)
         self.assertEqual(totals["Catalog"]["omit"]["refused"], 1)
         self.assertEqual(totals["Catalog"]["change"]["no_reference"], 1)
+
+    def test_summary_requires_all_native_read_paths(self):
+        key = ("Catalog", "EditType")
+        fields = {key: {"a.xml": {}, "b.xml": {}}}
+        base = dict(owner=key[0], field=key[1], result="exact")
+        cases = [dict(base, operation="saved_cf", new=v) for v in ("InList", None)]
+        for paths in ([], ["a.xml"], ["a.xml", "foreign.xml"]):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "EditType"):
+                pm.summarize(fields, cases + [dict(base, operation="read", requested_file=p)
+                                              for p in paths])
+
+    def test_export_refuses_duplicate_or_nested_scalar(self):
+        import tempfile
+        from pathlib import Path
+        key = ("Catalog", "Flag")
+        template = "Catalogs/CovTemplate.xml"
+        index = {key: dict(folder="Catalogs", field_id="Flag")}
+        fields = {key: {template: dict(uuid="id", present=True, value="true")}}
+        records = {"id": dict(fields={"Flag": dict(id="Flag", value="true")}, revision="57")}
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            output = work / "src" / template
+            output.parent.mkdir(parents=True)
+            for tag in ("<Flag>true</Flag><Flag>false</Flag>", "<Flag>true<X/></Flag>"):
+                output.write_text(f'<M><Catalog uuid="id"><Properties>{tag}</Properties></Catalog></M>')
+                with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "Flag"):
+                    pm.read_rows(work, index, fields, records)

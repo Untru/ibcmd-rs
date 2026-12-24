@@ -153,6 +153,14 @@ def stored(helper, build, base, fields):
     return json.loads(data)
 
 
+def observation(path, owner, name):
+    uid, props = properties(path, owner)
+    nodes = props.findall("{*}" + name)
+    if len(nodes) > 1 or any(len(node) for node in nodes):
+        raise ValueError(f"{path.name}: expected at most one scalar {owner}.{name}")
+    return dict(uuid=uid, present=bool(nodes), value=nodes[0].text if nodes else None)
+
+
 def read_rows(work, index, fields, records):
     result = []
     for key, values in fields.items():
@@ -172,11 +180,7 @@ def read_rows(work, index, fields, records):
             if (slot["id"] or "-") != control["field_id"]:
                 raise ValueError(f"{key}: changed FieldId")
             exported = work / "src" / path
-            observed = None
-            if exported.is_file():
-                uid, properties_xml = properties(exported, owner)
-                node = properties_xml.find("{*}" + name)
-                observed = dict(uuid=uid, present=node is not None, value=None if node is None else node.text)
+            observed = observation(exported, owner, name) if exported.is_file() else None
             first = ("stored_slot" if slot["value"] != expected["value"] else
                      "cf_export" if expected != observed else None)
             result.append(dict(owner=owner, field=name, requested_file=path,
@@ -222,25 +226,18 @@ def edit(binary, build, saved, owner, path, case):
     try:
         data = change_owner(original, case.field, case.old, case.new)
         target.write_bytes(data)
-        uid, props = properties(target, owner)
-        node = props.find("{*}" + case.field)
-        if (node is not None) != (case.new is not None) or (node is not None and node.text != case.new):
+        supplied = observation(target, owner, case.field)
+        if supplied["present"] != (case.new is not None) or supplied["value"] != case.new:
             raise ValueError(f"wrong edit {owner}.{case.field}")
         error = pilot.measure_cf(binary, work, build, case, saved)
         row = dict(owner=owner, field=case.field, requested_file=path, operation=case.operation,
                    old=case.old, new=case.new, input_sha256=sha256(data).hexdigest(),
-                   input=dict(uuid=uid, present=node is not None, value=case.new),
+                   input=supplied,
                    independent="missing operation-specific reference")
         if error:
             return dict(row, result="refused", error=error)
         after = work / "after" / path
-        if after.is_file():
-            observed_id, props = properties(after, owner)
-            field = props.find("{*}" + case.field)
-            observed = dict(uuid=observed_id, present=field is not None,
-                            value=None if field is None else field.text)
-        else:
-            observed = None
+        observed = observation(after, owner, case.field) if after.is_file() else None
         same = observed == row["input"]
         return dict(row, observed=observed, result="exact" if same else "changed",
                     first_difference=None if same else "saved_cf_readback")
@@ -251,7 +248,7 @@ def edit(binary, build, saved, owner, path, case):
             shutil.rmtree(work / "after")
 
 
-def summarize(index, cases):
+def summarize(fields, cases):
     groups = defaultdict(lambda: defaultdict(Counter))
     seen = set()
     for row in cases:
@@ -260,7 +257,7 @@ def summarize(index, cases):
         if op == "saved_cf":
             op = "omit" if row["new"] is None else "change"
         identity = key, op, row["requested_file"] if op == "read" else None
-        if key not in index or identity in seen:
+        if key not in fields or identity in seen:
             raise ValueError(f"unknown or duplicate measurement {identity}")
         seen.add(identity)
         for group in ("all", "pilot" if key in PILOT else "remaining", key[0]):
@@ -271,8 +268,12 @@ def summarize(index, cases):
                 counts["no_reference"] += 1
             elif row["result"] == "exact":
                 counts["verified"] += 1
+    expected = {(key, path) for key, values in fields.items() for path in values}
+    actual = {(key, path) for key, op, path in seen if op == "read"}
+    if actual != expected:
+        raise ValueError(f"read inventory drift: {sorted(actual ^ expected)}")
     for op in ("omit", "change"):
-        if groups["all"][op]["total"] != len(index):
+        if groups["all"][op]["total"] != len(fields):
             raise ValueError(f"{op}: incomplete controls")
     return groups
 
@@ -305,7 +306,7 @@ def profile(binary, helper, build, index, mode):
                     rows.append(edit(binary, build, saved, key[0], path, case))
         if original != pilot.tree_digest(work / "edit"):
             raise ValueError("input not restored")
-    return dict(build=build, independent=reference, totals=summarize(index, rows), cases=rows)
+    return dict(build=build, independent=reference, totals=summarize(fields, rows), cases=rows)
 
 
 def main():

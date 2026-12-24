@@ -88,8 +88,9 @@ condition lines, outermost first. No condition is evaluated as a current
 platform default. The older Catalog tree ends at revision 53.
 For the unmatched names keep the following distinctions.
 
-- Twenty inherited data-history flags have no exact names in the ten
-  affected class declarations. Keep each concrete field separately.
+- Twenty data-history flags have no exact names in the ten affected class
+  declarations. Eighteen are inherited. The two Constant flags have their
+  own FieldIds. Keep each concrete field separately.
 - The module spelling `ClientManagedApllication`, the BusinessProcess
   name `TaskCreatingPrivilegedMode` and the Document names
   `PrivilegedPostingMode`, `PrivilegedUnpostingMode` and
