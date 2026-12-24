@@ -27,3 +27,10 @@ until indexing and resolve names at the projection boundary.
 - **GIVEN** a command whose required target cannot be named
 - **WHEN** the requested projection needs the missing name
 - **THEN** projection fails and no partial result is published
+
+#### Scenario: Explicit unknown group in a file import
+
+- **GIVEN** a command with an explicit UUID absent from the model's group index
+- **WHEN** a verified file import checks the staged configuration
+- **THEN** the import fails before the database or its backup changes
+- **AND** applying such a command already in storage also fails without changing either file

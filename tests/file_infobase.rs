@@ -921,9 +921,33 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         fs::write(command_path, bad_xml).unwrap();
         let bad = dir.join("bad");
         create(&bad);
-        ok(&import(&bad, &source));
-        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
         let backup = ibcmd_filedb::backup_file(&bad);
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
+        let prior = fs::read(&backup).ok();
+        let rejected = import(&bad, &source);
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("unresolved CommandGroup reference 00000000-0000-0000-0000-000000a90103"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(&backup).ok(), prior);
+
+        // Verified import now rejects this command before ConfigSave is written.
+        // Stage the malformed source only in this disposable database to exercise
+        // the independent apply guard against already stored input.
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&bad),
+            platform_arg.clone(),
+            "--no-verify".into(),
+            source.as_os_str().to_owned(),
+        ]));
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
         let prior = fs::read(&backup).ok();
         let result = run_without_platform(&args(&bad));
         assert!(!result.status.success());

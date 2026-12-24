@@ -2518,7 +2518,7 @@ mod tests {
                 extension::render_base_descriptors(Some(&incomplete), &audit.rows, &ids, &stored)
                     .unwrap_err();
             assert!(
-                format!("{err:#}").contains("unresolved CommandGroup."),
+                format!("{err:#}").contains("unresolved CommandGroup"),
                 "{platform}: {err:#}"
             );
         }

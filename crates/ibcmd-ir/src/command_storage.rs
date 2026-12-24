@@ -198,7 +198,7 @@ impl StoredCommandGroup {
             uuid
         } else {
             ensure!(
-                reference.starts_with(cmd::COMMAND_GROUP_REFERENCE_PREFIX),
+                top_level_target(reference, cmd::COMMAND_GROUP_REFERENCE_PREFIX),
                 "unsupported command group {reference:?}"
             );
             resolver
@@ -229,17 +229,24 @@ impl StoredCommandGroup {
     }
 }
 
+fn top_level_target(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|target| {
+        !target.is_empty() && target.trim() == target && !target.contains('.')
+    })
+}
+
 fn named_reference(
     uuid: &str,
     name: Option<&str>,
     prefix: &str,
     allow_raw: bool,
 ) -> Result<String> {
+    let kind = prefix.trim_end_matches('.');
     match name {
-        Some(name) if name.starts_with(prefix) => Ok(name.to_owned()),
-        Some(name) => bail!("expected a {prefix} reference for {uuid}, got {name}"),
+        Some(name) if top_level_target(name, prefix) => Ok(name.to_owned()),
+        Some(name) => bail!("expected a {kind} reference for {uuid}, got {name}"),
         None if allow_raw => Ok(format!("{}{uuid}", cmd::EXPLICIT_UUID_REFERENCE_PREFIX)),
-        None => bail!("unresolved {prefix} reference {uuid}"),
+        None => bail!("unresolved {kind} reference {uuid}"),
     }
 }
 
@@ -274,7 +281,7 @@ impl StoredPicture {
                     uuid
                 } else {
                     ensure!(
-                        reference.starts_with(pictures::COMMON_PICTURE_PREFIX),
+                        top_level_target(reference, pictures::COMMON_PICTURE_PREFIX),
                         "unsupported picture {reference:?}"
                     );
                     resolver

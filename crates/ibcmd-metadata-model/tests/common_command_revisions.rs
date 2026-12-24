@@ -603,3 +603,69 @@ fn command_keeps_system_group_and_picture_sources_before_indexing() -> anyhow::R
     }
     Ok(())
 }
+
+#[test]
+fn command_references_require_top_level_targets_in_both_directions() -> anyhow::Result<()> {
+    use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
+    use ibcmd_ir::xml_codec::{
+        decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver,
+    };
+
+    let profile = ProfileId::V8_3_27;
+    let kind = ObjectKind::CommonCommand;
+    let image = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let row = canonical_root("0").replace(
+        picture("4"),
+        &format!(r#"{{4,1,{{0,{image}}},"",-1,-1,0,0,""}}"#),
+    );
+    let row = parse_row(row.as_bytes())?;
+    let command = decode_common_command_row(&row, profile, &NoIndex)?;
+    let mut names = MapResolver::default();
+    names.insert("CommandGroup.Team", GROUP);
+    names.insert("CommonPicture.Icon", image);
+    let xml = encode_metadata_xml_with_resolver(&command, profile, &names)?;
+    let edt = encode_edt_mdo_with_resolver(&command, profile, &names)?;
+    for (id, name, invalid) in [
+        (
+            GROUP,
+            "CommandGroup.Team",
+            "CommandGroup.Team.Attribute.Code",
+        ),
+        (GROUP, "CommandGroup.Team", "CommandGroup."),
+        (image, "CommonPicture.Icon", "CommonPicture.Icon.Form.Child"),
+        (image, "CommonPicture.Icon", "CommonPicture."),
+    ] {
+        let mut malformed = names.clone();
+        malformed.insert(invalid, id);
+        assert!(
+            encode_metadata_xml_with_resolver(&command, profile, &malformed).is_err(),
+            "{invalid}"
+        );
+        assert!(
+            encode_edt_mdo_with_resolver(&command, profile, &malformed).is_err(),
+            "{invalid}"
+        );
+        assert!(
+            decode_metadata_xml_with_resolver(
+                xml.replace(name, invalid).as_bytes(),
+                kind,
+                profile,
+                true,
+                &malformed
+            )
+            .is_err(),
+            "{invalid}"
+        );
+        assert!(
+            decode_edt_mdo_with_resolver(
+                edt.replace(name, invalid).as_bytes(),
+                kind,
+                profile,
+                &malformed
+            )
+            .is_err(),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
