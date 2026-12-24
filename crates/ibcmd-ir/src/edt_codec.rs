@@ -788,7 +788,8 @@ pub fn decode_edt_inline_entity(
 }
 
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,
-/// automatically restoring EDT's declared implicit defaults for omitted fields.
+/// restoring EDT's declared implicit defaults. For an ordinary CommonModule,
+/// an omitted ClientOrdinaryApplication remains absent until projection.
 pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Result<IrObject> {
     decode_edt_mdo_with_resolver(bytes, kind, profile, &MapResolver::default())
 }
@@ -1459,6 +1460,15 @@ fn decode_edt_node(
                 object.set(spec.id, IrValue::Str(String::new()));
             }
             other => {
+                // Both the tuple and Designer XML writers already resolve the
+                // schema default. Preserve omission until then, so a descriptor
+                // update cannot mistake an absent tag for an explicit reset.
+                if spec.id == ibcmd_format_schema::common_module::F_CLIENT_ORDINARY_APPLICATION
+                    && !object.is_adopted()
+                    && edt.implicit_default == spec.xml.default_xml
+                {
+                    continue;
+                }
                 if let Some(default_val) = edt.implicit_default {
                     object.set(spec.id, IrValue::parse_text(other, Some(default_val))?);
                 }
