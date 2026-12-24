@@ -1,0 +1,75 @@
+"""Offline corruption controls for the property inventory."""
+from copy import deepcopy
+from unittest import TestCase
+import property_map as pm
+
+
+class ControlTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.inventory = pm.inventory()
+        cls.build = pm.pilot.BUILDS[0]
+        cls.fields = pm.controls(cls.build, cls.inventory)
+
+    def test_missing_field(self):
+        broken = self.fields.copy()
+        del broken["Catalog", "EditType"]
+        with self.assertRaisesRegex(ValueError, "EditType"):
+            pm.check_fields(self.inventory, broken)
+
+    def test_explicit_zero_cannot_be_substituted(self):
+        broken = deepcopy(self.fields)
+        values = broken["Catalog", "CodeLength"]
+        values[pm.pilot.ZERO]["value"] = "9"
+        with self.assertRaisesRegex(ValueError, "CodeLength"):
+            pm.check_zeros(self.build, broken)
+
+    def test_unique_keys(self):
+        rows = list(self.inventory.values())
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            pm.index_inventory(rows + rows[:1])
+
+    def test_pilot_and_extra_fields_have_one_edit_each_way(self):
+        for build in pm.pilot.BUILDS:
+            fields = pm.controls(build, self.inventory)
+            for key, values in fields.items():
+                cases = list(pm.edit_cases(self.inventory[key], values))
+                self.assertEqual(len(cases), 2)
+                self.assertEqual({case.new is None for _, case in cases}, {True, False})
+                for path, case in cases:
+                    self.assertEqual(values[path]["value"], case.old)
+                    self.assertNotEqual(case.old, case.new)
+
+    def test_owner_edit_leaves_child_intact(self):
+        data = (b"<Properties>\r\n\t<Flag>true</Flag>\r\n</Properties>\r\n"
+                b"<Properties>\r\n\t<Flag>true</Flag>\r\n</Properties>")
+        self.assertEqual(pm.change_owner(data, "Flag", "true", "false"),
+                         data.replace(b"true", b"false", 1))
+
+    def test_two_edits_do_not_replace_missing_owner(self):
+        cases = []
+        for new in ("true", None):
+            cases.extend([dict(owner="A", field="Flag", operation="saved_cf",
+                               new=new, result="exact", independent="missing")] * 2)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            pm.summarize({("A", "Flag"): {}, ("B", "Flag"): {}}, cases)
+
+    def test_native_selection_is_independent_of_control_file(self):
+        for build in pm.pilot.BUILDS:
+            selected = pm.isolated_fields(pm.pilot.combined(build) / "native")
+            self.assertEqual(self.inventory.keys(), selected.keys())
+
+    def test_expanded_controls_are_reproducible_across_orderings(self):
+        reversed_index = dict(reversed(self.inventory.items()))
+        reordered = pm.controls(self.build, reversed_index)
+        self.assertEqual(self.fields, reordered)
+        self.assertEqual(sum(map(len, self.fields.values())), 4602)
+
+    def test_refusals_and_unknown_truth_are_not_verified(self):
+        case = dict(owner="Catalog", field="CodeLength", operation="saved_cf",
+                    independent="missing operation-specific reference")
+        cases = [dict(case, new="11", result="exact"), dict(case, new=None, result="refused")]
+        totals = pm.summarize({("Catalog", "CodeLength"): {}}, cases)
+        self.assertEqual(totals["pilot"]["change"]["verified"], 0)
+        self.assertEqual(totals["Catalog"]["omit"]["refused"], 1)
+        self.assertEqual(totals["Catalog"]["change"]["no_reference"], 1)
