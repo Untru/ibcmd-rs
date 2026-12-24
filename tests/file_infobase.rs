@@ -745,6 +745,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
         let create = |db: &Path| {
             ok(&run_without_platform(&[
+                "--telemetry".into(),
                 "infobase".into(),
                 "create".into(),
                 db_path(db),
@@ -755,6 +756,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         };
         let import = |db: &Path, source: &Path| {
             run_without_platform(&[
+                "--telemetry".into(),
                 "infobase".into(),
                 "config".into(),
                 "import".into(),
@@ -765,6 +767,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         };
         let export = |db: &Path, output: &Path| {
             ok(&run_without_platform(&[
+                "--telemetry".into(),
                 "infobase".into(),
                 "config".into(),
                 "export".into(),
@@ -775,6 +778,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         };
         let args = |db: &Path| {
             [
+                "--telemetry".into(),
                 "infobase".into(),
                 "config".into(),
                 "apply".into(),
@@ -889,6 +893,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         assert_same_tree(&stage, &active, &["ConfigDumpInfo.xml"]);
         let cf = dir.join("commands.cf");
         ok(&run_without_platform(&[
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "save".into(),
@@ -900,6 +905,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         let cfdb = dir.join("cf-db");
         create(&cfdb);
         ok(&run_without_platform(&[
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "load".into(),
@@ -939,6 +945,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         // Stage the malformed source only in this disposable database to exercise
         // the independent apply guard against already stored input.
         ok(&run_without_platform(&[
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "import".into(),
