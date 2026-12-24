@@ -3,8 +3,8 @@
 //! Reads [`SiProjection`] annotations directly off [`ResolvedSchema`] so
 //! `ibcmd-restructure-engine` does not duplicate per-field knowledge.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use ibcmd_format_schema::common_command as cmd;
+use crate::command_storage::StoredCommandGroup;
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_format_schema::{
     FieldSpec, ObjectKind, ProfileId, ResolvedSchema, SiProjection, ValueKind,
 };
@@ -151,24 +151,6 @@ fn enum_code(object: &IrObject, spec: &FieldSpec, owner: &str, what: &str) -> Re
         .map_err(|_| anyhow!("unsupported {what} code `{}`", entry.brace))
 }
 
-fn command_group_reference(reference: &str, resolver: &dyn RefResolver) -> Result<String> {
-    if let Some(uuid) = ibcmd_format_schema::form_commands::common_command_group_uuid(reference) {
-        return Ok(uuid.to_owned());
-    }
-    if reference.starts_with(cmd::COMMAND_GROUP_REFERENCE_PREFIX) {
-        return resolver
-            .uuid_of(reference)
-            .map(|uuid| uuid.to_ascii_lowercase())
-            .with_context(|| format!("unknown command group {reference:?}"));
-    }
-    if let Some(uuid) = reference.strip_prefix(cmd::EXPLICIT_UUID_REFERENCE_PREFIX) {
-        let uuid = uuid.to_ascii_lowercase();
-        ensure!(is_uuid(&uuid), "invalid explicit command group UUID");
-        return Ok(uuid);
-    }
-    bail!("unsupported command group {reference:?}")
-}
-
 /// Projects `CommonCommand` `.si` service-cache inputs from `FieldSpec.si`
 /// annotations and the shared command enum/format tables.
 pub fn project_common_command_si(
@@ -193,10 +175,15 @@ pub fn project_common_command_si(
         };
         match projection {
             SiProjection::CommandGroupReference => {
-                let Some(IrValue::Ref(reference)) = object.get(spec.id) else {
-                    bail!("common command group is missing");
-                };
-                group = Some(command_group_reference(reference.trim(), resolver)?);
+                group = Some(match object.get(spec.id) {
+                    Some(IrValue::StoredCommandGroup(group)) => group.uuid().to_owned(),
+                    Some(IrValue::Ref(reference)) if !reference.trim().is_empty() => {
+                        StoredCommandGroup::from_reference(reference, resolver)?
+                            .uuid()
+                            .to_owned()
+                    }
+                    _ => bail!("common command group is missing"),
+                });
             }
             SiProjection::Representation => {
                 representation = Some(enum_code(object, spec, "common command", "Representation")?);
@@ -207,9 +194,11 @@ pub fn project_common_command_si(
                 }
             }
             SiProjection::Picture => {
-                if let Some(value) = object.get(spec.id).and_then(IrValue::as_picture) {
-                    picture = value.clone();
-                }
+                picture = match object.get(spec.id) {
+                    Some(IrValue::StoredPicture(value)) => value.project(None)?,
+                    Some(IrValue::Picture(value)) => value.clone(),
+                    _ => PictureIr::Empty,
+                };
             }
             SiProjection::Shortcut => {
                 if let Some(IrValue::Str(text)) = object.get(spec.id)

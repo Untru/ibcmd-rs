@@ -311,6 +311,9 @@ pub enum IrValue {
     ChoiceParameterLinks(Vec<ChoiceParameterLinkIr>),
     ChoiceParameters(Vec<ChoiceParameterIr>),
     Picture(PictureIr),
+    /// Physical CommonCommand identities. Text projections bind names on demand.
+    StoredPicture(crate::command_storage::StoredPicture),
+    StoredCommandGroup(crate::command_storage::StoredCommandGroup),
     Color(ColorIr),
     StyleValue(StyleValueIr),
     /// Canonical `{"Pattern",...}` type description (e.g. `CommandParameterType`).

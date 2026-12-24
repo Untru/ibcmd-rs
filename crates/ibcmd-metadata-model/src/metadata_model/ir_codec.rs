@@ -636,6 +636,56 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
     object.names()
 }
 
+/// A command needs the complete name index only for projection. Its IR
+/// already holds all the referenced identities when it contributes its name.
+pub struct CommonCommandDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl CommonCommandDescriptor {
+    pub fn prepare(row: &Brace, version: &str) -> Result<(export::ObjectNames, Self)> {
+        let profile = super::profile_for_version(version)?;
+        let object =
+            ibcmd_ir::brace_codec::decode_common_command_row(row, profile, &RawUnresolvedResolver)?;
+        Ok((object.names()?, Self { object, profile }))
+    }
+
+    /// This is the post-index boundary for command reference checks.
+    pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &CommandNames(&context.names),
+        )
+    }
+}
+
+// Unlike standalone descriptor inspection, a full model must resolve
+// command targets. Extensions can explicitly permit inherited identities.
+struct CommandNames<'a>(&'a export::NameIndex);
+impl RefResolver for CommandNames<'_> {
+    fn uuid_of(&self, _name: &str) -> Option<&str> {
+        None
+    }
+
+    fn name_of(&self, uuid: &str) -> Option<&str> {
+        self.0.name(uuid)
+    }
+
+    fn allow_raw_unresolved_refs(&self) -> bool {
+        self.0.raw_unresolved_refs()
+    }
+
+    fn type_name_of(&self, id: &str) -> Option<&str> {
+        self.0.type_name(id)
+    }
+
+    fn type_qname_of(&self, id: &str) -> Option<&str> {
+        self.0.type_override(id)
+    }
+}
+
 /// Database objects contribute their inline names and generated types before
 /// the fields which depend on those names can be resolved.
 pub struct IndexedDescriptor {
@@ -721,8 +771,8 @@ impl DeferredDescriptor {
             + usize::from(self.style_uuid.is_some())
     }
 
-    /// These codecs can preserve every unresolved reference, including a
-    /// command's type pattern, without guessing a qualified name.
+    /// These codecs can preserve every unresolved reference, without
+    /// guessing a qualified name.
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
         let codec = for_kind(kind)?;
         let profile = super::profile_for_version(version).ok()?;
@@ -740,8 +790,7 @@ impl DeferredDescriptor {
             IrCodec::Subsystem => {
                 ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
             }
-            IrCodec::CommonCommand
-            | IrCodec::CommandGroup
+            IrCodec::CommandGroup
             | IrCodec::Bot
             | IrCodec::WebService
             | IrCodec::DefinedType
@@ -819,10 +868,6 @@ impl DeferredDescriptor {
         };
         for (id, value) in &self.object.fields {
             let resolved = match value {
-                IrValue::Ref(reference) if object.kind == ObjectKind::CommonCommand => reference
-                    .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
-                    .and_then(|uuid| names.name(uuid))
-                    .map(|name| IrValue::Ref(name.to_owned())),
                 IrValue::Ref(identity)
                     if matches!(
                         object.kind,

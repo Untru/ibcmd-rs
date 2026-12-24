@@ -4,8 +4,11 @@
 //! on both platform lines. Unlike the presentation codecs they retain the wire
 //! revision and never prefer a name over a UUID, code or literal.
 
-use anyhow::{Result, bail, ensure};
+use crate::{IrObject, IrValue, PictureIr, RefResolver};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_format_schema::{ObjectKind, common_command as cmd, form_commands};
 use ibcmd_format_schema::{picture, pictures};
+use ibcmd_restructure::brace::NIL_UUID;
 use ibcmd_restructure::{brace::Brace, brace_list};
 
 use crate::wire::{as_atom, as_i64, as_list, as_str, is_uuid};
@@ -126,9 +129,17 @@ impl StoredPicture {
     }
 
     pub fn encode(&self) -> Brace {
+        self.encode_revision(self.revision)
+    }
+
+    pub(crate) fn encode_current(&self) -> Brace {
+        self.encode_revision(current_revision())
+    }
+
+    fn encode_revision(&self, revision: &picture::PictureRevision) -> Brace {
         let (source, literal) = self.source.encode();
         let mut items = vec![
-            Brace::atom(self.revision.tag),
+            Brace::atom(revision.tag),
             Brace::flag(self.present),
             source,
             literal,
@@ -137,7 +148,7 @@ impl StoredPicture {
             Brace::flag(self.load_transparent),
             Brace::num(0),
         ];
-        if items.len() < self.revision.members {
+        if items.len() < revision.members {
             items.push(Brace::str(""));
         }
         Brace::List(items)
@@ -170,4 +181,162 @@ impl StoredCommandGroup {
     pub fn encode(&self) -> Brace {
         brace_list![Brace::num(1), Brace::atom(self.uuid())]
     }
+}
+
+fn current_revision() -> &'static picture::PictureRevision {
+    picture::revision(picture::CURRENT_REVISION_TAG).expect("current picture revision")
+}
+
+impl StoredCommandGroup {
+    pub(crate) fn from_reference(reference: &str, resolver: &dyn RefResolver) -> Result<Self> {
+        let reference = reference.trim();
+        let uuid = if reference.is_empty() {
+            NIL_UUID
+        } else if let Some(uuid) = form_commands::common_command_group_uuid(reference) {
+            uuid
+        } else if let Some(uuid) = reference.strip_prefix(cmd::EXPLICIT_UUID_REFERENCE_PREFIX) {
+            uuid
+        } else {
+            ensure!(
+                reference.starts_with(cmd::COMMAND_GROUP_REFERENCE_PREFIX),
+                "unsupported command group {reference:?}"
+            );
+            resolver
+                .uuid_of(reference)
+                .with_context(|| format!("unknown command group {reference:?}"))?
+        };
+        ensure!(is_uuid(uuid), "invalid command group UUID {uuid}");
+        Ok(Self(uuid.to_ascii_lowercase()))
+    }
+
+    pub(crate) fn reference(&self, resolver: &dyn RefResolver) -> Result<String> {
+        let uuid = self.uuid().to_ascii_lowercase();
+        if uuid == NIL_UUID {
+            return Ok(String::new());
+        }
+        if let Some((_, name)) = form_commands::COMMON_COMMAND_GROUPS
+            .iter()
+            .find(|(id, _)| *id == uuid)
+        {
+            return Ok((*name).to_owned());
+        }
+        named_reference(
+            &uuid,
+            resolver.name_of(&uuid),
+            cmd::COMMAND_GROUP_REFERENCE_PREFIX,
+            resolver.allow_raw_unresolved_refs(),
+        )
+    }
+}
+
+fn named_reference(
+    uuid: &str,
+    name: Option<&str>,
+    prefix: &str,
+    allow_raw: bool,
+) -> Result<String> {
+    match name {
+        Some(name) if name.starts_with(prefix) => Ok(name.to_owned()),
+        Some(name) => bail!("expected a {prefix} reference for {uuid}, got {name}"),
+        None if allow_raw => Ok(format!("{}{uuid}", cmd::EXPLICIT_UUID_REFERENCE_PREFIX)),
+        None => bail!("unresolved {prefix} reference {uuid}"),
+    }
+}
+
+impl StoredPicture {
+    fn from_picture(value: &PictureIr, resolver: &dyn RefResolver) -> Result<Self> {
+        let mut picture = Self {
+            revision: current_revision(),
+            source: PictureSourceIr::Zero,
+            present: false,
+            pixel: (-1, -1),
+            load_transparent: true,
+        };
+        if let PictureIr::Ref {
+            reference,
+            load_transparent,
+            pixel,
+        } = value
+        {
+            picture.present = true;
+            picture.load_transparent = *load_transparent;
+            picture.pixel = pixel.unwrap_or((-1, -1));
+            picture.source = if reference == pictures::EMPTY_PICTURE_REFERENCE {
+                PictureSourceIr::Zero
+            } else if let Some(code) = pictures::picture_code(reference) {
+                PictureSourceIr::Code(code)
+            } else {
+                let uuid = if let Some(uuid) = pictures::standard_picture_uuid(reference) {
+                    uuid
+                } else if let Some(uuid) =
+                    reference.strip_prefix(cmd::EXPLICIT_UUID_REFERENCE_PREFIX)
+                {
+                    uuid
+                } else {
+                    ensure!(
+                        reference.starts_with(pictures::COMMON_PICTURE_PREFIX),
+                        "unsupported picture {reference:?}"
+                    );
+                    resolver
+                        .uuid_of(reference)
+                        .with_context(|| format!("unknown picture {reference:?}"))?
+                };
+                ensure!(is_uuid(uuid), "invalid picture UUID {uuid}");
+                PictureSourceIr::Uuid(uuid.to_ascii_lowercase())
+            };
+        }
+        Ok(picture)
+    }
+
+    /// The service cache consumes UUIDs directly. Only text needs an index.
+    pub(crate) fn project(&self, names: Option<&dyn RefResolver>) -> Result<PictureIr> {
+        if !self.present {
+            return Ok(PictureIr::Empty);
+        }
+        let reference = match &self.source {
+            PictureSourceIr::Zero => pictures::EMPTY_PICTURE_REFERENCE.to_owned(),
+            PictureSourceIr::Literal(value) => value.clone(),
+            PictureSourceIr::Code(code) => format!(
+                "StdPicture.{}",
+                pictures::picture_name(*code).context("unknown picture code")?
+            ),
+            PictureSourceIr::Uuid(uuid) => {
+                let uuid = uuid.to_ascii_lowercase();
+                if let Some(resolver) = names {
+                    if let Some(name) = pictures::standard_picture_name(&uuid) {
+                        name.to_owned()
+                    } else {
+                        named_reference(
+                            &uuid,
+                            resolver.picture_name_of(&uuid),
+                            pictures::COMMON_PICTURE_PREFIX,
+                            resolver.allow_raw_unresolved_refs(),
+                        )?
+                    }
+                } else {
+                    format!("{}{uuid}", cmd::EXPLICIT_UUID_REFERENCE_PREFIX)
+                }
+            }
+        };
+        Ok(PictureIr::Ref {
+            reference,
+            load_transparent: self.load_transparent,
+            pixel: (self.pixel != (-1, -1)).then_some(self.pixel),
+        })
+    }
+}
+
+/// Convert the two named fields once, after text defaults have been applied.
+pub(crate) fn bind_command(object: &mut IrObject, resolver: &dyn RefResolver) -> Result<()> {
+    if object.kind == ObjectKind::CommonCommand {
+        if let Some(IrValue::Ref(reference)) = object.get(cmd::F_GROUP) {
+            let group = StoredCommandGroup::from_reference(reference, resolver)?;
+            object.set(cmd::F_GROUP, IrValue::StoredCommandGroup(group));
+        }
+        if let Some(IrValue::Picture(value)) = object.get(cmd::F_PICTURE) {
+            let picture = StoredPicture::from_picture(value, resolver)?;
+            object.set(cmd::F_PICTURE, IrValue::StoredPicture(picture));
+        }
+    }
+    Ok(())
 }
