@@ -712,7 +712,12 @@ impl ModelExport {
                                             &row.file_name,
                                             |text, upgraded| {
                                                 let tree = model_tree(input, text, upgraded)?;
-                                                if selected
+                                                // Incremental export has no retained inputs until
+                                                // selection. Bind commands against the same full
+                                                // index as in an ordinary export.
+                                                let command_without_input = input.is_none()
+                                                    && kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND;
+                                                if (selected || command_without_input)
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
@@ -1082,6 +1087,30 @@ impl ModelExport {
         })
     }
 
+    pub(super) fn is_common_command(&self, id: &str) -> bool {
+        self.plan.kind_of(id) == Some(ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND)
+    }
+
+    /// Refuse a failed projection before opening the streaming writer.
+    /// A dependency or an unchanged command is not part of this batch.
+    pub(super) fn validate_command_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
+        for id in selected {
+            if !self.is_common_command(id) {
+                continue;
+            }
+            if let Some(row) = self.prepared_rows.get(id) {
+                match &row.descriptor {
+                    PreparedDescriptor::Unresolved(message) => bail!("{id}: {message}"),
+                    PreparedDescriptor::Invalid(value) => {
+                        return Err(anyhow!(value.clone())).context(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn names(&self) -> &NameIndex {
         &self.context.names
     }
@@ -1167,6 +1196,10 @@ impl ModelExport {
     ) -> Result<RenderedRow> {
         #[cfg(test)]
         self.plan.count_decode(file_name);
+        if self.is_common_command(file_name) {
+            let (_, command) = CommonCommandDescriptor::prepare(tree, &self.plan.version)?;
+            return command.into_xml(&self.context).map(RenderedRow::Xml);
+        }
         if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
             return Ok(RenderedRow::Xml(xml));
         }
@@ -2514,6 +2547,21 @@ mod tests {
                     .values()
                     .any(|row| matches!(row.descriptor, PreparedDescriptor::Xml(_)))
             );
+            let selected: BTreeSet<_> = commands.iter().map(|row| row.file_name.clone()).collect();
+            model.validate_command_publication(&selected).unwrap();
+            let ready_only = incomplete
+                .prepared_rows
+                .iter()
+                .filter(|(_, row)| matches!(row.descriptor, PreparedDescriptor::Xml(_)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            incomplete
+                .validate_command_publication(&ready_only)
+                .unwrap();
+            let error = incomplete
+                .validate_command_publication(&selected)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("unresolved CommandGroup"));
             let err =
                 extension::render_base_descriptors(Some(&incomplete), &audit.rows, &ids, &stored)
                     .unwrap_err();

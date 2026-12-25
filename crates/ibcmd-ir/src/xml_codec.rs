@@ -254,6 +254,8 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
 ///
 /// When `strict_unknown` is `true`, any XML child inside `<Properties>` that is
 /// not declared in `ResolvedSchema(kind, profile)` fails closed.
+/// Qualified CommonCommand group and picture names stay unbound until an
+/// indexed writer resolves them. Use the resolver variant for eager binding.
 pub fn decode_metadata_xml(
     bytes: &[u8],
     kind: ObjectKind,
@@ -265,7 +267,7 @@ pub fn decode_metadata_xml(
         kind,
         profile,
         strict_unknown,
-        &MapResolver::default(),
+        &crate::command_storage::StandaloneText,
     )
 }
 

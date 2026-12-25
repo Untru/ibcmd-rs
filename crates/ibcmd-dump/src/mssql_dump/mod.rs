@@ -5714,6 +5714,9 @@ fn dump_table_rows_streamed(
             .collect::<BTreeSet<_>>(),
         None => file_names.clone(),
     };
+    if model_writer_enabled && let Some(model) = &model {
+        model.validate_command_publication(&convert_file_names)?;
+    }
     let use_range_filter = selected_file_names.is_empty()
         && selection
             .as_ref()
@@ -5879,6 +5882,18 @@ fn dump_table_rows_streamed(
                 source_asset_rows += dumped.source_asset_rows;
                 source_asset_completeness.merge(&dumped.source_assets);
                 if let Some(diagnostic) = dumped.metadata_xml_diagnostic {
+                    // A row fetched again after indexing may have changed.
+                    // Never checkpoint a command the writer did not emit.
+                    if context
+                        .model_export
+                        .is_some_and(|m| m.is_common_command(&dumped.manifest.file_name))
+                    {
+                        bail!(
+                            "{}: CommonCommand XML was not written ({})",
+                            dumped.manifest.file_name,
+                            diagnostic.code
+                        );
+                    }
                     metadata_extraction_diagnostics
                         .insert(dumped.manifest.file_name.clone(), diagnostic);
                 }

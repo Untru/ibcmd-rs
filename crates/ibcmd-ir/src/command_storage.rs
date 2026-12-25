@@ -333,14 +333,36 @@ impl StoredPicture {
     }
 }
 
+/// A text-only reader has no project index. An explicitly supplied empty
+/// index is different: it must reject unknown names.
+pub(crate) struct StandaloneText;
+
+impl RefResolver for StandaloneText {
+    fn uuid_of(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn name_of(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn defer_command_names(&self) -> bool {
+        true
+    }
+}
+
 /// Convert the two named fields once, after text defaults have been applied.
 pub(crate) fn bind_command(object: &mut IrObject, resolver: &dyn RefResolver) -> Result<()> {
     if object.kind == ObjectKind::CommonCommand {
-        if let Some(IrValue::Ref(reference)) = object.get(cmd::F_GROUP) {
+        if let Some(IrValue::Ref(reference)) = object.get(cmd::F_GROUP)
+            && !(resolver.defer_command_names()
+                && top_level_target(reference, cmd::COMMAND_GROUP_REFERENCE_PREFIX))
+        {
             let group = StoredCommandGroup::from_reference(reference, resolver)?;
             object.set(cmd::F_GROUP, IrValue::StoredCommandGroup(group));
         }
-        if let Some(IrValue::Picture(value)) = object.get(cmd::F_PICTURE) {
+        if let Some(IrValue::Picture(value)) = object.get(cmd::F_PICTURE)
+            && !(resolver.defer_command_names()
+                && matches!(value, PictureIr::Ref { reference, .. } if top_level_target(reference, pictures::COMMON_PICTURE_PREFIX)))
+        {
             let picture = StoredPicture::from_picture(value, resolver)?;
             object.set(cmd::F_PICTURE, IrValue::StoredPicture(picture));
         }

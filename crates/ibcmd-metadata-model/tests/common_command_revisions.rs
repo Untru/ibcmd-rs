@@ -625,6 +625,21 @@ fn command_references_require_top_level_targets_in_both_directions() -> anyhow::
     names.insert("CommonPicture.Icon", image);
     let xml = encode_metadata_xml_with_resolver(&command, profile, &names)?;
     let edt = encode_edt_mdo_with_resolver(&command, profile, &names)?;
+    // Standalone converters have no project index. Keep qualified names
+    // through text conversion so that a later writer can bind them.
+    let unbound_edt = ibcmd_ir::edt_codec::decode_edt_mdo(edt.as_bytes(), kind, profile)?;
+    let unbound_xml =
+        ibcmd_ir::xml_codec::decode_metadata_xml(xml.as_bytes(), kind, profile, true)?;
+    for converted in [
+        ibcmd_ir::xml_codec::encode_metadata_xml(&unbound_edt, profile)?,
+        ibcmd_ir::edt_codec::encode_edt_mdo(&unbound_xml, profile)?,
+    ] {
+        assert!(converted.contains("CommandGroup.Team"));
+        assert!(converted.contains("CommonPicture.Icon"));
+    }
+    for unbound in [unbound_edt, unbound_xml] {
+        assert_eq!(encode_common_command_row(&unbound, profile, &names)?, row);
+    }
     for (id, name, invalid) in [
         (
             GROUP,

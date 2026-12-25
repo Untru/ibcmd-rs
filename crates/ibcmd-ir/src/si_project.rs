@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_format_schema::{
     FieldSpec, ObjectKind, ProfileId, ResolvedSchema, SiProjection, ValueKind,
 };
-use ibcmd_restructure::brace::{Brace, parse_row};
+use ibcmd_restructure::brace::{Brace, NIL_UUID, parse_row};
 
 use crate::ir::{IrObject, IrValue, LocalizedText, PictureIr, RefResolver};
 use crate::wire::is_uuid;
@@ -239,7 +239,9 @@ pub fn project_common_command_si(
     }
 
     Ok(CommonCommandSiProjection {
-        group: group.ok_or_else(|| anyhow!("common command group is missing"))?,
+        group: group
+            .filter(|uuid| uuid != NIL_UUID)
+            .ok_or_else(|| anyhow!("common command group is missing"))?,
         tooltip,
         picture,
         shortcut,

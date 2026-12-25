@@ -808,8 +808,15 @@ pub fn decode_edt_inline_entity(
 
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,
 /// automatically restoring EDT's declared implicit defaults for omitted fields.
+/// Qualified CommonCommand group and picture names stay unbound until an
+/// indexed writer resolves them. Use the resolver variant for eager binding.
 pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Result<IrObject> {
-    decode_edt_mdo_with_resolver(bytes, kind, profile, &MapResolver::default())
+    decode_edt_mdo_with_resolver(
+        bytes,
+        kind,
+        profile,
+        &crate::command_storage::StandaloneText,
+    )
 }
 
 /// Decodes EDT `.mdo` XML with an explicit reference/type resolver.
