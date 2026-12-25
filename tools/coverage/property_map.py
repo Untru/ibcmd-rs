@@ -327,7 +327,8 @@ def profile(binary, helper, build, index, mode):
                 if key in read_failures or (mode == "pilot" and key not in PILOT):
                     rows.append(dict(owner=key[0], field=key[1], requested_file=path,
                                      operation=case.operation, old=case.old, new=case.new,
-                                     result="unsupported", independent=(
+                                     result="unsupported_read" if key in read_failures else "unsupported",
+                                     independent=(
                                          "failed read control" if key in read_failures else "no pilot case")))
                 else:
                     rows.append(edit(binary, build, saved, key[0], path, case))
@@ -364,12 +365,12 @@ def main():
                   historical=HISTORY, inventory=list(index.values()), profiles=reports)
     with args.report.open("x", encoding="utf-8") as output:
         json.dump(report, output, sort_keys=True, indent=2)
-    print("build group operation exact/total changed refused unsupported no_reference")
+    print("build group operation exact/total changed refused unsupported unsupported_read no_reference")
     for result in reports:
         for group in ("all", "pilot", "remaining"):
             for op, c in result["totals"][group].items():
                 print(result["build"], group, op, f"{c['exact']}/{c['total']}", c["changed"],
-                      c["refused"], c["unsupported"], c["no_reference"])
+                      c["refused"], c["unsupported"], c["unsupported_read"], c["no_reference"])
 
 
 if __name__ == "__main__":

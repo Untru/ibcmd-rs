@@ -26,7 +26,9 @@ verified CLI loads or exports, always with `--telemetry`. The scripts work
 in temporary directories and do not write to the native reference.
 Use `--mode pilot` for a short run that still reads every field but only
 executes the five pilot transitions. This mode reports the other operations
-as unsupported by that recipe.
+as `unsupported`. A failed read blocks both operations for the affected
+field in either mode. The report and console count those operations
+separately as `unsupported_read`, even outside the pilot.
 
 ## What the controls measure
 
@@ -56,9 +58,10 @@ and XML order are different identifiers.
 
 Each read compares the saved CF owner selected by UUID, the independently
 saved XML and the CLI export. The field-specific inventory includes all
-top-level objects of the selected class. Five explicit zero lengths each
-for Catalog.CodeLength and Catalog.DescriptionLength are guarded by exact
-paths on each build. These ten values were outside the old dictionary.
+top-level objects of the selected class. Across all three builds the controls guard five
+explicit zeros per field for Catalog.CodeLength and Catalog.DescriptionLength
+by exact path. Each field has two zeros on 8.3.27.2214, one on 8.5.1.1150
+and two on 8.5.1.1529. These ten values were outside the old dictionary.
 Their presence is checked separately from omission.
 
 For an edit use the first sorted named variant's value on the unchanged

@@ -129,3 +129,25 @@ class ControlTests(TestCase):
                 path.write_bytes(changed)
                 with self.subTest(element=element), self.assertRaises(ValueError):
                     pm.observation(path, "Catalog", "CodeLength")
+
+    def test_failed_read_is_distinct_from_nonpilot_skip(self):
+        failed = ("Catalog", "EditType")
+        skipped = next(k for k in self.fields if k not in pm.PILOT and k != failed)
+        fields = {k: self.fields[k] for k in (failed, skipped)}
+        reads = [dict(owner=k[0], field=k[1], requested_file=p, operation="read",
+                      result="changed" if k == failed else "exact", first_difference=k == failed)
+                 for k, values in fields.items() for p in values]
+
+        def export(binary, build, saved):
+            (saved / "src").mkdir()
+            (saved / "src" / "control.xml").write_bytes(b"<control/>")
+            return "digest"
+
+        with (patch.object(pm, "controls", return_value=fields),
+              patch.object(pm.pilot, "export_saved", side_effect=export),
+              patch.object(pm, "stored"), patch.object(pm, "read_rows", return_value=reads)):
+            report = pm.profile(None, None, self.build, self.inventory, "pilot")
+        for op in ("change", "omit"):
+            counts = report["totals"]["all"][op]
+            self.assertEqual(counts["unsupported_read"], 1)
+            self.assertEqual(counts["unsupported"], 1)
