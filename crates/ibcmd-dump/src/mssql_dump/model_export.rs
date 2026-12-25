@@ -804,18 +804,25 @@ impl ModelExport {
                 Err(error) => {
                     // The name pass can reject a present value before a relative
                     // path exists. Keep that refusal with the affected row only.
-                    if let Some(invalid) = error.downcast_ref::<UnsupportedDescriptorValue>()
+                    let line = format!("{error:#}");
+                    let refusal = match error.downcast_ref::<UnsupportedDescriptorValue>() {
+                        Some(value) => Some(PreparedDescriptor::Invalid(value.clone())),
+                        None if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND => {
+                            Some(PreparedDescriptor::Unresolved(line.clone()))
+                        }
+                        None => None,
+                    };
+                    if let Some(descriptor) = refusal
                         && let Some(row) = raw_by_name.get(file_name)
                     {
                         prepared_rows.insert(
                             file_name.to_owned(),
                             PreparedRow {
                                 stored: row.binary_bytes()?.into_owned().into(),
-                                descriptor: PreparedDescriptor::Invalid(invalid.clone()),
+                                descriptor,
                             },
                         );
                     }
-                    let line = format!("{error:#}");
                     let line = line.lines().next().unwrap_or_default();
                     *report
                         .failures
@@ -1091,7 +1098,7 @@ impl ModelExport {
         self.plan.kind_of(id) == Some(ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND)
     }
 
-    /// Refuse a failed projection before opening the streaming writer.
+    /// Refuse a failed projection before writing any selected descriptor.
     /// A dependency or an unchanged command is not part of this batch.
     pub(super) fn validate_command_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
         for id in selected {

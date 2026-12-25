@@ -3885,6 +3885,9 @@ fn dump_table_rows_with_options_mode(
     } else {
         None
     };
+    if let Some(model) = &model_export {
+        model.validate_command_publication(&file_names_owned)?;
+    }
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
