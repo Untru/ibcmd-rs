@@ -282,3 +282,9 @@ The pilot totals are historical observations. Independent checks use
 the saved CF and corresponding native top-level catalog and common
 module XML. They cannot establish how the platform treats an edited
 input. Each such row identifies its missing operation-specific reference.
+
+### Saved property map (#1472)
+
+[Property-map replay and control boundaries](property-map.md) covers the
+three pinned combined configurations, inherited slots, explicit zeros,
+saved-CF edits and omissions, and the separate five-property pilot totals.

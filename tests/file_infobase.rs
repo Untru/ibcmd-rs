@@ -6937,3 +6937,74 @@ fn explicit_catalog_edit_survives_reload() {
     ok(&run_file(&["config", "export"], &back));
     assert_same_tree(&tree, &back, &["ConfigDumpInfo.xml"]);
 }
+
+#[test]
+fn selected_module_flag_requires_explicit_value_and_preserves_body() {
+    const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
+    const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
+    const FLAG: &str = "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>";
+    let dir = scratch("selected-ordinary-flag");
+    let source = ordinary_first_source(&dir, true);
+    let descriptor = source.join(OWNER);
+    let xml = fs::read_to_string(&descriptor).unwrap();
+    assert!(xml.contains(FLAG));
+    let body = fs::read(source.join(BODY)).unwrap();
+    assert!(!body.is_empty());
+    let platform = "--platform=8.5.1.1529";
+    for old in [true, false] {
+        let db = dir.join(format!("base-{old}"));
+        let owner = |flag: bool| {
+            xml.replace(
+                FLAG,
+                &format!("<ClientOrdinaryApplication>{flag}</ClientOrdinaryApplication>"),
+            )
+        };
+        fs::write(&descriptor, owner(old)).unwrap();
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.into(),
+            "--locale=ru_RU".into(),
+            "--apply".into(),
+            format!("--import={}", source.display()).into(),
+        ]));
+        let select = || {
+            run_without_platform(&[
+                "--telemetry".into(),
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                "files".into(),
+                db_path(&db),
+                platform.into(),
+                format!("--base-dir={}", source.display()).into(),
+                "--partial".into(),
+                OWNER.into(),
+            ])
+        };
+        let data = db.join("1Cv8.1CD");
+        let before = fs::read(&data).unwrap();
+        fs::write(&descriptor, xml.replace(FLAG, "")).unwrap();
+        let refused = select();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("ClientOrdinaryApplication"));
+        assert!(fs::read(data).unwrap() == before);
+
+        fs::write(&descriptor, owner(!old)).unwrap();
+        ok(&select());
+        let after = dir.join(format!("after-{old}"));
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            platform.into(),
+            after.clone().into_os_string(),
+        ]));
+        assert_eq!(fs::read_to_string(after.join(OWNER)).unwrap(), owner(!old));
+        assert_eq!(fs::read(after.join(BODY)).unwrap(), body);
+    }
+}

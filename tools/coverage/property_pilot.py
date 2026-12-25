@@ -276,7 +276,7 @@ def observe(binary, work, build, case, saved, *, without_dump_info=False):
     return dict(row, result=result, output_sha256=output, observed=read(after, case))
 
 
-def prepare_saved(binary, build, saved):
+def export_saved(binary, build, saved):
     source = combined(build)
     data = base64.b64decode((source / "configuration.cf.b64").read_bytes())
     expected = json.loads((source / "manifest.json").read_bytes())["configuration_cf"]
@@ -284,7 +284,12 @@ def prepare_saved(binary, build, saved):
         raise ValueError("saved CF digest mismatch")
     (saved / "base.cf").write_bytes(data)
     run(binary, saved, "cf", "export", "base.cf", "src", "--platform", build)
-    reference = source / "native"
+    return expected["decoded_sha256"]
+
+
+def prepare_saved(binary, build, saved):
+    saved_hash = export_saved(binary, build, saved)
+    reference = combined(build) / "native"
     for case in cases():
         if case.operation == "saved_cf":
             compare_reference(case, read(saved / "src", case), read(reference, case))
@@ -298,7 +303,7 @@ def prepare_saved(binary, build, saved):
             if digest(reference / kind / path) != digest(exported / path):
                 raise ValueError(f"{build}: independent XML mismatch for {kind}/{path}")
         counts[kind] = len(paths)
-    return dict(saved_cf_sha256=expected["decoded_sha256"], matched_native_xml=counts)
+    return dict(saved_cf_sha256=saved_hash, matched_native_xml=counts)
 
 
 def profile(binary, build):

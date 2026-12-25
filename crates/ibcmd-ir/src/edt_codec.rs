@@ -806,6 +806,25 @@ pub fn decode_edt_inline_entity(
     decode_edt_mdo(bytes, kind, profile)
 }
 
+/// Reads an ordinary module before applying the implicit EDT value of
+/// ClientOrdinaryApplication. As with Designer XML, a missing field is absent
+/// from the input map and an explicit reset is `Some(IrValue::Bool(false))`.
+pub fn decode_common_module_input(bytes: &[u8], profile: ProfileId) -> Result<IrObject> {
+    let doc = parse_xml_root(bytes)?;
+    if doc.local != ObjectKind::CommonModule.xml_name() {
+        bail!("expected an EDT CommonModule");
+    }
+    let input = decode_edt_node_preserving(
+        &doc,
+        ObjectKind::CommonModule,
+        profile,
+        &MapResolver::default(),
+        Some(ibcmd_format_schema::common_module::F_CLIENT_ORDINARY_APPLICATION),
+    )?;
+    validate_profile_compatibility(&input, profile)?;
+    Ok(input)
+}
+
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,
 /// automatically restoring EDT's declared implicit defaults for omitted fields.
 /// Qualified CommonCommand group and picture names stay unbound until an
@@ -935,6 +954,16 @@ fn decode_edt_node(
     kind: ObjectKind,
     profile: ProfileId,
     resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_edt_node_preserving(doc, kind, profile, resolver, None)
+}
+
+fn decode_edt_node_preserving(
+    doc: &XmlNode,
+    kind: ObjectKind,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+    preserve_absence: Option<ibcmd_format_schema::FieldId>,
 ) -> Result<IrObject> {
     let schema = ResolvedSchema::resolve_cached(kind, profile);
     let uuid = doc
@@ -1485,6 +1514,15 @@ fn decode_edt_node(
                 object.set(spec.id, IrValue::Str(String::new()));
             }
             other => {
+                // Both the tuple and Designer XML writers already resolve the
+                // schema default. Preserve omission until then, so a descriptor
+                // update cannot mistake an absent tag for an explicit reset.
+                if preserve_absence == Some(spec.id)
+                    && !object.is_adopted()
+                    && edt.implicit_default == spec.xml.default_xml
+                {
+                    continue;
+                }
                 if let Some(default_val) = edt.implicit_default {
                     object.set(spec.id, IrValue::parse_text(other, Some(default_val))?);
                 }

@@ -105,3 +105,35 @@ fn common_module_compiles_to_v3_and_exports_identically_for_all_header_revisions
         assert_eq!(old_names.uuid, U);
     }
 }
+
+#[test]
+fn common_module_replacement_requires_explicit_ordinary_flag() {
+    use ibcmd_metadata_model::metadata_model::descriptor_patch::{
+        compile_common_module_descriptor_blob, compile_new_common_module_descriptor_blob,
+    };
+
+    let full = xml();
+    let reset = "<ClientOrdinaryApplication>false</ClientOrdinaryApplication>";
+    let enabled = "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>";
+    for (old, new, expected) in [(enabled, reset, false), (reset, enabled, true)] {
+        let input = full.replace(reset, old);
+        let base = compile_new_common_module_descriptor_blob(input.as_bytes()).unwrap();
+        assert_eq!(base.properties.uuid, U);
+        assert_ne!(base.properties.client_ordinary_application, expected);
+
+        let omitted = full.replace(reset, "");
+        let error = compile_common_module_descriptor_blob(&base.blob, omitted.as_bytes())
+            .expect_err("an omitted flag cannot reset the stored bit");
+        assert!(
+            error.to_string().contains("ClientOrdinaryApplication"),
+            "{error}"
+        );
+
+        let edited = full.replace(reset, new);
+        let changed = compile_common_module_descriptor_blob(&base.blob, edited.as_bytes()).unwrap();
+        assert_eq!(changed.properties.uuid, U);
+        assert_eq!(changed.properties.client_ordinary_application, expected);
+        let created = compile_new_common_module_descriptor_blob(edited.as_bytes()).unwrap();
+        assert_eq!(changed.blob, created.blob);
+    }
+}
