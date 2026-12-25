@@ -144,10 +144,23 @@ def controls(build, index):
     by_folder = defaultdict(list)
     for (owner, name), row in index.items():
         by_folder[owner, row["folder"]].append(name)
+    # The named variants do not cover every owner read by this audit.
+    # Enumerate once and compare with the independent combined inventory.
+    manifest = json.loads((root.parent / "manifest.json").read_bytes())
+    folders = {folder for _, folder in by_folder}
+    listed = (f["path"] for variant in manifest["variants"] for f in variant["files"])
+    expected_paths = Counter(path for path in listed if path.count("/") == 1
+                             and path.split("/")[0] in folders and path.endswith(".xml"))
+    paths = {folder: sorted((root / folder).glob("*.xml")) for folder in sorted(folders)}
+    actual_paths = Counter(p.relative_to(root).as_posix() for files in paths.values() for p in files)
+    if actual_paths != expected_paths:
+        missing = expected_paths - actual_paths
+        extra = actual_paths - expected_paths
+        raise ValueError(f"{build}: owner inventory drift: missing {missing}, extra {extra}")
     fields = defaultdict(dict)
     seen = set()
     for (owner, folder), names in by_folder.items():
-        for path in sorted((root / folder).glob("*.xml")):
+        for path in paths[folder]:
             _, uid, props = properties(path, owner)
             if uid in seen:
                 raise ValueError(f"duplicate owner {uid}")
@@ -313,6 +326,9 @@ def profile(binary, helper, build, index, mode):
         records = stored(helper, build, saved / "base.cf", fields)
         rows = read_rows(saved, index, fields, records)
         read_failures = {(r["owner"], r["field"]) for r in rows if r["first_difference"]}
+        server_inputs = {r["requested_file"]: r["reference"]["value"] for r in rows
+                         if (r["owner"], r["field"]) == ("CommonModule", "Server")
+                         and not r["first_difference"]}
         work = saved / "update"
         work.mkdir()
         (saved / "src").rename(work / "edit")
@@ -324,12 +340,14 @@ def profile(binary, helper, build, index, mode):
             if Counter(c.new is None for path, c in cases) != {False: 1, True: 1}:
                 raise ValueError(f"duplicate or missing edit for {key}")
             for path, case in cases:
-                if key in read_failures or (mode == "pilot" and key not in PILOT):
+                wrong_server = (key == ("CommonModule", pilot.CLIENT)
+                                and server_inputs.get(path) != case.server)
+                blocked = key in read_failures or wrong_server
+                if blocked or (mode == "pilot" and key not in PILOT):
                     rows.append(dict(owner=key[0], field=key[1], requested_file=path,
                                      operation=case.operation, old=case.old, new=case.new,
-                                     result="unsupported_read" if key in read_failures else "unsupported",
-                                     independent=(
-                                         "failed read control" if key in read_failures else "no pilot case")))
+                                     result="unsupported_read" if blocked else "unsupported",
+                                     independent="failed read control" if blocked else "no pilot case"))
                 else:
                     rows.append(edit(binary, build, saved, key[0], path, case))
         if original != pilot.tree_digest(work / "edit"):

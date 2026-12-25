@@ -151,3 +151,60 @@ class ControlTests(TestCase):
             counts = report["totals"]["all"][op]
             self.assertEqual(counts["unsupported_read"], 1)
             self.assertEqual(counts["unsupported"], 1)
+
+    def test_missing_manifest_owner_prevents_report(self):
+        lost = "CovBindingGoods.xml"
+        glob = Path.glob
+
+        def without_owner(folder, pattern):
+            return (p for p in glob(folder, pattern) if p.name != lost)
+
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / "report.json"
+            with (patch.object(Path, "glob", without_owner),
+                  patch.object(pm.pilot, "BUILDS", ["8.5.1.1150"]),
+                  patch.object(pm.pilot, "digest", return_value="digest"),
+                  patch.object(pm.pilot, "check_identity"), patch.object(pm.pilot, "git"),
+                  patch.object(pm.subprocess, "check_output", return_value="ibcmd-rs test"),
+                  patch.object(pm.pilot, "export_saved", side_effect=AssertionError("started export")),
+                  patch("sys.argv", ["map", "cli", "helper", str(report), "--sha256", "digest"]),
+                  self.assertRaisesRegex(ValueError, lost)):
+                pm.main()
+            self.assertFalse(report.exists())
+
+    def test_client_pilot_requires_server_on_the_same_module(self):
+        module = "CommonModule"
+        keys = [(module, "Server"), (module, pm.pilot.CLIENT), ("Catalog", "CheckUnique")]
+        fields = {k: self.fields[k] for k in keys}
+        records = {}
+        for key, values in fields.items():
+            for value in values.values():
+                record = records.setdefault(value["uuid"], dict(revision="1", fields={}))
+                record["fields"][key[1]] = dict(id=self.inventory[key]["field_id"], value=value["value"])
+
+        def export(binary, build, saved):
+            source = pm.pilot.combined(build) / "native"
+            for path in {p for values in fields.values() for p in values}:
+                dest = saved / "src" / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                data = (source / path).read_bytes()
+                if path == corrupt:
+                    old, new = (b"true", b"false") if path == pm.pilot.MODULE else (b"false", b"true")
+                    data = pm.pilot.replace_once(data, b"<Server>" + old, b"<Server>" + new)
+                dest.write_bytes(data)
+            return "digest"
+
+        for corrupt in (pm.pilot.MODULE, "CommonModules/CovTemplate.xml"):
+            with (self.subTest(corrupt=corrupt), patch.object(pm, "controls", return_value=fields),
+                  patch.object(pm.pilot, "export_saved", side_effect=export),
+                  patch.object(pm, "stored", return_value=records),
+                  patch.object(pm.pilot, "measure_cf", return_value="refusal") as measure):
+                result = pm.profile(None, None, self.build, self.inventory, "pilot")
+                edits = [r for r in result["cases"] if r["operation"] == "saved_cf"]
+                blocked = corrupt == pm.pilot.MODULE
+                expected = "unsupported_read" if blocked else "refused"
+                self.assertEqual([r["result"] for r in edits if r["field"] == pm.pilot.CLIENT],
+                                 [expected, expected])
+                calls = [call.args[3].field for call in measure.call_args_list]
+                self.assertEqual(calls.count(pm.pilot.CLIENT), 0 if blocked else 2)
+                self.assertEqual(calls.count("CheckUnique"), 2)
