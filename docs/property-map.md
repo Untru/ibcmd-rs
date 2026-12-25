@@ -26,8 +26,10 @@ verified CLI loads or exports, always with `--telemetry`. The scripts work
 in temporary directories and do not write to the native reference.
 Use `--mode pilot` for a short run that still reads every field but only
 executes the five pilot transitions. This mode reports the other operations
-as `unsupported`. A failed read blocks both operations for the affected
-field in either mode. The report and console count those operations
+as `unsupported`. A structural error such as a changed FieldId or malformed
+scalar stops the audit before it writes a report. A recorded disagreement
+between the stored value, reference and export blocks both edits of the
+affected field in either mode. The report and console count those operations
 separately as `unsupported_read`, even outside the pilot. Both edits to
 `ClientOrdinaryApplication` also require a verified `Server` value matching
 the pilot on the same module. A mismatch on another module does not block them.

@@ -131,26 +131,32 @@ class ControlTests(TestCase):
                     pm.observation(path, "Catalog", "CodeLength")
 
     def test_failed_read_is_distinct_from_nonpilot_skip(self):
-        failed = ("Catalog", "EditType")
-        skipped = next(k for k in self.fields if k not in pm.PILOT and k != failed)
-        fields = {k: self.fields[k] for k in (failed, skipped)}
-        reads = [dict(owner=k[0], field=k[1], requested_file=p, operation="read",
-                      result="changed" if k == failed else "exact", first_difference=k == failed)
-                 for k, values in fields.items() for p in values]
-
         def export(binary, build, saved):
             (saved / "src").mkdir()
             (saved / "src" / "control.xml").write_bytes(b"<control/>")
             return "digest"
 
-        with (patch.object(pm, "controls", return_value=fields),
-              patch.object(pm.pilot, "export_saved", side_effect=export),
-              patch.object(pm, "stored"), patch.object(pm, "read_rows", return_value=reads)):
-            report = pm.profile(None, None, self.build, self.inventory, "pilot")
-        for op in ("change", "omit"):
-            counts = report["totals"]["all"][op]
-            self.assertEqual(counts["unsupported_read"], 1)
-            self.assertEqual(counts["unsupported"], 1)
+        for failed in [("Catalog", "CodeLength"), ("Catalog", "EditType")]:
+            skipped = next(k for k in self.fields if k not in pm.PILOT and k != failed)
+            fields = {k: self.fields[k] for k in (failed, skipped)}
+            reads = [dict(owner=k[0], field=k[1], requested_file=p, operation="read",
+                          result="changed" if k == failed else "exact", first_difference=k == failed)
+                     for k, values in fields.items() for p in values]
+            with (self.subTest(failed=failed), patch.object(pm, "controls", return_value=fields),
+                  patch.object(pm.pilot, "export_saved", side_effect=export),
+                  patch.object(pm, "stored"), patch.object(pm, "read_rows", return_value=reads),
+                  patch.object(pm, "edit") as edit):
+                report = pm.profile(None, None, self.build, self.inventory, "pilot")
+                edit.assert_not_called()
+                for op in ("change", "omit"):
+                    counts = report["totals"]["all"][op]
+                    self.assertEqual(counts["unsupported_read"], 1)
+                    self.assertEqual(counts["unsupported"], 1)
+                for key, result, reason in [(failed, "unsupported_read", "failed read control"),
+                                             (skipped, "unsupported", "no pilot case")]:
+                    edits = [(r["result"], r["independent"]) for r in report["cases"]
+                             if r["operation"] == "saved_cf" and (r["owner"], r["field"]) == key]
+                    self.assertEqual(edits, [(result, reason)] * 2)
 
     def test_missing_manifest_owner_prevents_report(self):
         lost = "CovBindingGoods.xml"
