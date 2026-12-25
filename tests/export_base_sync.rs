@@ -847,12 +847,17 @@ fn refused_command_preserves_indexed_cf_update() {
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.cf");
     let tree = dir.join("tree");
+    let scratch = dir.join("scratch");
+    fs::create_dir(&scratch).unwrap();
     let rows = dir.join("rows");
     let source = fixture(COMMAND_FIXTURE);
     fs::write(&input, decode_base64(&fs::read_to_string(&source).unwrap())).unwrap();
     let export = |flag: &str| {
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .env_remove("IBCMD_RS_FAIL_ON_MODEL_FALLBACK")
+            .env("TMPDIR", &scratch)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch)
             .args(["--telemetry", "cf", "export"])
             .arg(&input)
             .arg(&tree)
@@ -899,4 +904,15 @@ fn refused_command_preserves_indexed_cf_update() {
         "{stderr}"
     );
     assert_eq!(common::files(&tree), before);
+    for entry in fs::read_dir(scratch).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ibcmd-update-full-"),
+            "left {path:?}"
+        );
+    }
 }
