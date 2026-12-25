@@ -858,3 +858,78 @@ fn property_ids_resolve_inherited_and_own_fields_case_insensitively() {
         Some(cg::F_CATEGORY)
     );
 }
+
+#[test]
+fn common_module_presence_survives_read_until_projection() {
+    use ibcmd_format_schema::common_module::{F_CLIENT_ORDINARY_APPLICATION as CLIENT, F_SERVER};
+    use ibcmd_ir::edt_codec::{decode_edt_mdo, encode_edt_mdo};
+    use ibcmd_ir::xml_codec::{decode_metadata_xml, encode_metadata_xml};
+
+    let resolver = MapResolver::default();
+    let kind = ObjectKind::CommonModule;
+    for (profile, full) in [
+        (ProfileId::V8_3_27, COMMON_MODULE_XML_2_20),
+        (ProfileId::V8_5_1, COMMON_MODULE_XML_2_21),
+    ] {
+        let schema = ResolvedSchema::resolve_cached(kind, profile);
+        for server in [true, false] {
+            let full = std::str::from_utf8(full).unwrap().replace(
+                "<Server>true</Server>",
+                &format!("<Server>{server}</Server>"),
+            );
+            let short = format!(
+                r#"<MetaDataObject><CommonModule uuid="{U}"><Properties><Name>Short</Name><Synonym/><Comment/><Server>{server}</Server><ClientOrdinaryApplication>true</ClientOrdinaryApplication></Properties></CommonModule></MetaDataObject>"#
+            );
+            for xml in [full, short] {
+                let module = decode_metadata_xml(xml.as_bytes(), kind, profile, true).unwrap();
+                let mut edt = encode_edt_mdo(&module, profile).unwrap();
+                if !server {
+                    // Hold Server explicit on both inputs despite EDT compaction.
+                    edt = edt.replace(
+                        "<clientOrdinaryApplication>",
+                        "<server>false</server><clientOrdinaryApplication>",
+                    );
+                }
+                for flag in [Some(true), Some(false), None] {
+                    let edit = |source: &str, tag: &str| {
+                        source.replace(
+                            &format!("<{tag}>true</{tag}>"),
+                            &flag
+                                .map(|v| format!("<{tag}>{v}</{tag}>"))
+                                .unwrap_or_default(),
+                        )
+                    };
+                    let xml = edit(&xml, "ClientOrdinaryApplication");
+                    let edt = edit(&edt, "clientOrdinaryApplication");
+                    let from_xml =
+                        decode_metadata_xml(xml.as_bytes(), kind, profile, true).unwrap();
+                    let from_edt =
+                        ibcmd_ir::edt_codec::decode_common_module_input(edt.as_bytes(), profile)
+                            .unwrap();
+                    let model = decode_edt_mdo(edt.as_bytes(), kind, profile).unwrap();
+                    assert_eq!(
+                        model.get(CLIENT),
+                        Some(&IrValue::Bool(flag.unwrap_or(false)))
+                    );
+                    for input in [from_xml, from_edt] {
+                        assert_eq!(input.get(CLIENT), flag.map(IrValue::Bool).as_ref());
+                        assert_eq!(input.get(F_SERVER), Some(&IrValue::Bool(server)));
+                        let effective = flag.unwrap_or(false);
+                        let tuple = encode_tuple(&input, schema, &resolver).unwrap();
+                        let stored = decode_tuple(&tuple, schema, &resolver).unwrap();
+                        assert_eq!(stored.get(CLIENT), Some(&IrValue::Bool(effective)));
+                        for object in [&input, &stored] {
+                            let out = encode_metadata_xml(object, profile).unwrap();
+                            assert!(out.contains(&format!(
+                                "<ClientOrdinaryApplication>{effective}</ClientOrdinaryApplication>"
+                            )));
+                            let mdo = encode_edt_mdo(object, profile).unwrap();
+                            assert_eq!(mdo.contains("<clientOrdinaryApplication>"), effective);
+                        }
+                        assert_eq!(input.get(CLIENT), flag.map(IrValue::Bool).as_ref());
+                    }
+                }
+            }
+        }
+    }
+}
