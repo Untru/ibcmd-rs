@@ -679,6 +679,8 @@ fn encode_field_value(
         (IrValue::KeyValueStrings(pairs), ValueKind::KeyValueStringList) => {
             Ok(encode_key_value_string_list(pairs))
         }
+        (IrValue::StoredCommandGroup(g), ValueKind::CommandGroup) => Ok(g.encode()),
+        (IrValue::StoredPicture(p), ValueKind::Picture) => Ok(p.encode_current()),
         (IrValue::Picture(p), ValueKind::Picture) => {
             crate::picture_codec::encode_brace(p, resolver, label)
         }
@@ -889,6 +891,20 @@ pub fn decode_tuple_members(
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 let label = format!("{:?}.{}", schema.kind, field_id.0);
                 let val = match (spec.brace, spec.value_kind) {
+                    (_, ValueKind::CommandGroup) if schema.kind == ObjectKind::CommonCommand => {
+                        IrValue::StoredCommandGroup(
+                            crate::command_storage::StoredCommandGroup::decode(
+                                &items[index],
+                                &label,
+                            )?,
+                        )
+                    }
+                    (_, ValueKind::Picture) if schema.kind == ObjectKind::CommonCommand => {
+                        IrValue::StoredPicture(crate::command_storage::StoredPicture::decode(
+                            &items[index],
+                            &label,
+                        )?)
+                    }
                     (BraceSlot::TuplePair(first, second), ValueKind::Enum(map)) => {
                         let pair_code = format!(
                             "{},{}",
@@ -1178,7 +1194,16 @@ fn encode_tuple_with_deferred(
                     fallback = default_missing_field_value(spec, &label)?;
                     &fallback
                 };
-                let encoded = if matches!(spec.brace, BraceSlot::TuplePair(..)) {
+                // Standalone XML and EDT readers can leave names unbound.
+                // A stored literal stays literal, but an unresolved name
+                // must never become one through the generic picture codec.
+                let encoded = if schema.kind == ObjectKind::CommonCommand
+                    && *field_id == ibcmd_format_schema::common_command::F_PICTURE
+                    && let IrValue::Picture(picture) = value
+                {
+                    crate::command_storage::StoredPicture::from_picture(picture, resolver)?
+                        .encode_current()
+                } else if matches!(spec.brace, BraceSlot::TuplePair(..)) {
                     let (first, _) = enum_pair(spec.value_kind, value, &label)?;
                     Brace::atom(first)
                 } else {

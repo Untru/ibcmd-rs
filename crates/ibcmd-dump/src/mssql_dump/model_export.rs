@@ -21,10 +21,10 @@ use ibcmd_metadata_model::metadata_model::export::names::{
 };
 use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
-    DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex, ObjectNames,
-    PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf, object_names,
-    owned_object_names, prepare_independent_xml, qualify_prepared_names, try_decode_descriptor_ir,
-    try_export_descriptor_xml, write_document,
+    CommonCommandDescriptor, DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex,
+    ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
+    object_names, owned_object_names, prepare_independent_xml, qualify_prepared_names,
+    try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -515,6 +515,7 @@ struct PreparedRow {
 
 enum PreparedDescriptor {
     Invalid(UnsupportedDescriptorValue),
+    CommonCommand(Box<CommonCommandDescriptor>),
     Deferred(Box<DeferredDescriptor>),
     Indexed(Box<IndexedDescriptor>),
     Configuration(Box<PreparedConfiguration>),
@@ -524,7 +525,15 @@ enum PreparedDescriptor {
 }
 
 impl PreparedDescriptor {
-    fn prepare(kind: &str, tree: &Brace, version: &str) -> Option<(ObjectNames, Self)> {
+    fn prepare(kind: &str, tree: &Brace, version: &str) -> Result<Option<(ObjectNames, Self)>> {
+        if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND {
+            let (names, command) = CommonCommandDescriptor::prepare(tree, version)?;
+            return Ok(Some((names, Self::CommonCommand(Box::new(command)))));
+        }
+        Ok(Self::prepare_other(kind, tree, version))
+    }
+
+    fn prepare_other(kind: &str, tree: &Brace, version: &str) -> Option<(ObjectNames, Self)> {
         if kind == ibcmd_schema::metadata_kind::CONFIGURATION_KIND {
             let (names, root) = PreparedConfiguration::prepare(tree).ok()?;
             return Some((names, Self::Configuration(Box::new(root))));
@@ -537,6 +546,21 @@ impl PreparedDescriptor {
         }
         let (names, object) = DeferredDescriptor::prepare(kind, tree, version)?;
         Some((names, Self::Deferred(Box::new(object))))
+    }
+
+    fn resolve(self, context: &ExportContext) -> Self {
+        let xml = match self {
+            Self::Indexed(object) => object.into_xml(context),
+            Self::CommonCommand(command) => command.into_xml(context),
+            other => return other,
+        };
+        match xml {
+            Ok(xml) => Self::Xml(xml),
+            Err(error) => match error.downcast_ref::<UnsupportedDescriptorValue>() {
+                Some(value) => Self::Invalid(value.clone()),
+                None => Self::Unresolved(format!("{error:#}")),
+            },
+        }
     }
 }
 
@@ -688,14 +712,19 @@ impl ModelExport {
                                             &row.file_name,
                                             |text, upgraded| {
                                                 let tree = model_tree(input, text, upgraded)?;
-                                                if selected
+                                                // Incremental export has no retained inputs until
+                                                // selection. Bind commands against the same full
+                                                // index as in an ordinary export.
+                                                let command_without_input = input.is_none()
+                                                    && kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND;
+                                                if (selected || command_without_input)
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
                                                             kind,
                                                             &tree,
                                                             &plan.version,
-                                                        )
+                                                        )?
                                                 {
                                                     #[cfg(test)]
                                                     plan.count_decode(&row.file_name);
@@ -753,7 +782,8 @@ impl ModelExport {
                             }
                             // Only the output path of an owned form or template
                             // needs the owner's name. Its XML does not.
-                            let prepared = PreparedDescriptor::prepare(kind, &tree, &plan.version)?;
+                            let prepared =
+                                PreparedDescriptor::prepare_other(kind, &tree, &plan.version)?;
                             Some((id.as_str(), prepared))
                         })
                         .collect::<HashMap<_, _>>()
@@ -774,18 +804,25 @@ impl ModelExport {
                 Err(error) => {
                     // The name pass can reject a present value before a relative
                     // path exists. Keep that refusal with the affected row only.
-                    if let Some(invalid) = error.downcast_ref::<UnsupportedDescriptorValue>()
+                    let line = format!("{error:#}");
+                    let refusal = match error.downcast_ref::<UnsupportedDescriptorValue>() {
+                        Some(value) => Some(PreparedDescriptor::Invalid(value.clone())),
+                        None if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND => {
+                            Some(PreparedDescriptor::Unresolved(line.clone()))
+                        }
+                        None => None,
+                    };
+                    if let Some(descriptor) = refusal
                         && let Some(row) = raw_by_name.get(file_name)
                     {
                         prepared_rows.insert(
                             file_name.to_owned(),
                             PreparedRow {
                                 stored: row.binary_bytes()?.into_owned().into(),
-                                descriptor: PreparedDescriptor::Invalid(invalid.clone()),
+                                descriptor,
                             },
                         );
                     }
-                    let line = format!("{error:#}");
                     let line = line.lines().next().unwrap_or_default();
                     *report
                         .failures
@@ -1032,24 +1069,14 @@ impl ModelExport {
         if let Some(trace) = &mut plan.trace {
             trace.capture(&prepared_rows);
         }
-        // Resolve and serialize each selected database descriptor in one
+        // Resolve and serialize each selected database or command descriptor in one
         // worker, freeing the IR before the next job. Keep any errors local
         // to this descriptor for the normal ordered validation/output pass.
         let prepared_rows = parallel::install_memory_bound_or_inline(|| {
             prepared_rows
                 .into_par_iter()
                 .map(|(id, mut row)| {
-                    if let PreparedDescriptor::Indexed(object) = row.descriptor {
-                        row.descriptor = match object.into_xml(&context) {
-                            Ok(xml) => PreparedDescriptor::Xml(xml),
-                            Err(error) => {
-                                match error.downcast_ref::<UnsupportedDescriptorValue>() {
-                                    Some(value) => PreparedDescriptor::Invalid(value.clone()),
-                                    None => PreparedDescriptor::Unresolved(format!("{error:#}")),
-                                }
-                            }
-                        };
-                    }
+                    row.descriptor = row.descriptor.resolve(&context);
                     (id, row)
                 })
                 .collect()
@@ -1065,6 +1092,30 @@ impl ModelExport {
             #[cfg(test)]
             rows_reusing_headers: Default::default(),
         })
+    }
+
+    pub(super) fn is_common_command(&self, id: &str) -> bool {
+        self.plan.kind_of(id) == Some(ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND)
+    }
+
+    /// Refuse a failed projection before writing any selected descriptor.
+    /// A dependency or an unchanged command is not part of this batch.
+    pub(super) fn validate_command_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
+        for id in selected {
+            if !self.is_common_command(id) {
+                continue;
+            }
+            if let Some(row) = self.prepared_rows.get(id) {
+                match &row.descriptor {
+                    PreparedDescriptor::Unresolved(message) => bail!("{id}: {message}"),
+                    PreparedDescriptor::Invalid(value) => {
+                        return Err(anyhow!(value.clone())).context(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn names(&self) -> &NameIndex {
@@ -1088,7 +1139,7 @@ impl ModelExport {
         {
             let result = match &prepared.descriptor {
                 PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
-                PreparedDescriptor::Indexed(_) => {
+                PreparedDescriptor::Indexed(_) | PreparedDescriptor::CommonCommand(_) => {
                     unreachable!("each indexed row is resolved before export")
                 }
                 PreparedDescriptor::Configuration(root) => {
@@ -1152,6 +1203,10 @@ impl ModelExport {
     ) -> Result<RenderedRow> {
         #[cfg(test)]
         self.plan.count_decode(file_name);
+        if self.is_common_command(file_name) {
+            let (_, command) = CommonCommandDescriptor::prepare(tree, &self.plan.version)?;
+            return command.into_xml(&self.context).map(RenderedRow::Xml);
+        }
         if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
             return Ok(RenderedRow::Xml(xml));
         }
@@ -2473,6 +2528,53 @@ mod tests {
                     .load(std::sync::atomic::Ordering::Relaxed),
                 rows.len(),
                 "{platform}"
+            );
+
+            // Keep the commands but remove their user-defined groups.
+            // A valid system command must not leak as a partial batch.
+            let commands: Vec<_> = rows
+                .into_iter()
+                .zip(&objects)
+                .filter_map(|(row, entry)| (entry.kind == "CommonCommand").then_some(row))
+                .collect();
+            let (audit, inputs) = audit_for_model(&commands, true);
+            let mut plan = ModelPlan::from_inputs(&commands, &audit.rows, version, true, inputs);
+            let mut stored = BTreeMap::new();
+            for command in &commands {
+                plan.kinds
+                    .insert(command.file_name.clone(), "CommonCommand");
+                stored.insert(command.file_name.as_str(), command.binary_bytes().unwrap());
+            }
+            let ids = plan.kinds.keys().cloned().collect();
+            let incomplete =
+                ModelExport::build(plan, &commands, &audit.rows, &[], None, None, None).unwrap();
+            assert!(
+                incomplete
+                    .prepared_rows
+                    .values()
+                    .any(|row| matches!(row.descriptor, PreparedDescriptor::Xml(_)))
+            );
+            let selected: BTreeSet<_> = commands.iter().map(|row| row.file_name.clone()).collect();
+            model.validate_command_publication(&selected).unwrap();
+            let ready_only = incomplete
+                .prepared_rows
+                .iter()
+                .filter(|(_, row)| matches!(row.descriptor, PreparedDescriptor::Xml(_)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            incomplete
+                .validate_command_publication(&ready_only)
+                .unwrap();
+            let error = incomplete
+                .validate_command_publication(&selected)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("unresolved CommandGroup"));
+            let err =
+                extension::render_base_descriptors(Some(&incomplete), &audit.rows, &ids, &stored)
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("unresolved CommandGroup"),
+                "{platform}: {err:#}"
             );
         }
     }

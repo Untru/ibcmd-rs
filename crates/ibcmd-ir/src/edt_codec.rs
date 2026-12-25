@@ -83,10 +83,11 @@ pub fn encode_edt_mdo_with_eol_to(
 
 fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
     let own = schema.edt_fields_iter().any(|spec| match spec.value_kind {
-        ValueKind::Picture => object
-            .get(spec.id)
-            .and_then(IrValue::as_picture)
-            .is_some_and(|p| !p.is_empty()),
+        ValueKind::Picture => match object.get(spec.id) {
+            Some(IrValue::StoredPicture(p)) => p.present,
+            Some(IrValue::Picture(p)) => !p.is_empty(),
+            _ => false,
+        },
         ValueKind::TypedValue => matches!(
             object.get(spec.id),
             Some(IrValue::TypedValue(v)) if !v.is_undefined()
@@ -452,6 +453,24 @@ fn write_edt_object_body(
                     out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
                 }
             }
+            (IrValue::StoredCommandGroup(group), _) => {
+                let name = group.reference(resolver)?;
+                if !name.is_empty() {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(&name),
+                        edt.tag
+                    ));
+                }
+            }
+            (IrValue::StoredPicture(picture), _) => {
+                out.push_str(&crate::picture_codec::encode_edt_field(
+                    &picture.project(Some(resolver))?,
+                    edt.tag,
+                    eol,
+                )?);
+            }
             (IrValue::Picture(picture), _) => {
                 out.push_str(&crate::picture_codec::encode_edt_field(
                     picture, edt.tag, eol,
@@ -808,8 +827,15 @@ pub fn decode_common_module_input(bytes: &[u8], profile: ProfileId) -> Result<Ir
 
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,
 /// automatically restoring EDT's declared implicit defaults for omitted fields.
+/// Qualified CommonCommand group and picture names stay unbound until an
+/// indexed writer resolves them. Use the resolver variant for eager binding.
 pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Result<IrObject> {
-    decode_edt_mdo_with_resolver(bytes, kind, profile, &MapResolver::default())
+    decode_edt_mdo_with_resolver(
+        bytes,
+        kind,
+        profile,
+        &crate::command_storage::StandaloneText,
+    )
 }
 
 /// Decodes EDT `.mdo` XML with an explicit reference/type resolver.
@@ -1504,6 +1530,7 @@ fn decode_edt_node_preserving(
         }
     }
 
+    crate::command_storage::bind_command(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if enum_manager {
         let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")

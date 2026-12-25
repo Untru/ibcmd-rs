@@ -254,6 +254,8 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
 ///
 /// When `strict_unknown` is `true`, any XML child inside `<Properties>` that is
 /// not declared in `ResolvedSchema(kind, profile)` fails closed.
+/// Qualified CommonCommand group and picture names stay unbound until an
+/// indexed writer resolves them. Use the resolver variant for eager binding.
 pub fn decode_metadata_xml(
     bytes: &[u8],
     kind: ObjectKind,
@@ -265,7 +267,7 @@ pub fn decode_metadata_xml(
         kind,
         profile,
         strict_unknown,
-        &MapResolver::default(),
+        &crate::command_storage::StandaloneText,
     )
 }
 
@@ -741,6 +743,7 @@ fn decode_xml_object_node_with_types(
         }
     }
 
+    crate::command_storage::bind_command(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if kind == ObjectKind::Enum
         && object.is_adopted()
@@ -1730,6 +1733,14 @@ fn write_xml_field(
         }
         IrValue::UInt(n) => {
             out.push_str(&format!("{indent}<{tag}>{n}</{tag}>\r\n"));
+        }
+        IrValue::StoredCommandGroup(group) => {
+            let value = IrValue::Ref(group.reference(resolver)?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
+        IrValue::StoredPicture(picture) => {
+            let value = IrValue::Picture(picture.project(Some(resolver))?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
         }
         IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s) => {
             if s.is_empty() {

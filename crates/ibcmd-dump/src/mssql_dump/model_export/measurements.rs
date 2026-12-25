@@ -40,6 +40,7 @@ impl Trace {
     pub(super) fn capture(&mut self, rows: &HashMap<String, PreparedRow>) {
         for (id, row) in rows {
             let state = match &row.descriptor {
+                PreparedDescriptor::CommonCommand(_) => ("CommonCommand", 0),
                 PreparedDescriptor::Indexed(object) => ("Indexed", object.pending_count()),
                 PreparedDescriptor::Deferred(object) => ("Deferred", object.capture_count()),
                 PreparedDescriptor::Configuration(_) => ("Configuration", 0),
@@ -271,6 +272,9 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             if let Some(trace) = &model.plan.trace {
                 let kind = model.plan.kind_of(id).unwrap();
                 let (state, fields) = trace.prepared[id];
+                if kind == "CommonCommand" {
+                    assert_eq!(state, "CommonCommand", "{platform}/{kind}/{id}");
+                }
                 let parsed = parses[id].stored.load(Ordering::Relaxed);
                 let normalized = parses[id].normalized.load(Ordering::Relaxed);
                 let upgraded = parses[id].upgraded.load(Ordering::Relaxed);

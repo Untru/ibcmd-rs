@@ -311,6 +311,9 @@ pub enum IrValue {
     ChoiceParameterLinks(Vec<ChoiceParameterLinkIr>),
     ChoiceParameters(Vec<ChoiceParameterIr>),
     Picture(PictureIr),
+    /// Physical CommonCommand identities. Text projections bind names on demand.
+    StoredPicture(crate::command_storage::StoredPicture),
+    StoredCommandGroup(crate::command_storage::StoredCommandGroup),
     Color(ColorIr),
     StyleValue(StyleValueIr),
     /// Canonical `{"Pattern",...}` type description (e.g. `CommandParameterType`).
@@ -850,6 +853,12 @@ pub trait RefResolver {
 
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
+
+    /// Standalone text conversion can carry qualified command names until
+    /// an indexed writer binds them. A supplied index must resolve them now.
+    fn defer_command_names(&self) -> bool {
+        false
+    }
 
     /// Only a stored picture UUID needs lookup. Legacy literal references
     /// keep their spelling even if they look like a raw UUID reference.

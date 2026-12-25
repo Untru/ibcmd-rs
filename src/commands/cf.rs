@@ -1447,6 +1447,16 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
     }
 }
 
+/// A full update may fail before the exporter returns a report. Own only
+/// the directory created here and clean it on every exit.
+struct FullUpdateScratch(PathBuf);
+
+impl Drop for FullUpdateScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     let profile = profile_report_values(&args.profile, args.compression);
     let source_profile = StorageProfileId::parse(&args.profile).map_err(|source| {
@@ -1572,19 +1582,31 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     ..crate::update::UpdateSummary::default()
                 });
                 if !fresh {
-                    aside = Some(std::env::temp_dir().join(format!(
+                    let scratch = std::env::temp_dir().join(format!(
                         "ibcmd-update-full-{}-{}",
                         std::process::id(),
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_nanos())
                             .unwrap_or_default()
-                    )));
+                    ));
+                    fs::create_dir(&scratch).map_err(|source| {
+                        export_failure(
+                            &args,
+                            profile.clone(),
+                            "update_failed",
+                            format!("failed to create update directory: {source}"),
+                        )
+                    })?;
+                    aside = Some(FullUpdateScratch(scratch));
                 }
             }
         }
     }
-    let target = aside.clone().unwrap_or_else(|| args.output_dir.clone());
+    let target = aside
+        .as_ref()
+        .map(|scratch| scratch.0.join("tree"))
+        .unwrap_or_else(|| args.output_dir.clone());
     let versions = if write_index {
         crate::load::archive_versions(&archive)
     } else {
@@ -1660,9 +1682,6 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         // Full update exports are still isolated here: neither the original
         // tree nor its index has changed. Keep every per-entry reason in the
         // report even when the rejected temporary export is removed.
-        if let Some(aside) = &aside {
-            let _ = std::fs::remove_dir_all(aside);
-        }
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
         if missing_root {
@@ -1725,10 +1744,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             })),
         });
     }
-    if let Some(aside) = &aside {
-        let replaced = replace_from_aside(&args.output_dir, aside, &export);
-        let _ = std::fs::remove_dir_all(aside);
-        replaced
+    if aside.is_some() {
+        replace_from_aside(&args.output_dir, &target, &export)
             .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
         export.output_dir = args.output_dir.clone();
     }
