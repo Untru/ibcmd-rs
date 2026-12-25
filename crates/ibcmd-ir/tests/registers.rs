@@ -671,8 +671,8 @@ fn accumulation_wrapper_1438_preserves_dimension_and_resource() -> Result<()> {
         )?;
         row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[0] = Brace::num(26);
         let fields = wrapper(&mut row);
+        assert_eq!(fields[0].as_atom(), Some("8"));
         fields.truncate(2);
-        fields[0] = Brace::num(8);
         fields.extend([0, 0, 1, 1].map(Brace::num));
         let render = |row: &Brace| {
             let object = decode_db_object_row(row, spec, profile, &resolver)?;
