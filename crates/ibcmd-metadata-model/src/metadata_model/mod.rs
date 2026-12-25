@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod brace;
+pub mod command_references;
 pub mod descriptor_patch;
 pub mod export;
 pub mod index;
