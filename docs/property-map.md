@@ -36,8 +36,15 @@ Keep isolated changes among nonempty text scalars of the owner, excluding
 Name, Synonym and Comment. Distinguish wrapper, nested, text and reference
 layouts. Of 183 candidate properties, 20 are outside the direct numeric
 owner layout. The report lists them under `unsupported_layouts`. Compare
-the remaining set against the independent TSV on each build. Renaming or
-losing a synthetic control is a failure even if counts still match.
+the remaining set against the independent TSV on each build. The same 188
+isolated named variants occur in all three profiles at the pinned gitlink.
+Compare every profile against `tools/coverage/property_probes.txt` before
+choosing the first sorted variant. If a probe disappears, report its path
+even when another variant still covers the field. Review changes in the
+fixture submodule before updating this list. All root, owner, Properties
+and measured scalar elements must belong to the Designer MDClasses
+namespace, including during readback. A same-named foreign element fails
+the measurement even when its text matches.
 
 The join key is class, FieldId and context. Resolve inherited fields in the
 concrete owner's profile. Compare the stored revision and arity before

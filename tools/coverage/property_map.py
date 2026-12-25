@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 import property_pilot as pilot
 
+MD = "{http://v8.1c.ru/8.3/MDClasses}"
 CONTROL_LINK = "e8f9acadd3e3525812bcaa44693cd25e71905404"
 METAREAD = "41b15a08282eb5bce00e735882f25d35279e2ebe"
 HISTORY = dict(classes=26, fields=146, exact=69, cond=45, name=25, type=7,
@@ -61,12 +62,33 @@ def check_zeros(build, fields):
             raise ValueError(f"{build} {name} explicit zero drift: {expected ^ actual}")
 
 
-def properties(path, owner):
-    obj, = ET.parse(path).getroot()
-    if obj.tag.rsplit("}", 1)[-1] != owner:
+def metadata_name(element, path):
+    if not element.tag.startswith(MD):
+        raise ValueError(f"{path.name}: unexpected namespace on {element.tag}")
+    return element.tag[len(MD):]
+
+
+def properties(path, owner=None):
+    root = ET.parse(path).getroot()
+    if root.tag != MD + "MetaDataObject":
+        raise ValueError(f"unexpected metadata root in {path.name}")
+    obj, = root
+    kind = metadata_name(obj, path)
+    if owner is not None and kind != owner:
         raise ValueError(f"unexpected owner in {path.name}")
     props, = obj.findall("{*}Properties")
-    return obj.attrib["uuid"], props
+    metadata_name(props, path)
+    return kind, obj.attrib["uuid"], props
+
+
+def scalar(props, name, path):
+    nodes = props.findall("{*}" + name)
+    if len(nodes) > 1 or any(len(node) for node in nodes):
+        raise ValueError(f"{path.name}: expected at most one scalar {name}")
+    if not nodes:
+        return None
+    metadata_name(nodes[0], path)
+    return nodes[0]
 
 
 # These otherwise isolated probes live outside direct owner scalar slots.
@@ -82,23 +104,22 @@ OTHER_LAYOUTS = {
 }
 
 
-def scalars(props):
-    return {f.tag.rsplit("}", 1)[-1]: f.text for f in props
-            if not len(f) and f.text and f.tag.rsplit("}", 1)[-1] not in ("Name", "Comment", "Synonym")}
+def scalars(props, path):
+    return {metadata_name(f, path): f.text for f in props
+            if not len(f) and f.text and f.tag not in (MD + "Name", MD + "Comment", MD + "Synonym")}
 
 
 def isolated_fields(native):
     pairs = defaultdict(list)
     for path in sorted(native.glob("*/CovTemplate.xml")):
-        obj, = ET.parse(path).getroot()
-        owner = obj.tag.rsplit("}", 1)[-1]
-        base = scalars(obj.find("{*}Properties"))
+        owner, _, template = properties(path)
+        base = scalars(template, path)
         for probe in sorted(path.parent.glob("Cov*_*.xml")):
             name = probe.stem[3:].split("_", 1)[0]
             if name not in base:
                 continue
-            _, props = properties(probe, owner)
-            other = scalars(props)
+            _, _, props = properties(probe, owner)
+            other = scalars(props, probe)
             if name not in other or probe.stem != f"Cov{name}_{other[name]}":
                 continue
             if {n for n in base.keys() | other.keys() if base.get(n) != other.get(n)} == {name}:
@@ -114,6 +135,12 @@ def controls(build, index):
     root = pilot.combined(build) / "native"
     probes = isolated_fields(root)
     check_fields(index, probes)
+    # All three pinned profiles have the same named variants. A field
+    # can survive the loss of its first variant but then exercise a different edit.
+    expected = Path(__file__).with_name("property_probes.txt").read_text(encoding="utf-8").splitlines()
+    actual = sorted(path for paths in probes.values() for path in paths)
+    if actual != expected:
+        raise ValueError(f"{build}: named probe drift {sorted(set(actual) ^ set(expected))}")
     by_folder = defaultdict(list)
     for (owner, name), row in index.items():
         by_folder[owner, row["folder"]].append(name)
@@ -121,21 +148,20 @@ def controls(build, index):
     seen = set()
     for (owner, folder), names in by_folder.items():
         for path in sorted((root / folder).glob("*.xml")):
-            uid, props = properties(path, owner)
+            _, uid, props = properties(path, owner)
             if uid in seen:
                 raise ValueError(f"duplicate owner {uid}")
             seen.add(uid)
             for name in names:
-                node, = props.findall("{*}" + name)
-                if len(node) or not node.text:
+                node = scalar(props, name, path)
+                if node is None or not node.text:
                     raise ValueError(f"{owner}.{name} requires an explicit scalar in {path.name}")
                 fields[owner, name][path.relative_to(root).as_posix()] = dict(
                     uuid=uid, present=True, value=node.text)
     check_fields(index, fields)
     for key, values in fields.items():
-        for path in probes[key]:
-            if path not in values:
-                raise ValueError(f"{key}: probe outside declared folder")
+        if variant_paths(key[1], values) != sorted(probes[key]):
+            raise ValueError(f"{key}: non-isolated or missing edit candidate")
     check_zeros(build, fields)
     return fields
 
@@ -154,11 +180,13 @@ def stored(helper, build, base, fields):
 
 
 def observation(path, owner, name):
-    uid, props = properties(path, owner)
-    nodes = props.findall("{*}" + name)
-    if len(nodes) > 1 or any(len(node) for node in nodes):
-        raise ValueError(f"{path.name}: expected at most one scalar {owner}.{name}")
-    return dict(uuid=uid, present=bool(nodes), value=nodes[0].text if nodes else None)
+    _, uid, props = properties(path, owner)
+    node = scalar(props, name, path)
+    return dict(uuid=uid, present=node is not None, value=node.text if node is not None else None)
+
+
+def variant_paths(name, values):
+    return sorted(p for p, r in values.items() if p.endswith(f"/Cov{name}_{r['value']}.xml"))
 
 
 def read_rows(work, index, fields, records):
@@ -167,7 +195,7 @@ def read_rows(work, index, fields, records):
         owner, name = key
         control = index[key]
         template = control["folder"] + "/CovTemplate.xml"
-        probes = [p for p, r in values.items() if p.endswith(f"/Cov{name}_{r['value']}.xml")]
+        probes = variant_paths(name, values)
         baseline = records[values[template]["uuid"]]
         for probe in probes:
             pair = records[values[probe]["uuid"]]
@@ -201,8 +229,7 @@ def edit_cases(control, values):
         return
     path = control["folder"] + "/CovTemplate.xml"
     old = values[path]["value"]
-    variants = [row["value"] for p, row in values.items()
-                if p.endswith(f"/Cov{name}_{row['value']}.xml") and row["value"] != old]
+    variants = [values[p]["value"] for p in variant_paths(name, values) if values[p]["value"] != old]
     if not variants:
         raise ValueError(f"{owner}.{name}: no independent scalar variant")
     for new in (variants[0], None):

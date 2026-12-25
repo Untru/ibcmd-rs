@@ -1,6 +1,9 @@
 """Offline corruption controls for the property inventory."""
 from copy import deepcopy
+import tempfile
+from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 import property_map as pm
 
 
@@ -85,8 +88,6 @@ class ControlTests(TestCase):
                                               for p in paths])
 
     def test_export_refuses_duplicate_or_nested_scalar(self):
-        import tempfile
-        from pathlib import Path
         key = ("Catalog", "Flag")
         template = "Catalogs/CovTemplate.xml"
         index = {key: dict(folder="Catalogs", field_id="Flag")}
@@ -97,6 +98,34 @@ class ControlTests(TestCase):
             output = work / "src" / template
             output.parent.mkdir(parents=True)
             for tag in ("<Flag>true</Flag><Flag>false</Flag>", "<Flag>true<X/></Flag>"):
-                output.write_text(f'<M><Catalog uuid="id"><Properties>{tag}</Properties></Catalog></M>')
+                output.write_text('<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">'
+                                  f'<Catalog uuid="id"><Properties>{tag}</Properties></Catalog></MetaDataObject>')
                 with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "Flag"):
                     pm.read_rows(work, index, fields, records)
+
+    def test_loss_of_one_named_variant_cannot_switch_the_transition(self):
+        lost = "CovChoiceMode_FromForm.xml"
+        glob = Path.glob
+
+        def without_variant(folder, pattern):
+            return (p for p in glob(folder, pattern) if p.name != lost)
+
+        with patch.object(Path, "glob", without_variant):
+            for build in pm.pilot.BUILDS:
+                with self.subTest(build=build), self.assertRaisesRegex(ValueError, lost):
+                    pm.controls(build, self.inventory)
+
+    def test_metadata_namespaces_are_part_of_the_observation(self):
+        template = pm.pilot.combined(self.build) / "native/Catalogs/CovTemplate.xml"
+        data = template.read_bytes()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / template.name
+            for element in (b"MetaDataObject", b"Catalog", b"Properties", b"CodeLength"):
+                prefix = b"<" + element
+                changed = (data.replace(b'xmlns="http://v8.1c.ru/8.3/MDClasses"', b'xmlns="urn:foreign"', 1)
+                           if element == b"MetaDataObject" else
+                           data.replace(prefix, prefix + b' xmlns="urn:foreign"', 1))
+                self.assertNotEqual(data, changed)
+                path.write_bytes(changed)
+                with self.subTest(element=element), self.assertRaises(ValueError):
+                    pm.observation(path, "Catalog", "CodeLength")
