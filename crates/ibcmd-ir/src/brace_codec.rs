@@ -1194,7 +1194,16 @@ fn encode_tuple_with_deferred(
                     fallback = default_missing_field_value(spec, &label)?;
                     &fallback
                 };
-                let encoded = if matches!(spec.brace, BraceSlot::TuplePair(..)) {
+                // Standalone XML and EDT readers can leave names unbound.
+                // A stored literal stays literal, but an unresolved name
+                // must never become one through the generic picture codec.
+                let encoded = if schema.kind == ObjectKind::CommonCommand
+                    && *field_id == ibcmd_format_schema::common_command::F_PICTURE
+                    && let IrValue::Picture(picture) = value
+                {
+                    crate::command_storage::StoredPicture::from_picture(picture, resolver)?
+                        .encode_current()
+                } else if matches!(spec.brace, BraceSlot::TuplePair(..)) {
                     let (first, _) = enum_pair(spec.value_kind, value, &label)?;
                     Brace::atom(first)
                 } else {

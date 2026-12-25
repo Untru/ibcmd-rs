@@ -637,7 +637,11 @@ fn command_references_require_top_level_targets_in_both_directions() -> anyhow::
         assert!(converted.contains("CommandGroup.Team"));
         assert!(converted.contains("CommonPicture.Icon"));
     }
+    let mut group_only = MapResolver::default();
+    group_only.insert("CommandGroup.Team", GROUP);
     for unbound in [unbound_edt, unbound_xml] {
+        let error = encode_common_command_row(&unbound, profile, &group_only).unwrap_err();
+        assert!(format!("{error:#}").contains("CommonPicture.Icon"));
         assert_eq!(encode_common_command_row(&unbound, profile, &names)?, row);
     }
     for (id, name, invalid) in [

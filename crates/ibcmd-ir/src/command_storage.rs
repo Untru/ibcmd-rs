@@ -251,7 +251,7 @@ fn named_reference(
 }
 
 impl StoredPicture {
-    fn from_picture(value: &PictureIr, resolver: &dyn RefResolver) -> Result<Self> {
+    pub(crate) fn from_picture(value: &PictureIr, resolver: &dyn RefResolver) -> Result<Self> {
         let mut picture = Self {
             revision: current_revision(),
             source: PictureSourceIr::Zero,
