@@ -1309,7 +1309,8 @@ impl ModelExport {
             |tree, upgraded| self.validate_parsed_row(kind, file_name, tree, upgraded),
         );
         if let Err(error) = result
-            && (kind == ibcmd_schema::interface::InterfaceLayout::KIND
+            && (PreparedDescriptor::checked(kind)
+                || kind == ibcmd_schema::interface::InterfaceLayout::KIND
                 || error.is::<UnsupportedDescriptorValue>())
         {
             return Err(error).context("stored descriptor has an unsupported value");
@@ -2643,7 +2644,16 @@ mod tests {
             let error = incomplete
                 .validate_reference_publication(&selected)
                 .unwrap_err();
-            assert!(format!("{error:#}").contains("expected CommandGroup"));
+            let diagnostic = &error.downcast_ref::<InvalidReferences>().unwrap().0[0];
+            assert_eq!(
+                diagnostic.expected,
+                ibcmd_format_schema::command_group::KIND
+            );
+            let id = diagnostic.owner.as_str();
+            let refusal = incomplete
+                .validate_descriptor_values(id, &stored[id])
+                .unwrap_err();
+            assert!(refusal.is::<InvalidReferences>());
             let err =
                 extension::render_base_descriptors(Some(&incomplete), &audit.rows, &ids, &stored)
                     .unwrap_err();
@@ -2816,6 +2826,23 @@ mod tests {
             }
             let model =
                 ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None).unwrap();
+            let original = rows[0].binary_bytes().unwrap();
+            let missing_error = model
+                .validate_descriptor_values(first, &original)
+                .unwrap_err();
+            assert_eq!(
+                missing_error.downcast_ref::<InvalidReferences>().unwrap().0[0].code,
+                ReferenceCode::MissingTarget
+            );
+            let retry = job(first, "First", last);
+            let retry_bytes = retry.binary_bytes().unwrap();
+            let refusal = model
+                .validate_descriptor_values(first, &retry_bytes)
+                .unwrap_err();
+            assert_eq!(
+                refusal.downcast_ref::<InvalidReferences>().unwrap().0[0].code,
+                ReferenceCode::WrongKind
+            );
             let selected = BTreeSet::from([first.to_owned(), last.to_owned()]);
             let err = model.validate_reference_publication(&selected).unwrap_err();
             let failures = &err.downcast_ref::<InvalidReferences>().unwrap().0;
