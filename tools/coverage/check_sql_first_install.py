@@ -257,10 +257,10 @@ def offline(exe, root, build, work):
         archive = root/"before.cfe"
         if case == "after-input":
             archive = work/"updated.cfe"
-            built = command([exe, "cf", "bootstrap", root/case, archive, *opts])
+            built = command([exe, "--telemetry", "cf", "bootstrap", root/case, archive, *opts])
             require(built.returncode == 0, "offline update compilation failed")
         output = work/case
-        export = command([exe, "cf", "export", archive, output, *opts, "--fail-on-opaque"])
+        export = command([exe, "--telemetry", "cf", "export", archive, output, *opts, "--fail-on-opaque"])
         require(export.returncode == 0, "offline CFE export failed")
         actual = inventory(output)
         require(actual == inventory(root/case), "offline CFE payload mismatch")
@@ -291,21 +291,83 @@ def retained_state(initial, final):
             "not a clean main-only database")
 
 
+def observe(db, run, step, data_sha256=None):
+    """Independent observations on the isolated target, not a locked write preimage."""
+    counts = snapshot(db)
+    # Hash the ordered main records inside SQL. Never return a row or payload.
+    config = sql("SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', (SELECT FileName, PartNo, "
+                 "Creation, Modified, Attributes, DataSize, CONVERT(varbinary(max),BinaryData) AS payload "
+                 "FROM dbo.Config ORDER BY FileName, PartNo FOR JSON PATH, INCLUDE_NULL_VALUES)), 2)", db)
+    require(re.fullmatch("[A-F0-9]{64}", config), "missing main configuration fingerprint")
+    result = run(step+"_generation", "config", "generation-id", allow_failure=True)
+    value = result.stdout.strip()
+    generation = None
+    if not result.returncode and re.fullmatch(b"[0-9a-fA-F]{40}", value) and int(value, 16):
+        generation = sha256(value.lower()).hexdigest()
+    return dict(counts=counts, config_sha256=config.lower(), generation_sha256=generation,
+                data_sha256=data_sha256)
+
+
+def verify_refusal(before, after):
+    retained_state(before["counts"], after["counts"])
+    require(before["config_sha256"] and before == after, "main state changed on refusal")
+
+
+def install_evidence(row):
+    """Distinguish failure at import from failure after a successful import."""
+    phases = row.get("phases", {})
+    first, staged, last = (phases.get(k) for k in ("before_import", "after_import", "after_apply"))
+    result = dict(status="unconfirmed", generation_scope="main", generation_changed=None,
+                  extension_generation="unconfirmed", fresh_session=bool(row.get("fresh_session")))
+    if not first or not staged:
+        return result
+    start, end = first.get("generation_sha256"), (last or staged).get("generation_sha256")
+    if start and end:
+        result["generation_changed"] = start != end
+    action = "import" if row["route"] == "xml" else "load"
+    commands = [(c["step"], c["exit"]) for c in row["commands"] if c["step"] in (action, "first_apply")]
+    if len(commands) == 1 and commands[0][0] == action and commands[0][1] and not last:
+        verify_refusal(first, staged)
+        result["status"] = "refused_before_apply"
+    elif last and len(commands) == 2 and commands[0] == (action, 0) and commands[1][0] == "first_apply":
+        if commands[1][1]:
+            verify_refusal(first, last)
+            result["status"] = "refused_at_apply"
+        elif (result["fresh_session"] and result["generation_changed"] is not None
+              and (row.get("build") != "8.3.27.2214" or row.get("main_control") == "verified")
+              and first["counts"]["_ExtensionsInfo"] == 0 and last["counts"]["_ExtensionsInfo"] == 1
+              and row.get("installed", {}).get("version") == "1.2.0.7"
+              and row["installed"]["sha256"] == row["inputs"]["before_sha256"]):
+            result["status"] = "verified"
+    return result
+
+
 def session(phase, port, db, build):
     script = Path(__file__).with_name("covcombined_session.ps1")
     result = command(["powershell.exe", "-NoProfile", "-NonInteractive", "-File", script,
                       "-Database", db, "-Port", str(port), "-Phase", phase, "-Build", build])
     require(result.returncode == 0, "fresh COM session failed")
     ids = json.loads(result.stdout)
-    expected = {"catalog", "document"} if phase == "seed" else {"catalog", "document", "addition"}
+    expected = {"main"} if phase in ("seed_main", "verify_main") else (
+        {"catalog", "document"} if phase == "seed" else {"catalog", "document", "addition"})
     require(ids.keys() == expected and all(uuid.UUID(v).int for v in ids.values()),
             "missing data identifiers")
     return ids
 
 
+def verify_info(output, version):
+    # Read only the public name, version and activity from render_native_registry.
+    fields = [line.partition(b":") for line in output.splitlines()]
+    for key, expected in ((b"name", b'"CovCombined"'), (b"version", f'"{version}"'.encode()),
+                          (b"active", b"yes")):
+        values = [value.strip() for label, _, value in fields if label.strip() == key]
+        require(values == [expected], "extension info mismatch: " + key.decode())
+
+
 def active_state(run, work, db, row, phase, expected):
     info = run(phase+"_info", "config", "extension", "info", "--name=CovCombined")
-    require(b"CovCombined" in info.stdout, "extension not active")
+    expected_identity = identity(expected)
+    verify_info(info.stdout, expected_identity[1])
     counts = snapshot(db)
     require(counts["_ExtensionsInfo"] == 1 and counts["ConfigCAS"] > 0 and
             not any(counts[t] for t in TABLES if t not in ("Config", "ConfigCAS", "_ExtensionsInfo")),
@@ -316,10 +378,10 @@ def active_state(run, work, db, row, phase, expected):
     require(re.fullmatch(r"[A-F0-9]{32}\|[A-F0-9]{64}", registry), "registry identity")
     output = work / phase
     run(phase+"_export", "config", "export", EXT, output)
-    require(identity(output) == identity(expected), "exported identity/version mismatch")
+    require(identity(output) == expected_identity, "exported identity/version mismatch")
     files = inventory(output)
-    row[phase] = {"counts": counts, "registry": registry, "files": len(files),
-                  "version": identity(output)[1], "sha256": fingerprint(files)}
+    row[phase] = {"counts": counts, "registry_sha256": sha256(registry.encode()).hexdigest(), "files": len(files),
+                  "active": True, "version": expected_identity[1], "sha256": fingerprint(files)}
     require(files == inventory(expected), "exported tree differs")
     return registry
 
@@ -328,7 +390,10 @@ def lifecycle(run, root, work, flags, row, port, db):
     before = active_state(run, work, db, row, "installed", root/"before")
     row["step"] = "seed"
     old = session("seed", port, db, row["build"])
-    row["seed"] = old
+    row["seed_sha256"] = fingerprint(old)
+    row["fresh_session"] = True
+    row["install_evidence"] = install_evidence(row)
+    require(row["install_evidence"]["status"] == "verified", "first installation unconfirmed")
     row["update"] = "started"
     run("update_import", "config", "import", EXT, *flags, root/"after-input")
     run("update_apply", "config", "apply", EXT, *flags, "--force", "--dynamic=disable")
@@ -338,7 +403,7 @@ def lifecycle(run, root, work, flags, row, port, db):
     row["step"] = "data_update"
     new = session("update", port, db, row["build"])
     require(old.items() <= new.items(), "old reference changed")
-    row["data"] = new
+    row["data_sha256"] = fingerprint(new)
     row["update"] = "passed"
     row["repeat"] = "started"
     run("repeat_apply", "config", "apply", EXT, *flags, "--force", "--dynamic=disable")
@@ -356,13 +421,11 @@ def attempt(exe, build, root, route, work, bin_dir, row):
 
         def run(step, *args, allow_failure=False):
             row["step"] = step
-            result = command([exe, "infobase", *args, *common], env=env, timeout=300)
+            result = command([exe, "--telemetry", "infobase", *args, *common], env=env, timeout=300)
             info = {"step": step, "exit": result.returncode}
             row["commands"].append(info)
             if result.returncode:
                 info["reason"] = reason(result)
-                if step != "truncated" and info["reason"] == "unclassified_refusal":
-                    print(build, route, step, result.stderr.decode("utf8", "replace")[-500:], file=sys.stderr)
                 if not allow_failure:
                     raise ValueError(info["reason"])
             return result
@@ -382,17 +445,8 @@ def attempt(exe, build, root, route, work, bin_dir, row):
                 expected.findtext("{*}Properties/{*}CompatibilityMode") ==
                 actual.findtext("{*}Properties/{*}CompatibilityMode"), "wrong main identity")
         row["main_sha256"] = fingerprint(inventory(main))
-        row["initial"] = initial = snapshot(db)
-        retained_state(initial, initial)
         listed = run("empty_list", "config", "extension", "list")
         require(b"CovCombined" not in listed.stdout + listed.stderr, "already installed")
-        # Exercise a separate invalid input even if registration becomes supported.
-        bad = work/"truncated.cfe"
-        bad.write_bytes((root/"before.cfe").read_bytes()[:8])
-        refused = run("truncated", "config", "load", EXT, bad, allow_failure=True)
-        require(refused.returncode != 0, "truncated archive accepted")
-        row["after_truncated"] = snapshot(db)
-        retained_state(initial, row["after_truncated"])
         row["step"] = "cluster"
         available = all((bin_dir / f"{tool}.exe").is_file() for tool in ("ragent", "ras", "rac"))
         row["server_tools"] = available
@@ -400,26 +454,61 @@ def attempt(exe, build, root, route, work, bin_dir, row):
         # Missing tools can never satisfy first-install acceptance.
         servers = cluster(bin_dir, build, work, db, row) if available else nullcontext(([], None))
         with servers as (flags, port):
+            row["main_control"] = "unconfirmed"
+            control = None
+            if port and build == "8.3.27.2214":
+                try:
+                    control = fingerprint(session("seed_main", port, db, build))
+                    row["main_control"] = "seeded"
+                except (ValueError, OSError, sp.SubprocessError):
+                    # Keep collecting negative controls without claiming a COM readback.
+                    row["main_control"] = "seed_failed"
+
+            def verify_control(observation):
+                if control:
+                    row["main_control"] = "verify_failed"
+                    current = fingerprint(session("verify_main", port, db, build))
+                    observation["data_sha256"] = current
+                    require(current == control, "main control changed")
+                    row["main_control"] = "verified"
+
+            initial = row["initial_state"] = observe(db, run, "initial", control)
+            row["initial"] = initial["counts"]
+            retained_state(row["initial"], row["initial"])
+            # Exercise a separate invalid input even if registration becomes supported.
+            bad = work/"truncated.cfe"
+            bad.write_bytes((root/"before.cfe").read_bytes()[:8])
+            refused = run("truncated", "config", "load", EXT, bad, allow_failure=True)
+            require(refused.returncode != 0, "truncated archive accepted")
+            checked = row["after_truncated_state"] = observe(db, run, "after_truncated")
+            row["after_truncated"] = checked["counts"]
+            verify_control(checked)
+            verify_refusal(initial, checked)
+
+            phases = row["phases"] = {}
+            before = phases["before_import"] = observe(db, run, "before_import", checked["data_sha256"])
+            verify_refusal(initial, before)
             if route == "xml":
                 result = run("import", "config", "import", EXT, *flags, root/"before", allow_failure=True)
             else:
                 result = run("load", "config", "load", EXT, root/"before.cfe", allow_failure=True)
+            # Record staging as observed, without assuming a particular pending layout.
+            final = phases["after_import"] = observe(db, run, "after_import")
+            if not result.returncode:
+                require(port is not None, "no matching cluster for apply")
+                result = run("first_apply", "config", "apply", EXT, *flags, "--force",
+                             "--dynamic=disable", allow_failure=True)
+                final = phases["after_apply"] = observe(db, run, "after_apply")
+            row["final"] = final["counts"]
             if result.returncode:
                 row["refusal"] = reason(result)
-                row["final"] = snapshot(db)
-                retained_state(initial, row["final"])
+            # Preserve the SQL evidence even if the new client session fails.
+            verify_control(final)
+            row["install_evidence"] = install_evidence(row)
+            if result.returncode:
                 again = run("empty_list_after_refusal", "config", "extension", "list")
                 require(again.stdout == listed.stdout, "extension list changed on refusal")
                 row["status"] = "refused" if available else "blocked"
-                return
-            require(port is not None, "no matching cluster for apply")
-            applied = run("first_apply", "config", "apply", EXT, *flags, "--force",
-                          "--dynamic=disable", allow_failure=True)
-            if applied.returncode:
-                row["refusal"] = reason(applied)
-                row["final"] = snapshot(db)
-                retained_state(initial, row["final"])
-                row["status"] = "refused"
                 return
             lifecycle(run, root, work, flags, row, port, db)
             row["status"] = "passed"
@@ -435,7 +524,9 @@ def main():
     args = parser.parse_args()
     require(sys.platform == "win32", "Windows lab required")
     exe = args.exe.resolve(strict=True)
-    report = {"binary_sha256": digest(exe), "runs": [], "sql_version":
+    version = command([exe, "--telemetry", "--version"])
+    require(version.returncode == 0 and version.stdout.startswith(b"ibcmd-rs "), "wrong tool")
+    report = {"binary_sha256": digest(exe), "version": version.stdout.decode().strip(), "runs": [], "sql_version":
               sql("SELECT CONVERT(varchar(40), SERVERPROPERTY('ProductVersion'))")}
     with args.report.open("x", encoding="utf-8") as output:
         for build in BUILDS:
@@ -443,6 +534,7 @@ def main():
             for route in ("xml", "cfe"):
                 row = {"build": build, "route": route, "status": "blocked", "step": "input",
                        "commands": [], "update": "not_run", "repeat": "not_run"}
+                row["install_evidence"] = install_evidence(row)
                 report["runs"].append(row)
                 temp = None
                 try:
@@ -454,7 +546,7 @@ def main():
                 except Exception as error:
                     row["status"] = "blocked"
                     row["reason"] = str(error) if type(error) is ValueError else type(error).__name__
-                    print(build, route, error, file=sys.stderr)
+                    print(build, route, row["reason"], file=sys.stderr)
                 if temp:
                     row["scratch_removed"] = not Path(temp).exists()
                 print(build, route, row["status"], row.get("refusal", row.get("reason", "")), flush=True)
@@ -462,7 +554,10 @@ def main():
                     break
             if row.get("database_removed") is False:
                 break
-        report["ok"] = len(report["runs"]) == 6 and all(r["status"] == "passed" for r in report["runs"])
+        report["ok"] = (len(report["runs"]) == 6 and digest(exe) == report["binary_sha256"]
+                        and all(r["status"] == "passed" and r.get("database_removed")
+                                and r.get("scratch_removed") and r.get("unregistered")
+                                for r in report["runs"]))
         json.dump(report, output, ensure_ascii=False, indent=2)
     return 0 if report["ok"] else 1
 

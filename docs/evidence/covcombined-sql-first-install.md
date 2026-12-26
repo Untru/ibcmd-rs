@@ -31,6 +31,59 @@ Inspect runs[].commands, initial, after_truncated, final, database_removed,
 scratch_removed and (where applicable) unregistered before discarding the
 generated inputs. Never publish raw diagnostics or local paths.
 
+## Reading the phase report (#1510)
+
+Use the executable SHA-256 to identify the build. Its version string alone
+may be shared by multiple commits. Each run binds the input hashes and
+applied base export to a sequence of observations on one disposable database.
+
+- `initial_state` precedes the truncated CFE control.
+  `after_truncated_state` must match it.
+- `phases.before_import` and `phases.after_import` surround the actual XML
+  import or CFE load. A successful import may leave pending work. The report
+  records this state before attempting apply.
+- `phases.after_apply` exists only if the runner reached apply and obtained
+  the observation. Check `commands` for the attempted operations and exits.
+- `install_evidence.status` distinguishes `refused_before_apply`,
+  `refused_at_apply`, `unconfirmed` and `verified`. Check the overall run
+  separately for the subsequent update and repeat. A refusal is never a pass.
+
+The generation fingerprint belongs to the main configuration. Extension
+generation is reported as unconfirmed. These observations on a private lab
+do not constitute a transactionally locked snapshot. On 8.3.27.2214 the
+runner also creates a control item in CovBase and checks its reference,
+code, description and deletion mark in fresh COM sessions. A failed seed
+leaves the data check unconfirmed. Other builds have no such main-item
+control. The separate extension session requires a successful activation.
+
+### Negative check on 8.3.27.2214
+
+On 2026-12-26, the Windows release v0.0.14-alpha (3eaf18994, executable
+SHA-256 `116e579d6b849571230fb0e2ddcc48b371ab4908ccba7abc1cddfc3e55371b94`)
+ran against SQL Server 17.0.1165.4 with public fixtures e8f9acadd.
+The check invoked `attempt` separately for each route with a disposable
+database context that pinned both database files to the lab volume and
+checked ownership, connections and removal. It used the eight base files,
+55 extension files and the matching CovCombined 1.2.0.7 archive. All CLI
+invocations included `--telemetry`.
+
+| Input | Refusal | Phase | Main control |
+|---|---|---|---|
+| XML | extension_not_found | refused_before_apply | verified |
+| CFE | not_registered | refused_before_apply | verified |
+
+Both runs rejected the truncated control. Each created a CovBase item and
+read it back in two new COM sessions, after the truncated input and after the
+complete input. Its UUID, code, description and deletion mark survived.
+The main configuration fingerprint and generation were stable, Config had
+11 rows and the other seven tracked tables stayed empty. Registrations,
+databases and working files were removed. A preliminary CFE run failed to
+seed the control and was excluded. The PowerShell getter now returns the
+collection manager as a single object.
+
+Neither route reached first apply, activation or update. The post-import
+pending state and an apply refusal have offline unit coverage only.
+
 ## Scope
 
 Each route creates its own main configuration, checks the applied profile
