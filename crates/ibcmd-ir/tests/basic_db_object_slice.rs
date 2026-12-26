@@ -952,6 +952,71 @@ fn demo_resolver() -> MapResolver {
 }
 
 #[test]
+fn catalog_required_scalars_have_named_slots_in_every_supported_revision() {
+    use ibcmd_format_schema::{SlotAccounting, catalog};
+
+    for revision in catalog::OWNER_REVISIONS {
+        for &id in catalog::EXPLICIT_SCALARS {
+            let field = SlotAccounting::Field(id);
+            assert_eq!(revision.slot(revision.slots, field), Some(&field));
+        }
+    }
+    // A genuinely absent trailing slot is not a stored false bit.
+    let oldest = catalog::OWNER_REVISIONS
+        .iter()
+        .find(|r| r.revision_tag == "46")
+        .unwrap();
+    assert!(
+        oldest
+            .slot(
+                oldest.slots,
+                SlotAccounting::Field(F_UPDATE_DATA_HISTORY_IMMEDIATELY_AFTER_WRITE)
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn catalog_scalar_presence_survives_designer_projection() {
+    use ibcmd_format_schema::catalog;
+
+    let resolver = demo_resolver();
+    for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {
+        let xml = make_catalog_xml(version);
+        let decode = |input: &str| {
+            decode_metadata_xml_with_resolver(
+                input.as_bytes(),
+                ObjectKind::Catalog,
+                profile,
+                true,
+                &resolver,
+            )
+        };
+        for (field, name, old) in [
+            (catalog::F_CHECK_UNIQUE, "CheckUnique", "true"),
+            (catalog::F_AUTONUMBERING, "Autonumbering", "true"),
+            (catalog::F_CODE_LENGTH, "CodeLength", "9"),
+            (catalog::F_LEVEL_COUNT, "LevelCount", "2"),
+        ] {
+            let tag = format!("<{name}>{old}</{name}>");
+            let omitted = xml.replace(&format!("\t\t\t{tag}\r\n"), "");
+            assert_ne!(xml, omitted);
+            let input = decode(&omitted).unwrap();
+            assert!(input.get(field).is_none());
+            let err = encode_catalog_row(&input, profile, DbWriteCompat::Modern8_3_27, &resolver)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(name));
+            let projected = encode_metadata_xml_with_resolver(&input, profile, &resolver).unwrap();
+            assert!(!projected.contains(&format!("<{name}>")), "invented {name}");
+            assert_eq!(projected, omitted);
+            for empty in [format!("<{name}/>"), format!("<{name}></{name}>")] {
+                assert!(decode(&xml.replace(&tag, &empty)).is_err());
+            }
+        }
+    }
+}
+
+#[test]
 fn catalog_and_document_native_xml_brace_roundtrip_both_profiles() {
     let resolver = demo_resolver();
     for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {

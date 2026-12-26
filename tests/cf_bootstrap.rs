@@ -733,3 +733,101 @@ fn convert_keeps_its_complete_xml_inventory() {
     );
     assert!(!cf.exists());
 }
+
+#[test]
+fn catalog_zero_with_description_is_not_missing() {
+    const BUILD: &str = "8.3.27.2214";
+    const CATALOG: &str = "CovCodeLength_0__InputByStringDescription";
+    let native = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage")
+        .join(BUILD)
+        .join("combined/native");
+    let temp = TempDirectory::new();
+    let source = temp.path().join("input");
+    let out = temp.path().join("out.cf");
+    let after = temp.path().join("after");
+    fs::create_dir_all(source.join("Languages")).unwrap();
+    fs::create_dir(source.join("Catalogs")).unwrap();
+    let root = fs::read_to_string(native.join("Configuration.xml")).unwrap();
+    let (begin, rest) = root.split_once("<ChildObjects>").unwrap();
+    let (children, end) = rest.split_once("</ChildObjects>").unwrap();
+    let mut kept = String::new();
+    for line in children.split_inclusive('\n') {
+        if let Some(name) = line
+            .trim()
+            .strip_prefix("<Language>")
+            .and_then(|s| s.strip_suffix("</Language>"))
+        {
+            let file = format!("Languages/{name}.xml");
+            fs::copy(native.join(&file), source.join(file)).unwrap();
+        } else if line.trim() != format!("<Catalog>{CATALOG}</Catalog>") && !line.trim().is_empty()
+        {
+            continue;
+        }
+        kept.push_str(line);
+    }
+    fs::write(
+        source.join("Configuration.xml"),
+        format!("{begin}<ChildObjects>{kept}</ChildObjects>{end}"),
+    )
+    .unwrap();
+    let file = format!("Catalogs/{CATALOG}.xml");
+    let original = fs::read_to_string(native.join(&file)).unwrap();
+    assert!(original.contains("StandardAttribute.Description</xr:Field>"));
+    assert!(!original.contains("StandardAttribute.Code</xr:Field>"));
+    let create = || {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "--telemetry",
+                "cf",
+                "bootstrap",
+                "--base-free",
+                "--platform",
+                BUILD,
+            ])
+            .arg(&source)
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    for (field, value) in [
+        ("CodeLength", "0"),
+        ("LevelCount", "2"),
+        ("CheckUnique", "true"),
+        ("Autonumbering", "true"),
+    ] {
+        let tag = format!("<{field}>{value}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [String::new(), format!("<{field}/>")] {
+            fs::write(source.join(&file), original.replace(&tag, &replacement)).unwrap();
+            let refused = create();
+            assert!(!refused.status.success() && !out.exists(), "{field}");
+        }
+    }
+    fs::write(source.join(&file), original).unwrap();
+    let created = create();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let exported = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["--telemetry", "cf", "export", "--platform", BUILD])
+        .arg(&out)
+        .arg(&after)
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    fs::remove_file(after.join("ConfigDumpInfo.xml")).unwrap();
+    assert_eq!(relative_files(&source), relative_files(&after));
+    for path in relative_files(&source) {
+        assert!(
+            fs::read(source.join(&path)).unwrap() == fs::read(after.join(&path)).unwrap(),
+            "{path}"
+        );
+    }
+}

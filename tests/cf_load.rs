@@ -1271,6 +1271,22 @@ fn explicit_catalog_edit_survives_reload() {
         );
         assert!(!out.exists());
     }
+    let before = fs::read(&*base).unwrap();
+    for (field, value) in [
+        ("CodeLength", "9"),
+        ("LevelCount", "2"),
+        ("CheckUnique", "true"),
+        ("Autonumbering", "true"),
+    ] {
+        let tag = format!("<{field}>{value}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [String::new(), format!("<{field}/>")] {
+            fs::write(&path, original.replace(&tag, &replacement)).unwrap();
+            let refused = load_edit();
+            assert!(!refused.status.success() && !out.exists(), "{field}");
+            assert!(fs::read(&*base).unwrap() == before);
+        }
+    }
     let edited = original.replace(
         "<CheckUnique>true</CheckUnique>",
         "<CheckUnique>false</CheckUnique>",

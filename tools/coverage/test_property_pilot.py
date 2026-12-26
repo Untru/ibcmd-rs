@@ -8,6 +8,39 @@ import property_pilot as pilot
 
 
 class PropertyPilotTests(unittest.TestCase):
+    def test_catalog_presence_matrix(self):
+        cases = list(pilot.catalog_presence())
+        self.assertEqual(len(cases), len(set(cases)))
+        self.assertEqual(Counter(c.operation for c in cases), {
+            "new_cf": 17, "new_file": 17, "small_cf": 25, "full_file": 25, "partial_file": 25,
+        })
+        for operation in ("small_cf", "full_file", "partial_file"):
+            for field, _, a, b in pilot.transitions():
+                if field == pilot.CLIENT:
+                    continue
+                actual = {(c.old, c.new) for c in cases if c.operation == operation
+                          and c.field == field and c.path == pilot.CATALOG}
+                self.assertEqual(actual, {(a, b), (b, a), (a, None), (b, None), (a, ""), (b, "")})
+
+    def test_selected_catalog_refusal_is_specific_to_files_and_diagnostic(self):
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        args = ("infobase", "config", "import", "files")
+        result = CompletedProcess(args, 1, stderr=(
+            b"[ERROR] selected Catalog descriptor compilation is not yet supported on this backend; nothing written"
+        ))
+        with patch.object(pilot.subprocess, "run", return_value=result):
+            self.assertEqual(pilot.run("unused", None, *args, measure=True),
+                             {"exit": 1, "code": "selected_catalog_unsupported"})
+            with self.assertRaises(RuntimeError):
+                pilot.run("unused", None, *args[:-1], measure=True)
+            result.stderr += b"\n[REPORT] additional information"
+            self.assertEqual(pilot.run("unused", None, *args, measure=True)["exit"], 1)
+            result.stderr += b"\n[ERROR] unrelated failure"
+            with self.assertRaises(RuntimeError):
+                pilot.run("unused", None, *args, measure=True)
+
     def test_six_operations(self):
         cases = list(pilot.cases())
         self.assertEqual(len(set(cases)), 90)
@@ -51,6 +84,9 @@ class PropertyPilotTests(unittest.TestCase):
         def simulate(binary, work, *args, measure=False):
             if measure:
                 return {"exit": 255, "code": "file_error"}
+            if "create" in args:
+                (work / "db").mkdir()
+                (work / "db/1Cv8.1CD").write_bytes(b"original")
             if "export" in args:
                 tree = work / args[-1]
                 tree.mkdir()

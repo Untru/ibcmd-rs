@@ -6326,13 +6326,7 @@ fn patch_catalog_metadata_text(
         .fields
         .iter()
         .filter(|field| {
-            matches!(
-                field.id,
-                catalog::F_CHECK_UNIQUE
-                    | catalog::F_AUTONUMBERING
-                    | catalog::F_CODE_LENGTH
-                    | catalog::F_LEVEL_COUNT
-            ) && props.child(field.xml.tag).is_some()
+            catalog::EXPLICIT_SCALARS.contains(&field.id) && props.child(field.xml.tag).is_some()
         })
         .collect::<Vec<_>>();
     if fields.is_empty() {
