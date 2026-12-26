@@ -40,10 +40,10 @@ pub mod simple {
 pub mod common {
     pub use ibcmd_metadata_model::metadata_model::common::{
         CommonFormServiceFacts, FormWrapper, Header, Localized, Template,
-        common_form_service_facts, compile, crlf_strings, design_time_reference,
-        detect_tree_layout_8_5_1, form_type_code, localized_brace, stores_layout_8_5_1,
-        style_item_uses_modern_palette, tree_stores_layout_8_5_1, up_convert_primitives_8_5_1,
-        validate_registry_identity, validate_registry_synonyms,
+        common_form_service_facts, compile, crlf_strings, design_time_reference, form_type_code,
+        localized_brace, stores_layout_8_5_1, style_item_uses_modern_palette,
+        tree_stores_layout_8_5_1, up_convert_primitives_8_5_1, validate_registry_identity,
+        validate_registry_synonyms,
     };
 }
 

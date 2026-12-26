@@ -218,6 +218,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
     let mut source = MetadataSourceContext::new(source_root.to_path_buf());
+    source.cached_tree_layout_8_5_1(|| !session.layout_8_3);
     if let Some(main) = main {
         crate::extension::base_context::install_source(&mut source, main)?;
     }

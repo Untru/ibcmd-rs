@@ -259,6 +259,9 @@ impl EmptyStageContext {
         } else {
             DescriptorContext::with_files(root, &version, files)?
         };
+        if xml_2_21 {
+            descriptors.source.cached_tree_layout_8_5_1(|| layout_8_5_1);
+        }
         let module_group = module_group_of(&configuration);
         Ok(Self {
             extension,

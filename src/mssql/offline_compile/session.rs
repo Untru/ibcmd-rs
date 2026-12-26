@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) struct Session {
     rows: std::collections::HashMap<String, Vec<u8>>,
     root: PathBuf,
-    layout_8_3: bool,
+    pub(super) layout_8_3: bool,
     constants: OnceLock<Vec<String>>,
     skipped: Mutex<Vec<String>>,
 }
@@ -25,7 +25,7 @@ impl Session {
             .and_then(|bytes| source_xml_version_from_bytes(&bytes).ok().flatten())
             .as_deref()
             == Some("2.21")
-            && !crate::metadata_model::common::detect_tree_layout_8_5_1(root);
+            && !crate::metadata_model::common::tree_stores_layout_8_5_1(root);
         Arc::new(Self {
             layout_8_3,
             rows,
@@ -106,6 +106,30 @@ pub fn skipped_bodies() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptors_follow_each_snapshot_at_a_reused_path() {
+        let root = crate::test_scratch::TestScratch::new("editor-layout");
+        let make = |mode: &str| {
+            let xml =
+                include_str!("../../../tests/fixtures/file-infobase/tiny-source/Configuration.xml")
+                    .replace(
+                        "<CompatibilityMode>Version8_5_1",
+                        &format!("<CompatibilityMode>{mode}"),
+                    );
+            std::fs::write(root.join("Configuration.xml"), xml).unwrap();
+            let mut context = crate::metadata_model::DescriptorContext::standalone("2.21");
+            context.root = root.to_path_buf();
+            context.source = MetadataSourceContext::new(root.to_path_buf());
+            context
+        };
+        let modern = make("Version8_5_1");
+        let stores_modern = crate::metadata_model::common::stores_layout_8_5_1;
+        assert!(stores_modern(&modern));
+        let legacy = make("Version8_3_27");
+        assert!(!stores_modern(&legacy));
+        assert!(stores_modern(&modern));
+    }
 
     #[test]
     fn layout_follows_each_tree_even_when_the_path_is_reused() {

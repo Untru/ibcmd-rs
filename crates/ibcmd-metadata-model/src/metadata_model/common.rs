@@ -6,10 +6,6 @@ pub(crate) mod export;
 #[path = "forms_export.rs"]
 pub(crate) mod forms_export;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
-
 use anyhow::{Context, Result, anyhow};
 
 use super::brace::Brace;
@@ -210,7 +206,11 @@ pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
     }
     context.platform().form_layout() >= ibcmd_platform::FormLayout::V8_5_1
         && context.source.bound_form_layout().map_or_else(
-            || tree_stores_layout_8_5_1(&context.root),
+            || {
+                context
+                    .source
+                    .cached_tree_layout_8_5_1(|| tree_stores_layout_8_5_1(&context.root))
+            },
             |layout| layout >= ibcmd_platform::FormLayout::V8_5_1,
         )
 }
@@ -234,25 +234,6 @@ pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
 /// group, which the forms of the third one do not; a tree with no form at
 /// all and an 8.3 compatibility mode keeps the 8.3.27 layout, as before.
 pub fn tree_stores_layout_8_5_1(root: &std::path::Path) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(known) = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(root)
-    {
-        return *known;
-    }
-    let stores = detect_tree_layout_8_5_1(root);
-    cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(root.to_path_buf(), stores);
-    stores
-}
-
-/// Re-evaluate the current snapshot when an editor can reuse the same path.
-pub fn detect_tree_layout_8_5_1(root: &std::path::Path) -> bool {
     configuration_uses_current_layout(root) || any_form_needs_layout_8_5_1(root)
 }
 

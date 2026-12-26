@@ -408,6 +408,8 @@ pub struct MetadataSourceContext {
     preloaded: PreloadedSourceFiles,
     /// Explicit operation-local original census, never a path-cache fallback.
     original_source: Option<Arc<dyn OriginalSourceTree>>,
+    /// Shared by descriptor compilers for this input snapshot, never by path.
+    tree_layout_8_5_1: Arc<std::sync::OnceLock<bool>>,
     /// Operation-local cached descriptor context/index built by `ibcmd-metadata-model`.
     descriptor_context_cache:
         Arc<std::sync::OnceLock<Result<Arc<dyn std::any::Any + Send + Sync>, String>>>,
@@ -445,6 +447,7 @@ impl MetadataSourceContext {
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
             preloaded: PreloadedSourceFiles::default(),
             original_source: None,
+            tree_layout_8_5_1: Arc::default(),
             descriptor_context_cache: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -495,6 +498,11 @@ impl MetadataSourceContext {
         let mut cloned = self.clone();
         cloned.descriptor_context_cache = Arc::new(std::sync::OnceLock::new());
         cloned
+    }
+
+    /// Reuse a known container layout or infer it once for this source tree.
+    pub fn cached_tree_layout_8_5_1(&self, infer: impl FnOnce() -> bool) -> bool {
+        *self.tree_layout_8_5_1.get_or_init(infer)
     }
 
     pub fn cached_descriptor_context<T: Send + Sync + 'static>(
