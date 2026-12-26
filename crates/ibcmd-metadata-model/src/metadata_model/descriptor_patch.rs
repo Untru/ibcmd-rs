@@ -106,7 +106,8 @@ pub fn compile_or_patch_descriptor_blob(
 
     let doc = parse_xml_with_inherited_namespaces(xml)?;
     let element = doc.object()?;
-    let version = doc.root.attr("version").unwrap_or("2.20");
+    let declared = doc.version();
+    let version = declared.unwrap_or("2.20");
     let object = ObjectXml {
         element,
         kind,
@@ -119,7 +120,10 @@ pub fn compile_or_patch_descriptor_blob(
     // platform command groups) without walking `--source-root`, so an unrelated
     // unreadable XML under the root cannot fail a self-contained edit.
     let standalone = DescriptorContext::standalone(version);
-    let mut tree = match compile_kind_with_base(kind, &object, &base_row, &standalone) {
+    let compile = |context: &DescriptorContext| {
+        compile_kind_with_base(&object, &base_row, context, declared.is_some())
+    };
+    let mut tree = match compile(&standalone) {
         Ok(tree) => tree,
         Err(standalone_err) => match source {
             Some(src) => {
@@ -127,10 +131,10 @@ pub fn compile_or_patch_descriptor_blob(
                     DescriptorContext::from_source_context(src, version)
                 })?;
                 if cached.version == version {
-                    compile_kind_with_base(kind, &object, &base_row, &cached)?
+                    compile(&cached)?
                 } else {
                     let fresh = DescriptorContext::from_source_context(src, version)?;
-                    compile_kind_with_base(kind, &object, &base_row, &fresh)?
+                    compile(&fresh)?
                 }
             }
             None => return Err(standalone_err),
@@ -152,17 +156,18 @@ pub fn compile_or_patch_descriptor_blob(
 }
 
 fn compile_kind_with_base(
-    kind: &str,
     object: &ObjectXml<'_>,
     base_row: &Brace,
     context: &DescriptorContext,
+    declared_version: bool,
 ) -> Result<Brace> {
+    let kind = object.kind;
     if kind == COMMON_COMMAND_KIND {
         compile_common_command_with_base(object, base_row, context)
     } else if kind == DEFINED_TYPE_KIND {
         compile_defined_type_with_base(object, base_row, context)
     } else if kind == CONSTANT_KIND {
-        compile_constant_with_base(object, base_row, context)
+        compile_constant_with_base(object, base_row, context, declared_version)
     } else if let Some(codec) = super::ir_codec::for_kind(kind) {
         super::ir_codec::compile_row_from_object(codec, object, context)
     } else {
@@ -243,6 +248,7 @@ fn compile_constant_with_base(
     object: &ObjectXml<'_>,
     base_row: &Brace,
     context: &DescriptorContext,
+    declared_version: bool,
 ) -> Result<Brace> {
     use ibcmd_format_schema::{basic_feature as bf, constant as c, md_object};
     let profile = super::profile_for_version(&context.version)?;
@@ -285,10 +291,36 @@ fn compile_constant_with_base(
             base_ir.set(header_field, value.clone());
         }
     }
-    if props.child("UseStandardCommands").is_some()
-        && let Some(value) = patch_ir.get(c::F_USE_STANDARD_COMMANDS)
-    {
-        base_ir.set(c::F_USE_STANDARD_COMMANDS, value.clone());
+    use ibcmd_format_schema::{ObjectKind, ResolvedSchema};
+    use ibcmd_ir::md_header::ObjectBelonging;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Constant, profile);
+    let ordinary = base_ir
+        .header
+        .as_ref()
+        .is_some_and(|h| h.belonging == ObjectBelonging::Native)
+        && patch_ir
+            .header
+            .as_ref()
+            .is_none_or(|h| h.belonging == ObjectBelonging::Native);
+    for field in schema.direct_scalars() {
+        if (ordinary || field.id == c::F_USE_STANDARD_COMMANDS)
+            && props.explicit_scalar(field.xml.tag)?.is_some()
+        {
+            let value = patch_ir
+                .get(field.id)
+                .with_context(|| format!("missing Constant.{}", field.xml.tag))?;
+            // Only UseStandardCommands predates profile-bound scalar edits.
+            if field.id != c::F_USE_STANDARD_COMMANDS
+                && (!declared_version || !profile.supports_stored_scalar_edits())
+                && base_ir.get(field.id) != Some(value)
+            {
+                bail!(
+                    "missing or unsupported XML profile for Constant.{} edit",
+                    field.xml.tag
+                );
+            }
+            base_ir.set(field.id, value.clone());
+        }
     }
     ibcmd_ir::brace_codec::encode_constant_row_with_slot11(&base_ir, profile, &resolver, slot11)
 }
