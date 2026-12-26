@@ -3887,6 +3887,7 @@ fn dump_table_rows_with_options_mode(
     };
     if let Some(model) = &model_export {
         model.validate_command_publication(&file_names_owned)?;
+        model.validate_style_publication(&file_names_owned)?;
     }
     let context = DumpRowContext {
         output: &output,
@@ -5719,6 +5720,7 @@ fn dump_table_rows_streamed(
     };
     if model_writer_enabled && let Some(model) = &model {
         model.validate_command_publication(&convert_file_names)?;
+        model.validate_style_publication(&convert_file_names)?;
     }
     let use_range_filter = selected_file_names.is_empty()
         && selection
@@ -5885,6 +5887,16 @@ fn dump_table_rows_streamed(
                 source_asset_rows += dumped.source_asset_rows;
                 source_asset_completeness.merge(&dumped.source_assets);
                 if let Some(diagnostic) = dumped.metadata_xml_diagnostic {
+                    if context
+                        .model_export
+                        .is_some_and(|m| m.is_style_value(&dumped.manifest.file_name))
+                    {
+                        bail!(
+                            "{}: style XML was not written ({})",
+                            dumped.manifest.file_name,
+                            diagnostic.code
+                        );
+                    }
                     // A row fetched again after indexing may have changed.
                     // Never checkpoint a command the writer did not emit.
                     if context

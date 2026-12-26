@@ -67,16 +67,14 @@ pub fn validate<'a>(
     let mut failures = Vec::new();
     for command in commands {
         let mut check = |field, target: &str, expected| {
-            if let Some(code) = problem(index, target, expected) {
-                failures.push(Diagnostic {
-                    row: command.row,
-                    owner: command.owner.to_owned(),
-                    field,
-                    target: target.to_owned(),
-                    expected,
-                    code,
-                });
-            }
+            failures.extend(check_target(
+                index,
+                command.row,
+                command.owner,
+                field,
+                target,
+                expected,
+            ));
         };
         if command.group.uuid() != NIL_UUID {
             check(F_GROUP, command.group.uuid(), command_group::KIND);
@@ -91,6 +89,25 @@ pub fn validate<'a>(
     // Diagnostic's leading keys are source position and schema field ID.
     failures.sort_unstable();
     Err(InvalidReferences(failures).into())
+}
+
+/// Check one stored top-level reference against the completed name index.
+pub fn check_target(
+    index: &NameIndex,
+    row: usize,
+    owner: &str,
+    field: FieldId,
+    target: &str,
+    expected: &'static str,
+) -> Option<Diagnostic> {
+    problem(index, target, expected).map(|code| Diagnostic {
+        row,
+        owner: owner.to_owned(),
+        field,
+        target: target.to_owned(),
+        expected,
+        code,
+    })
 }
 
 fn problem(index: &NameIndex, target: &str, expected: &str) -> Option<ReferenceCode> {
