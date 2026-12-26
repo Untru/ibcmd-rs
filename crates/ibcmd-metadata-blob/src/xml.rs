@@ -46,6 +46,22 @@ impl Element {
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
         self.children.iter().filter(move |child| child.name == name)
     }
+    /// Absent means no edit. An explicit direct scalar must have one value.
+    pub fn explicit_scalar(&self, name: &str) -> Result<Option<&str>> {
+        let mut nodes = self.children.iter().filter(|child| child.name == name);
+        let Some(node) = nodes.next() else {
+            return Ok(None);
+        };
+        let nil = node.attr("nil").map(str::trim).is_some_and(|value| {
+            value == ibcmd_1c_text::xml_bool(true)
+                || ibcmd_1c_text::parse_1c_bool_flag(value) == Some(true)
+        });
+        if nodes.next().is_some() || !node.children.is_empty() || nil || node.text.trim().is_empty()
+        {
+            bail!("expected one scalar {name}");
+        }
+        Ok(Some(&node.text))
+    }
     /// A descendant by a path of local names (`&["Properties", "Name"]`).
     pub fn path(&self, path: &[&str]) -> Option<&Element> {
         let mut node = self;
