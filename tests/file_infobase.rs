@@ -7040,6 +7040,25 @@ fn editor_scalar_template_advances_owner_and_body_on_1150() {
     };
     use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
     use std::sync::Arc;
+
+    // The offline compiler permits one invocation per process. Other
+    // integration suites share this test binary and may already have used it.
+    const CHILD: &str = "IBCMD_TEST_FILE_TEMPLATE_1150_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file_infobase::editor_scalar_template_advances_owner_and_body_on_1150",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        ok(&output);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
     let dir = scratch("editor-template-owner");
     let source = ordinary_first_source(&dir, true);
     let root = source.join("Configuration.xml");
