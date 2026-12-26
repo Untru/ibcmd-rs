@@ -98,6 +98,7 @@ mod record_upgrade;
 mod register_main_filter;
 mod role_rights;
 mod root_command_interface;
+mod rows_overlay;
 mod source_parity_matrix;
 mod source_three_way_oracle;
 mod subsystem_apply_parity;

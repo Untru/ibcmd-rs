@@ -54,6 +54,16 @@ pub(crate) fn valid_rights(record: &str) -> bool {
 }
 
 pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Result<()> {
+    validate_body(plain, type_refs, false)
+}
+
+/// A source-stage overlay keeps the existing envelope and trailing members.
+/// It does not authorize an initial publication of the resulting row.
+pub fn validate_overlay_body(plain: &str) -> Result<()> {
+    validate_body(plain, &BTreeMap::new(), true)
+}
+
+fn validate_body(plain: &str, type_refs: &BTreeMap<String, String>, overlay: bool) -> Result<()> {
     let plain = plain.trim_start_matches('\u{feff}').trim();
     let envelope = fields(plain)?;
     let body = crate::blob::parse_declared_form_body(plain)?;
@@ -71,7 +81,14 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
             converted.layout.as_str()
         }
     };
-    validate_root_framing(layout, schema.allows_local_control_ids())?;
+    let source_controls = schema.allows_local_control_ids();
+    validate_framing(
+        layout,
+        source_controls,
+        overlay
+            && body.revision == crate::FormBodyRevision::V4
+            && kind == FormBodyRootKind::Classic,
+    )?;
     for (role, field) in schema.roles().iter().copied().zip(envelope) {
         use FormBodyFieldRole::*;
         match role {
@@ -233,14 +250,22 @@ pub(crate) fn root_prefix_schema(root: &[&str]) -> Option<FormRootPrefixSchema> 
 
 /// Complete root framing, separate from the exporter's tolerant suffix search.
 pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Result<()> {
-    let root = fields(layout).context("native root complete framing")?;
+    validate_framing(layout, source_controls, false)
+}
+
+fn validate_framing(layout: &str, source_controls: bool, source_overlay: bool) -> Result<()> {
+    let mut root = fields(layout).context("native root complete framing")?;
     let prefix = root_prefix_schema(&root)
         .context("managed-form root has an incomplete or unknown required prefix/child list")?;
-    let trailer = root
-        .get(prefix.trailer_start()..)
-        .context("managed-form root has no complete trailer")?;
+    let (header, trailer) = root.split_at_mut(prefix.trailer_start());
+    if source_overlay {
+        // Only the borrowed validation view changes. The compiler patches
+        // the original stream, including its original root marker.
+        let marker = header.first_mut().context("missing root marker")?;
+        *marker = ibcmd_form_schema::source_overlay_trailer_marker(marker, trailer);
+    }
     ensure!(
-        form_root_trailer_optional_blocks(root.first().copied(), trailer).is_some(),
+        form_root_trailer_optional_blocks(header.first().copied(), trailer).is_some(),
         "managed-form root has an unknown child/trailer layout"
     );
     let navigators = form_body::validate_required_root_records(&root, &prefix, source_controls)?;
