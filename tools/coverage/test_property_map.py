@@ -66,7 +66,34 @@ class ControlTests(TestCase):
         reversed_index = dict(reversed(self.inventory.items()))
         reordered = pm.controls(self.build, reversed_index)
         self.assertEqual(self.fields, reordered)
-        self.assertEqual(sum(map(len, self.fields.values())), 4602)
+        self.assertEqual(sum(map(len, self.fields.values())), 4614)
+
+    def test_nested_subsystems_are_read_but_not_used_as_edit_probes(self):
+        nested = {
+            "Subsystems/CovNetworkSubsystem/Subsystems/CovDeepChild.xml",
+            "Subsystems/CovNetworkSubsystem/Subsystems/CovDeepChild/Subsystems/CovDeepLeaf.xml",
+            "Subsystems/CovRightsTree/Subsystems/CovChildA.xml",
+            "Subsystems/CovRightsTree/Subsystems/CovChildB.xml",
+        }
+        for build in pm.pilot.BUILDS:
+            fields = pm.controls(build, self.inventory)
+            for name in ("UseOneCommand", "IncludeHelpInContents", "IncludeInCommandInterface"):
+                key = ("Subsystem", name)
+                values = fields[key]
+                with self.subTest(build=build, field=name):
+                    self.assertEqual({p for p in values if p.count("/") > 1}, nested)
+                    self.assertEqual(len({values[p]["uuid"] for p in nested}), 4)
+                    edits = list(pm.edit_cases(self.inventory[key], values))
+                    self.assertEqual([path for path, _ in edits], ["Subsystems/CovTemplate.xml"] * 2)
+
+    def test_missing_nested_subsystem_stops_the_inventory(self):
+        glob = Path.glob
+
+        def without_leaf(folder, pattern):
+            return (p for p in glob(folder, pattern) if p.name != "CovDeepLeaf.xml")
+
+        with patch.object(Path, "glob", without_leaf), self.assertRaisesRegex(ValueError, "CovDeepLeaf.xml"):
+            pm.controls(self.build, self.inventory)
 
     def test_refusals_and_unknown_truth_are_not_verified(self):
         case = dict(owner="Catalog", field="CodeLength", operation="saved_cf",
