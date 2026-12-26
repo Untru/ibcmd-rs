@@ -646,7 +646,115 @@ impl CommonCommandDescriptor {
         Ok((object.names()?, Self { object, profile }))
     }
 
+    pub fn diagnostics(
+        &self,
+        index: &export::NameIndex,
+        row: usize,
+    ) -> Vec<super::command_references::Diagnostic> {
+        use super::command_references::{CommandReferences, diagnostics};
+        use ibcmd_format_schema::common_command::{F_GROUP, F_PICTURE};
+        use ibcmd_ir::IrValue;
+        let (Some(IrValue::StoredCommandGroup(group)), Some(IrValue::StoredPicture(picture))) =
+            (self.object.get(F_GROUP), self.object.get(F_PICTURE))
+        else {
+            unreachable!("command storage decoder always provides group and picture")
+        };
+        diagnostics(
+            index,
+            CommandReferences {
+                row,
+                owner: &self.object.uuid,
+                group,
+                picture,
+            },
+        )
+    }
+
     /// This is the post-index boundary for command reference checks.
+    pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &CommandNames(&context.names),
+        )
+    }
+}
+
+/// Service references are already physical identities at the names pass.
+pub struct ServiceDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl ServiceDescriptor {
+    pub fn supports(kind: &str) -> bool {
+        matches!(
+            for_kind(kind),
+            Some(
+                IrCodec::ScheduledJob
+                    | IrCodec::EventSubscription
+                    | IrCodec::WebService
+                    | IrCodec::Bot
+            )
+        )
+    }
+
+    pub fn prepare(kind: &str, row: &Brace, version: &str) -> Result<(export::ObjectNames, Self)> {
+        let codec = for_kind(kind)
+            .filter(|_| Self::supports(kind))
+            .ok_or_else(|| anyhow!("unsupported service {kind}"))?;
+        let profile = super::profile_for_version(version)?;
+        let object = decode_row_ir(codec, row, profile, &RawUnresolvedResolver)?;
+        Ok((object.names()?, Self { object, profile }))
+    }
+
+    pub fn diagnostics(
+        &self,
+        index: &export::NameIndex,
+        row: usize,
+    ) -> Vec<super::command_references::Diagnostic> {
+        use super::command_references::check_target;
+        use ibcmd_format_schema::{common_module, common_picture, xdto_package};
+        use ibcmd_ir::{
+            command_storage::PictureSourceIr,
+            ir::{IrValue, XdtoPackageRef},
+        };
+        let mut failures = Vec::new();
+        for (&field, value) in &self.object.fields {
+            let mut check = |target: &str, expected| {
+                failures.extend(check_target(
+                    index,
+                    row,
+                    &self.object.uuid,
+                    field,
+                    target,
+                    expected,
+                ))
+            };
+            match value {
+                IrValue::Handler { module, method }
+                    if module != super::brace::NIL_UUID || !method.is_empty() =>
+                {
+                    check(module, common_module::KIND)
+                }
+                IrValue::XdtoPackages(items) => {
+                    for item in items {
+                        if let XdtoPackageRef::Uuid(uuid) = item {
+                            check(uuid, xdto_package::KIND);
+                        }
+                    }
+                }
+                IrValue::StoredPicture(picture) => {
+                    if let PictureSourceIr::Uuid(uuid) = picture.source() {
+                        check(uuid, common_picture::KIND);
+                    }
+                }
+                _ => {}
+            }
+        }
+        failures
+    }
+
     pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
         ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
             &self.object,
@@ -779,10 +887,6 @@ impl DeferredDescriptor {
                 ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
             }
             IrCodec::CommandGroup
-            | IrCodec::Bot
-            | IrCodec::WebService
-            | IrCodec::ScheduledJob
-            | IrCodec::EventSubscription
             | IrCodec::DefinedType
             | IrCodec::SessionParameter
             | IrCodec::Constant
