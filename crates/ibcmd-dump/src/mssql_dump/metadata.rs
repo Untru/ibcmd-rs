@@ -600,10 +600,11 @@ fn classify_object_fields(
     // A palette has one color tuple after the header. Its audit text may
     // use an older spelling. Check EDS exclusion on the retained tree so
     // the style codec can consume the original tuple without a second parse.
-    let palette = code == 0 && header_index == Some(1) && fields.len() == 3 && {
-        let color = fields[2].trim();
-        color.starts_with("{3,") || super::form::layout_8_5_1::palette_color_8_5_1(color).is_some()
-    };
+    let palette = code == 0
+        && header_index == Some(1)
+        && fields.len() == 3
+        && (field_starts_with(fields.get(2), "{3,")
+            || super::form::layout_8_5_1::palette_color_8_5_1(fields[2].trim()).is_some());
     // ExternalDataSource children share code 0 with IntegrationService and a
     // form descriptor, and code 11 is otherwise unused. Their measured body
     // layouts decide before the IntegrationService fallback; a measured shape
