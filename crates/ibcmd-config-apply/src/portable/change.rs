@@ -77,6 +77,7 @@ pub struct ChangeContext {
 enum FlagTarget {
     File,
     PostgreSql,
+    SqlServer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +139,19 @@ impl ChangeContext {
         target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
     ) -> Self {
         self.with_flag_target(FlagTarget::PostgreSql, target)
+    }
+
+    pub(crate) fn with_mssql_module_flag(
+        mut self,
+        target: crate::mssql_platform_profile::MssqlNativePlatformProfile,
+    ) -> Self {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
+        self.flag_target = matches!(
+            (self.profile, target),
+            (BootstrapProfile::Platform85, Native::Platform8_5_1_1529)
+        )
+        .then_some(FlagTarget::SqlServer);
+        self
     }
 
     fn with_flag_target(
@@ -429,6 +443,11 @@ pub fn plan_change(
         (Some(FlagTarget::PostgreSql), StoredTimestamp::PostgreSql(_)) => {
             super::check::selected_module_flag(source, context.profile, "PostgreSQL")?
         }
+        (Some(FlagTarget::SqlServer), StoredTimestamp::SqlServer(_))
+            if context.structural.is_none() && context.retained_template_omission.is_none() =>
+        {
+            super::check::selected_module_flag(source, context.profile, "SQL Server")?
+        }
         _ => None,
     };
     let mut help = Vec::new();
@@ -478,9 +497,11 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
-    if let Some(owner) = flag_owner {
-        // Both full and selected imports can restage unchanged records.
-        // Keep their stored parts and clocks from the active generation.
+    if let Some(owner) = flag_owner
+        && !matches!(now, StoredTimestamp::SqlServer(_))
+    {
+        // File and PostgreSQL preserve unchanged parts and their clocks.
+        // The SQL Server transaction copies all four rows with both staged clocks.
         output.staged.retain(|row| {
             row.name.eq_ignore_ascii_case(&owner)
                 || row.name.eq_ignore_ascii_case(configuration_rows::VERSIONS)

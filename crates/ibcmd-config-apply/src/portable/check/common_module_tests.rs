@@ -7,6 +7,7 @@ use crate::{
     mssql_config_apply::first_route_tests::{
         repair_stage, scheduled_job_stage_profile, stage_profile,
     },
+    mssql_platform_profile::MssqlNativePlatformProfile as Native,
     portable::{
         ChangeContext, ExistingStructuralBuild, PublicationPlan, StructuralFacts, plan_change,
     },
@@ -235,7 +236,10 @@ fn assert_flag_result(source: &ConfigurationSnapshot, owner: &str, published: &P
     );
     assert_eq!(source.active.len(), output.active.len());
     for old in &source.active {
-        let expected = if old.name == owner || old.name == "versions" {
+        // SQL Server copies all four ConfigSave rows, including both fresh service clocks.
+        let copy_service = matches!(old.creation, StoredTimestamp::SqlServer(_))
+            && matches!(old.name.as_str(), "root" | "version");
+        let expected = if old.name == owner || old.name == "versions" || copy_service {
             source
                 .staged
                 .iter()
@@ -276,7 +280,13 @@ fn selected_sql(
             compile_common_module_descriptor_blob(&row.bytes, edited.as_bytes()).unwrap();
         replace_bytes(row, compiled.blob);
     }
-    let initial = StoredTimestamp::PostgreSql("2026-11-30T00:00:00.000000 AD".into());
+    let initial = match now {
+        StoredTimestamp::PostgreSql(_) => {
+            StoredTimestamp::PostgreSql("2026-11-30T00:00:00.000000 AD".into())
+        }
+        StoredTimestamp::SqlServer(_) => StoredTimestamp::SqlServer("4026-11-30T00:00:00".into()),
+        StoredTimestamp::File(_) => unreachable!(),
+    };
     let original = publish(seed, profile, &initial);
     let xml = if before { edited } else { module(MODULE) };
     let mut source = select_module(original, &xml, edit_body);
@@ -441,6 +451,42 @@ fn postgres_requires_a_matching_build_and_a_selected_module() {
     assert_sql_rejections(source, &owner, |candidate| {
         postgres_plan(candidate, Platform85, None, "8.5.1.1150", &now)
     });
+}
+
+fn mssql_plan(
+    source: &ConfigurationSnapshot,
+    target: Native,
+    now: &StoredTimestamp,
+) -> anyhow::Result<PublicationPlan> {
+    let context = ChangeContext::verified(source, "held-mssql".into(), Platform85, false)?
+        .with_mssql_service_refresh()
+        .with_mssql_module_flag(target);
+    plan_change(source, &context, now)
+}
+
+#[test]
+fn mssql_publishes_selected_module_flag_on_1529() {
+    let now = StoredTimestamp::SqlServer("4026-12-01T23:00:00".into());
+    for before in [true, false] {
+        let (source, owner) = selected_sql(Platform85, &now, before, false);
+        assert_eq!(source.staged.len(), 4);
+        let published = mssql_plan(&source, Native::Platform8_5_1_1529, &now).unwrap();
+        assert_flag_result(&source, &owner, &published);
+    }
+}
+
+#[test]
+fn mssql_requires_a_selected_module_and_the_1529_build() {
+    let now = StoredTimestamp::SqlServer("4026-12-01T23:00:00".into());
+    let (source, owner) = selected_sql(Platform85, &now, true, false);
+    for target in [Native::Platform8_5_1_1150, Native::Platform8_3_27_2214] {
+        assert!(mssql_plan(&source, target, &now).is_err());
+    }
+    let plan =
+        |candidate: &ConfigurationSnapshot| mssql_plan(candidate, Native::Platform8_5_1_1529, &now);
+    let (mixed, _) = selected_sql(Platform85, &now, true, true);
+    assert!(plan(&mixed).is_err());
+    assert_sql_rejections(source, &owner, plan);
 }
 
 fn assert_sql_rejections(

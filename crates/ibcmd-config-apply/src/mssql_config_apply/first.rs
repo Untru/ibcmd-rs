@@ -340,6 +340,9 @@ fn plan_portable(
                 profile,
                 has_nodes && service_registration.is_none(),
             )?;
+            if mode == Mode::ExistingModule && !has_nodes {
+                context = context.with_mssql_module_flag(options.platform_profile);
+            }
             if mode == Mode::ExistingModule
                 && options
                     .platform_profile
