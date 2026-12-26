@@ -1290,3 +1290,86 @@ fn explicit_catalog_edit_survives_reload() {
     }
     common::assert_tree_eq(&tree, &back);
 }
+
+#[test]
+fn stored_scalar_forward_and_reverse_preserve_tree() {
+    let coverage =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures/coverage");
+    for profile in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let combined = coverage.join(profile).join("combined");
+        let encoded = fs::read_to_string(combined.join("configuration.cf.b64")).unwrap();
+        let mut base = fresh_output("scalar-base", "cf");
+        fs::write(&*base, ibcmd_1c_text::decode_base64_mime(&encoded).unwrap()).unwrap();
+        let run = |verb: &str, input: &Path, output: &Path, source: Option<&Path>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            command
+                .args(["--telemetry", "cf", verb, "--platform", profile])
+                .arg(input)
+                .arg(output);
+            if let Some(source) = source {
+                command.arg("--base").arg(source);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{profile} {verb}: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let tree = common::temp_dir("scalar-input");
+        run("export", &base, &tree, None);
+        // Give each transition its own owner UUID. This checks every probe
+        // in two CF updates per build, without mixing edits on one owner.
+        let mut changes = Vec::new();
+        for probe in include_str!("../tools/coverage/property_probes.txt").lines() {
+            let path = tree.join(probe);
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let (name, _) = stem.strip_prefix("Cov").unwrap().split_once('_').unwrap();
+            let original = fs::read_to_string(&path).unwrap();
+            let template = fs::read_to_string(path.with_file_name("CovTemplate.xml")).unwrap();
+            let value = |document: &str| {
+                ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(document.as_bytes())
+                    .unwrap()
+                    .object()
+                    .unwrap()
+                    .path(&["Properties", name])
+                    .unwrap()
+                    .text
+                    .clone()
+            };
+            let tag = |v: String| format!("<{name}>{v}</{name}>");
+            let edited = original.replacen(&tag(value(&original)), &tag(value(&template)), 1);
+            assert_ne!(edited, original, "{profile}/{probe}");
+            changes.push((path, edited, original));
+        }
+        assert_eq!(changes.len(), 188);
+        let relative = "Catalogs/CovTemplate.xml";
+        let path = tree.join(relative);
+        let original = fs::read_to_string(&path).unwrap();
+        let edited = original.replacen(
+            "<DescriptionLength>25</DescriptionLength>",
+            "<DescriptionLength>10</DescriptionLength>",
+            1,
+        );
+        assert_ne!(edited, original);
+        changes.push((path, edited, original));
+        for reverse in [false, true] {
+            for (path, edited, original) in &changes {
+                fs::write(path, if reverse { original } else { edited }).unwrap();
+            }
+            let next = fresh_output("scalar-updated", "cf");
+            let back = common::temp_dir("scalar-check");
+            run("load", &tree, &next, Some(&base));
+            run("export", &next, &back, None);
+            for dir in [&tree, &back] {
+                let index = dir.join("ConfigDumpInfo.xml");
+                if index.exists() {
+                    fs::remove_file(index).unwrap();
+                }
+            }
+            common::assert_tree_eq(&tree, &back);
+            base = next;
+        }
+    }
+}

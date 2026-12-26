@@ -1569,10 +1569,7 @@ pub fn patch_metadata_header_blob(
         ibcmd_schema::metadata_kind::RECALCULATION_KIND => {
             patch_recalculation_metadata_text(text, &properties, xml)?
         }
-        ibcmd_schema::metadata_kind::CATALOG_KIND => {
-            patch_catalog_metadata_text(text, &properties, xml)?
-        }
-        _ => patch_simple_metadata_header_text(text, &properties)?,
+        _ => stored_scalar::patch(text, &properties, xml)?,
     };
     let plain = patched.into_bytes();
     let blob = deflate_raw(&plain)?;
@@ -6302,134 +6299,232 @@ fn patch_simple_metadata_header_text(
     Ok(text)
 }
 
-/// Patch only the named owner scalars. A full rebuild would discard parts
-/// of the stored row that a catalog XML does not describe.
-fn patch_catalog_metadata_text(
-    mut text: String,
-    properties: &SimpleMetadataXmlProperties,
-    xml: &[u8],
-) -> Result<String> {
-    use anyhow::bail;
-    use ibcmd_format_schema::{SlotAccounting, catalog};
+/// Edit the original spans: reconstructing an owner from its XML can lose
+/// unrepresented fields, historical revision tags and child collections.
+mod stored_scalar {
+    use std::ops::Range;
+
+    use anyhow::{Context, Result, bail, ensure};
+    use ibcmd_format_schema::{
+        ObjectKind, ProfileId, ResolvedSchema, RevisionSpec, SlotAccounting, ValueKind,
+        basic_feature, basic_form, catalog,
+    };
     use ibcmd_ir::{
+        db_object_codec::db_wire_spec,
         ir::IrValue,
         md_header::{MdObjectHeader, ObjectBelonging},
     };
     use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize};
+    use ibcmd_schema::metadata_kind::COMMON_FORM_KIND;
 
-    let doc = xml::MetadataXml::parse(xml)?;
-    let props = doc
-        .object()?
-        .child("Properties")
-        .context("Catalog.Properties missing")?;
-    let fields = catalog::CATALOG
-        .fields
-        .iter()
-        .filter(|field| {
-            matches!(
-                field.id,
-                catalog::F_CHECK_UNIQUE
-                    | catalog::F_AUTONUMBERING
-                    | catalog::F_CODE_LENGTH
-                    | catalog::F_LEVEL_COUNT
-            ) && props.child(field.xml.tag).is_some()
-        })
-        .collect::<Vec<_>>();
-    if fields.is_empty() {
-        return patch_simple_metadata_header_text(text, properties);
-    }
-    let names = fields
-        .iter()
-        .map(|field| field.xml.tag)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let error = || format!("cannot patch Catalog properties {names}");
-    let start = text.len() - text.trim_start_matches('\u{feff}').trim_start().len();
-    let root = scan_braced_fields(&text, start).with_context(error)?;
-    let [tag, owner, count, collections @ ..] = root.as_slice() else {
-        bail!("{}: malformed row", error());
+    use super::{
+        SimpleMetadataXmlProperties, patch_simple_metadata_header_text, scan_braced_fields, xml,
     };
-    ensure!(
-        &text[tag.clone()] == catalog::ROW_TAG
-            && text[count.clone()].parse::<usize>().ok() == Some(collections.len()),
-        "{}: invalid catalog envelope",
-        error()
-    );
-    let slots = scan_braced_fields(&text, owner.start).with_context(error)?;
-    let revision = slots
-        .first()
-        .and_then(|tag| catalog::owner_revision(&text[tag.clone()], slots.len()))
-        .with_context(|| format!("{}: unsupported catalog owner revision or arity", error()))?;
-    let header = revision
-        .slot(&slots, SlotAccounting::WrappedHeader)
-        .with_context(error)?;
-    let header = parse_row_strict(&text.as_bytes()[header.clone()]).with_context(error)?;
-    let header = MdObjectHeader::decode(&header).with_context(error)?;
-    ensure!(
-        header.uuid.eq_ignore_ascii_case(&properties.uuid),
-        "{}: owner UUID mismatch",
-        error()
-    );
-    if header.belonging == ObjectBelonging::Adopted {
-        return patch_simple_metadata_header_text(text, properties);
+
+    type Span = Range<usize>;
+
+    fn revision<'a>(
+        text: &str,
+        slots: &[Span],
+        layouts: &'a [RevisionSpec],
+    ) -> Result<&'a RevisionSpec> {
+        let tag = slots.first().context("missing revision tag")?;
+        layouts
+            .iter()
+            .find(|r| r.arity == slots.len() && r.revision_tag == &text[tag.clone()])
+            .context("unsupported owner revision or arity")
     }
 
-    let mut edits = Vec::new();
-    for field in fields {
-        let name = field.xml.tag;
-        let mut nodes = props.children_named(name);
-        let node = nodes.next().context("missing catalog property")?;
-        ensure!(
-            nodes.next().is_none() && node.children.is_empty() && !node.is_nil(),
-            "expected one scalar Catalog.{name}"
-        );
-        let slot = revision
-            .slot(&slots, SlotAccounting::Field(field.id))
-            .with_context(|| format!("no stored slot for Catalog.{name}"))?;
-        let old = &text[slot.clone()];
-        let value = IrValue::parse_text(field.value_kind, Some(&node.text))
-            .with_context(|| format!("invalid Catalog.{name}"))?;
-        let wire = match value {
-            IrValue::Bool(b) if ibcmd_1c_text::parse_1c_bool_flag(old).is_some() => Brace::flag(b),
-            IrValue::Int(n) => {
-                // Both catalog integers use canonical u32 in the business
-                // object XML codec, while the general IR accepts i64.
+    fn header(text: &str, slots: &[Span], layout: &RevisionSpec) -> Result<MdObjectHeader> {
+        if let Some(span) = layout
+            .slot(slots, SlotAccounting::Header)
+            .or_else(|| layout.slot(slots, SlotAccounting::WrappedHeader))
+        {
+            return MdObjectHeader::decode(&parse_row_strict(&text.as_bytes()[span.clone()])?);
+        }
+        if let Some(span) = layout.slot(slots, SlotAccounting::AttributeBody) {
+            let body = scan_braced_fields(text, span.start)?;
+            let layout = revision(text, &body, basic_feature::BODY_REVISIONS)?;
+            return header(text, &body, layout);
+        }
+        let typed = layout.slots.iter().zip(slots).find_map(|(slot, span)| {
+            matches!(slot, SlotAccounting::TypedHeader(_)).then_some(span)
+        });
+        let inner = scan_braced_fields(text, typed.context("missing owner header")?.start)?;
+        let layout = revision(
+            text,
+            &inner,
+            std::slice::from_ref(&basic_feature::TYPED_HEADER),
+        )?;
+        header(text, &inner, layout)
+    }
+
+    fn wire(kind: ValueKind, old: &str, input: &str) -> Result<String> {
+        match kind {
+            ValueKind::Bool => {
                 ensure!(
-                    u32::try_from(n).is_ok() && n.to_string() == node.text,
-                    "Catalog.{name} must be a canonical u32"
+                    ibcmd_1c_text::parse_1c_bool_flag(old).is_some(),
+                    "invalid stored boolean"
                 );
-                let previous = old
-                    .parse::<i64>()
-                    .with_context(|| format!("invalid stored Catalog.{name}"))?;
-                ensure!(previous >= 0, "negative stored Catalog.{name}");
-                if previous == n {
-                    continue;
-                }
-                Brace::num(n)
+                let IrValue::Bool(flag) = IrValue::parse_text(kind, Some(input))? else {
+                    bail!("expected boolean")
+                };
+                Ok(serialize(&Brace::flag(flag)))
             }
-            _ => bail!("unsupported stored value or edit for Catalog.{name}"),
-        };
-        let new = serialize(&wire);
-        if old != new {
-            edits.push((slot.clone(), new));
+            ValueKind::Int | ValueKind::UInt => {
+                // The owner XML codecs use canonical nonnegative lengths
+                // and counts, even for fields modeled as signed by the IR.
+                let previous = old.parse::<u32>().context("invalid stored integer")?;
+                let next = input
+                    .parse::<u32>()
+                    .context("expected an unsigned integer")?;
+                ensure!(next.to_string() == input, "expected a canonical u32");
+                Ok(if previous == next { old } else { input }.to_owned())
+            }
+            ValueKind::Enum(map) => {
+                let previous = map.from_brace(old).context("invalid stored enumeration")?;
+                if previous.xml == Some(input) {
+                    return Ok(old.to_owned());
+                }
+                Ok(map
+                    .from_xml(Some(input))
+                    .context("invalid XML enumeration")?
+                    .brace
+                    .to_owned())
+            }
+            _ => bail!("not a direct scalar"),
         }
     }
-    // Replacing right to left keeps offsets valid when a number changes width.
-    edits.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
-    for (span, new) in edits {
-        text.replace_range(span, &new);
-    }
-    if header.name == properties.name
-        && header.comment == properties.comment
-        && header
-            .synonym
+
+    pub(super) fn patch(
+        mut text: String,
+        properties: &SimpleMetadataXmlProperties,
+        xml: &[u8],
+    ) -> Result<String> {
+        let kind = properties.kind.as_str();
+        let owner = ObjectKind::ALL
             .iter()
-            .map(|(lang, content)| (lang, content))
-            .eq(properties.synonyms.iter().map(|s| (&s.lang, &s.content)))
-    {
-        return Ok(text);
+            .copied()
+            .find(|k| k.xml_name() == kind);
+        if ibcmd_schema::configuration_root::child_xml_kind(kind).is_none()
+            || (owner.is_none() && kind != COMMON_FORM_KIND)
+        {
+            return patch_simple_metadata_header_text(text, properties);
+        }
+        let doc = xml::MetadataXml::parse(xml)?;
+        let props = doc
+            .object()?
+            .child("Properties")
+            .context("missing Properties")?;
+        let profile = doc.version().and_then(ProfileId::from_xml_version);
+        let Some(profile @ (ProfileId::V8_3_27 | ProfileId::V8_5_1)) = profile else {
+            return patch_simple_metadata_header_text(text, properties);
+        };
+        let schema = owner.map(|owner| ResolvedSchema::resolve_cached(owner, profile));
+        let fields: Vec<_> = schema
+            .into_iter()
+            .flat_map(ResolvedSchema::direct_scalars)
+            .filter(|f| props.child(f.xml.tag).is_some())
+            .collect();
+        let form_commands =
+            kind == COMMON_FORM_KIND && props.child(basic_form::COMMON_FORM_COMMANDS).is_some();
+        if fields.is_empty() && !form_commands {
+            return patch_simple_metadata_header_text(text, properties);
+        }
+        let error = || {
+            format!(
+                "cannot patch {kind} properties {}",
+                if form_commands {
+                    basic_form::COMMON_FORM_COMMANDS.to_owned()
+                } else {
+                    fields
+                        .iter()
+                        .map(|f| f.xml.tag)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            )
+        };
+        let start = text.len() - text.trim_start_matches('\u{feff}').trim_start().len();
+        let root = scan_braced_fields(&text, start).with_context(error)?;
+        let [tag, owner, count, collections @ ..] = root.as_slice() else {
+            bail!("{}: malformed row", error());
+        };
+        ensure!(
+            &text[tag.clone()] == catalog::ROW_TAG
+                && text[count.clone()].parse::<usize>().ok() == Some(collections.len()),
+            "{}: invalid owner envelope",
+            error()
+        );
+        let slots = scan_braced_fields(&text, owner.start).with_context(error)?;
+        let mut targets = Vec::new();
+        let header = if form_commands {
+            // Use the outer wrapper here. Its command flag does not belong
+            // to the wrapped BasicForm descriptor.
+            let atoms: Vec<_> = slots.iter().map(|s| (s, &text[s.clone()])).collect();
+            let wrapper = basic_form::common_form_wrapper(&atoms, |(_, atom)| Some(*atom))
+                .filter(|w| w.tail.is_empty())
+                .with_context(error)?;
+            let record = parse_row_strict(wrapper.record.1.as_bytes())?;
+            let form = ibcmd_ir::brace_codec::decode_form_descriptor_row(
+                &record,
+                ObjectKind::FormDescriptor,
+                profile,
+            )?;
+            targets.push((
+                basic_form::COMMON_FORM_COMMANDS,
+                ValueKind::Bool,
+                wrapper.commands.0,
+            ));
+            form.header.with_context(error)?
+        } else {
+            let schema = schema.with_context(error)?;
+            let layouts = db_wire_spec(schema.kind)
+                .map(|s| s.owner_revisions)
+                .unwrap_or_else(|| std::slice::from_ref(&schema.revision));
+            let layout = revision(&text, &slots, layouts).with_context(error)?;
+            for field in &fields {
+                let span = layout
+                    .slot(&slots, SlotAccounting::Field(field.id))
+                    .with_context(|| format!("no stored slot for {kind}.{}", field.xml.tag))?;
+                targets.push((field.xml.tag, field.value_kind, span));
+            }
+            header(&text, &slots, layout).with_context(error)?
+        };
+        ensure!(
+            header.uuid.eq_ignore_ascii_case(&properties.uuid),
+            "{}: owner UUID mismatch",
+            error()
+        );
+        if header.belonging == ObjectBelonging::Adopted {
+            return patch_simple_metadata_header_text(text, properties);
+        }
+        let mut edits = Vec::new();
+        for (name, kind_of_value, span) in targets {
+            let input = props.explicit_scalar(name)?.with_context(error)?;
+            let old = &text[span.clone()];
+            let new = wire(kind_of_value, old, input)
+                .with_context(|| format!("invalid {kind}.{name}"))?;
+            if old != new {
+                edits.push((span.clone(), new));
+            }
+        }
+        edits.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        for (span, new) in edits {
+            text.replace_range(span, &new);
+        }
+        if header.name == properties.name
+            && header.comment == properties.comment
+            && header
+                .synonym
+                .iter()
+                .map(|(lang, content)| (lang, content))
+                .eq(properties.synonyms.iter().map(|s| (&s.lang, &s.content)))
+        {
+            return Ok(text);
+        }
+        patch_simple_metadata_header_text(text, properties)
     }
-    patch_simple_metadata_header_text(text, properties)
 }
 
 fn patch_recalculation_metadata_text(
@@ -7666,6 +7761,35 @@ mod tests {
                 row(revision.revision_tag, "0", "11", "2")
             );
             assert_eq!(patch(&original, "")?, original);
+            for invalid in [
+                "<DescriptionLength/>",
+                "<DescriptionLength> </DescriptionLength>",
+                "<DescriptionLength>10</DescriptionLength><DescriptionLength>20</DescriptionLength>",
+                "<DescriptionLength nil=\"true\">10</DescriptionLength>",
+                "<DescriptionLength><Value>10</Value></DescriptionLength>",
+                "<DescriptionLength>4294967296</DescriptionLength>",
+                "<CodeType>Unknown</CodeType>",
+                "<CodeType>string</CodeType>",
+            ] {
+                assert!(patch(&original, invalid).is_err(), "{invalid}");
+            }
+            let other = original.replace(uuid, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb");
+            let change = "<DescriptionLength>10</DescriptionLength>";
+            assert!(format!("{:#}", patch(&other, change).unwrap_err()).contains("UUID"));
+            assert!(
+                patch(
+                    &row(revision.revision_tag, "2", "9", "2"),
+                    "<CheckUnique>true</CheckUnique>"
+                )
+                .is_err()
+            );
+            let mut borrowed = header.clone();
+            borrowed.belonging = ibcmd_ir::md_header::ObjectBelonging::Adopted;
+            let adopted = original.replace(
+                &wrapped,
+                &format!("{{0,{}}}", serialize(&borrowed.encode()?)),
+            );
+            assert_eq!(patch(&adopted, change)?, adopted);
             let raised = patch(&original, "<LevelCount>3</LevelCount>")?;
             assert_eq!(raised, row(revision.revision_tag, "1", "9", "3"));
             assert_eq!(patch(&raised, "<LevelCount>2</LevelCount>")?, original);

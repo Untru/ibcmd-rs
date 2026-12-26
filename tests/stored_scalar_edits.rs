@@ -157,7 +157,9 @@ fn edits_and_restores_each_saved_scalar() -> Result<()> {
             .context("XML version")?;
         let cf = decode_base64_mime(&fs::read_to_string(root.join("configuration.cf.b64"))?)
             .context("saved CF")?;
-        ensure!(manifest["configuration_cf"]["decoded_sha256"] == hex_sha256(&cf));
+        ensure!(
+            manifest["configuration_cf"]["decoded_sha256"] == hex_sha256(&cf).to_ascii_lowercase()
+        );
         let limits = ResourceLimits::for_input_bytes(cf.len() as u64);
         let archive = decode_packed_archive(
             Cursor::new(cf),

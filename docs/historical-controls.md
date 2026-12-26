@@ -56,3 +56,36 @@ This comparison checks inventory identity. It does not evaluate historical
 guards, recover defaults, rerun the dictionary measurement or demonstrate
 a successful edit. Stored values and write outcomes require separate
 [per-profile measurements](property-map.md).
+
+## Explicit edits on saved data
+
+With the pinned submodule present, run the two tests together.
+
+```sh
+cargo test --locked -p ibcmd-rs --no-default-features --test integration --test cf_load stored_scalar
+cargo test --locked -p ibcmd-metadata-blob --lib catalog_descriptor_patch_preserves_unedited_bytes_and_rejects_bad_values
+```
+
+The three combined fixtures at `e8f9acadd3e3525812bcaa44693cd25e71905404`
+are 8.3.27.2214, 8.5.1.1150 and 8.5.1.1529. On each build the 163 controls
+give 188 transitions because some enumerations have several probes.
+
+* The [descriptor test](../tests/stored_scalar_edits.rs) uses the stored atom
+  from another platform-saved variant as the witness. It compares the entire
+  parsed row against the original with that one atom replaced, then restores
+  the original row. Before the writer change, 498 of 564 forward checks failed
+  on `58fc7b5b4`. This is a different unit of measurement from the 163 edits
+  per build in the original property map.
+* The [CF test](../tests/cf_load.rs) changes each probe to the template value
+  in its own XML file and edits Catalog.DescriptionLength from 25 to 10 on the
+  template itself. It loads the batch over the saved CF, exports it, restores
+  the XML over the **changed** CF and exports again. Each comparison checks all
+  paths and bytes except ConfigDumpInfo.xml. A failure in one edit fails the
+  batch. These are six CF loads, not 564 separate CLI runs.
+* The catalog unit test checks byte preservation, including opaque data,
+  both declared revisions, malformed edits, owner identity and adoption.
+
+These tests cover existing ordinary descriptors. The complete edited CF has
+no independently produced platform counterpart. Its readback is performed
+by ibcmd-rs. The measurements do not certify omitted-property defaults,
+changes to referenced objects or bodies, or acceptance by a running platform.
