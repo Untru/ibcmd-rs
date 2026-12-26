@@ -652,6 +652,35 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
                 XdtoPackageRef::Namespace(pkg_id.into())
             ]))
         );
+        let (_, service) =
+            ibcmd_metadata_model::metadata_model::export::ServiceDescriptor::prepare(
+                web_service::KIND,
+                &row,
+                profile.xml_version(),
+            )
+            .unwrap();
+        let mut names = NameIndex::default();
+        names.add_named_child("CommonModule.Other", second);
+        let errors = service.diagnostics(&names, 7);
+        use ibcmd_metadata_model::metadata_model::command_references::ReferenceCode;
+        assert_eq!(errors.len(), 2);
+        assert_eq!(
+            (errors[0].target.as_str(), errors[0].code),
+            (pkg_id, ReferenceCode::MissingTarget)
+        );
+        assert_eq!(
+            (errors[1].target.as_str(), errors[1].code),
+            (second, ReferenceCode::WrongKind)
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|d| d.row == 7 && d.field == web_service::F_XDTO_PACKAGES && d.owner == ws_id)
+        );
+        let mut complete = NameIndex::default();
+        complete.add_named_child("XDTOPackage.SyntheticPkg", pkg_id);
+        complete.add_named_child("XDTOPackage.Second", second);
+        assert!(service.diagnostics(&complete, 7).is_empty());
         // Verify object_names collects nested Operation + Parameter without requiring resolver!
         let names = object_names("WebService", &row).unwrap();
         assert_eq!(names.full_name, "WebService.OrderGateway");
@@ -950,6 +979,18 @@ fn bot_round_trips_predefined_and_pictures() {
         );
         assert!(mdo.contains("<predefined>true</predefined>"));
         assert!(mdo.contains("CommonPicture.BotAvatar"));
+        let (_, bot) = ibcmd_metadata_model::metadata_model::export::ServiceDescriptor::prepare(
+            bot::KIND,
+            &row,
+            profile.xml_version(),
+        )
+        .unwrap();
+        let mut index = NameIndex::default();
+        let errors = bot.diagnostics(&index, 3);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].target, pic_id);
+        index.add_named_child("CommonPicture.BotAvatar", pic_id);
+        assert!(bot.diagnostics(&index, 3).is_empty());
         let names = object_names("Bot", &row).unwrap();
         assert_eq!(names.full_name, "Bot.NotifyBot");
     }
