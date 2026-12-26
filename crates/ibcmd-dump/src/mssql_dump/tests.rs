@@ -19764,6 +19764,37 @@ fn resolves_register_code8_reference_as_dimension() {
 }
 
 #[test]
+fn catalog_attribute_v3_keeps_the_qualified_reference() {
+    let uuid = "11111111-2222-4222-8222-111111111111";
+    let row = r#"{GROUP,1,{{3,{27,{2,{3,{1,0,UUID},"Memo",{0},"",0,0,00000000-0000-0000-0000-000000000000,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},0,0,1},0}}"#.replace("UUID",uuid).replace("GROUP",CATALOG_ATTRIBUTE_GROUP_UUID);
+    let resolve = |text: &str| {
+        let marker = text.find("{1,0,").unwrap();
+        let child = parse_metadata_header_from_text(text, uuid).unwrap();
+        standalone_child_reference(
+            "Catalog",
+            "Entries",
+            text,
+            marker,
+            &child,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+    };
+    assert_eq!(
+        resolve(&row).as_deref(),
+        Some("Catalog.Entries.Attribute.Memo")
+    );
+    assert_eq!(resolve(&row.replace(",0,0,1},0}}", ",0,0,1,0},0}}")), None);
+    assert_eq!(
+        resolve(&row.replace(
+            CATALOG_ATTRIBUTE_GROUP_UUID,
+            CATALOG_COMMAND_COLLECTION_UUID
+        )),
+        None
+    );
+}
+
+#[test]
 fn resolves_dataprocessor_code27_attribute_reference() {
     let attribute_uuid = "11111111-2222-4222-8222-111111111111";
     let text = format!(
