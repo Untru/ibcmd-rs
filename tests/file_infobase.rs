@@ -7041,24 +7041,6 @@ fn editor_scalar_template_advances_owner_and_body_on_1150() {
     use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
     use std::sync::Arc;
 
-    // The offline compiler permits one invocation per process. Other
-    // integration suites share this test binary and may already have used it.
-    const CHILD: &str = "IBCMD_TEST_FILE_TEMPLATE_1150_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "file_infobase::editor_scalar_template_advances_owner_and_body_on_1150",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        ok(&output);
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        return;
-    }
-
     let dir = scratch("editor-template-owner");
     let source = ordinary_first_source(&dir, true);
     let root = source.join("Configuration.xml");
@@ -7105,17 +7087,29 @@ fn editor_scalar_template_advances_owner_and_body_on_1150() {
     let i = TEMPLATES.iter().position(|t| t.2 == "txt").unwrap();
     let body = format!("CommonTemplates/{}/Ext/Template.txt", TEMPLATES[i].0);
     fs::write(source.join(&body), CHANGED[i]).unwrap();
-    let plan = file_import::prepare(
-        &db,
-        &source,
-        &Selection {
-            files: vec![body.clone()],
-            ..Default::default()
-        },
-        platform::parse_flag("8.5.1.1150").unwrap(),
-    )
-    .unwrap();
+    let prepare = || {
+        file_import::prepare(
+            &db,
+            &source,
+            &Selection {
+                files: vec![body.clone()],
+                ..Default::default()
+            },
+            platform::parse_flag("8.5.1.1150").unwrap(),
+        )
+        .unwrap()
+    };
+    let file = db.join("1Cv8.1CD");
+    let original = fs::read(&file).unwrap();
+    // Reject a stale preview, then prepare the new bytes in the same server.
+    let preview = prepare();
+    assert!(preview.summary().ready);
+    let replacement = b"\xef\xbb\xbfsecond edit\r\n";
+    fs::write(source.join(&body), replacement).unwrap();
+    assert!(preview.publish(&db).is_err());
+    let plan = prepare();
     assert!(plan.summary().ready);
+    assert_eq!(fs::read(&file).unwrap(), original);
     plan.publish(&db).unwrap();
     ok(&run_without_platform(&[
         "--telemetry".into(),
@@ -7136,7 +7130,7 @@ fn editor_scalar_template_advances_owner_and_body_on_1150() {
         profile.into(),
         out.clone().into_os_string(),
     ]));
-    assert_eq!(fs::read(out.join(&body)).unwrap(), CHANGED[i]);
-    fs::write(baseline.join(&body), CHANGED[i]).unwrap();
+    assert_eq!(fs::read(out.join(&body)).unwrap(), replacement);
+    fs::write(baseline.join(&body), replacement).unwrap();
     assert_same_tree(&baseline, &out, &["ConfigDumpInfo.xml"]);
 }

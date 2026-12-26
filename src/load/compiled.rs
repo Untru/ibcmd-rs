@@ -355,7 +355,11 @@ pub(crate) fn compile_edit(
         }
     }
     if !lost.is_empty() {
-        let skipped = crate::mssql::skipped_bodies();
+        let skipped = if prefixes.is_empty() {
+            Vec::new()
+        } else {
+            crate::mssql::skipped_bodies()
+        };
         return Err(anyhow::anyhow!(
             "the compiler wrote no entry for the edited files {}{}",
             lost.join(", "),

@@ -10,3 +10,14 @@ The File backend SHALL publish a changed existing CommonTemplate TextDocument wi
 - **GIVEN** an existing text body
 - **WHEN** the selected CLI input declares a different type
 - **THEN** staging SHALL fail without changing the database or backup.
+
+### Requirement: Reusable editor compilation
+Each offline preparation SHALL use its own base and diagnostics, including work delegated to parallel workers.
+#### Scenario: Another plan after a discarded preview
+- **GIVEN** a server that prepared an edit without publishing it
+- **WHEN** a caller prepares another compiled edit
+- **THEN** it uses the new inputs and preparation leaves the database unchanged.
+#### Scenario: Failed compilation
+- **GIVEN** an offline compilation that fails
+- **WHEN** the server prepares another plan
+- **THEN** it SHALL use only the new base and SHALL NOT publish the failed edit.

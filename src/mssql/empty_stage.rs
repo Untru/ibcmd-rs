@@ -832,7 +832,7 @@ pub(crate) fn prepare_empty_objects_with_base(
             *bytes = completed.clone();
         }
     }
-    let mut context = EmptyStageContext::new(root, None, &files, walked.listing)?;
+    let mut context = EmptyStageContext::for_objects(root, None, &files, walked.listing, true)?;
     if let Some(base) = base {
         if !context.extension {
             bail!("a main-configuration reference context is only for extensions");

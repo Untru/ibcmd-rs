@@ -2103,27 +2103,75 @@ pub static ALWAYS_USED_CONSTANTS_SOURCE: std::sync::OnceLock<
 pub static ALWAYS_USED_CONSTANTS_CLEAR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Explicit lab override, evaluated once per target by the caller.
+pub fn constant_flags_override() -> Option<Vec<String>> {
+    let path = std::env::var_os("IBCMD_RS_ALWAYS_USED_CONSTANTS")?;
+    Some(
+        std::fs::read_to_string(path)
+            .map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+type ConstantFlags = fn() -> Vec<String>;
+
+thread_local! {
+    static CONTAINER_FLAGS: std::cell::Cell<Option<ConstantFlags>> = const { std::cell::Cell::new(None) };
+}
+
+/// Compile forms on this worker against the current container, bypassing
+/// the process-wide database cache. Nested base-free objects supply no flags.
+pub fn with_constant_flags<T>(flags: ConstantFlags, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ConstantFlags>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTAINER_FLAGS.set(self.0);
+        }
+    }
+    let _restore = Restore(CONTAINER_FLAGS.replace(Some(flags)));
+    work()
+}
+
+#[test]
+fn nested_form_flags_restore_after_unwind() {
+    with_constant_flags(
+        || vec![String::from("first")],
+        || {
+            let failure = std::panic::catch_unwind(|| {
+                with_constant_flags(Vec::new, || {
+                    assert!(target_always_used_constants().is_empty());
+                    panic!("failed nested writer");
+                });
+            });
+            assert!(failure.is_err());
+            assert_eq!(target_always_used_constants(), ["first"]);
+        },
+    );
+    assert!(CONTAINER_FLAGS.get().is_none());
+}
+
 /// The constants the target database flags always-used: none for an empty
 /// infobase; else one uuid a line in the file `IBCMD_RS_ALWAYS_USED_CONSTANTS`
 /// names (a lab override), else what the installed source reads off the
 /// target's rows, else none.
 fn target_always_used_constants() -> Vec<String> {
+    if let Some(flags) = CONTAINER_FLAGS.get() {
+        return flags();
+    }
     static FLAGGED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FLAGGED
         .get_or_init(|| {
             if ALWAYS_USED_CONSTANTS_CLEAR.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
             }
-            if let Some(path) = std::env::var_os("IBCMD_RS_ALWAYS_USED_CONSTANTS") {
-                return std::fs::read_to_string(path)
-                    .map(|text| {
-                        text.lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+            if let Some(flags) = constant_flags_override() {
+                return flags;
             }
             ALWAYS_USED_CONSTANTS_SOURCE
                 .get()
