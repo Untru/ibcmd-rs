@@ -165,7 +165,7 @@ fn row_of(snap: &Snap, short: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// synthetic: what the builder refuses (no lab)
+// synthetic builder cases (no lab)
 // ---------------------------------------------------------------------------------------------
 
 mod synthetic {
@@ -178,6 +178,100 @@ mod synthetic {
     const ATTRIBUTE: &str = "22222222-2222-2222-2222-222222222222";
     const DOCUMENT_REF: &str = "33333333-3333-3333-3333-333333333333";
     const CATALOG_REF: &str = "44444444-4444-4444-4444-444444444444";
+
+    #[test]
+    fn flat_catalog_code_length_widens_storage_while_level_count_keeps_it() -> anyhow::Result<()> {
+        use crate::restructure::names::NameEntry;
+        use crate::restructure::schema::{SqlType, TableView, physical_tables};
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, compile_descriptor, root::ConfigurationShape,
+        };
+        use std::{fs, path::Path, sync::Arc};
+
+        let coverage =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/1c-fixtures/coverage");
+        for (build, dialect, shape) in [
+            ("8.3.27.2214", "2.20", ConfigurationShape::V68),
+            ("8.5.1.1150", "2.21", ConfigurationShape::V76),
+            ("8.5.1.1529", "2.21", ConfigurationShape::V76),
+        ] {
+            let root = coverage.join(build).join("combined/native");
+            let config = root.join("Configuration.xml");
+            let path = root.join("Catalogs/CovTemplate.xml");
+            let catalog = fs::read_to_string(&path)?;
+            let files = [
+                (config.clone(), Arc::new(fs::read(&config)?)),
+                (path.clone(), Arc::new(catalog.as_bytes().to_vec())),
+            ];
+            let context = DescriptorContext::with_closed_files(&root, dialect, &files, shape)?;
+            let names = DbNames {
+                max: 53,
+                entries: vec![NameEntry {
+                    uuid: context.index.objects["Catalog.CovTemplate"].uuid.clone(),
+                    kind: "Reference".into(),
+                    number: 53,
+                }],
+            };
+            let entry = |length: i64, levels: i64| -> anyhow::Result<Brace> {
+                let xml = catalog
+                    .replace(
+                        "<CodeLength>9</CodeLength>",
+                        &format!("<CodeLength>{length}</CodeLength>"),
+                    )
+                    .replace(
+                        "<LevelCount>2</LevelCount>",
+                        &format!("<LevelCount>{levels}</LevelCount>"),
+                    );
+                let row = parse_row(&compile_descriptor(
+                    "Catalog",
+                    &path,
+                    xml.as_bytes(),
+                    &context,
+                )?)?;
+                let facts = ObjectFacts::parse("Catalog", &row)?;
+                assert_eq!(facts.number("CodeLength")?, length);
+                assert_eq!(facts.number("LevelCount")?, levels);
+                assert_eq!(facts.number("Hierarchical")?, 0);
+                assert_eq!(facts.number("LimitLevelCount")?, 0);
+                main_entry(&EntryInput {
+                    kind: Kind::Catalog,
+                    facts: &facts,
+                    members: &Members::parse("Catalog", &row)?,
+                    names: &names,
+                    common: &CommonAttributes::default(),
+                    refs: &RefTables::default(),
+                })
+            };
+
+            let original = entry(9, 2)?;
+            assert_eq!(entry(9, 3)?, original, "{build}");
+            let mut expected = physical_tables(&TableView::new(&original)?)?;
+            let [table] = expected.as_mut_slice() else {
+                panic!("{build}: expected a single catalog table");
+            };
+            assert_eq!(table.name, "_Reference53");
+            assert!(
+                table
+                    .indexes
+                    .iter()
+                    .any(|index| index.unique && index.columns == ["_Code", "_IDRRef"])
+            );
+            let code = table
+                .columns
+                .iter_mut()
+                .find(|c| c.name == "_Code")
+                .unwrap();
+            assert_eq!(code.sql_type, SqlType::NVarChar(9));
+            code.sql_type = SqlType::NVarChar(11);
+            let wider = entry(11, 2)?;
+            assert_eq!(
+                physical_tables(&TableView::new(&wider)?)?,
+                expected,
+                "{build}"
+            );
+        }
+        Ok(())
+    }
 
     fn names() -> DbNames {
         DbNames::parse(

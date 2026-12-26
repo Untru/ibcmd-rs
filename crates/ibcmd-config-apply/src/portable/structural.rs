@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts;
 use ibcmd_restructure::{
-    brace::{Brace, parse_row_strict},
+    brace::{Brace, NIL_UUID, parse_row_strict},
     configuration_service::{inflate_complete_row, parse_root_plain},
     names::{ATTRIBUTE_FIELD_KIND, DbNames, LINE_NUMBER_FIELD_KIND, NameEntry},
     schema::{DbSchema, SqlType, TableView, field_columns},
@@ -82,6 +82,21 @@ fn compressed_descriptors(rows: &Rows<'_>) -> Result<BTreeMap<String, Vec<u8>>> 
         .collect()
 }
 
+const CORE_NAMES: &str =
+    include_str!("../../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
+
+// The held ledger can contain arbitrary names, even under a nil UUID.
+fn diagnostic_table_name(owner: &NameEntry) -> &str {
+    if owner.uuid == NIL_UUID
+        && DbNames::parse_strict(CORE_NAMES.as_bytes())
+            .is_ok_and(|core| core.number_of(NIL_UUID, &owner.kind).is_some())
+    {
+        &owner.kind
+    } else {
+        "redacted"
+    }
+}
+
 /// Bind the complete declared relation/attribute census to the typed main
 /// ledger. A retained historical allocation may be absent from DBSchema, but
 /// a declared physical allocation may not be absent from its ledger or owned
@@ -124,9 +139,13 @@ fn validate_declared_allocations(schema: &DbSchema, names: &DbNames) -> Result<(
         );
         let declared = view.number()?;
         ensure!(
-            (declared == name_number || view.is_subtable() && declared == 0)
-                && used.insert(name_number),
-            "DBSchema relation has a conflicting DBNames identity"
+            declared == name_number || view.is_subtable() && declared == 0,
+            "DBSchema relation has a conflicting DBNames identity (table={}, DBSchema={declared}, DBNames={name_number})",
+            diagnostic_table_name(owner)
+        );
+        ensure!(
+            used.insert(name_number),
+            "DBSchema relation has a conflicting DBNames identity (duplicate allocation {name_number})"
         );
         for field in view.fields()? {
             for kind in [ATTRIBUTE_FIELD_KIND, LINE_NUMBER_FIELD_KIND] {
@@ -513,4 +532,33 @@ pub(super) fn publish(
     main.new_generation_created = storage::EMPTY_GENERATION.to_vec();
     main.new_generation_dropped = storage::EMPTY_GENERATION.to_vec();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_system_identity_reports_numbers_without_disclosing_unknown_names() -> Result<()>
+    {
+        let schema =
+            include_str!("../../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt");
+        // ru-empty declares STTSettings as 1, while the shared creation ledger assigns 45.
+        let mismatched = schema.replace(r#""STTSettings","N",45,"#, r#""STTSettings","N",1,"#);
+        for kind in ["STTSettings", "PrivateRelation"] {
+            let schema =
+                DbSchema::parse_strict(mismatched.replace("STTSettings", kind).as_bytes())?;
+            let names = DbNames::parse_strict(CORE_NAMES.replace("STTSettings", kind).as_bytes())?;
+            let error = validate_declared_allocations(&schema, &names)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("conflicting DBNames identity"), "{error}");
+            assert!(
+                error.contains("DBSchema=1") && error.contains("DBNames=45"),
+                "{error}"
+            );
+            assert_eq!(error.contains(kind), kind == "STTSettings", "{error}");
+        }
+        Ok(())
+    }
 }

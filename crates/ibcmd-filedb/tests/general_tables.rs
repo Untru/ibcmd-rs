@@ -231,6 +231,91 @@ fn create_grow_change_and_drop_tables_preserve_other_records() {
 }
 
 #[test]
+fn indexed_code_widening_preserves_links_and_rejects_truncation() -> ibcmd_filedb::Result<()> {
+    let scratch = fixture();
+    let mut narrow = sample_table();
+    narrow.fields[0].name = "_IDRREF".into();
+    narrow.fields[1] = Field {
+        name: "_CODE".into(),
+        kind: FieldKind::VarString,
+        length: 9,
+        case_insensitive: true,
+        ..narrow.fields[1].clone()
+    };
+    narrow.fields[2] = Field {
+        name: "_PARENTIDRREF".into(),
+        ..narrow.fields[0].clone()
+    };
+    narrow.indexes[0].fields[0].name = "_IDRREF".into();
+    narrow.indexes[1] = IndexDefinition {
+        name: "BYCODE".into(),
+        unique: true,
+        fields: vec![
+            IndexField {
+                name: "_CODE".into(),
+                length: 9,
+            },
+            narrow.indexes[0].fields[0].clone(),
+        ],
+    };
+    let row = |id, code: &str, parent| {
+        vec![
+            Cell::Binary(vec![id; 16]),
+            Cell::String(code.into()),
+            Cell::Binary(vec![parent; 16]),
+        ]
+    };
+    let mut rows = vec![row(1, "000000012", 0), row(2, "000000003", 1)];
+    open_for_write(&scratch.0)?.mutate(&[Mutation::Define {
+        definition: &narrow,
+        rows: &rows,
+    }])?;
+
+    let mut wide = narrow.clone();
+    wide.fields[1].length = 11;
+    wide.indexes[1].fields[0].length = 11;
+    let mut session = open_for_write(&scratch.0)?;
+    let stored = session.rows(&narrow.name)?;
+    session.mutate(&[Mutation::Define {
+        definition: &wide,
+        rows: &stored,
+    }])?;
+    let verify = |expected: &[ibcmd_filedb::Row]| -> ibcmd_filedb::Result<()> {
+        let mut db = FileDb::open(&scratch.0)?;
+        let table = db.table(&wide.name).unwrap();
+        assert_eq!(table.fields, wide.fields);
+        assert_eq!(table.indexes, wide.indexes);
+        assert_eq!(db.rows(&wide.name)?, expected);
+        assert_eq!(db.verify_table_indexes(&wide.name)?, expected.len() * 2);
+        Ok(())
+    };
+    verify(&rows)?;
+    rows.push(row(3, "00000001234", 2));
+    open_for_write(&scratch.0)?.mutate(&[Mutation::Rows {
+        table: &wide.name,
+        rows: &rows,
+    }])?;
+    verify(&rows)?;
+
+    let image = scratch.0.join("1Cv8.1CD");
+    let before = fs::read(&image)?;
+    let backup = fs::read(backup_file(&scratch.0))?;
+    let error = open_for_write(&scratch.0)?
+        .mutate(&[Mutation::Define {
+            definition: &narrow,
+            rows: &rows,
+        }])
+        .unwrap_err();
+    assert!(
+        matches!(error, ibcmd_filedb::Error::Refused(ref message) if message.contains("длиннее 9")),
+        "{error}"
+    );
+    assert_eq!(fs::read(image)?, before);
+    assert_eq!(fs::read(backup_file(&scratch.0))?, backup);
+    Ok(())
+}
+
+#[test]
 fn a_later_invalid_general_target_preserves_database_and_prior_backup() {
     let scratch = fixture();
     let original = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();

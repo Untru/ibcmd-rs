@@ -480,7 +480,7 @@ fn create_file_infobase(
     })?;
 
     let now = Timestamp::now_utc();
-    let params_rows = initial
+    let mut params_rows = initial
         .params
         .iter()
         .map(|(name, bytes)| ConfigRow {
@@ -508,8 +508,28 @@ fn create_file_infobase(
         .collect::<Vec<_>>();
 
     let patch_result = (|| -> Result<()> {
-        let session = ibcmd_filedb::open_for_write(&data_file)
+        let mut session = ibcmd_filedb::open_for_write(&data_file)
             .map_err(|err| anyhow!("не удалось открыть новую 1Cv8.1CD для инициализации: {err}"))?;
+        if !wants_file_854(args) {
+            // The File templates have locale-specific system table numbers.
+            // Keep their ledger with their DBSchema, but issue a fresh version.
+            use ibcmd_restructure::service_cache::DB_NAMES;
+            let mut seed = session
+                .config_rows("PARAMS")?
+                .into_iter()
+                .filter(|row| row.file_name.eq_ignore_ascii_case(DB_NAMES));
+            let names = seed.next().context("в шаблоне File отсутствует DBNames")?;
+            ensure!(
+                names.part_no == 0 && seed.next().is_none(),
+                "в шаблоне File ожидается одна часть DBNames"
+            );
+            let target = params_rows
+                .iter_mut()
+                .find(|row| row.file_name == DB_NAMES)
+                .context("в начальных параметрах File отсутствует DBNames")?;
+            target.data_size = names.data_size;
+            target.binary = names.binary;
+        }
         session
             .replace("PARAMS", &params_rows)
             .map_err(|err| anyhow!("не удалось записать PARAMS в новую 1Cv8.1CD: {err}"))?;
@@ -1002,6 +1022,71 @@ mod tests {
             verify: InfobaseImportVerify::Auto,
             script_output: None,
         }
+    }
+
+    fn check_file_seed_system_numbers(locale: &str, seed: &[u8]) -> Result<()> {
+        use ibcmd_restructure::{
+            brace::NIL_UUID, configuration_service::inflate_complete_row, names::DbNames,
+            schema::DbSchema, service_cache::DB_NAMES,
+        };
+
+        fn system_numbers(path: &Path) -> Result<DbNames> {
+            let mut session = ibcmd_filedb::open_for_write(path)?;
+            let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session)?.configuration;
+            let schema = DbSchema::parse_strict(&snapshot.published_schema)?;
+            let row = snapshot
+                .params
+                .iter()
+                .find(|row| row.name.eq_ignore_ascii_case(DB_NAMES))
+                .context("missing initial DBNames")?;
+            assert_eq!(row.data_size, row.bytes.len() as u64);
+            let names = DbNames::parse_strict(&inflate_complete_row(&row.bytes)?)?;
+            assert!(!schema.is_empty());
+            // Retained allocations need not have a live top-level table.
+            names.structural_allocation_ledger()?;
+            for index in 0..schema.len() {
+                let table = schema.view(index)?;
+                assert_eq!(
+                    names.number_of(NIL_UUID, table.name()),
+                    Some(table.number()?),
+                    "DBNames and DBSchema disagree for {}",
+                    table.name()
+                );
+                for child in table.subtables()? {
+                    let allocated = names
+                        .number_of(NIL_UUID, child.name())
+                        .context("child allocation")?;
+                    let declared = child.number()?;
+                    assert!(declared == 0 || declared == allocated, "{}", child.name());
+                }
+            }
+            Ok(names)
+        }
+
+        let dir = crate::test_scratch::TestScratch::new("file_seed_numbers");
+        let original = dir.join("seed.1CD");
+        std::io::copy(&mut GzDecoder::new(seed), &mut File::create(&original)?)?;
+        let expected = system_numbers(&original)?;
+        // Preserve the allocation boundary used by the first application.
+        assert_eq!(expected.max, DbNames::parse_strict(DB_NAMES_BYTES)?.max);
+        for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+            let target = dir.join(build);
+            let mut args = file_args(&target, locale);
+            args.platform = Some(crate::platform::parse(build)?);
+            create_infobase(&args)?;
+            assert_eq!(system_numbers(&target)?, expected, "{locale} {build}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_seed_system_numbers_ru() -> Result<()> {
+        check_file_seed_system_numbers("ru_RU", FILE_EMPTY_RU_GZ)
+    }
+
+    #[test]
+    fn file_seed_system_numbers_en() -> Result<()> {
+        check_file_seed_system_numbers("en_US", FILE_EMPTY_EN_GZ)
     }
 
     #[test]
