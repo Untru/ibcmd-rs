@@ -233,6 +233,11 @@ pub enum ColorIr {
     Web(String),
     Windows(String),
     Style(String),
+    StyleUuid(String),
+    StyleCode(i32),
+    WindowsCode(i32),
+    WebCode(i32),
+    PaletteIndex(u8),
     /// 1C:Enterprise 8.5.1+ palette color (`pal:<Name>` / `Palette.<Name>`).
     Palette(String),
 }
@@ -246,12 +251,22 @@ pub enum FontKindIr {
     AutoFont,
 }
 
+/// Textual references originate in XML/EDT. Stored references never
+/// need a name lookup to re-encode their slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontReference {
+    Name(String),
+    StyleUuid(String),
+    StyleCode(i32),
+    WindowsCode(i32),
+}
+
 /// Canonical 1C UI font value across CF brace (`{7,...}` / `{8,...}`),
 /// Designer XML (`v8ui:Font`), and EDT `.mdo` (`core:FontDef` / `core:FontRef`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontIr {
     pub kind: FontKindIr,
-    pub reference: Option<String>,
+    pub reference: Option<FontReference>,
     pub face_name: Option<String>,
     pub height: Option<i64>,
     pub bold: Option<bool>,
@@ -1023,8 +1038,10 @@ fn check_palette_representability(object: &IrObject, target_profile: ProfileId) 
     for (&field_id, value) in &object.fields {
         if matches!(
             value,
-            IrValue::Color(ColorIr::Palette(_))
-                | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Palette(_)))
+            IrValue::Color(ColorIr::Palette(_) | ColorIr::PaletteIndex(_))
+                | IrValue::StyleValue(StyleValueIr::Color(
+                    ColorIr::Palette(_) | ColorIr::PaletteIndex(_)
+                ))
         ) {
             bail!(
                 "{:?}.{}: palette color cannot be represented in target profile {:?} (loss_policy=error)",
