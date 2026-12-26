@@ -1344,6 +1344,16 @@ pub fn decode_attribute_item(
     for (index, accounting) in wrapper_rev.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::Field(field_id) => {
+                if kind == ObjectKind::AccumulationRegisterDimension
+                    && let Some(expected) =
+                        ibcmd_format_schema::accumulation_register::measured_dimension_flag(
+                            wrapper_tag,
+                            *field_id,
+                        )
+                    && wrapper[index].as_atom() != Some(expected)
+                {
+                    bail!("unmeasured revision 6 dimension flag {}", field_id.0);
+                }
                 let field_spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
