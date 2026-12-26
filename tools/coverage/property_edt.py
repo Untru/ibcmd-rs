@@ -116,6 +116,8 @@ def main():
                 work = Path(root)
                 try:
                     row.update(measure(binary, build, case, work))
+                except subprocess.TimeoutExpired as error:
+                    row["error"] = f"conversion timed out after {error.timeout} seconds"
                 except (OSError, RuntimeError, ValueError, KeyError, ET.ParseError) as error:
                     row["error"] = str(error).replace(root, "<work>")[:800]
                 size = sum(p.stat().st_size for p in work.rglob("*") if p.is_file())

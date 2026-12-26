@@ -1,13 +1,38 @@
 """Offline checks of the #1437 XML -> EDT -> XML test itself."""
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import property_edt as edt
 import property_pilot as pilot
 
 
 class EdtControls(unittest.TestCase):
+    def test_timeout_keeps_the_other_measurements_and_fails_the_gate(self):
+        binary = Path(__file__).resolve()
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / "report.json"
+            outcomes = [{"exact": True}] * 33
+            outcomes[11] = subprocess.TimeoutExpired(["private-path", "convert"], 300)
+            with (
+                patch("sys.argv", ["property_edt", str(binary), str(report), "--sha256", pilot.digest(binary)]),
+                patch.object(edt.subprocess, "check_output", return_value="ibcmd-rs test"),
+                patch.object(edt, "check_identity", return_value=Path(root)),
+                patch.object(edt, "git", return_value="test"),
+                patch.object(edt, "measure", side_effect=outcomes),
+                self.assertRaisesRegex(SystemExit, "exact 32 of 33"),
+            ):
+                edt.main()
+            result = json.loads(report.read_text(encoding="utf8"))
+            self.assertEqual(result["passed"], 32)
+            rows = result["rows"]
+            self.assertEqual([i for i, row in enumerate(rows) if not row["exact"]], [11])
+            self.assertEqual(rows[11]["error"], "conversion timed out after 300 seconds")
+            self.assertTrue(all(row["cleanup"]["removed"] for row in rows))
+
     def test_selection_is_independent_of_the_cf_and_file_counts(self):
         self.assertEqual([(c.field, c.server, c.new) for c in edt.controls()], [
             (pilot.CLIENT, "true", "true"), (pilot.CLIENT, "false", "true"),
