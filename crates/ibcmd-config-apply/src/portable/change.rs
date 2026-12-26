@@ -65,12 +65,18 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     enum_order: EnumOrderBackend,
-    exact_file_target: bool,
+    flag_target: Option<FlagTarget>,
     mssql_service_refresh: bool,
     file_role_rights: Option<String>,
     eds_field: Option<EdsPublication>,
     file_report_schema: Option<super::ReportSchemaPublication>,
     retained_template_omission: Option<super::RetainedTemplateOmission>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FlagTarget {
+    File,
+    PostgreSql,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +103,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             enum_order: EnumOrderBackend::Disabled,
-            exact_file_target: false,
+            flag_target: None,
             mssql_service_refresh: false,
             file_role_rights: None,
             eds_field: None,
@@ -121,13 +127,28 @@ impl ChangeContext {
     }
 
     pub(crate) fn with_file_target(
+        self,
+        target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+    ) -> Self {
+        self.with_flag_target(FlagTarget::File, target)
+    }
+
+    pub(crate) fn with_postgres_target(
+        self,
+        target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+    ) -> Self {
+        self.with_flag_target(FlagTarget::PostgreSql, target)
+    }
+
+    fn with_flag_target(
         mut self,
+        backend: FlagTarget,
         target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
     ) -> Self {
         use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
         // 1150 can publish measured flags without acquiring a structural
         // name-allocation policy. A release-only selector proves no build.
-        self.exact_file_target = matches!(
+        self.flag_target = matches!(
             (self.profile, target.and_then(|spec| spec.native_profile())),
             (
                 BootstrapProfile::Platform83,
@@ -136,7 +157,8 @@ impl ChangeContext {
                 BootstrapProfile::Platform85,
                 Some(Native::Platform8_5_1_1150 | Native::Platform8_5_1_1529)
             )
-        );
+        )
+        .then_some(backend);
         self
     }
 
@@ -399,14 +421,15 @@ pub fn plan_change(
             .context("Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
-    let flag_owner = if context.exact_file_target
-        && matches!(now, StoredTimestamp::File(_))
-        && context.structural.is_some()
-        && enum_order.is_none()
-    {
-        super::check::file_flag(source, context.profile)?
-    } else {
-        None
+    let flag_owner = match (context.flag_target, now) {
+        _ if identical || enum_order.is_some() || context.has_eds_field() => None,
+        (Some(FlagTarget::File), StoredTimestamp::File(_)) if context.structural.is_some() => {
+            super::check::file_flag(source, context.profile)?
+        }
+        (Some(FlagTarget::PostgreSql), StoredTimestamp::PostgreSql(_)) => {
+            super::check::selected_module_flag(source, context.profile, "PostgreSQL")?
+        }
+        _ => None,
     };
     let mut help = Vec::new();
     let mut structural = if enum_order.is_some()

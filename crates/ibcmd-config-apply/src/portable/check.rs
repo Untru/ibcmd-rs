@@ -820,11 +820,36 @@ pub(super) fn file_flag(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
 ) -> Result<Option<String>> {
+    retained_flag(source, profile, true)
+}
+
+/// SQL targets have evidence only for a selected module descriptor and
+/// its three service rows. A full File stage is a separate contract.
+pub(super) fn selected_module_flag(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    backend: &str,
+) -> Result<Option<String>> {
+    if !has_descriptor_changes(source)? {
+        return Ok(None);
+    }
+    retained_flag(source, profile, false)
+        .with_context(|| format!("{backend} selected CommonModule flag"))
+}
+
+fn retained_flag(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    allow_full: bool,
+) -> Result<Option<String>> {
     use ibcmd_compiler_families::compiler::families::native::descriptor_own_uuid;
 
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
     let full = staged.contains(service::DELETED);
+    if !allow_full && full {
+        return Ok(None);
+    }
     if !old.same_row_parts(&staged, service::ROOT)
         || !old.same_row_parts(&staged, service::VERSION)
         || !old.same_attributes(&staged, service::VERSIONS)
@@ -835,11 +860,39 @@ pub(super) fn file_flag(
     let mut owners = staged.names().filter(|name| {
         !is_service(name)
             && *name != service::DELETED
+            && (allow_full || matches!(parse_row_name(name), RowName::Descriptor(_)))
             && (!full || !old.same_row_parts(&staged, name))
     });
-    let (Some(owner), None) = (owners.next(), owners.next()) else {
+    let Some(owner) = owners.next() else {
         return Ok(None);
     };
+    if owners.next().is_some() {
+        if !allow_full {
+            // Selecting another module body also stages its unchanged descriptor.
+            // Only claim a mixed stage if a declared module actually changed.
+            let root =
+                parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+            let descriptor = old
+                .plain(&root.configuration_uuid)?
+                .context("missing active configuration")?;
+            let facts = configuration_service_facts(&ibcmd_restructure::brace::parse_row_strict(
+                &descriptor,
+            )?)?;
+            if let Some((_, modules)) = facts
+                .children
+                .iter()
+                .find(|(kind, _)| kind == COMMON_MODULE_KIND)
+            {
+                for name in staged.names().filter(|name| modules.contains(name)) {
+                    ensure!(
+                        old.same_bytes(&staged, name) || old.plain(name)? == staged.plain(name)?,
+                        "selected module flag requires one owner"
+                    );
+                }
+            }
+        }
+        return Ok(None);
+    }
     if !matches!(parse_row_name(owner), RowName::Descriptor(_))
         || !old.same_attributes(&staged, owner)
     {
@@ -861,6 +914,12 @@ pub(super) fn file_flag(
         CATALOG_KIND if full => &["CheckUnique", "Autonumbering"],
         _ => return Ok(None),
     };
+    if !allow_full {
+        ensure!(
+            staged.names().all(|name| name == owner || is_service(name)),
+            "selected module flag cannot include body changes"
+        );
+    }
 
     let before = inputs
         .old_descriptors
@@ -881,6 +940,9 @@ pub(super) fn file_flag(
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     provider.validate_template_versions(&inputs)?;
     let Some(enabled) = checked_flag(&verdict, declared, owner, allowed) else {
+        if !allow_full {
+            anyhow::bail!("expected only ClientOrdinaryApplication to change");
+        }
         return Ok(None);
     };
     ensure!(
