@@ -86,6 +86,16 @@ databases and working files were removed. A preliminary CFE run failed to
 seed the control and was excluded. The PowerShell getter now returns the
 collection manager as a single object.
 
+On 2026-12-27 the same two routes were repeated with the reader control
+from `fffb66e90` and the release executable above. Both reports recorded
+`truncated_control=confirmed`. The two error lines matched the original
+eight-byte control byte for byte (SHA-256
+`85adb639ee4fe7dde9c5acf90c7e84a25ce7a6119bec147997e343720d09f4fd`).
+The optional diagnostic upload offer follows those lines and varies per
+run. No upload was performed. For each route all four observations
+matched, including the control item and the main generation. The complete
+inputs were again refused before apply as shown in the table.
+
 Neither route reached first apply, activation or update. The post-import
 pending state and an apply refusal have offline unit coverage only.
 
