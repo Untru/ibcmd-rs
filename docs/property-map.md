@@ -1,5 +1,9 @@
 # Saved owner property controls (#1472)
 
+For the later reconciliation of the 146 historical keys and the tests
+of forward and reverse edits, see [Historical property controls](historical-controls.md).
+The measurements and source status below describe the original audit.
+
 Run at the revision under test. The base for this measurement is
 `1fa26645f5fa5f793979ce12d9eb4ecaf48f7473`. The control gitlink in
 [the original experiment](https://github.com/Untru/ibcmd-rs/issues/1437)
