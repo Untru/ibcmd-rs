@@ -998,12 +998,17 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     // The header, keyed by the module group, was checked by read_row.
     let head = &parsed.properties_header;
 
-    // A V68 row can retain an independently requested extension mode.
-    // In all three split cases in external/config_compat the platform
-    // prints the configuration's own mode and the reading edition.
+    // A physical V67 with a separately stored extension compatibility
+    // also projects the reader edition on 8.3.27. Keep promoted tuples
+    // and other unmeasured splits outside this exception.
     let compat_26 = stored_compatibility(t)?;
     let compat_43 = packed(t, 43)?;
+    let split_v67 = promoted.is_none()
+        && shape == ConfigurationShape::V67
+        && platform.compatibility_packed() == 80327
+        && (compat_26, compat_43) == (80312, 80310);
     if compat_26 != compat_43
+        && !split_v67
         && shape != ConfigurationShape::V68
         && !(projected && compat_43 == 80501)
         && !(legacy_projection && compat_43 == 80504)
@@ -1957,6 +1962,50 @@ mod tests {
         );
         let mixed_bytes = crate::metadata_model::brace::serialize_row(&mixed);
         assert!(export_descriptor("Configuration", &mixed_bytes, &context).is_err());
+    }
+
+    #[test]
+    fn v67_1447_split_compatibility_projects_reader_edition() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.3.27");
+        let path = root.join("Configuration.xml");
+        let context = DescriptorContext::new(&root, "2.20").unwrap();
+        let xml = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Version8_3_27", "Version8_3_12");
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+        let original = parse_row(&bytes).unwrap();
+        assert_eq!(stored_shape(&original).unwrap(), ConfigurationShape::V67);
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: "2.20".to_string(),
+            compat: compatibility(&context),
+        };
+        let render = |row: &Brace| {
+            let bytes = crate::metadata_model::brace::serialize_row(row);
+            export_descriptor("Configuration", &bytes, &export)
+        };
+        let expected = render(&original).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        assert!(expected.contains("<CompatibilityMode>Version8_3_12</CompatibilityMode>"));
+        assert!(expected.contains("<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"));
+        for mode in [80310, 80311, 80328, 80501] {
+            let mut row = original.clone();
+            let tuple = row.as_list_mut().unwrap()[3 + index].as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap();
+            tuple[43] = Brace::num(mode);
+            if mode == 80310 {
+                assert_eq!(render(&row).unwrap(), expected);
+            } else {
+                assert!(render(&row).is_err());
+            }
+        }
     }
 
     #[test]
