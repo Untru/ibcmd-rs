@@ -33,3 +33,10 @@ unrelated properties and identity.
 - **GIVEN** a revision without the requested field
 - **WHEN** preparing a scalar edit
 - **THEN** no other slot is used in its place
+
+#### Scenario: Editor selection of a Catalog file
+
+- **GIVEN** a stored catalog and changes to both its descriptor and an unselected file
+- **WHEN** preparing a plan with only the catalog descriptor selected
+- **THEN** a valid explicit edit can be published and read back with unselected data unchanged
+- **AND** preparation with an omitted or empty required scalar fails without changing the database
