@@ -280,7 +280,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
                 if !s.is_empty() {
@@ -482,7 +483,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::StyleValue(value), _) => {
                 out.push_str(&crate::style_codec::encode_style_value_edt(
@@ -490,7 +492,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::TypePattern(pattern), _) => {
                 if crate::type_pattern::is_empty_pattern(pattern) {
@@ -1233,7 +1236,7 @@ fn decode_edt_node_preserving(
                 check_enum_color(&color)?;
                 object.set(
                     spec.id,
-                    IrValue::Str(crate::style_codec::encode_color_designer(&color)),
+                    IrValue::Str(crate::style_codec::encode_color_designer(&color, resolver)?),
                 );
             }
             ValueKind::Color => {

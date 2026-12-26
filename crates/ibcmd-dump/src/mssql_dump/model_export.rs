@@ -22,9 +22,9 @@ use ibcmd_metadata_model::metadata_model::export::names::{
 use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
     CommonCommandDescriptor, DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex,
-    ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
-    object_names, owned_object_names, prepare_independent_xml, qualify_prepared_names,
-    try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
+    ObjectNames, PreparedConfiguration, StyleDescriptor, decode_object, has_ir_codec,
+    is_independent_leaf, object_names, owned_object_names, prepare_independent_xml,
+    qualify_prepared_names, try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -173,7 +173,7 @@ impl DescriptorInput {
         std::sync::Arc::ptr_eq(original, tree).then(|| self.stored.clone())
     }
 
-    fn tree(&self) -> Result<std::sync::Arc<Brace>> {
+    pub(super) fn tree(&self) -> Result<std::sync::Arc<Brace>> {
         self.tree
             .get_or_init(|| {
                 #[cfg(test)]
@@ -513,7 +513,16 @@ struct PreparedRow {
     descriptor: PreparedDescriptor,
 }
 
+fn is_style_value(kind: &str) -> bool {
+    matches!(
+        kind,
+        ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
+            | ibcmd_schema::metadata_kind::PALETTE_COLOR_KIND
+    )
+}
+
 enum PreparedDescriptor {
+    Style(Box<StyleDescriptor>),
     Invalid(UnsupportedDescriptorValue),
     CommonCommand(Box<CommonCommandDescriptor>),
     Deferred(Box<DeferredDescriptor>),
@@ -529,6 +538,10 @@ impl PreparedDescriptor {
         if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND {
             let (names, command) = CommonCommandDescriptor::prepare(tree, version)?;
             return Ok(Some((names, Self::CommonCommand(Box::new(command)))));
+        }
+        if is_style_value(kind) {
+            let (names, style) = StyleDescriptor::prepare(kind, tree, version)?;
+            return Ok(Some((names, Self::Style(Box::new(style)))));
         }
         Ok(Self::prepare_other(kind, tree, version))
     }
@@ -552,6 +565,7 @@ impl PreparedDescriptor {
         let xml = match self {
             Self::Indexed(object) => object.into_xml(context),
             Self::CommonCommand(command) => command.into_xml(context),
+            Self::Style(style) => style.into_xml(context),
             other => return other,
         };
         match xml {
@@ -717,7 +731,7 @@ impl ModelExport {
                                                 // index as in an ordinary export.
                                                 let command_without_input = input.is_none()
                                                     && kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND;
-                                                if (selected || command_without_input)
+                                                if (selected || command_without_input || (input.is_none() && is_style_value(kind)))
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
@@ -807,7 +821,9 @@ impl ModelExport {
                     let line = format!("{error:#}");
                     let refusal = match error.downcast_ref::<UnsupportedDescriptorValue>() {
                         Some(value) => Some(PreparedDescriptor::Invalid(value.clone())),
-                        None if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND => {
+                        None if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND
+                            || is_style_value(kind) =>
+                        {
                             Some(PreparedDescriptor::Unresolved(line.clone()))
                         }
                         None => None,
@@ -1069,6 +1085,22 @@ impl ModelExport {
         if let Some(trace) = &mut plan.trace {
             trace.capture(&prepared_rows);
         }
+        // Preserve the original position, including rows skipped by selection.
+        // Leave errors on their own row until the publication set is known.
+        for (position, text) in texts.iter().enumerate() {
+            if let Some(row) = prepared_rows.get_mut(&text.file_name)
+                && let PreparedDescriptor::Style(style) = &row.descriptor
+            {
+                let failures = style.diagnostics(&context.names, position);
+                if !failures.is_empty() {
+                    let error =
+                        ibcmd_metadata_model::metadata_model::command_references::InvalidReferences(
+                            failures,
+                        );
+                    row.descriptor = PreparedDescriptor::Unresolved(error.to_string());
+                }
+            }
+        }
         // Resolve and serialize each selected database or command descriptor in one
         // worker, freeing the IR before the next job. Keep any errors local
         // to this descriptor for the normal ordered validation/output pass.
@@ -1096,6 +1128,25 @@ impl ModelExport {
 
     pub(super) fn is_common_command(&self, id: &str) -> bool {
         self.plan.kind_of(id) == Some(ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND)
+    }
+
+    pub(super) fn is_style_value(&self, id: &str) -> bool {
+        self.plan.kind_of(id).is_some_and(is_style_value)
+    }
+
+    pub(super) fn validate_style_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
+        for id in selected.iter().filter(|id| self.is_style_value(id)) {
+            if let Some(row) = self.prepared_rows.get(id) {
+                match &row.descriptor {
+                    PreparedDescriptor::Unresolved(message) => bail!("{id}: {message}"),
+                    PreparedDescriptor::Invalid(value) => {
+                        return Err(anyhow!(value.clone())).context(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a failed projection before writing any selected descriptor.
@@ -1139,7 +1190,9 @@ impl ModelExport {
         {
             let result = match &prepared.descriptor {
                 PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
-                PreparedDescriptor::Indexed(_) | PreparedDescriptor::CommonCommand(_) => {
+                PreparedDescriptor::Indexed(_)
+                | PreparedDescriptor::CommonCommand(_)
+                | PreparedDescriptor::Style(_) => {
                     unreachable!("each indexed row is resolved before export")
                 }
                 PreparedDescriptor::Configuration(root) => {
@@ -1187,6 +1240,12 @@ impl ModelExport {
     ) -> Result<()> {
         #[cfg(test)]
         self.plan.count_decode(file_name);
+        if is_style_value(kind) {
+            return StyleDescriptor::prepare(kind, tree, &self.plan.version)?
+                .1
+                .into_xml(&self.context)
+                .map(drop);
+        }
         if try_decode_descriptor_ir(kind, tree, &self.context)?.is_some() {
             return Ok(());
         }
@@ -1203,6 +1262,10 @@ impl ModelExport {
     ) -> Result<RenderedRow> {
         #[cfg(test)]
         self.plan.count_decode(file_name);
+        if is_style_value(kind) {
+            let (_, style) = StyleDescriptor::prepare(kind, tree, &self.plan.version)?;
+            return style.into_xml(&self.context).map(RenderedRow::Xml);
+        }
         if self.is_common_command(file_name) {
             let (_, command) = CommonCommandDescriptor::prepare(tree, &self.plan.version)?;
             return command.into_xml(&self.context).map(RenderedRow::Xml);
@@ -1234,7 +1297,8 @@ impl ModelExport {
             |tree, upgraded| self.validate_parsed_row(kind, file_name, tree, upgraded),
         );
         if let Err(error) = result
-            && (kind == ibcmd_schema::interface::InterfaceLayout::KIND
+            && (is_style_value(kind)
+                || kind == ibcmd_schema::interface::InterfaceLayout::KIND
                 || error.is::<UnsupportedDescriptorValue>())
         {
             return Err(error).context("stored descriptor has an unsupported value");
@@ -2428,6 +2492,52 @@ mod tests {
         assert!(expected.contains("Enum.CovPaletteEnum.EnumValue.Violet"));
         let (_, prepared) = DeferredDescriptor::prepare("Constant", &tree, version).unwrap();
         assert_eq!(prepared.render(&export.names).unwrap(), expected);
+    }
+
+    #[test]
+    fn selected_palette_refuses_a_missing_style_before_publication() {
+        let owner = "11111111-2222-4333-8444-555555555555";
+        let target = "11111111-2222-4333-8444-666666666666";
+        let header = format!(
+            r#"{{3,{{1,0,{owner}}},"Example",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        );
+        let wire = format!("{{1,{{0,{header},{{4,3,{{0,{target}}},3}}}},0}}");
+        let tree = parse_row(wire.as_bytes()).unwrap();
+        let rows = [descriptor_row(owner.to_owned(), &tree)];
+        let selected = BTreeSet::from([owner.to_owned()]);
+        for retain in [true, false] {
+            let (audit, mut inputs) = audit_for_model(&rows, true);
+            if !retain {
+                inputs.clear();
+            }
+            let mut plan = ModelPlan::from_inputs(
+                &rows,
+                &audit.rows,
+                InfobaseConfigSourceVersion::V2_21,
+                true,
+                inputs,
+            );
+            plan.kinds.insert(owner.to_owned(), "PaletteColor");
+            let model =
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None).unwrap();
+            model.validate_style_publication(&BTreeSet::new()).unwrap();
+            let err = model.validate_style_publication(&selected).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("MissingTarget") && message.contains(target),
+                "{message}"
+            );
+            assert!(
+                model
+                    .validate_descriptor_values(owner, &rows[0].binary_bytes().unwrap())
+                    .is_err()
+            );
+            assert!(
+                model
+                    .render_parsed_row("PaletteColor", owner, &tree, false)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

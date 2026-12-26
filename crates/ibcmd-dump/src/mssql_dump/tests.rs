@@ -21343,13 +21343,13 @@ fn writes_style_body_xml_to_source_layout() {
         );
     let color_metadata = deflate_for_test(
             format!(
-                "{{1,{{3,0,{{\"#\",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{{3,2,{{37}}}}}},{{3,{{1,0,{color_uuid}}},\"ErrorBackColor\",{{1,\"en\",\"Error back color\"}},\"\"}}}},0}}"
+                "{{1,{{3,0,{{\"#\",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{{3,2,{{37}}}}}},{{3,{{1,0,{color_uuid}}},\"ErrorBackColor\",{{1,\"en\",\"Error back color\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},0}}"
             )
             .as_bytes(),
         );
     let font_metadata = deflate_for_test(
             format!(
-                "{{1,{{3,1,{{\"#\",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{{7,2,60,{{-31}},700,0,0,0,1,100}},0}},{{3,{{1,0,{font_uuid}}},\"StrikeFont\",{{1,\"en\",\"Strike font\"}},\"\"}}}},0}}"
+                "{{1,{{3,1,{{\"#\",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{{7,2,60,{{-31}},700,0,0,0,1,100}},0}},{{3,{{1,0,{font_uuid}}},\"StrikeFont\",{{1,\"en\",\"Strike font\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},0}}"
             )
             .as_bytes(),
         );
