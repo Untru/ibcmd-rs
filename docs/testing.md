@@ -283,6 +283,33 @@ the saved CF and corresponding native top-level catalog and common
 module XML. They cannot establish how the platform treats an edited
 input. Each such row identifies its missing operation-specific reference.
 
+#### Check the explicit P0 controls
+
+Run the pilot with all three profiles and a new report path:
+
+```sh
+python3 -B tools/coverage/property_pilot.py <ibcmd-rs> <new-report.json> --sha256 <executable-sha256> --require-p0
+```
+
+The full check compares the measured case identities with the recipe. It
+counts exact readbacks for 48 catalog updates, 24 common-module updates,
+33 complete CF creations, 33 complete File creations and 3 comment-only
+updates. The last three are extra small-CF cases under `comment_control`,
+outside the historical 90 rows per profile. The saved-CF check compares
+256 catalog and common-module XML files with the pinned native trees.
+
+Inspect `p0.passed`, `p0.counts`, `p0.targets` and `p0.failures`. The check
+returns 1 after saving completed measurements if an explicit control differs
+or is refused. An incomplete case inventory also returns 1 and records the
+reason instead of publishing partial counts. An invalid build filter,
+untrusted executable, mismatched native XML or failed safety check can abort
+before a report is created. Do not combine `--require-p0` with `--build`.
+
+An exact requested edit checks the resulting tree against the supplied
+input. It does not establish the platform's handling of missing tags or
+empty values. File update readbacks measure the imported configuration.
+Database apply, SQL and extension acceptance require separate evidence.
+
 ### Saved property map (#1472)
 
 [Property-map replay and control boundaries](property-map.md) covers the
