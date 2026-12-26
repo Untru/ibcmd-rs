@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 #[path = "catalog_existing_file/flat_properties.rs"]
 mod flat_properties;
+#[path = "catalog_existing_file/hierarchical_property.rs"]
+mod hierarchical_property;
+#[path = "catalog_existing_file/incoming_reference.rs"]
+mod incoming_reference;
 #[path = "../../../tests/common/owner_members.rs"]
 #[allow(dead_code)]
 mod owner_members;

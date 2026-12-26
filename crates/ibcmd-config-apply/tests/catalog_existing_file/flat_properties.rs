@@ -80,7 +80,7 @@ fn legacy_ru_fixture() -> Scratch {
     scratch
 }
 
-fn properties(db: &mut FileDb, table: &str, owner: &str) -> (i64, i64) {
+pub(super) fn properties(db: &mut FileDb, table: &str, owner: &str) -> (i64, i64) {
     let rows = db.config_rows(table).unwrap();
     let row = rows.iter().find(|row| row.file_name == owner).unwrap();
     let bytes = ibcmd_restructure::names::inflate(&row.binary).unwrap();
@@ -98,7 +98,7 @@ fn properties(db: &mut FileDb, table: &str, owner: &str) -> (i64, i64) {
     )
 }
 
-fn populate(path: &Path, table: &str) -> Vec<ibcmd_filedb::Row> {
+pub(super) fn populate(path: &Path, table: &str) -> Vec<ibcmd_filedb::Row> {
     let fields = FileDb::open(path)
         .unwrap()
         .table(table)

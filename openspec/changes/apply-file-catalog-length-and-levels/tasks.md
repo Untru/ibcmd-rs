@@ -28,3 +28,9 @@ case checks the Russian seed's retained allocations and new Reference
 on all three builds. Its negative counterpart reproduces the old shared
 ledger override before first apply. The next width edit must report
 STTSettings 1 versus 45 and preserve the File image, stage and backup.
+
+The incoming reference control checks that a product still resolves to
+the same unit after its code width grows from 9 to 11. A separate group
+and child control verifies refusal of a hierarchical level edit without
+changing the database, stage or backup. Both run on all three profiles.
+The refusal does not establish support for hierarchical restructuring.
