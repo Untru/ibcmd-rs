@@ -171,17 +171,23 @@ fn file_plan_publishes_the_selected_flag_without_schema_work_on_1150() {
     assert_flag_publication(&source, &owner);
 }
 
+fn file_context(source: &ConfigurationSnapshot) -> crate::portable::ChangeContext {
+    use crate::portable::{ChangeContext, StructuralFacts};
+
+    let binding = "held-file".to_owned();
+    let facts = StructuralFacts::verified(source, binding.clone(), Default::default()).unwrap();
+    ChangeContext::verified(source, binding, Platform85, false)
+        .unwrap()
+        .with_file_enum_order()
+        .with_structural_facts(facts)
+}
+
 fn assert_flag_publication(source: &ConfigurationSnapshot, owner: &str) {
-    use crate::portable::{ChangeContext, StructuralFacts, plan_change};
+    use crate::portable::plan_change;
     use ibcmd_platform_spec::platform::parse;
 
     let now = StoredTimestamp::File([0; 7]);
-    let binding = "held-file".to_owned();
-    let facts = StructuralFacts::verified(source, binding.clone(), Default::default()).unwrap();
-    let context = ChangeContext::verified(source, binding, Platform85, false)
-        .unwrap()
-        .with_file_enum_order()
-        .with_structural_facts(facts);
+    let context = file_context(source);
     let plan = |target| plan_change(source, &context.clone().with_file_target(target), &now);
     // No structural build is provided in any of these three cases.
     assert!(plan(None).is_err());
@@ -217,10 +223,10 @@ fn assert_flag_publication(source: &ConfigurationSnapshot, owner: &str) {
 }
 
 // Full staging rebuilds all File rows, including the empty deletion marker.
-fn full_flag(field: &str, before: bool) -> (ConfigurationSnapshot, String) {
+fn full_flags(fields: &[&str], before: bool) -> (ConfigurationSnapshot, String) {
     use ibcmd_metadata_model::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob;
 
-    let module = field == "ClientOrdinaryApplication";
+    let module = fields == ["ClientOrdinaryApplication"];
     let xml = if module {
         MODULE.to_owned()
     } else {
@@ -232,9 +238,12 @@ fn full_flag(field: &str, before: bool) -> (ConfigurationSnapshot, String) {
         .uuid;
     let set = |rows: &mut [StoredRow], value: bool| {
         let row = rows.iter_mut().find(|r| r.name == owner).unwrap();
-        let key = format!("<{field}>true</{field}>");
-        assert!(xml.contains(&key));
-        let edited = xml.replace(&key, &format!("<{field}>{value}</{field}>"));
+        let mut edited = xml.clone();
+        for field in fields {
+            let key = format!("<{field}>true</{field}>");
+            assert!(xml.contains(&key));
+            edited = edited.replace(&key, &format!("<{field}>{value}</{field}>"));
+        }
         let bytes = if module {
             compile_common_module_descriptor_blob(&row.bytes, edited.as_bytes())
                 .unwrap()
@@ -276,7 +285,7 @@ fn full_flag(field: &str, before: bool) -> (ConfigurationSnapshot, String) {
 fn full_file_flags_require_one_owner_in_either_direction() {
     for field in ["CheckUnique", "Autonumbering", "ClientOrdinaryApplication"] {
         for before in [true, false] {
-            let (source, owner) = full_flag(field, before);
+            let (source, owner) = full_flags(&[field], before);
             assert_eq!(
                 file_flag(&source, Platform85).unwrap(),
                 Some(owner.clone()),
@@ -288,8 +297,35 @@ fn full_file_flags_require_one_owner_in_either_direction() {
 }
 
 #[test]
+fn full_file_refuses_two_individually_supported_catalog_flags() {
+    use crate::portable::{ExistingStructuralBuild, plan_change};
+    use ibcmd_platform_spec::platform::parse;
+
+    let (source, owner) = full_flags(&["CheckUnique", "Autonumbering"], true);
+    let verdict = super::compare_held_descriptors(&source, Platform85).unwrap();
+    assert!(!verdict.incomplete && !verdict.needs_restructuring);
+    assert_eq!(verdict.objects.len(), 1);
+    assert_eq!(verdict.objects[0].id, owner);
+    assert_eq!(verdict.objects[0].changes, 2);
+    assert_eq!(file_flag(&source, Platform85).unwrap(), None);
+
+    // Give the fallback a supported structural build so an unknown target
+    // cannot mask accidental admission of the combined change.
+    let context = file_context(&source)
+        .with_file_target(Some(parse("8.5.1.1529").unwrap()))
+        .with_structural_build(Some(ExistingStructuralBuild::Platform85_1529));
+    let error = plan_change(&source, &context, &StoredTimestamp::File([0; 7])).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("did not prove a structural Catalog transition"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn full_flag_cannot_also_delete_a_module_body() {
-    let (mut source, _) = full_flag("CheckUnique", true);
+    let (mut source, _) = full_flags(&["CheckUnique"], true);
     let module = ibcmd_metadata_blob::parse_common_module_properties(MODULE.as_bytes()).unwrap();
     let body = format!("{}.0", module.uuid);
     assert!(source.staged.iter().any(|r| r.name == body));
