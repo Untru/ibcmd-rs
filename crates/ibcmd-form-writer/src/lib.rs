@@ -2119,41 +2119,63 @@ pub fn constant_flags_override() -> Option<Vec<String>> {
     )
 }
 
-type ConstantFlags = fn() -> Vec<String>;
+#[derive(Clone, Copy)]
+struct ContainerSettings {
+    constants: fn() -> Vec<String>,
+    layout_8_3: bool,
+}
+
+/// The current container takes precedence over a standalone database stage.
+pub fn xml_2_21_in_layout_8_3() -> bool {
+    CONTAINER_SETTINGS.get().map_or_else(
+        || XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
+        |settings| settings.layout_8_3,
+    )
+}
 
 thread_local! {
-    static CONTAINER_FLAGS: std::cell::Cell<Option<ConstantFlags>> = const { std::cell::Cell::new(None) };
+    static CONTAINER_SETTINGS: std::cell::Cell<Option<ContainerSettings>> = const { std::cell::Cell::new(None) };
 }
 
 /// Compile forms on this worker against the current container, bypassing
 /// the process-wide database cache. Nested base-free objects supply no flags.
-pub fn with_constant_flags<T>(flags: ConstantFlags, work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<ConstantFlags>);
+pub fn with_container_settings<T>(
+    constants: fn() -> Vec<String>,
+    layout_8_3: bool,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ContainerSettings>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CONTAINER_FLAGS.set(self.0);
+            CONTAINER_SETTINGS.set(self.0);
         }
     }
-    let _restore = Restore(CONTAINER_FLAGS.replace(Some(flags)));
+    let _restore = Restore(CONTAINER_SETTINGS.replace(Some(ContainerSettings {
+        constants,
+        layout_8_3,
+    })));
     work()
 }
 
 #[test]
 fn nested_form_flags_restore_after_unwind() {
-    with_constant_flags(
+    with_container_settings(
         || vec![String::from("first")],
+        true,
         || {
             let failure = std::panic::catch_unwind(|| {
-                with_constant_flags(Vec::new, || {
+                with_container_settings(Vec::new, false, || {
+                    assert!(!xml_2_21_in_layout_8_3());
                     assert!(target_always_used_constants().is_empty());
                     panic!("failed nested writer");
                 });
             });
             assert!(failure.is_err());
+            assert!(xml_2_21_in_layout_8_3());
             assert_eq!(target_always_used_constants(), ["first"]);
         },
     );
-    assert!(CONTAINER_FLAGS.get().is_none());
+    assert!(CONTAINER_SETTINGS.get().is_none());
 }
 
 /// The constants the target database flags always-used: none for an empty
@@ -2161,8 +2183,8 @@ fn nested_form_flags_restore_after_unwind() {
 /// names (a lab override), else what the installed source reads off the
 /// target's rows, else none.
 fn target_always_used_constants() -> Vec<String> {
-    if let Some(flags) = CONTAINER_FLAGS.get() {
-        return flags();
+    if let Some(flags) = CONTAINER_SETTINGS.get() {
+        return (flags.constants)();
     }
     static FLAGGED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FLAGGED
@@ -25336,7 +25358,7 @@ fn compile_native_form_body_ordinary_with_defaults(
     // for a configuration kept in an 8.3 compatibility mode.
     if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
         use ibcmd_form_body::FormLayout;
-        let layout = if XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed) {
+        let layout = if xml_2_21_in_layout_8_3() {
             FormLayout::V8_3
         } else {
             FormLayout::V8_5_1

@@ -241,11 +241,16 @@ impl EmptyStageContext {
         // Configuration tuple takes the same layout.
         let platform = crate::platform::of_xml_dialect(&version);
         let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
-        let layout_8_5_1 = xml_2_21
-            && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
-            && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
-        crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .store(xml_2_21 && !layout_8_5_1, Ordering::Relaxed);
+        let layout_8_5_1 = if super::offline_compile::active() {
+            xml_2_21 && !ibcmd_form_writer::xml_2_21_in_layout_8_3()
+        } else {
+            let current = xml_2_21
+                && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
+                && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
+            crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
+                .store(xml_2_21 && !current, Ordering::Relaxed);
+            current
+        };
         if layout_8_5_1 {
             facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
         }

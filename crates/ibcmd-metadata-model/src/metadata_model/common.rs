@@ -243,12 +243,17 @@ pub fn tree_stores_layout_8_5_1(root: &std::path::Path) -> bool {
     {
         return *known;
     }
-    let stores = configuration_uses_current_layout(root) || any_form_needs_layout_8_5_1(root);
+    let stores = detect_tree_layout_8_5_1(root);
     cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(root.to_path_buf(), stores);
     stores
+}
+
+/// Re-evaluate the current snapshot when an editor can reuse the same path.
+pub fn detect_tree_layout_8_5_1(root: &std::path::Path) -> bool {
+    configuration_uses_current_layout(root) || any_form_needs_layout_8_5_1(root)
 }
 
 /// Whether some managed form of the tree (`.../Ext/Form.xml`) is one only

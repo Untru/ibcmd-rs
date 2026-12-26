@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) struct Session {
     rows: std::collections::HashMap<String, Vec<u8>>,
     root: PathBuf,
+    layout_8_3: bool,
     constants: OnceLock<Vec<String>>,
     skipped: Mutex<Vec<String>>,
 }
@@ -19,7 +20,14 @@ thread_local! {
 impl Session {
     pub(super) fn new(root: &Path, rows: std::collections::HashMap<String, Vec<u8>>) -> Arc<Self> {
         LAST_SKIPPED.set(Vec::new());
+        let layout_8_3 = std::fs::read(root.join("Configuration.xml"))
+            .ok()
+            .and_then(|bytes| source_xml_version_from_bytes(&bytes).ok().flatten())
+            .as_deref()
+            == Some("2.21")
+            && !crate::metadata_model::common::detect_tree_layout_8_5_1(root);
         Arc::new(Self {
+            layout_8_3,
             rows,
             root: root.to_owned(),
             constants: OnceLock::new(),
@@ -35,7 +43,7 @@ impl Session {
             }
         }
         let _restore = Restore(CURRENT.replace(Some(Arc::clone(self))));
-        ibcmd_form_writer::with_constant_flags(constants, work)
+        ibcmd_form_writer::with_container_settings(constants, self.layout_8_3, work)
     }
 
     pub(super) fn finish(&self) {
@@ -98,6 +106,37 @@ pub fn skipped_bodies() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_follows_each_tree_even_when_the_path_is_reused() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        std::fs::create_dir(&root).unwrap();
+        let configuration = root.join("Configuration.xml");
+        let make = |mode: &str| {
+            let xml =
+                include_str!("../../../tests/fixtures/file-infobase/tiny-source/Configuration.xml")
+                    .replace(
+                        "<CompatibilityMode>Version8_5_1",
+                        &format!("<CompatibilityMode>{mode}"),
+                    );
+            std::fs::write(&configuration, xml).unwrap();
+            Session::new(&root, Default::default())
+        };
+        let legacy = make("Version8_3_27");
+        let current = make("Version8_5_1");
+        let layout = ibcmd_form_writer::xml_2_21_in_layout_8_3;
+        assert!(legacy.run(layout));
+        assert!(!current.run(layout));
+        parallel::install(|| {
+            (0..64).into_par_iter().for_each(|i| {
+                let older = i % 2 == 0;
+                let bound = if older { &legacy } else { &current };
+                assert_eq!(bound.run(layout), older);
+            });
+        })
+        .unwrap();
+    }
 
     #[test]
     fn concurrent_workers_and_nested_failures_restore_the_callers_base() {

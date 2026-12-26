@@ -283,14 +283,18 @@ pub(crate) fn compile_source_rows_offline_with_base(
         new_xmls.sort();
         new_xmls.dedup();
         for object in session.run(|| {
-            ibcmd_form_writer::with_constant_flags(Vec::new, || {
-                super::empty_stage::prepare_empty_objects_with_base(
-                    source_root,
-                    &new_xmls,
-                    main,
-                    &register_descriptors,
-                )
-            })
+            ibcmd_form_writer::with_container_settings(
+                Vec::new,
+                ibcmd_form_writer::xml_2_21_in_layout_8_3(),
+                || {
+                    super::empty_stage::prepare_empty_objects_with_base(
+                        source_root,
+                        &new_xmls,
+                        main,
+                        &register_descriptors,
+                    )
+                },
+            )
         })? {
             if let Some(failure) = object.failures.first() {
                 bail!(

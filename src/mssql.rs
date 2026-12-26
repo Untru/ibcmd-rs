@@ -6268,8 +6268,7 @@ fn prepare_raw_template_body_row(
     let bytes = if matches!(
         kind,
         TemplateKind::DataCompositionSchema | TemplateKind::DataCompositionAppearanceTemplate
-    ) && crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-        .load(std::sync::atomic::Ordering::Relaxed)
+    ) && ibcmd_form_writer::xml_2_21_in_layout_8_3()
     {
         crate::module_blob::SourceBytes::Owned(palette_namespace_dropped(bytes.into_vec()))
     } else {
@@ -6376,10 +6375,7 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
         .is_some_and(|(open, _)| {
             open.contains("xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"")
         });
-    if !root_declares_palette
-        || crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if !root_declares_palette || ibcmd_form_writer::xml_2_21_in_layout_8_3() {
         return Ok(packed);
     }
     let plain = crate::module_blob::inflate_raw(&packed)
