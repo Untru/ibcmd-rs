@@ -283,6 +283,27 @@ the saved CF and corresponding native top-level catalog and common
 module XML. They cannot establish how the platform treats an edited
 input. Each such row identifies its missing operation-specific reference.
 
+#### Check explicit values through EDT
+
+From the same pinned checkout, use the verified release executable and a fresh report path.
+
+```sh
+python3 -B -m unittest discover -s tools/coverage -p 'test_property_edt.py'
+python3 -B tools/coverage/property_edt.py <ibcmd-rs> <new-report.json> --sha256 <executable-sha256>
+```
+
+This separate regression test reuses 11 complete inputs per build. It converts
+XML to EDT, copies the project without `.ibcmd-provenance`, then converts the
+clean copy back to XML. The profiles are `edt-2025.2-xml-2.20` for 8.3.27.2214
+and `edt-2025.2.3-xml-2.21` for both 8.5.1 builds. The report checks the names,
+UUIDs and six values in the two MDO files, including the Server context.
+A null value in the EDT column records an absent tag. The XML trees must have
+the same digest under the pilot rules above. All 33 cases must pass.
+
+These are checks on ordinary objects in the converter. The results do not
+establish the platform defaults for omitted XML, extension inheritance or
+database updates. They stay outside the P0 counts below.
+
 #### Check the explicit P0 controls
 
 Run the pilot with all three profiles and a new report path:
