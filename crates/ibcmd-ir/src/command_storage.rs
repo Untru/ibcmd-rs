@@ -359,12 +359,19 @@ pub(crate) fn bind_command(object: &mut IrObject, resolver: &dyn RefResolver) ->
             let group = StoredCommandGroup::from_reference(reference, resolver)?;
             object.set(cmd::F_GROUP, IrValue::StoredCommandGroup(group));
         }
-        if let Some(IrValue::Picture(value)) = object.get(cmd::F_PICTURE)
+    }
+    if matches!(object.kind, ObjectKind::CommonCommand | ObjectKind::Bot) {
+        let field = if object.kind == ObjectKind::Bot {
+            ibcmd_format_schema::bot::F_PICTURE
+        } else {
+            cmd::F_PICTURE
+        };
+        if let Some(IrValue::Picture(value)) = object.get(field)
             && !(resolver.defer_command_names()
                 && matches!(value, PictureIr::Ref { reference, .. } if top_level_target(reference, pictures::COMMON_PICTURE_PREFIX)))
         {
             let picture = StoredPicture::from_picture(value, resolver)?;
-            object.set(cmd::F_PICTURE, IrValue::StoredPicture(picture));
+            object.set(field, IrValue::StoredPicture(picture));
         }
     }
     Ok(())

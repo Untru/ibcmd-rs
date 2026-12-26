@@ -49,6 +49,11 @@ fn round_trip_xml_brace_edt(
     let from_xml = decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, resolver)
         .expect("decode Designer XML");
     let row = encode_row(&from_xml, profile, resolver).expect("encode Brace row");
+    if matches!(kind, ObjectKind::WebService | ObjectKind::Bot) {
+        let empty = MapResolver::default();
+        let stored = decode_row(&row, profile, &empty).unwrap();
+        assert_eq!(encode_row(&stored, profile, &empty).unwrap(), row);
+    }
     let from_brace = decode_row(&row, profile, resolver).expect("decode Brace row");
     assert_eq!(from_brace.uuid, from_xml.uuid);
     assert_eq!(from_brace.fields, from_xml.fields);
@@ -506,6 +511,8 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
 
     let mut resolver = MapResolver::default();
     resolver.insert("XDTOPackage.SyntheticPkg", pkg_id);
+    let second = "33333333-3333-4333-8333-333333333300";
+    resolver.insert("XDTOPackage.Second", second);
 
     // 1. Historical rev 3 (6 members: omits ReuseSessions and SessionMaxAge).
     let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
@@ -599,7 +606,9 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
             web_service::F_XDTO_PACKAGES,
             IrValue::XdtoPackages(vec![
                 XdtoPackageRef::Reference("XDTOPackage.SyntheticPkg".to_owned()),
+                XdtoPackageRef::Reference("XDTOPackage.Second".to_owned()),
                 XdtoPackageRef::Namespace("http://v8.1c.ru/8.1/data/core".to_owned()),
+                XdtoPackageRef::Namespace(pkg_id.to_owned()),
             ]),
         )
         .set(
@@ -633,6 +642,16 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
         assert!(mdo.contains("<operations uuid=\"33333333-3333-4333-8333-333333333302\">"));
         assert!(mdo.contains("<parameters uuid=\"33333333-3333-4333-8333-333333333303\">"));
 
+        let stored = decode_web_service_row(&row, profile, &MapResolver::default()).unwrap();
+        assert_eq!(
+            stored.get(web_service::F_XDTO_PACKAGES),
+            Some(&IrValue::XdtoPackages(vec![
+                XdtoPackageRef::Uuid(pkg_id.into()),
+                XdtoPackageRef::Uuid(second.into()),
+                XdtoPackageRef::Namespace("http://v8.1c.ru/8.1/data/core".into()),
+                XdtoPackageRef::Namespace(pkg_id.into())
+            ]))
+        );
         // Verify object_names collects nested Operation + Parameter without requiring resolver!
         let names = object_names("WebService", &row).unwrap();
         assert_eq!(names.full_name, "WebService.OrderGateway");

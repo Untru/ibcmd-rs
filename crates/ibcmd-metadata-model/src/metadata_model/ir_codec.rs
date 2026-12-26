@@ -564,8 +564,6 @@ pub(super) fn indexed_resolver() -> impl RefResolver {
 #[derive(Default)]
 struct DeferredResolver {
     indexed: bool,
-    handler: bool,
-    module: std::cell::OnceCell<String>,
     picture_lookup: std::cell::Cell<bool>,
     attribute_fields: std::cell::RefCell<Vec<(FieldId, Brace)>>,
 }
@@ -578,10 +576,7 @@ impl RefResolver for DeferredResolver {
         None
     }
 
-    fn name_of(&self, uuid: &str) -> Option<&str> {
-        if self.handler {
-            self.module.get_or_init(|| uuid.to_owned());
-        }
+    fn name_of(&self, _uuid: &str) -> Option<&str> {
         None
     }
 
@@ -754,7 +749,6 @@ impl IndexedDescriptor {
 /// original nodes. Neither the whole row nor rendered XML is retained.
 pub struct DeferredDescriptor {
     object: IrObject,
-    handler_module: Option<String>,
     attribute_fields: Vec<(FieldId, Brace)>,
     picture_lookup: bool,
     style_uuid: Option<String>,
@@ -766,7 +760,6 @@ impl DeferredDescriptor {
     #[cfg(feature = "test-fixtures")]
     pub fn capture_count(&self) -> usize {
         self.attribute_fields.len()
-            + usize::from(self.handler_module.is_some())
             + usize::from(self.picture_lookup)
             + usize::from(self.style_uuid.is_some())
     }
@@ -776,12 +769,7 @@ impl DeferredDescriptor {
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
         let codec = for_kind(kind)?;
         let profile = super::profile_for_version(version).ok()?;
-        let capture = DeferredResolver {
-            // Both classes have one handler. Its module is their only
-            // name lookup. Type patterns retain their original type ids.
-            handler: matches!(codec, IrCodec::ScheduledJob | IrCodec::EventSubscription),
-            ..Default::default()
-        };
+        let capture = DeferredResolver::default();
         let style = NamesPassStyleResolver::default();
         let object = match codec {
             IrCodec::StyleItem | IrCodec::PaletteColor => {
@@ -793,10 +781,10 @@ impl DeferredDescriptor {
             IrCodec::CommandGroup
             | IrCodec::Bot
             | IrCodec::WebService
-            | IrCodec::DefinedType
-            | IrCodec::SessionParameter
             | IrCodec::ScheduledJob
             | IrCodec::EventSubscription
+            | IrCodec::DefinedType
+            | IrCodec::SessionParameter
             | IrCodec::Constant
             | IrCodec::CommonAttribute
             | IrCodec::FunctionalOption
@@ -810,7 +798,6 @@ impl DeferredDescriptor {
             Self {
                 object,
                 style_uuid: style.0.into_inner(),
-                handler_module: capture.module.into_inner(),
                 attribute_fields: capture.attribute_fields.into_inner(),
                 picture_lookup: capture.picture_lookup.get(),
                 profile,
@@ -820,7 +807,7 @@ impl DeferredDescriptor {
 
     pub fn render(&self, names: &export::NameIndex) -> Result<String> {
         use ibcmd_format_schema::common_command::EXPLICIT_UUID_REFERENCE_PREFIX;
-        use ibcmd_ir::ir::{IrValue, PictureIr, XdtoPackageRef};
+        use ibcmd_ir::ir::{IrValue, PictureIr};
 
         let resolver = super::ExportResolver(names);
         let mut object = Cow::Borrowed(&self.object);
@@ -886,22 +873,6 @@ impl DeferredDescriptor {
                     }
                     Some(IrValue::CommonAttributeContent(entries))
                 }
-                IrValue::Str(handler)
-                    if matches!(
-                        *id,
-                        ibcmd_format_schema::scheduled_job::F_METHOD_NAME
-                            | ibcmd_format_schema::event_subscription::F_HANDLER
-                    ) =>
-                {
-                    if let Some(module) = &self.handler_module {
-                        let method = handler
-                            .strip_prefix(module)
-                            .ok_or_else(|| anyhow!("handler module and method disagree"))?;
-                        Some(IrValue::Str(format!("{}{method}", resolve(module)?)))
-                    } else {
-                        None
-                    }
-                }
                 IrValue::Picture(PictureIr::Ref {
                     reference,
                     load_transparent,
@@ -919,17 +890,6 @@ impl DeferredDescriptor {
                 IrValue::RefList(ids) if !ids.is_empty() => Some(IrValue::RefList(
                     ids.iter()
                         .map(|id| names.name(id).unwrap_or(id).to_owned())
-                        .collect(),
-                )),
-                IrValue::XdtoPackages(items) if !items.is_empty() => Some(IrValue::XdtoPackages(
-                    items
-                        .iter()
-                        .map(|entry| match entry {
-                            XdtoPackageRef::Reference(id) => {
-                                XdtoPackageRef::Reference(names.name(id).unwrap_or(id).to_owned())
-                            }
-                            XdtoPackageRef::Namespace(_) => entry.clone(),
-                        })
                         .collect(),
                 )),
                 _ => None,

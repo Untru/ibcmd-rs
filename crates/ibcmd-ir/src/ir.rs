@@ -79,6 +79,8 @@ impl PictureIr {
 /// reference or an external XML namespace string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum XdtoPackageRef {
+    /// Physical metadata target, distinct even from a UUID-shaped namespace.
+    Uuid(String),
     Reference(String),
     Namespace(String),
 }
@@ -311,7 +313,11 @@ pub enum IrValue {
     ChoiceParameterLinks(Vec<ChoiceParameterLinkIr>),
     ChoiceParameters(Vec<ChoiceParameterIr>),
     Picture(PictureIr),
-    /// Physical CommonCommand identities. Text projections bind names on demand.
+    Handler {
+        module: String,
+        method: String,
+    },
+    /// Physical identities. Text projections bind names on demand.
     StoredPicture(crate::command_storage::StoredPicture),
     StoredCommandGroup(crate::command_storage::StoredCommandGroup),
     Color(ColorIr),
@@ -431,6 +437,9 @@ impl IrValue {
             (Self::Localized(v), None) => v.is_empty(),
             (Self::RefList(v) | Self::FieldRefList(v) | Self::EnumList(v), None) => v.is_empty(),
             (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
+            (Self::Handler { module, method }, None) => {
+                module == ibcmd_restructure::brace::NIL_UUID && method.is_empty()
+            }
             (Self::XdtoPackages(v), None) => v.is_empty(),
             (Self::KeyValueStrings(v), None) => v.is_empty(),
             (Self::CommonAttributeContent(v), None) => v.is_empty(),
