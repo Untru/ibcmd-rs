@@ -65,7 +65,7 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     enum_order: EnumOrderBackend,
-    file_module_flag: bool,
+    exact_file_target: bool,
     mssql_service_refresh: bool,
     file_role_rights: Option<String>,
     eds_field: Option<EdsPublication>,
@@ -97,7 +97,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             enum_order: EnumOrderBackend::Disabled,
-            file_module_flag: false,
+            exact_file_target: false,
             mssql_service_refresh: false,
             file_role_rights: None,
             eds_field: None,
@@ -125,9 +125,9 @@ impl ChangeContext {
         target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
     ) -> Self {
         use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
-        // 1150 can publish the module flag without acquiring a structural
+        // 1150 can publish measured flags without acquiring a structural
         // name-allocation policy. A release-only selector proves no build.
-        self.file_module_flag = matches!(
+        self.exact_file_target = matches!(
             (self.profile, target.and_then(|spec| spec.native_profile())),
             (
                 BootstrapProfile::Platform83,
@@ -399,13 +399,18 @@ pub fn plan_change(
             .context("Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
-    let module_flag = context.file_module_flag
+    let flag_owner = if context.exact_file_target
+        && matches!(now, StoredTimestamp::File(_))
         && context.structural.is_some()
         && enum_order.is_none()
-        && super::check::file_common_module(source, context.profile)?;
+    {
+        super::check::file_flag(source, context.profile)?
+    } else {
+        None
+    };
     let mut help = Vec::new();
     let mut structural = if enum_order.is_some()
-        || module_flag
+        || flag_owner.is_some()
         || context.has_eds_field()
         || context.file_report_schema.is_some()
         || context.retained_template_omission.is_some()
@@ -450,6 +455,14 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(owner) = flag_owner {
+        // Both full and selected imports can restage unchanged records.
+        // Keep their stored parts and clocks from the active generation.
+        output.staged.retain(|row| {
+            row.name.eq_ignore_ascii_case(&owner)
+                || row.name.eq_ignore_ascii_case(configuration_rows::VERSIONS)
+        });
+    }
     if let Some(schema) = &context.file_report_schema {
         schema.retain_stage(&mut output);
     }

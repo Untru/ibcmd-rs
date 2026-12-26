@@ -1,9 +1,12 @@
-//! Selected File import stages one owner, its fresh stamp and copied service rows.
+//! Single-owner flags in selected and full File stages.
 use super::{
     BootstrapProfile::Platform85, ConfigurationSnapshot, SourceAssetRegistry, SourceAssetRole,
-    StoredRow, file_common_module,
+    StoredRow, file_flag,
 };
-use crate::{mssql_config_apply::first_route_tests::stage_profile, snapshot::StoredTimestamp};
+use crate::{
+    mssql_config_apply::first_route_tests::{repair_stage, stage_profile},
+    snapshot::StoredTimestamp,
+};
 use ibcmd_metadata_model::metadata_model::descriptor_patch::compile_common_module_descriptor_blob;
 use ibcmd_module_blob::{
     pack_module_blob_bytes_base_free, patch_versions_blob_bytes, unpack_module_blob_text,
@@ -27,8 +30,7 @@ fn replace_bytes(row: &mut StoredRow, bytes: Vec<u8>) {
     row.bytes = bytes;
 }
 
-fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
-    let mut seed = stage_profile(true);
+fn publish_first(mut seed: ConfigurationSnapshot) -> ConfigurationSnapshot {
     let now = StoredTimestamp::File([0; 7]);
     for row in seed
         .staged
@@ -39,7 +41,7 @@ fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
         row.creation = now.clone();
         row.modified = now.clone();
     }
-    let mut source = crate::portable::plan_first(
+    crate::portable::plan_first(
         &seed,
         &BootstrapOptions {
             profile: Platform85,
@@ -49,7 +51,11 @@ fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
     )
     .unwrap()
     .output()
-    .clone();
+    .clone()
+}
+
+fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
+    let mut source = publish_first(stage_profile(true));
     let active = |name: &str| {
         source
             .active
@@ -94,7 +100,14 @@ fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
 fn only_the_ordinary_client_flag_is_admitted() {
     let edited = edited_module();
     let control = selected(&edited, false);
-    assert!(file_common_module(&control, Platform85).unwrap());
+    assert_eq!(
+        file_flag(&control, Platform85).unwrap(),
+        Some(
+            ibcmd_metadata_blob::parse_common_module_properties(MODULE.as_bytes())
+                .unwrap()
+                .uuid
+        )
+    );
 
     // Other CommonModule flags are also harmless to the schema checker.
     // Neither an isolated change nor a second edit belongs on this route.
@@ -110,11 +123,11 @@ fn only_the_ordinary_client_flag_is_admitted() {
                 .unwrap()
                 .needs_restructuring
         );
-        assert!(!matches!(file_common_module(&source, Platform85), Ok(true)));
+        assert!(!matches!(file_flag(&source, Platform85), Ok(Some(_))));
     }
     assert!(!matches!(
-        file_common_module(&selected(&edited, true), Platform85),
-        Ok(true)
+        file_flag(&selected(&edited, true), Platform85),
+        Ok(Some(_))
     ));
 }
 
@@ -129,7 +142,7 @@ fn a_fresh_generation_does_not_replace_the_changed_owner_stamp() {
         .find(|r| r.name == "versions")
         .unwrap();
     replace_bytes(versions, service_only.blob);
-    assert!(!matches!(file_common_module(&source, Platform85), Ok(true)));
+    assert!(!matches!(file_flag(&source, Platform85), Ok(Some(_))));
 }
 
 #[test]
@@ -147,24 +160,29 @@ fn staged_descriptor_must_belong_to_the_selected_owner() {
     let descriptor = source.staged.iter_mut().find(|r| r.name == owner).unwrap();
     replace_bytes(descriptor, compiled.blob);
 
-    let error = file_common_module(&source, Platform85).unwrap_err();
+    let error = file_flag(&source, Platform85).unwrap_err();
     assert_eq!(error.to_string(), "CommonModule descriptor owner mismatch");
 }
 
 #[test]
 fn file_plan_publishes_the_selected_flag_without_schema_work_on_1150() {
+    let source = selected(&edited_module(), false);
+    let owner = file_flag(&source, Platform85).unwrap().unwrap();
+    assert_flag_publication(&source, &owner);
+}
+
+fn assert_flag_publication(source: &ConfigurationSnapshot, owner: &str) {
     use crate::portable::{ChangeContext, StructuralFacts, plan_change};
     use ibcmd_platform_spec::platform::parse;
 
-    let source = selected(&edited_module(), false);
     let now = StoredTimestamp::File([0; 7]);
     let binding = "held-file".to_owned();
-    let facts = StructuralFacts::verified(&source, binding.clone(), Default::default()).unwrap();
-    let context = ChangeContext::verified(&source, binding, Platform85, false)
+    let facts = StructuralFacts::verified(source, binding.clone(), Default::default()).unwrap();
+    let context = ChangeContext::verified(source, binding, Platform85, false)
         .unwrap()
         .with_file_enum_order()
         .with_structural_facts(facts);
-    let plan = |target| plan_change(&source, &context.clone().with_file_target(target), &now);
+    let plan = |target| plan_change(source, &context.clone().with_file_target(target), &now);
     // No structural build is provided in any of these three cases.
     assert!(plan(None).is_err());
     assert!(plan(Some(parse("8.5.1").unwrap())).is_err());
@@ -178,9 +196,109 @@ fn file_plan_publishes_the_selected_flag_without_schema_work_on_1150() {
         source.validate_for_publication().unwrap().staged,
         Some(published.generation())
     );
-    let pending = super::Rows::new(&source.staged).unwrap();
-    let active = super::Rows::new(&output.active).unwrap();
-    for name in pending.names() {
-        assert!(active.same_row_parts(&pending, name));
+    assert_eq!(source.active.len(), output.active.len());
+    for old in &source.active {
+        let expected = if old.name == owner || old.name == "versions" {
+            source
+                .staged
+                .iter()
+                .find(|r| r.name == old.name && r.part == old.part)
+                .unwrap()
+        } else {
+            // Unchanged rows retain their active clocks, even when fully restaged.
+            old
+        };
+        assert!(
+            output.active.contains(expected),
+            "unexpected row or clock: {}",
+            old.name
+        );
     }
+}
+
+// Full staging rebuilds all File rows, including the empty deletion marker.
+fn full_flag(field: &str, before: bool) -> (ConfigurationSnapshot, String) {
+    use ibcmd_metadata_model::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob;
+
+    let module = field == "ClientOrdinaryApplication";
+    let xml = if module {
+        MODULE.to_owned()
+    } else {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native/Catalogs/CovTemplate.xml")).unwrap()
+    };
+    let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(xml.as_bytes())
+        .unwrap()
+        .uuid;
+    let set = |rows: &mut [StoredRow], value: bool| {
+        let row = rows.iter_mut().find(|r| r.name == owner).unwrap();
+        let key = format!("<{field}>true</{field}>");
+        assert!(xml.contains(&key));
+        let edited = xml.replace(&key, &format!("<{field}>{value}</{field}>"));
+        let bytes = if module {
+            compile_common_module_descriptor_blob(&row.bytes, edited.as_bytes())
+                .unwrap()
+                .blob
+        } else {
+            compile_or_patch_descriptor_blob(&row.bytes, edited.as_bytes(), None)
+                .unwrap()
+                .blob
+        };
+        replace_bytes(row, bytes);
+    };
+    let mut seed = repair_stage(true);
+    if !before {
+        set(&mut seed.staged, false);
+    }
+    let mut source = publish_first(seed);
+    source.staged = source.active.clone();
+    set(&mut source.staged, !before);
+
+    let versions = source
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "versions")
+        .unwrap();
+    let patched =
+        patch_versions_blob_bytes(&versions.bytes, std::slice::from_ref(&owner), true).unwrap();
+    replace_bytes(versions, patched.blob);
+    let mut deleted = versions.clone();
+    deleted.name = "deleted".into();
+    replace_bytes(&mut deleted, ibcmd_module_blob::deleted_row(&[]).unwrap());
+    source.staged.push(deleted);
+    for row in &mut source.staged {
+        row.modified = StoredTimestamp::File([0x20, 0x26, 0x12, 0x26, 0x12, 0, 0]);
+    }
+    (source, owner)
+}
+
+#[test]
+fn full_file_flags_require_one_owner_in_either_direction() {
+    for field in ["CheckUnique", "Autonumbering", "ClientOrdinaryApplication"] {
+        for before in [true, false] {
+            let (source, owner) = full_flag(field, before);
+            assert_eq!(
+                file_flag(&source, Platform85).unwrap(),
+                Some(owner.clone()),
+                "{field} from {before}"
+            );
+            assert_flag_publication(&source, &owner);
+        }
+    }
+}
+
+#[test]
+fn full_flag_cannot_also_delete_a_module_body() {
+    let (mut source, _) = full_flag("CheckUnique", true);
+    let module = ibcmd_metadata_blob::parse_common_module_properties(MODULE.as_bytes()).unwrap();
+    let body = format!("{}.0", module.uuid);
+    assert!(source.staged.iter().any(|r| r.name == body));
+    source.staged.retain(|r| r.name != body);
+    let deleted = source
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "deleted")
+        .unwrap();
+    replace_bytes(deleted, ibcmd_module_blob::deleted_row(&[body]).unwrap());
+    assert!(!matches!(file_flag(&source, Platform85), Ok(Some(_))));
 }
