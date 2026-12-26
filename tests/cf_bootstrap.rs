@@ -733,3 +733,75 @@ fn convert_keeps_its_complete_xml_inventory() {
     );
     assert!(!cf.exists());
 }
+
+#[path = "common/catalog_source.rs"]
+mod catalog_source;
+
+#[test]
+fn catalog_zero_with_description_is_not_missing() {
+    const BUILD: &str = "8.3.27.2214";
+    const CATALOG: &str = "CovCodeLength_0__InputByStringDescription";
+    let temp = TempDirectory::new();
+    let source = temp.path().join("input");
+    let out = temp.path().join("out.cf");
+    let after = temp.path().join("after");
+    let file = format!("Catalogs/{CATALOG}.xml");
+    let original = catalog_source::write(&source, BUILD, CATALOG);
+    assert!(original.contains("StandardAttribute.Description</xr:Field>"));
+    assert!(!original.contains("StandardAttribute.Code</xr:Field>"));
+    let create = || {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "--telemetry",
+                "cf",
+                "bootstrap",
+                "--base-free",
+                "--platform",
+                BUILD,
+            ])
+            .arg(&source)
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    for (field, value) in [
+        ("CodeLength", "0"),
+        ("LevelCount", "2"),
+        ("CheckUnique", "true"),
+        ("Autonumbering", "true"),
+    ] {
+        let tag = format!("<{field}>{value}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [String::new(), format!("<{field}/>")] {
+            fs::write(source.join(&file), original.replace(&tag, &replacement)).unwrap();
+            let refused = create();
+            assert!(!refused.status.success() && !out.exists(), "{field}");
+        }
+    }
+    fs::write(source.join(&file), original).unwrap();
+    let created = create();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let exported = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["--telemetry", "cf", "export", "--platform", BUILD])
+        .arg(&out)
+        .arg(&after)
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    fs::remove_file(after.join("ConfigDumpInfo.xml")).unwrap();
+    assert_eq!(relative_files(&source), relative_files(&after));
+    for path in relative_files(&source) {
+        assert!(
+            fs::read(source.join(&path)).unwrap() == fs::read(after.join(&path)).unwrap(),
+            "{path}"
+        );
+    }
+}

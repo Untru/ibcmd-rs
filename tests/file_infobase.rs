@@ -6886,6 +6886,51 @@ fn a_cf_with_an_archived_deleted_row_loads_with_its_own_list() {
 }
 
 #[test]
+fn refused_catalog_creation_publishes_neither_active_nor_staged_configuration() {
+    let dir = scratch("catalog-missing");
+    let source = ordinary_first_source(&dir, true);
+    let descriptor = source.join("Catalogs/CovTemplate.xml");
+    let original = fs::read_to_string(&descriptor).unwrap();
+    for (field, old) in [
+        ("CodeLength", "9"),
+        ("LevelCount", "2"),
+        ("CheckUnique", "true"),
+        ("Autonumbering", "true"),
+    ] {
+        let tag = format!("<{field}>{old}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [String::new(), format!("<{field}/>")] {
+            let db = dir.join(format!("{field}-{}", replacement.len()));
+            fs::write(&descriptor, original.replace(&tag, &replacement)).unwrap();
+            let refused = run_without_platform(&[
+                "--telemetry".into(),
+                "infobase".into(),
+                "create".into(),
+                db_path(&db),
+                "--platform=8.5.1.1529".into(),
+                "--locale=ru_RU".into(),
+                "--apply".into(),
+                format!("--import={}", source.display()).into(),
+            ]);
+            assert!(!refused.status.success());
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert!(diagnostic.contains(field), "{diagnostic}");
+            // File creation precedes import. An empty shell must not hold
+            // any part of the refused configuration, even as a pending stage.
+            if db.join("1Cv8.1CD").exists() {
+                let mut file = ibcmd_filedb::FileDb::open(&db).unwrap();
+                for table in ["CONFIG", "CONFIGSAVE"] {
+                    assert!(
+                        file.config_rows(table).unwrap().is_empty(),
+                        "{field} {table}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn explicit_catalog_edit_survives_reload() {
     let dir = scratch("catalog-property");
     let source = ordinary_first_source(&dir, true);
@@ -6910,6 +6955,50 @@ fn explicit_catalog_edit_survives_reload() {
     ok(&run_file(&["config", "export"], &tree));
     let path = tree.join("Catalogs/CovTemplate.xml");
     let original = fs::read_to_string(&path).unwrap();
+    let data = db.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let select = || {
+        run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            db_path(&db),
+            "--platform=8.5.1.1529".into(),
+            format!("--base-dir={}", tree.display()).into(),
+            "--partial".into(),
+            "Catalogs/CovTemplate.xml".into(),
+        ])
+    };
+    for (field, old, new) in [
+        ("CodeLength", "9", "11"),
+        ("LevelCount", "2", "3"),
+        ("CheckUnique", "true", "false"),
+        ("Autonumbering", "true", "false"),
+    ] {
+        let tag = format!("<{field}>{old}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [None, Some(""), Some(new)] {
+            let tag_value = replacement
+                .map(|v| format!("<{field}>{v}</{field}>"))
+                .unwrap_or_default();
+            fs::write(&path, original.replace(&tag, &tag_value)).unwrap();
+            let selected = select();
+            assert!(!selected.status.success());
+            assert!(
+                String::from_utf8_lossy(&selected.stderr).contains("Catalog"),
+                "{}",
+                String::from_utf8_lossy(&selected.stderr)
+            );
+            assert!(fs::read(&data).unwrap() == before);
+            if replacement != Some(new) {
+                let refused = run_file(&["config", "import"], &tree);
+                assert!(!refused.status.success());
+                assert!(fs::read(&data).unwrap() == before);
+            }
+        }
+    }
     let invalid = original.replace(
         "<LevelCount>2</LevelCount>",
         "<LevelCount>4294967296</LevelCount>",
@@ -7007,4 +7096,164 @@ fn selected_module_flag_requires_explicit_value_and_preserves_body() {
         assert_eq!(fs::read_to_string(after.join(OWNER)).unwrap(), owner(!old));
         assert_eq!(fs::read(after.join(BODY)).unwrap(), body);
     }
+}
+
+#[path = "common/catalog_source.rs"]
+mod catalog_source;
+
+#[test]
+fn editor_selected_catalog_preserves_unselected_files() {
+    // The offline compiler permits one compilation per process. Children
+    // receive only a case number and create their own isolated File bases.
+    const CASE: &str = "IBCMD_CATALOG_SELECTION_CASE";
+    let mut cases = Vec::new();
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        for (field, a, b) in [
+            ("CheckUnique", "true", "false"),
+            ("Autonumbering", "true", "false"),
+            ("CodeLength", "9", "11"),
+            ("LevelCount", "2", "3"),
+        ] {
+            for (old, new) in [(a, b), (b, a)] {
+                for input in [Some(new), None, Some("")] {
+                    cases.push((build, "CovTemplate", field, a, old, input));
+                }
+            }
+        }
+        cases.push((
+            build,
+            "CovCodeLength_0__InputByStringDescription",
+            "CodeLength",
+            "0",
+            "9",
+            Some("0"),
+        ));
+    }
+    if let Ok(index) = std::env::var(CASE) {
+        let (build, name, field, initial, old, input) = cases[index.parse::<usize>().unwrap()];
+        editor_catalog_change(build, name, field, initial, old, input);
+        println!("verified Catalog case {index}");
+        return;
+    }
+    for (index, case) in cases.iter().enumerate() {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file_infobase::editor_selected_catalog_preserves_unselected_files",
+                "--nocapture",
+            ])
+            .env(CASE, index.to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains(&format!("verified Catalog case {index}")),
+            "{case:?}: {stdout} {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+fn editor_catalog_change(
+    build: &str,
+    name: &str,
+    field: &str,
+    initial: &str,
+    old: &str,
+    input: Option<&str>,
+) {
+    use ibcmd_rs::{
+        file_import::{self, Selection},
+        platform,
+    };
+
+    let dir = scratch("editor-catalog");
+    let source = dir.join("source");
+    let db = dir.join("db");
+    let owner = format!("Catalogs/{name}.xml");
+    let path = source.join(&owner);
+    let original = catalog_source::write(&source, build, name);
+    let tag = format!("<{field}>{initial}</{field}>");
+    assert_eq!(original.matches(&tag).count(), 1);
+    let scalar = |value: &str| original.replace(&tag, &format!("<{field}>{value}</{field}>"));
+    fs::write(&path, scalar(old)).unwrap();
+    let profile = format!("--platform={build}");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "create".into(),
+        db_path(&db),
+        profile.clone().into(),
+        "--locale=ru_RU".into(),
+        "--apply".into(),
+        format!("--import={}", source.display()).into(),
+    ]));
+    let export = |target: &Path| {
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            profile.clone().into(),
+            target.into(),
+        ]));
+        assert_same_tree(&source, target, &["ConfigDumpInfo.xml"]);
+    };
+    export(&dir.join("before"));
+    let data = db.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let backup = ibcmd_filedb::backup_file(&db);
+    let read_backup = || match fs::read(&backup) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("read backup: {e}"),
+    };
+    let previous_backup = read_backup();
+    let language = source.join("Languages/English.xml");
+    let expected = fs::read_to_string(&language).unwrap();
+    let stale = expected.replace("<Comment/>", "<Comment>not selected</Comment>");
+    assert_ne!(expected, stale);
+    fs::write(&language, stale).unwrap();
+    let selection = Selection {
+        files: vec![owner.clone()],
+        ..Selection::default()
+    };
+    let prepare = || {
+        file_import::prepare(
+            &db,
+            &source,
+            &selection,
+            platform::parse_flag(build).unwrap(),
+        )
+    };
+    fs::write(
+        &path,
+        input
+            .map(scalar)
+            .unwrap_or_else(|| original.replace(&tag, "")),
+    )
+    .unwrap();
+    if input.is_none_or(str::is_empty) {
+        let err = prepare().err().unwrap_or_else(|| {
+            panic!("{build} {field} from {old}: accepted incomplete descriptor")
+        });
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(field) || message.contains(&owner),
+            "{build} {field} from {old}: {message}"
+        );
+        assert!(fs::read(&data).unwrap() == before);
+        assert!(read_backup() == previous_backup);
+        return;
+    }
+    let plan = prepare().unwrap_or_else(|e| panic!("{build} {field} {old} -> {input:?}: {e:#}"));
+    assert!(plan.summary().ready);
+    assert_eq!(plan.summary().files, vec![owner]);
+    assert!(fs::read(&data).unwrap() == before);
+    assert!(read_backup() == previous_backup);
+    plan.publish(&db).unwrap();
+    assert!(fs::read(&backup).unwrap() == before);
+    fs::write(language, expected).unwrap();
+    export(&dir.join("after"));
 }
