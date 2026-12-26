@@ -24,6 +24,33 @@ pub const COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub const FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
 pub const BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
 
+/// Revision seven may use a zero mask only with the full absolute-font
+/// layout, including the face, unit and scale. Writers still emit 575.
+pub fn matches_zero_mask_absolute_font<'a>(
+    fields: impl ExactSizeIterator<Item = Option<&'a str>>,
+) -> bool {
+    const FIXED: &[(usize, &str)] = &[
+        (0, "7"),
+        (1, "0"),
+        (2, "0"),
+        (4, "0"),
+        (5, "0"),
+        (6, "0"),
+        (11, "0"),
+        (12, "0"),
+        (13, "0"),
+        (14, "0"),
+        (15, "0"),
+        (17, "1"),
+    ];
+    fields.len() == 19
+        && fields.enumerate().all(|(index, atom)| {
+            FIXED
+                .iter()
+                .all(|&(position, expected)| position != index || atom == Some(expected))
+        })
+}
+
 /// Default appearance UUID carried by border tuples.
 pub const DEFAULT_APPEARANCE_UUID: &str = "48312c09-257f-4b29-b280-284dd89efc1e";
 
