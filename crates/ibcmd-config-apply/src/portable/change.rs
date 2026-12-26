@@ -64,13 +64,20 @@ pub struct ChangeContext {
     mobile_generation: Uuid,
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
-    file_catalog_property: bool,
     enum_order: EnumOrderBackend,
+    flag_target: Option<FlagTarget>,
     mssql_service_refresh: bool,
     file_role_rights: Option<String>,
     eds_field: Option<EdsPublication>,
     file_report_schema: Option<super::ReportSchemaPublication>,
     retained_template_omission: Option<super::RetainedTemplateOmission>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FlagTarget {
+    File,
+    PostgreSql,
+    SqlServer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,8 +103,8 @@ impl ChangeContext {
             mobile_generation: Uuid::new_v4(),
             structural: None,
             structural_build: None,
-            file_catalog_property: false,
             enum_order: EnumOrderBackend::Disabled,
+            flag_target: None,
             mssql_service_refresh: false,
             file_role_rights: None,
             eds_field: None,
@@ -121,13 +128,41 @@ impl ChangeContext {
     }
 
     pub(crate) fn with_file_target(
+        self,
+        target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+    ) -> Self {
+        self.with_flag_target(FlagTarget::File, target)
+    }
+
+    pub(crate) fn with_postgres_target(
+        self,
+        target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+    ) -> Self {
+        self.with_flag_target(FlagTarget::PostgreSql, target)
+    }
+
+    pub(crate) fn with_mssql_module_flag(
         mut self,
+        target: crate::mssql_platform_profile::MssqlNativePlatformProfile,
+    ) -> Self {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
+        self.flag_target = matches!(
+            (self.profile, target),
+            (BootstrapProfile::Platform85, Native::Platform8_5_1_1529)
+        )
+        .then_some(FlagTarget::SqlServer);
+        self
+    }
+
+    fn with_flag_target(
+        mut self,
+        backend: FlagTarget,
         target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
     ) -> Self {
         use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
-        // The exact 1150 target can retain a Catalog's existing names. It
-        // does not supply a name-allocation policy for additive S1 changes.
-        self.file_catalog_property = matches!(
+        // 1150 can publish measured flags without acquiring a structural
+        // name-allocation policy. A release-only selector proves no build.
+        self.flag_target = matches!(
             (self.profile, target.and_then(|spec| spec.native_profile())),
             (
                 BootstrapProfile::Platform83,
@@ -136,7 +171,8 @@ impl ChangeContext {
                 BootstrapProfile::Platform85,
                 Some(Native::Platform8_5_1_1150 | Native::Platform8_5_1_1529)
             )
-        );
+        )
+        .then_some(backend);
         self
     }
 
@@ -399,8 +435,24 @@ pub fn plan_change(
             .context("Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
+    let flag_owner = match (context.flag_target, now) {
+        _ if identical || enum_order.is_some() || context.has_eds_field() => None,
+        (Some(FlagTarget::File), StoredTimestamp::File(_)) if context.structural.is_some() => {
+            super::check::file_flag(source, context.profile)?
+        }
+        (Some(FlagTarget::PostgreSql), StoredTimestamp::PostgreSql(_)) => {
+            super::check::selected_module_flag(source, context.profile, "PostgreSQL")?
+        }
+        (Some(FlagTarget::SqlServer), StoredTimestamp::SqlServer(_))
+            if context.structural.is_none() && context.retained_template_omission.is_none() =>
+        {
+            super::check::selected_module_flag(source, context.profile, "SQL Server")?
+        }
+        _ => None,
+    };
     let mut help = Vec::new();
     let mut structural = if enum_order.is_some()
+        || flag_owner.is_some()
         || context.has_eds_field()
         || context.file_report_schema.is_some()
         || context.retained_template_omission.is_some()
@@ -411,8 +463,10 @@ pub fn plan_change(
             .structural_build
             .map(|build| build.name_allocation(context.profile))
             .transpose()?;
-        let file_property =
-            context.file_catalog_property && matches!(now, StoredTimestamp::File(_));
+        let file_property = matches!(
+            (context.flag_target, now),
+            (Some(FlagTarget::File), StoredTimestamp::File(_))
+        );
         ensure!(
             file_property || allocation.is_some(),
             "metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)"
@@ -456,8 +510,15 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
-    if let Some(structural::Transition::Property { owner, .. }) = &structural {
-        // Equal restaged payloads must not rewrite unrelated object clocks.
+    let property_owner = match &structural {
+        Some(structural::Transition::Property { owner, .. }) => Some(owner),
+        _ => flag_owner.as_ref(),
+    };
+    if let Some(owner) = property_owner
+        && !matches!(now, StoredTimestamp::SqlServer(_))
+    {
+        // File and PostgreSQL preserve unchanged parts and their clocks.
+        // The SQL Server transaction copies all four rows with both staged clocks.
         output.staged.retain(|row| {
             row.name.eq_ignore_ascii_case(owner)
                 || row.name.eq_ignore_ascii_case(configuration_rows::VERSIONS)

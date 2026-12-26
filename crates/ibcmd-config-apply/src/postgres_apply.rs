@@ -175,7 +175,7 @@ pub fn apply_with_structural_build(
     apply_with_target(client, options, expected_stage, structural_build, None)
 }
 
-/// Retain the explicitly resolved target for first-application exchange seeds.
+/// Retain the exact target for first-application exchange seeds and existing module flags.
 pub fn apply_with_target(
     client: &PgClient,
     options: &Options,
@@ -246,7 +246,7 @@ pub fn apply_with_target(
             (Some((raw, projected, objects)), plan)
         } else if let Some(context) = &context {
             let (source, connection) = transaction.source_and_connection()?;
-            let mut facts = context.change(connection, source)?;
+            let mut facts = context.change(connection, source)?.with_postgres_target(target);
             if let Some(mobile_generation) = mobile_generation {
                 let renderer=Renderer::new(physical::identifier_bound(connection)?)?;
                 facts=facts.with_structural_facts(populated::facts(connection,source,&context.binding(source)?,&discovered,&renderer)?)

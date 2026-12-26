@@ -31,8 +31,12 @@ use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, RetainedTemplates, ServiceRow, retained_scalar_template_kind,
     validate_module_payload, validate_retained_scalar_template_body,
 };
+use ibcmd_schema::metadata_kind::{CATALOG_KIND, COMMON_MODULE_KIND};
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
+
+#[cfg(test)]
+mod common_module_tests;
 
 pub(super) struct Rows<'a> {
     rows: BTreeMap<String, Vec<&'a StoredRow>>,
@@ -807,6 +811,236 @@ fn validate_file_role_rights(
         );
     }
     Ok(removed)
+}
+
+/// A selected module import carries just its descriptor and three service rows.
+/// A full File import also re-stages all unchanged rows and a deletion marker.
+/// The shared checker below verifies that the marker lists no deletions.
+pub(super) fn file_flag(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<Option<String>> {
+    retained_flag(source, profile, true)
+}
+
+/// SQL targets have evidence only for a selected module descriptor and
+/// its three service rows. A full File stage is a separate contract.
+pub(super) fn selected_module_flag(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    backend: &str,
+) -> Result<Option<String>> {
+    if !has_descriptor_changes(source)? {
+        return Ok(None);
+    }
+    retained_flag(source, profile, false)
+        .with_context(|| format!("{backend} selected CommonModule flag"))
+}
+
+fn retained_flag(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    allow_full: bool,
+) -> Result<Option<String>> {
+    use ibcmd_compiler_families::compiler::families::native::descriptor_own_uuid;
+
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let full = staged.contains(service::DELETED);
+    if !allow_full && full {
+        return Ok(None);
+    }
+    if !old.same_row_parts(&staged, service::ROOT)
+        || !old.same_row_parts(&staged, service::VERSION)
+        || !old.same_attributes(&staged, service::VERSIONS)
+        || (full && !old.names().all(|name| staged.contains(name)))
+    {
+        return Ok(None);
+    }
+    let mut owners = staged.names().filter(|name| {
+        !is_service(name)
+            && *name != service::DELETED
+            && (allow_full || matches!(parse_row_name(name), RowName::Descriptor(_)))
+            && (!full || !old.same_row_parts(&staged, name))
+    });
+    let Some(owner) = owners.next() else {
+        return Ok(None);
+    };
+    if owners.next().is_some() {
+        if !allow_full {
+            // Selecting another module body also stages its unchanged descriptor.
+            // Only claim a mixed stage if a declared module actually changed.
+            let root =
+                parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+            let descriptor = old
+                .plain(&root.configuration_uuid)?
+                .context("missing active configuration")?;
+            let facts = configuration_service_facts(&ibcmd_restructure::brace::parse_row_strict(
+                &descriptor,
+            )?)?;
+            if let Some((_, modules)) = facts
+                .children
+                .iter()
+                .find(|(kind, _)| kind == COMMON_MODULE_KIND)
+            {
+                for name in staged.names().filter(|name| modules.contains(name)) {
+                    ensure!(
+                        old.same_bytes(&staged, name) || old.plain(name)? == staged.plain(name)?,
+                        "selected module flag requires one owner"
+                    );
+                }
+            }
+        }
+        return Ok(None);
+    }
+    if !matches!(parse_row_name(owner), RowName::Descriptor(_))
+        || !old.same_attributes(&staged, owner)
+    {
+        return Ok(None);
+    }
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
+    let root = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?;
+    let descriptor = inputs
+        .old_descriptors
+        .get(&root.configuration_uuid)
+        .context("missing active configuration")?;
+    let facts =
+        configuration_service_facts(&ibcmd_restructure::brace::parse_row_strict(descriptor)?)?;
+    let Some((declared, _)) = facts.children.iter().find(|(_, ids)| ids.contains(owner)) else {
+        return Ok(None);
+    };
+    let allowed: &[&str] = match declared.as_str() {
+        COMMON_MODULE_KIND => &["ClientOrdinaryApplication"],
+        CATALOG_KIND if full => &["CheckUnique", "Autonumbering"],
+        _ => return Ok(None),
+    };
+    if !allow_full {
+        ensure!(
+            staged.names().all(|name| name == owner || is_service(name)),
+            "selected module flag cannot include body changes"
+        );
+    }
+
+    let before = inputs
+        .old_descriptors
+        .get(owner)
+        .context("missing active flag owner")?;
+    let after = inputs
+        .staged_descriptors
+        .get(owner)
+        .context("missing staged flag owner")?;
+    for bytes in [before, after] {
+        ensure!(
+            descriptor_own_uuid(bytes)? == Some(owner.as_str()),
+            "{declared} descriptor owner mismatch"
+        );
+    }
+    let provider = Provider::new(&old, &staged, profile, false, None)?;
+    provider.validate_staged_templates(&inputs, OrdinaryStage::Change)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    provider.validate_template_versions(&inputs)?;
+    let Some(enabled) = checked_flag(&verdict, declared, owner, allowed) else {
+        if !allow_full {
+            anyhow::bail!("expected only ClientOrdinaryApplication to change");
+        }
+        return Ok(None);
+    };
+    ensure!(
+        only_flag_changed(before, after, enabled)?,
+        "{declared} descriptor differs outside the checked flag"
+    );
+
+    let prior = inputs
+        .old_versions
+        .get(owner)
+        .with_context(|| format!("missing {declared} version"))?;
+    let next = inputs
+        .new_versions
+        .get(owner)
+        .with_context(|| format!("missing staged {declared} version"))?;
+    ensure!(
+        prior != next
+            && !uuid::Uuid::parse_str(prior)?.is_nil()
+            && !uuid::Uuid::parse_str(next)?.is_nil(),
+        "{declared} version did not advance"
+    );
+    for (key, version) in &inputs.old_versions {
+        if key != owner && !is_service(key) {
+            ensure!(
+                inputs.new_versions.get(key) == Some(version),
+                "unrelated version changed: {key}"
+            );
+        }
+    }
+    Ok(Some(owner.clone()))
+}
+
+/// Require a complete, isolated edit of a measured property, in either direction.
+fn checked_flag(
+    verdict: &ibcmd_apply_check::apply_check::Verdict,
+    declared: &str,
+    owner: &str,
+    allowed: &[&str],
+) -> Option<bool> {
+    use ibcmd_apply_check::apply_check::{ChangeOp, NoteEvidence, ObjectOp};
+
+    const PROPERTIES: &str = "Properties";
+
+    let ([object], [note]) = (verdict.objects.as_slice(), verdict.notes.as_slice()) else {
+        return None;
+    };
+    let NoteEvidence::Descriptor {
+        kind,
+        path,
+        op: ChangeOp::Modified { old, new },
+    } = &note.evidence
+    else {
+        return None;
+    };
+    let [group, field] = path.as_slice() else {
+        return None;
+    };
+    let enabled = new.parse::<bool>().ok()?;
+    (!verdict.incomplete
+        && !verdict.needs_restructuring
+        && verdict.stats.notes_dropped == 0
+        && verdict.stats.unreadable == 0
+        && verdict.stats.body_files_not_compared == 0
+        && verdict.stats.format_upgrades == 0
+        && object.kind == declared
+        && object.op == ObjectOp::Changed
+        && object.class.is_none()
+        && object.changes == 1
+        && object.id == owner
+        && object.file_name == owner
+        && note.file_name == owner
+        && kind == declared
+        && group.label.is_none()
+        && field.label.is_none()
+        && group.name == PROPERTIES
+        && allowed.contains(&field.name.as_str())
+        && old.parse::<bool>().ok()? != enabled)
+        .then_some(enabled)
+}
+
+/// The semantic comparison names the property. Check the entire native record
+/// as well, including any fields omitted by the XML projection.
+fn only_flag_changed(before: &[u8], after: &[u8], enabled: bool) -> Result<bool> {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict};
+
+    let before = parse_row_strict(before)?;
+    let after = parse_row_strict(after)?;
+    let (Some([tag, Brace::List(old), tail @ ..]), Some([new_tag, Brace::List(new), rest @ ..])) =
+        (before.as_list(), after.as_list())
+    else {
+        return Ok(false);
+    };
+    let mut changes = old.iter().zip(new).filter(|(a, b)| a != b);
+    Ok(tag == new_tag
+        && tail == rest
+        && old.len() == new.len()
+        && changes.next() == Some((&Brace::flag(!enabled), &Brace::flag(enabled)))
+        && changes.next().is_none())
 }
 
 pub(super) fn enum_order(

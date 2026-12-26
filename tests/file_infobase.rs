@@ -6938,19 +6938,117 @@ fn explicit_catalog_edit_survives_reload() {
     assert_same_tree(&tree, &back, &["ConfigDumpInfo.xml"]);
 }
 
+fn create_flag_base(db: &Path, platform: &str, source: &Path) -> serde_json::Value {
+    let report = db.with_extension("create.json");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "create".into(),
+        db_path(db),
+        platform.into(),
+        "--locale=ru_RU".into(),
+        "--apply".into(),
+        format!("--import={}", source.display()).into(),
+        format!("--report={}", report.display()).into(),
+    ]));
+    let created: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    created["apply"]["generation"].clone()
+}
+
+fn flag_config(db: &Path, platform: &str, action: &str, args: &[std::ffi::OsString]) -> Output {
+    let mut command = vec![
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        action.into(),
+        db_path(db),
+        platform.into(),
+    ];
+    command.extend_from_slice(args);
+    run_without_platform(&command)
+}
+
+// An ordinary export includes CONFIGSAVE. Only --db proves what is active.
+fn export_active_flag_tree(db: &Path, platform: &str, out: &Path) {
+    let cf = out.with_extension("cf");
+    ok(&flag_config(
+        db,
+        platform,
+        "save",
+        &["--db".into(), cf.clone().into_os_string()],
+    ));
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "cf".into(),
+        "export".into(),
+        cf.into_os_string(),
+        out.into(),
+        platform.into(),
+    ]));
+}
+
+fn apply_file_flag(
+    db: &Path,
+    platform: &str,
+    previous: &serde_json::Value,
+    published: &Path,
+) -> serde_json::Value {
+    let apply = |step: &str| -> serde_json::Value {
+        let report = published.with_extension(format!("{step}.json"));
+        ok(&flag_config(
+            db,
+            platform,
+            "apply",
+            &[
+                "--dynamic=disable".into(),
+                format!("--report={}", report.display()).into(),
+            ],
+        ));
+        serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+    };
+    let data = db.join("1Cv8.1CD");
+    let staged = fs::read(&data).unwrap();
+    let applied = apply("apply");
+    assert_eq!(applied["nothing_to_apply"], false);
+    assert_ne!(&applied["generation"], previous);
+    let backup = ibcmd_filedb::backup_file(db);
+    assert!(fs::read(&backup).unwrap() == staged);
+    assert!(
+        ibcmd_filedb::FileDb::open(db)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap()
+            .is_empty()
+    );
+    export_active_flag_tree(db, platform, published);
+    let current = fs::read(&data).unwrap();
+    let repeat = apply("repeat");
+    assert_eq!(repeat["nothing_to_apply"], true);
+    assert_eq!(repeat["generation"], applied["generation"]);
+    assert!(fs::read(&data).unwrap() == current);
+    assert!(fs::read(&backup).unwrap() == staged);
+    applied["generation"].clone()
+}
+
 #[test]
 fn selected_module_flag_requires_explicit_value_and_preserves_body() {
+    for platform in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        exercise_selected_module_flag(platform);
+    }
+}
+
+fn exercise_selected_module_flag(build: &str) {
     const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
     const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
     const FLAG: &str = "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>";
     let dir = scratch("selected-ordinary-flag");
-    let source = ordinary_first_source(&dir, true);
+    let source = ordinary_first_source(&dir, build != "8.3.27.2214");
     let descriptor = source.join(OWNER);
     let xml = fs::read_to_string(&descriptor).unwrap();
     assert!(xml.contains(FLAG));
     let body = fs::read(source.join(BODY)).unwrap();
     assert!(!body.is_empty());
-    let platform = "--platform=8.5.1.1529";
+    let platform = format!("--platform={build}");
     for old in [true, false] {
         let db = dir.join(format!("base-{old}"));
         let owner = |flag: bool| {
@@ -6960,16 +7058,9 @@ fn selected_module_flag_requires_explicit_value_and_preserves_body() {
             )
         };
         fs::write(&descriptor, owner(old)).unwrap();
-        ok(&run_without_platform(&[
-            "--telemetry".into(),
-            "infobase".into(),
-            "create".into(),
-            db_path(&db),
-            platform.into(),
-            "--locale=ru_RU".into(),
-            "--apply".into(),
-            format!("--import={}", source.display()).into(),
-        ]));
+        let generation = create_flag_base(&db, &platform, &source);
+        let config =
+            |action: &str, args: &[std::ffi::OsString]| flag_config(&db, &platform, action, args);
         let select = || {
             run_without_platform(&[
                 "--telemetry".into(),
@@ -6978,7 +7069,7 @@ fn selected_module_flag_requires_explicit_value_and_preserves_body() {
                 "import".into(),
                 "files".into(),
                 db_path(&db),
-                platform.into(),
+                platform.as_str().into(),
                 format!("--base-dir={}", source.display()).into(),
                 "--partial".into(),
                 OWNER.into(),
@@ -6990,21 +7081,152 @@ fn selected_module_flag_requires_explicit_value_and_preserves_body() {
         let refused = select();
         assert!(!refused.status.success());
         assert!(String::from_utf8_lossy(&refused.stderr).contains("ClientOrdinaryApplication"));
-        assert!(fs::read(data).unwrap() == before);
+        assert!(fs::read(&data).unwrap() == before);
 
         fs::write(&descriptor, owner(!old)).unwrap();
         ok(&select());
-        let after = dir.join(format!("after-{old}"));
-        ok(&run_without_platform(&[
-            "--telemetry".into(),
-            "infobase".into(),
-            "config".into(),
-            "export".into(),
-            db_path(&db),
-            platform.into(),
-            after.clone().into_os_string(),
-        ]));
-        assert_eq!(fs::read_to_string(after.join(OWNER)).unwrap(), owner(!old));
-        assert_eq!(fs::read(after.join(BODY)).unwrap(), body);
+        let pending = dir.join(format!("pending-{old}"));
+        ok(&config("export", &[pending.clone().into_os_string()]));
+        assert_eq!(
+            fs::read_to_string(pending.join(OWNER)).unwrap(),
+            owner(!old)
+        );
+        assert_eq!(fs::read(pending.join(BODY)).unwrap(), body);
+
+        let active = |step: &str, flag: bool| {
+            let out = dir.join(format!("{step}-{old}"));
+            export_active_flag_tree(&db, &platform, &out);
+            // Entire descriptor, including UUID.
+            assert_eq!(fs::read_to_string(out.join(OWNER)).unwrap(), owner(flag));
+            assert_eq!(fs::read(out.join(BODY)).unwrap(), body);
+            out
+        };
+        let prior = active("prior", old);
+        let published = dir.join(format!("published-{old}"));
+        apply_file_flag(&db, &platform, &generation, &published);
+        assert_eq!(
+            fs::read_to_string(published.join(OWNER)).unwrap(),
+            owner(!old)
+        );
+        assert_eq!(fs::read(published.join(BODY)).unwrap(), body);
+        assert_same_tree(&prior, &published, &[OWNER, "ConfigDumpInfo.xml"]);
+        assert_same_tree(&pending, &published, &["ConfigDumpInfo.xml"]);
+
+        if build == "8.5.1.1529" && !old {
+            // Both edits can be staged, but only the isolated ordinary-client
+            // flag has a proven publication path.
+            let mixed = owner(false).replace(
+                "<ExternalConnection>true</ExternalConnection>",
+                "<ExternalConnection>false</ExternalConnection>",
+            );
+            assert_ne!(mixed, owner(false));
+            fs::write(&descriptor, &mixed).unwrap();
+            ok(&select());
+            let prepared = fs::read(&data).unwrap();
+            let backup = ibcmd_filedb::backup_file(&db);
+            let saved = fs::read(&backup).unwrap();
+            let refused = config("apply", &["--dynamic=disable".into()]);
+            assert!(!refused.status.success());
+            assert!(fs::read(&data).unwrap() == prepared);
+            assert!(fs::read(&backup).unwrap() == saved);
+            let retained = dir.join("retained");
+            ok(&config("export", &[retained.clone().into_os_string()]));
+            assert_eq!(fs::read_to_string(retained.join(OWNER)).unwrap(), mixed);
+            active("refused", true);
+        }
+    }
+}
+
+// The five input files of tools/coverage/property_pilot.py::small_tree.
+fn full_flag_source(source: &Path, build: &str) {
+    let native = fixtures().join(format!("../1c-fixtures/coverage/{build}/combined/native"));
+    for file in [
+        "Languages/Русский.xml",
+        "Languages/English.xml",
+        "CommonModules/CovServer_true.xml",
+        "Catalogs/CovTemplate.xml",
+    ] {
+        let path = source.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(native.join(file), path).unwrap();
+    }
+    let root = fs::read_to_string(native.join("Configuration.xml")).unwrap();
+    let (_, rest) = root.split_once("<ChildObjects>").unwrap();
+    let (children, _) = rest.split_once("</ChildObjects>").unwrap();
+    let kept = children
+        .lines()
+        .filter(|line| {
+            line.trim().starts_with("<Language>")
+                || matches!(
+                    line.trim(),
+                    "<Catalog>CovTemplate</Catalog>"
+                        | "<CommonModule>CovServer_true</CommonModule>"
+                )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kept.len(), 4);
+    fs::write(
+        source.join("Configuration.xml"),
+        root.replace(children, &format!("\r\n{}\r\n\t\t", kept.join("\r\n"))),
+    )
+    .unwrap();
+}
+
+#[test]
+fn full_file_flags_publish_and_reverse_on_the_same_base() {
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let platform = format!("--platform={build}");
+        for (owner, field) in [
+            ("Catalogs/CovTemplate.xml", "CheckUnique"),
+            ("Catalogs/CovTemplate.xml", "Autonumbering"),
+            (
+                "CommonModules/CovServer_true.xml",
+                "ClientOrdinaryApplication",
+            ),
+        ] {
+            let dir = scratch("full-file-flag");
+            let db = dir.join("db");
+            let source = dir.join("source");
+            full_flag_source(&source, build);
+            let descriptor = source.join(owner);
+            let xml = fs::read_to_string(&descriptor).unwrap();
+            let tag = |value: bool| format!("<{field}>{value}</{field}>");
+            assert_eq!(xml.matches(&tag(true)).count(), 1);
+            let edited = xml.replace(&tag(true), &tag(false));
+            let mut generation = create_flag_base(&db, &platform, &source);
+            for (step, before, after) in [("forward", &xml, &edited), ("reverse", &edited, &xml)] {
+                fs::write(&descriptor, after).unwrap();
+                ok(&flag_config(
+                    &db,
+                    &platform,
+                    "import",
+                    &[source.as_os_str().into()],
+                ));
+                let stage = ibcmd_filedb::FileDb::open(&db)
+                    .unwrap()
+                    .config_rows("CONFIGSAVE")
+                    .unwrap();
+                assert_eq!(stage.len(), 9, "{build} {field} {step}");
+                assert!(stage.iter().any(|row| row.file_name == "deleted"));
+                let pending = dir.join(format!("pending-{step}"));
+                ok(&flag_config(
+                    &db,
+                    &platform,
+                    "export",
+                    &[pending.as_os_str().into()],
+                ));
+                assert_same_tree(&source, &pending, &["ConfigDumpInfo.xml"]);
+
+                let prior = dir.join(format!("prior-{step}"));
+                export_active_flag_tree(&db, &platform, &prior);
+                assert_eq!(&fs::read_to_string(prior.join(owner)).unwrap(), before);
+                assert_same_tree(&source, &prior, &[owner, "ConfigDumpInfo.xml"]);
+
+                let published = dir.join(step);
+                generation = apply_file_flag(&db, &platform, &generation, &published);
+                assert_eq!(&fs::read_to_string(published.join(owner)).unwrap(), after);
+                assert_same_tree(&source, &published, &["ConfigDumpInfo.xml"]);
+            }
+        }
     }
 }

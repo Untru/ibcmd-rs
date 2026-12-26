@@ -66,7 +66,7 @@ mod initial_enums;
 #[path = "../../../../tests/common/selected_scalar_templates.rs"]
 mod selected_scalar_templates;
 
-fn stage_profile(is85: bool) -> ConfigurationSnapshot {
+pub(crate) fn stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, false, false, None)
 }
 
@@ -1149,9 +1149,9 @@ fn exact_851529_allows_first_and_repeat_but_not_a_later_stage() {
     assert!(repeat.script.is_none());
 }
 
-fn ordinary_existing_module_stage_85() -> ConfigurationSnapshot {
+fn ordinary_existing_85() -> ConfigurationSnapshot {
     use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
-    let mut source = crate::portable::plan_first(
+    crate::portable::plan_first(
         &stage_profile(true),
         &BootstrapOptions {
             profile: BootstrapProfile::Platform85,
@@ -1161,7 +1161,11 @@ fn ordinary_existing_module_stage_85() -> ConfigurationSnapshot {
     )
     .unwrap()
     .output()
-    .clone();
+    .clone()
+}
+
+fn ordinary_existing_module_stage_85() -> ConfigurationSnapshot {
+    let mut source = ordinary_existing_85();
     let body_name = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
     let active = |name: &str| {
         source
@@ -1302,6 +1306,69 @@ fn exact_851529_scalar_template_uses_portable_copy_and_retains_exact_preimages()
         record.data_size = bytes.len() as u64;
     }
     assert!(plan_with_gate(&mock(bad), &options, &NeverGate).is_err());
+}
+
+#[test]
+fn exact_851529_selected_module_flag_uses_ordinary_transaction() {
+    use ibcmd_metadata_model::metadata_model::descriptor_patch::compile_common_module_descriptor_blob;
+    use ibcmd_module_blob::patch_versions_blob_bytes;
+
+    const MODULE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/file-infobase/tiny-source/CommonModules/ФайловаяБазаПроверка.xml"
+    ));
+    const IMPORT_TIME: &str = "4026-12-01T23:01:00";
+    let owner = ibcmd_metadata_blob::parse_common_module_properties(MODULE.as_bytes())
+        .unwrap()
+        .uuid;
+    let edited = MODULE.replace(
+        "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>",
+        "<ClientOrdinaryApplication>false</ClientOrdinaryApplication>",
+    );
+    let mut source = ordinary_existing_85();
+    let active = |name: &str| source.active.iter().find(|r| r.name == name).unwrap();
+    let descriptor =
+        compile_common_module_descriptor_blob(&active(&owner).bytes, edited.as_bytes()).unwrap();
+    let versions = patch_versions_blob_bytes(
+        &active("versions").bytes,
+        std::slice::from_ref(&owner),
+        true,
+    )
+    .unwrap();
+    source.staged = vec![
+        active("root").clone(),
+        active("version").clone(),
+        stored(&owner, descriptor.blob),
+        stored("versions", versions.blob),
+    ];
+    for row in &mut source.staged {
+        row.creation = StoredTimestamp::SqlServer(IMPORT_TIME.into());
+        row.modified = row.creation.clone();
+    }
+
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+    let staged = source.validate_for_publication().unwrap().staged.unwrap();
+    assert_eq!(plan.report.new_generation, Some(staged.to_string()));
+    let script = plan.script.as_deref().unwrap();
+    let (_, after) = script.split_once("DELETE FROM dbo.ConfigSave;").unwrap();
+    // The executor copies both timestamps for every staged row, even root and version.
+    assert_eq!(after.matches(IMPORT_TIME).count(), 2 * source.staged.len());
+    assert!(after.contains("portable existing module registration preimage changed"));
+    assert!(!script.to_ascii_lowercase().contains("create table dbo."));
+    assert!(
+        plan.report
+            .tables_touched
+            .iter()
+            .all(|table| matches!(table.as_str(), "Config" | "ConfigSave" | "Files"))
+    );
+    assert!(plan_with_gate(&mock_registration(source, true), &options, &NeverGate).is_err());
 }
 
 #[test]
