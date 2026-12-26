@@ -29,6 +29,8 @@
 
 mod interface_assets;
 pub mod role_rights_writer;
+mod task_reference;
+pub use task_reference::patch_business_process_task;
 pub mod xml;
 
 #[doc(hidden)]

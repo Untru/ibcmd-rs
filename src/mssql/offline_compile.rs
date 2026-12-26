@@ -52,7 +52,10 @@ pub(crate) fn compile_source_rows_offline_with_base(
     context: Option<crate::load::CompileContext<'_>>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
-    let extension = base.contains_key("configinfo") && !base.contains_key("root");
+    // An extension's SQL CAS can lack configinfo too. Only a configuration
+    // has a root record and a complete local set of Task targets.
+    let configuration = base.contains_key("root");
+    let extension = base.contains_key("configinfo") && !configuration;
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
     let base_rows_for_structure = base
@@ -263,11 +266,11 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let mut rows = Vec::new();
     for object in &metadata_objects {
-        let descriptor = patch_child_headers(
-            child_xmls.get(&object.object_id),
-            &object.metadata_blob,
-            !extension,
-        )?;
+        let xml = child_xmls.get(&object.object_id);
+        let mut descriptor = patch_child_headers(xml, &object.metadata_blob, !extension)?;
+        if configuration && let Some(doc) = xml {
+            ibcmd_metadata_blob::patch_business_process_task(doc, &mut descriptor, &source)?;
+        }
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {
             rows.push((body.body_id.clone(), body.blob.clone()));

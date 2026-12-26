@@ -31,6 +31,189 @@ use coverage_compare::{
 };
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
+// A saved process with no child edits takes the base-preserving descriptor
+// path. Compare the stored row as well as its projection: a self-roundtrip
+// alone would miss rewriting an unrelated slot.
+fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
+    use std::io::Cursor;
+
+    use anyhow::{Context, ensure};
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_format_schema::{
+        ObjectKind, ProfileId, ResolvedSchema, SlotAccounting, business_process,
+    };
+    use ibcmd_metadata_blob::MetadataSourceContext;
+    use ibcmd_metadata_model::metadata_model::{
+        descriptor_patch::compile_or_patch_descriptor_blob,
+        export::{ExportContext, NameIndex, try_export_descriptor_xml},
+        index::ConfigIndex,
+        objects::parts::Compat,
+    };
+    use ibcmd_module_blob::inflate_raw;
+    use ibcmd_restructure::brace::{Brace, parse_row};
+
+    let set = coverage_paths::root()
+        .join("coverage")
+        .join(build)
+        .join("combined");
+    let manifest: Value = serde_json::from_slice(&fs::read(set.join("manifest.json"))?)?;
+    let evidence = &manifest["evidence"];
+    ensure!(evidence["platform_version"] == build && evidence["status"] == "platform_proven");
+    let version = evidence["source_version"].as_str().context("XML version")?;
+    let profile = ProfileId::from_xml_version(version).context("XML profile")?;
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64"))?);
+    ensure!(manifest["configuration_cf"]["decoded_sha256"] == sha256_hex(&cf));
+    let limits = ResourceLimits::for_input_bytes(cf.len() as u64);
+    let archive = decode_packed_archive(
+        Cursor::new(cf),
+        limits,
+        StorageProfileId::parse("storage:cf-cli")?,
+    )?;
+    let native = set.join("native");
+    let xml = fs::read_to_string(native.join("BusinessProcesses/CovTemplate.xml"))?;
+    let files = [
+        "Configuration.xml",
+        "BusinessProcesses/CovTemplate.xml",
+        "Tasks/CovTask.xml",
+        "Tasks/CovTemplate.xml",
+    ]
+    .into_iter()
+    .map(|path| {
+        let path = native.join(path);
+        let bytes = fs::read(&path)?;
+        Ok((path, std::sync::Arc::new(bytes)))
+    })
+    .collect::<std::io::Result<Vec<_>>>()?;
+    let index = ConfigIndex::build_from_files(&native, &files)?;
+    let process = index
+        .uuid_of("BusinessProcess.CovTemplate")
+        .context("process")?;
+    let old = index.uuid_of("Task.CovTask").context("original task")?;
+    let new = index
+        .uuid_of("Task.CovTemplate")
+        .context("replacement task")?;
+    ensure!(old != new);
+    let base = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == process)
+        .context("saved business process")?
+        .payload();
+    let (major, minor, patch) = index.compatibility_version().context("compatibility")?;
+    let export = ExportContext {
+        names: NameIndex::from_config_index(&index),
+        version: version.to_owned(),
+        compat: Compat(major, minor, patch),
+    };
+    let source = MetadataSourceContext::new(native.clone());
+    let write = |blob: &[u8], input: &str| -> anyhow::Result<_> {
+        let mut packed = compile_or_patch_descriptor_blob(blob, input.as_bytes(), Some(&source))?;
+        let xml = ibcmd_metadata_blob::xml::MetadataXml::parse(input.as_bytes())?;
+        ibcmd_metadata_blob::patch_business_process_task(&xml, &mut packed.blob, &source)?;
+        Ok(packed.blob)
+    };
+    let project = |row: &Brace| {
+        try_export_descriptor_xml("BusinessProcess", row, &export)?.context("process XML")
+    };
+    let original = parse_row(&inflate_raw(base)?)?;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::BusinessProcess, profile);
+    let slot = schema
+        .revision
+        .slots
+        .iter()
+        .position(|s| *s == SlotAccounting::Field(business_process::F_TASK))
+        .context("BusinessProcess.Task slot")?;
+    ensure!(original.at(&[1, slot]) == Some(&Brace::uuid(old)));
+    let mut expected = original.clone();
+    expected.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] = Brace::uuid(new);
+    let task = "<Task>Task.CovTask</Task>";
+    ensure!(xml.matches(task).count() == 1);
+    let change = |name: &str| xml.replace(task, &format!("<Task>{name}</Task>"));
+    let edited = change("Task.CovTemplate");
+    let forward = write(base, &edited)?;
+    let changed = parse_row(&inflate_raw(&forward)?)?;
+    ensure!(
+        changed.at(&[1, slot]) == Some(&Brace::uuid(new)),
+        "{build}: Task UUID not updated"
+    );
+    ensure!(
+        changed == expected,
+        "{build}: other descriptor fields changed"
+    );
+    ensure!(project(&changed)? == edited, "{build}: changed XML");
+
+    // The return trip goes through the actual cf load compiler. Its input
+    // is the unchanged fixture and its base is the preceding edit.
+    let root = archive
+        .entries()
+        .iter()
+        .find(|e| e.name() == "root")
+        .context("CF root")?;
+    let compiled = ibcmd_rs::mssql::compile_source_rows_offline(
+        &native,
+        [
+            (process.to_owned(), forward),
+            ("root".to_owned(), root.payload().to_vec()),
+        ]
+        .into(),
+        &["BusinessProcesses/CovTemplate".to_owned()],
+        &[],
+    )?;
+    let (_, restored) = compiled
+        .rows
+        .iter()
+        .find(|(id, _)| id == process)
+        .context("recompiled process")?;
+    let restored = parse_row(&inflate_raw(restored)?)?;
+    ensure!(
+        restored == original,
+        "{build}: reverse edit changed descriptor"
+    );
+    ensure!(project(&restored)? == xml, "{build}: restored XML");
+
+    for invalid in [
+        "Task.MissingTask",
+        "BusinessProcess.CovTemplate",
+        "Task.CovTask.Attribute.NoSuchChild",
+    ] {
+        ensure!(
+            write(base, &change(invalid)).is_err(),
+            "{build}: accepted {invalid}"
+        );
+    }
+    Ok(())
+}
+
+// The offline compiler owns a single set of prefetched rows per process.
+// Re-enter this test in a dedicated test process for each platform.
+#[test]
+fn saved_business_process_task_reference() -> anyhow::Result<()> {
+    const CHILD: &str = "IBCMD_TEST_TASK_REFERENCE_PROFILE";
+    if let Ok(build) = std::env::var(CHILD) {
+        check_saved_task_reference(&build)?;
+        println!("verified {build}");
+        return Ok(());
+    }
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let result = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "coverage_corpus::saved_business_process_task_reference",
+                "--nocapture",
+            ])
+            .env(CHILD, build)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        anyhow::ensure!(
+            result.status.success() && stdout.contains(&format!("verified {build}")),
+            "{build}: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn indexed_attribute_wrappers_resolve_forward_references_like_direct_export() {
     use ibcmd_metadata_model::metadata_model::{
