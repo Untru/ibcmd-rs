@@ -1610,7 +1610,11 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
 fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
     use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
     use std::{collections::BTreeSet, sync::Arc};
-    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+    for (platform, modern) in [
+        ("8.5.1.1150", true),
+        ("8.3.27.2214", false),
+        ("8.5.1.1529", true),
+    ] {
         let dir = scratch("selected-templates");
         let source = ordinary_first_source(&dir, modern);
         let root = source.join("Configuration.xml");
@@ -1719,6 +1723,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             "--partial".into(),
         ];
         args.extend(selected_paths.iter().map(std::ffi::OsString::from));
+        let text_only = platform == "8.5.1.1150";
         let previous_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
         let text_owner = sparse.join("CommonTemplates/SelectedText.xml");
         let correct = fs::read_to_string(&text_owner).unwrap();
@@ -1752,6 +1757,17 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
             previous_backup
         );
+        if text_only {
+            // A mixed request containing binary data must fail atomically.
+            assert!(!run_without_platform(&args).status.success());
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), file_before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+                previous_backup
+            );
+            args.truncate(9);
+            selected_paths.truncate(1);
+        }
         ok(&run_without_platform(&args));
         let staged = read_snapshot();
         assert_eq!(staged.active, before.active);
@@ -1763,7 +1779,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             "version".to_owned(),
             "versions".to_owned(),
         ]);
-        for (_, _, _, id) in TEMPLATES {
+        for (_, _, _, id) in TEMPLATES.into_iter().take(selected_paths.len()) {
             let uuid = uuid::Uuid::from_u128(id).to_string();
             expected.insert(uuid.clone());
             expected.insert(format!("{uuid}.0"));
@@ -1788,16 +1804,18 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             .unwrap()
             .config_rows("CONFIGSAVE")
             .unwrap();
-        exercise_postgres_selected(
-            platform,
-            &sparse,
-            &selected_paths
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            before.clone(),
-            &file_stage,
-        );
+        if !text_only {
+            exercise_postgres_selected(
+                platform,
+                &sparse,
+                &selected_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                before.clone(),
+                &file_stage,
+            );
+        }
         let staged_file = fs::read(db.join("1Cv8.1CD")).unwrap();
         assert!(!run_without_platform(&args).status.success());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), staged_file);
@@ -1865,10 +1883,15 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             platform_arg.clone(),
             export.clone().into_os_string(),
         ]));
-        for (i, (name, _, _, _)) in TEMPLATES.iter().enumerate() {
+        for (i, (name, _, extension, _)) in TEMPLATES.iter().enumerate() {
             assert_eq!(
-                fs::read(export.join(&selected_paths[i])).unwrap(),
-                CHANGED[i]
+                fs::read(export.join(format!("CommonTemplates/{name}/Ext/Template.{extension}")))
+                    .unwrap(),
+                if i < selected_paths.len() {
+                    CHANGED[i]
+                } else {
+                    INITIAL[i]
+                }
             );
             assert!(
                 !fs::read_to_string(export.join(format!("CommonTemplates/{name}.xml")))

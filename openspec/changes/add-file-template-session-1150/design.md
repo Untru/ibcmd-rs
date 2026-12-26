@@ -1,0 +1,2 @@
+# Design
+Reuse the 2.21 retained descriptor codec after identifying the exact build and File route. Keep the existing identity, body and inventory proofs. Limit the new selection to text. A changed compiled template body needs its retained owner included in version accounting even when descriptor bytes are identical. Avoid global version bumps which would invalidate unrelated objects. Keep apply validation intact. Verify persisted text with warm and fresh clients to distinguish publication errors from cached reads.
