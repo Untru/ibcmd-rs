@@ -66,7 +66,12 @@ and XML order are different identifiers.
 
 Each read compares the saved CF owner selected by UUID, the independently
 saved XML and the CLI export. The field-specific inventory includes all
-top-level objects of the selected class. Before export the audit checks
+top-level objects of the selected class and nested subsystem owners at
+every depth. Four nested subsystems contribute twelve reads per build
+across the three subsystem fields. Their full paths distinguish children
+from parents. Command interface files are not owners. Edit and omission
+probes still use only top-level templates and named variants.
+Before export the audit checks
 the XML paths in each selected folder against `combined/manifest.json`.
 Missing or extra owners stop the run before publication, including owners
 outside the named variants.
