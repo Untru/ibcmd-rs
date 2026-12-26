@@ -28,6 +28,58 @@ fn decreasing_level_count_keeps_pending_image() {
     check_edit(9, 1, Some("unsupported File Catalog LevelCount transition"));
 }
 
+#[test]
+fn inherited_ru_allocation_mismatch_preserves_database_stage_and_backup() {
+    check_fixture_edit(
+        legacy_ru_fixture,
+        11,
+        2,
+        Some("table=STTSettings, DBSchema=1, DBNames=45"),
+    );
+}
+
+#[test]
+fn ru_seed_keeps_system_allocations_across_first_apply_and_widening() {
+    check_fixture_edit(ru_fixture, 11, 2, None);
+}
+
+fn ru_fixture() -> Scratch {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let path = std::env::temp_dir().join(format!("ibcmd-catalog-ru-{}", Uuid::new_v4()));
+    fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    let seed = include_bytes!("../../../../tests/fixtures/file-infobase/ru-empty.1CD.gz");
+    std::io::copy(
+        &mut flate2::read::GzDecoder::new(&seed[..]),
+        &mut fs::File::create_new(scratch.0.join("1Cv8.1CD")).unwrap(),
+    )
+    .unwrap();
+
+    let original = names(&mut FileDb::open(&scratch.0).unwrap());
+    assert_eq!(original.number_of(NIL_UUID, "STTSettings"), Some(1));
+    scratch
+}
+
+fn legacy_ru_fixture() -> Scratch {
+    use ibcmd_restructure::service_cache::DB_NAMES;
+
+    let scratch = ru_fixture();
+    // The old File creator replaced this seed's ledger with the shared
+    // creation ledger before the first apply. Keep the original DBSchema.
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let mut params = session.config_rows("PARAMS").unwrap();
+    let ledger = params
+        .iter_mut()
+        .find(|row| row.file_name.eq_ignore_ascii_case(DB_NAMES))
+        .unwrap();
+    let shared = include_bytes!("../../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
+    ledger.binary = deflate(shared).unwrap();
+    ledger.data_size = ledger.binary.len() as u64;
+    session.replace("PARAMS", &params).unwrap();
+    scratch
+}
+
 fn properties(db: &mut FileDb, table: &str, owner: &str) -> (i64, i64) {
     let rows = db.config_rows(table).unwrap();
     let row = rows.iter().find(|row| row.file_name == owner).unwrap();
@@ -123,6 +175,15 @@ fn check_service_epoch(before: &[ConfigRow], after: &[ConfigRow]) {
 }
 
 fn check_edit(length: u32, levels: i64, refusal: Option<&str>) {
+    check_fixture_edit(fixture, length, levels, refusal);
+}
+
+fn check_fixture_edit(
+    make_fixture: fn() -> Scratch,
+    length: u32,
+    levels: i64,
+    refusal: Option<&str>,
+) {
     use BootstrapProfile::{Platform83, Platform85};
     for (build, profile, structural) in [
         (
@@ -138,7 +199,7 @@ fn check_edit(length: u32, levels: i64, refusal: Option<&str>) {
         ),
     ] {
         let target = platform::parse(build).unwrap();
-        let scratch = fixture();
+        let scratch = make_fixture();
         let path = &scratch.0;
         let apply =
             || file_apply::apply_with_target(path, Some(profile), None, structural, Some(target));
@@ -159,12 +220,18 @@ fn check_edit(length: u32, levels: i64, refusal: Option<&str>) {
                 &format!("<LevelCount>{levels}</LevelCount>"),
             );
         let owner = stage_catalog_xml(path, profile, xml, None, false);
+        let seed = names(&mut FileDb::open(path).unwrap());
+        let initial = seed.structural_allocation_ledger().unwrap();
+        assert_eq!(seed.number_of(&owner, "Reference"), None);
+
         let first = apply().unwrap_or_else(|err| panic!("{build} first apply: {err:#}"));
         let registry = names(&mut FileDb::open(path).unwrap());
-        let table = format!(
-            "_Reference{}",
-            registry.number_of(&owner, "Reference").unwrap()
-        );
+        let published = registry.structural_allocation_ledger().unwrap();
+        for (number, entry) in initial {
+            assert_eq!(published.get(&number), Some(&entry), "{build}: {entry:?}");
+        }
+        let reference = registry.number_of(&owner, "Reference").unwrap();
+        let table = format!("_Reference{reference}");
         let rows = populate(path, &table);
         assert_eq!(stage_catalog_xml(path, profile, edited, None, false), owner);
 
@@ -176,6 +243,7 @@ fn check_edit(length: u32, levels: i64, refusal: Option<&str>) {
         );
         assert_eq!(db.rows(&table).unwrap(), rows);
         db.verify_table_indexes(&table).unwrap();
+        let pending = db.config_rows("CONFIGSAVE").unwrap();
         let params = db.config_rows("PARAMS").unwrap();
         let mut expected = db.table(&table).unwrap().clone();
         drop(db);
@@ -191,6 +259,8 @@ fn check_edit(length: u32, levels: i64, refusal: Option<&str>) {
             );
             assert_eq!(fs::read(&image).unwrap(), before);
             assert_eq!(fs::read(&backup).unwrap(), prior);
+            let mut reopened = FileDb::open(path).unwrap();
+            assert_eq!(reopened.config_rows("CONFIGSAVE").unwrap(), pending);
         };
         if let Some(reason) = refusal {
             check_refusal(apply().unwrap_err(), reason);
