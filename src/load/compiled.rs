@@ -443,7 +443,7 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
-    main: Option<super::ExtensionCompileContext<'_>>,
+    target: super::LoadTarget<super::ExtensionCompileContext<'_>>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
     let base_rows = archive
@@ -461,7 +461,7 @@ pub(crate) fn load_compiled(
     // File apply validates both generations for a changed common text
     // template. Reuse its exact descriptor bytes when only the body changed:
     // write_edit derives the version changes from the row keys.
-    if base_rows.contains_key("versions") {
+    if matches!(target, super::LoadTarget::File) && base_rows.contains_key("versions") {
         let suffix = ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
             ibcmd_restructure::service_cache::COMMON_TEMPLATE_KIND,
         )
@@ -484,6 +484,10 @@ pub(crate) fn load_compiled(
             }
         }
     }
+    let main = match target {
+        super::LoadTarget::File => None,
+        super::LoadTarget::Archive(main) => main,
+    };
     let mut edit = compile_edit_with_base_references(edited, base_rows, diff, keys, main)?;
     for (owner, body, stored) in template_owners {
         if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {
