@@ -65,6 +65,7 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     enum_order: EnumOrderBackend,
+    file_module_flag: bool,
     mssql_service_refresh: bool,
     file_role_rights: Option<String>,
     eds_field: Option<EdsPublication>,
@@ -96,6 +97,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             enum_order: EnumOrderBackend::Disabled,
+            file_module_flag: false,
             mssql_service_refresh: false,
             file_role_rights: None,
             eds_field: None,
@@ -115,6 +117,26 @@ impl ChangeContext {
 
     pub(crate) fn with_file_enum_order(mut self) -> Self {
         self.enum_order = EnumOrderBackend::File;
+        self
+    }
+
+    pub(crate) fn with_file_target(
+        mut self,
+        target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+    ) -> Self {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
+        // 1150 can publish the module flag without acquiring a structural
+        // name-allocation policy. A release-only selector proves no build.
+        self.file_module_flag = matches!(
+            (self.profile, target.and_then(|spec| spec.native_profile())),
+            (
+                BootstrapProfile::Platform83,
+                Some(Native::Platform8_3_27_2214)
+            ) | (
+                BootstrapProfile::Platform85,
+                Some(Native::Platform8_5_1_1150 | Native::Platform8_5_1_1529)
+            )
+        );
         self
     }
 
@@ -377,8 +399,13 @@ pub fn plan_change(
             .context("Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
+    let module_flag = context.file_module_flag
+        && context.structural.is_some()
+        && enum_order.is_none()
+        && super::check::file_common_module(source, context.profile)?;
     let mut help = Vec::new();
     let mut structural = if enum_order.is_some()
+        || module_flag
         || context.has_eds_field()
         || context.file_report_schema.is_some()
         || context.retained_template_omission.is_some()

@@ -66,7 +66,7 @@ mod initial_enums;
 #[path = "../../../../tests/common/selected_scalar_templates.rs"]
 mod selected_scalar_templates;
 
-fn stage_profile(is85: bool) -> ConfigurationSnapshot {
+pub(crate) fn stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, false, false, None)
 }
 

@@ -34,6 +34,9 @@ use ibcmd_restructure_engine::restructure::bootstrap::{
 
 use crate::snapshot::{ConfigurationSnapshot, StoredRow};
 
+#[cfg(test)]
+mod common_module_tests;
+
 pub(super) struct Rows<'a> {
     rows: BTreeMap<String, Vec<&'a StoredRow>>,
 }
@@ -807,6 +810,118 @@ fn validate_file_role_rights(
         );
     }
     Ok(removed)
+}
+
+/// A selected File descriptor import carries the retained owner and three
+/// service rows. Only the verified flag change can use ordinary publication.
+pub(super) fn file_common_module(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<bool> {
+    use ibcmd_apply_check::apply_check::{ChangeOp, NoteEvidence, ObjectOp};
+    use ibcmd_compiler_families::compiler::families::native::descriptor_own_uuid;
+    use ibcmd_schema::metadata_kind::COMMON_MODULE_KIND;
+
+    let staged = Rows::new(&source.staged)?;
+    let mut owners = staged.names().filter(|name| !is_service(name));
+    let (Some(owner), None) = (owners.next(), owners.next()) else {
+        return Ok(false);
+    };
+    if !matches!(parse_row_name(owner), RowName::Descriptor(_)) {
+        return Ok(false);
+    }
+    let old = Rows::new(&source.active)?;
+    if !old.same_row_parts(&staged, service::ROOT)
+        || !old.same_row_parts(&staged, service::VERSION)
+        || !old.same_attributes(&staged, service::VERSIONS)
+        || !old.same_attributes(&staged, owner)
+    {
+        return Ok(false);
+    }
+    let root = parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+    let descriptor = old
+        .plain(&root.configuration_uuid)?
+        .context("missing active configuration")?;
+    let facts =
+        configuration_service_facts(&ibcmd_restructure::brace::parse_row_strict(&descriptor)?)?;
+    if !facts
+        .children
+        .iter()
+        .any(|(kind, ids)| kind == COMMON_MODULE_KIND && ids.contains(owner))
+    {
+        return Ok(false);
+    }
+
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
+    for descriptors in [&inputs.old_descriptors, &inputs.staged_descriptors] {
+        let bytes = descriptors
+            .get(owner)
+            .context("missing CommonModule descriptor")?;
+        ensure!(
+            descriptor_own_uuid(bytes)? == Some(owner.as_str()),
+            "CommonModule descriptor owner mismatch"
+        );
+    }
+    let before = inputs
+        .old_versions
+        .get(owner)
+        .context("missing CommonModule version")?;
+    let after = inputs
+        .new_versions
+        .get(owner)
+        .context("missing staged CommonModule version")?;
+    ensure!(
+        before != after
+            && !uuid::Uuid::parse_str(before)?.is_nil()
+            && !uuid::Uuid::parse_str(after)?.is_nil(),
+        "CommonModule version did not advance"
+    );
+    for (key, version) in &inputs.old_versions {
+        if key != owner && !is_service(key) {
+            ensure!(
+                inputs.new_versions.get(key) == Some(version),
+                "unrelated version changed: {key}"
+            );
+        }
+    }
+    let provider = Provider::new(&old, &staged, profile, false, None)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    let ([object], [note]) = (verdict.objects.as_slice(), verdict.notes.as_slice()) else {
+        return Ok(false);
+    };
+    let NoteEvidence::Descriptor {
+        kind,
+        path,
+        op: ChangeOp::Modified { old, new },
+    } = &note.evidence
+    else {
+        return Ok(false);
+    };
+    // Other CommonModule edits may also be harmless to the storage schema.
+    // Check the actual property and both values, not only the verdict class.
+    Ok(!verdict.incomplete
+        && !verdict.needs_restructuring
+        && verdict.stats.notes_dropped == 0
+        && verdict.stats.unreadable == 0
+        && verdict.stats.body_files_not_compared == 0
+        && verdict.stats.format_upgrades == 0
+        && object.kind == COMMON_MODULE_KIND
+        && object.op == ObjectOp::Changed
+        && object.class.is_none()
+        && object.changes == 1
+        && object.id == *owner
+        && object.file_name == *owner
+        && note.file_name == *owner
+        && kind == COMMON_MODULE_KIND
+        && path.iter().all(|seg| seg.label.is_none())
+        && path
+            .iter()
+            .map(|seg| seg.name.as_str())
+            .eq(["Properties", "ClientOrdinaryApplication"])
+        && matches!(
+            (old.as_str(), new.as_str()),
+            ("true", "false") | ("false", "true")
+        ))
 }
 
 pub(super) fn enum_order(
