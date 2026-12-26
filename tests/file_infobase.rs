@@ -522,6 +522,7 @@ fn exercise_postgres_selected(
         let mut base = std::ffi::OsString::from("--base-dir=");
         base.push(sparse);
         let mut args = vec![
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "import".into(),
@@ -1610,6 +1611,11 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
 fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
     use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
     use std::{collections::BTreeSet, sync::Arc};
+    let run_selected = |request: &[std::ffi::OsString]| {
+        let mut command = vec!["--telemetry".into()];
+        command.extend_from_slice(request);
+        run_without_platform(&command)
+    };
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
         let dir = scratch("selected-templates");
         let source = ordinary_first_source(&dir, modern);
@@ -1650,7 +1656,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
         let db = dir.join("base");
         let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
         let dbarg = db_path(&db);
-        ok(&run_without_platform(&[
+        ok(&run_selected(&[
             "infobase".into(),
             "create".into(),
             dbarg.clone(),
@@ -1658,7 +1664,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             "--locale=en_US".into(),
             "--create-database".into(),
         ]));
-        ok(&run_without_platform(&[
+        ok(&run_selected(&[
             "infobase".into(),
             "config".into(),
             "import".into(),
@@ -1674,7 +1680,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             platform_arg.clone(),
             "--dynamic=disable".into(),
         ];
-        ok(&run_without_platform(&apply));
+        ok(&run_selected(&apply));
         // Preserve an unrelated physical row under the existing-change
         // context's complete application-table proof.
         let control = ibcmd_filedb::TableDefinition {
@@ -1718,6 +1724,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             base,
             "--partial".into(),
         ];
+        let import_prefix = args.len();
         args.extend(selected_paths.iter().map(std::ffi::OsString::from));
         let previous_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
         let text_owner = sparse.join("CommonTemplates/SelectedText.xml");
@@ -1736,7 +1743,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             fs::write(&text_owner, invalid).unwrap();
             let mut unchecked = args.clone();
             unchecked.insert(8, "--no-check".into());
-            assert!(!run_without_platform(&unchecked).status.success());
+            assert!(!run_selected(&unchecked).status.success());
             assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), file_before);
             assert_eq!(
                 fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
@@ -1746,13 +1753,13 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
         fs::write(&text_owner, &correct).unwrap();
         let mut descriptor = args[..8].to_vec();
         descriptor.push("CommonTemplates/SelectedText.xml".into());
-        assert!(!run_without_platform(&descriptor).status.success());
+        assert!(!run_selected(&descriptor).status.success());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), file_before);
         assert_eq!(
             fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
             previous_backup
         );
-        ok(&run_without_platform(&args));
+        ok(&run_selected(&args));
         let staged = read_snapshot();
         assert_eq!(staged.active, before.active);
         assert_eq!(staged.params, before.params);
@@ -1799,7 +1806,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             &file_stage,
         );
         let staged_file = fs::read(db.join("1Cv8.1CD")).unwrap();
-        assert!(!run_without_platform(&args).status.success());
+        assert!(!run_selected(&args).status.success());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), staged_file);
         // A complete source-stage receipt cannot authorize a substituted
         // physical body or absent owner in a later independent apply.
@@ -1828,11 +1835,11 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             let backup = fs::read(ibcmd_filedb::backup_file(&bad)).unwrap();
             let mut arguments = apply.clone();
             arguments[3] = db_path(&bad);
-            assert!(!run_without_platform(&arguments).status.success());
+            assert!(!run_selected(&arguments).status.success());
             assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), raw);
             assert_eq!(fs::read(ibcmd_filedb::backup_file(&bad)).unwrap(), backup);
         }
-        ok(&run_without_platform(&apply));
+        ok(&run_selected(&apply));
         let after = read_snapshot();
         assert!(after.staged.is_empty());
         assert_eq!(after.params, before.params);
@@ -1857,7 +1864,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             staged_file
         );
         let export = dir.join("export");
-        ok(&run_without_platform(&[
+        ok(&run_selected(&[
             "infobase".into(),
             "config".into(),
             "export".into(),
@@ -1877,12 +1884,64 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             );
         }
         let committed = fs::read(db.join("1Cv8.1CD")).unwrap();
-        ok(&run_without_platform(&apply));
+        ok(&run_selected(&apply));
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), committed);
         assert_eq!(
             fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
             staged_file
         );
+
+        // Reimport only the already published text. Check before apply as well:
+        // a spurious CONFIGSAVE would otherwise be hidden by a consuming apply.
+        let text_only = &args[..import_prefix + 1];
+        for request in [text_only, apply.as_slice()] {
+            ok(&run_selected(request));
+            assert!(read_snapshot().staged.is_empty());
+            assert!(fs::read(db.join("1Cv8.1CD")).unwrap() == committed);
+            assert!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap() == staged_file);
+        }
+
+        // Where binary selection is supported, one actual change alongside
+        // unchanged text must publish only the binary owner and body.
+        if let Some(binary) = selected_paths.get(1) {
+            fs::write(sparse.join(binary), INITIAL[1]).unwrap();
+            ok(&run_selected(&args[..import_prefix + 2]));
+            let id = uuid::Uuid::from_u128(TEMPLATES[1].3).to_string();
+            assert_eq!(
+                read_snapshot()
+                    .staged
+                    .into_iter()
+                    .map(|row| row.name)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    "root".into(),
+                    "version".into(),
+                    "versions".into(),
+                    format!("{id}.0"),
+                    id,
+                ])
+            );
+            ok(&run_selected(&apply));
+            assert!(read_snapshot().staged.is_empty());
+        }
+
+        // The reverse text edit must still be admitted after the no-op.
+        fs::write(sparse.join(&selected_paths[0]), INITIAL[0]).unwrap();
+        ok(&run_selected(text_only));
+        ok(&run_selected(&apply));
+        assert!(read_snapshot().staged.is_empty());
+        let restored = dir.join("restored");
+        ok(&run_selected(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg,
+            platform_arg,
+            restored.clone().into_os_string(),
+        ]));
+        for (i, path) in selected_paths.iter().take(2).enumerate() {
+            assert_eq!(fs::read(restored.join(path)).unwrap(), INITIAL[i]);
+        }
     }
 }
 
