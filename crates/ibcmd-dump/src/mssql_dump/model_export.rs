@@ -616,6 +616,7 @@ pub(super) struct ModelExport {
     source_directories: HashMap<String, PathBuf>,
     extension: bool,
     pub(super) report: ModelIndexReport,
+    reference_positions: HashMap<String, usize>,
     prepared_rows: HashMap<String, PreparedRow>,
     #[cfg(test)]
     rows_reusing_headers: std::sync::atomic::AtomicUsize,
@@ -701,6 +702,8 @@ impl ModelExport {
         // Move each top-level input to its worker. Release its raw text and
         // syntax tree as soon as the prepared object has captured its fields.
         // Indexed parallel iteration keeps the original diagnostic order.
+        // Retain original positions even if a changed row must be parsed again.
+        let mut reference_positions = HashMap::new();
         let top_level = texts
             .iter()
             .enumerate()
@@ -709,6 +712,9 @@ impl ModelExport {
                 let kind = plan.kinds.get(id).copied().or_else(|| {
                     (plan.root.as_deref() == Some(id.as_str())).then_some("Configuration")
                 })?;
+                if PreparedDescriptor::checked(kind) {
+                    reference_positions.insert(id.clone(), position);
+                }
                 has_names(kind).then(|| (position, row, kind, inputs.remove(id)))
             })
             .collect::<Vec<_>>();
@@ -1131,6 +1137,7 @@ impl ModelExport {
             source_directories,
             extension: extension_context.is_some(),
             report,
+            reference_positions,
             prepared_rows,
             #[cfg(test)]
             rows_reusing_headers: Default::default(),
@@ -1249,7 +1256,7 @@ impl ModelExport {
         #[cfg(test)]
         self.plan.count_decode(file_name);
         if PreparedDescriptor::checked(kind) {
-            return self.checked_xml(kind, tree).map(|_| ());
+            return self.checked_xml(kind, file_name, tree).map(|_| ());
         }
         if try_decode_descriptor_ir(kind, tree, &self.context)?.is_some() {
             return Ok(());
@@ -1258,8 +1265,12 @@ impl ModelExport {
             .map(|_| ())
     }
 
-    fn checked_xml(&self, kind: &str, tree: &Brace) -> Result<String> {
-        let (_, prepared) = PreparedDescriptor::prepare(kind, tree, &self.plan.version, 0)?
+    fn checked_xml(&self, kind: &str, file_name: &str, tree: &Brace) -> Result<String> {
+        let &position = self
+            .reference_positions
+            .get(file_name)
+            .ok_or_else(|| anyhow!("missing source position for {kind} {file_name}"))?;
+        let (_, prepared) = PreparedDescriptor::prepare(kind, tree, &self.plan.version, position)?
             .ok_or_else(|| anyhow!("unsupported descriptor {kind}"))?;
         match prepared.resolve(&self.context) {
             PreparedDescriptor::References(errors) => Err(InvalidReferences(errors).into()),
@@ -1280,7 +1291,9 @@ impl ModelExport {
         #[cfg(test)]
         self.plan.count_decode(file_name);
         if PreparedDescriptor::checked(kind) {
-            return self.checked_xml(kind, tree).map(RenderedRow::Xml);
+            return self
+                .checked_xml(kind, file_name, tree)
+                .map(RenderedRow::Xml);
         }
         if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
             return Ok(RenderedRow::Xml(xml));
@@ -2843,6 +2856,29 @@ mod tests {
                 refusal.downcast_ref::<InvalidReferences>().unwrap().0[0].code,
                 ReferenceCode::WrongKind
             );
+            let changed_row = job(last, "Last", missing);
+            let changed = changed_row.binary_bytes().unwrap();
+            for refusal in [
+                model
+                    .validate_descriptor_values(last, &changed)
+                    .unwrap_err(),
+                model
+                    .export_row(&audit.rows[1], &changed)
+                    .unwrap()
+                    .err()
+                    .unwrap(),
+            ] {
+                let failures = &refusal.downcast_ref::<InvalidReferences>().unwrap().0;
+                assert_eq!(failures.len(), 1);
+                assert_eq!(
+                    (
+                        failures[0].row,
+                        failures[0].owner.as_str(),
+                        failures[0].code
+                    ),
+                    (1, last, ReferenceCode::MissingTarget)
+                );
+            }
             let selected = BTreeSet::from([first.to_owned(), last.to_owned()]);
             let err = model.validate_reference_publication(&selected).unwrap_err();
             let failures = &err.downcast_ref::<InvalidReferences>().unwrap().0;
@@ -3115,6 +3151,7 @@ mod tests {
             source_directories,
             extension: false,
             report: ModelIndexReport::default(),
+            reference_positions: HashMap::new(),
             prepared_rows: HashMap::new(),
             rows_reusing_headers: Default::default(),
         };
