@@ -177,6 +177,79 @@ fn only_physical(schema: &DbSchema, owner: &str) -> Result<PhysicalTable> {
     tables.into_iter().next().context("missing Catalog table")
 }
 
+/// Validate the held File table even for a metadata-only LevelCount change.
+pub(super) fn prepare_catalog_property(
+    session: &mut WriteSession,
+    source: &FileSnapshot,
+    publication: &PublicationPlan,
+    table: &str,
+    widen: bool,
+) -> Result<Option<Prepared>> {
+    ensure!(
+        publication.created_tables().is_empty()
+            && publication.initial_rows().is_empty()
+            && publication.existing_initial_rows().is_empty()
+            && publication.structural_plan().is_none()
+            && publication.enum_order().is_none(),
+        "unexpected operations alongside File Catalog property change"
+    );
+    let old = DbSchema::parse_strict(&source.configuration.published_schema)?;
+    require_relation_inventory(session, &old)?;
+    let mut expected = only_physical(&old, table)?;
+    let actual = checked_name(session, &super::tables::definition(&old, &expected)?)?;
+    session.validate_table_layouts(&[&actual])?;
+    session.verify_table_indexes(&actual)?;
+
+    let target = &publication.output().published_schema;
+    if !widen {
+        ensure!(
+            target == &source.configuration.published_schema,
+            "flat Catalog LevelCount changes the File schema"
+        );
+        source.require_current(session)?;
+        return Ok(None);
+    }
+
+    const CODE_COLUMN: &str = "_Code";
+    let code = expected
+        .columns
+        .iter_mut()
+        .find(|column| column.name == CODE_COLUMN)
+        .context("missing Catalog code column")?;
+    ensure!(
+        code.sql_type == SqlType::NVarChar(9) && !code.nullable && !code.identity,
+        "unmeasured File Catalog code source"
+    );
+    code.sql_type = SqlType::NVarChar(11);
+    let new = DbSchema::parse_strict(target)?;
+    let after = only_physical(&new, table)?;
+    let mut definition = super::tables::definition(&new, &after)?;
+    // Project the widened field through the original native index declarations.
+    ensure!(
+        after == expected && definition == super::tables::definition(&old, &expected)?,
+        "File Catalog change exceeds the measured code widening"
+    );
+    let mut versions = after
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.sql_type == SqlType::Timestamp);
+    let (Some((slot, _)), None) = (versions.next(), versions.next()) else {
+        anyhow::bail!("Catalog widening requires exactly one row version");
+    };
+    let mut rows = session.rows(&actual)?;
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        crate::cancel::check()?;
+        let Some(Cell::RowVersion(version)) = row.get_mut(slot) else {
+            anyhow::bail!("Catalog source record lacks its row version");
+        };
+        *version = ibcmd_filedb::regenerated_row_version(ordinal)?;
+    }
+    definition.name = actual;
+    source.require_current(session)?;
+    Ok(Some(Prepared { definition, rows }))
+}
+
 enum Copy {
     Source(usize),
     NewEmptyString,

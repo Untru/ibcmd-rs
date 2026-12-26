@@ -1,5 +1,6 @@
 //! Bound existing Catalog structural decision. The File reader alone supplies
-//! the physical facts; the shared S1 engine supplies every typed mutation.
+//! the physical facts. Name allocation stays with the shared S1 engine.
+mod catalog_property;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -257,13 +258,24 @@ fn bind_catalog_reference(
     }))
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum Transition {
+    Addition(Box<Plan>),
+    Property {
+        owner: String,
+        table: String,
+        widen: bool,
+    },
+}
+
 pub(super) fn decide(
     source: &ConfigurationSnapshot,
     binding: &str,
     profile: BootstrapProfile,
     facts: &StructuralFacts,
-    name_allocation: NameAllocation,
-) -> Result<Plan> {
+    name_allocation: Option<NameAllocation>,
+    file_property: bool,
+) -> Result<Transition> {
     ensure!(
         facts.source == source.fingerprint()? && facts.binding == binding,
         "structural facts belong to a different publication snapshot"
@@ -276,7 +288,6 @@ pub(super) fn decide(
     let names = DbNames::parse_strict(&inflate_complete_row(&main_names)?)?;
     let schema = DbSchema::parse_strict(&source.published_schema)?;
     validate_declared_allocations(&schema, &names)?;
-    let reference = bind_catalog_reference(&active, &staged, &params, &names, &schema, &owner)?;
     ensure!(
         !params.names().any(|name| name
             .starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase())
@@ -325,6 +336,34 @@ pub(super) fn decide(
         actual == expected,
         "unclassified or missing structural service cache inventory"
     );
+    if file_property
+        && let Some((table, widen)) = catalog_property::classify(
+            &check,
+            &owner,
+            &catalog_descriptor(&active, &owner)?,
+            &catalog_descriptor(&staged, &owner)?,
+            &names,
+            &schema,
+        )?
+    {
+        ensure!(
+            staged.contains(service::DELETED) && active.names().all(|name| staged.contains(name)),
+            "File Catalog property change requires a complete stage"
+        );
+        ensure!(
+            facts.predefined_tables.is_empty(),
+            "File Catalog property change requires empty predefined state"
+        );
+        return Ok(Transition::Property {
+            owner,
+            table,
+            widen,
+        });
+    }
+    let name_allocation = name_allocation.context(
+        "existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529) for name allocation"
+    )?;
+    let reference = bind_catalog_reference(&active, &staged, &params, &names, &schema, &owner)?;
     for row in source
         .params
         .iter()
@@ -399,7 +438,7 @@ pub(super) fn decide(
         object.tables.len() == 1 && !object.tables[0].create,
         "unmeasured Catalog companion-table transition"
     );
-    Ok(plan)
+    Ok(Transition::Addition(Box::new(plan)))
 }
 
 pub(super) fn replace(
@@ -450,9 +489,24 @@ pub(super) fn replace(
 pub(super) fn publish(
     source: &ConfigurationSnapshot,
     output: &mut ConfigurationSnapshot,
-    plan: &mut Plan,
+    transition: &mut Transition,
     now: &StoredTimestamp,
 ) -> Result<()> {
+    let plan = match transition {
+        Transition::Addition(plan) => plan,
+        Transition::Property { table, widen, .. } => {
+            // Code remains a string. Neither the width nor the inactive
+            // level limit changes SI contents or allocates a DBNames entry.
+            if *widen {
+                let mut schema = DbSchema::parse_strict(&source.published_schema)?;
+                let mut entry = schema.remove(table)?;
+                catalog_property::widen_code(&mut entry)?;
+                schema.insert_rebuilt(entry);
+                publish_schema(output, schema.to_text())?;
+            }
+            return renew_epoch(source, output, now);
+        }
+    };
     replace(
         &mut output.params,
         DB_NAMES,
@@ -476,22 +530,7 @@ pub(super) fn publish(
             now,
         )?;
     }
-    let prior = logical_stored_row("Params", &source.params, SI_VERSIONS)?
-        .context("missing prior SI epoch")?;
-    let composed = logical_stored_row("Params", &output.params, SI_VERSIONS)?
-        .context("missing planned SI epoch")?;
-    si::validate_cache_versions(&composed)?;
-    let next = si::renew_cache_versions(&prior)?;
-    replace(&mut output.params, SI_VERSIONS, &next, false, now)?;
-    for row in &mut output.params {
-        if CACHE_ORDER
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&row.name))
-        {
-            row.creation = now.clone();
-            row.modified = now.clone();
-        }
-    }
+    renew_epoch(source, output, now)?;
     let mut seen = BTreeSet::new();
     ensure!(
         plan.caches
@@ -521,14 +560,42 @@ pub(super) fn publish(
             });
         }
     }
-    output.published_schema = plan.new_schema.clone();
+    publish_schema(output, plan.new_schema.clone())
+}
+
+fn renew_epoch(
+    source: &ConfigurationSnapshot,
+    output: &mut ConfigurationSnapshot,
+    now: &StoredTimestamp,
+) -> Result<()> {
+    let prior = logical_stored_row("Params", &source.params, SI_VERSIONS)?
+        .context("missing prior SI epoch")?;
+    let composed = logical_stored_row("Params", &output.params, SI_VERSIONS)?
+        .context("missing planned SI epoch")?;
+    si::validate_cache_versions(&composed)?;
+    let next = si::renew_cache_versions(&prior)?;
+    replace(&mut output.params, SI_VERSIONS, &next, false, now)?;
+    for row in &mut output.params {
+        if CACHE_ORDER
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&row.name))
+        {
+            row.creation = now.clone();
+            row.modified = now.clone();
+        }
+    }
+    Ok(())
+}
+
+fn publish_schema(output: &mut ConfigurationSnapshot, bytes: Vec<u8>) -> Result<()> {
+    output.published_schema = bytes;
     let main = output
         .schema_storage
         .iter_mut()
         .find(|state| state.id == 0)
         .context("main SchemaStorage missing")?;
     main.status = storage::STATUS_IDLE;
-    main.current_schema = plan.new_schema.clone();
+    main.current_schema = output.published_schema.clone();
     main.new_generation_created = storage::EMPTY_GENERATION.to_vec();
     main.new_generation_dropped = storage::EMPTY_GENERATION.to_vec();
     Ok(())

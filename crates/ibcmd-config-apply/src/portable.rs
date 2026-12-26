@@ -55,7 +55,7 @@ pub struct PublicationPlan {
     created_tables: Vec<PhysicalTable>,
     initial_rows: Vec<InitialTableRows>,
     existing_initial_rows: Vec<InitialTableRows>,
-    structural: Option<crate::restructure::plan::Plan>,
+    structural: Option<structural::Transition>,
     enum_order: Option<bootstrap::EnumOrderTransition>,
     preserved_platform_state: Vec<&'static str>,
     generation: Uuid,
@@ -81,7 +81,16 @@ impl PublicationPlan {
         &self.existing_initial_rows
     }
     pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
-        self.structural.as_ref()
+        match &self.structural {
+            Some(structural::Transition::Addition(plan)) => Some(plan),
+            _ => None,
+        }
+    }
+    pub(crate) fn catalog_property(&self) -> Option<(&str, bool)> {
+        match &self.structural {
+            Some(structural::Transition::Property { table, widen, .. }) => Some((table, *widen)),
+            _ => None,
+        }
     }
     pub(crate) fn enum_order(&self) -> Option<&bootstrap::EnumOrderTransition> {
         self.enum_order.as_ref()

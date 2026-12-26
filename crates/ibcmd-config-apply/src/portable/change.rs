@@ -64,6 +64,7 @@ pub struct ChangeContext {
     mobile_generation: Uuid,
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
+    file_catalog_property: bool,
     enum_order: EnumOrderBackend,
     mssql_service_refresh: bool,
     file_role_rights: Option<String>,
@@ -95,6 +96,7 @@ impl ChangeContext {
             mobile_generation: Uuid::new_v4(),
             structural: None,
             structural_build: None,
+            file_catalog_property: false,
             enum_order: EnumOrderBackend::Disabled,
             mssql_service_refresh: false,
             file_role_rights: None,
@@ -115,6 +117,26 @@ impl ChangeContext {
 
     pub(crate) fn with_file_enum_order(mut self) -> Self {
         self.enum_order = EnumOrderBackend::File;
+        self
+    }
+
+    pub(crate) fn with_file_target(
+        mut self,
+        target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
+    ) -> Self {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
+        // The exact 1150 target can retain a Catalog's existing names. It
+        // does not supply a name-allocation policy for additive S1 changes.
+        self.file_catalog_property = matches!(
+            (self.profile, target.and_then(|spec| spec.native_profile())),
+            (
+                BootstrapProfile::Platform83,
+                Some(Native::Platform8_3_27_2214)
+            ) | (
+                BootstrapProfile::Platform85,
+                Some(Native::Platform8_5_1_1150 | Native::Platform8_5_1_1529)
+            )
+        );
         self
     }
 
@@ -385,12 +407,23 @@ pub fn plan_change(
     {
         None
     } else if let Some(facts) = &context.structural {
+        let allocation = context
+            .structural_build
+            .map(|build| build.name_allocation(context.profile))
+            .transpose()?;
+        let file_property =
+            context.file_catalog_property && matches!(now, StoredTimestamp::File(_));
+        ensure!(
+            file_property || allocation.is_some(),
+            "metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)"
+        );
         Some(structural::decide(
             source,
             &context.publication_binding,
             context.profile,
             facts,
-            context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
+            allocation,
+            file_property,
         )?)
     } else {
         use super::check::OrdinaryStage;
@@ -423,6 +456,13 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(structural::Transition::Property { owner, .. }) = &structural {
+        // Equal restaged payloads must not rewrite unrelated object clocks.
+        output.staged.retain(|row| {
+            row.name.eq_ignore_ascii_case(owner)
+                || row.name.eq_ignore_ascii_case(configuration_rows::VERSIONS)
+        });
+    }
     if let Some(schema) = &context.file_report_schema {
         schema.retain_stage(&mut output);
     }

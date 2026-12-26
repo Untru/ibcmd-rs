@@ -19,6 +19,8 @@ use ibcmd_restructure_engine::restructure::{
 };
 use uuid::Uuid;
 
+#[path = "catalog_existing_file/flat_properties.rs"]
+mod flat_properties;
 #[path = "../../../tests/common/owner_members.rs"]
 #[allow(dead_code)]
 mod owner_members;
@@ -68,44 +70,15 @@ fn stage_catalog(
     reference: Option<&str>,
 ) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let (base, version, catalog) = match profile {
-        BootstrapProfile::Platform83 => (
-            "empty-xml-8.3.27",
-            "2.20",
-            "1c-fixtures/coverage/8.3.27.2342/catalogs/native/Catalogs/CovTemplate.xml",
-        ),
-        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
-        BootstrapProfile::Platform85 => (
-            "empty-xml-8.5.1",
-            "2.21",
-            "1c-fixtures/coverage/8.5.1.1529/combined/native/Catalogs/CovTemplate.xml",
-        ),
-    };
-    let base = fixtures.join("file-infobase").join(base);
-    let source = path.join("source");
-    let mut config = fs::read_to_string(base.join("Configuration.xml"))
-        .unwrap()
-        .replace(
-            "</ChildObjects>",
-            if other {
-                "<Catalog>CovTemplate</Catalog><Catalog>OtherCatalog</Catalog></ChildObjects>"
-            } else {
-                "<Catalog>CovTemplate</Catalog></ChildObjects>"
-            },
-        );
-    let mut files = vec![(
-        source.join("Configuration.xml"),
-        Arc::new(config.as_bytes().to_vec()),
-    )];
-    for entry in fs::read_dir(base.join("Languages")).unwrap() {
-        let file = entry.unwrap().path();
-        if file.extension().is_some_and(|ext| ext == "xml") {
-            files.push((
-                source.join("Languages").join(file.file_name().unwrap()),
-                Arc::new(fs::read(file).unwrap()),
-            ));
+    let catalog = match profile {
+        BootstrapProfile::Platform83 => {
+            "1c-fixtures/coverage/8.3.27.2342/catalogs/native/Catalogs/CovTemplate.xml"
         }
-    }
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
+        BootstrapProfile::Platform85 => {
+            "1c-fixtures/coverage/8.5.1.1529/combined/native/Catalogs/CovTemplate.xml"
+        }
+    };
     let mut children =
         owner_members::attribute_xml(&Uuid::from_u128(0x817001).to_string(), "StableText", true);
     if extra {
@@ -127,11 +100,58 @@ fn stage_catalog(
     }
     let template = fs::read_to_string(fixtures.join(catalog)).unwrap();
     let catalog = owner_members::append_children(&template, &children);
+    stage_catalog_xml(
+        path,
+        profile,
+        catalog,
+        other.then_some(template.as_str()),
+        templates,
+    );
+}
+
+fn stage_catalog_xml(
+    path: &Path,
+    profile: BootstrapProfile,
+    catalog: String,
+    other: Option<&str>,
+    templates: bool,
+) -> String {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let (base, version) = match profile {
+        BootstrapProfile::Platform83 => ("empty-xml-8.3.27", "2.20"),
+        BootstrapProfile::Platform854 => unreachable!("fixture pair covers only 8.3.27 and 8.5.1"),
+        BootstrapProfile::Platform85 => ("empty-xml-8.5.1", "2.21"),
+    };
+    let base = fixtures.join("file-infobase").join(base);
+    let source = path.join("source");
+    let mut config = fs::read_to_string(base.join("Configuration.xml"))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            if other.is_some() {
+                "<Catalog>CovTemplate</Catalog><Catalog>OtherCatalog</Catalog></ChildObjects>"
+            } else {
+                "<Catalog>CovTemplate</Catalog></ChildObjects>"
+            },
+        );
+    let mut files = vec![(
+        source.join("Configuration.xml"),
+        Arc::new(config.as_bytes().to_vec()),
+    )];
+    for entry in fs::read_dir(base.join("Languages")).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_some_and(|ext| ext == "xml") {
+            files.push((
+                source.join("Languages").join(file.file_name().unwrap()),
+                Arc::new(fs::read(file).unwrap()),
+            ));
+        }
+    }
     files.push((
         source.join("Catalogs/CovTemplate.xml"),
         Arc::new(catalog.into_bytes()),
     ));
-    if other {
+    if let Some(template) = other {
         let identities = template
             .split(|ch: char| !(ch.is_ascii_hexdigit() || ch == '-'))
             .filter(|part| part.len() == 36 && Uuid::parse_str(part).is_ok())
@@ -211,6 +231,7 @@ fn stage_catalog(
         .unwrap()
         .replace("CONFIGSAVE", &rows)
         .unwrap();
+    context.index.objects["Catalog.CovTemplate"].uuid.clone()
 }
 
 fn exact_build(profile: BootstrapProfile) -> ExistingStructuralBuild {

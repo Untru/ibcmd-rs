@@ -80,7 +80,7 @@ pub fn apply_with_structural_build(
     apply_with_target(path, profile, expected_stage, structural_build, None)
 }
 
-/// Retain the explicitly resolved target for first-application exchange seeds.
+/// Retain the resolved target for first-application seeds and existing File edits.
 pub fn apply_with_target(
     path: &Path,
     profile: Option<BootstrapProfile>,
@@ -122,7 +122,8 @@ pub fn apply_with_target(
         )?
     } else {
         let context =
-            read_change_context_with_build(&mut session, &source, profile, structural_build)?;
+            read_change_context_with_build(&mut session, &source, profile, structural_build)?
+                .with_file_target(target);
         plan_change(&source.configuration, &context, &now)?
     };
     if let Some(files) = pending_files {
@@ -363,7 +364,9 @@ pub fn apply_plan(
             tables::initial_records(&definition, Some(group))?,
         ));
     }
-    let rewritten = if plan.structural_plan().is_some() {
+    let rewritten = if let Some((table, widen)) = plan.catalog_property() {
+        structural::prepare_catalog_property(&mut session, source, plan, table, widen)?
+    } else if plan.structural_plan().is_some() {
         Some(structural::prepare(&mut session, source, plan)?)
     } else {
         None
