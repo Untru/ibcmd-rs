@@ -439,11 +439,20 @@ pub fn validate_container_configinfo_manifest(
     validate_manifest(bytes, ManifestUse::Container, &mut || Ok(()))
 }
 
+/// Validate a rewritten standalone manifest without authorizing read-only formats.
+#[doc(hidden)]
+pub fn validate_overlay_configinfo_manifest(
+    bytes: &[u8],
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_manifest(bytes, ManifestUse::Overlay, &mut || Ok(()))
+}
+
 enum ManifestUse {
     Stage,
     Source,
     ReadOnlySql,
     Container,
+    Overlay,
 }
 
 fn validate_manifest(
@@ -534,7 +543,8 @@ fn validate_manifest(
     match usage {
         ManifestUse::ReadOnlySql
             if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) => {}
-        ManifestUse::Container
+        ManifestUse::Container if storage_format == 80_312 => {}
+        ManifestUse::Container | ManifestUse::Overlay
             if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) => {}
         _ => validate_readable_storage_format(storage_format)?,
     }
@@ -546,7 +556,7 @@ fn validate_manifest(
         }
         [marker, id]
             if marker.trim() == CONFIGINFO_IDENTITY_MARKER
-                && matches!(usage, ManifestUse::Container) =>
+                && matches!(usage, ManifestUse::Container | ManifestUse::Overlay) =>
         {
             (*id, "")
         }
@@ -1743,10 +1753,17 @@ mod tests {
     fn reads_legacy_container_formats_without_authorizing_sql_staging() {
         let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
         let text = String::from_utf8(plain).unwrap();
-        for format in READABLE_LEGACY_CONTAINER_STORAGE_FORMATS {
+        for format in [80_312, 80_317, 80_318, 80_319, 80_322] {
             let legacy = text.replace("80321", &format.to_string());
             let parsed = validate_container_configinfo_manifest(legacy.as_bytes()).unwrap();
             assert_eq!(parsed.storage_format, format);
+            assert_eq!(
+                validate_overlay_configinfo_manifest(legacy.as_bytes()).is_ok(),
+                format != 80_312
+            );
+            if format == 80_312 {
+                assert!(validate_read_only_sql_configinfo_manifest(legacy.as_bytes()).is_err());
+            }
             assert_eq!(
                 parsed.identity.configuration_id,
                 identity().configuration_id

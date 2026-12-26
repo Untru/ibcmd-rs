@@ -537,14 +537,14 @@ fn sha1_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn base_cfe_archive() -> Vec<u8> {
+fn base_cfe_archive(storage: u32) -> Vec<u8> {
     const EXT_ROOT_UUID: &str = "11111111-1111-4111-8111-111111111111";
     let root_packed = deflate(b"{1,0}");
     let untouched_packed = deflate(b"opaque extension entry");
     let module_packed = deflate(b"old extension module");
     let asset_packed = deflate(b"old extension asset");
     let configinfo = format!(
-        "\u{feff}{{0,{{216,0,{{80327,0}}}}}},{{2,{EXT_ROOT_UUID},}},{{4,\"{EXT_ROOT_UUID}\",{},\"{MODULE_KEY}\",{},\"{ASSET_KEY}\",{},\"untouched.0\",{}}}",
+        "\u{feff}{{0,{{216,0,{{{storage},0}}}}}},{{2,{EXT_ROOT_UUID},}},{{4,\"{EXT_ROOT_UUID}\",{},\"{MODULE_KEY}\",{},\"{ASSET_KEY}\",{},\"untouched.0\",{}}}",
         sha1_base64(&root_packed),
         sha1_base64(&module_packed),
         sha1_base64(&asset_packed),
@@ -564,6 +564,39 @@ fn base_cfe_archive() -> Vec<u8> {
 }
 
 #[test]
+fn cli_overlay_refuses_read_only_80312_before_publication() {
+    let temp = TempDirectory::new();
+    let base = temp.path().join("base.cfe");
+    let output = temp.path().join("overlay.cfe");
+    let asset = temp.path().join("asset.bin");
+    fs::write(&base, base_cfe_archive(80312)).unwrap();
+    fs::write(&asset, b"updated extension asset").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "overlay"])
+        .arg(base)
+        .arg(&output)
+        .arg("--raw-asset")
+        .arg(format!("{ASSET_KEY}={}", asset.display()))
+        .args([
+            "--source-version",
+            "2.20",
+            "--no-prompt",
+            "--report-endpoint",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!output.exists());
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(message.contains("80312"), "{message}");
+}
+
+#[test]
 fn cli_overlays_cfe_without_versions_and_refreshes_configinfo_sha1() {
     const EXT_ROOT_UUID: &str = "11111111-1111-4111-8111-111111111111";
     let temp = TempDirectory::new();
@@ -571,7 +604,7 @@ fn cli_overlays_cfe_without_versions_and_refreshes_configinfo_sha1() {
     let output_path = temp.path().join("overlay.cfe");
     let module_path = temp.path().join("Module.bsl");
     let asset_path = temp.path().join("asset.bin");
-    fs::write(&base_path, base_cfe_archive()).unwrap();
+    fs::write(&base_path, base_cfe_archive(80327)).unwrap();
     fs::write(&module_path, b"Procedure Patched()\nEndProcedure").unwrap();
     fs::write(&asset_path, b"updated extension asset").unwrap();
 
