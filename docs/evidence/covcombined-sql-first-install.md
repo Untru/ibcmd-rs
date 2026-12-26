@@ -38,7 +38,12 @@ may be shared by multiple commits. Each run binds the input hashes and
 applied base export to a sequence of observations on one disposable database.
 
 - `initial_state` precedes the truncated CFE control.
-  `after_truncated_state` must match it.
+  `after_truncated_state` must match it. The control is confirmed only
+  when the reader reports the attempted 16-byte header read at offset zero
+  from the eight-byte input. Other refusals leave `truncated_control`
+  unconfirmed. They do not suppress the independent installation result,
+  but the aggregate check cannot pass. Older receipts lacking this field
+  do not establish which check rejected the input.
 - `phases.before_import` and `phases.after_import` surround the actual XML
   import or CFE load. A successful import may leave pending work. The report
   records this state before attempting apply.

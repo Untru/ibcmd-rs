@@ -17,7 +17,8 @@ class InstallationChecks(unittest.TestCase):
         self.clean = dict(counts=counts, config_sha256="a"*64, data_sha256=lab.fingerprint(self.control),
                           generation_sha256=lab.sha256(b"1"*40).hexdigest())
 
-    def refused_attempt(self, route, failed, after_import, last=None):
+    def refused_attempt(self, route, failed, after_import, last=None, *,
+                        truncated_error=b"stream range is out of bounds: address 0, length 16, stream length 8"):
         build = "8.3.27.2214"
         row = self.row = dict(build=build, route=route, commands=[], status="blocked")
         last = self.control if last is None else last
@@ -32,7 +33,12 @@ class InstallationChecks(unittest.TestCase):
                 state = self.clean
             refused = step in ("truncated", failed)
             output = b"1"*40 if "generation-id" in args else b""
-            error = b"named extension is not in the existing registry" if refused else b""
+            error = b""
+            if step == "truncated":
+                error = truncated_error
+            elif step == failed:
+                error = (b'configuration extension "CovCombined" was not found' if step == "import"
+                         else b"named extension is not in the existing registry")
             return lab.sp.CompletedProcess(args, int(refused), stdout=output, stderr=error)
 
         with (tempfile.TemporaryDirectory() as path,
@@ -60,6 +66,29 @@ class InstallationChecks(unittest.TestCase):
         self.assertIs(row["install_evidence"]["generation_changed"], False)
         self.assertIs(row["install_evidence"]["fresh_session"], False)
         return row
+
+    def test_truncated_control_requires_archive_read_error(self):
+        row = self.refused_attempt("cfe", "load", self.clean)
+        control, = (c for c in row["commands"] if c["step"] == "truncated")
+        self.assertEqual(control["reason"], "truncated_input")
+        self.assertEqual(row["truncated_control"], "confirmed")
+        self.assertEqual(row["refusal"], "not_registered")
+
+    def test_registry_refusal_leaves_truncated_control_unconfirmed(self):
+        row = self.refused_attempt("xml", "import", self.clean,
+                                   truncated_error=b"named extension is not in the existing registry")
+        control, = (c for c in row["commands"] if c["step"] == "truncated")
+        self.assertEqual(control["reason"], "not_registered")
+        self.assertEqual(row["truncated_control"], "unconfirmed")
+        self.assertEqual(row["refusal"], "extension_not_found")
+        self.assertEqual(row["install_evidence"]["status"], "refused_before_apply")
+        self.assertEqual(row["phases"], dict(before_import=self.clean, after_import=self.clean))
+
+    def test_unverified_corrupt_input_cannot_pass_the_run(self):
+        row = dict(status="passed", database_removed=True, scratch_removed=True, unregistered=True)
+        self.assertFalse(lab.run_passed(row))
+        self.assertFalse(lab.run_passed(dict(row, truncated_control="unconfirmed")))
+        self.assertTrue(lab.run_passed(dict(row, truncated_control="confirmed")))
 
     def test_load_refusal_has_no_apply_phase(self):
         row = self.refused_attempt("cfe", "load", self.clean)

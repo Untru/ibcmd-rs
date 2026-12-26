@@ -282,6 +282,10 @@ def reason(result):
     ]:
         if fragment in text:
             return label
+    # This probe supplies exactly eight bytes of the archive header. A
+    # registry or connection refusal does not prove the parser saw it.
+    if re.search(r"stream range is out of bounds: address 0, length 16, stream length 8\b", text):
+        return "truncated_input"
     return "unclassified_refusal"
 
 
@@ -478,12 +482,15 @@ def attempt(exe, build, root, route, work, bin_dir, row):
             # Exercise a separate invalid input even if registration becomes supported.
             bad = work/"truncated.cfe"
             bad.write_bytes((root/"before.cfe").read_bytes()[:8])
+            row["truncated_control"] = "unconfirmed"
             refused = run("truncated", "config", "load", EXT, bad, allow_failure=True)
             require(refused.returncode != 0, "truncated archive accepted")
             checked = row["after_truncated_state"] = observe(db, run, "after_truncated")
             row["after_truncated"] = checked["counts"]
             verify_control(checked)
             verify_refusal(initial, checked)
+            if reason(refused) == "truncated_input":
+                row["truncated_control"] = "confirmed"
 
             phases = row["phases"] = {}
             before = phases["before_import"] = observe(db, run, "before_import", checked["data_sha256"])
@@ -512,6 +519,11 @@ def attempt(exe, build, root, route, work, bin_dir, row):
                 return
             lifecycle(run, root, work, flags, row, port, db)
             row["status"] = "passed"
+
+
+def run_passed(row):
+    return (row["status"] == "passed" and row.get("truncated_control") == "confirmed"
+            and row.get("database_removed") and row.get("scratch_removed") and row.get("unregistered"))
 
 
 def main():
@@ -555,9 +567,7 @@ def main():
             if row.get("database_removed") is False:
                 break
         report["ok"] = (len(report["runs"]) == 6 and digest(exe) == report["binary_sha256"]
-                        and all(r["status"] == "passed" and r.get("database_removed")
-                                and r.get("scratch_removed") and r.get("unregistered")
-                                for r in report["runs"]))
+                        and all(run_passed(r) for r in report["runs"]))
         json.dump(report, output, ensure_ascii=False, indent=2)
     return 0 if report["ok"] else 1
 
