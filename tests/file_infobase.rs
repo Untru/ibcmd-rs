@@ -7031,3 +7031,93 @@ fn selected_module_flag_requires_explicit_value_and_preserves_body() {
         assert_eq!(fs::read(after.join(BODY)).unwrap(), body);
     }
 }
+
+#[test]
+fn editor_scalar_template_advances_owner_and_body_on_1150() {
+    use ibcmd_rs::{
+        file_import::{self, Selection},
+        platform,
+    };
+    use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
+    use std::sync::Arc;
+    let dir = scratch("editor-template-owner");
+    let source = ordinary_first_source(&dir, true);
+    let root = source.join("Configuration.xml");
+    let mut configuration = fs::read(&root).unwrap();
+    let mut descriptors = vec![(root, Arc::new(configuration.clone()))];
+    selected_scalar_templates::append(
+        &fixtures(),
+        &source,
+        true,
+        &mut configuration,
+        &mut descriptors,
+    );
+    for (path, bytes) in descriptors {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes.as_slice()).unwrap();
+    }
+    for (i, (name, _, ext, _)) in TEMPLATES.iter().enumerate() {
+        let path = source.join(format!("CommonTemplates/{name}/Ext/Template.{ext}"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, INITIAL[i]).unwrap();
+    }
+    let db = dir.join("db");
+    let profile = "--platform=8.5.1.1150";
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "create".into(),
+        db_path(&db),
+        profile.into(),
+        "--locale=en_US".into(),
+        format!("--import={}", source.display()).into(),
+        "--apply".into(),
+    ]));
+    let baseline = dir.join("before");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        "export".into(),
+        db_path(&db),
+        profile.into(),
+        baseline.clone().into_os_string(),
+    ]));
+    let i = TEMPLATES.iter().position(|t| t.2 == "txt").unwrap();
+    let body = format!("CommonTemplates/{}/Ext/Template.txt", TEMPLATES[i].0);
+    fs::write(source.join(&body), CHANGED[i]).unwrap();
+    let plan = file_import::prepare(
+        &db,
+        &source,
+        &Selection {
+            files: vec![body.clone()],
+            ..Default::default()
+        },
+        platform::parse_flag("8.5.1.1150").unwrap(),
+    )
+    .unwrap();
+    assert!(plan.summary().ready);
+    plan.publish(&db).unwrap();
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        "apply".into(),
+        db_path(&db),
+        profile.into(),
+        "--dynamic=disable".into(),
+    ]));
+    let out = dir.join("after");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        "export".into(),
+        db_path(&db),
+        profile.into(),
+        out.clone().into_os_string(),
+    ]));
+    assert_eq!(fs::read(out.join(&body)).unwrap(), CHANGED[i]);
+    fs::write(baseline.join(&body), CHANGED[i]).unwrap();
+    assert_same_tree(&baseline, &out, &["ConfigDumpInfo.xml"]);
+}
