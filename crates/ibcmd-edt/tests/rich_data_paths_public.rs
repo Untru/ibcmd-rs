@@ -112,20 +112,25 @@ fn altered(tree: &SourceTree, strip: bool, path: Option<(&str, Vec<u8>)>) -> Sou
     )
     .unwrap()
 }
-fn current(tree: &SourceTree, minor: u16) -> DataPathSpec {
+fn rich_body(tree: &SourceTree, minor: u16) -> morph1c_core::ir::form::FormBody {
     let dir = tempfile::tempdir().unwrap();
     publish(tree, dir.path());
     let cfg = read_config(Format::Designer, dir.path(), &ConvertOptions::default())
         .unwrap()
         .0;
     assert_eq!(cfg.source_version, Some(FormatVersion::new(2, minor)));
-    let form = &cfg
-        .objects
-        .iter()
+    cfg.objects
+        .into_iter()
         .find(|o| o.name == "RichPaths")
         .unwrap()
-        .form_bodies[0]
-        .body;
+        .form_bodies
+        .into_iter()
+        .next()
+        .unwrap()
+        .body
+}
+fn current(tree: &SourceTree, minor: u16) -> DataPathSpec {
+    let form = rich_body(tree, minor);
     match form.items[0].get(ff::F_DATA_PATH).unwrap() {
         PropertyValue::DataPath(path) => path.clone(),
         PropertyValue::Ref(path) => DataPathSpec::from(path.as_str()),
@@ -505,6 +510,82 @@ fn plain_native(minor: u16) -> (SourceTree, DataPathSpec) {
         expected,
     )
 }
+fn check_unavailable_path(minor: u16, use_always: bool) {
+    let (source, _) = plain_native(minor);
+    let name = "CommonForms/RichPaths/Ext/Form.xml";
+    let form = std::str::from_utf8(bytes(&source, name)).unwrap();
+    let changed = if use_always {
+        form.replace(
+            "<Settings xsi:type=\"DynamicList\">",
+            concat!(
+                "<UseAlways>\r\n\t\t\t\t<Field>~List.Owner~List.Владелец</Field>\r\n",
+                "\t\t\t</UseAlways>\r\n\t\t\t<Settings xsi:type=\"DynamicList\">",
+            ),
+        )
+    } else {
+        form.replace(
+            "List.Selected~Other.B~Next.C~Other.B",
+            "~List.Ref~List.Ссылка",
+        )
+    };
+    assert_ne!(changed, form);
+    let input = altered(&source, false, Some((name, changed.into_bytes())));
+    let paths = |tree: &SourceTree| {
+        if use_always {
+            let body = rich_body(tree, minor);
+            let list = &body.data_attributes[0];
+            assert_eq!(list.name, "List");
+            assert_eq!(list.not_default_use_always.len(), 1);
+            list.not_default_use_always[0].clone()
+        } else {
+            current(tree, minor)
+        }
+    };
+    let expected = paths(&input);
+    assert_eq!(
+        expected.segments,
+        ["List", if use_always { "Owner" } else { "Ref" }]
+    );
+    assert_eq!(
+        expected.extra_paths,
+        [if use_always {
+            "List.Владелец"
+        } else {
+            "List.Ссылка"
+        }]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    publish(&input, dir.path());
+    let project = read_directory_source(dir.path())
+        .unwrap()
+        .xml_to_edt(&options(minor))
+        .unwrap();
+    let generated = read_xml_source(project.stage_root(), ReaderLimits::default()).unwrap();
+    let clean = altered(&generated, true, None);
+    let reloaded = edt_to_xml(&Project::from_tree(clean).unwrap(), &options(minor)).unwrap();
+    assert_eq!(paths(&reloaded.tree), expected);
+}
+
+#[test]
+fn unavailable_list_field_keeps_alternative_xml_220() {
+    check_unavailable_path(20, false);
+}
+
+#[test]
+fn unavailable_list_field_keeps_alternative_xml_221() {
+    check_unavailable_path(21, false);
+}
+
+#[test]
+fn unavailable_use_always_keeps_alternative_xml_220() {
+    check_unavailable_path(20, true);
+}
+
+#[test]
+fn unavailable_use_always_keeps_alternative_xml_221() {
+    check_unavailable_path(21, true);
+}
+
 #[test]
 fn plain_source_manifest_is_retained_exact_while_current_annotation_is_regenerated() {
     for minor in [20, 21] {
