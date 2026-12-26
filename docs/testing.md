@@ -201,6 +201,23 @@ for validating its prerequisites. Windows-looking paths used only as parser
 input or expected values do not access the filesystem and remain ordinary unit
 test data.
 
+## PictureDecoration export regression (#1453)
+
+Use the four synthetic files from [issue #1453](https://github.com/Untru/ibcmd-rs/issues/1453)
+in a separate directory. Pass the built CLI and that directory to the test.
+The samples are independent of the pinned coverage submodule. This check is
+run explicitly and needs no installed platform.
+
+```text
+python3 tests/scripts/picture_decoration_export_test.py target/debug/ibcmd-rs /path/to/samples
+```
+
+The test checks the four input hashes before using each file, exports
+baseline and revision 2 CF and CFE to fresh directories, and checks every
+picture reference, item path, PNG length and SHA-256 against the documented
+Designer export. A successful process exit alone cannot establish that the
+images were written.
+
 ## MSSQL live suite
 
 `mssql-live-tests` contains tests that invoke `sqlcmd` against local SQL Server
