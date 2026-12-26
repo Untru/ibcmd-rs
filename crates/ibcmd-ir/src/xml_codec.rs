@@ -744,6 +744,7 @@ fn decode_xml_object_node_with_types(
     }
 
     crate::command_storage::bind_command(&mut object, resolver)?;
+    crate::service_storage::bind(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if kind == ObjectKind::Enum
         && object.is_adopted()
@@ -1734,6 +1735,12 @@ fn write_xml_field(
         IrValue::UInt(n) => {
             out.push_str(&format!("{indent}<{tag}>{n}</{tag}>\r\n"));
         }
+        IrValue::Handler { module, method } => {
+            let value = IrValue::Str(crate::service_storage::handler_name(
+                module, method, resolver,
+            )?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
         IrValue::StoredCommandGroup(group) => {
             let value = IrValue::Ref(group.reference(resolver)?);
             write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
@@ -1864,13 +1871,14 @@ fn write_xml_field(
                     out.push_str(&format!("{indent}\t</xr:Item>\r\n"));
                 };
                 for item in items {
-                    if let XdtoPackageRef::Reference(r) = item {
-                        write_pkg(out, "xr:MDObjectRef", r);
-                    }
-                }
-                for item in items {
-                    if let XdtoPackageRef::Namespace(ns) = item {
-                        write_pkg(out, "xs:string", ns);
+                    match item {
+                        XdtoPackageRef::Uuid(id) => write_pkg(
+                            out,
+                            "xr:MDObjectRef",
+                            &crate::service_storage::package_name(id, resolver)?,
+                        ),
+                        XdtoPackageRef::Reference(r) => write_pkg(out, "xr:MDObjectRef", r),
+                        XdtoPackageRef::Namespace(ns) => write_pkg(out, "xs:string", ns),
                     }
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));

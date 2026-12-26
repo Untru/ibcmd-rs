@@ -282,6 +282,17 @@ fn write_edt_object_body(
                     eol,
                 ));
             }
+            (IrValue::Handler { module, method }, _) => {
+                let name = crate::service_storage::handler_name(module, method, resolver)?;
+                if !name.is_empty() {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(&name),
+                        edt.tag
+                    ));
+                }
+            }
             (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
                 if !s.is_empty() {
                     out.push_str(&format!(
@@ -424,7 +435,12 @@ fn write_edt_object_body(
             }
             (IrValue::XdtoPackages(items), _) => {
                 for item in items {
+                    let projected;
                     let (xsi_type, text) = match item {
+                        XdtoPackageRef::Uuid(id) => {
+                            projected = crate::service_storage::package_name(id, resolver)?;
+                            ("core:ReferenceValue", projected.as_str())
+                        }
                         XdtoPackageRef::Reference(r) => ("core:ReferenceValue", r.as_str()),
                         XdtoPackageRef::Namespace(ns) => ("core:StringValue", ns.as_str()),
                     };
@@ -1531,6 +1547,7 @@ fn decode_edt_node_preserving(
     }
 
     crate::command_storage::bind_command(&mut object, resolver)?;
+    crate::service_storage::bind(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if enum_manager {
         let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")

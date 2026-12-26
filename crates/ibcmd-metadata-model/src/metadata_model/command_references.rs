@@ -27,7 +27,7 @@ pub enum ReferenceCode {
 }
 
 /// Keep the stored spelling of the UUID even when lookup normalizes its case.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Diagnostic {
     pub row: usize,
     pub field: FieldId,
@@ -64,33 +64,62 @@ pub fn validate<'a>(
     index: &NameIndex,
     commands: impl IntoIterator<Item = CommandReferences<'a>>,
 ) -> anyhow::Result<()> {
+    finish(
+        commands
+            .into_iter()
+            .flat_map(|command| diagnostics(index, command))
+            .collect(),
+    )
+}
+
+pub(crate) fn diagnostics(index: &NameIndex, command: CommandReferences<'_>) -> Vec<Diagnostic> {
     let mut failures = Vec::new();
-    for command in commands {
-        let mut check = |field, target: &str, expected| {
-            if let Some(code) = problem(index, target, expected) {
-                failures.push(Diagnostic {
-                    row: command.row,
-                    owner: command.owner.to_owned(),
-                    field,
-                    target: target.to_owned(),
-                    expected,
-                    code,
-                });
-            }
-        };
-        if command.group.uuid() != NIL_UUID {
-            check(F_GROUP, command.group.uuid(), command_group::KIND);
-        }
-        if let PictureSourceIr::Uuid(uuid) = command.picture.source() {
-            check(F_PICTURE, uuid, common_picture::KIND);
-        }
+
+    let mut check = |field, target: &str, expected| {
+        failures.extend(check_target(
+            index,
+            command.row,
+            command.owner,
+            field,
+            target,
+            expected,
+        ));
+    };
+    if command.group.uuid() != NIL_UUID {
+        check(F_GROUP, command.group.uuid(), command_group::KIND);
     }
+    if let PictureSourceIr::Uuid(uuid) = command.picture.source() {
+        check(F_PICTURE, uuid, common_picture::KIND);
+    }
+    failures
+}
+
+pub fn finish(mut failures: Vec<Diagnostic>) -> anyhow::Result<()> {
     if failures.is_empty() {
         return Ok(());
     }
     // Diagnostic's leading keys are source position and schema field ID.
     failures.sort_unstable();
     Err(InvalidReferences(failures).into())
+}
+
+/// Check one stored top-level reference against the completed name index.
+pub fn check_target(
+    index: &NameIndex,
+    row: usize,
+    owner: &str,
+    field: FieldId,
+    target: &str,
+    expected: &'static str,
+) -> Option<Diagnostic> {
+    problem(index, target, expected).map(|code| Diagnostic {
+        row,
+        owner: owner.to_owned(),
+        field,
+        target: target.to_owned(),
+        expected,
+        code,
+    })
 }
 
 fn problem(index: &NameIndex, target: &str, expected: &str) -> Option<ReferenceCode> {

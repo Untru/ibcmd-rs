@@ -187,7 +187,7 @@ impl NameIndex {
         self.raw_unresolved_refs = allow;
     }
 
-    pub(crate) fn raw_unresolved_refs(&self) -> bool {
+    pub fn raw_unresolved_refs(&self) -> bool {
         self.raw_unresolved_refs
     }
 
@@ -727,7 +727,9 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
     }
 }
 
-pub use super::ir_codec::{CommonCommandDescriptor, DeferredDescriptor, IndexedDescriptor};
+pub use super::ir_codec::{
+    CommonCommandDescriptor, DeferredDescriptor, IndexedDescriptor, ServiceDescriptor,
+};
 pub use super::root::export::PreparedConfiguration;
 
 /// Whether a kind exports through the schema-driven IR codec rather than the

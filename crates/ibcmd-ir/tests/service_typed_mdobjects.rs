@@ -171,6 +171,14 @@ fn assert_full_round_trip(
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         // 1. IR -> Brace -> IR -> Brace (byte-identical)
         let brace_a = encode_row(object, profile, resolver).expect("encode brace A");
+        if matches!(
+            kind,
+            ObjectKind::ScheduledJob | ObjectKind::EventSubscription
+        ) {
+            let empty = MapResolver::default();
+            let stored = decode_row(&brace_a, profile, &empty).expect("decode before indexing");
+            assert_eq!(encode_row(&stored, profile, &empty).unwrap(), brace_a);
+        }
         let from_brace = decode_row(&brace_a, profile, resolver).expect("decode brace A");
         let brace_b = encode_row(&from_brace, profile, resolver).expect("encode brace B");
         assert_eq!(

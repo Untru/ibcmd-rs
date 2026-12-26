@@ -3286,12 +3286,16 @@ fn writes_service_module_text_to_source_layout_when_metadata_is_present() {
             .as_bytes(),
         );
     let web_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-    let web_metadata = deflate_for_test(
+    let web_row = |children: &str| {
+        deflate_for_test(
             format!(
-                "{{1,\r\n{{4,\"http://example.com\",\r\n{{3,\r\n{{1,0,{web_uuid}}},\"Exchange\",{{1,\"en\",\"Exchange\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\r\n{{0,0}},\"exchange.1cws\",\r\n{{0}},0,20}},0}}"
+                "{{1,\r\n{{4,\"http://example.com\",\r\n{{3,\r\n{{1,0,{web_uuid}}},\"Exchange\",{{1,\"en\",\"Exchange\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\r\n{{0,0}},\"exchange.1cws\",\r\n{{0}},0,20}},{children}}}"
             )
             .as_bytes(),
-        );
+        )
+    };
+    let collection = ibcmd_format_schema::web_service::WEB_OPERATIONS_COLLECTION_ID;
+    let web_metadata = web_row(&format!("1,{{{collection},0}}"));
     let text = b"Procedure Run()\r\nEndProcedure\r\n";
     let body = pack_module_blob_bytes(text, None, None).unwrap().blob;
     let rows = vec![
@@ -3320,6 +3324,17 @@ fn writes_service_module_text_to_source_layout_when_metadata_is_present() {
             binary_hex: encode_hex_for_test(&body),
         },
     ];
+
+    let mut broken = rows.clone();
+    let malformed = web_row("0");
+    broken[2].data_size = malformed.len() as i64;
+    broken[2].binary_hex = encode_hex_for_test(&malformed);
+    let error = dump_table_rows(&root, "Config", broken, false, true, true)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("WebService row"));
+    assert!(!root.join("HTTPServices/Api/Ext/Module.bsl").exists());
+    assert!(!root.join("WebServices/Exchange/Ext/Module.bsl").exists());
 
     let dumped = dump_table_rows(&root, "Config", rows, false, true, true).unwrap();
 
@@ -7944,7 +7959,7 @@ fn writes_scheduled_job_schedule_to_source_layout() {
     let module_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let module = deflate_for_test(
             format!(
-                "\u{feff}{{1,\r\n{{12,\r\n{{3,\r\n{{1,0,{module_uuid}}},\"Rates\",{{1,\"en\",\"Rates\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,0,1,1,1,2,0}}\r\n}},0}}"
+                "\u{feff}{{1,\r\n{{12,\r\n{{3,\r\n{{1,0,{module_uuid}}},\"Rates\",{{1,\"en\",\"Rates\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,0,1,1,1,2,0}},0}}"
             )
             .as_bytes(),
         );
@@ -7968,6 +7983,18 @@ fn writes_scheduled_job_schedule_to_source_layout() {
             binary_hex: encode_hex_for_test(&schedule),
         },
     ];
+
+    let mut incomplete = rows.clone();
+    incomplete.remove(1);
+    let error = dump_table_rows(&root, "Config", incomplete, false, false, true)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("MissingTarget"));
+    assert!(
+        !root
+            .join("ScheduledJobs/LoadRates/Ext/Schedule.xml")
+            .exists()
+    );
 
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
