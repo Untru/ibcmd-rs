@@ -184,34 +184,57 @@ def run(binary, cwd, *args, measure=False):
     raise RuntimeError(f"{args}: exit {result.returncode} {result.stderr[:1000]!r}")
 
 
-def measure_cf(binary, work, build, case, saved):
+def write_cf(binary, work, build, *, base, source, output, export, unchanged=False):
     platform = ("--platform", build)
-    base = work / "base.cf"
-    if case.operation == "new_cf":
-        cmd = ("cf", "bootstrap", "--base-free", "edit", "out.cf")
+    if base is None:
+        cmd = ("cf", "bootstrap", "--base-free", source, output)
     else:
-        if case.operation == "saved_cf":
-            base = saved / "base.cf"
-        else:
-            run(binary, work, "cf", "bootstrap", "--base-free", "src", base, *platform)
-            run(binary, work, "cf", "export", base, "before", *platform)
-            if tree_digest(work / "before") != tree_digest(work / "src"):
-                raise ValueError(f"{case}: initial CF export differs from source")
         original = digest(base)
-        cmd = ("cf", "load", "edit", "out.cf", "--base", base)
+        cmd = ("cf", "load", source, output, "--base", base)
     error = run(binary, work, *cmd, *platform, measure=True)
-    if case.old is not None and digest(base) != original:
+    if base is not None and digest(base) != original:
         raise ValueError("base CF changed")
     if error:
-        if (work / "out.cf").exists():
+        if (work / output).exists():
             raise ValueError("output CF published after refusal")
-        if error["code"] == "no_changes" and case.unchanged:
-            run(binary, work, "cf", "export", base, "after", *platform)
-            if tree_digest(work / "after") != tree_digest(work / "edit"):
+        if error["code"] == "no_changes" and unchanged:
+            run(binary, work, "cf", "export", base, export, *platform)
+            if tree_digest(work / export) != tree_digest(work / source):
                 raise ValueError("base export differs from unchanged control")
     else:
-        run(binary, work, "cf", "export", "out.cf", "after", *platform)
+        run(binary, work, "cf", "export", output, export, *platform)
     return error
+
+
+def measure_cf(binary, work, build, case, saved):
+    base = None
+    if case.operation == "saved_cf":
+        base = saved / "base.cf"
+    elif case.operation == "small_cf":
+        platform = ("--platform", build)
+        base = work / "base.cf"
+        run(binary, work, "cf", "bootstrap", "--base-free", "src", base, *platform)
+        run(binary, work, "cf", "export", base, "before", *platform)
+        if tree_digest(work / "before") != tree_digest(work / "src"):
+            raise ValueError(f"{case}: initial CF export differs from source")
+    return write_cf(binary, work, build, base=base, source="edit", output="out.cf",
+                    export="after", unchanged=case.unchanged)
+
+
+def reverse_saved(binary, work, build, case, prior_sha256):
+    # Start with the edited CF and its own export, including the new dump info.
+    forward = work / "out.cf"
+    change(work / "after" / case.path, case.field, case.old)
+    if tree_digest(work / "after") != prior_sha256:
+        raise ValueError(f"{case}: reverse input differs from the original tree")
+    base_hash = digest(forward)
+    error = write_cf(binary, work, build, base=forward, source="after",
+                     output="return.cf", export="returned")
+    if error:
+        return dict(base_sha256=base_hash, result="refused", error=error)
+    output = tree_digest(work / "returned")
+    return dict(base_sha256=base_hash, output_sha256=output,
+                result="exact" if output == prior_sha256 else "changed")
 
 
 def measure_file(binary, work, build, case):
@@ -319,6 +342,7 @@ def check_p0(profiles):
     counts = dict(catalog_update=0, module_update=0, comment_update=0,
                   cf_create=0, file_create=0, native_xml=0)
     failures = []
+    reversed_edits = 0
     expected = Counter(cases())
     catalogs = {"8.3.27.2214": 74, "8.5.1.1150": 67, "8.5.1.1529": 79}
     for profile in profiles:
@@ -349,12 +373,18 @@ def check_p0(profiles):
                 group = "module_update" if case.field == CLIENT else "catalog_update"
             if row["result"] == "exact":
                 counts[group] += 1
+                if case.operation == "saved_cf":
+                    reverse = row.get("reverse", {}).get("result", "missing")
+                    if reverse == "exact":
+                        reversed_edits += 1
+                    else:
+                        failures.append(f"{build}: {case}: reverse {reverse}")
             else:
                 failures.append(f"{build}: {case}: {row['result']}")
     targets = dict(catalog_update=48, module_update=24, comment_update=3,
                    cf_create=33, file_create=33, native_xml=256)
     return dict(passed=not failures and counts == targets, counts=counts,
-                targets=targets, failures=failures)
+                targets=targets, saved_cf_reversals=reversed_edits, failures=failures)
 
 
 def profile(binary, build, *, require_p0=False):
@@ -363,8 +393,13 @@ def profile(binary, build, *, require_p0=False):
         reference = prepare_saved(binary, build, saved)
 
         def measure(case, *, without_dump_info=False):
-            with tempfile.TemporaryDirectory() as work:
-                return observe(binary, Path(work), build, case, saved, without_dump_info=without_dump_info)
+            with tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                row = observe(binary, work, build, case, saved, without_dump_info=without_dump_info)
+                if (require_p0 and case.operation == "saved_cf" and case.new is not None
+                        and not case.unchanged and row["result"] == "exact"):
+                    row["reverse"] = reverse_saved(binary, work, build, case, row["prior_sha256"])
+                return row
 
         rows = []
         for case in cases():

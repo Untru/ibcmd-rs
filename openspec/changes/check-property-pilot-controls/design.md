@@ -6,6 +6,12 @@ cannot distinguish a missing transition from a repeat of another transition.
 Compare the case inventory and per-profile counts before crediting a group.
 Keep the comment transition outside the historical 90 rows per build.
 
+After an exact explicit change on a saved CF, restore just that field on
+the fresh export and load it onto the CF produced by the forward change.
+Compare the second export with the original tree. This checks the same
+owner across both writes. Count reversals separately to preserve the
+original denominators.
+
 Check the saved CF against the XML of the pinned fixture revision. Only
 the explicit controls compare a requested edit against its own readback.
 A rejected or changed control fails that check even if the database was

@@ -12,6 +12,13 @@ inventory of #1437 on all three pinned profiles and reports results by group.
 - **THEN** report 48 catalog updates, 24 module updates, 3 comment updates, 33 new CF, 33 new File and 256 reference XML matches
 - **AND** keep omissions and empty-element probes outside these totals
 
+#### Scenario: Restore a property on an edited CF
+
+- **GIVEN** a successful explicit edit on the pinned saved CF
+- **WHEN** the complete check loads the previous value onto that edit's output CF
+- **THEN** require the original exported tree and unchanged base CF on the reverse step
+- **AND** require all 15 successful reversals separately from the 141 forward controls
+
 #### Scenario: Missing or divergent evidence
 
 - **GIVEN** a completed pilot report with a changed, refused, missing or duplicate P0 control

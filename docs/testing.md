@@ -319,9 +319,16 @@ updates. The last three are extra small-CF cases under `comment_control`,
 outside the historical 90 rows per profile. The saved-CF check compares
 256 catalog and common-module XML files with the pinned native trees.
 
+For each exact explicit saved-CF edit the strict check also changes the
+single property back on the new export. It uses the **edited CF** as the
+second base. The returned tree must match the original export, excluding
+the service file `ConfigDumpInfo.xml`. The 15 reverse steps are reported
+in `p0.saved_cf_reversals`, separately from the 141 forward controls.
+Each forward row carries the result in `reverse` when attempted.
+
 Inspect `p0.passed`, `p0.counts`, `p0.targets` and `p0.failures`. The check
 returns 1 after saving completed measurements if an explicit control differs
-or is refused. An incomplete case inventory also returns 1 and records the
+or is refused in either direction. An incomplete case inventory also returns 1 and records the
 reason instead of publishing partial counts. An invalid build filter,
 untrusted executable, mismatched native XML or failed safety check can abort
 before a report is created. Do not combine `--require-p0` with `--build`.
