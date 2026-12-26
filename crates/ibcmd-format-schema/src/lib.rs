@@ -974,6 +974,21 @@ pub struct FieldSpec {
     pub si: Option<SiProjection>,
 }
 
+impl FieldSpec {
+    /// A direct owner atom whose XML value maps to that atom alone. The
+    /// caller must also check the active revision for a named Field slot.
+    fn is_direct_scalar(&self) -> bool {
+        self.brace == BraceSlot::RecordField
+            && matches!(
+                self.value_kind,
+                ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
+            )
+            // When Periodicity is Nonperiodical, a stored true can be
+            // projected as false. It cannot be inverted in isolation.
+            && self.id != information_register::F_MAIN_FILTER_ON_PERIOD
+    }
+}
+
 /// Explicit accounting for every positional slot `0..arity` of a brace revision.
 ///
 /// Guarantees no slot silently falls through between decoded fields and
@@ -1132,6 +1147,18 @@ static TARGET_SCHEMAS: [OnceLock<ResolvedSchema>;
     [const { OnceLock::new() }; OBJECT_KIND_COUNT * PROFILE_COUNT * SCHEMA_REVISION_COUNT];
 
 impl ResolvedSchema {
+    /// Only named scalar slots on the owner itself. A RecordField may
+    /// also live inside a grouped tuple or a nested attribute body.
+    pub fn direct_scalars(&self) -> impl Iterator<Item = &FieldSpec> {
+        self.fields.iter().filter(|field| {
+            field.is_direct_scalar()
+                && self
+                    .revision
+                    .slots
+                    .contains(&SlotAccounting::Field(field.id))
+        })
+    }
+
     /// Resolves `kind` for `profile` once per process and returns the shared
     /// immutable schema. Hot codec paths use this instead of rebuilding the
     /// field/order vectors on every call.

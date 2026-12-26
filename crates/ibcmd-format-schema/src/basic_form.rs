@@ -15,6 +15,9 @@ use crate::{
     SlotAccounting, ValueKind, ValueMap, XmlBinding, XmlEmptyStyle,
 };
 
+/// XML property carried by the CommonForm wrapper's commands atom.
+pub const COMMON_FORM_COMMANDS: &str = "UseStandardCommands";
+
 /// CommonForm wraps the BasicForm descriptor with its own properties.
 /// A command index consumes this prefix. Full descriptors also require an empty tail.
 pub struct CommonFormWrapper<'a, T> {

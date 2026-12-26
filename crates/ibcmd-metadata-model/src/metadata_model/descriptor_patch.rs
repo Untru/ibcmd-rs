@@ -285,10 +285,27 @@ fn compile_constant_with_base(
             base_ir.set(header_field, value.clone());
         }
     }
-    if props.child("UseStandardCommands").is_some()
-        && let Some(value) = patch_ir.get(c::F_USE_STANDARD_COMMANDS)
-    {
-        base_ir.set(c::F_USE_STANDARD_COMMANDS, value.clone());
+    use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+    use ibcmd_ir::md_header::ObjectBelonging;
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Constant, profile);
+    let ordinary = matches!(profile, ProfileId::V8_3_27 | ProfileId::V8_5_1)
+        && base_ir
+            .header
+            .as_ref()
+            .is_some_and(|h| h.belonging == ObjectBelonging::Native)
+        && patch_ir
+            .header
+            .as_ref()
+            .is_none_or(|h| h.belonging == ObjectBelonging::Native);
+    for field in schema.direct_scalars() {
+        if (ordinary || field.id == c::F_USE_STANDARD_COMMANDS)
+            && props.explicit_scalar(field.xml.tag)?.is_some()
+        {
+            let value = patch_ir
+                .get(field.id)
+                .with_context(|| format!("missing Constant.{}", field.xml.tag))?;
+            base_ir.set(field.id, value.clone());
+        }
     }
     ibcmd_ir::brace_codec::encode_constant_row_with_slot11(&base_ir, profile, &resolver, slot11)
 }
