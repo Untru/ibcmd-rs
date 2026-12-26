@@ -588,6 +588,134 @@ mod tests {
         ProfileRegistry, ProfileSourceKind, parse_profile_source, resolve_profiles,
     };
 
+    #[test]
+    fn invalid_form_controls_stop_edt_publication() -> Result<()> {
+        use crate::conversion::convert as convert_source;
+        use ibcmd_edt::read_xml_source;
+
+        const BUTTON: &str = "CovBoundButtonCheck_true";
+        for (build, xml, edt) in [
+            ("8.3.27.2214", "xml-2.20", "edt-2025.2-xml-2.20"),
+            ("8.5.1.1150", "xml-2.21", "edt-2025.2.3-xml-2.21"),
+            ("8.5.1.1529", "xml-2.21", "edt-2025.2.3-xml-2.21"),
+        ] {
+            let native = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/1c-fixtures/coverage")
+                .join(build)
+                .join("combined/native");
+            let root = fs::read_to_string(native.join("Configuration.xml"))?;
+            let (_, tail) = root.split_once("<ChildObjects>").unwrap();
+            let (children, _) = tail.split_once("</ChildObjects>").unwrap();
+            let mut cases = vec![
+                (BUTTON, "Check", "UnexpectedCheck", "UnexpectedCheck"),
+                (
+                    BUTTON,
+                    "<Check>true</Check>",
+                    "<Check>InvalidBool</Check>",
+                    "InvalidBool",
+                ),
+            ];
+            if build == "8.5.1.1529" {
+                cases.extend([
+                    (
+                        "CovCheckBoxFieldHorizontalStretch_true",
+                        "HorizontalStretch",
+                        "UnexpectedStretch",
+                        "UnexpectedStretch",
+                    ),
+                    (
+                        "CovModernInputFieldWidthInCard",
+                        ">Full</WidthInCard>",
+                        ">UnknownWidth</WidthInCard>",
+                        "UnknownWidth",
+                    ),
+                ]);
+            }
+            for (form, original, invalid, expected) in cases {
+                let dir = crate::test_scratch::TestScratch::new("edt-invalid-form");
+                let input = dir.join("xml");
+                fs::create_dir_all(input.join("Languages"))?;
+                let body = format!("CommonForms/{form}/Ext/Form.xml");
+                fs::create_dir_all(input.join(&body).parent().unwrap())?;
+                for path in [
+                    "Languages/English.xml",
+                    "Languages/Русский.xml",
+                    &format!("CommonForms/{form}.xml"),
+                    &body,
+                ] {
+                    fs::copy(native.join(path), input.join(path))?;
+                }
+                let entry = format!("<CommonForm>{form}</CommonForm>");
+                let roster: String = children
+                    .split_inclusive('\n')
+                    .filter(|line| {
+                        line.trim().is_empty()
+                            || line.contains("<Language>")
+                            || line.trim() == entry
+                    })
+                    .collect();
+                let configuration = root.replacen(children, &roster, 1);
+                fs::write(input.join("Configuration.xml"), configuration)?;
+                let mut args = ConvertArgs {
+                    input,
+                    output: dir.join("project"),
+                    source_format: ConversionFormat::Xml,
+                    target_format: ConversionFormat::Edt,
+                    source_profile: xml.into(),
+                    target_profile: edt.into(),
+                    loss: ConversionLossPolicy::Error,
+                    dry_run: false,
+                    report: None,
+                    profile_dir: None,
+                    source_compression: CfCompression::RawDeflate,
+                    target_revision: CfRevision::Format16,
+                    target_storage_version: 5,
+                    target_page_size: None,
+                    target_reserved: 0,
+                    max_source_bytes: None,
+                    max_asset_bytes: None,
+                    max_cf_payload_bytes: None,
+                };
+                let snapshot = || read_xml_source(&args.input, ReaderLimits::default());
+                if form == BUTTON && original == "Check" {
+                    let before = snapshot()?;
+                    assert!(convert_source(&args)?.output_published);
+                    assert!(
+                        args.output
+                            .join(format!("src/CommonForms/{form}/Form.form"))
+                            .is_file()
+                    );
+                    assert!(snapshot()? == before, "{build} {form}: modified source");
+                    args.output = dir.join("rejected");
+                }
+                let path = args.input.join(body);
+                let source = fs::read_to_string(&path)?;
+                let changed = source.replace(original, invalid);
+                assert!(source != changed, "{build} {form}: missing {original}");
+                fs::write(path, changed)?;
+                let before = snapshot()?;
+                let error = convert_source(&args).unwrap_err();
+                let report = error.report();
+                let [diagnostic] = report.errors.as_slice() else {
+                    panic!("{build} {form} unexpected diagnostics {:?}", report.errors);
+                };
+                assert_eq!(diagnostic.phase, PHASE_PREFLIGHT);
+                assert_eq!(diagnostic.code, "conversion.edt-encode-preflight-failed");
+                assert!(
+                    diagnostic.message.contains(expected),
+                    "{build} {form} {error}"
+                );
+                assert!(!report.output_published && report.publication.is_none());
+                assert!(!args.output.try_exists()?);
+                assert!(
+                    snapshot()? == before,
+                    "{build} {form}: modified source on failure"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves the bundled registry with one additional external profile,
     /// exactly as `--profile-dir` adds it.
     fn registry_with_external_profile(json: &str) -> ProfileRegistry {
