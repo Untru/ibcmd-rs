@@ -777,21 +777,34 @@ mod owner_members;
 
 #[test]
 fn sync_rejects_a_removed_content_target_of_an_unchanged_functional_option() -> anyhow::Result<()> {
-    reject_removed_option_target(false)
+    reject_removed_target(RemovedTarget::Catalog)
 }
 
 #[test]
 fn sync_rejects_a_removed_catalog_attribute_of_an_unchanged_functional_option() -> anyhow::Result<()>
 {
-    reject_removed_option_target(true)
+    reject_removed_target(RemovedTarget::OptionAttribute)
 }
 
-fn reject_removed_option_target(remove_attribute: bool) -> anyhow::Result<()> {
+#[test]
+fn sync_rejects_a_removed_attribute_in_an_unchanged_catalog_choice_link() -> anyhow::Result<()> {
+    reject_removed_target(RemovedTarget::ChoiceAttribute)
+}
+
+enum RemovedTarget {
+    Catalog,
+    OptionAttribute,
+    ChoiceAttribute,
+}
+
+fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
     use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
     use ibcmd_module_blob::{deflate_raw, inflate_raw};
     use ibcmd_restructure::configuration_service::parse_root_plain;
 
-    let dir = common::temp_dir("sync-missing-option-target");
+    let remove_attribute = !matches!(case, RemovedTarget::Catalog);
+    let choice = matches!(case, RemovedTarget::ChoiceAttribute);
+    let dir = common::temp_dir("sync-missing-reference");
     let coverage = fixture("1c-fixtures/coverage/8.3.27.2342");
     let set = coverage.join("functionaloptions");
     let source = dir.join("source");
@@ -811,34 +824,62 @@ fn reject_removed_option_target(remove_attribute: bool) -> anyhow::Result<()> {
         fs::write(&catalog, &plain)?;
         "Catalog.CovTemplate"
     };
+    // A choice link can legally address an attribute of another catalog.
+    // This is different from InputByString, which only accepts local fields.
+    let (kind, name, file, xml) = if choice {
+        let file = "Catalogs/CovAutonumbering_false.xml";
+        let plain = fs::read_to_string(coverage.join("catalogs/native").join(file))?;
+        let attribute =
+            owner_members::attribute_xml("a0000000-0000-4000-8000-000000000002", "Selector", true)
+                .replace(
+                    "<ChoiceParameterLinks/>",
+                    &format!(
+                        "<ChoiceParameterLinks><xr:Link><xr:Name>Filter.Owner</xr:Name>\
+             <xr:DataPath xsi:type=\"xs:string\">{reference}</xr:DataPath>\
+             <xr:ValueChange>Clear</xr:ValueChange></xr:Link></ChoiceParameterLinks>"
+                    ),
+                );
+        let xml = owner_members::append_children(&plain, &attribute);
+        fs::write(source.join(file), &xml)?;
+        ("Catalog", "Catalog.CovAutonumbering_false", file, xml)
+    } else {
+        let file = "FunctionalOptions/CovTemplate.xml";
+        let xml = fs::read_to_string(source.join(file))?.replace(
+            "<Content/>",
+            &format!("<Content><xr:Object>{reference}</xr:Object></Content>"),
+        );
+        assert!(xml.contains("<Location>Constant.CovFlag</Location>"));
+        (
+            "FunctionalOption",
+            "FunctionalOption.CovTemplate",
+            file,
+            xml,
+        )
+    };
+    assert!(xml.contains(reference));
     let context = DescriptorContext::new(&source, "2.20")?;
     let owner = context.index.uuid_of("Catalog.CovTemplate").unwrap();
     let target = context.index.uuid_of(reference).unwrap();
-    let option = context
-        .index
-        .uuid_of("FunctionalOption.CovTemplate")
-        .unwrap();
-    let path = source.join("FunctionalOptions/CovTemplate.xml");
-    let item = format!("<xr:Object>{reference}</xr:Object>");
-    let xml =
-        fs::read_to_string(&path)?.replace("<Content/>", &format!("<Content>{item}</Content>"));
-    assert!(xml.contains("<Location>Constant.CovFlag</Location>"));
-    assert!(xml.contains(&item));
+    let dependent = context.index.uuid_of(name).unwrap();
+    let mut catalogs = vec![owner.to_owned()];
+    if choice {
+        catalogs.push(dependent.to_owned());
+    }
 
-    // Both snapshots keep identical Content and Location bytes and the same option version.
+    // The referring row and its version stay identical in both snapshots.
     let old = dir.join("old");
     let new = dir.join("new");
     rows_of(&set.join("configuration.cf.b64"), &new);
     let row = |rows: &Path, id: &str| rows.join(format!("{id}__part0.bin"));
-    let content = compile_descriptor("FunctionalOption", &path, xml.as_bytes(), &context)?;
-    fs::write(row(&new, option), deflate_raw(&content)?)?;
+    let content = compile_descriptor(kind, &source.join(file), xml.as_bytes(), &context)?;
+    fs::write(row(&new, dependent), deflate_raw(&content)?)?;
     copy_tree(&new, &old);
     let descriptor = compile_descriptor("Catalog", &catalog, &fs::read(&catalog)?, &context)?;
     fs::write(row(&old, owner), deflate_raw(&descriptor)?)?;
     let config = parse_root_plain(&inflate_raw(&fs::read(row(&old, "root"))?)?)?.configuration_uuid;
     let roster = root::export::patch_root_collections(
         &inflate_raw(&fs::read(row(&old, &config))?)?,
-        &BTreeMap::from([("Catalog".to_owned(), vec![owner.to_owned()])]),
+        &BTreeMap::from([("Catalog".to_owned(), catalogs)]),
     )?;
     fs::write(row(&old, &config), deflate_raw(&roster)?)?;
 
@@ -865,7 +906,7 @@ fn reject_removed_option_target(remove_attribute: bool) -> anyhow::Result<()> {
         Ok(())
     };
     write_versions(&new, &versions)?;
-    let option_version = versions[option].clone();
+    let dependent_version = versions[dependent].clone();
     assert_eq!(
         versions.insert(owner.to_owned(), fresh()).is_some(),
         remove_attribute
@@ -875,8 +916,11 @@ fn reject_removed_option_target(remove_attribute: bool) -> anyhow::Result<()> {
     }
     versions.insert("versions".to_owned(), fresh());
     write_versions(&old, &versions)?;
-    assert_eq!(versions[option], option_version);
-    assert_eq!(fs::read(row(&new, option))?, fs::read(row(&old, option))?);
+    assert_eq!(versions[dependent], dependent_version);
+    assert_eq!(
+        fs::read(row(&new, dependent))?,
+        fs::read(row(&old, dependent))?
+    );
 
     let out = dir.join("output");
     let run = |rows: &Path, dest: &Path, sync: bool| {
@@ -903,7 +947,7 @@ fn reject_removed_option_target(remove_attribute: bool) -> anyhow::Result<()> {
     assert!(first.status.success(), "{first:?}");
     let checkpoint = config_dump_info(&out);
     let listed = entries(&checkpoint);
-    assert!(listed.contains(&("FunctionalOption.CovTemplate".to_owned(), option.to_owned())));
+    assert!(listed.contains(&(name.to_owned(), dependent.to_owned())));
     assert!(listed.contains(&("Catalog.CovTemplate".to_owned(), owner.to_owned())));
     if remove_attribute {
         let info = ibcmd_dump::mssql_dump::incremental::DumpInfo::parse(checkpoint.as_bytes())?;
@@ -916,14 +960,19 @@ fn reject_removed_option_target(remove_attribute: bool) -> anyhow::Result<()> {
     }
     let before = common::files(&out);
     assert!(before.contains_key("Catalogs/CovTemplate.xml"));
-    assert!(std::str::from_utf8(&before["FunctionalOptions/CovTemplate.xml"])?.contains(&item));
+    let item = if choice {
+        format!(">0:{target}</xr:DataPath>")
+    } else {
+        format!("<xr:Object>{reference}</xr:Object>")
+    };
+    assert!(std::str::from_utf8(&before[file])?.contains(&item));
     for (dest, sync) in [(dir.join("full"), false), (out.clone(), true)] {
         let before_dest = common::files(&dest);
         let result = run(&new, &dest, sync)?;
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(
             !result.status.success(),
-            "sync={sync}: stale option accepted"
+            "sync={sync}: stale reference accepted"
         );
         assert!(stderr.contains(target), "sync={sync}: {stderr}");
         assert!(
