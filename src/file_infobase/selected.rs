@@ -174,6 +174,63 @@ fn assemble_complete_parts(rows: &[StoredRow]) -> Result<BTreeMap<String, Arc<Ve
     Ok(output)
 }
 
+fn stage_template_body(
+    owner_delta: &mut BTreeMap<String, Vec<u8>>,
+    owner: &str,
+    key: String,
+    blob: Vec<u8>,
+    active_file_text: Option<&[u8]>,
+) -> Result<()> {
+    // File apply compares the stored bytes. A body-only selection carries
+    // its unmodified owner solely to publish a changed body.
+    if active_file_text == Some(blob.as_slice()) {
+        owner_delta.remove(owner);
+        return Ok(());
+    }
+    ensure!(
+        owner_delta.insert(key, blob).is_none(),
+        "duplicate selected scalar template body role"
+    );
+    Ok(())
+}
+
+fn add_selected_service_rows(
+    delta: &mut BTreeMap<String, Vec<u8>>,
+    published: &BTreeMap<String, Arc<Vec<u8>>>,
+    names: &BTreeSet<String>,
+    active_generation: &str,
+) -> Result<()> {
+    if delta.is_empty() {
+        // Never rotate the generation on a no-op. The caller still verifies
+        // the entire selection against the active configuration.
+        ensure!(
+            !uuid::Uuid::parse_str(active_generation)?.is_nil(),
+            "selected import needs a valid ordinary active generation UUID"
+        );
+        return Ok(());
+    }
+    let changed = delta.keys().cloned().collect::<Vec<_>>();
+    let patched =
+        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?;
+    let header = patched
+        .replacements
+        .first()
+        .context("patched versions has no generation header")?;
+    ensure!(
+        header.name == "<generation>" && !uuid::Uuid::parse_str(&header.old_uuid)?.is_nil(),
+        "selected import needs a valid ordinary active generation UUID"
+    );
+    let versions = patched.blob;
+    ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&versions)?,
+    )?;
+    crate::mssql_dump::validate_effective_inventory(&versions, names)?;
+    delta.insert("versions".into(), versions);
+    delta.insert("root".into(), published["root"].as_ref().clone());
+    delta.insert("version".into(), published["version"].as_ref().clone());
+    Ok(())
+}
+
 fn plan_stage(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
@@ -352,10 +409,10 @@ fn plan_stage(
                 let bytes = source.held.source_bytes(&relative)?;
                 let blob = compile_scalar_source_template(kind, &bytes)?;
                 validate_retained_scalar_template_body(typed, suffix, &blob)?;
-                ensure!(
-                    owner_delta.insert(key, blob).is_none(),
-                    "duplicate selected scalar template body role"
-                );
+                let active_file_text = (config.file_infobase.is_some()
+                    && typed == ScalarTemplateKind::Text)
+                    .then_some(previous.as_slice());
+                stage_template_body(&mut owner_delta, &id, key, blob, active_file_text)?;
                 originals.insert(relative, bytes);
             }
         }
@@ -407,25 +464,7 @@ fn plan_stage(
             unplaced.join(", ")
         )));
     }
-    let changed = delta.keys().cloned().collect::<Vec<_>>();
-    let patched =
-        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?;
-    let header = patched
-        .replacements
-        .first()
-        .context("patched versions has no generation header")?;
-    ensure!(
-        header.name == "<generation>" && !uuid::Uuid::parse_str(&header.old_uuid)?.is_nil(),
-        "selected import needs a valid ordinary active generation UUID"
-    );
-    let versions = patched.blob;
-    ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
-        &ibcmd_restructure::configuration_service::inflate_complete_row(&versions)?,
-    )?;
-    crate::mssql_dump::validate_effective_inventory(&versions, &names)?;
-    delta.insert("versions".into(), versions);
-    delta.insert("root".into(), published["root"].as_ref().clone());
-    delta.insert("version".into(), published["version"].as_ref().clone());
+    add_selected_service_rows(&mut delta, &published, &names, &active_versions.generation)?;
     let rows = delta
         .iter()
         .map(|(name, bytes)| crate::mssql_dump::StagedRow {
@@ -461,7 +500,11 @@ fn plan_stage(
         rows,
         expected_stage,
         base_free: false,
-        reason: "selected existing ordinary metadata roles".into(),
+        reason: if delta.is_empty() {
+            "selected template text already agrees with active metadata".into()
+        } else {
+            "selected existing ordinary metadata roles".into()
+        },
         target_rows: names.len(),
         verification: Some(verification),
     })
@@ -780,6 +823,78 @@ pub(crate) fn import_mssql_scalar(
 #[cfg(test)]
 mod tests {
     use super::mssql_scalar_body;
+
+    #[test]
+    fn selected_file_text_reimport_does_not_restage_the_owner_or_body() {
+        use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
+        use std::collections::BTreeMap;
+
+        let encode =
+            |text: &[u8]| compile_scalar_source_template(TemplateKind::TextDocument, text).unwrap();
+        let a = encode(b"\xef\xbb\xbfA\r\n");
+        let b = encode(b"\xef\xbb\xbfB\r\n");
+        let plan = |id, previous: Option<&[u8]>, next: &[u8]| {
+            let owner = uuid::Uuid::from_u128(id).to_string();
+            let mut delta = BTreeMap::from([(owner.clone(), vec![1])]);
+            super::stage_template_body(
+                &mut delta,
+                &owner,
+                format!("{owner}.0"),
+                next.to_vec(),
+                previous,
+            )
+            .unwrap();
+            delta
+        };
+        let key = format!("{}.0", uuid::Uuid::from_u128(1));
+        let mut changed = plan(1, Some(&a), &b);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[&key], b);
+        assert_eq!(plan(1, Some(&b), &a)[&key], a);
+        assert_eq!(plan(1, None, &b).len(), 2);
+        let mut unchanged = plan(2, Some(&b), &b);
+        assert!(
+            unchanged.is_empty(),
+            "reimport staged an unchanged text template"
+        );
+        use ibcmd_metadata_model::metadata_model::root;
+        use ibcmd_restructure::configuration_service::{
+            inflate_complete_row, parse_native_database_versions_plain,
+        };
+        use ibcmd_restructure::names::deflate;
+        use std::sync::Arc;
+
+        let kept = uuid::Uuid::from_u128(2).to_string();
+        let mut files = changed.keys().cloned().collect::<Vec<_>>();
+        files.extend([kept.clone(), format!("{kept}.0")]);
+        let initial = root::versions_row(&files, || uuid::Uuid::new_v4().to_string());
+        let before = parse_native_database_versions_plain(&initial).unwrap();
+        let names = before.entries.keys().cloned().collect();
+        let published = BTreeMap::from([
+            ("versions".into(), Arc::new(deflate(&initial).unwrap())),
+            ("root".into(), Arc::new(vec![1])),
+            ("version".into(), Arc::new(vec![2])),
+        ]);
+        let complete = |delta: &mut BTreeMap<String, Vec<u8>>| {
+            super::add_selected_service_rows(delta, &published, &names, &before.generation)
+                .unwrap();
+        };
+        complete(&mut unchanged);
+        assert!(unchanged.is_empty());
+        changed.extend(unchanged);
+        complete(&mut changed);
+        assert_eq!(changed.len(), 5);
+        assert_eq!(changed[&key], b);
+        let after = parse_native_database_versions_plain(
+            &inflate_complete_row(&changed["versions"]).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(after.generation, before.generation);
+        assert_ne!(after.entries[&key], before.entries[&key]);
+        for name in [format!("{kept}.0"), kept] {
+            assert_eq!(after.entries[&name], before.entries[&name]);
+        }
+    }
 
     #[test]
     fn sql_server_scalar_dispatch_is_only_the_common_template_body_role() {
