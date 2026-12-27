@@ -28,7 +28,42 @@ stored type on omission. Other attribute owners retain their own type rules.
 [Design-time references](../crates/ibcmd-ir/src/typed_value.rs) remain
 `StoredDesignTimeRef` in the physical IR. Projection normalizes identifiers
 for lookup and leaves the original pair intact for serialization. A strict
-export rejects unknown types, missing values and conflicts with a local
-object. An export configured to preserve unresolved database references
-still rejects a value known to belong to another owner. The deferred field
-path is tracked in #1485.
+projection rejects an unknown type or missing value. With raw references
+enabled, a missing type or an otherwise unresolved value can produce
+`type_uuid.value_uuid`. This spelling does not establish the type or prove
+membership. Once the owner is known, a conflicting local object or a known
+base UUID that cannot resolve under that owner still causes an error.
+
+## Export boundary
+
+An ordinary `opaque` entry can leave a partial tree. Even with
+`--fail-on-opaque`, the [storage check](COMMANDS.md) runs after writing.
+For a selected descriptor with a known `BaseEnumConflict`, the
+[publication check](../crates/ibcmd-dump/src/mssql_dump/model_export.rs)
+rejects the export before `--overwrite` clears the previous tree. This
+guarantee covers that conflict only. The deferred field path is tracked in #1485.
+
+## Coverage map
+
+| Suite | Scope |
+| --- | --- |
+| [adopted_register_enum](../crates/ibcmd-ir/tests/adopted_register_enum.rs) | EDT to XML and back for sparse register fields, enum bindings and property controls. |
+| [db_adoption_review](../crates/ibcmd-ir/tests/db_adoption_review.rs) | EDT adoption flags, child namespaces and checked empty versus omitted attributes. |
+| [extension_adopted](../tests/extension_adopted.rs) | Expected files for adopted objects and extended modules and forms on 8.3.27.2214. |
+| [extension_export](../tests/extension_export.rs) | Root XML, module text, degraded root properties and refusal of inconsistent `configinfo`. |
+| [extension_v85](../tests/extension_v85.rs) | Complete native tree comparison on 8.5.1.1529, with `ConfigDumpInfo.xml` checked separately. |
+
+Three tests isolate changes of base context.
+
+- [`design_time_enum_rechecks_value_availability_across_bases`](../crates/ibcmd-metadata-model/src/metadata_model/export.rs)
+  projects one stored pair with and without the value, then with it again.
+  It checks the original UUIDs and wire bytes even on refusal.
+- [`adopted_constant_choice_parameter_checks_base_owner_after_decode`](../crates/ibcmd-metadata-model/src/metadata_model/simple.rs)
+  checks an unknown type, a catalog owner and the correct enum owner against
+  one decoded Constant per profile, preserving the object and encoded row.
+- [`foreign_base_enum_preserves_previous_extension_export`](../tests/coverage_round_trip.rs)
+  uses the same 8.3.27.2214 CFE with two `--base-source` trees. In A the
+  UUID identifies a value of `Enum.CovExternalEnum`. In B it identifies the
+  enum itself. With and without `--fail-on-opaque`, the test expects exit 2
+  and `export_failed` naming the value UUID and owner. It compares the inputs,
+  CFE and previous export including `keep.txt` and `.user/notes.txt`.

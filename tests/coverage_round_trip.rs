@@ -1167,6 +1167,113 @@ fn real_world_extension_reports_all_regressions() {
     );
 }
 
+const EXTERNAL_ENUM_VALUE: &str = "4ec2a254-dd56-4cd7-9c46-54de26f93001";
+
+fn prepare_external_enum_value(set: &Path, base: &Path, input: &Path) {
+    copy_tree(&set.join("input/base"), base);
+    copy_tree(&set.join("native/CovCombined"), input);
+    let value = base.join("Enums/CovExternalEnum.xml");
+    let source = fs::read_to_string(&value).unwrap();
+    assert_eq!(source.matches("<ChildObjects/>").count(), 1);
+    let children = format!(
+        "<ChildObjects>\r\n\t\t\t<EnumValue uuid=\"{EXTERNAL_ENUM_VALUE}\">\r\n\
+         \t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>ExternalValue</Name>\r\n\
+         \t\t\t\t\t<Synonym/>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t\t<Color>auto</Color>\r\n\
+         \t\t\t\t</Properties>\r\n\t\t\t</EnumValue>\r\n\t\t</ChildObjects>"
+    );
+    fs::write(value, source.replace("<ChildObjects/>", &children)).unwrap();
+    let catalog = input.join("Catalogs/Cov_ExternalRefs.xml");
+    let source = fs::read_to_string(&catalog).unwrap();
+    assert_eq!(source.matches("Enum.CovExternalEnum.EmptyRef").count(), 1);
+    fs::write(
+        catalog,
+        source.replace(
+            "Enum.CovExternalEnum.EmptyRef",
+            "Enum.CovExternalEnum.EnumValue.ExternalValue",
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn foreign_base_enum_preserves_previous_extension_export() {
+    const BUILD: &str = "8.3.27.2214";
+    let set = coverage_root()
+        .join(BUILD)
+        .join("extensions/combined-real-world");
+    let temp = TempDirectory::new();
+    let input = temp.0.join("input");
+    let output = temp.0.join("export");
+    prepare_external_enum_value(&set, &temp.0.join("a"), &input);
+
+    // In B the value UUID identifies the enum itself.
+    let other = temp.0.join("b");
+    copy_tree(&set.join("input/base"), &other);
+    let path = other.join("Enums/CovExternalEnum.xml");
+    let source = fs::read_to_string(&path).unwrap();
+    let (prefix, rest) = source.split_once("<Enum uuid=\"").unwrap();
+    let (_, suffix) = rest.split_once('"').unwrap();
+    fs::write(
+        path,
+        format!("{prefix}<Enum uuid=\"{EXTERNAL_ENUM_VALUE}\"{suffix}"),
+    )
+    .unwrap();
+
+    let run = |base: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .current_dir(&temp.0)
+            .args(["--telemetry", "cf"])
+            .args(args)
+            .args(["--platform", BUILD, "--base-source", base])
+            .output()
+            .unwrap()
+    };
+    let built = run("a", &["bootstrap", "input", "out.cfe"]);
+    assert!(built.status.success(), "{built:?}");
+    let first = run("a", &["export", "out.cfe", "export", "--fail-on-opaque"]);
+    assert!(first.status.success(), "{first:?}");
+    let expected = read_tree(&input);
+    assert_eq!(expected.len(), 55);
+    assert_eq!(
+        compare_complete_tree(&expected, &read_tree(&output)),
+        Verdict::Equal
+    );
+    fs::create_dir(output.join(".user")).unwrap();
+    fs::write(output.join(".user/notes.txt"), "retain me").unwrap();
+    fs::write(output.join("keep.txt"), "retain this too").unwrap();
+    // Include service files such as ConfigDumpInfo.xml, which the native
+    // source comparison deliberately skips.
+    let snapshot = || {
+        walkdir::WalkDir::new(&temp.0)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                let path = entry.path().strip_prefix(&temp.0).unwrap().to_owned();
+                (path, sha256_hex(&fs::read(entry.path()).unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+
+    let reason = format!(
+        "base configuration value {EXTERNAL_ENUM_VALUE} does not belong to Enum.CovExternalEnum"
+    );
+    for strict in [false, true] {
+        let mut export = vec!["export", "out.cfe", "export", "--overwrite"];
+        if strict {
+            export.push("--fail-on-opaque");
+        }
+        let rejected = run("b", &export);
+        assert_eq!(rejected.status.code(), Some(2), "{export:?}: {rejected:?}");
+        assert_eq!(snapshot(), before, "{export:?}");
+        let failure: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(failure["errors"][0]["code"], "export_failed");
+        let message = failure["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(&reason), "{message}");
+    }
+}
+
 #[test]
 fn nonempty_enum_value_from_main_configuration_round_trips() {
     // This is a generated variant of the public fixture, not a newly claimed
@@ -1179,31 +1286,7 @@ fn nonempty_enum_value_from_main_configuration_round_trips() {
         let temp = TempDirectory::new();
         let base = temp.0.join("base");
         let input = temp.0.join("input");
-        copy_tree(&set.join("input/base"), &base);
-        copy_tree(&set.join("native/CovCombined"), &input);
-        let value = base.join("Enums/CovExternalEnum.xml");
-        let source = fs::read_to_string(&value).unwrap();
-        assert_eq!(source.matches("<ChildObjects/>").count(), 1);
-        fs::write(
-            &value,
-            source.replace("<ChildObjects/>", concat!(
-                "<ChildObjects>\r\n\t\t\t<EnumValue uuid=\"4ec2a254-dd56-4cd7-9c46-54de26f93001\">\r\n",
-                "\t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>ExternalValue</Name>\r\n",
-                "\t\t\t\t\t<Synonym/>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t\t<Color>auto</Color>\r\n",
-                "\t\t\t\t</Properties>\r\n\t\t\t</EnumValue>\r\n\t\t</ChildObjects>"
-            )),
-        ).unwrap();
-        let catalog = input.join("Catalogs/Cov_ExternalRefs.xml");
-        let source = fs::read_to_string(&catalog).unwrap();
-        assert_eq!(source.matches("Enum.CovExternalEnum.EmptyRef").count(), 1);
-        fs::write(
-            &catalog,
-            source.replace(
-                "Enum.CovExternalEnum.EmptyRef",
-                "Enum.CovExternalEnum.EnumValue.ExternalValue",
-            ),
-        )
-        .unwrap();
+        prepare_external_enum_value(&set, &base, &input);
         let cfe = temp.0.join("out.cfe");
         let result = ibcmd_rs(&[
             "cf".as_ref(),

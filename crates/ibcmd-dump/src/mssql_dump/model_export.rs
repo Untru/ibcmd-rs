@@ -21,10 +21,10 @@ use ibcmd_metadata_model::metadata_model::export::names::{
 };
 use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
-    CommonCommandDescriptor, DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex,
-    ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
-    object_names, owned_object_names, prepare_independent_xml, qualify_prepared_names,
-    try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
+    BaseEnumConflict, CommonCommandDescriptor, DeferredDescriptor, ExportContext,
+    IndexedDescriptor, NameIndex, ObjectNames, PreparedConfiguration, decode_object, has_ir_codec,
+    is_independent_leaf, object_names, owned_object_names, prepare_independent_xml,
+    qualify_prepared_names, try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -534,7 +534,7 @@ enum PreparedDescriptor {
     Deferred(Box<DeferredDescriptor>),
     Indexed(Box<IndexedDescriptor>),
     Configuration(Box<PreparedConfiguration>),
-    Unresolved(String),
+    Unresolved(anyhow::Error),
     Tree(std::sync::Arc<Brace>, IndexedHeaders),
     Xml(String),
 }
@@ -625,7 +625,7 @@ impl PreparedDescriptor {
             Ok(xml) => Self::Xml(xml),
             Err(error) => match error.downcast_ref::<UnsupportedDescriptorValue>() {
                 Some(value) => Self::Invalid(value.clone()),
-                None => Self::Unresolved(format!("{error:#}")),
+                None => Self::Unresolved(error),
             },
         }
     }
@@ -883,7 +883,7 @@ impl ModelExport {
                     let refusal = match error.downcast_ref::<UnsupportedDescriptorValue>() {
                         Some(value) => Some(PreparedDescriptor::Invalid(value.clone())),
                         None if PreparedDescriptor::checked(kind) => {
-                            Some(PreparedDescriptor::Unresolved(line.clone()))
+                            Some(PreparedDescriptor::Unresolved(error))
                         }
                         None => None,
                     };
@@ -1191,13 +1191,16 @@ impl ModelExport {
             .collect();
         command_references::finish(failures)?;
         for id in selected {
-            if !self.has_checked_references(id) {
-                continue;
-            }
             if let Some(row) = self.prepared_rows.get(id) {
                 match &row.descriptor {
-                    PreparedDescriptor::Unresolved(message) => bail!("{id}: {message}"),
-                    PreparedDescriptor::Invalid(value) => {
+                    // An indexed base conflict is never an opaque fallback. Refuse
+                    // before replacing the output, even for otherwise optional codecs.
+                    PreparedDescriptor::Unresolved(error)
+                        if error.is::<BaseEnumConflict>() || self.has_checked_references(id) =>
+                    {
+                        bail!("{id}: {error:#}")
+                    }
+                    PreparedDescriptor::Invalid(value) if self.has_checked_references(id) => {
                         return Err(anyhow!(value.clone())).context(id.clone());
                     }
                     _ => {}
@@ -1227,7 +1230,7 @@ impl ModelExport {
             .filter(|prepared| prepared.stored.as_ref() == stored)
         {
             let result = match &prepared.descriptor {
-                PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
+                PreparedDescriptor::Unresolved(error) => Err(anyhow!("{error:#}")),
                 PreparedDescriptor::References(errors) => {
                     Err(InvalidReferences(errors.clone()).into())
                 }
@@ -1302,7 +1305,7 @@ impl ModelExport {
         match prepared.resolve(&self.context) {
             PreparedDescriptor::References(errors) => Err(InvalidReferences(errors).into()),
             PreparedDescriptor::Invalid(value) => Err(value.into()),
-            PreparedDescriptor::Unresolved(message) => bail!("{message}"),
+            PreparedDescriptor::Unresolved(error) => Err(error),
             PreparedDescriptor::Xml(xml) => Ok(xml),
             _ => bail!("unresolved descriptor {kind}"),
         }
