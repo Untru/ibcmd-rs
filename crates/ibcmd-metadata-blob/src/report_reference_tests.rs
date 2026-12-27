@@ -72,10 +72,29 @@ fn set_both_storages_then_clear_only_the_explicit_one() -> Result<()> {
     for (version, revision) in [("2.20", 19), ("2.21", 20)] {
         let source = source(version);
         let mut blob = deflate_raw(row(revision, NIL_UUID, NIL_UUID)?.as_bytes())?;
+        let empty = ("<VariantsStorage/><SettingsStorage/>", NIL_UUID, NIL_UUID);
         for (fields, variants, settings) in [
+            (
+                "<VariantsStorage>SettingsStorage.Variants</VariantsStorage><SettingsStorage/>",
+                VARIANTS,
+                NIL_UUID,
+            ),
+            empty,
+            (
+                "<VariantsStorage/><SettingsStorage>SettingsStorage.Settings</SettingsStorage>",
+                NIL_UUID,
+                SETTINGS,
+            ),
+            empty,
             (
                 "<VariantsStorage>SettingsStorage.Variants</VariantsStorage>\
                  <SettingsStorage>SettingsStorage.Settings</SettingsStorage>",
+                VARIANTS,
+                SETTINGS,
+            ),
+            ("<SettingsStorage/>", VARIANTS, NIL_UUID),
+            (
+                "<SettingsStorage>SettingsStorage.Settings</SettingsStorage>",
                 VARIANTS,
                 SETTINGS,
             ),
@@ -101,22 +120,34 @@ fn set_both_storages_then_clear_only_the_explicit_one() -> Result<()> {
 }
 
 #[test]
-fn invalid_second_storage_leaves_the_original_blob_intact() -> Result<()> {
+fn invalid_storage_leaves_the_original_blob_intact() -> Result<()> {
     for (version, revision) in [("2.20", 19), ("2.21", 20)] {
         let source = source(version);
-        let base = deflate_raw(row(revision, NIL_UUID, NIL_UUID)?.as_bytes())?;
+        let empty = deflate_raw(row(revision, NIL_UUID, NIL_UUID)?.as_bytes())?;
+        let filled = deflate_raw(row(revision, VARIANTS, SETTINGS)?.as_bytes())?;
         for invalid in ["Catalog.Settings", "SettingsStorage.Missing"] {
-            let fields = format!(
-                "<VariantsStorage>SettingsStorage.Variants</VariantsStorage>\
-                 <SettingsStorage>{invalid}</SettingsStorage>"
-            );
-            let (doc, mut blob) = edit(&base, version, &fields)?;
-            let original = blob.clone();
-            let error = patch_report_storage_references(&doc, &mut blob, &source).unwrap_err();
-            assert_eq!(blob, original, "revision {revision}, {invalid}");
-            let message = format!("{error:#}");
-            assert!(message.contains("Report.SettingsStorage"), "{message}");
-            assert!(message.contains(invalid), "{message}");
+            for (base, field, variants, settings) in [
+                (
+                    &empty,
+                    "Report.SettingsStorage",
+                    "SettingsStorage.Variants",
+                    invalid,
+                ),
+                (&filled, "Report.VariantsStorage", invalid, ""),
+                (&filled, "Report.SettingsStorage", "", invalid),
+            ] {
+                let fields = format!(
+                    "<VariantsStorage>{variants}</VariantsStorage>\
+                     <SettingsStorage>{settings}</SettingsStorage>"
+                );
+                let (doc, mut blob) = edit(base, version, &fields)?;
+                let original = blob.clone();
+                let error = patch_report_storage_references(&doc, &mut blob, &source).unwrap_err();
+                assert_eq!(blob, original, "revision {revision}, {field}, {invalid}");
+                let message = format!("{error:#}");
+                assert!(message.contains(field), "{message}");
+                assert!(message.contains(invalid), "{message}");
+            }
         }
     }
     Ok(())
