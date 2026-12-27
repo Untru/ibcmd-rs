@@ -7,12 +7,23 @@ result. A matching file export alone cannot establish database activation.
 
 ## Inputs and prerequisites
 
-Use the same clean revision and executable as the B6 measurement, the pinned
-public `tests/fixtures/1c-fixtures` checkout and a dedicated disposable lab.
-Verify the current published release, including prereleases, its archive
-SHA-256 and the absolute executable's `--telemetry --version` before use.
-Record the build provenance separately. A version string cannot establish
-which commit produced a binary. All database commands use telemetry.
+Use one accepted project commit for D1, P0 and the B6 database matrix.
+Each clean checkout must use the same `tests/fixtures/1c-fixtures` pin.
+Keep a build log linking that commit and the build commands to three
+separate executable SHA-256 values.
+
+| Artifact | Use |
+| --- | --- |
+| `ibcmd-rs` CLI | Use the very same verified executable for P0 and every database group. |
+| `acceptance_snapshot` | Use the File helper for snapshots and the control record. |
+| D1 libtest executable | Measure D1 separately and keep its own digest. |
+
+Verify the latest published release by publication date, including
+prereleases and excluding drafts. Check its archive SHA-256 and run the
+absolute CLI path with `--telemetry --version`. All database commands use
+telemetry. To claim a candidate build, provide the build log for that
+exact CLI digest. Neither the CLI version nor the driver checkout proves
+which commit produced the executable.
 
 Use Python 3.12+. Live cleanup on Windows uses Windows PowerShell
 (`Get-CimInstance`) and exclusive handles. POSIX cleanup requires `psutil`.
@@ -24,19 +35,24 @@ The offline tests use only the standard library.
 | MSSQL | Set `IBCMD_ACCEPT_MSSQL_PORT` for a disposable local SQL Server with `sqlcmd` and integrated authentication. |
 | PostgreSQL | Set `IBCMD_ACCEPT_PG_PORT`, `IBCMD_ACCEPT_PG_USER` and `IBCMD_ACCEPT_PG_PASSWORD` for a disposable local server with `psql`. |
 
-Use an existing private scratch directory and new report paths outside that
-directory. Supply the peak in GiB including other concurrent work. The driver
-checks the peak in addition to Windows free-space floors of 10 GiB on C and D
-and 100 GiB on F when present. Database names and case directories are unique.
+Use a dedicated disposable lab. Keep the private scratch directory and
+fresh report paths outside both checkouts, with reports outside scratch.
+Supply the peak in GiB including other concurrent work. The driver checks
+the peak in addition to Windows free-space floors of 10 GiB on C and D and
+100 GiB on F when present. Database names and case directories are unique.
 No existing database path is accepted.
 
-The default input is the clean pinned submodule. For a separate local
-1c-fixtures repository, append `--corpus-repo "$CORPUS_REPO"` to the
-database command. The driver checks the project's committed and indexed
-gitlinks and requires that exact commit in the other repository. It uses
-`git archive` for the case paths only. No checkout changes are needed.
-This option applies to the database driver. The earlier pilot measurement
-uses its own pinned submodule.
+The pilot uses its clean pinned submodule. The database driver defaults
+to that submodule. With `--corpus-repo "$CORPUS_REPO"` it extracts only
+the case paths via `git archive` from a local repository containing the
+pinned commit. A filtered replay can use this option without changing
+the repository's current checkout. The project gitlink in HEAD and the
+index must still match.
+
+For a full candidate, supply `--p0` and omit all three filters (`--engine`,
+`--build`, `--case`). The driver then requires clean project and corpus
+checkouts, including untracked files, and checks the corpus HEAD against
+the gitlink even with `--corpus-repo`.
 
 ## Windows SQL lab
 
@@ -65,6 +81,15 @@ root in a fresh PowerShell process. Keep all overrides local to that process.
    This checks connectivity. The same run proceeds directly to creation.
    Never use the driver to discover servers or test an unknown instance.
 
+For MSSQL place scratch on F. The adapter creates the MDF and LDF directly
+in the unique case directory. Before enabling MSSQL, verify the Database
+Engine [service SID's file access](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-file-system-permissions-for-database-engine-access)
+for creating, reading, writing and removing those files. Scope any grant
+to the isolated case directory. The driver requests mode `0o700` on
+creation, so check effective access there. A parent ACL or successful
+`SELECT 1` alone cannot establish it. If access is unavailable, stop
+MSSQL testing. Never widen permissions on the drive or project tree.
+
 Check client resolution and the offline driver contract without opening a
 database connection. Run the relevant client check for each enabled engine.
 
@@ -88,10 +113,10 @@ directory was removed. A null value supplies no removal evidence.
 
 ## Run and replay
 
-The pilot report must come from the same executable and fixture revision.
-Reuse the report when available. Run the pilot separately from the database
-matrix. Use the executable digest for `--sha256` after verifying the release
-archive separately. `--revision` is the full B6 commit ID.
+Run the pilot separately. Reuse its JSON only with evidence from the same
+accepted commit, CLI and fixture pin. Record its SHA-256 with the run log.
+Set `--revision` to the full project commit ID and `--sha256` to the CLI
+executable digest. Keep the release archive digest separate.
 
 ```sh
 python -B tools/coverage/property_pilot.py "$BIN" "$PILOT" --sha256 "$SHA256" --require-p0
@@ -99,10 +124,19 @@ python -B tools/coverage/db_acceptance.py "$BIN" "$REPORT" --sha256 "$SHA256" \
   --revision "$B6_SHA" --p0 "$PILOT" --scratch "$SCRATCH" --peak-gib "$PEAK_GIB"
 ```
 
+The report's `source` records the starting project revision and gitlinks.
+A full candidate also records `corpus_head` and `clean`. The driver checks
+the pilot's CLI version, binary digest and fixture pin against the matrix
+and records the JSON digest as `p0.evidence_sha256`. At completion it
+rechecks source identity, the executable digest and the supplied pilot
+evidence before setting `end_verified` to true. This flag alone says
+nothing about row success. Require `passed` for acceptance.
+
 To reproduce a row, repeat the last command with a fresh report and append
 its `replay` arguments, for example `--engine File --build 8.3.27.2214 --case 15`
 for a full CheckUnique change and `--case 16` for its omission. A filtered
 run or a missing pilot report leaves overall acceptance incomplete (exit 1).
+
 The driver recalculates P0 from the per-case records and checks the three
 saved CF hashes against the manifests. P0 has 48 catalog edits, 24 module
 edits, three comments, 256 native XML files and 33 creations each for CF
@@ -174,9 +208,14 @@ a database CF save followed by export. Repeat the request and verify
 an unchanged snapshot and active export. A successful staged export alone
 does not establish publication.
 
-For an invalid edit the adapter must diagnose the requested field. The
-driver requires an unchanged snapshot, including pending data, and an
-unchanged active export. An unexpected command error or unsupported
+For an invalid edit the adapter checks the diagnostic for the requested
+field. File full imports have one exception. When the sole edit removes
+`CheckUnique` from `CovTemplate`, the adapter checks the actual omission
+and the exact round-trip refusal for that catalog alone. The same message
+can occur with a present value. It proves rejection of that tree and
+does not establish a platform rule for missing fields. An empty element
+does not qualify. The driver requires an unchanged snapshot, including
+pending data, and an unchanged active export. An unexpected command error or unsupported
 operation cannot count as a verified refusal. These controls follow the
 project's current contract. They supply no independent platform reference
 for omitted fields.

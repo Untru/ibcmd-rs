@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 import subprocess
 from uuid import uuid4
+from xml.etree import ElementTree
+
+import property_pilot as pilot
 
 
 def file_hash(path):
@@ -15,6 +18,24 @@ def file_hash(path):
         for block in iter(lambda: stream.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def missing_check_unique(source, errors):
+    # The self-check also rejects present values on older builds. Only the
+    # requested omission and the single corresponding path are evidence.
+    if errors != [
+        "[ERROR] не удалось загрузить дерево поверх конфигурации файловой базы: "
+        "the loaded file does not export back to the edited tree -- "
+        f"the compiler does not write these faithfully yet, so nothing was written: {pilot.CATALOG}",
+        "[ERROR] Импорт конфигурации из XML завершен с ошибкой",
+    ]:
+        return False
+    root = ElementTree.fromstring((source / pilot.CATALOG).read_bytes())
+    catalog, = root
+    properties, = catalog.findall("{*}Properties")
+    return (catalog.tag.rsplit("}", 1)[-1] == "Catalog"
+            and properties.findtext("{*}Name") == Path(pilot.CATALOG).stem
+            and properties.find("{*}CheckUnique") is None)
 
 
 class FileCommandError(RuntimeError):
@@ -47,7 +68,11 @@ class FileAdapter:
                 if "selected Catalog descriptor compilation is not yet supported" in error:
                     raise NotImplementedError("File selected Catalog import")
                 # The CLI appends a localized summary after the specific diagnostic.
-                if expected_field and re.search(
+                if expected_field == "CheckUnique":
+                    if (args[:3] == ("infobase", "config", "import") and args[3] != "files"
+                            and missing_check_unique(args[-1], errors)):
+                        return "invalid_input"
+                elif expected_field and re.search(
                         rf'missing property FieldId\("(?:CommonModule|Catalog)\.{re.escape(expected_field)}"\)',
                         error):
                     return "invalid_input"

@@ -51,6 +51,34 @@ class FileAcceptance(unittest.TestCase):
             "--base-dir=" + str(self.source), "--partial", MODULE,
         ])
 
+    def test_full_catalog_self_check_requires_one_path_and_an_absent_check_unique(self):
+        path = "Catalogs/CovTemplate.xml"
+        error = ("[ERROR] не удалось загрузить дерево поверх конфигурации файловой базы: "
+                 "the loaded file does not export back to the edited tree -- "
+                 "the compiler does not write these faithfully yet, so nothing was written: " + path)
+        summary = "\n[ERROR] Импорт конфигурации из XML завершен с ошибкой\n"
+        xml = ('<MetaDataObject xmlns="test"><Catalog><Properties><Name>CovTemplate</Name>'
+               '{}</Properties></Catalog></MetaDataObject>')
+
+        def stage(message=error, field="CheckUnique", partial=None, prop=""):
+            self.run_process.return_value = reply(1, stderr=message + summary)
+            with patch.object(Path, "read_bytes", autospec=True,
+                              return_value=xml.format(prop).encode()) as read:
+                result = self.db.stage(self.source, partial=partial, expected_field=field)
+                read.assert_called_once_with(self.source / path)
+                return result
+
+        self.assertEqual(stage(), "invalid_input")
+        for change in (dict(message=error.replace(path, "Catalogs/Other.xml")),
+                       dict(message=error + ", CommonModules/Other.xml"),
+                       dict(message=error + "\n[ERROR] disk full"),
+                       dict(message="[ERROR] disk full: " + path),
+                       dict(message='[ERROR] missing property FieldId("Catalog.CheckUnique")'),
+                       dict(partial=path), dict(field=None), dict(field="Autonumbering"),
+                       dict(prop="<CheckUnique/>"), dict(prop="<CheckUnique>false</CheckUnique>")):
+            with self.subTest(change=change), self.assertRaises(adapters.FileCommandError):
+                stage(**change)
+
     def test_other_failures_are_not_expected_refusals(self):
         for error in ("Catalog: missing required property <CheckUnique>",
                       "Catalog: missing required property <CodeLength>\n[ERROR] disk full"):

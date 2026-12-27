@@ -126,6 +126,38 @@ class AcceptanceTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, "diagnosed"):
                 self.run_case(self.invalid, [self.old, self.old])
 
+    def test_full_file_check_unique_refusal_preserves_original_catalog(self):
+        case = list(driver.cases())[16]
+        self.assertEqual(case, pilot.Case("full_file", "CheckUnique", "true", None))
+        self.db.stage.return_value = "invalid_input"
+        self.db.snapshot.return_value = self.old
+        original = {"Configuration.xml": "root", pilot.CATALOG: "before"}
+        edited = {**original, pilot.CATALOG: "omitted CheckUnique"}
+        trees = {self.src: original, self.edited: edited, self.work / "initial": original}
+        for defect, observed in [(None, original), ("missing", {"Configuration.xml": "root"}),
+                                 ("changed", edited)]:
+            with self.subTest(defect=defect):
+                self.db.reset_mock()
+                row = {"states": {}, "exports": {}}
+                trees[self.work / "after_refusal"] = observed
+                outcome = (self.assertRaisesRegex(ValueError, "after_refusal differs")
+                           if defect else nullcontext())
+                with patch.object(driver, "inventory", side_effect=trees.__getitem__), outcome:
+                    driver.transition(self.db, self.work, row, case, self.src, self.edited)
+                self.db.stage.assert_called_once_with(self.edited, partial=None,
+                                                      expected_field="CheckUnique")
+                self.db.apply.assert_not_called()
+                self.assertEqual(self.db.export.call_args_list, [
+                    call(self.work / "initial", staged=False),
+                    call(self.work / "after_refusal", staged=False),
+                ])
+                self.assertEqual(row["refusal"], "invalid_input")
+                self.assertEqual(list(row["exports"]), ["initial", "after_refusal"])
+                delta = row["exports"]["after_refusal"]
+                self.assertEqual(delta["first"], pilot.CATALOG if defect else None)
+                if defect:
+                    self.assertEqual(delta[defect], 1)
+
     def test_unavailable_adapter_cannot_pass_and_cleanup_failure_wins(self):
         args = Mock()
         unavailable = Mock(side_effect=NotImplementedError("no database"))
