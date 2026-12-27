@@ -112,7 +112,7 @@ fn altered(tree: &SourceTree, strip: bool, path: Option<(&str, Vec<u8>)>) -> Sou
     )
     .unwrap()
 }
-fn rich_body(tree: &SourceTree, minor: u16) -> morph1c_core::ir::form::FormBody {
+fn form_body(tree: &SourceTree, minor: u16, owner: &str) -> morph1c_core::ir::form::FormBody {
     let dir = tempfile::tempdir().unwrap();
     publish(tree, dir.path());
     let cfg = read_config(Format::Designer, dir.path(), &ConvertOptions::default())
@@ -121,7 +121,7 @@ fn rich_body(tree: &SourceTree, minor: u16) -> morph1c_core::ir::form::FormBody 
     assert_eq!(cfg.source_version, Some(FormatVersion::new(2, minor)));
     cfg.objects
         .into_iter()
-        .find(|o| o.name == "RichPaths")
+        .find(|o| o.name == owner)
         .unwrap()
         .form_bodies
         .into_iter()
@@ -130,7 +130,7 @@ fn rich_body(tree: &SourceTree, minor: u16) -> morph1c_core::ir::form::FormBody 
         .body
 }
 fn current(tree: &SourceTree, minor: u16) -> DataPathSpec {
-    let form = rich_body(tree, minor);
+    let form = form_body(tree, minor, "RichPaths");
     match form.items[0].get(ff::F_DATA_PATH).unwrap() {
         PropertyValue::DataPath(path) => path.clone(),
         PropertyValue::Ref(path) => DataPathSpec::from(path.as_str()),
@@ -532,7 +532,7 @@ fn check_unavailable_path(minor: u16, use_always: bool) {
     let input = altered(&source, false, Some((name, changed.into_bytes())));
     let paths = |tree: &SourceTree| {
         if use_always {
-            let body = rich_body(tree, minor);
+            let body = form_body(tree, minor, "RichPaths");
             let list = &body.data_attributes[0];
             assert_eq!(list.name, "List");
             assert_eq!(list.not_default_use_always.len(), 1);
@@ -584,6 +584,107 @@ fn unavailable_use_always_keeps_alternative_xml_220() {
 #[test]
 fn unavailable_use_always_keeps_alternative_xml_221() {
     check_unavailable_path(21, true);
+}
+
+const LIST_FORM: &str = "Catalogs/CovErpParityZeroCode/Forms/ListForm/Ext/Form.xml";
+
+fn catalog_list_source(with_code: bool) -> tempfile::TempDir {
+    use std::fs;
+
+    let native = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+    let input = tempfile::tempdir().unwrap();
+    let root = input.path();
+    // Isolate this list from unrelated forms, retaining the native language order.
+    let config = fs::read_to_string(native.join("Configuration.xml")).unwrap();
+    let (head, rest) = config.split_once("<ChildObjects>").unwrap();
+    let (children, tail) = rest.split_once("</ChildObjects>").unwrap();
+    let selected: String = children
+        .split_inclusive('\n')
+        .filter(|line| {
+            matches!(
+                line.trim(),
+                "" | "<Language>Русский</Language>"
+                    | "<Language>English</Language>"
+                    | "<Catalog>CovErpParityZeroCode</Catalog>"
+            )
+        })
+        .collect();
+    fs::write(
+        root.join("Configuration.xml"),
+        format!("{head}<ChildObjects>{selected}</ChildObjects>{tail}"),
+    )
+    .unwrap();
+    for name in [
+        "Languages/Русский.xml",
+        "Languages/English.xml",
+        "Catalogs/CovErpParityZeroCode/Forms/ListForm.xml",
+        LIST_FORM,
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(native.join(name), path).unwrap();
+    }
+    let catalog = "Catalogs/CovErpParityZeroCode.xml";
+    let mut descriptor = fs::read_to_string(native.join(catalog)).unwrap();
+    let zero = "<CodeLength>0</CodeLength>";
+    assert!(descriptor.contains(zero));
+    if with_code {
+        descriptor = descriptor.replace(zero, "<CodeLength>9</CodeLength>");
+    }
+    fs::write(root.join(catalog), descriptor).unwrap();
+    input
+}
+
+fn check_catalog_list_code(with_code: bool) {
+    let input = catalog_list_source(with_code);
+    let source = read_xml_source(input.path(), ReaderLimits::default()).unwrap();
+    let rich = "<DataPath>~Список.Code~Список.Код</DataPath>";
+    assert!(
+        std::str::from_utf8(bytes(&source, LIST_FORM))
+            .unwrap()
+            .contains(rich)
+    );
+    let options = options(21);
+    let project = read_directory_source(input.path())
+        .unwrap()
+        .xml_to_edt(&options)
+        .unwrap();
+    let generated = read_xml_source(project.stage_root(), ReaderLimits::default()).unwrap();
+    let clean = altered(&generated, true, None);
+    let original = edt_to_xml(&Project::from_tree(generated).unwrap(), &options).unwrap();
+    assert_eq!(original.tree, source);
+
+    let returned = edt_to_xml(&Project::from_tree(clean).unwrap(), &options).unwrap();
+    let form = std::str::from_utf8(bytes(&returned.tree, LIST_FORM)).unwrap();
+    assert!(form.contains(if with_code {
+        "<DataPath>Список.Code</DataPath>"
+    } else {
+        rich
+    }));
+    assert!(form.contains("<DataPath>Список.Description</DataPath>"));
+    // When Code is available, only the manifest can recover the alternative.
+    let body = form_body(&returned.tree, 21, "CovErpParityZeroCode");
+    let code = body.items[0]
+        .children
+        .iter()
+        .find(|item| item.name == "Код")
+        .unwrap();
+    let Some(PropertyValue::DataPath(path)) = code.get(ff::F_DATA_PATH) else {
+        panic!("missing compound catalog code path");
+    };
+    assert_eq!(path.segments, ["Список", "Code"]);
+    assert_eq!(path.extra_paths, ["Список.Код"]);
+}
+
+#[test]
+fn catalog_list_zero_length_code_keeps_alternative_xml_221() {
+    check_catalog_list_code(false);
+}
+
+#[test]
+fn catalog_list_available_code_restores_alternative_xml_221() {
+    check_catalog_list_code(true);
 }
 
 #[test]
