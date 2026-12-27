@@ -932,11 +932,13 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         let prior = fs::read(&backup).ok();
         let rejected = import(&bad, &source);
         assert!(!rejected.status.success());
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
         assert!(
-            String::from_utf8_lossy(&rejected.stderr)
-                .contains("unresolved CommandGroup reference 00000000-0000-0000-0000-000000a90103"),
-            "{}",
-            String::from_utf8_lossy(&rejected.stderr)
+            diagnostic.contains(concat!(
+                "owner 00000000-0000-0000-0000-000000901201 BasicCommand.Group: ",
+                "MissingTarget 00000000-0000-0000-0000-000000a90103 (expected CommandGroup)"
+            )),
+            "{diagnostic}"
         );
         assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
         assert_eq!(fs::read(&backup).ok(), prior);

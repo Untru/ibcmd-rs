@@ -40,8 +40,10 @@ impl Trace {
     pub(super) fn capture(&mut self, rows: &HashMap<String, PreparedRow>) {
         for (id, row) in rows {
             let state = match &row.descriptor {
-                PreparedDescriptor::Style(_) => ("Style", 0),
-                PreparedDescriptor::CommonCommand(_) => ("CommonCommand", 0),
+                PreparedDescriptor::Style(..) => ("Style", 0),
+                PreparedDescriptor::CommonCommand(..) => ("CommonCommand", 0),
+                PreparedDescriptor::Service(..) => ("Service", 0),
+                PreparedDescriptor::References(_) => ("References", 0),
                 PreparedDescriptor::Indexed(object) => ("Indexed", object.pending_count()),
                 PreparedDescriptor::Deferred(object) => ("Deferred", object.capture_count()),
                 PreparedDescriptor::Configuration(_) => ("Configuration", 0),
@@ -146,6 +148,25 @@ fn benchmark_descriptors() {
     run(platform, version, copies, false);
 }
 
+pub(super) fn combined_archive(
+    platform: &str,
+) -> (std::path::PathBuf, ibcmd_cf::archive::PackedCfArchive) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage")
+        .join(platform)
+        .join("combined");
+    let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
+    let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
+    let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(bytes),
+        limits,
+        StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    (root, archive)
+}
+
 fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, check: bool) {
     let mut prepare = Duration::ZERO;
     let mut index = Duration::ZERO;
@@ -153,19 +174,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
     let mut retained = Vec::new();
     for _ in 0..copies {
         let start = Instant::now();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/1c-fixtures/coverage")
-            .join(platform)
-            .join("combined");
-        let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
-        let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
-        let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
-        let archive = ibcmd_cf::archive::decode_packed_archive(
-            std::io::Cursor::new(bytes),
-            limits,
-            StorageProfileId::parse("storage:cf-cli").unwrap(),
-        )
-        .unwrap();
+        let (root, archive) = combined_archive(platform);
         let rows = archive
             .entries()
             .iter()
@@ -233,9 +242,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             }
             if matches!(
                 kind,
-                "ScheduledJob"
-                    | "EventSubscription"
-                    | "DefinedType"
+                "DefinedType"
                     | "SessionParameter"
                     | "Constant"
                     | "CommonAttribute"
@@ -273,6 +280,9 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             if let Some(trace) = &model.plan.trace {
                 let kind = model.plan.kind_of(id).unwrap();
                 let (state, fields) = trace.prepared[id];
+                if ServiceDescriptor::supports(kind) {
+                    assert_eq!(state, "Service", "{platform}/{kind}/{id}");
+                }
                 if kind == "CommonCommand" {
                     assert_eq!(state, "CommonCommand", "{platform}/{kind}/{id}");
                 }
