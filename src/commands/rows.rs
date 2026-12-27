@@ -2,13 +2,15 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
-use ibcmd_cf::payload::{PayloadEncoding, decode_payload};
-use ibcmd_core::limits::ResourceLimits;
+use flate2::{Compression, write::DeflateEncoder};
+use ibcmd_cf::payload::{PayloadDecodeError, PayloadEncoding, decode_payload};
+use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
 use ibcmd_metadata_blob::{pack_form_body_blob_from_form_xml, validate_form_xml_document};
 use ibcmd_xml::{
@@ -153,25 +155,48 @@ pub fn run(command: RowsCommand) -> Result<()> {
     validate(before.bytes()).context("unsupported original managed form")?;
     let patched = pack_form_body_blob_from_form_xml(&original, &xml, None)
         .context("cannot patch the stored managed form")?;
-    let unchanged = match unpack(&patched.blob) {
-        Ok(after) if before.bytes() == after.bytes() => true,
-        Ok(after) => {
-            validate(after.bytes()).context("unsupported patched managed form")?;
-            false
+    let (after, store_blocks) = match unpack(&patched.blob) {
+        Ok(after) => (after, false),
+        Err(PayloadDecodeError::Limit(ResourceLimitError::CompressionRatioExceeded { .. })) => {
+            // Only the writer's own temporary stream can exceed the input ratio.
+            // Bound it by the writer's exact length and the normal byte budget.
+            let limits = ResourceLimits::default();
+            let size = u64::try_from(patched.plain_bytes)?;
+            let encoded = u64::try_from(patched.blob.len())?;
+            ensure!(encoded > 0, "empty patched stream");
+            let internal = ResourceLimits::new(
+                limits.max_depth(),
+                limits.max_entries(),
+                limits.max_encoded_bytes(),
+                size.min(limits.max_decoded_bytes()),
+                size.div_ceil(encoded),
+            )?;
+            let plain = decode_payload(PayloadEncoding::RawDeflate, &patched.blob, internal)?;
+            ensure!(
+                plain.bytes().len() == patched.plain_bytes,
+                "patched size mismatch"
+            );
+            (plain, true)
         }
-        // The writer can compress unchanged plaintext more densely than
-        // the input. Prove a no-op with the same encoder without relaxing
-        // the decoder limits on either input or newly published rows.
-        Err(error) => {
-            if patched.plain_bytes != before.bytes().len()
-                || ibcmd_module_blob::deflate_raw(before.bytes())? != patched.blob
-            {
-                return Err(error.into());
-            }
-            true
+        Err(error) => return Err(error.into()),
+    };
+    let bytes = if before.bytes() == after.bytes() {
+        original
+    } else {
+        validate(after.bytes()).context("unsupported patched managed form")?;
+        if store_blocks {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::none());
+            encoder.write_all(after.bytes())?;
+            let stored = encoder.finish()?;
+            ensure!(
+                unpack(&stored)?.bytes() == after.bytes(),
+                "stored form differs after encoding"
+            );
+            stored
+        } else {
+            patched.blob
         }
     };
-    let bytes = if unchanged { original } else { patched.blob };
     let entry = SourceEntry::from_bytes(SourcePath::new(&filename)?, bytes)?;
     publish_new(&SourceTree::new(vec![entry])?, rows_out)?;
     Ok(())

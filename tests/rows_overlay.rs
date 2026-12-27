@@ -181,7 +181,7 @@ fn bad_key_missing_row_and_invalid_payload_do_not_publish() {
 }
 
 #[test]
-fn unchanged_highly_compressible_form_preserves_stored_blocks() {
+fn highly_compressible_form_preserves_no_op_and_publishes_readable_edit() {
     let root = crate::common::Scratch::new("rows-overlay-compressible");
     let rows = root.join("rows");
     fs::create_dir(&rows).unwrap();
@@ -219,6 +219,22 @@ fn unchanged_highly_compressible_form_preserves_stored_blocks() {
         String::from_utf8_lossy(&same.stderr)
     );
     assert_eq!(fs::read(root.join("same").join(FILE)).unwrap(), original);
+    let edit = FORM.replace("true", "false");
+    let expected = pack_form_body_blob_from_form_xml(&original, edit.as_bytes(), None).unwrap();
+    let expected_plain = ibcmd_module_blob::inflate_raw(&expected.blob).unwrap();
+    assert_ne!(expected_plain, plain);
+    fs::write(root.join("Form.xml"), edit).unwrap();
+    let changed = run(&root, KEY, "changed");
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(
+        unpack(&fs::read(root.join("changed").join(FILE)).unwrap()),
+        expected_plain
+    );
+    assert_eq!(fs::read(rows.join(FILE)).unwrap(), original);
     fs::write(rows.join(FILE), patched.blob).unwrap();
     assert!(!run(&root, KEY, "excessive").status.success());
     assert!(!root.join("excessive").exists());
