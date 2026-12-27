@@ -13,7 +13,17 @@ use super::*;
 use crate::extension::build::is_adopted;
 use crate::metadata_model::brace::{self, Brace};
 
-/// The name the prefetched rows are filed under; no database is reached.
+mod session;
+pub use session::skipped_bodies;
+pub(super) use session::{active, note_skipped, row};
+
+const DETACHED: &str = "an offline compile reads no database";
+
+pub(super) fn container(sql: &SqlExec) -> bool {
+    sql.detached_reason() == Some(DETACHED)
+}
+
+/// The name the container rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
 
 /// The metadata kind of a subsystem, as its XML names it.
@@ -33,8 +43,7 @@ pub struct CompiledContainerRows {
 /// empty) against `base`, a container's entries (name -> packed payload).
 /// `fresh` (tree-relative metadata XML paths) are compiled base-free even when
 /// the base has them: a parent whose child objects came or went (the patch of
-/// a base row keeps the base's child lists). Once per process: the compiler
-/// reads its base rows from a process-wide table.
+/// a base row keeps the base's child lists). Each call owns its base rows.
 pub fn compile_source_rows_offline(
     source_root: &Path,
     base: std::collections::HashMap<String, Vec<u8>>,
@@ -52,7 +61,10 @@ pub(crate) fn compile_source_rows_offline_with_base(
     context: Option<crate::load::CompileContext<'_>>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
-    let extension = base.contains_key("configinfo") && !base.contains_key("root");
+    // An extension's SQL CAS can lack configinfo too. Only a configuration
+    // has a root record and a complete local set of Task targets.
+    let configuration = base.contains_key("root");
+    let extension = base.contains_key("configinfo") && !configuration;
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
     let base_rows_for_structure = base
@@ -63,19 +75,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
             Some((key.clone(), String::from_utf8(plain).ok()?))
         })
         .collect::<std::collections::HashMap<_, _>>();
-    let base = base
-        .into_iter()
-        .map(|(name, packed)| (name, std::sync::Arc::new(packed)))
-        .collect();
-    if PREFETCHED_BASE_ROWS
-        .set((OFFLINE_DATABASE.to_string(), base))
-        .is_err()
-    {
-        bail!("an offline compile has already run in this process");
-    }
-    OFFLINE_STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
-    CF_LOAD_COMPILE.store(true, std::sync::atomic::Ordering::Relaxed);
-
+    let session = session::Session::new(source_root, base);
     let manifest = scan_sources_with_prefixes(source_root, prefixes)?;
     let metadata_xmls = filter_source_paths_by_prefix(
         source_metadata_xmls(&manifest, source_root),
@@ -221,6 +221,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
     let mut source = MetadataSourceContext::new(source_root.to_path_buf());
+    source.cached_tree_layout_8_5_1(|| !session.layout_8_3);
     if let Some(main) = main {
         crate::extension::base_context::install_source(&mut source, main)?;
     }
@@ -228,23 +229,25 @@ pub(crate) fn compile_source_rows_offline_with_base(
         source.set_external_help_owner(owner);
     }
     source.add_preloaded_inputs(&register_descriptors);
-    // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
-    // the database is a bug and fails.
-    let sql = SqlExec::detached("an offline compile reads no database");
-    let sql = &sql;
-    install_always_used_constants_source(sql, OFFLINE_DATABASE, Some(source_root));
+    let sql = &SqlExec::detached(DETACHED);
     let metadata_objects = parallel::install(|| {
         metadata_xmls
             .par_iter()
             .map(|xml| {
-                prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                session.run(|| {
+                    prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                })
             })
             .collect::<Result<Vec<_>>>()
     })??;
     let common_modules = parallel::install(|| {
         common_module_xmls
             .par_iter()
-            .map(|xml| prepare_common_module_object_stage(sql, OFFLINE_DATABASE, xml.clone(), None))
+            .map(|xml| {
+                session.run(|| {
+                    prepare_common_module_object_stage(sql, OFFLINE_DATABASE, xml.clone(), None)
+                })
+            })
             .collect::<Result<Vec<_>>>()
     })??;
     ensure_unique_source_stage_ids(&metadata_objects, &common_modules)?;
@@ -263,11 +266,11 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let mut rows = Vec::new();
     for object in &metadata_objects {
-        let descriptor = patch_child_headers(
-            child_xmls.get(&object.object_id),
-            &object.metadata_blob,
-            !extension,
-        )?;
+        let xml = child_xmls.get(&object.object_id);
+        let mut descriptor = patch_child_headers(xml, &object.metadata_blob, !extension)?;
+        if configuration && let Some(doc) = xml {
+            ibcmd_metadata_blob::patch_business_process_task(doc, &mut descriptor, &source)?;
+        }
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {
             rows.push((body.body_id.clone(), body.blob.clone()));
@@ -283,12 +286,20 @@ pub(crate) fn compile_source_rows_offline_with_base(
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in super::empty_stage::prepare_empty_objects_with_base(
-            source_root,
-            &new_xmls,
-            main,
-            &register_descriptors,
-        )? {
+        for object in session.run(|| {
+            ibcmd_form_writer::with_container_settings(
+                Vec::new,
+                ibcmd_form_writer::xml_2_21_in_layout_8_3(),
+                || {
+                    super::empty_stage::prepare_empty_objects_with_base(
+                        source_root,
+                        &new_xmls,
+                        main,
+                        &register_descriptors,
+                    )
+                },
+            )
+        })? {
             if let Some(failure) = object.failures.first() {
                 bail!(
                     "the new object {} cannot be compiled ({} {}): {}",
@@ -325,16 +336,19 @@ pub(crate) fn compile_source_rows_offline_with_base(
         // Both patched and base-free rows changed, including subsystem
         // descriptors compiled from new_xmls above.
         let changes = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let blob = fetch_classified_versions_blob(
-            sql,
-            OFFLINE_DATABASE,
-            &legacy_non_xml_compile_axes(),
-            changes.len(),
-        )?;
+        let blob = session.run(|| {
+            fetch_classified_versions_blob(
+                sql,
+                OFFLINE_DATABASE,
+                &legacy_non_xml_compile_axes(),
+                changes.len(),
+            )
+        })?;
         Some(patch_versions_blob_bytes_allowing_additions(&blob, &changes, true)?.blob)
     } else {
         None
     };
+    session.finish();
     Ok(CompiledContainerRows { rows, versions })
 }
 
@@ -744,24 +758,6 @@ mod child_header_tests {
             crate::metadata_model::brace::parse_row(expected.as_bytes()).unwrap()
         );
     }
-}
-
-/// Bodies an offline compile could not write (kept from the base unless an
-/// edit needed them), for the caller's error when one did.
-static SKIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-pub(super) fn note_skipped(what: String) {
-    if let Ok(mut skipped) = SKIPPED.lock() {
-        skipped.push(what);
-    }
-}
-
-/// The bodies the offline compile of this process skipped.
-pub fn skipped_bodies() -> Vec<String> {
-    SKIPPED
-        .lock()
-        .map(|skipped| skipped.clone())
-        .unwrap_or_default()
 }
 
 /// A module body entry (`<owner>.<n>`) packed from its text, as a stage

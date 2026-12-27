@@ -221,6 +221,55 @@ pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<Str
 // Field references & Data paths
 // ---------------------------------------------------------------------------
 
+/// One stored identity, relative to the enclosing object's UUID or the preceding
+/// section. A zero tag can also be the first indexed accounting dimension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FieldSegment {
+    Marker(i64),
+    Reference { tag: String, uuid: String },
+}
+
+impl FieldSegment {
+    fn read(node: &Brace) -> Result<Self> {
+        match as_list(node, "field segment")? {
+            [code] => Ok(Self::Marker(as_i64(code, "field marker")?)),
+            [tag, uuid] => Ok(Self::Reference {
+                tag: as_atom(tag, "field tag")?.to_owned(),
+                uuid: as_atom(uuid, "field uuid")?.to_owned(),
+            }),
+            _ => bail!("unsupported field segment {}", node.format_inline()),
+        }
+    }
+
+    pub(crate) fn write(&self) -> Brace {
+        match self {
+            Self::Marker(code) => brace_list![Brace::num(*code)],
+            Self::Reference { tag, uuid } => brace_list![Brace::atom(tag), Brace::uuid(uuid)],
+        }
+    }
+
+    fn field_name(&self, base: &str, resolver: &dyn RefResolver) -> Result<String> {
+        match self {
+            Self::Marker(code @ (0 | -1)) => Ok(code.to_string()),
+            Self::Marker(code) => Ok(format!(
+                "{base}.StandardAttribute.{}",
+                standard_attribute_name(base, *code)?
+            )),
+            Self::Reference { tag, uuid } if tag == "0" => {
+                let name = resolver
+                    .name_of(uuid)
+                    .ok_or_else(|| invalid_field(base, uuid))?;
+                require_field_owner(base, name)?;
+                Ok(name.to_owned())
+            }
+            _ => bail!(
+                "unsupported field reference {}",
+                self.write().format_inline()
+            ),
+        }
+    }
+}
+
 pub fn encode_field_ref(path: &str, resolver: &dyn RefResolver) -> Result<Brace> {
     let path = path.trim();
     if let Some((owner, name)) = path.rsplit_once(".StandardAttribute.") {
@@ -237,29 +286,72 @@ pub fn encode_field_ref(path: &str, resolver: &dyn RefResolver) -> Result<Brace>
     Ok(brace_list![Brace::num(0), Brace::uuid(&uuid)])
 }
 
-pub fn decode_field_ref(segment: &Brace, base: &str, resolver: &dyn RefResolver) -> Result<String> {
-    let fields = as_list(segment, "field ref")?;
-    match fields {
-        [code] => {
-            let code = as_i64(code, "field ref marker")?;
-            match code {
-                0 => Ok("0".to_owned()),
-                -1 => Ok("-1".to_owned()),
-                _ => Ok(format!(
-                    "{base}.StandardAttribute.{}",
-                    standard_attribute_name(base, code)?
-                )),
-            }
-        }
-        [kind, uuid] if as_atom(kind, "field ref kind")? == "0" => {
-            let uuid = as_atom(uuid, "field ref uuid")?;
-            resolver
-                .name_of(uuid)
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow!("no name for field {uuid}"))
-        }
-        _ => bail!("unsupported field reference {}", segment.format_inline()),
+fn invalid_field(owner: &str, target: &str) -> InvalidWireValue {
+    InvalidWireValue::FieldReference {
+        owner: owner.to_owned(),
+        target: target.to_owned(),
     }
+}
+
+fn require_field_owner(owner: &str, target: &str) -> Result<()> {
+    let suffix = target
+        .strip_prefix(owner)
+        .and_then(|suffix| suffix.strip_prefix('.'))
+        .ok_or_else(|| invalid_field(owner, target))?;
+    // A form, command or template can also resolve under the same owner.
+    // Only the field members of a declaration or its section are valid.
+    let field = match suffix.strip_prefix("TabularSection.") {
+        Some(section) => section.split_once('.').map(|(_, field)| field),
+        None => Some(suffix),
+    };
+    let Some((kind, name)) = field.and_then(|field| field.split_once('.')) else {
+        return Err(invalid_field(owner, target).into());
+    };
+    if name.is_empty()
+        || name.contains('.')
+        || !matches!(
+            kind,
+            "Attribute"
+                | "StandardAttribute"
+                | "Dimension"
+                | "Resource"
+                | "Field"
+                | "AccountingFlag"
+                | "ExtDimensionAccountingFlag"
+                | "AddressingAttribute"
+                | "Column"
+        )
+    {
+        return Err(invalid_field(owner, target).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_field_input(
+    owner: &str,
+    field: &str,
+    resolver: &dyn RefResolver,
+) -> Result<()> {
+    let field = field.trim();
+    // A field reference has a single marker, with no preceding section UUID.
+    if let Some((base, _)) = field.rsplit_once(".StandardAttribute.")
+        && base != owner
+    {
+        return Err(invalid_field(owner, field).into());
+    }
+    let id = field.strip_prefix("0:").unwrap_or(field);
+    let name = if is_uuid(id) {
+        resolver
+            .name_of(id)
+            .ok_or_else(|| invalid_field(owner, id))?
+    } else {
+        field
+    };
+    require_field_owner(owner, name)
+}
+
+pub fn decode_field_ref(segment: &Brace, base: &str, resolver: &dyn RefResolver) -> Result<String> {
+    FieldSegment::read(segment)?.field_name(base, resolver)
 }
 
 pub fn decode_field_ref_list_brace(
@@ -268,6 +360,21 @@ pub fn decode_field_ref_list_brace(
     resolver: &dyn RefResolver,
     label: &str,
 ) -> Result<Vec<String>> {
+    project_fields(&read_fields(node, label)?, base, resolver)
+}
+
+pub(crate) fn project_fields(
+    fields: &[FieldSegment],
+    base: &str,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<String>> {
+    fields
+        .iter()
+        .map(|field| field.field_name(base, resolver))
+        .collect()
+}
+
+pub(crate) fn read_fields(node: &Brace, label: &str) -> Result<Vec<FieldSegment>> {
     let outer = as_list(node, label)?;
     let body = as_list(item(outer, 1, label)?, label)?;
     let count = usize::try_from(as_i64(item(body, 1, label)?, label)?)
@@ -278,12 +385,16 @@ pub fn decode_field_ref_list_brace(
     let mut out = Vec::with_capacity(count);
     for entry in &body[2..] {
         let segment = item(as_list(entry, label)?, 2, label)?;
-        out.push(decode_field_ref(segment, base, resolver)?);
+        out.push(FieldSegment::read(segment)?);
     }
     Ok(out)
 }
 
 pub fn encode_field_ref_list_brace(fields: &[String], resolver: &dyn RefResolver) -> Result<Brace> {
+    write_fields(fields.iter().map(|field| encode_field_ref(field, resolver)))
+}
+
+pub(crate) fn write_fields(fields: impl ExactSizeIterator<Item = Result<Brace>>) -> Result<Brace> {
     let mut items = Vec::with_capacity(2 + fields.len());
     items.push(Brace::num(0));
     items.push(Brace::num(fields.len() as i64));
@@ -291,7 +402,7 @@ pub fn encode_field_ref_list_brace(fields: &[String], resolver: &dyn RefResolver
         items.push(brace_list![
             Brace::str("#"),
             Brace::uuid(FIELD_REF_CLASS_ID),
-            encode_field_ref(field, resolver)?,
+            field?,
         ]);
     }
     Ok(brace_list![Brace::num(1), Brace::List(items)])
@@ -316,6 +427,62 @@ fn ext_dimension_segment(owner_kind: &str, name: &str) -> Option<Brace> {
         return None;
     }
     Some(brace_list![Brace::num(number - 1), Brace::uuid(class)])
+}
+
+/// A link's relative marker will be read against the root descriptor even
+/// when the link itself sits inside a section or a standard attribute bag.
+pub(crate) fn validate_link_owners(object: &crate::ir::IrObject, owner: &str) -> Result<()> {
+    use crate::ir::IrValue;
+
+    let check = |path: &str| -> Result<()> {
+        for part in path.split('/').map(str::trim) {
+            let Some((base, name)) = part.rsplit_once(".StandardAttribute.") else {
+                continue;
+            };
+            // Unlike a lone field marker, a line number can follow the
+            // encoded UUID of a tabular section on this same descriptor.
+            let section_line = name == "LineNumber"
+                && base
+                    .rsplit_once(".TabularSection.")
+                    .is_some_and(|(root, section)| {
+                        root == owner && !section.is_empty() && !section.contains('.')
+                    });
+            if base != owner && !section_line {
+                return Err(invalid_field(owner, part).into());
+            }
+        }
+        Ok(())
+    };
+    let links = |link: Option<&LinkByTypeIr>, choices: &[ChoiceParameterLinkIr]| -> Result<()> {
+        if let Some(link) = link {
+            check(&link.data_path)?;
+        }
+        choices
+            .iter()
+            .try_for_each(|choice| check(&choice.data_path))
+    };
+    let attributes = |attrs: &[StandardAttributeIr]| {
+        attrs
+            .iter()
+            .try_for_each(|attr| links(attr.link_by_type.as_ref(), &attr.choice_parameter_links))
+    };
+    for value in object.fields.values() {
+        match value {
+            IrValue::LinkByType(Some(link)) => check(&link.data_path)?,
+            IrValue::ChoiceParameterLinks(choices) => links(None, choices)?,
+            IrValue::StandardAttributes(attrs) => attributes(attrs)?,
+            IrValue::StandardTabularSections(sections) => {
+                for section in sections {
+                    attributes(&section.attributes)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    object
+        .children
+        .iter()
+        .try_for_each(|child| validate_link_owners(child, owner))
 }
 
 pub fn encode_data_path(text: &str, resolver: &dyn RefResolver) -> Result<Vec<Brace>> {
@@ -389,64 +556,69 @@ pub fn decode_data_path(
     owner: OwnerContext<'_>,
     resolver: &dyn RefResolver,
 ) -> Result<String> {
-    if let [segment] = segments
-        && as_list(segment, "data path")?.len() == 1
-        && as_i64(&as_list(segment, "data path")?[0], "data path")? == 0
-    {
-        return Ok("0".to_owned());
-    }
-    if let Some(named) = named_data_path(segments, owner, resolver)? {
-        return Ok(named);
-    }
-    raw_data_path(segments)
+    project_data_path(&read_data_path(segments)?, owner, resolver)
 }
 
-fn named_data_path(
-    segments: &[Brace],
+fn read_data_path(nodes: &[Brace]) -> Result<Vec<FieldSegment>> {
+    nodes.iter().map(FieldSegment::read).collect()
+}
+
+fn project_data_path(
+    segments: &[FieldSegment],
     owner: OwnerContext<'_>,
     resolver: &dyn RefResolver,
-) -> Result<Option<String>> {
+) -> Result<String> {
+    use ibcmd_format_schema::accounting_register::{
+        EXT_DIMENSION_STANDARD_CLASS, EXT_DIMENSION_TYPE_STANDARD_CLASS,
+    };
+
+    let raw = || {
+        segments
+            .iter()
+            .map(|segment| match segment {
+                FieldSegment::Marker(code) => code.to_string(),
+                FieldSegment::Reference { tag, uuid } => format!("{tag}:{uuid}"),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     let inside = format!("{}.", owner.full_name);
     let mut current: Option<String> = None;
     for segment in segments {
-        let fields = as_list(segment, "data path segment")?;
-        match fields {
-            [code] => {
-                let code = as_i64(code, "data path code")?;
-                let base = current
-                    .clone()
-                    .unwrap_or_else(|| owner.full_name.to_owned());
-                let Ok(name) = standard_attribute_name(&base, code) else {
-                    return Ok(None);
+        let base = current.as_deref().unwrap_or(owner.full_name);
+        current = Some(match segment {
+            FieldSegment::Marker(code) => {
+                let Ok(name) = standard_attribute_name(base, *code) else {
+                    return Ok(raw());
                 };
-                current = Some(format!("{base}.StandardAttribute.{name}"));
+                format!("{base}.StandardAttribute.{name}")
             }
-            [kind, uuid] if as_atom(kind, "data path kind")? == "0" => {
-                let Some(name) = resolver.name_of(as_atom(uuid, "data path uuid")?) else {
-                    return Ok(None);
-                };
-                if !name.starts_with(&inside) && name.matches('.').count() != 1 {
-                    return Ok(None);
+            FieldSegment::Reference { tag, uuid } => {
+                // Accounting dimensions are indexed class IDs, including index zero.
+                if tag != "0"
+                    || uuid.eq_ignore_ascii_case(EXT_DIMENSION_STANDARD_CLASS)
+                    || uuid.eq_ignore_ascii_case(EXT_DIMENSION_TYPE_STANDARD_CLASS)
+                {
+                    return Ok(raw());
                 }
-                current = Some(name.to_owned());
+                let Some(name) = resolver.name_of(uuid) else {
+                    if resolver.allow_raw_unresolved_db_refs() {
+                        return Ok(raw());
+                    }
+                    return Err(invalid_field(base, uuid).into());
+                };
+                // A foreign field stays raw, while a whole foreign object is named.
+                if !name.starts_with(&inside) && name.matches('.').count() != 1 {
+                    return Ok(raw());
+                }
+                if base.contains(".TabularSection.") {
+                    require_field_owner(base, name)?;
+                }
+                name.to_owned()
             }
-            _ => return Ok(None),
-        }
-    }
-    Ok(current)
-}
-
-fn raw_data_path(segments: &[Brace]) -> Result<String> {
-    let mut parts = Vec::with_capacity(segments.len());
-    for segment in segments {
-        let fields = as_list(segment, "raw data path")?;
-        parts.push(match fields {
-            [code] => as_atom(code, "raw data path")?.to_owned(),
-            [kind, uuid] => format!("{}:{}", as_atom(kind, "kind")?, as_atom(uuid, "uuid")?),
-            _ => bail!("unsupported data path segment {}", segment.format_inline()),
         });
     }
-    Ok(parts.join("/"))
+    Ok(current.unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +649,17 @@ pub fn parse_date_digits(text: &str) -> Result<String> {
     Ok(digits)
 }
 
+fn design_time_owner(type_name: &str) -> Option<String> {
+    let (prefix, object) = type_name.split_once('.')?;
+    let family = ref_family(prefix)?;
+    Some(format!("{family}.{object}"))
+}
+
+fn explicit_design_time_pair(text: &str) -> Option<(&str, &str)> {
+    text.split_once('.')
+        .filter(|(ty, value)| is_uuid(ty) && is_uuid(value))
+}
+
 pub fn decode_design_time_ref(
     type_id: &str,
     value: &str,
@@ -489,27 +672,29 @@ pub fn decode_design_time_ref(
     }
     let owner = resolver
         .type_name_of(&type_id)
-        .and_then(|type_name| {
-            let (prefix, object) = type_name.split_once('.')?;
-            let family = ref_family(prefix)?;
-            Some(format!("{family}.{object}"))
-        })
+        .and_then(design_time_owner)
         .or_else(|| resolver.base_design_time_owner(&type_id).map(str::to_owned));
     if let Some(owner) = owner {
         if value == NIL_UUID {
             return Ok(format!("{owner}.EmptyRef"));
         }
-        if let Some(full) = resolver.name_of(&value)
+        let local = resolver.name_of(&value);
+        if let Some(full) = local
             && full.starts_with(&format!("{owner}.EnumValue."))
         {
             return Ok(full.to_owned());
         }
-        if let Some(item) = resolver.predefined_item_name(&value) {
+        if let Some(item) = resolver.predefined_item_in(&owner, &value) {
             return Ok(format!("{owner}.{item}"));
         }
         if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
             return Ok(base_enum);
         }
+        if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
+            bail!("design-time value {value} does not belong to {owner} (type {type_id})");
+        }
+    } else if !resolver.allow_raw_unresolved_db_refs() {
+        bail!("unknown design-time type {type_id} for value {value}");
     }
     Ok(format!("{type_id}.{value}"))
 }
@@ -533,10 +718,7 @@ fn resolve_design_time_ref(
     if text.is_empty() {
         return Ok((NIL_UUID.to_owned(), NIL_UUID.to_owned()));
     }
-    if let Some((left, right)) = text.split_once('.')
-        && is_uuid(left)
-        && is_uuid(right)
-    {
+    if let Some((left, right)) = explicit_design_time_pair(text) {
         return Ok((left.to_ascii_lowercase(), right.to_ascii_lowercase()));
     }
     let parts = text.split('.').collect::<Vec<_>>();
@@ -563,7 +745,21 @@ fn resolve_design_time_ref(
     Ok((type_id, value_id))
 }
 
+/// Preserve the public text representation of a top-level metadata reference.
 pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    let stored = decode_stored_value(node)?;
+    if let TypedValueIr::StoredMdObjectRef(uuid) = stored {
+        return Ok(TypedValueIr::MdObjectRef(if uuid == NIL_UUID {
+            String::new()
+        } else {
+            resolver.name_of(&uuid).unwrap_or(&uuid).to_owned()
+        }));
+    }
+    Ok(stored)
+}
+
+/// Parse nested typed values without requiring a complete metadata index.
+pub(crate) fn decode_stored_value(node: &Brace) -> Result<TypedValueIr> {
     let fields = as_list(node, "typed value")?;
     let tag = fields.first().and_then(Brace::as_str).unwrap_or_default();
     Ok(match tag {
@@ -584,31 +780,31 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
             let payload = item(fields, 2, "typed # payload")?;
             match type_id {
                 DESIGN_TIME_REF_TYPE => {
-                    let pair = as_list(payload, "design-time ref")?;
-                    TypedValueIr::DesignTimeRef(decode_design_time_ref(
-                        as_atom(
-                            item(pair, 1, "design-time ref type")?,
-                            "design-time ref type",
-                        )?,
-                        as_atom(
-                            item(pair, 2, "design-time ref value")?,
-                            "design-time ref value",
-                        )?,
-                        resolver,
-                    )?)
+                    let [version, ty, value] = as_list(payload, "design-time ref")? else {
+                        bail!("invalid design-time reference pair");
+                    };
+                    let type_id = as_atom(ty, "design-time ref type")?;
+                    let value_id = as_atom(value, "design-time ref value")?;
+                    if as_i64(version, "design-time ref version")? != 0
+                        || !is_uuid(type_id)
+                        || !is_uuid(value_id)
+                    {
+                        bail!("invalid design-time reference pair {type_id}.{value_id}");
+                    }
+                    TypedValueIr::StoredDesignTimeRef {
+                        type_id: type_id.to_owned(),
+                        value_id: value_id.to_owned(),
+                    }
                 }
                 DESIGN_TIME_REFERENCE_CLASS_ID => {
-                    let reference = as_list(payload, "md object ref")?;
-                    let uuid = as_atom(
-                        item(reference, 1, "md object ref uuid")?,
-                        "md object ref uuid",
-                    )?;
-                    let name = if uuid == NIL_UUID {
-                        String::new()
-                    } else {
-                        resolver.name_of(uuid).unwrap_or(uuid).to_owned()
+                    let [version, id] = as_list(payload, "md object ref")? else {
+                        bail!("invalid metadata reference");
                     };
-                    TypedValueIr::MdObjectRef(name)
+                    let uuid = as_atom(id, "md object ref uuid")?;
+                    if as_i64(version, "md object ref version")? != 1 || !is_uuid(uuid) {
+                        bail!("invalid metadata reference {uuid}");
+                    }
+                    TypedValueIr::StoredMdObjectRef(uuid.to_owned())
                 }
                 TYPE_DESCRIPTION_TYPE => TypedValueIr::TypeDescription(payload.clone()),
                 ACCOUNT_TYPE_TYPE => TypedValueIr::AccountType(
@@ -634,7 +830,7 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
                     }
                     let mut out = Vec::with_capacity(count);
                     for member in &members[1..] {
-                        out.push(decode_typed_value_brace(member, resolver)?);
+                        out.push(decode_stored_value(member)?);
                     }
                     TypedValueIr::FixedArray(out)
                 }
@@ -680,6 +876,13 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
         TypedValueIr::DateTime(dt) => {
             brace_list![Brace::str("D"), Brace::atom(parse_date_digits(dt)?)]
         }
+        TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(DESIGN_TIME_REF_TYPE),
+                brace_list![Brace::num(0), Brace::atom(type_id), Brace::atom(value_id)],
+            ]
+        }
         TypedValueIr::DesignTimeRef(text) => {
             let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
             brace_list![
@@ -688,13 +891,9 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
                 brace_list![Brace::num(0), Brace::uuid(&type_id), Brace::uuid(&value_id)],
             ]
         }
+        TypedValueIr::StoredMdObjectRef(uuid) => metadata_ref_uuid(uuid),
         TypedValueIr::MdObjectRef(full_name) => {
-            let uuid = if full_name.is_empty() {
-                NIL_UUID.to_owned()
-            } else {
-                resolve_uuid_or_explicit(full_name, resolver)?
-            };
-            metadata_ref_uuid(&uuid)
+            metadata_ref_uuid(&metadata_ref_id(full_name, resolver)?)
         }
         TypedValueIr::TypeDescription(pattern) => {
             brace_list![
@@ -731,6 +930,43 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
     })
 }
 
+// Standalone text conversion carries names. Indexed XML and EDT readers
+// bind them once, before a later rename can change their meaning.
+fn bind_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    if resolver.defer_command_names() {
+        return Ok(TypedValueIr::DesignTimeRef(text.to_owned()));
+    }
+    let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
+    if value_id != NIL_UUID
+        && explicit_design_time_pair(text).is_some()
+        && let Some((ty, target)) = resolver.local_reference_names(&type_id, &value_id)
+        && (ty.starts_with("EnumRef.") || target.starts_with("Enum."))
+    {
+        let owner = design_time_owner(ty).unwrap_or_else(|| ty.to_owned());
+        if !target.starts_with(&format!("{owner}.EnumValue.")) {
+            bail!("design-time value {value_id} does not belong to {owner} (type {type_id})");
+        }
+    }
+    Ok(TypedValueIr::StoredDesignTimeRef { type_id, value_id })
+}
+
+fn metadata_ref_id(text: &str, resolver: &dyn RefResolver) -> Result<String> {
+    if text.is_empty() {
+        Ok(NIL_UUID.to_owned())
+    } else {
+        resolve_uuid_or_explicit(text, resolver)
+    }
+}
+
+fn bind_metadata_ref(text: &str, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    if resolver.defer_command_names() {
+        return Ok(TypedValueIr::MdObjectRef(text.to_owned()));
+    }
+    Ok(TypedValueIr::StoredMdObjectRef(metadata_ref_id(
+        text, resolver,
+    )?))
+}
+
 pub fn decode_typed_value_xml(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
     if node
         .attr("xsi:nil")
@@ -745,8 +981,8 @@ pub fn decode_typed_value_xml(node: &XmlNode, resolver: &dyn RefResolver) -> Res
         Some("xs:boolean") => Ok(TypedValueIr::Bool(node.text.trim() == "true")),
         Some("xs:decimal") => Ok(TypedValueIr::Decimal(node.text.trim().to_owned())),
         Some("xs:dateTime") => Ok(TypedValueIr::DateTime(node.text.trim().to_owned())),
-        Some("xr:DesignTimeRef") => Ok(TypedValueIr::DesignTimeRef(node.text.trim().to_owned())),
-        Some("xr:MDObjectRef") => Ok(TypedValueIr::MdObjectRef(node.text.trim().to_owned())),
+        Some("xr:DesignTimeRef") => bind_design_time_ref(node.text.trim(), resolver),
+        Some("xr:MDObjectRef") => bind_metadata_ref(node.text.trim(), resolver),
         Some("v8:TypeDescription") => Ok(TypedValueIr::TypeDescription(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
@@ -807,6 +1043,11 @@ pub fn write_typed_value_xml(
                 escape_xml(dt)
             ));
         }
+        TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
+            let name = decode_design_time_ref(type_id, value_id, resolver)?;
+            let projected = TypedValueIr::DesignTimeRef(name);
+            write_typed_value_xml(out, indent, tag, &projected, resolver)?;
+        }
         TypedValueIr::DesignTimeRef(r) => {
             if r.is_empty() {
                 out.push_str(&format!(
@@ -818,6 +1059,11 @@ pub fn write_typed_value_xml(
                     escape_xml(r)
                 ));
             }
+        }
+        TypedValueIr::StoredMdObjectRef(uuid) => {
+            let name = resolve_name_or_raw(uuid, resolver)?;
+            let projected = TypedValueIr::MdObjectRef(name);
+            write_typed_value_xml(out, indent, tag, &projected, resolver)?;
         }
         TypedValueIr::MdObjectRef(r) => {
             if r.is_empty() {
@@ -874,6 +1120,27 @@ pub fn decode_link_by_type_brace(
     owner: OwnerContext<'_>,
     resolver: &dyn RefResolver,
 ) -> Result<Option<LinkByTypeIr>> {
+    project_link(read_link(node)?.as_ref(), owner, resolver)
+}
+
+pub(crate) type StoredLink = LinkByTypeIr<Vec<FieldSegment>>;
+pub(crate) type StoredChoice = ChoiceParameterLinkIr<Vec<FieldSegment>>;
+
+pub(crate) fn project_link(
+    link: Option<&StoredLink>,
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<Option<LinkByTypeIr>> {
+    link.map(|link| {
+        Ok(LinkByTypeIr {
+            data_path: project_data_path(&link.data_path, owner, resolver)?,
+            link_item: link.link_item.clone(),
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn read_link(node: &Brace) -> Result<Option<StoredLink>> {
     let fields = as_list(node, "LinkByType")?;
     let count = usize::try_from(as_i64(item(fields, 1, "LinkByType count")?, "LinkByType")?)
         .map_err(|_| anyhow!("negative LinkByType segment count"))?;
@@ -885,7 +1152,7 @@ pub fn decode_link_by_type_brace(
         .ok_or_else(|| anyhow!("short LinkByType"))?;
     let link_item = as_atom(item(fields, 2 + count, "LinkItem")?, "LinkItem")?.to_owned();
     Ok(Some(LinkByTypeIr {
-        data_path: decode_data_path(segments, owner, resolver)?,
+        data_path: read_data_path(segments)?,
         link_item,
     }))
 }
@@ -894,10 +1161,17 @@ pub fn encode_link_by_type_brace(
     link: Option<&LinkByTypeIr>,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
+    write_link(link, |path| encode_data_path(path, resolver))
+}
+
+pub(crate) fn write_link<P>(
+    link: Option<&LinkByTypeIr<P>>,
+    encode: impl FnOnce(&P) -> Result<Vec<Brace>>,
+) -> Result<Brace> {
     let Some(link) = link else {
         return Ok(brace_list![Brace::num(3), Brace::num(0), Brace::num(0)]);
     };
-    let segments = encode_data_path(&link.data_path, resolver)?;
+    let segments = encode(&link.data_path)?;
     let mut items = Vec::with_capacity(3 + segments.len());
     items.push(Brace::num(3));
     items.push(Brace::num(segments.len() as i64));
@@ -942,6 +1216,27 @@ pub fn decode_choice_parameter_links_brace(
     owner: OwnerContext<'_>,
     resolver: &dyn RefResolver,
 ) -> Result<Vec<ChoiceParameterLinkIr>> {
+    project_choices(&read_choices(node)?, owner, resolver)
+}
+
+pub(crate) fn project_choices(
+    links: &[StoredChoice],
+    owner: OwnerContext<'_>,
+    resolver: &dyn RefResolver,
+) -> Result<Vec<ChoiceParameterLinkIr>> {
+    links
+        .iter()
+        .map(|link| {
+            Ok(ChoiceParameterLinkIr {
+                name: link.name.clone(),
+                data_path: project_data_path(&link.data_path, owner, resolver)?,
+                value_change: link.value_change.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn read_choices(node: &Brace) -> Result<Vec<StoredChoice>> {
     let fields = as_list(node, "ChoiceParameterLinks")?;
     let count = usize::try_from(as_i64(
         item(fields, 1, "ChoiceParameterLinks count")?,
@@ -974,7 +1269,7 @@ pub fn decode_choice_parameter_links_brace(
         };
         out.push(ChoiceParameterLinkIr {
             name,
-            data_path: decode_data_path(segments, owner, resolver)?,
+            data_path: read_data_path(segments)?,
             value_change: change.to_owned(),
         });
         pos += 3 + seg_count;
@@ -989,10 +1284,17 @@ pub fn encode_choice_parameter_links_brace(
     links: &[ChoiceParameterLinkIr],
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
+    write_choices(links, |path| encode_data_path(path, resolver))
+}
+
+pub(crate) fn write_choices<P>(
+    links: &[ChoiceParameterLinkIr<P>],
+    encode: impl Fn(&P) -> Result<Vec<Brace>>,
+) -> Result<Brace> {
     let mut items = vec![Brace::num(5006), Brace::num(links.len() as i64)];
     for link in links {
         items.push(Brace::str(&link.name));
-        let segments = encode_data_path(&link.data_path, resolver)?;
+        let segments = encode(&link.data_path)?;
         items.push(Brace::num(segments.len() as i64));
         items.extend(segments);
         items.push(match link.value_change.as_str() {
@@ -1055,7 +1357,7 @@ pub fn write_choice_parameter_links_xml(
 
 pub fn decode_choice_parameters_brace(
     node: &Brace,
-    resolver: &dyn RefResolver,
+    _resolver: &dyn RefResolver,
 ) -> Result<Vec<ChoiceParameterIr>> {
     let fields = as_list(node, "ChoiceParameters")?;
     let count = usize::try_from(as_i64(
@@ -1069,7 +1371,7 @@ pub fn decode_choice_parameters_brace(
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let name = as_str(item(fields, 2 + 2 * idx, "param name")?, "param name")?.to_owned();
-        let value = decode_typed_value_brace(item(fields, 3 + 2 * idx, "param value")?, resolver)?;
+        let value = decode_stored_value(item(fields, 3 + 2 * idx, "param value")?)?;
         out.push(ChoiceParameterIr { name, value });
     }
     Ok(out)
@@ -1331,7 +1633,7 @@ fn decode_standard_attribute_bag(
         }
     };
     let fill_value = match values.get(bag::KEY_FILL_VALUE) {
-        Some(node) => decode_typed_value_brace(node, resolver)?,
+        Some(node) => decode_stored_value(node)?,
         None => TypedValueIr::Undefined,
     };
     // An empty-string StandardAttribute FillValue is normalized to the
@@ -1358,7 +1660,7 @@ fn decode_standard_attribute_bag(
         fill_from_filling_value,
         create_on_input,
         type_reduction_mode,
-        max_value: decode_typed_value_brace(get(bag::KEY_MAX_VALUE)?, resolver)?,
+        max_value: decode_stored_value(get(bag::KEY_MAX_VALUE)?)?,
         tool_tip: decode_localized_brace(payload(bag::KEY_TOOL_TIP)?, "ToolTip")?,
         extended_edit: flag(bag::KEY_EXTENDED_EDIT)?,
         format: decode_localized_brace(payload(bag::KEY_FORMAT)?, "Format")?,
@@ -1369,7 +1671,7 @@ fn decode_standard_attribute_bag(
         password_mode: flag(bag::KEY_PASSWORD_MODE)?,
         data_history,
         mark_negatives: flag(bag::KEY_MARK_NEGATIVES)?,
-        min_value: decode_typed_value_brace(get(bag::KEY_MIN_VALUE)?, resolver)?,
+        min_value: decode_stored_value(get(bag::KEY_MIN_VALUE)?)?,
         synonym: decode_localized_brace(payload(bag::KEY_SYNONYM)?, "Synonym")?,
         comment: text(bag::KEY_COMMENT)?,
         full_text_search: decode_enum_xml_str(
@@ -1817,10 +2119,7 @@ pub fn decode_characteristics_brace(
             types_from: types_from.clone(),
             key_field: field(8, &types_from)?,
             types_filter_field: field(6, &types_from)?,
-            types_filter_value: decode_typed_value_brace(
-                item(fields, 7, "TypesFilterValue")?,
-                resolver,
-            )?,
+            types_filter_value: decode_stored_value(item(fields, 7, "TypesFilterValue")?)?,
             data_path_field: field(9, &types_from)?,
             multiple_values_use_field: field(10, &types_from)?,
             values_from: values_from.clone(),
@@ -1858,9 +2157,15 @@ fn encode_characteristic_field(
             if !is_uuid(uuid) {
                 bail!("invalid unresolved characteristic field: {text}");
             }
+            if !from.is_empty() {
+                validate_field_input(from, text, resolver)?;
+            }
             brace_list![Brace::num(0), Brace::uuid(&uuid.to_ascii_lowercase())]
         }
-        _ => encode_field_ref(text, resolver)?,
+        _ => {
+            validate_field_input(from, text, resolver)?;
+            encode_field_ref(text, resolver)?
+        }
     };
     Ok(brace_list![Brace::num(1), field, Brace::num(0)])
 }
@@ -2085,7 +2390,10 @@ pub fn decode_common_attribute_content_brace(
         bail!("{label}: missing content header")
     };
     let count = usize::try_from(as_i64(count, label)?)?;
-    if as_i64(tag, label)? != layout::CONTENT_VERSION
+    let tag = as_i64(tag, label)?;
+    let legacy_v1 = tag == layout::LEGACY_CONTENT_VERSION;
+    let legacy_v2 = tag == layout::LEGACY_CONTENT_VERSION_2;
+    if (tag != layout::CONTENT_VERSION && !legacy_v1 && !legacy_v2)
         || count.checked_mul(layout::CONTENT_ITEM_WIDTH) != Some(entries.len())
     {
         bail!("{label}: invalid CommonAttribute content header or count");
@@ -2272,18 +2580,14 @@ pub fn decode_typed_value_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Res
                 .trim()
                 .to_owned(),
         )),
-        Some("core:ReferenceValue") => Ok(TypedValueIr::DesignTimeRef(
-            node.child_text("value")
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        )),
-        Some("core:MDObjectRefValue") => Ok(TypedValueIr::MdObjectRef(
-            node.child_text("value")
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        )),
+        Some("core:ReferenceValue") => bind_design_time_ref(
+            node.child_text("value").unwrap_or_default().trim(),
+            resolver,
+        ),
+        Some("core:MDObjectRefValue") => bind_metadata_ref(
+            node.child_text("value").unwrap_or_default().trim(),
+            resolver,
+        ),
         Some("core:TypeDescriptionValue") => {
             let inner = node.child("value").unwrap_or(node);
             Ok(TypedValueIr::TypeDescription(

@@ -56,7 +56,7 @@ macro_rules! wire {
 pub(crate) fn db_wire_spec(kind: ObjectKind) -> Option<&'static DbObjectWireSpec> {
     use ibcmd_format_schema::{
         business_process, chart_of_characteristic_types, data_processor, document_journal,
-        enum_object, exchange_plan, report, task,
+        enum_object, exchange_plan, queue, report, task,
     };
     Some(match kind {
         ObjectKind::ExchangePlan => wire!(
@@ -77,6 +77,7 @@ pub(crate) fn db_wire_spec(kind: ObjectKind) -> Option<&'static DbObjectWireSpec
         ObjectKind::Enum => wire!(Enum, enum_object),
         ObjectKind::DocumentJournal => wire!(DocumentJournal, document_journal),
         ObjectKind::Report => wire!(Report, report, report::BASE.revision.revision_tag, &[]),
+        ObjectKind::Queue => wire!(Queue, queue, queue::BASE.revision.revision_tag, &[]),
         ObjectKind::DataProcessor => wire!(
             DataProcessor,
             data_processor,

@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod brace;
+pub mod command_references;
 pub mod descriptor_patch;
 pub mod export;
 pub mod index;
@@ -682,6 +683,21 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
         self.0.index.generated_type_id(full_name)
     }
 
+    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
+        let index = &self.0.index;
+        let ty = index
+            .generated_types
+            .values()
+            .find(|ty| ty.type_id == type_id)?;
+        let value = self.name_of(value_id).or_else(|| {
+            index
+                .children
+                .iter()
+                .find_map(|(name, id)| (id == value_id).then_some(name.as_str()))
+        })?;
+        Some((&ty.name, value))
+    }
+
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
         types::predefined_item_id(kind, name, item, self.0).map(Some)
     }
@@ -732,6 +748,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
 
     fn predefined_item_name(&self, uuid: &str) -> Option<&str> {
         self.0.predefined(uuid)
+    }
+
+    fn predefined_item_in(&self, owner: &str, uuid: &str) -> Option<&str> {
+        self.0.predefined_in(owner, uuid)
     }
 
     fn base_design_time_owner(&self, type_id: &str) -> Option<&str> {
@@ -980,15 +1000,6 @@ fn compile_descriptor_with_layout(
         }
     }
     let element = doc.object()?;
-    if kind == "Configuration" {
-        // The declaration is a separate coordinate from the storage context.
-        if let Some(properties) = element.child("Properties") {
-            root::validate_interface_edition(
-                properties,
-                doc.root.attr("version").unwrap_or_default(),
-            )?;
-        }
-    }
     let object = ObjectXml {
         element,
         kind,
@@ -1002,9 +1013,25 @@ fn compile_descriptor_with_layout(
             .unwrap_or_default(),
         path: xml_path,
     };
+    let is_configuration = configuration_document.is_some();
+    let configuration_shape = if is_configuration {
+        Some(root::configuration_shape(&object, context)?)
+    } else {
+        None
+    };
+    if is_configuration {
+        // The declaration is a separate coordinate from the storage context.
+        if let Some(properties) = object.element.child("Properties") {
+            root::validate_interface_edition(
+                properties,
+                doc.root.attr("version").unwrap_or_default(),
+                configuration_shape.expect("configuration shape"),
+            )?;
+        }
+    }
     if let Some(document) = configuration_document.as_ref() {
         let older_layout =
-            root::configuration_shape(&object, context)? != root::ConfigurationShape::V76;
+            configuration_shape.expect("configuration shape") != root::ConfigurationShape::V76;
         ibcmd_xml::metadata::validate_configuration_v85_projection(
             document,
             &context.version,

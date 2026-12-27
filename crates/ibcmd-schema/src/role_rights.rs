@@ -34,7 +34,7 @@ pub fn is_action_like_nested_rights_category(category: &str) -> bool {
 }
 
 pub fn source_version_supported(version: &str) -> bool {
-    matches!(version, "2.20" | "2.21")
+    matches!(version, "2.20" | "2.21" | "2.22")
 }
 
 pub fn is_source_whitespace(byte: u8) -> bool {

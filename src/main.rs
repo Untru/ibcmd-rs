@@ -229,6 +229,7 @@ fn run(
                 }
             }
         }
+        Commands::Rows(command) => ibcmd_rs::commands::rows::run(command)?,
         Commands::Cf(args) => match ibcmd_rs::commands::cf::run(args) {
             Ok(report) => println!("{}", serde_json::to_string_pretty(&report)?),
             Err(error) => {
