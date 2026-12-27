@@ -1226,7 +1226,6 @@ fn explicit_catalog_edit_survives_reload() {
     fs::write(&*base, ibcmd_1c_text::decode_base64_mime(&source).unwrap()).unwrap();
     let tree = common::temp_dir("load-catalog-tree");
     let out = fresh_output("load-catalog-output", "cf");
-    let back = common::temp_dir("load-catalog-check");
     let export = |from: &Path, to: &Path| {
         let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .args(["--telemetry", "cf", "export", "--platform", "8.3.27.2214"])
@@ -1240,7 +1239,7 @@ fn explicit_catalog_edit_survives_reload() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
-    let load_edit = || {
+    let load_edit = |target: &Path| {
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .args([
                 "--telemetry",
@@ -1252,7 +1251,7 @@ fn explicit_catalog_edit_survives_reload() {
             ])
             .arg(&*base)
             .arg(&*tree)
-            .arg(&*out)
+            .arg(target)
             .output()
             .unwrap()
     };
@@ -1266,7 +1265,7 @@ fn explicit_catalog_edit_survives_reload() {
         );
         assert_ne!(original, invalid);
         fs::write(&path, invalid).unwrap();
-        let rejected = load_edit();
+        let rejected = load_edit(&out);
         assert!(!rejected.status.success(), "accepted overflowing {field}");
         assert!(
             String::from_utf8_lossy(&rejected.stderr).contains(field)
@@ -1281,7 +1280,7 @@ fn explicit_catalog_edit_survives_reload() {
     assert_ne!(original, edited);
     fs::write(&path, edited).unwrap();
     // A valid catalog edit must not be published if a sibling module lost a
-    // required flag. Restore just that module and retry on the same paths.
+    // required flag. Restore the module before trying the next invalid input.
     let before = fs::read(&*base).unwrap();
     for (module, value) in [
         ("CovServer_true", "true"),
@@ -1293,7 +1292,7 @@ fn explicit_catalog_edit_survives_reload() {
         let missing = saved.replacen(&flag, "", 1);
         assert_ne!(saved, missing, "{module}");
         fs::write(&module_path, missing).unwrap();
-        let refused = load_edit();
+        let refused = load_edit(&out);
         assert_eq!(refused.status.code(), Some(2), "{module}");
         let report: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
         let error = &report["errors"][0];
@@ -1308,23 +1307,44 @@ fn explicit_catalog_edit_survives_reload() {
         assert!(fs::read(&*base).unwrap() == before, "{module} changed base");
         fs::write(module_path, saved).unwrap();
     }
-    let result = load_edit();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    let check_reload = |target: &Path| {
+        let result = load_edit(target);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let back = common::temp_dir("load-catalog-check");
+        export(target, &back);
+        // Only ConfigDumpInfo depends on the new generation.
+        let content = |dir: &Path| {
+            let mut files = common::files(dir);
+            files.remove("ConfigDumpInfo.xml").unwrap();
+            files
+        };
+        assert!(content(&tree) == content(&back), "{}", target.display());
+    };
+    check_reload(&out);
+
+    // Explicit false is a second valid edit alongside the catalog change.
+    let server = tree.join("CommonModules/CovServer_true.xml");
+    let original = fs::read_to_string(&server).unwrap();
+    assert!(original.contains("<Server>true</Server>"));
+    let edited = original.replacen(
+        "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>",
+        "<ClientOrdinaryApplication>false</ClientOrdinaryApplication>",
+        1,
     );
-    export(&out, &back);
-    // ConfigDumpInfo tracks the changed generation of the edited object.
-    for dir in [&tree, &back] {
-        fs::remove_file(dir.join("ConfigDumpInfo.xml")).unwrap();
-    }
-    common::assert_tree_eq(&tree, &back);
+    assert_ne!(original, edited);
+    fs::write(server, edited).unwrap();
+    check_reload(&fresh_output("load-catalog-and-module", "cf"));
 }
 
 #[test]
 fn stored_scalar_forward_and_reverse_preserve_tree() {
-    use ibcmd_format_schema::{SlotAccounting, common_module};
+    use ibcmd_format_schema::{
+        RevisionSpec, SlotAccounting, common_module, information_register as ir,
+    };
     use ibcmd_restructure::brace::{Brace, parse_row};
 
     let coverage =
@@ -1354,32 +1374,55 @@ fn stored_scalar_forward_and_reverse_preserve_tree() {
         let tree = common::temp_dir("scalar-input");
         run("export", &base, &tree, None);
 
-        // Pin the original UUID and the entire stored row, including fields absent from XML.
-        let relative = "CommonModules/CovClientOrdinaryApplication_false.xml";
-        let native = fs::read(combined.join("native").join(relative)).unwrap();
-        let uuid = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&native)
-            .unwrap()
-            .uuid;
-        let module_row = |cf: &Path| {
-            let archive = packed_archive(cf);
-            let entry = archive.entries().iter().find(|e| e.name() == uuid).unwrap();
-            parse_row(plain_row(entry.payload()).as_bytes()).unwrap()
+        // Pin the original UUIDs and entire rows, including fields masked in XML.
+        let native_uuid = |relative: &str| {
+            let native = fs::read(combined.join("native").join(relative)).unwrap();
+            ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&native)
+                .unwrap()
+                .uuid
         };
-        let disabled = module_row(&base);
-        let mut enabled = disabled.clone();
-        let fields = enabled.as_list_mut().unwrap()[1].as_list_mut().unwrap();
-        let slot = |id| {
-            common_module::BASE
-                .revision
+        let module = native_uuid("CommonModules/CovClientOrdinaryApplication_false.xml");
+        let register_path = "InformationRegisters/CovMainFilterOnPeriod_true.xml";
+        let register = native_uuid(register_path);
+        let stored_rows = |cf: &Path| {
+            let archive = packed_archive(cf);
+            let row = |uuid: &str| {
+                let entry = archive.entries().iter().find(|e| e.name() == uuid).unwrap();
+                parse_row(plain_row(entry.payload()).as_bytes()).unwrap()
+            };
+            (row(&module), row(&register))
+        };
+        let slot = |revision: &RevisionSpec, id| {
+            revision
                 .slots
                 .iter()
                 .position(|s| *s == SlotAccounting::Field(id))
                 .unwrap()
         };
-        let ordinary = slot(common_module::F_CLIENT_ORDINARY_APPLICATION);
+        let initial = stored_rows(&base);
+        let mut changed = initial.clone();
+        let fields = changed.0.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        let module_slot = |id| slot(&common_module::BASE.revision, id);
+        let ordinary = module_slot(common_module::F_CLIENT_ORDINARY_APPLICATION);
         assert_eq!(fields[ordinary], Brace::flag(false));
-        assert_eq!(fields[slot(common_module::F_SERVER)], Brace::flag(false));
+        assert_eq!(
+            fields[module_slot(common_module::F_SERVER)],
+            Brace::flag(false)
+        );
         fields[ordinary] = Brace::flag(true);
+
+        // Nonperiodical hides the stored true bit. Only the period changes on disk.
+        let fields = changed.1.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        let revision = ir::owner_revision(fields[0].as_atom().unwrap(), fields.len()).unwrap();
+        let period = slot(revision, ir::F_PERIODICITY);
+        let period_value =
+            |name| Brace::atom(ir::PERIODICITY_VALUES.from_xml(Some(name)).unwrap().brace);
+        assert_eq!(fields[period], period_value("Nonperiodical"));
+        assert_eq!(
+            fields[slot(revision, ir::F_MAIN_FILTER_ON_PERIOD)],
+            Brace::flag(true)
+        );
+        fields[period] = period_value("Day");
 
         // Give each transition its own owner UUID. This checks every probe
         // in two CF updates per build, without mixing edits on one owner.
@@ -1418,8 +1461,9 @@ fn stored_scalar_forward_and_reverse_preserve_tree() {
         changes.push((path, edited, original));
         // The stored flag becomes visible when this register gains a period.
         // Exercise both projections in the same full-tree comparison.
-        let path = tree.join("InformationRegisters/CovMainFilterOnPeriod_true.xml");
+        let path = tree.join(register_path);
         let original = fs::read_to_string(&path).unwrap();
+        assert!(original.contains("<MainFilterOnPeriod>false</MainFilterOnPeriod>"));
         let edited = original
             .replacen(
                 ">Nonperiodical</InformationRegisterPeriodicity>",
@@ -1437,8 +1481,8 @@ fn stored_scalar_forward_and_reverse_preserve_tree() {
             let next = fresh_output("scalar-updated", "cf");
             let back = common::temp_dir("scalar-check");
             run("load", &tree, &next, Some(&base));
-            let expected = if reverse { &disabled } else { &enabled };
-            assert_eq!(&module_row(&next), expected, "{profile} reverse={reverse}");
+            let expected = if reverse { &initial } else { &changed };
+            assert_eq!(&stored_rows(&next), expected, "{profile} reverse={reverse}");
             run("export", &next, &back, None);
             for dir in [&tree, &back] {
                 let index = dir.join("ConfigDumpInfo.xml");
