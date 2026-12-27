@@ -264,15 +264,18 @@ fn contextual_extension_load_keeps_external_reference_values_exact() {
     common::assert_tree_eq(&tree, &back);
 }
 
-/// Every entry of the container at `path` by name, packed as stored.
-fn packed_entries(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-    let archive = ibcmd_cf::archive::decode_packed_archive(
+fn packed_archive(path: &Path) -> ibcmd_cf::archive::PackedCfArchive {
+    ibcmd_cf::archive::decode_packed_archive(
         fs::File::open(path).unwrap(),
         ibcmd_core::limits::ResourceLimits::for_input_bytes(fs::metadata(path).unwrap().len()),
         ibcmd_core::artifact::StorageProfileId::parse("storage:cf-cli").unwrap(),
     )
-    .unwrap();
-    ibcmd_rs::external::export::entries_of(&archive)
+    .unwrap()
+}
+
+/// Every entry of the container at `path` by name, packed as stored.
+fn packed_entries(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    ibcmd_rs::external::export::entries_of(&packed_archive(path))
         .into_iter()
         .collect()
 }
@@ -1321,6 +1324,9 @@ fn explicit_catalog_edit_survives_reload() {
 
 #[test]
 fn stored_scalar_forward_and_reverse_preserve_tree() {
+    use ibcmd_format_schema::{SlotAccounting, common_module};
+    use ibcmd_restructure::brace::{Brace, parse_row};
+
     let coverage =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures/coverage");
     for profile in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
@@ -1347,6 +1353,34 @@ fn stored_scalar_forward_and_reverse_preserve_tree() {
         };
         let tree = common::temp_dir("scalar-input");
         run("export", &base, &tree, None);
+
+        // Pin the original UUID and the entire stored row, including fields absent from XML.
+        let relative = "CommonModules/CovClientOrdinaryApplication_false.xml";
+        let native = fs::read(combined.join("native").join(relative)).unwrap();
+        let uuid = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&native)
+            .unwrap()
+            .uuid;
+        let module_row = |cf: &Path| {
+            let archive = packed_archive(cf);
+            let entry = archive.entries().iter().find(|e| e.name() == uuid).unwrap();
+            parse_row(plain_row(entry.payload()).as_bytes()).unwrap()
+        };
+        let disabled = module_row(&base);
+        let mut enabled = disabled.clone();
+        let fields = enabled.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        let slot = |id| {
+            common_module::BASE
+                .revision
+                .slots
+                .iter()
+                .position(|s| *s == SlotAccounting::Field(id))
+                .unwrap()
+        };
+        let ordinary = slot(common_module::F_CLIENT_ORDINARY_APPLICATION);
+        assert_eq!(fields[ordinary], Brace::flag(false));
+        assert_eq!(fields[slot(common_module::F_SERVER)], Brace::flag(false));
+        fields[ordinary] = Brace::flag(true);
+
         // Give each transition its own owner UUID. This checks every probe
         // in two CF updates per build, without mixing edits on one owner.
         let mut changes = Vec::new();
@@ -1403,6 +1437,8 @@ fn stored_scalar_forward_and_reverse_preserve_tree() {
             let next = fresh_output("scalar-updated", "cf");
             let back = common::temp_dir("scalar-check");
             run("load", &tree, &next, Some(&base));
+            let expected = if reverse { &disabled } else { &enabled };
+            assert_eq!(&module_row(&next), expected, "{profile} reverse={reverse}");
             run("export", &next, &back, None);
             for dir in [&tree, &back] {
                 let index = dir.join("ConfigDumpInfo.xml");
