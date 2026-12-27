@@ -214,7 +214,12 @@ field. File full imports have one exception. When the sole edit removes
 and the exact round-trip refusal for that catalog alone. The same message
 can occur with a present value. It proves rejection of that tree and
 does not establish a platform rule for missing fields. An empty element
-does not qualify. The driver requires an unchanged snapshot, including
+does not qualify for this exception. For a full File or PostgreSQL import
+of an empty catalog scalar, the compiler must identify that exact field
+with `expected one scalar`. The driver checks that the requested element
+occurs once and is empty, with no attributes or child elements.
+
+The driver requires an unchanged snapshot, including
 pending data, and an unchanged active export. An unexpected command error or unsupported
 operation cannot count as a verified refusal. These controls follow the
 project's current contract. They supply no independent platform reference

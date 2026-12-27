@@ -16,6 +16,8 @@ import subprocess
 from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
+from db_acceptance_adapters import catalog_refusal
+
 
 class SqlOperationError(ValueError):
     """Only fixed diagnostics may reach the report. Never include output, arguments or SQL."""
@@ -278,6 +280,10 @@ class SqlAdapter:
         if result.returncode or data.get("ok") is False:
             if (allow_refusal and result.returncode and data.get("ok") is False
                     and data.get("operation") in ("infobase config import", "infobase config import files")):
+                if (self.pg and expected_field and args[:3] == ("infobase", "config", "import")
+                        and len(args) == 4 and data["operation"] == "infobase config import"
+                        and catalog_refusal(args[3], expected_field, data.get("error"))):
+                    return "invalid_input"
                 return refusal(data, expected_field)
             if (data.get("operation") == "infobase config apply" and data.get("ok") is False
                     and any(reason in str(data.get("error")) for reason in (

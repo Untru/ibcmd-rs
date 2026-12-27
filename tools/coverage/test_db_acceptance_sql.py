@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import db_acceptance_sql as sql
+import property_pilot as pilot
 
 
 class SqlAcceptance(unittest.TestCase):
@@ -351,6 +352,39 @@ class SqlAcceptance(unittest.TestCase):
                         db.stage(db.work, partial, expected_field="Autonumbering")
                     with self.assertRaises(NotImplementedError):
                         db.stage(db.work, partial)
+
+    def test_full_postgres_empty_check_unique_requires_matching_input_and_diagnostic(self):
+        db = self.adapter(pg=True)
+        db.check_input = Mock()
+        db.snapshot = Mock(return_value={"marker": "m"})
+        db.binary = Path("verified")
+        db.env, db.target = {}, []
+        self.run_process.side_effect = None
+        self.run_process.return_value = subprocess.CompletedProcess([], 1)
+        source = db.work / "edited"
+        error = ("не удалось загрузить дерево поверх конфигурации файловой базы: "
+                 "failed to compile the edited objects: expected one scalar CheckUnique")
+        empty = "<CheckUnique></CheckUnique>"
+
+        def stage(prop=empty, message=error, field="CheckUnique", partial=None):
+            xml = ('<MetaDataObject xmlns="test"><Catalog><Properties><Name>CovTemplate</Name>'
+                   f'{prop}</Properties></Catalog></MetaDataObject>')
+            operation = "infobase config import" + (" files" if partial else "")
+            receipt = dict(operation=operation, ok=False, error=message)
+            with patch.object(Path, "is_file", return_value=True), \
+                    patch.object(Path, "read_text", return_value=sql.json.dumps(receipt)), \
+                    patch.object(Path, "read_bytes", autospec=True, return_value=xml.encode()) as read:
+                result = db.stage(source, partial=partial, expected_field=field)
+                read.assert_called_once_with(source / pilot.CATALOG)
+                return result
+
+        self.assertEqual(stage(), "invalid_input")
+        for change in (dict(message=error.replace("CheckUnique", "Autonumbering")),
+                       dict(field="Autonumbering"), dict(prop="<CheckUnique>false</CheckUnique>"),
+                       dict(prop=""), dict(prop=empty * 2), dict(partial=pilot.CATALOG),
+                       dict(message=error.replace("expected one scalar CheckUnique", "disk full"))):
+            with self.subTest(change=change), self.assertRaises(NotImplementedError):
+                stage(**change)
 
     def test_full_import_refusal_reports_only_the_failed_step(self):
         db = self.adapter(pg=True)

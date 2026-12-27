@@ -79,6 +79,55 @@ class FileAcceptance(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(adapters.FileCommandError):
                 stage(**change)
 
+    def test_full_catalog_empty_scalar_requires_matching_input_and_compile_error(self):
+        from db_acceptance import cases
+        import property_pilot as pilot
+
+        matrix = list(cases())
+        prefix = "[ERROR] не удалось загрузить дерево поверх конфигурации файловой базы: "
+        summary = "[ERROR] Импорт конфигурации из XML завершен с ошибкой"
+        legacy = (prefix + "the loaded file does not export back to the edited tree -- "
+                  "the compiler does not write these faithfully yet, so nothing was written: "
+                  + pilot.CATALOG)
+        for index, field, old in ((17, "CheckUnique", "true"), (20, "CheckUnique", "false"),
+                                  (23, "Autonumbering", "true"), (26, "Autonumbering", "false"),
+                                  (29, "CodeLength", "9"), (32, "CodeLength", "11"),
+                                  (35, "LevelCount", "2"), (38, "LevelCount", "3")):
+            case = matrix[index]
+            self.assertEqual(case, pilot.Case("full_file", field, old, ""))
+            original = ('<MetaDataObject xmlns="test"><Catalog><Properties><Name>CovTemplate</Name>\n'
+                        f'<{field}>{old}</{field}>\n</Properties></Catalog></MetaDataObject>').encode()
+            with patch.object(Path, "read_bytes", return_value=original), \
+                    patch.object(Path, "write_bytes") as write:
+                pilot.edit(self.source, case)
+            edited, = write.call_args.args
+            empty = f"<{field}></{field}>".encode()
+            self.assertIn(empty, edited)
+            error = prefix + "failed to compile the edited objects: expected one scalar " + field
+            other = "Autonumbering" if field == "CheckUnique" else "CheckUnique"
+
+            def stage(data=edited, message=error, expected=field, partial=None):
+                self.run_process.return_value = reply(4294967295, stderr=f"{message}\n{summary}\n")
+                with patch.object(Path, "read_bytes", autospec=True, return_value=data) as read:
+                    result = self.db.stage(self.source, partial=partial, expected_field=expected)
+                    read.assert_called_once_with(self.source / pilot.CATALOG)
+                    return result
+
+            with self.subTest(index=index):
+                self.assertEqual(stage(), "invalid_input")
+            nil = f'<{field} xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/>'
+            nested = f"<{field}><Value/></{field}>"
+            for change in (dict(data=original), dict(data=edited.replace(empty, b"")),
+                           dict(data=edited.replace(empty, empty * 2)),
+                           dict(data=edited.replace(empty, nil.encode())),
+                           dict(data=edited.replace(empty, nested.encode())),
+                           dict(expected=other), dict(expected=None), dict(partial=pilot.CATALOG),
+                           dict(message=error.replace(field, other)), dict(message=legacy),
+                           dict(message=error + "\n[ERROR] disk full"),
+                           dict(message=prefix + "expected one scalar " + field)):
+                with self.subTest(index=index, change=change), self.assertRaises(adapters.FileCommandError):
+                    stage(**change)
+
     def test_other_failures_are_not_expected_refusals(self):
         for error in ("Catalog: missing required property <CheckUnique>",
                       "Catalog: missing required property <CodeLength>\n[ERROR] disk full"):
