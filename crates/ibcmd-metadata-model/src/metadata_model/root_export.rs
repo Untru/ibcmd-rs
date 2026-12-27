@@ -1582,11 +1582,14 @@ mod tests {
             };
             let original = export_descriptor("Configuration", &row, &export)?;
             assert!(original.contains("<DefaultRoles/>"));
+            let omitted = original.replacen("<DefaultRoles/>", "", 1);
+            let omitted = MetadataXml::parse(omitted.as_bytes())?;
             let mut active = deflate_raw(&row)?;
 
             // Edit the previous row, including a shorter list with the same first role.
             for (roles, expected) in [
                 (&["Writer", "Reader"][..], Some(writer)),
+                (&["Reader", "Missing"], None),
                 (&["Reader", "Writer"], Some(reader)),
                 (&["Reader"], Some(reader)),
                 (&[], Some(NIL_UUID)),
@@ -1638,6 +1641,8 @@ mod tests {
                 active = blob.clone();
                 patch_configuration_default_roles(&doc, &mut blob, &source)?;
                 assert_eq!(blob, active, "{shape:?} repeated {roles:?}");
+                patch_configuration_default_roles(&omitted, &mut blob, &source)?;
+                assert_eq!(blob, active, "{shape:?} omitted after {roles:?}");
             }
         }
         Ok(())
