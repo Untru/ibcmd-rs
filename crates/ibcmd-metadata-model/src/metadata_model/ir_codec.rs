@@ -520,24 +520,6 @@ pub(crate) fn parse_export_element(xml: &str) -> Result<Element> {
         .ok_or_else(|| anyhow!("encoded metadata XML missing root object element"))
 }
 
-/// Placeholder resolver used exclusively during the first-pass `object_names`
-/// scan, before the cross-object `NameIndex` exists. It satisfies custom
-/// `StyleItem` UUID references structurally while full export uses
-/// `ExportResolver(&context.names)` and fails closed on dangling UUIDs.
-#[derive(Default)]
-struct NamesPassStyleResolver(std::cell::OnceCell<String>);
-
-impl RefResolver for NamesPassStyleResolver {
-    fn uuid_of(&self, _full_name: &str) -> Option<&str> {
-        None
-    }
-
-    fn name_of(&self, uuid: &str) -> Option<&str> {
-        // A style or palette descriptor has a single typed value.
-        (self.0.get_or_init(|| uuid.to_owned()) == uuid).then_some("StyleItem.__pending__")
-    }
-}
-
 pub(crate) struct RawUnresolvedResolver;
 
 impl RefResolver for RawUnresolvedResolver {
@@ -612,12 +594,9 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             row,
             db_wire_spec(kind).expect("registered DB descriptor"),
         )?,
-        IrCodec::StyleItem | IrCodec::PaletteColor => decode_row_ir(
-            codec,
-            row,
-            ProfileId::V8_5_1,
-            &NamesPassStyleResolver::default(),
-        )?,
+        IrCodec::StyleItem | IrCodec::PaletteColor => {
+            decode_row_ir(codec, row, ProfileId::V8_5_1, &RawUnresolvedResolver)?
+        }
         IrCodec::Constant => {
             decode_constant_row_for_export(row, ProfileId::V8_3_27, &RawUnresolvedResolver)?
         }
@@ -634,6 +613,64 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
         _ => decode_row_ir(codec, row, ProfileId::V8_3_27, &RawUnresolvedResolver)?,
     };
     object.names()
+}
+
+/// Style rows keep the physical value until the name index is complete.
+pub struct StyleDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl StyleDescriptor {
+    pub fn prepare(kind: &str, row: &Brace, version: &str) -> Result<(export::ObjectNames, Self)> {
+        let profile = super::profile_for_version(version)?;
+        let Some(codec @ (IrCodec::StyleItem | IrCodec::PaletteColor)) = for_kind(kind) else {
+            bail!("expected StyleItem or PaletteColor, got {kind}");
+        };
+        let object = decode_row_ir(codec, row, profile, &RawUnresolvedResolver)?;
+        Ok((object.names()?, Self { object, profile }))
+    }
+
+    pub fn diagnostics(
+        &self,
+        index: &export::NameIndex,
+        row: usize,
+    ) -> Vec<super::command_references::Diagnostic> {
+        use ibcmd_ir::ir::{ColorIr, FontReference, IrValue, StyleValueIr};
+        self.object
+            .fields
+            .iter()
+            .filter_map(|(&field, value)| {
+                let target = match value {
+                    IrValue::Color(ColorIr::StyleUuid(uuid))
+                    | IrValue::StyleValue(StyleValueIr::Color(ColorIr::StyleUuid(uuid))) => uuid,
+                    IrValue::StyleValue(StyleValueIr::Font(font)) => {
+                        let Some(FontReference::StyleUuid(uuid)) = &font.reference else {
+                            return None;
+                        };
+                        uuid
+                    }
+                    _ => return None,
+                };
+                super::command_references::check_target(
+                    index,
+                    row,
+                    &self.object.uuid,
+                    field,
+                    target,
+                    "StyleItem",
+                )
+            })
+            .collect()
+    }
+
+    pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &super::ExportResolver(&context.names),
+        )
+    }
 }
 
 /// A command needs the complete name index only for projection. Its IR
@@ -757,7 +794,6 @@ pub struct DeferredDescriptor {
     handler_module: Option<String>,
     attribute_fields: Vec<(FieldId, Brace)>,
     picture_lookup: bool,
-    style_uuid: Option<String>,
     profile: ProfileId,
 }
 
@@ -768,7 +804,6 @@ impl DeferredDescriptor {
         self.attribute_fields.len()
             + usize::from(self.handler_module.is_some())
             + usize::from(self.picture_lookup)
-            + usize::from(self.style_uuid.is_some())
     }
 
     /// These codecs can preserve every unresolved reference, without
@@ -782,11 +817,7 @@ impl DeferredDescriptor {
             handler: matches!(codec, IrCodec::ScheduledJob | IrCodec::EventSubscription),
             ..Default::default()
         };
-        let style = NamesPassStyleResolver::default();
         let object = match codec {
-            IrCodec::StyleItem | IrCodec::PaletteColor => {
-                decode_row_ir(codec, row, profile, &style)
-            }
             IrCodec::Subsystem => {
                 ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
             }
@@ -809,7 +840,6 @@ impl DeferredDescriptor {
             names,
             Self {
                 object,
-                style_uuid: style.0.into_inner(),
                 handler_module: capture.module.into_inner(),
                 attribute_fields: capture.attribute_fields.into_inner(),
                 picture_lookup: capture.picture_lookup.get(),
@@ -831,27 +861,6 @@ impl DeferredDescriptor {
                 &self.attribute_fields,
                 &resolver,
             )?;
-        }
-        if let Some(uuid) = &self.style_uuid {
-            use ibcmd_ir::ir::{ColorIr, StyleValueIr};
-            let full = names
-                .name(uuid)
-                .ok_or_else(|| anyhow!("unresolved StyleItem uuid {uuid}"))?;
-            let name = full
-                .strip_prefix("StyleItem.")
-                .ok_or_else(|| anyhow!("{full} is not a StyleItem"))?;
-            for value in object.to_mut().fields.values_mut() {
-                match value {
-                    IrValue::Color(ColorIr::Style(s))
-                    | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Style(s))) => {
-                        name.clone_into(s)
-                    }
-                    IrValue::StyleValue(StyleValueIr::Font(font)) => {
-                        font.reference = Some(format!("style:{name}"))
-                    }
-                    _ => {}
-                }
-            }
         }
         if !object.child_uuids.is_empty() && object.kind == ObjectKind::Subsystem {
             let children = ibcmd_ir::brace_codec::subsystem_child_names(&object, &resolver)?;
