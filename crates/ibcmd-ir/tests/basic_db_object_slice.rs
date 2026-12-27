@@ -1666,6 +1666,379 @@ fn historical_document_revisions_decode_declaratively() {
     assert!(dec_34.get(F_INPUT_BY_STRING).is_some());
 }
 
+struct BeforeFieldIndex;
+
+impl ibcmd_ir::RefResolver for BeforeFieldIndex {
+    fn defer_indexed_fields(&self) -> bool {
+        true
+    }
+    fn name_of(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn uuid_of(&self, _: &str) -> Option<&str> {
+        None
+    }
+}
+
+#[test]
+fn catalog_fields_bind_after_indexing_and_reject_same_named_foreign_fields() {
+    use ibcmd_ir::db_object_codec::resolve_indexed_fields;
+    const OWN: &str = "Catalog.DemoItems.Attribute.SkuCode";
+    const OTHER: &str = "Document.DemoOrders.Attribute.SkuCode";
+    const MISSING: &str = "30000000-0000-4000-8000-000000000999";
+    for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {
+        let mut index = demo_resolver();
+        let source = make_catalog_xml(version).replacen(
+            "<InputByString>",
+            &format!("<InputByString>\r\n\t\t\t\t<xr:Field>{OWN}</xr:Field>"),
+            1,
+        );
+        let catalog = decode_metadata_xml_with_resolver(
+            source.as_bytes(),
+            ObjectKind::Catalog,
+            profile,
+            true,
+            &index,
+        )
+        .unwrap();
+        let document = decode_metadata_xml_with_resolver(
+            make_document_xml(version)
+                .replacen("<Name>TotalAmount</Name>", "<Name>SkuCode</Name>", 1)
+                .as_bytes(),
+            ObjectKind::Document,
+            profile,
+            true,
+            &index,
+        )
+        .unwrap();
+        let sku = |object: &IrObject| {
+            object
+                .children
+                .iter()
+                .find(|child| child.name() == "SkuCode")
+                .unwrap()
+                .uuid
+                .clone()
+        };
+        let own = sku(&catalog);
+        let other = sku(&document);
+        index.insert(OWN, &own);
+        index.insert(OTHER, &other);
+        let encode = |object: &IrObject| {
+            encode_catalog_row(object, profile, DbWriteCompat::Modern8_3_27, &index)
+        };
+        let row = encode(&catalog).unwrap();
+        let mut pending = decode_catalog_row(&row, profile, &BeforeFieldIndex).unwrap();
+        assert!(matches!(
+            pending.get(F_INPUT_BY_STRING),
+            Some(IrValue::Pending(_))
+        ));
+        let mut copy = catalog.clone();
+        copy.set(
+            F_INPUT_BY_STRING,
+            pending.get(F_INPUT_BY_STRING).unwrap().clone(),
+        );
+        assert_eq!(encode(&copy).unwrap(), row);
+        resolve_indexed_fields(&mut pending, &index).unwrap();
+        assert_eq!(
+            pending.get(F_INPUT_BY_STRING),
+            catalog.get(F_INPUT_BY_STRING)
+        );
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&pending, profile, &index).unwrap(),
+            source
+        );
+
+        let serialized = ibcmd_restructure::brace::serialize(&row);
+        let original = format!("{{0,{own}}}");
+        assert_eq!(serialized.matches(&original).count(), 1);
+        for (uuid, target) in [(other.as_str(), OTHER), (MISSING, MISSING)] {
+            // Only the reference changes. The declaration remains in the catalog.
+            let corrupt = parse_row(
+                serialized
+                    .replace(&original, &format!("{{0,{uuid}}}"))
+                    .as_bytes(),
+            )
+            .unwrap();
+            let mut pending = decode_catalog_row(&corrupt, profile, &BeforeFieldIndex).unwrap();
+            for error in [
+                decode_catalog_row(&corrupt, profile, &index).unwrap_err(),
+                resolve_indexed_fields(&mut pending, &index).unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.downcast_ref::<InvalidWireValue>(),
+                    Some(&InvalidWireValue::FieldReference {
+                        owner: "Catalog.DemoItems".into(),
+                        target: target.into(),
+                    })
+                );
+            }
+        }
+        for field in [
+            OTHER,
+            "Catalog.DemoItems2.StandardAttribute.Code",
+            "Catalog.DemoItems.Form.ItemForm",
+        ] {
+            let mut invalid = catalog.clone();
+            invalid.set(
+                F_INPUT_BY_STRING,
+                IrValue::FieldRefList(vec![field.to_owned()]),
+            );
+            assert!(encode(&invalid).unwrap_err().is::<InvalidWireValue>());
+        }
+    }
+}
+
+#[test]
+fn section_paths_preserve_both_segments_and_check_each_link_after_indexing() {
+    use ibcmd_format_schema::basic_feature::F_CHOICE_PARAMETER_LINKS;
+    use ibcmd_ir::db_object_codec::resolve_indexed_fields;
+    const SECTION: &str = "10000000-0000-4000-8000-000000000201";
+    const CODE: &str = "10000000-0000-4000-8000-000000000221";
+    const OTHER_CODE: &str = "90000000-0000-4000-8000-000000000221";
+    let mut index = demo_resolver();
+    let section = "Catalog.DemoItems.TabularSection.Barcodes";
+    let code = format!("{section}.Attribute.Code");
+    index.insert(section, SECTION);
+    index.insert(&code, CODE);
+    index.insert(
+        "Catalog.DemoItems.TabularSection.Alternate.Attribute.Code",
+        OTHER_CODE,
+    );
+    for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {
+        let xml = make_catalog_xml(version);
+        let mut catalog = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Catalog,
+            profile,
+            true,
+            &index,
+        )
+        .unwrap();
+        let attr = catalog
+            .children
+            .iter_mut()
+            .find(|c| c.kind == ObjectKind::CatalogAttribute)
+            .unwrap();
+        attr.set(
+            F_LINK_BY_TYPE,
+            IrValue::LinkByType(Some(LinkByTypeIr {
+                data_path: code.clone(),
+                link_item: "2".into(),
+            })),
+        );
+        attr.set(
+            F_CHOICE_PARAMETER_LINKS,
+            IrValue::ChoiceParameterLinks(vec![ChoiceParameterLinkIr {
+                name: "Filter.Code".into(),
+                data_path: code.clone(),
+                value_change: "DontChange".into(),
+            }]),
+        );
+        let encode = |object: &IrObject| {
+            encode_catalog_row(object, profile, DbWriteCompat::Modern8_3_27, &index).unwrap()
+        };
+        let row = encode(&catalog);
+        let mut pending = decode_catalog_row(&row, profile, &BeforeFieldIndex).unwrap();
+        // The two stored links can be copied back before completing the index.
+        let mut copy = catalog.clone();
+        for id in [F_LINK_BY_TYPE, F_CHOICE_PARAMETER_LINKS] {
+            let value = pending.children[0].get(id).unwrap();
+            assert!(matches!(value, IrValue::Pending(_)));
+            copy.children[0].set(id, value.clone());
+        }
+        assert_eq!(encode(&copy), row);
+        resolve_indexed_fields(&mut pending, &index).unwrap();
+        assert_eq!(encode(&pending), row);
+        let serialized = ibcmd_restructure::brace::serialize(&row);
+        let field = format!("{{0,{CODE}}}");
+        assert_eq!(serialized.matches(&field).count(), 2);
+        for (position, _) in serialized.match_indices(&field) {
+            let mut changed = serialized.clone();
+            changed.replace_range(
+                position..position + field.len(),
+                &format!("{{0,{OTHER_CODE}}}"),
+            );
+            let changed = parse_row(changed.as_bytes()).unwrap();
+            let mut deferred = decode_catalog_row(&changed, profile, &BeforeFieldIndex).unwrap();
+            for error in [
+                resolve_indexed_fields(&mut deferred, &index).unwrap_err(),
+                decode_catalog_row(&changed, profile, &index).unwrap_err(),
+            ] {
+                assert!(matches!(error.downcast_ref::<InvalidWireValue>(),
+                    Some(InvalidWireValue::FieldReference { owner, .. }) if owner == section));
+            }
+        }
+    }
+}
+
+#[test]
+fn characteristic_fields_use_their_own_source_even_for_relative_markers() {
+    use ibcmd_ir::typed_value::{decode_characteristics_brace, encode_characteristics_brace};
+    let mut index = demo_resolver();
+    for (n, name) in [
+        "Catalog.TypeSource",
+        "Catalog.ValueSource",
+        "Catalog.TypeSource.Attribute.Text",
+        "Catalog.ValueSource.Attribute.Text",
+    ]
+    .iter()
+    .enumerate()
+    {
+        index.insert(*name, format!("60000000-0000-4000-8000-{n:012}"));
+    }
+    let mut group = CharacteristicIr {
+        types_from: "Catalog.TypeSource".into(),
+        key_field: "Catalog.TypeSource.StandardAttribute.Ref".into(),
+        types_filter_field: "-1".into(),
+        types_filter_value: TypedValueIr::Undefined,
+        data_path_field: "Catalog.TypeSource.Attribute.Text".into(),
+        multiple_values_use_field: "-1".into(),
+        values_from: "Catalog.ValueSource".into(),
+        object_field: "Catalog.ValueSource.StandardAttribute.Owner".into(),
+        type_field: "-1".into(),
+        value_field: "Catalog.ValueSource.Attribute.Text".into(),
+        multiple_values_key_field: "-1".into(),
+        multiple_values_order_field: "-1".into(),
+    };
+    let encode = |group: &CharacteristicIr| {
+        encode_characteristics_brace(std::slice::from_ref(group), &index)
+    };
+    let stored = encode(&group).unwrap();
+    assert_eq!(
+        decode_characteristics_brace(&stored, &index).unwrap(),
+        [group.clone()]
+    );
+    for input in [
+        "Catalog.TypeSource.Attribute.Text",
+        "Catalog.TypeSource.StandardAttribute.Description",
+        "Catalog.ValueSource.TabularSection.Missing.StandardAttribute.Description",
+    ] {
+        group.value_field = input.into();
+        let error = encode(&group).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<InvalidWireValue>(),
+            Some(&InvalidWireValue::FieldReference {
+                owner: group.values_from.clone(),
+                target: input.into(),
+            })
+        );
+    }
+}
+
+#[test]
+fn external_dimension_paths_and_accounting_classes_remain_raw() {
+    use ibcmd_ir::typed_value::{OwnerContext, decode_data_path, encode_data_path};
+    let mut resolver = MapResolver::default();
+    let owner = OwnerContext {
+        kind: "InformationRegister",
+        full_name: "InformationRegister.Rates",
+    };
+    let external = "InformationRegister.Prices.Dimension.Value";
+    let id = "60000000-0000-4000-8000-000000000070";
+    let stored = encode_data_path(&format!("0:{id}"), &resolver).unwrap();
+    assert!(
+        decode_data_path(&stored, owner, &resolver)
+            .unwrap_err()
+            .is::<InvalidWireValue>()
+    );
+    resolver.insert(external, id);
+    assert_eq!(
+        decode_data_path(&stored, owner, &resolver).unwrap(),
+        format!("0:{id}")
+    );
+    // A path into a different descriptor keeps the entire raw chain.
+    let owner = OwnerContext {
+        kind: "Catalog",
+        full_name: "Catalog.DemoItems",
+    };
+    let section = "10000000-0000-4000-8000-000000000201";
+    resolver.insert("Catalog.DemoItems.TabularSection.Barcodes", section);
+    let raw = format!("0:{section}/0:{id}");
+    let stored = encode_data_path(&raw, &resolver).unwrap();
+    assert_eq!(decode_data_path(&stored, owner, &resolver).unwrap(), raw);
+    let owner = OwnerContext {
+        kind: "AccountingRegister",
+        full_name: "AccountingRegister.GL",
+    };
+    for prefix in ["ExtDimension", "ExtDimensionType"] {
+        for n in 1..=3 {
+            let path = format!("AccountingRegister.GL.StandardAttribute.{prefix}{n}");
+            let stored = encode_data_path(&path, &resolver).unwrap();
+            let raw = decode_data_path(&stored, owner, &resolver).unwrap();
+            assert!(raw.starts_with(&format!("{}:", n - 1)));
+            assert_eq!(encode_data_path(&raw, &resolver).unwrap(), stored);
+        }
+    }
+}
+
+#[test]
+fn catalog_links_check_relative_marker_owners_before_writing() {
+    use ibcmd_format_schema::basic_feature::F_CHOICE_PARAMETER_LINKS;
+    let mut index = demo_resolver();
+    index.insert(
+        "Catalog.Other.Attribute.Text",
+        "60000000-0000-4000-8000-000000000070",
+    );
+    for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {
+        let base = decode_metadata_xml_with_resolver(
+            make_catalog_xml(version).as_bytes(),
+            ObjectKind::Catalog,
+            profile,
+            true,
+            &index,
+        )
+        .unwrap();
+        for standard in [false, true] {
+            for choice in [false, true] {
+                let encode = |path: &str| {
+                    let mut catalog = base.clone();
+                    let link = LinkByTypeIr {
+                        data_path: path.into(),
+                        link_item: "1".into(),
+                    };
+                    let links = vec![ChoiceParameterLinkIr {
+                        name: "Filter.Owner".into(),
+                        data_path: path.into(),
+                        value_change: "Clear".into(),
+                    }];
+                    if standard {
+                        let Some(IrValue::StandardAttributes(attrs)) =
+                            catalog.fields.get_mut(&F_STANDARD_ATTRIBUTES)
+                        else {
+                            panic!("missing standard attributes")
+                        };
+                        if choice {
+                            attrs[0].choice_parameter_links = links;
+                        } else {
+                            attrs[0].link_by_type = Some(link);
+                        }
+                    } else if choice {
+                        catalog.children[0].set(
+                            F_CHOICE_PARAMETER_LINKS,
+                            IrValue::ChoiceParameterLinks(links),
+                        );
+                    } else {
+                        catalog.children[0].set(F_LINK_BY_TYPE, IrValue::LinkByType(Some(link)));
+                    }
+                    encode_catalog_row(&catalog, profile, DbWriteCompat::Modern8_3_27, &index)
+                };
+                encode("Catalog.DemoItems.StandardAttribute.Owner").unwrap();
+                encode("Catalog.Other.Attribute.Text").unwrap();
+                let target = "Catalog.Other.StandardAttribute.Owner";
+                let error = encode(target).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<InvalidWireValue>(),
+                    Some(&InvalidWireValue::FieldReference {
+                        owner: "Catalog.DemoItems".into(),
+                        target: target.into(),
+                    })
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn attribute_characteristics_and_legacy_write_compat_roundtrip() {
     let resolver = demo_resolver();
@@ -1756,6 +2129,35 @@ fn attribute_characteristics_and_legacy_write_compat_roundtrip() {
         legacy_row.at(&[1, 0]).and_then(Brace::as_atom),
         Some("56"),
         "Legacy8_3_24 writes Catalog rev 56"
+    );
+    // An indexed reader defers the links, but the nested value can already
+    // be written from its physical representation without an index.
+    struct BeforeIndex;
+    impl ibcmd_ir::RefResolver for BeforeIndex {
+        fn defer_indexed_fields(&self) -> bool {
+            true
+        }
+        fn name_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+    }
+    let pending = decode_catalog_row(&legacy_row, ProfileId::V8_3_27, &BeforeIndex).unwrap();
+    let field = ibcmd_format_schema::basic_feature::F_CHOICE_PARAMETERS;
+    let value = pending.children[0].get(field).unwrap();
+    assert_eq!(Some(value), cat_ir.children[0].get(field));
+    cat_ir.children[0].set(field, value.clone());
+    assert_eq!(
+        encode_catalog_row(
+            &cat_ir,
+            ProfileId::V8_3_27,
+            DbWriteCompat::Legacy8_3_24,
+            &resolver
+        )
+        .unwrap(),
+        legacy_row
     );
     let decoded = decode_catalog_row(&legacy_row, ProfileId::V8_3_27, &resolver)
         .expect("decode Legacy8_3_24 Catalog");
@@ -1871,12 +2273,20 @@ fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() 
     let row = parse_row(valid.as_bytes()).unwrap();
     decode_form_descriptor_row(&row, ObjectKind::CatalogForm, ProfileId::V8_5_4)
         .expect("a typed purpose uses a case-insensitive class UUID");
+    let auto = parse_row(format!("{{15,{header},0,1,{{0}},2,3}}").as_bytes()).unwrap();
+    let form =
+        decode_form_descriptor_row(&auto, ObjectKind::CatalogForm, ProfileId::V8_5_4).unwrap();
+    assert_eq!(
+        form.get(ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR)
+            .and_then(IrValue::as_str),
+        Some("Auto")
+    );
     for (purposes, suffix) in [
         (format!(r##"{{1,{{"#",{wrong},1}}}}"##), "1"),
         (format!(r##"{{1,{{"!",{class},1}}}}"##), "1"),
         (format!(r##"{{1,{{"#",{class},1,2}}}}"##), "1"),
         (format!(r##"{{0,{{"#",{class},1}}}}"##), "1"),
-        ("{0}".to_string(), "3"),
+        ("{0}".to_string(), "4"),
     ] {
         let raw = format!("{{15,{header},0,1,{purposes},2,{suffix}}}");
         let row = parse_row(raw.as_bytes()).unwrap();

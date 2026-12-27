@@ -244,6 +244,13 @@ fn write_edt_object_body(
         let Some(value) = object.get(spec.id) else {
             continue;
         };
+        let projected;
+        let value = if let IrValue::StoredList(list) = value {
+            projected = list.project(spec.id, resolver)?;
+            &projected
+        } else {
+            value
+        };
         if edt.implicit_default.is_some()
             && value.matches_default(edt.implicit_default)
             && !(extension.is_some() && spec.id == F_LINE_NUMBER_LENGTH)
@@ -251,7 +258,9 @@ fn write_edt_object_body(
             continue;
         }
         match (value, edt.list_mode) {
-            (IrValue::Pending(_), _) => anyhow::bail!("cannot encode unresolved metadata field"),
+            (IrValue::Pending(_) | IrValue::StoredList(_), _) => {
+                anyhow::bail!("cannot encode unresolved metadata field")
+            }
             (IrValue::Bool(b), _) => {
                 out.push_str(&format!(
                     "{field_indent}<{}>{}</{}>{eol}",
@@ -567,7 +576,7 @@ fn write_edt_object_body(
     }
 
     if let Some(child_tag) = schema.child_edt_tag {
-        for child in &object.child_names {
+        for child in crate::list_storage::child_names(object, resolver)?.iter() {
             out.push_str(&format!(
                 "{field_indent}<{child_tag}>{}</{child_tag}>{eol}",
                 escape_xml(child)
@@ -699,6 +708,11 @@ fn write_edt_typed_value(
             out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(d)));
             out.push_str(&format!("{indent}</{tag}>{eol}"));
         }
+        TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
+            let name = crate::typed_value::decode_design_time_ref(type_id, value_id, resolver)?;
+            let projected = TypedValueIr::DesignTimeRef(name);
+            write_edt_typed_value(out, indent, tag, &projected, eol, resolver)?;
+        }
         TypedValueIr::DesignTimeRef(r) => {
             out.push_str(&format!(
                 "{indent}<{tag} xsi:type=\"core:ReferenceValue\">{eol}"
@@ -707,6 +721,11 @@ fn write_edt_typed_value(
                 out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(r)));
             }
             out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::StoredMdObjectRef(uuid) => {
+            let name = crate::typed_value::resolve_name_or_raw(uuid, resolver)?;
+            let projected = TypedValueIr::MdObjectRef(name);
+            write_edt_typed_value(out, indent, tag, &projected, eol, resolver)?;
         }
         TypedValueIr::MdObjectRef(r) => {
             out.push_str(&format!(

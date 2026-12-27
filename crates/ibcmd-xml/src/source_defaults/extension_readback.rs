@@ -93,7 +93,7 @@ impl Projection<'_> {
             ) => self.empty_fill(parent),
             ("Document", ["Properties"], "RegisterRecords") => empty(field),
             ("Report", ["Properties"], "AuxiliaryVariantForm") => {
-                self.edition == "2.21" && empty(field)
+                matches!(self.edition, "2.21" | "2.22") && empty(field)
             }
             ("HTTPService", ["ChildObjects", "URLTemplate", "Properties"], "Comment")
             | (
@@ -202,7 +202,7 @@ pub fn extension_readback_equal(source: &[u8], output: &[u8], body: Option<&str>
     if root.name().raw() != "MetaDataObject"
         || namespace(root) != Some(MD)
         || namespace(b.root()) != Some(MD)
-        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21" | "2.22"))
     {
         return false;
     }

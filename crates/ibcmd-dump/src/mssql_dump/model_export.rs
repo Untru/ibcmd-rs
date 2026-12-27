@@ -543,6 +543,7 @@ impl PreparedDescriptor {
     fn checked(kind: &str) -> bool {
         kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND
             || ServiceDescriptor::supports(kind)
+            || DeferredDescriptor::requires_reference_validation(kind)
             || is_style_value(kind)
     }
 
@@ -566,6 +567,12 @@ impl PreparedDescriptor {
         if is_style_value(kind) {
             let (names, style) = StyleDescriptor::prepare(kind, tree, version)?;
             return Ok(Some((names, Self::Style(position, Box::new(style)))));
+        }
+        if DeferredDescriptor::requires_reference_validation(kind) {
+            let (names, object) = DeferredDescriptor::try_prepare(kind, tree, version)
+                .with_context(|| format!("invalid stored descriptor {kind}"))?
+                .ok_or_else(|| anyhow!("unsupported stored descriptor {kind}"))?;
+            return Ok(Some((names, Self::Deferred(Box::new(object)))));
         }
         Ok(Self::prepare_other(kind, tree, version))
     }
@@ -607,6 +614,9 @@ impl PreparedDescriptor {
         }
         let xml = match self {
             Self::Indexed(object) => object.into_xml(context),
+            Self::Deferred(object) if object.validate_before_publication() => {
+                object.render(&context.names)
+            }
             Self::CommonCommand(_, command) => command.into_xml(context),
             Self::Service(_, service) => service.into_xml(context),
             Self::Style(_, style) => style.into_xml(context),
@@ -695,6 +705,19 @@ fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> Result<HashMap
     Ok(paths)
 }
 
+// An unchanged subsystem can still supply its children's path. The schema
+// can verify its own header on the same tree even if a property is invalid.
+fn subsystem_owner_name(kind: &str, tree: &Brace, id: &str) -> Option<String> {
+    if kind != ibcmd_format_schema::subsystem::KIND {
+        return None;
+    }
+    let names = object_names(kind, tree).ok()?;
+    names
+        .uuid
+        .eq_ignore_ascii_case(id)
+        .then_some(names.full_name)
+}
+
 impl ModelExport {
     /// The name index and the decoders' context for one export.
     pub(super) fn build(
@@ -726,11 +749,14 @@ impl ModelExport {
             .enumerate()
             .filter_map(|(position, row)| {
                 let id = &row.file_name;
-                let kind = plan.kinds.get(id).copied().or_else(|| {
-                    (plan.root.as_deref() == Some(id.as_str())).then_some("Configuration")
-                })?;
+                let kind = plan.kind_of(id)?;
                 if PreparedDescriptor::checked(kind) {
                     reference_positions.insert(id.clone(), position);
+                }
+                // Owned rows take part in validation and re-reads but get
+                // their qualified names in the owner pass below.
+                if plan.owned_kinds.contains_key(id) {
+                    return None;
                 }
                 has_names(kind).then(|| (position, row, kind, inputs.remove(id)))
             })
@@ -741,6 +767,7 @@ impl ModelExport {
                     top_level
                         .into_par_iter()
                         .map(|(position, row, kind, input)| {
+                            let mut owner_name = None;
                             let result =
                                 (|| -> Result<(ObjectNames, Option<(String, PreparedRow)>)> {
                                     let stored = raw_by_name
@@ -790,7 +817,14 @@ impl ModelExport {
                                                             &tree,
                                                             &plan.version,
                                                             position,
-                                                        )?
+                                                        )
+                                                        .inspect_err(|_| {
+                                                            owner_name = subsystem_owner_name(
+                                                                kind,
+                                                                &tree,
+                                                                &row.file_name,
+                                                            );
+                                                        })?
                                                 {
                                                     #[cfg(test)]
                                                     plan.count_decode(&row.file_name);
@@ -830,7 +864,11 @@ impl ModelExport {
                                     };
                                     Ok((names, prepared))
                                 })();
-                            (kind, row.file_name.as_str(), result)
+                            (
+                                kind,
+                                row.file_name.as_str(),
+                                result.map_err(|error| (error, owner_name)),
+                            )
                         })
                         .collect::<Vec<_>>()
                 },
@@ -867,7 +905,10 @@ impl ModelExport {
                         prepared_rows.insert(file_name, row);
                     }
                 }
-                Err(error) => {
+                Err((error, owner_name)) => {
+                    if let Some(name) = owner_name {
+                        index.insert_name(file_name, &name);
+                    }
                     // The name pass can reject a present value before a relative
                     // path exists. Keep that refusal with the affected row only.
                     let line = format!("{error:#}");
@@ -953,6 +994,32 @@ impl ModelExport {
                         return Ok(names);
                     }
                     let raw = raw_for_model(input, &stored)?;
+                    if DeferredDescriptor::requires_reference_validation(kind)
+                        && input.is_none_or(|input| input.selected)
+                    {
+                        // Incremental exports do not retain the selected inputs yet.
+                        let tree = model_tree(input, &raw, false)?;
+                        let (names, descriptor) = PreparedDescriptor::prepare(
+                            kind,
+                            &tree,
+                            &plan.version,
+                            *reference_positions.get(uuid).ok_or_else(|| {
+                                anyhow!("missing source position for {kind} {uuid}")
+                            })?,
+                        )?
+                        .ok_or_else(|| anyhow!("invalid stored descriptor {kind}"))?;
+                        let names = qualify_prepared_names(kind, names, &owner_name)?;
+                        #[cfg(test)]
+                        plan.count_decode(uuid);
+                        prepared_rows.insert(
+                            uuid.clone(),
+                            PreparedRow {
+                                stored: stored.into_owned().into(),
+                                descriptor,
+                            },
+                        );
+                        return Ok(names);
+                    }
                     let ((names, tree, headers), upgraded) =
                         decode_raw_or_upgraded_used(&raw, uuid, |text, upgraded| {
                             let tree = model_tree(input, text, upgraded)?;
@@ -982,6 +1049,17 @@ impl ModelExport {
                     }
                     Err(error) => {
                         let line = format!("{error:#}");
+                        if DeferredDescriptor::requires_reference_validation(kind)
+                            && let Some(row) = raw_by_name.get(uuid.as_str())
+                        {
+                            prepared_rows.insert(
+                                uuid.clone(),
+                                PreparedRow {
+                                    stored: row.binary_bytes()?.into_owned().into(),
+                                    descriptor: PreparedDescriptor::Unresolved(line.clone()),
+                                },
+                            );
+                        }
                         let line = line.lines().next().unwrap_or_default();
                         *report
                             .failures
@@ -2506,6 +2584,103 @@ mod tests {
     }
 
     #[test]
+    fn constant_choice_parameter_publication_rejects_foreign_enum_uuid() -> Result<()> {
+        use crate::test_scratch::TestScratch;
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let version = InfobaseConfigSourceVersion::V2_21;
+        let mut context = DescriptorContext::standalone(version.as_str());
+        context.index = ConfigIndex::build(&root)?;
+        let index = &context.index;
+        let violet = "Enum.CovPaletteEnum.EnumValue.Violet";
+        let value = index.uuid_of(violet).unwrap();
+        let other = index
+            .generated_types
+            .keys()
+            .filter(|name| name.starts_with("EnumRef.") && *name != "EnumRef.CovPaletteEnum")
+            .min()
+            .expect("second enum in combined");
+        let second = other.strip_prefix("EnumRef.").unwrap();
+        let constant = "Constants/CovExtendedEdit_true.xml";
+        let template = std::fs::read_to_string(root.join(constant))?;
+        let correct = index.generated_type_id("EnumRef.CovPaletteEnum").unwrap();
+        let foreign = index.generated_type_id(other).unwrap();
+        let pair = format!("{correct}.{value}");
+        let xml = template.replace("<ChoiceParameters/>", &format!(
+            r#"<ChoiceParameters><app:item name="Filter.Status"><app:value xsi:type="xr:DesignTimeRef">{pair}</app:value></app:item></ChoiceParameters>"#
+        ));
+        assert!(xml.contains(&pair));
+        let bad_xml = xml.replace(&pair, &format!("{foreign}.{value}"));
+        let error = compile_descriptor(
+            "Constant",
+            &root.join(constant),
+            bad_xml.as_bytes(),
+            &context,
+        )
+        .unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("does not belong to") && detail.contains(value),
+            "{detail}"
+        );
+        for (valid, missing_type) in [(true, false), (false, false), (false, true)] {
+            let mut rows = Vec::new();
+            for (kind, name, source) in [
+                ("Constant", "CovExtendedEdit_true", xml.clone()),
+                (
+                    "Enum",
+                    "CovPaletteEnum",
+                    std::fs::read_to_string(root.join("Enums/CovPaletteEnum.xml"))?,
+                ),
+                (
+                    "Enum",
+                    second,
+                    std::fs::read_to_string(root.join(format!("Enums/{second}.xml")))?,
+                ),
+            ] {
+                if missing_type && kind == "Enum" && name == second {
+                    continue;
+                }
+                let path = root.join(format!("{kind}s/{name}.xml"));
+                let mut bytes = compile_descriptor(kind, &path, source.as_bytes(), &context)?;
+                if kind == "Constant" && !valid {
+                    let stored = String::from_utf8(bytes)?;
+                    assert_eq!(stored.matches(correct).count(), 1);
+                    bytes = stored.replace(correct, foreign).into_bytes();
+                }
+                let id = index.uuid_of(&format!("{kind}.{name}")).unwrap();
+                rows.push(descriptor_row(id.into(), &parse_row(&bytes)?));
+            }
+            let out = TestScratch::new("ir-1481-publication");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            let path = out.join(constant);
+            if valid {
+                let report = result?;
+                assert_eq!(report.metadata_xml_rows, 3);
+                assert!(std::fs::read_to_string(path)?.contains(violet));
+            } else {
+                let error = result.err().expect("mismatched enum reference");
+                let detail = format!("{error:#}");
+                let expected = if missing_type {
+                    "unknown design-time type"
+                } else {
+                    "does not belong to"
+                };
+                assert!(detail.contains(expected), "{detail}");
+                assert!(detail.contains(foreign), "{detail}");
+                assert!(detail.contains(value), "{detail}");
+                assert!(!path.exists());
+                assert!(!out.join("Enums").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deferred_attribute_resolves_nested_choice_value_like_indexed_export() {
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2535,6 +2710,168 @@ mod tests {
         assert!(expected.contains("Enum.CovPaletteEnum.EnumValue.Violet"));
         let (_, prepared) = DeferredDescriptor::prepare("Constant", &tree, version).unwrap();
         assert_eq!(prepared.render(&export.names).unwrap(), expected);
+    }
+
+    #[test]
+    fn incremental_publication_preserves_the_subsystem_child_count_error() -> Result<()> {
+        use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+        let id = "40000000-0000-4000-8000-000000000001";
+        let header = format!(r#"{{0,{{0,0,{id}}},"Root",{{0}},""}}"#);
+        let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+        // The complete revision 22 descriptor declares two children but stores neither.
+        let text = format!(
+            "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{{0,0}},1}},1,{{{SUBSYSTEM_CHILD_COLLECTION_ID},2}}}}"
+        );
+        let rows = [descriptor_row(id.into(), &parse_row(text.as_bytes())?)];
+        let audit = build_metadata_text_rows_audited(&rows);
+        assert!(audit.misses.is_empty());
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &audit.rows,
+            InfobaseConfigSourceVersion::V2_21,
+            true,
+            Default::default(),
+        );
+        assert_eq!(plan.kind_of(id), Some("Subsystem"));
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        model.validate_reference_publication(&BTreeSet::new())?;
+        let error = model
+            .validate_reference_publication(&BTreeSet::from([id.to_owned()]))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(id)
+                && message.contains("Subsystem child collection declares 2 items, holds 0"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_publication_rejects_a_sibling_claimed_as_a_nested_child() -> Result<()> {
+        use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+        let root = "40000000-0000-4000-8000-000000000001";
+        let branch = "40000000-0000-4000-8000-000000000002";
+        let leaf = "40000000-0000-4000-8000-000000000003";
+        let subsystem = |id: &str, name: &str, children: &[&str]| -> Result<ConfigRow> {
+            let header = format!(r#"{{0,{{0,0,{id}}},"{name}",{{0}},""}}"#);
+            let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+            let mut nested = format!("{SUBSYSTEM_CHILD_COLLECTION_ID},{}", children.len());
+            for child in children {
+                nested.push(',');
+                nested.push_str(child);
+            }
+            let text = format!(
+                "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{{0,0}},1}},1,{{{nested}}}}}"
+            );
+            Ok(descriptor_row(id.into(), &parse_row(text.as_bytes())?))
+        };
+        // The root already owns both children. The branch still lists the leaf
+        // in its own stored row, even though the plan assigned the leaf once.
+        let rows = [
+            subsystem(root, "Root", &[branch, leaf])?,
+            subsystem(branch, "Branch", &[leaf])?,
+            subsystem(leaf, "Leaf", &[])?,
+        ];
+        let audit = build_metadata_text_rows_audited(&rows);
+        assert!(audit.misses.is_empty());
+        // Incremental selection happens after indexing. No retained inputs
+        // are available to the parallel child preparation pass.
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &audit.rows,
+            InfobaseConfigSourceVersion::V2_21,
+            true,
+            Default::default(),
+        );
+        assert_eq!(plan.owned_kinds.get(branch), Some(&"Subsystem"));
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        assert_eq!(
+            model
+                .plan
+                .descriptor_decodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            rows.len(),
+            "one decode for the root and one for each owned subsystem"
+        );
+        assert_eq!(
+            model.names().name(leaf),
+            Some("Subsystem.Root.Subsystem.Leaf")
+        );
+        let mut selected = BTreeSet::from([root.to_owned(), leaf.to_owned()]);
+        model.validate_reference_publication(&selected)?;
+        selected.insert(branch.to_owned());
+        let error = model.validate_reference_publication(&selected).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(branch) && message.contains("not owned by"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn functional_option_publication_rejects_missing_content_uuid() -> Result<()> {
+        use crate::test_scratch::TestScratch;
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let version = InfobaseConfigSourceVersion::V2_21;
+        let mut context = DescriptorContext::standalone(version.as_str());
+        context.index = ConfigIndex::build(&root)?;
+        let flag = context.index.uuid_of("Constant.CovFlag").unwrap();
+        let option = context
+            .index
+            .uuid_of("FunctionalOption.CovTemplate_FO")
+            .unwrap();
+        let relative = "FunctionalOptions/CovTemplate_FO.xml";
+        let path = root.join(relative);
+        let template = std::fs::read_to_string(&path)?;
+        assert!(template.contains("<Location>Constant.CovFlag</Location>"));
+        let flag_path = root.join("Constants/CovFlag.xml");
+        let constant = compile_descriptor(
+            "Constant",
+            &flag_path,
+            &std::fs::read(&flag_path)?,
+            &context,
+        )?;
+        let missing = "8247f624-3ad0-4eaa-a95b-dcb09fc3e7f2";
+        assert!(
+            NameIndex::from_config_index(&context.index)
+                .name(missing)
+                .is_none()
+        );
+
+        // The Boolean location is present in both batches. Only the content target changes.
+        for target in [flag, missing] {
+            let item = format!("<xr:Object>{target}</xr:Object>");
+            let xml = template.replace("<Content/>", &format!("<Content>{item}</Content>"));
+            assert!(xml.contains(&item));
+            let bytes = compile_descriptor("FunctionalOption", &path, xml.as_bytes(), &context)?;
+            let rows = vec![
+                descriptor_row(option.into(), &parse_row(&bytes)?),
+                descriptor_row(flag.into(), &parse_row(&constant)?),
+            ];
+            let out = TestScratch::new("ir-1480-publication");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            let output = out.join(relative);
+            if target == flag {
+                assert_eq!(result?.metadata_xml_rows, 2);
+                let written = std::fs::read_to_string(output)?;
+                assert!(written.contains("<xr:Object>Constant.CovFlag</xr:Object>"));
+            } else {
+                let error = result.err().expect("missing content must stop publication");
+                assert!(format!("{error:#}").contains(missing), "{error:#}");
+                assert!(!output.exists());
+                assert!(!out.join("Constants/CovFlag.xml").exists());
+            }
+        }
+        Ok(())
     }
 
     #[test]

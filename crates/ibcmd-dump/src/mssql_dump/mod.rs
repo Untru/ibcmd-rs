@@ -3814,6 +3814,7 @@ fn dump_table_rows_with_options_mode(
     }
 
     let active_extension = extension::active();
+    let mut field_rows = Vec::new();
     let model_export = if extract_metadata_xml {
         let plan = model_export::ModelPlan::from_inputs(
             &rows,
@@ -3836,6 +3837,7 @@ fn dump_table_rows_with_options_mode(
                 template_refs: &template_refs,
             };
             let complete = plan.names_from_rows_alone(metadata_texts);
+            field_rows = field_reference_rows(&plan, &rows);
             match model_export::ModelExport::build(
                 plan,
                 &rows,
@@ -3857,6 +3859,7 @@ fn dump_table_rows_with_options_mode(
     };
     if let Some(model) = &model_export {
         model.validate_reference_publication(&file_names_owned)?;
+        validate_selected_fields(model, &field_rows, &file_names_owned)?;
     }
     prepare_dump_output(
         output_dir,
@@ -5566,6 +5569,7 @@ fn dump_table_rows_streamed(
     // `--model-export`: the descriptors of the modelled kinds are decoded
     // from their rows; names come from an index of the whole row set, so a
     // run that fetched only part of it keeps the legacy converters.
+    let mut field_rows = Vec::new();
     let model = if let Some(plan) = model_plan {
         let started = Instant::now();
         let model_cpu = process_cpu_ms();
@@ -5584,6 +5588,7 @@ fn dump_table_rows_streamed(
             template_refs: &template_refs,
         };
         let complete = plan.names_from_rows_alone(&index_metadata_texts);
+        field_rows = field_reference_rows(&plan, &metadata_rows);
         let active_extension = extension::active();
         let model = model_export::ModelExport::build(
             plan,
@@ -5700,7 +5705,18 @@ fn dump_table_rows_streamed(
         None => file_names.clone(),
     };
     if model_writer_enabled && let Some(model) = &model {
-        model.validate_reference_publication(&convert_file_names)?;
+        // A retained descriptor can point to a removed field in another
+        // catalog. Validate that reference without rewriting the descriptor.
+        let check_retained = selection
+            .as_ref()
+            .is_some_and(|rows| rows.check_retained_references);
+        let reference_rows = if check_retained {
+            &file_names
+        } else {
+            &convert_file_names
+        };
+        model.validate_reference_publication(reference_rows)?;
+        validate_selected_fields(model, &field_rows, reference_rows)?;
     }
     prepare_dump_output(
         output_dir,
@@ -6688,6 +6704,53 @@ fn merge_config_rows_by_file_name(
     rows.into_values().collect()
 }
 
+// Only these descriptors can contain owner-relative database field paths.
+// Keep borrowed rows across index construction, including rows whose audit
+// could not infer a kind without the root descriptor.
+fn field_reference_rows<'a>(
+    plan: &model_export::ModelPlan,
+    rows: &'a [ConfigRow],
+) -> Vec<&'a ConfigRow> {
+    let kinds = ibcmd_format_schema::ObjectKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| ibcmd_ir::db_object_codec::db_wire_spec(*kind).is_some())
+        .map(ibcmd_format_schema::ObjectKind::xml_name)
+        .collect::<BTreeSet<_>>();
+    rows.iter()
+        .filter(|row| {
+            plan.kind_of(&row.file_name)
+                .is_some_and(|kind| kinds.contains(kind))
+        })
+        .collect()
+}
+
+fn invalid_field_reference(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+        Some(ibcmd_ir::InvalidWireValue::FieldReference { .. })
+    )
+}
+
+fn validate_selected_fields(
+    model: &model_export::ModelExport,
+    rows: &[&ConfigRow],
+    selected: &BTreeSet<String>,
+) -> Result<()> {
+    // Matching bytes reuse the indexed result. Leave other diagnostics to the
+    // ordinary row policy. The caller chooses which references need validation.
+    for row in rows {
+        if selected.contains(&row.file_name)
+            && let Err(error) =
+                model.validate_descriptor_values(&row.file_name, &row.binary_bytes()?)
+            && invalid_field_reference(&error)
+        {
+            return Err(error).context(row.file_name.clone());
+        }
+    }
+    Ok(())
+}
+
 fn dump_table_row(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<DumpedRow> {
     let bytes = row
         .binary_bytes()
@@ -6812,6 +6875,14 @@ fn dump_table_row_bytes(
                     .or(context.model_export)
                     .and_then(|model| model.export_row(row, bytes))
             });
+        // A field belonging to another object cannot be exported by falling
+        // back to another reader. Keep the typed refusal for the caller.
+        let modelled = match modelled {
+            Some(Err(error)) if invalid_field_reference(&error) => {
+                return Err(error).context(file_name.to_owned());
+            }
+            other => other,
+        };
         // A rendered descriptor has already passed the same model decoder.
         // Keep explicit validation for fallbacks and non-rendered paths.
         let rendered = matches!(modelled, Some(Ok(_)));
@@ -12919,7 +12990,10 @@ fn parse_information_register_dimension_payload(
 
 /// Only the dimension index needs the wrapper's properties. The other
 /// index consumers request just the type from the shared attribute body.
-fn information_register_index_body<'a>(fields: &[&'a str], tag: &str) -> Option<&'a str> {
+fn information_register_index_body<'a>(
+    fields: &[&'a str],
+    tag: &str,
+) -> Option<(&'a str, ibcmd_format_schema::ObjectKind)> {
     use ibcmd_format_schema::{
         ObjectKind, basic_db_object::DbCollectionKind, basic_feature::attribute_wrapper_revision,
         information_register::COLLECTIONS,
@@ -12936,6 +13010,7 @@ fn information_register_index_body<'a>(fields: &[&'a str], tag: &str) -> Option<
     attribute_wrapper_revision(kind, revision, fields.len())?
         .slot(fields, ibcmd_format_schema::SlotAccounting::AttributeBody)
         .copied()
+        .map(|body| (body, kind))
 }
 
 /// Only the Master flag is consumed. Resolve reference-bearing fields with
@@ -12967,9 +13042,9 @@ fn decode_information_register_dimension(
         }
     }
 
-    let common = information_register_index_body(wrapper, "Dimension")?;
+    let (common, kind) = information_register_index_body(wrapper, "Dimension")?;
     let fields = split_1c_braced_fields(common, 0)?;
-    information_register_child_types(&fields, child_header, type_index)?;
+    information_register_child_types(&fields, child_header, type_index, kind)?;
     let owner_kind = OwnedFormFamily::InformationRegister.as_str();
     let owner = OwnerContext {
         kind: owner_kind,
@@ -13059,14 +13134,16 @@ fn parse_information_register_child_value_types_from_fields(
     tag: &str,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
-    let common_fields = split_1c_braced_fields(information_register_index_body(fields, tag)?, 0)?;
-    information_register_child_types(&common_fields, child_header, type_index)
+    let (body, kind) = information_register_index_body(fields, tag)?;
+    let common_fields = split_1c_braced_fields(body, 0)?;
+    information_register_child_types(&common_fields, child_header, type_index, kind)
 }
 
 fn information_register_child_types(
     common_fields: &[&str],
     child_header: &MetadataHeader,
     type_index: &BTreeMap<String, String>,
+    kind: ibcmd_format_schema::ObjectKind,
 ) -> Option<Vec<ConstantValueType>> {
     use ibcmd_format_schema::md_object::MdHeaderRevision;
     use ibcmd_schema::common_attribute::HEADER_IDENTITY_SLOT;
@@ -13074,9 +13151,13 @@ fn information_register_child_types(
     let (header, pattern) = attribute_header_and_pattern(common_fields)?;
     let fields = split_1c_braced_fields(header, 0)?;
     let revision = MdHeaderRevision::from_tag(fields.first()?.trim())?;
-    // The index covers only the fixed V2/V3 spellings. Compare the original
-    // strings before the full header codec normalizes line endings.
-    if !matches!(revision, MdHeaderRevision::V2 | MdHeaderRevision::V3)
+    // A short dimension header uses the same master flag in the enclosing
+    // wrapper. Require the complete header codec to prove its identity.
+    let short_dimension = kind == ibcmd_format_schema::ObjectKind::InformationRegisterDimension
+        && revision == MdHeaderRevision::V1
+        && metadata::is_metadata_header_text(header);
+    // Compare original strings before the header codec normalizes line endings.
+    if (!short_dimension && !matches!(revision, MdHeaderRevision::V2 | MdHeaderRevision::V3))
         || fields.len() != revision.spec()?.fixed_arity()
         || metadata_header_field_index(&fields, &child_header.uuid) != Some(HEADER_IDENTITY_SLOT)
         || parse_metadata_header_from_text(header, &child_header.uuid)? != *child_header
