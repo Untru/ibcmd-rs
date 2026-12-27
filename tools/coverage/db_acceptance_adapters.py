@@ -55,6 +55,7 @@ class FileAdapter:
         self.helper = helper.resolve(strict=True)
         self.work = work.resolve(strict=True)
         self.marker = marker
+        self.catalog_uuid = None
         self.db = self.work / ("file-" + marker)
         self.platform = "--platform=" + build
         self.target = ("--db-path=" + str(self.db), self.platform)
@@ -94,8 +95,10 @@ class FileAdapter:
         return None
 
     def _inspect(self, action, source=subprocess.DEVNULL):
-        result = subprocess.run([self.helper, action, self.marker], cwd=self.work, stdin=source,
-                                capture_output=True, timeout=120)
+        cmd = [self.helper, action, self.marker]
+        if self.catalog_uuid is not None:
+            cmd.append(self.catalog_uuid)
+        result = subprocess.run(cmd, cwd=self.work, stdin=source, capture_output=True, timeout=120)
         if result.returncode:
             raise RuntimeError(f"File marker/index check failed: {result.stderr[:240]!r}")
         marker, active, staged = result.stdout.decode("ascii").split()
@@ -103,7 +106,7 @@ class FileAdapter:
             raise RuntimeError("invalid File witness")
         return dict(marker=marker, active=active, staged=staged)
 
-    def create(self, source):
+    def create(self, source, *, catalog_uuid=None):
         seed = self.work / ("seed-" + self.marker)
         if seed.exists() or self.db.exists():
             raise FileExistsError("File workspace already in use")
@@ -113,6 +116,7 @@ class FileAdapter:
         if not applied["ok"] or applied["nothing_to_apply"] or not applied["generation"]:
             raise RuntimeError("first publication missing")
         self.generation = applied["generation"]
+        self.catalog_uuid = catalog_uuid
         # Only a fresh copy receives the indexed control row. The original stays read-only.
         with (seed / "1Cv8.1CD").open("rb") as stream:
             state = self._inspect("seed", stream)

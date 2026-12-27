@@ -901,6 +901,7 @@ name = "ibcmd-filedb"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "ibcmd-restructure",
  "libc",
  "sha2",
 ]

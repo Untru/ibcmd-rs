@@ -17,6 +17,11 @@ copy and checks the row and its indexes. SQL uses a generated database and
 verifies its owner and identity before removal. If creation is uncertain,
 leave the database untouched and stop the matrix.
 
+For the three-catalog extension base, use the verified adopted object's
+base UUID. Resolve one Reference through the main DBNames allocation
+ledger and check the corresponding physical table before seeding.
+Keep the early unsupported-extension check before database creation.
+
 Keep raw diagnostics and cleanup paths in the local JSON. Render the
 driver verdict, actual case counts, unrun cases, export differences and
 separate P0 counts as Markdown. Validate replay filters against the same

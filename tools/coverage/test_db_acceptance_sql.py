@@ -447,6 +447,59 @@ class SqlAcceptance(unittest.TestCase):
                 self.assertEqual("_version" in insert, pg)
                 self.assertEqual(db.baseline_row, "observed")
 
+    def create_for_reference(self, db, names, output=b"53\n", code=0, *, columns=None):
+        db.check_input = db.allocate = Mock()
+        db.env = {"PGPASSWORD": "private"}
+        db.tables = Mock(side_effect=[[], ["_Reference1", db.catalog, "_Reference9"]])
+        db.run = Mock(return_value={
+            "create": dict(backend=db.backend + "-infobase-create", database_created=False, db_name=db.name),
+            "apply": dict(executed=True, nothing_to_apply=False, generation=str(uuid4()), new_generation=str(uuid4()))})
+        db.snapshot = Mock(return_value={"catalog_row": "observed"})
+        db.sql.side_effect = [names, columns or "_idrref\n_version\n_marked\n_predefinedid\n_description\n_code",
+                              "0", ""]
+        self.run_process.side_effect = None
+        self.run_process.return_value = subprocess.CompletedProcess([], code, output, b"private")
+        helper, owner = str(Path(sql.__file__).resolve()), str(uuid4())
+        with patch.dict(sql.os.environ, {"IBCMD_FILE_SNAPSHOT": helper}):
+            db.create(db.work, catalog_uuid=owner)
+        return helper, owner
+
+    def test_extension_marker_resolves_base_reference_from_one_complete_row(self):
+        raw = bytes(range(256)) * 2 + b"\x00\xff"
+        for pg in (False, True):
+            db = self.adapter(pg)
+            names = f"0|{len(raw)}|{raw.hex()}" if pg else f"0|{len(raw)}|\r\n{raw[:512].hex()}\r\n00FF"
+            self.run_process.reset_mock()
+            helper, owner = self.create_for_reference(db, names)
+            self.run_process.assert_called_once()
+            call = self.run_process.call_args
+            self.assertEqual(call.args[0], [helper, "reference", owner])
+            self.assertEqual(call.kwargs["input"], raw)
+            self.assertNotIn("PGPASSWORD", call.kwargs["env"])
+            query = db.sql.call_args_list[0].args[0]
+            self.assertIn("public.params" if pg else "dbo.Params", query)
+            self.assertIn("lower(filename::text)='dbnames'" if pg else "@@ROWCOUNT=1", query)
+            self.assertIn('INSERT INTO public."_reference53"' if pg else "INSERT INTO dbo.[_Reference53]",
+                          db.sql.call_args.args[0])
+            self.assertEqual(db.baseline_row, "observed")
+
+    def test_extension_marker_rejects_incomplete_or_ambiguous_reference_before_insert(self):
+        for pg in (False, True):
+            for names in ("", "1|1|AA", "0|2|AA", "0|1|GG", "0|1|AA\n1|1|BB"):
+                db = self.adapter(pg)
+                self.run_process.reset_mock()
+                with self.subTest(pg=pg, names=names), self.assertRaisesRegex(sql.SqlOperationError, "DBNames"):
+                    self.create_for_reference(db, names)
+                self.run_process.assert_not_called()
+                self.assertEqual(db.sql.call_count, 1)
+            for params in (dict(code=1), dict(output=b"0\n"), dict(output=b"53\n9\n"),
+                           dict(output=b"99\n"), dict(columns="_idrref")):
+                db = self.adapter(pg)
+                with self.subTest(pg=pg, params=params), self.assertRaises((sql.SqlOperationError, NotImplementedError)):
+                    self.create_for_reference(db, "0|1|FF", **params)
+                self.assertFalse(any("INSERT" in call.args[0] for call in db.sql.call_args_list))
+                db.snapshot.assert_not_called()
+
     def test_selected_stage_requires_the_requested_uuid(self):
         path = "CommonModules/CovServer_true.xml"
         for pg in (False, True):

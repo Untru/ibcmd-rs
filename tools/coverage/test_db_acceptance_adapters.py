@@ -159,6 +159,21 @@ class FileAcceptance(unittest.TestCase):
         self.assertTrue(opened.return_value.closed)
         self.assertEqual(self.db.generation, GENERATION)
 
+    def test_covbase_uuid_selects_the_same_catalog_for_seed_and_every_read(self):
+        base_uuid = "193974b9-daaa-5b64-9d7e-cf3491c0991d"
+        receipt = {"apply": {"ok": True, "nothing_to_apply": False, "generation": GENERATION}}
+        self.run_process.side_effect = [witness(), witness(), reply(1, stderr="index changed")]
+        with patch.object(self.db, "_command", return_value=receipt), \
+                patch.object(Path, "exists", return_value=False), \
+                patch.object(Path, "open", return_value=BytesIO(b"seed")), \
+                patch.object(adapters, "file_hash", return_value=ACTIVE):
+            self.db.create(self.work / "base", catalog_uuid=base_uuid)
+            self.assertEqual(self.db.snapshot()["marker"], MARKER)
+            with self.assertRaisesRegex(RuntimeError, "File marker/index check failed"):
+                self.db.snapshot()
+        self.assertEqual([call.args[0] for call in self.run_process.call_args_list],
+                         [[self.db.helper, action, MARKER, base_uuid] for action in ("seed", "read", "read")])
+
     def test_snapshot_preserves_separate_config_and_backup_evidence(self):
         self.run_process.return_value = witness()
         with patch.object(Path, "exists", return_value=True), \

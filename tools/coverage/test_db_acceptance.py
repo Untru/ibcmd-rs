@@ -268,6 +268,18 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertEqual(row["result"], "failed")
                 self.assertFalse(row.get("objects"))
 
+    def test_extension_seeds_the_base_catalog_not_the_adopted_uuid(self):
+        base_id = "193974b9-daaa-5b64-9d7e-cf3491c0991d"
+        self.row["objects"] = {
+            "Adopted": dict(uuid="47735296-34a3-5246-a45b-69f19c61b48a", base_uuid=base_id),
+            "Own": dict(uuid="5cc05c17-3d84-5275-a6f2-39139fd5fbd0", base_uuid=None),
+        }
+        self.db.snapshot.return_value = self.old
+        with patch.object(driver.shutil, "copytree"), \
+                patch.object(driver, "inventory", return_value={"Configuration.xml": "root"}):
+            driver.extension(self.db, self.work / "pinned", self.work, self.row)
+        self.db.create.assert_called_once_with(self.work / "base", catalog_uuid=base_id)
+
     def test_database_cleanup_survives_context_exit_and_blocks_a_false_pass(self):
         def workspace(parent, token, ledger, peak):
             ledger.update(status="removed")

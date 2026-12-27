@@ -271,10 +271,24 @@ Inspect the JSON rows even though the filtered run exits 1. The current
 adapters lack extension support. Acceptance still requires an exact
 extension export and an unchanged active base after publication.
 
+The adapter-level `create` operation for this case accepts
+`objects.Adopted.base_uuid`. The base contains three catalogs with the
+same column layout. To seed the empty `CovBase`, both File and SQL use
+the `acceptance_snapshot` helper from `IBCMD_FILE_SNAPSHOT`. It resolves
+the base UUID in the main `Params/DBNames` and validates the allocation
+ledger. Only a single complete part numbered zero is supported. The
+adapter must find exactly one matching `_ReferenceN` table and verify
+its layout before insertion. File resolves the UUID again on each read.
+SQL passes the compressed bytes on stdin and receives only the number.
+The driver skips creation while extension support is unavailable.
+
+Run the bootstrap lookup tests without a database using
+`cargo test --locked -p ibcmd-filedb --example acceptance_snapshot`.
+
 ### Publication and refusal
 
-After the initial apply, each adapter inserts a control record into the
-single empty catalog in the synthetic configuration. The File helper reads
+For cases 0–71, each adapter inserts a control record into the single
+empty catalog after the initial apply. The File helper reads
 the seed image from a read-only stream, writes a fresh copy and verifies
 the record and the catalog indexes. No extra marker table is added. Each
 File snapshot also covers the database file, its backup if present, the

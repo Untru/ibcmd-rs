@@ -320,7 +320,39 @@ class SqlAdapter:
         require(source.parent == self.work and source.is_dir() and source.resolve() == source
                 and (source / "Configuration.xml").is_file(), "expected a synthetic case directory")
 
-    def create(self, source):
+    def reference_table(self, catalog_uuid):
+        helper = os.environ.get("IBCMD_FILE_SNAPSHOT")
+        if not helper or not os.path.isabs(helper) or not os.path.isfile(helper):
+            raise NotImplementedError("set IBCMD_FILE_SNAPSHOT to the built acceptance_snapshot example")
+        require(str(UUID(catalog_uuid)) == catalog_uuid, "expected a catalog UUID")
+        # Only the single-part bootstrap representation is supported. Do not
+        # filter by PartNo: a second part must invalidate the whole witness.
+        if self.pg:
+            query = ("SELECT partno,datasize,encode(binarydata,'hex') FROM public.params "
+                     "WHERE lower(filename::text)='dbnames'")
+        else:
+            # Keep every hex line below sqlcmd's width and avoid varchar(max)
+            # output truncation. Read the row only once.
+            query = ("DECLARE @part int,@size bigint,@data varbinary(max),@pos int=1; "
+                     "SELECT @part=PartNo,@size=DataSize,@data=BinaryData "
+                     "FROM dbo.Params WHERE FileName=N'DBNames'; "
+                     "IF @@ROWCOUNT=1 BEGIN SELECT CONCAT(@part,'|',@size,'|'); "
+                     "WHILE @pos<=DATALENGTH(@data) BEGIN "
+                     "SELECT CONVERT(varchar(1024),SUBSTRING(@data,@pos,512),2); "
+                     "SET @pos+=512; END END")
+        value = self.sql(query, failure="SQL DBNames read failed")
+        if not self.pg:
+            value = "".join(value.splitlines())
+        row = re.fullmatch(r"0\|([1-9][0-9]{0,7})\|([0-9a-fA-F]+)", value)
+        require(row and len(row[2]) == 2 * int(row[1]), "expected one complete bootstrap DBNames row")
+        result = subprocess.run([helper, "reference", catalog_uuid], input=bytes.fromhex(row[2]),
+                                cwd=self.work, env={k: v for k, v in self.env.items() if k != "PGPASSWORD"},
+                                capture_output=True, timeout=60)
+        require(not result.returncode and re.fullmatch(rb"[1-9][0-9]{0,18}\r?\n", result.stdout),
+                "SQL catalog reference lookup failed")
+        return "_reference" + result.stdout.decode("ascii").strip()
+
+    def create(self, source, *, catalog_uuid=None):
         self.check_input(source)
         self.allocate()
         self.guard()
@@ -336,6 +368,10 @@ class SqlAdapter:
                 "did not apply the initial database")
         self.guard()
         candidates = [t for t in self.tables() if re.fullmatch("_reference[0-9]+", t, re.I)]
+        if catalog_uuid is not None:
+            target = self.reference_table(catalog_uuid)
+            candidates = [t for t in candidates if t.lower() == target]
+            self.guard()
         if len(candidates) != 1:
             raise NotImplementedError("expected one unrelated catalog for the synthetic marker")
         self.catalog = candidates[0]

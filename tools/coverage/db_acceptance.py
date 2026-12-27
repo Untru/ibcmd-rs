@@ -298,7 +298,7 @@ def extension(db, fixture, work, row):
     shutil.copytree(fixture / "input/base", base)
     shutil.copytree(fixture / "native" / EXTENSION, source)
     before, expected = inventory(base), inventory(source)
-    db.create(base)
+    db.create(base, catalog_uuid=row["objects"]["Adopted"]["base_uuid"])
     baseline = snapshot(db, row, "created")
     readback(db, work, row, "initial", before, baseline)
     destination = work / "extension-result"
