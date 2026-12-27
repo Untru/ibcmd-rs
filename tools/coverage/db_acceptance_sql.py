@@ -77,6 +77,20 @@ def refusal(report, expected_field=None):
                      rf"|\b{field}\b: (?:missing required field$|invalid (?:boolean|integer) value"
                      r"|cannot parse integer from empty string)", error):
             return "invalid_input"
+    # Full import errors can include paths, database names and XML differences.
+    # Keep the refusal unchecked and expose only the operation that failed.
+    if report.get("operation") == "infobase config import":
+        for prefix, step in (
+            ("failed to read the config table:", "config read"),
+            ("не удалось собрать .cf из CONFIG файловой базы:", "config archive"),
+            ("не удалось загрузить дерево поверх конфигурации файловой базы:", "tree patch"),
+            ("Не удалось проверить результат загрузки:", "verification failed"),
+            ("Загрузка отменена: конфигурация базы после неё не совпала бы с деревом ",
+             "verification mismatch"),
+            ("не удалось записать configsave базы ", "configsave write"),
+        ):
+            if error.startswith(prefix):
+                raise NotImplementedError("SQL import: " + step)
     raise NotImplementedError("unclassified SQL import refusal")
 
 

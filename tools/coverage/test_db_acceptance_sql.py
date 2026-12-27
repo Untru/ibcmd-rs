@@ -352,6 +352,36 @@ class SqlAcceptance(unittest.TestCase):
                     with self.assertRaises(NotImplementedError):
                         db.stage(db.work, partial)
 
+    def test_full_import_refusal_reports_only_the_failed_step(self):
+        db = self.adapter(pg=True)
+        db.check_input = Mock()
+        db.snapshot = Mock(return_value={"marker": "m"})
+        db.binary = Path("verified")
+        db.env, db.target = {}, []
+        self.run_process.side_effect = None
+        self.run_process.return_value = subprocess.CompletedProcess([], 1)
+        unknown = "unclassified SQL import refusal"
+        for partial, message, expected in [
+            (None, "failed to read the config table: ", "SQL import: config read"),
+            (None, "не удалось собрать .cf из CONFIG файловой базы: ", "SQL import: config archive"),
+            (None, "не удалось загрузить дерево поверх конфигурации файловой базы: ",
+             "SQL import: tree patch"),
+            (None, "Не удалось проверить результат загрузки: ", "SQL import: verification failed"),
+            (None, "Загрузка отменена: конфигурация базы после неё не совпала бы с деревом ",
+             "SQL import: verification mismatch"),
+            (None, "не удалось записать configsave базы ", "SQL import: configsave write"),
+            (None, "other: failed to read the config table: ", unknown),
+            ("Catalogs/CovTemplate.xml", "failed to read the config table: ", unknown),
+        ]:
+            operation = "infobase config import" + (" files" if partial else "")
+            receipt = dict(operation=operation, ok=False, error=message + "private diagnostic")
+            with self.subTest(operation=operation, message=message), \
+                    patch.object(Path, "is_file", return_value=True), \
+                    patch.object(Path, "read_text", return_value=sql.json.dumps(receipt)):
+                with self.assertRaises(NotImplementedError) as caught:
+                    db.stage(db.work, partial)
+                self.assertEqual(str(caught.exception), expected)
+
     def test_seed_with_or_without_code_and_capture_baseline(self):
         for pg in (False, True):
             for code in (False, True):
