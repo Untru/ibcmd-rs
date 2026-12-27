@@ -550,6 +550,10 @@ struct DeferredResolver {
     attribute_fields: std::cell::RefCell<Vec<(FieldId, Brace)>>,
 }
 impl RefResolver for DeferredResolver {
+    fn retain_reference_lists(&self) -> bool {
+        !self.indexed
+    }
+
     fn defer_indexed_fields(&self) -> bool {
         self.indexed
     }
@@ -900,6 +904,22 @@ pub struct DeferredDescriptor {
 }
 
 impl DeferredDescriptor {
+    pub fn requires_reference_validation(kind: &str) -> bool {
+        matches!(
+            for_kind(kind),
+            Some(
+                IrCodec::Subsystem
+                    | IrCodec::CommonAttribute
+                    | IrCodec::FunctionalOption
+                    | IrCodec::FunctionalOptionsParameter
+            )
+        )
+    }
+
+    pub fn validate_before_publication(&self) -> bool {
+        Self::requires_reference_validation(self.object.kind.xml_name())
+    }
+
     /// Captures retained separately from ordinary identity-valued fields.
     #[cfg(feature = "test-fixtures")]
     pub fn capture_count(&self) -> usize {
@@ -913,10 +933,8 @@ impl DeferredDescriptor {
         let profile = super::profile_for_version(version).ok()?;
         let capture = DeferredResolver::default();
         let object = match codec {
-            IrCodec::Subsystem => {
-                ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
-            }
-            IrCodec::CommandGroup
+            IrCodec::Subsystem
+            | IrCodec::CommandGroup
             | IrCodec::DefinedType
             | IrCodec::SessionParameter
             | IrCodec::Constant
@@ -952,10 +970,7 @@ impl DeferredDescriptor {
                 &resolver,
             )?;
         }
-        if !object.child_uuids.is_empty() && object.kind == ObjectKind::Subsystem {
-            let children = ibcmd_ir::brace_codec::subsystem_child_names(&object, &resolver)?;
-            object.to_mut().child_names = children;
-        }
+
         // Scalar database references use the same refusal policy as the
         // ordinary brace codec. Empty strings already represent nil UUIDs.
         let resolve = |identity: &str| {
@@ -977,14 +992,6 @@ impl DeferredDescriptor {
                 {
                     Some(IrValue::Ref(resolve(identity)?))
                 }
-                IrValue::CommonAttributeContent(entries) => {
-                    let mut entries = entries.clone();
-                    for entry in &mut entries {
-                        entry.metadata = resolve(&entry.metadata)?;
-                        entry.conditional_separation = resolve(&entry.conditional_separation)?;
-                    }
-                    Some(IrValue::CommonAttributeContent(entries))
-                }
                 IrValue::Picture(PictureIr::Ref {
                     reference,
                     load_transparent,
@@ -999,11 +1006,6 @@ impl DeferredDescriptor {
                             pixel: *pixel,
                         })
                     }),
-                IrValue::RefList(ids) if !ids.is_empty() => Some(IrValue::RefList(
-                    ids.iter()
-                        .map(|id| names.name(id).unwrap_or(id).to_owned())
-                        .collect(),
-                )),
                 _ => None,
             };
             if let Some(value) = resolved {
@@ -1162,6 +1164,48 @@ mod tests {
             assert_eq!(row.at(&[1, 0]), Some(&Brace::num(expected)));
             assert_eq!(crate::metadata_model::brace::serialize_row(&row), bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_use_respects_inherited_targets_and_rebinds_on_each_projection() -> Result<()> {
+        use ibcmd_format_schema::{functional_options_parameter, md_object::F_NAME};
+        let profile = ProfileId::V8_3_27;
+        let target = "22222222-0000-4000-8000-000000000002";
+        let mut object = IrObject::new(
+            ObjectKind::FunctionalOptionsParameter,
+            "11111111-0000-4000-8000-000000000001",
+        );
+        object.set(F_NAME, IrValue::Str("Scope".into()));
+        object.set(
+            functional_options_parameter::F_USE,
+            IrValue::RefList(vec![target.into()]),
+        );
+        let row = encode_row_ir(
+            IrCodec::FunctionalOptionsParameter,
+            &object,
+            profile,
+            &MapResolver::default(),
+        )?;
+        let (_, stored) = DeferredDescriptor::prepare(
+            functional_options_parameter::KIND,
+            &row,
+            profile.xml_version(),
+        )
+        .unwrap();
+        let mut names = export::NameIndex::default();
+        assert!(
+            stored
+                .render(&names)
+                .unwrap_err()
+                .to_string()
+                .contains(target)
+        );
+        names.set_raw_unresolved_refs(true);
+        assert!(stored.render(&names)?.contains(target));
+        names.insert_name(target, "Catalog.Items");
+        let xml = stored.render(&names)?;
+        assert!(xml.contains("Catalog.Items") && !xml.contains(target));
         Ok(())
     }
 
