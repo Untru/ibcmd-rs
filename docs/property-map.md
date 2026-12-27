@@ -1,5 +1,9 @@
 # Saved owner property controls (#1472)
 
+For the later reconciliation of the 146 historical keys and the tests
+of forward and reverse edits, see [Historical property controls](historical-controls.md).
+The measurements and source status below describe the original audit.
+
 Run at the revision under test. The base for this measurement is
 `1fa26645f5fa5f793979ce12d9eb4ecaf48f7473`. The control gitlink in
 [the original experiment](https://github.com/Untru/ibcmd-rs/issues/1437)
@@ -62,7 +66,12 @@ and XML order are different identifiers.
 
 Each read compares the saved CF owner selected by UUID, the independently
 saved XML and the CLI export. The field-specific inventory includes all
-top-level objects of the selected class. Before export the audit checks
+top-level objects of the selected class and nested subsystem owners at
+every depth. Four nested subsystems contribute twelve reads per build
+across the three subsystem fields. Their full paths distinguish children
+from parents. Command interface files are not owners. Edit and omission
+probes still use only top-level templates and named variants.
+Before export the audit checks
 the XML paths in each selected folder against `combined/manifest.json`.
 Missing or extra owners stop the run before publication, including owners
 outside the named variants.
