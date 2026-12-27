@@ -83,7 +83,13 @@ fn main() -> ExitCode {
             _ => return usage_error(&format!("unexpected argument `{arg}`")),
         }
     }
-    let root = repository_root();
+    let root = match repository_root() {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("xtask: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     match task.as_deref() {
         Some("check") => check(&root, base.as_deref(), keep_going),
         Some("pr-ci") => finish(
@@ -135,11 +141,29 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn repository_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives one level below the repository root")
-        .to_path_buf()
+// A shared Cargo target can reuse an xtask built in another worktree.
+// Start at the invocation directory, including when running from xtask/ itself.
+fn repository_root() -> io::Result<PathBuf> {
+    let cwd = env::current_dir()?;
+    root_from(&cwd)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| io::Error::other(format!("no ibcmd-rs root found from {}", cwd.display())))
+}
+
+fn root_from(start: &Path) -> Option<&Path> {
+    for dir in start.ancestors() {
+        if package_name(&dir.join("xtask/Cargo.toml")).as_deref() == Some("xtask")
+            && package_name(&dir.join("Cargo.toml")).as_deref() == Some(ROOT_PACKAGE)
+        {
+            return Some(dir);
+        }
+        // Stop at a nested checkout or linked worktree.
+        // Source archives have neither, so do not require Git for a match.
+        if dir.join(".git").try_exists().ok()? {
+            break;
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------- steps --
@@ -1298,15 +1322,43 @@ targeted = { path = "crates/targeted" }
         assert_eq!(affected_test_steps(&affected).len(), 2);
     }
 
+    /// Removes the directory with the test, also when it fails.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn root_follows_the_invocation_and_stops_at_a_nested_worktree() {
+        let path = env::temp_dir().join(format!("xtask-roots-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let tmp = Scratch(path);
+        for name in ["a", "b"] {
+            let root = tmp.0.join(name);
+            fs::create_dir_all(root.join("xtask/src")).unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"ibcmd-rs\"\n").unwrap();
+            fs::write(
+                root.join("xtask/Cargo.toml"),
+                "[package]\nname = \"xtask\"\n",
+            )
+            .unwrap();
+            if name == "b" {
+                fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
+            }
+            assert_eq!(root_from(&root), Some(root.as_path()));
+            assert_eq!(root_from(&root.join("xtask/src")), Some(root.as_path()));
+
+            let nested = root.join("other");
+            fs::create_dir(&nested).unwrap();
+            fs::write(nested.join(".git"), "gitdir: elsewhere").unwrap();
+            assert_eq!(root_from(&nested), None);
+        }
+    }
+
     #[test]
     fn temp_left_allows_only_the_names_kept_on_purpose() {
-        /// Removes the directory with the test, also when it fails.
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let dir = Scratch(env::temp_dir().join(format!("xtask-temp-left-{}", std::process::id())));
         let _ = fs::remove_dir_all(&dir.0);
         for kept in KEPT_TEMP {
@@ -1324,7 +1376,7 @@ targeted = { path = "crates/targeted" }
 
     #[test]
     fn ci_observer_steps_share_short_temp_and_keep_bounded_retention() {
-        let root = repository_root();
+        let root = repository_root().unwrap();
         let steps = ci_steps(&root);
         for name in [
             "test -p ibcmd-schema",
@@ -1370,7 +1422,7 @@ targeted = { path = "crates/targeted" }
 
     #[test]
     fn maps_changed_files_to_test_targets() {
-        let root = repository_root();
+        let root = repository_root().unwrap();
         let files: Vec<String> = [
             "crates/ibcmd-filedb/src/lib.rs",
             "tests/file_infobase.rs",
@@ -1407,7 +1459,7 @@ targeted = { path = "crates/targeted" }
 
     #[test]
     fn maps_root_suites_to_their_test_targets() {
-        let root = repository_root();
+        let root = repository_root().unwrap();
         let names = |files: &[&str]| {
             let files: Vec<String> = files.iter().map(|file| (*file).to_owned()).collect();
             affected_test_steps(&affected(&root, &files))
@@ -1434,7 +1486,7 @@ targeted = { path = "crates/targeted" }
 
     #[test]
     fn mirrors_the_merge_workflow_openspec_list() {
-        let steps = openspec_steps(&repository_root());
+        let steps = openspec_steps(&repository_root().unwrap());
         assert!(
             steps
                 .iter()
