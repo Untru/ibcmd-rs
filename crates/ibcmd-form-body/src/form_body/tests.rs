@@ -14692,6 +14692,23 @@ fn rejects_form_item_assets_from_nearby_or_unrecognized_slots() {
 }
 
 #[test]
+fn picture_decoration_v2_extracts_the_inline_asset() {
+    // A compact synthetic image signature is enough to identify the format.
+    let record = r#"{12,{31,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,1,"Symbol",{1,0},{1,0},1,2,1,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{2,{4,3,{0},"",-1,-1,0,{{#base64:iVBORw0KGgo=}},0,""},0,0,0,{1,0},{3,4,{0}},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},0,0,{0,1,0}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0}"#;
+    let assets = extract_form_item_assets_from_text(record);
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].item_name, "Symbol");
+    assert_eq!(assets[0].file_name, "Picture.png");
+    assert_eq!(assets[0].content, b"\x89PNG\r\n\x1a\n");
+    for invalid in [
+        record.replace("{2,{4,3,", "{99,{4,3,"),
+        record.replace("{0,1,0}},0,1,2", "{0,1,0},0},0,1,2"),
+    ] {
+        assert!(extract_form_item_assets_from_text(&invalid).is_empty());
+    }
+}
+
+#[test]
 fn extracts_picture_decoration_from_wrapper_12() {
     // The payload rides the decoration's picture *value*, not a bare member of
     // its record: over all 12 895 ERP УХ 3.2.12.6 and 1 738 Документооборот

@@ -99,4 +99,5 @@ pub use indexes::{
     InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
     MetadataCommandReference,
 };
+pub use strict::validate_overlay_body;
 pub use timing::MssqlDumpTimingReport;

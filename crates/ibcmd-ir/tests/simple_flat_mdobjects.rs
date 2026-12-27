@@ -552,7 +552,9 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
             "Font",
             StyleValueIr::Font(FontIr {
                 kind: FontKindIr::StyleItem,
-                reference: Some("style:NormalTextFont".to_owned()),
+                reference: Some(ibcmd_ir::ir::FontReference::Name(
+                    "style:NormalTextFont".to_owned(),
+                )),
                 face_name: None,
                 height: Some(11),
                 bold: Some(true),
@@ -567,7 +569,9 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
             "Font",
             StyleValueIr::Font(FontIr {
                 kind: FontKindIr::StyleItem,
-                reference: Some("style:CustomBaseFont".to_owned()),
+                reference: Some(ibcmd_ir::ir::FontReference::Name(
+                    "style:CustomBaseFont".to_owned(),
+                )),
                 face_name: None,
                 height: None,
                 bold: None,
@@ -582,7 +586,9 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
             "Font",
             StyleValueIr::Font(FontIr {
                 kind: FontKindIr::WindowsFont,
-                reference: Some("sys:DefaultGUIFont".to_owned()),
+                reference: Some(ibcmd_ir::ir::FontReference::Name(
+                    "sys:DefaultGUIFont".to_owned(),
+                )),
                 face_name: None,
                 height: Some(9),
                 bold: None,
@@ -640,13 +646,25 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
                 continue;
             }
             let row = encode_style_item_row(&obj, profile, &resolver).unwrap();
-            let from_row = decode_style_item_row(&row, profile, &resolver).unwrap();
+            let empty = MapResolver::default();
+            let from_row = decode_style_item_row(&row, profile, &empty).unwrap();
+            let back = encode_style_item_row(&from_row, profile, &empty).unwrap();
+            assert_eq!(row, back);
             assert_eq!(
-                from_row.fields, obj.fields,
-                "brace mismatch case {idx}@{profile:?}"
+                decode_style_item_row(&back, profile, &empty)
+                    .unwrap()
+                    .fields,
+                from_row.fields
             );
-
             let xml = encode_metadata_xml_with_resolver(&obj, profile, &resolver).unwrap();
+            assert_eq!(
+                encode_metadata_xml_with_resolver(&from_row, profile, &resolver).unwrap(),
+                xml
+            );
+            assert_eq!(
+                encode_edt_mdo_with_resolver(&from_row, profile, &resolver).unwrap(),
+                encode_edt_mdo_with_resolver(&obj, profile, &resolver).unwrap()
+            );
             if type_name == "Font" {
                 let aliased = xml
                     .replace("xmlns:xsi=", "xmlns:i=")
@@ -829,9 +847,25 @@ fn palette_color_round_trips_on_8_5_1_and_fails_closed_on_8_3_27() {
                 ))
             );
         }
-        let from_row = decode_palette_color_row(&row, ProfileId::V8_5_1, &resolver).unwrap();
-        assert_eq!(from_row.fields, obj.fields);
-
+        let empty = MapResolver::default();
+        let profile = ProfileId::V8_5_1;
+        let from_row = decode_palette_color_row(&row, profile, &empty).unwrap();
+        let back = encode_palette_color_row(&from_row, profile, &empty).unwrap();
+        assert_eq!(row, back);
+        assert_eq!(
+            decode_palette_color_row(&back, profile, &empty)
+                .unwrap()
+                .fields,
+            from_row.fields
+        );
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&from_row, profile, &resolver).unwrap(),
+            encode_metadata_xml_with_resolver(&obj, profile, &resolver).unwrap()
+        );
+        assert_eq!(
+            encode_edt_mdo_with_resolver(&from_row, profile, &resolver).unwrap(),
+            encode_edt_mdo_with_resolver(&obj, profile, &resolver).unwrap()
+        );
         let xml = encode_metadata_xml_with_resolver(&obj, ProfileId::V8_5_1, &resolver).unwrap();
         assert!(xml.contains("version=\"2.21\""));
         let from_xml = decode_metadata_xml_with_resolver(
@@ -948,4 +982,42 @@ fn interface_round_trips_inverted_switchable_multiline_and_rejects_malformed() {
             "malformed Interface row admitted: {bad}"
         );
     }
+}
+
+#[test]
+fn stored_style_identity_survives_rename_to_builtin() {
+    let empty = MapResolver::default();
+    let mut renamed = MapResolver::default();
+    renamed.insert("StyleItem.FormBackColor", U2);
+    let row = parse(&format!("{{3,3,{{0,{U2}}}}}"));
+    let color = ibcmd_ir::style_codec::decode_color_brace(&row, &empty, "color").unwrap();
+    let back =
+        ibcmd_ir::style_codec::encode_color_brace(&color, ProfileId::V8_3_27, &renamed, "color")
+            .unwrap();
+    assert_eq!(row, back);
+}
+
+#[test]
+fn absolute_font_revision_seven_zero_mask_preserves_explicit_fields() {
+    use ibcmd_ir::style_codec::decode_font_brace;
+    let read = |rev, mask| {
+        let row = parse(&format!(
+            r#"{{{rev},0,{mask},120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100}}"#
+        ));
+        decode_font_brace(&row, &MapResolver::default(), "StyleItem.Value")
+    };
+    let expected = read(7, 575).unwrap();
+    assert_eq!(expected.height, Some(12));
+    assert_eq!(expected.face_name.as_deref(), Some("Arial"));
+    assert_eq!(expected.bold, Some(true));
+    assert_eq!(read(7, 0).unwrap(), expected);
+    assert!(read(7, 1).is_err());
+    assert!(read(8, 0).is_err());
+    for index in [4, 5, 6, 11, 12, 13, 14, 15, 17] {
+        let mut opaque = parse(r#"{7,0,0,120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100}"#);
+        opaque.as_list_mut().unwrap()[index] = parse("{999}");
+        assert!(decode_font_brace(&opaque, &MapResolver::default(), "StyleItem.Value").is_err());
+    }
+    let extra = parse(r#"{7,0,0,120,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100,0}"#);
+    assert!(decode_font_brace(&extra, &MapResolver::default(), "StyleItem.Value").is_err());
 }

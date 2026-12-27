@@ -1125,6 +1125,20 @@ mod effective_catalog_fields_regression {
         let controlled = effective_catalog_fields(&base, &placeholder, &adopted).unwrap();
         assert_eq!(controlled.code_length, Some(0));
         assert_eq!(controlled.description_length, Some(150));
+
+        // A reset CFE still stores 9. Only the header distinguishes it from an explicit 9.
+        let mut reset = adopted.clone();
+        reset.properties.clear();
+        let mut stored = placeholder;
+        stored.code_length = Some(9);
+        let mut current = base;
+        for length in [9, 11, 9] {
+            current.code_length = Some(length);
+            let inherited = effective_catalog_fields(&current, &stored, &reset).unwrap();
+            let explicit = effective_catalog_fields(&current, &stored, &adopted).unwrap();
+            assert_eq!(inherited.code_length, Some(length));
+            assert_eq!(explicit.code_length, Some(9));
+        }
     }
 
     #[test]

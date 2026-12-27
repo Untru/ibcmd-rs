@@ -201,6 +201,23 @@ for validating its prerequisites. Windows-looking paths used only as parser
 input or expected values do not access the filesystem and remain ordinary unit
 test data.
 
+## PictureDecoration export regression (#1453)
+
+Use the four synthetic files from [issue #1453](https://github.com/Untru/ibcmd-rs/issues/1453)
+in a separate directory. Pass the built CLI and that directory to the test.
+The samples are independent of the pinned coverage submodule. This check is
+run explicitly and needs no installed platform.
+
+```text
+python3 tests/scripts/picture_decoration_export_test.py target/debug/ibcmd-rs /path/to/samples
+```
+
+The test checks the four input hashes before using each file, exports
+baseline and revision 2 CF and CFE to fresh directories, and checks every
+picture reference, item path, PNG length and SHA-256 against the documented
+Designer export. A successful process exit alone cannot establish that the
+images were written.
+
 ## MSSQL live suite
 
 `mssql-live-tests` contains tests that invoke `sqlcmd` against local SQL Server
@@ -270,6 +287,13 @@ Each profile includes 90 cases and six additional empty-element probes
 (`reset_probes`). The latter test explicit empty input without assuming
 it means a reset. Select cases by operation, field, Server context,
 old and new value, and `short`. A null new value removes the tag.
+Add `--catalog-presence` for the separate #1475 matrix (109 extra
+cases per build). Each update starts with either of two explicit values.
+The selected import passes the actual Catalog path. A zero code length
+uses the description-only variant for both the original and the edit.
+`database_created` records whether a refused File creation left a database
+file. The File integration test checks CONFIG and CONFIGSAVE separately.
+
 Tree digests cover the sorted mapping of relative paths to file SHA-256
 values, excluding only ConfigDumpInfo.xml. The report hashes this file
 separately when present. An additional saved-CF control omits it from

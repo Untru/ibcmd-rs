@@ -4547,12 +4547,10 @@ pub(super) fn form_item_picture_property_at(
     match (wrapper, tag) {
         ("12", "PictureDecoration") => {
             let options = fields
-                .get(18)
+                .get(FormPictureDecorationSchema::OPTIONS_SLOT)
                 .and_then(|field| split_1c_braced_fields(field.trim(), 0))?;
-            if options.first().map(|field| field.trim()) != Some("4") {
-                return None;
-            }
-            form_item_picture_value_matches_marker(text, marker_start, options.get(1)?)
+            let slot = FormPictureDecorationSchema::inline_picture_slot(&options)?;
+            form_item_picture_value_matches_marker(text, marker_start, options.get(slot)?)
                 .then_some("Picture")
         }
         ("31" | "34", "Button") if form_button_layout_is_extended(fields) => {
