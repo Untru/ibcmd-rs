@@ -2103,27 +2103,97 @@ pub static ALWAYS_USED_CONSTANTS_SOURCE: std::sync::OnceLock<
 pub static ALWAYS_USED_CONSTANTS_CLEAR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Explicit lab override, evaluated once per target by the caller.
+pub fn constant_flags_override() -> Option<Vec<String>> {
+    let path = std::env::var_os("IBCMD_RS_ALWAYS_USED_CONSTANTS")?;
+    Some(
+        std::fs::read_to_string(path)
+            .map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ContainerSettings {
+    constants: fn() -> Vec<String>,
+    layout_8_3: bool,
+}
+
+/// The current container takes precedence over a standalone database stage.
+pub fn xml_2_21_in_layout_8_3() -> bool {
+    CONTAINER_SETTINGS.get().map_or_else(
+        || XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
+        |settings| settings.layout_8_3,
+    )
+}
+
+thread_local! {
+    static CONTAINER_SETTINGS: std::cell::Cell<Option<ContainerSettings>> = const { std::cell::Cell::new(None) };
+}
+
+/// Compile forms on this worker against the current container, bypassing
+/// the process-wide database cache. Nested base-free objects supply no flags.
+pub fn with_container_settings<T>(
+    constants: fn() -> Vec<String>,
+    layout_8_3: bool,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ContainerSettings>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTAINER_SETTINGS.set(self.0);
+        }
+    }
+    let _restore = Restore(CONTAINER_SETTINGS.replace(Some(ContainerSettings {
+        constants,
+        layout_8_3,
+    })));
+    work()
+}
+
+#[test]
+fn nested_form_flags_restore_after_unwind() {
+    with_container_settings(
+        || vec![String::from("first")],
+        true,
+        || {
+            let failure = std::panic::catch_unwind(|| {
+                with_container_settings(Vec::new, false, || {
+                    assert!(!xml_2_21_in_layout_8_3());
+                    assert!(target_always_used_constants().is_empty());
+                    panic!("failed nested writer");
+                });
+            });
+            assert!(failure.is_err());
+            assert!(xml_2_21_in_layout_8_3());
+            assert_eq!(target_always_used_constants(), ["first"]);
+        },
+    );
+    assert!(CONTAINER_SETTINGS.get().is_none());
+}
+
 /// The constants the target database flags always-used: none for an empty
 /// infobase; else one uuid a line in the file `IBCMD_RS_ALWAYS_USED_CONSTANTS`
 /// names (a lab override), else what the installed source reads off the
 /// target's rows, else none.
 fn target_always_used_constants() -> Vec<String> {
+    if let Some(flags) = CONTAINER_SETTINGS.get() {
+        return (flags.constants)();
+    }
     static FLAGGED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FLAGGED
         .get_or_init(|| {
             if ALWAYS_USED_CONSTANTS_CLEAR.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
             }
-            if let Some(path) = std::env::var_os("IBCMD_RS_ALWAYS_USED_CONSTANTS") {
-                return std::fs::read_to_string(path)
-                    .map(|text| {
-                        text.lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+            if let Some(flags) = constant_flags_override() {
+                return flags;
             }
             ALWAYS_USED_CONSTANTS_SOURCE
                 .get()
@@ -25288,7 +25358,7 @@ fn compile_native_form_body_ordinary_with_defaults(
     // for a configuration kept in an 8.3 compatibility mode.
     if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
         use ibcmd_form_body::FormLayout;
-        let layout = if XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed) {
+        let layout = if xml_2_21_in_layout_8_3() {
             FormLayout::V8_3
         } else {
             FormLayout::V8_5_1

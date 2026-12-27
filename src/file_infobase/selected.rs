@@ -289,7 +289,13 @@ fn plan_stage(
             // accepting any file with a template-looking suffix.
             use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
             use crate::mssql_platform_profile::MssqlNativePlatformProfile;
+            let file_1150 = config.file_infobase.is_some()
+                && matches!(
+                    platform.native_profile(),
+                    Some(MssqlNativePlatformProfile::Platform8_5_1_1150)
+                );
             let profile = match platform.native_profile() {
+                _ if file_1150 => BootstrapProfile::Platform85,
                 Some(MssqlNativePlatformProfile::Platform8_3_27_2214) => {
                     BootstrapProfile::Platform83
                 }
@@ -308,6 +314,10 @@ fn plan_stage(
                 &id,
                 original,
             )?;
+            ensure!(
+                !file_1150 || matches!(typed, ScalarTemplateKind::Text),
+                "selected File CommonTemplate on 8.5.1.1150 requires a retained TextDocument"
+            );
             let kind = match typed {
                 ScalarTemplateKind::Text => TemplateKind::TextDocument,
                 ScalarTemplateKind::Binary => TemplateKind::BinaryData,
