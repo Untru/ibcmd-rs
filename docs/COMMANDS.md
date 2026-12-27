@@ -904,20 +904,23 @@ Native-форму `export --file` для EPF/ERF пока не заявляем:
 
 ### Инкрементальная выгрузка custom API (`--base`, `--sync`)
 
-Этот подраздел относится **только к собственным API**
-`infobase-config-export` и `mssql-dump-config`, а не к совместимой команде
-`infobase config export`. Для неё см. [штатный контракт](#native-export-queries-362):
-`--base` и `--sync` взаимоисключающие, требующие удаления/переименования
-изменения требуют полной выгрузки.
+Команда `mssql-dump-config` позволяет совмещать `--base` и `--sync`.
+У [совместимой команды `infobase config export`](#native-export-queries-362)
+укажите только один из них. При удалении или переименовании объекта
+совместимая команда требует полной выгрузки.
 
-```
-ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=MyBase ^
-  --base=C:\export\MyBase\ConfigDumpInfo.xml --sync C:\export\MyBase
+Пример для Windows cmd обновляет существующую выгрузку основной конфигурации.
+Перед запуском сохраните свои правки. Параметр `--sync` удаляет лишние файлы
+в каталогах объектов.
+
+```bat
+ibcmd-rs --telemetry mssql-dump-config --server sql01 --database MyBase ^
+  --main-configuration --extract-metadata-xml --extract-module-text --no-binary-rows ^
+  --base C:\export\MyBase\ConfigDumpInfo.xml --sync -o C:\export\MyBase
 ```
 
-Следующие правила сохраняют контракт custom API `infobase-config-export` и
-`mssql-dump-config`. Native CLI отличается: см. Native export queries (#362)
-ниже. Что изменилось, утилита определяет по версиям строк конфигурации: строка `versions` таблицы Config хранит версию
+Чтобы определить изменения, `mssql-dump-config` сравнивает версии строк
+конфигурации. Строка `versions` таблицы Config хранит версию
 каждой строки конфигурации, а `ConfigDumpInfo.xml` выгрузки перечисляет их
 (`<Metadata name="…" id="…" configVersion="…">`; вложенные `<Metadata>` —
 реквизиты и команды объекта — отдельных версий не имеют).
@@ -946,16 +949,21 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
   не принадлежит ни одной строке `ConfigDumpInfo.xml`, остаётся: по версиям
   его не отличить.
 - **`--base` и `--sync` вместе** — обновление выгрузки после каждого изменения:
-  каталог совпадает с полной выгрузкой, а записываются только изменённые
-  объекты. Без `--base` (`--sync` один) выгружается вся конфигурация, и
+  команда пропускает неизменённые записи и удаляет устаревшие файлы
+  по правилам выше. Без `--base` (`--sync` один) выгружается вся конфигурация, и
   каталог становится полной выгрузкой.
 
 Имя, которого `ConfigDumpInfo.xml` не перечисляет (предопределённый элемент,
 названный в файле другого объекта), может измениться без смены версии этого
 объекта; такой файл остаётся прежним до полной выгрузки (без `--base`).
-Расширение (`--extension`) выгружается только полностью: `--base` и `--sync` с ним
-отклоняются (код 1). Отчёт `--report` содержит раздел `incremental`: сколько
-записей изменено и не изменено, сколько файлов записано и какие удалены.
+
+Команда `mssql-dump-config` печатает JSON-отчёт в стандартный вывод.
+Раздел `incremental` показывает, сколько записей изменилось, сколько
+осталось прежними, сколько файлов записано и какие файлы удалены.
+
+Для инкрементальной выгрузки расширения используйте
+`infobase config export --extension=<имя>` с одним из параметров
+`--base` или `--sync`.
 
 ### Параметры `ibcmd-rs` (у штатного `ibcmd` их нет)
 
@@ -1183,7 +1191,7 @@ rows-dir = "rows/demo"          # необязательно: строки Confi
 ### `mssql-dump-config` — выгрузка конфигурации
 
 ```
-ibcmd-rs mssql-dump-config --database MyBase --extract-metadata-xml ^
+ibcmd-rs --telemetry mssql-dump-config --database MyBase --extract-metadata-xml ^
   --extract-module-text --no-binary-rows -o C:\export\MyBase
 ```
 
@@ -1958,7 +1966,7 @@ remain explicitly unsupported on these commands.
 PostgreSQL uses the same main-configuration query code and a single held
 read-only snapshot; explicit and implicit profile replay against clean-room
 fixtures is verified. Live PostgreSQL acceptance on both target platform
-profiles remains open (#874). Extensions remain unsupported on this backend.
+profiles remains open (#874).
 Windows redirected stdout follows the active console code page (CP866/CP65001
 measured in #782); native `info` stdout may use CRCRLF while file output is
 UTF-8 with BOM. `info --out` accepts an existing directory despite the native
@@ -1969,8 +1977,8 @@ above: `--base` and `--sync` are mutually exclusive (rc2). Unchanged `--base`
 creates no output directory; unchanged `--sync` preserves file mtimes. Native
 `--sync` requires an existing export directory and reads its ConfigDumpInfo.
 Both forms refuse deletion/rename with rc255 and require a full export.
-The custom `infobase-config-export` / `mssql-dump-config` API retains its
-existing combined base+sync and full-fallback/pruning behavior.
+The custom `mssql-dump-config` command still supports combining `--base`
+and `--sync`, falling back to a full export and pruning obsolete files.
 
 Own minimal native snapshots and exact expected bytes are in
 `tests/fixtures/native-export-commands/manifest.json`. They contain no ERP data.
