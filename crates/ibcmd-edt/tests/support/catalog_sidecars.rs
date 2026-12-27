@@ -176,3 +176,100 @@ fn ambiguous_or_unrelated_child_names_still_fail_preflight() {
         }
     }
 }
+
+#[test]
+fn adopted_catalog_distinguishes_missing_and_explicit_code_length() {
+    const PATH: &str = "src/Catalogs/ProbeCatalog/ProbeCatalog.mdo";
+    for (input, opts) in [
+        (
+            catalog_project(false, "ФормаСписка", "Параметры"),
+            super::ConversionOptions {
+                edt_version: "2025.2".into(),
+                ..chart_options()
+            },
+        ),
+        (super::compound_adoption_input(), super::options()),
+    ] {
+        let source = input
+            .tree()
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == PATH)
+            .unwrap();
+        let descriptor = std::str::from_utf8(source.bytes()).unwrap();
+        let checked = descriptor.replacen("<codeLength>8</codeLength>", "", 1);
+        let inherited = checked.replacen("<codeLength>Checked</codeLength>", "", 1);
+        for (text, expected) in [
+            (inherited.as_str(), None),
+            (checked.as_str(), Some("0")),
+            (
+                &descriptor.replacen("<codeLength>8", "<codeLength>0", 1),
+                Some("0"),
+            ),
+            (descriptor, Some("8")),
+        ] {
+            let project = super::replace_fixture_source(input.tree(), PATH, text.as_bytes());
+            let xml = super::convert_adoption_both_routes(&project, &opts);
+            let catalog = xml
+                .entries()
+                .iter()
+                .find(|e| e.path().as_str() == "Catalogs/ProbeCatalog.xml")
+                .unwrap();
+            let body = std::str::from_utf8(catalog.bytes()).unwrap();
+            assert!(body.contains("<ExtendedConfigurationObject>b1000000-0000-4000-8000-0000000000dc</ExtendedConfigurationObject>"));
+            assert_eq!(
+                body.matches("<CodeLength").count(),
+                usize::from(expected.is_some())
+            );
+            if let Some(value) = expected {
+                assert!(body.contains(&format!("<CodeLength>{value}</CodeLength>")));
+            }
+        }
+    }
+}
+
+#[test]
+fn own_catalog_resets_code_length_to_the_edt_default() {
+    const PATH: &str = "src/Catalogs/ProbeCatalog/ProbeCatalog.mdo";
+    let input = catalog_project(false, "ФормаСписка", "Параметры");
+    let source = input
+        .tree()
+        .entries()
+        .iter()
+        .find(|e| e.path().as_str() == PATH)
+        .unwrap();
+    let descriptor = std::str::from_utf8(source.bytes()).unwrap();
+    let (owner, children) = descriptor.split_once("<forms ").unwrap();
+    let uuid = owner
+        .split_once(" uuid=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    // Reuse the fixture's own forms and templates, but give their owner no adoption header.
+    for (property, expected) in [
+        ("<codeLength>8</codeLength>", "8"),
+        ("<codeLength>0</codeLength>", "0"),
+        ("", "0"),
+    ] {
+        let own = format!(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{uuid}"><name>ProbeCatalog</name>{property}<descriptionLength>25</descriptionLength><forms {children}"#
+        );
+        let project = super::replace_fixture_source(input.tree(), PATH, own.as_bytes());
+        let xml = super::convert_adoption_both_routes(&project, &chart_options());
+        let catalog = xml
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == "Catalogs/ProbeCatalog.xml")
+            .unwrap();
+        let body = std::str::from_utf8(catalog.bytes()).unwrap();
+        assert!(body.contains(&format!(r#"<Catalog uuid="{uuid}""#)));
+        assert!(!body.contains("<ExtendedConfigurationObject"));
+        assert_eq!(body.matches("<CodeLength").count(), 1);
+        assert!(
+            body.contains(&format!("<CodeLength>{expected}</CodeLength>")),
+            "{property}: {body}"
+        );
+    }
+}

@@ -137,6 +137,15 @@ pub const F_DEFAULT_FOLDER_CHOICE_FORM: FieldId = FieldId("Catalog.DefaultFolder
 pub const F_AUXILIARY_FOLDER_FORM: FieldId = FieldId("Catalog.AuxiliaryFolderForm");
 pub const F_AUXILIARY_FOLDER_CHOICE_FORM: FieldId = FieldId("Catalog.AuxiliaryFolderChoiceForm");
 
+/// Ordinary Catalog scalars that must be supplied for a complete descriptor.
+/// XML and EDT presentation defaults do not prove an omitted input value.
+pub const EXPLICIT_SCALARS: &[FieldId] = &[
+    F_CHECK_UNIQUE,
+    F_AUTONUMBERING,
+    F_CODE_LENGTH,
+    F_LEVEL_COUNT,
+];
+
 const CATALOG_OWN_FIELDS: &[FieldSpec] = &[
     bool_field(
         F_HIERARCHICAL,
