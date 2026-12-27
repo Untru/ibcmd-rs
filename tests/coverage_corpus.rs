@@ -130,6 +130,24 @@ fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
     let task = "<Task>Task.CovTask</Task>";
     ensure!(xml.matches(task).count() == 1);
     let change = |name: &str| xml.replace(task, &format!("<Task>{name}</Task>"));
+
+    // This checks the saved descriptor patch only. Platform defaults for
+    // missing and empty references still need independent observations.
+    let line = xml
+        .split_inclusive('\n')
+        .find(|line| line.trim() == task)
+        .context("expected Task on its own line")?;
+    let omitted = xml.replacen(line, "", 1);
+    let retained = parse_row(&inflate_raw(&write(base, &omitted)?)?)?;
+    ensure!(retained == original, "{build} omitted Task changed the row");
+    ensure!(project(&retained)? == xml, "{build} lost the stored Task");
+
+    let error = write(base, &change("")).expect_err("accepted an empty Task");
+    ensure!(
+        error.to_string() == "empty BusinessProcess.Task",
+        "{build} rejected the empty Task for a different reason ({error:#})"
+    );
+
     let edited = change("Task.CovTemplate");
     let forward = write(base, &edited)?;
     let changed = parse_row(&inflate_raw(&forward)?)?;
@@ -292,6 +310,223 @@ fn indexed_attribute_wrappers_resolve_forward_references_like_direct_export() {
             let error = prepared.into_xml(&missing).unwrap_err();
             assert!(format!("{error:#}").contains(uuid), "{error:#}");
         }
+    }
+}
+
+#[test]
+fn report_settings_storage_round_trips_and_rejects_a_missing_target() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::compatibility,
+    };
+    use std::sync::Arc;
+
+    const REPORT: &str = "d1c282eb-605b-5a41-8b4e-794d2338ff9c";
+    const STORAGE: &str = "13bb5da6-bf0b-51c8-9c19-0037bd07a53b";
+    for (build, version) in [
+        ("8.3.27.2214", "2.20"),
+        ("8.5.1.1150", "2.21"),
+        ("8.5.1.1529", "2.21"),
+    ] {
+        let root = Path::new("tests/fixtures/1c-fixtures/coverage")
+            .join(build)
+            .join("combined/native");
+        let files = [
+            "Reports/CovTemplate.xml",
+            "SettingsStorages/CovTemplate.xml",
+        ]
+        .map(|name| {
+            let path = root.join(name);
+            let bytes = fs::read(&path).unwrap();
+            (path, Arc::new(bytes))
+        });
+        assert!(root.join("Configuration.xml").is_file());
+        let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+        assert_eq!(context.index.uuid_of("Report.CovTemplate"), Some(REPORT));
+        assert_eq!(
+            context.index.uuid_of("SettingsStorage.CovTemplate"),
+            Some(STORAGE)
+        );
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: version.to_owned(),
+            compat: compatibility(&context),
+        };
+        let (path, bytes) = &files[0];
+        let native = std::str::from_utf8(bytes).unwrap();
+        let compile = |xml: &str| compile_descriptor("Report", path, xml.as_bytes(), &context);
+        let linked = native.replace(
+            "<SettingsStorage/>",
+            "<SettingsStorage>SettingsStorage.CovTemplate</SettingsStorage>",
+        );
+        for (input, bound) in [(native, false), (linked.as_str(), true)] {
+            let stored = compile(input).unwrap();
+            let wire = std::str::from_utf8(&stored).unwrap();
+            assert_eq!(wire.contains(STORAGE), bound, "{build}");
+            let xml = export_descriptor("Report", &stored, &export).unwrap();
+            assert_eq!(xml, input, "{build}");
+        }
+        let dangling = linked.replace(
+            "SettingsStorage.CovTemplate",
+            "SettingsStorage.NoSuchStorage",
+        );
+        let error = compile(&dangling).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unresolved reference SettingsStorage.NoSuchStorage"),
+            "{build}: {error:#}"
+        );
+        check_report_publication(&root, build, native, &linked, &dangling);
+    }
+}
+
+fn check_report_publication(root: &Path, build: &str, native: &str, linked: &str, dangling: &str) {
+    let configuration = fs::read_to_string(root.join("Configuration.xml")).unwrap();
+    let (prefix, rest) = configuration.split_once("<ChildObjects>").unwrap();
+    let (children, suffix) = rest.split_once("</ChildObjects>").unwrap();
+    let kept = children
+        .split_inclusive('\n')
+        .filter(|line| {
+            line.trim().starts_with("<Language>")
+                || matches!(
+                    line.trim(),
+                    "<Report>CovTemplate</Report>"
+                        | "<SettingsStorage>CovTemplate</SettingsStorage>"
+                )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kept.len(), 4, "{build}");
+    let configuration = format!(
+        "{prefix}<ChildObjects>\r\n{}\t\t</ChildObjects>{suffix}",
+        kept.concat()
+    );
+
+    let mut tree = BTreeMap::new();
+    for path in [
+        "Languages/English.xml",
+        "Languages/Русский.xml",
+        "SettingsStorages/CovTemplate.xml",
+    ] {
+        let xml = fs::read_to_string(root.join(path)).unwrap();
+        tree.insert(path.to_owned(), xml);
+    }
+    tree.insert("Configuration.xml".into(), configuration);
+    const REPORT: &str = "Reports/CovTemplate.xml";
+    tree.insert(REPORT.into(), linked.to_owned());
+    check_reference_publication(
+        build,
+        &tree,
+        REPORT,
+        Some(native),
+        dangling,
+        "SettingsStorage.NoSuchStorage",
+    );
+}
+
+#[test]
+fn accounting_register_bootstrap_rejects_a_missing_chart() {
+    const REGISTER: &str = "AccountingRegisters/CovTemplate.xml";
+    const CHART: &str = "<ChartOfAccounts>ChartOfAccounts.CovAccounts</ChartOfAccounts>";
+    for build in ["8.3.27.2342", "8.5.1.1150"] {
+        let tree = accounting_register_tree(build);
+        let register = &tree[REGISTER];
+        assert_eq!(register.matches(CHART).count(), 1);
+        assert_eq!(register.matches("<Resource uuid=").count(), 1);
+        assert_eq!(
+            tree["Documents/CovAccountingRecorder.xml"]
+                .matches(">AccountingRegister.CovTemplate<")
+                .count(),
+            1
+        );
+        let missing = "ChartOfAccounts.NoSuchChart";
+        let dangling = register.replace(
+            CHART,
+            &format!("<ChartOfAccounts>{missing}</ChartOfAccounts>"),
+        );
+        check_reference_publication(build, &tree, REGISTER, None, &dangling, missing);
+    }
+}
+
+fn check_reference_publication(
+    build: &str,
+    tree: &BTreeMap<String, String>,
+    owner: &str,
+    unbound: Option<&str>,
+    dangling: &str,
+    missing: &str,
+) {
+    assert_eq!(tree.len(), 5);
+    assert_ne!(tree[owner], dangling);
+    let cases = [
+        ("linked.cf", tree[owner].as_str(), false),
+        ("dangling.cf", dangling, true),
+    ];
+    for (name, descriptor, invalid) in cases
+        .into_iter()
+        .chain(unbound.map(|xml| ("unbound.cf", xml, false)))
+    {
+        let temp = TempDirectory::new();
+        let input = temp.0.join("input");
+        for (path, xml) in tree {
+            let destination = input.join(path);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            let content = if path == owner { descriptor } else { xml };
+            fs::write(destination, content).unwrap();
+        }
+        let before = read_tree(&input);
+        assert_eq!(before.len(), 5);
+        let cf = temp.0.join(name);
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .current_dir(&temp.0)
+                .args(["--telemetry", "cf"])
+                .args(args)
+                .args(["--platform", build])
+                .output()
+                .unwrap()
+        };
+        let result = run(&["bootstrap", "--base-free", "input", name]);
+        assert!(read_tree(&input) == before, "{build}/{name}: input changed");
+        assert!(!input.join(DUMP_INFO).exists());
+        if invalid {
+            assert_eq!(result.status.code(), Some(2), "{build}: {result:?}");
+            assert!(
+                !cf.try_exists().unwrap(),
+                "{build}: refused CF was published"
+            );
+            let failure: Value = serde_json::from_slice(&result.stderr).unwrap();
+            assert_eq!(failure["command"], "bootstrap");
+            assert_eq!(failure["ok"], false);
+            assert_eq!(failure["storage_entries"], 0);
+            assert!(failure["publication"].is_null());
+            let errors = failure["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{build}: {failure}");
+            assert_eq!(errors[0]["code"], "base_free_compile_failed");
+            assert!(
+                errors[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("unresolved reference {missing}")),
+                "{build}: {failure}"
+            );
+            continue;
+        }
+        assert!(result.status.success(), "{build}: {result:?}");
+        let success: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(success["command"], "bootstrap");
+        assert_eq!(success["ok"], true);
+        assert!(success["storage_entries"].as_u64().unwrap() > 0);
+        let publication = &success["publication"];
+        assert_eq!(
+            publication["bytes_written"],
+            fs::metadata(&cf).unwrap().len()
+        );
+        let export = run(&["export", name, "back"]);
+        assert!(export.status.success(), "{build}: {export:?}");
+        assert!(
+            read_tree(&temp.0.join("back")) == before,
+            "{build}/{name}: {owner} readback"
+        );
     }
 }
 
@@ -1109,22 +1344,18 @@ fn gantt_v17_scale_and_interval_survive_native_template_roundtrip() {
     }
 }
 
-#[test]
-fn accounting_record_set_filter_survives_two_base_free_cycles() {
-    const BUILD: &str = "8.3.27.2342";
-    const FORM: &str = "Documents/CovAccountingRecorder/Forms/RecordForm/Ext/Form.xml";
-    let temp = TempDirectory::new();
-    let tree = temp.0.join("tree");
+fn accounting_register_tree(build: &str) -> BTreeMap<String, String> {
+    let mut tree = BTreeMap::new();
     let native = coverage_paths::root()
         .join("coverage")
-        .join(BUILD)
+        .join(build)
         .join("accountingregisters/native");
     for (name, bytes) in read_tree(&native) {
         if name.starts_with("AccountingRegisters/") && name != "AccountingRegisters/CovTemplate.xml"
         {
             continue;
         }
-        let mut xml = String::from_utf8(bytes)
+        let xml = String::from_utf8(bytes)
             .unwrap()
             .split_inclusive('\n')
             .filter(|line| {
@@ -1132,6 +1363,18 @@ fn accounting_record_set_filter_survives_two_base_free_cycles() {
                     || line.contains("CovTemplate<")
             })
             .collect::<String>();
+        tree.insert(name, xml);
+    }
+    tree
+}
+
+#[test]
+fn accounting_record_set_filter_survives_two_base_free_cycles() {
+    const BUILD: &str = "8.3.27.2342";
+    const FORM: &str = "Documents/CovAccountingRecorder/Forms/RecordForm/Ext/Form.xml";
+    let temp = TempDirectory::new();
+    let tree = temp.0.join("tree");
+    for (name, mut xml) in accounting_register_tree(BUILD) {
         if name == "Documents/CovAccountingRecorder.xml" {
             xml = xml.replace(
                 "<ChildObjects/>",

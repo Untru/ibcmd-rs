@@ -3158,6 +3158,16 @@ impl FormPictureDecorationSchema {
         .then_some(Self)
     }
 
+    /// The shorter revision omits the final two options. The embedded
+    /// picture still belongs to the same member as in revision four.
+    pub fn inline_picture_slot(options: &[&str]) -> Option<usize> {
+        match (options.first()?.trim(), options.len()) {
+            ("4", _) => Some(1),
+            ("2", 11) if matches!(options.get(2)?.trim(), "0" | "1") => Some(1),
+            _ => None,
+        }
+    }
+
     pub fn hyperlink(self, options: &[&str]) -> Option<bool> {
         self.hyperlink_option_slot(options)?;
         (options[2].trim() == "1").then_some(true)
@@ -7095,6 +7105,17 @@ pub fn form_root_trailer_optional_blocks(
         .parse::<usize>()
         .ok()?;
     (trailer.len() == base_trailer_fields.checked_add(declared)?).then_some(declared)
+}
+
+/// An offline source row can retain the complete writer trailer under
+/// marker 49. Both classic layouts share the same prefix and optional
+/// block count. Only the overlay path may retain this extra member.
+pub fn source_overlay_trailer_marker<'a>(marker: &'a str, trailer: &[&str]) -> &'a str {
+    if marker == "49" && form_root_trailer_optional_blocks(Some("50"), trailer).is_some() {
+        "50"
+    } else {
+        marker
+    }
 }
 
 /// `ConversationsRepresentation` lives in trailer slot 19 of the `50` layout,
