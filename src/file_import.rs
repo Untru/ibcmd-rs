@@ -458,7 +458,7 @@ fn prepare_locked(
     let ready = missing_references.is_empty();
     let rows = if ready {
         let output = scratch.join("staged.cf");
-        crate::load::load_onto_base(&tree, &base, &output, version)
+        crate::load::load_file_edit(&tree, &base, &output, version)
             .map_err(|error| anyhow!("{error}"))?;
         let mut entries = crate::file_infobase::read_cf_entries(&output)?;
         entries.remove("deleted");

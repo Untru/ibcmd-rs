@@ -464,6 +464,11 @@ pub const ATTRIBUTE_REVISIONS: &[RevisionSpec] = &[
         arity: 4,
         slots: ACCUM_ATTR_REV_3_SLOTS,
     },
+    RevisionSpec {
+        revision_tag: "2",
+        arity: ACCUM_ATTR_REV_3_SLOTS.len(),
+        slots: ACCUM_ATTR_REV_3_SLOTS,
+    },
 ];
 
 const ACCUM_DIM_REV_8_SLOTS: &[SlotAccounting] = &[

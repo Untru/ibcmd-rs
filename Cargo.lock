@@ -1166,6 +1166,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "ibcmd-1c-text",
+ "ibcmd-format-schema",
  "ibcmd-schema",
  "serde",
  "uuid",

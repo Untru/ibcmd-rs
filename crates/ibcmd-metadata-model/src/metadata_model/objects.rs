@@ -319,6 +319,196 @@ mod tests {
         assert!(xml.contains("<Color>pal:Violet</Color>"));
     }
 
+    #[test]
+    fn report_v854_round_trips_main_analytics_system_schema() {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-objects-report-854-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let root = root.as_path();
+        fs::create_dir_all(root.join("Reports/Sales/Templates")).unwrap();
+        fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject version="2.22"><Configuration uuid="10000000-0000-4000-8000-000000000001"><Properties><Name>Test</Name><CompatibilityMode>Version8_5_4</CompatibilityMode></Properties><ChildObjects><Report>Sales</Report></ChildObjects></Configuration></MetaDataObject>"#,
+        )
+        .unwrap();
+        let template_xml = r#"<MetaDataObject version="2.22"><Template uuid="20000000-0000-4000-8000-000000000099"><Properties><Name>MainSchema</Name><Synonym/><Comment/><TemplateType>DataCompositionSchema</TemplateType></Properties></Template></MetaDataObject>"#;
+        fs::write(
+            root.join("Reports/Sales/Templates/MainSchema.xml"),
+            template_xml,
+        )
+        .unwrap();
+
+        let report_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.22">
+	<Report uuid="20000000-0000-4000-8000-000000000001">
+		<InternalInfo>
+			<xr:GeneratedType name="ReportObject.Sales" category="Object">
+				<xr:TypeId>20000000-0000-4000-8000-000000000002</xr:TypeId>
+				<xr:ValueId>20000000-0000-4000-8000-000000000003</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="ReportManager.Sales" category="Manager">
+				<xr:TypeId>20000000-0000-4000-8000-000000000004</xr:TypeId>
+				<xr:ValueId>20000000-0000-4000-8000-000000000005</xr:ValueId>
+			</xr:GeneratedType>
+		</InternalInfo>
+		<Properties>
+			<Name>Sales</Name>
+			<Synonym/>
+			<Comment/>
+			<UseStandardCommands>true</UseStandardCommands>
+			<DefaultForm/>
+			<AuxiliaryForm/>
+			<MainDataCompositionSchema/>
+			<MainAnalyticsSystemSchema>Report.Sales.Template.MainSchema</MainAnalyticsSystemSchema>
+			<DefaultSettingsForm/>
+			<AuxiliarySettingsForm/>
+			<DefaultVariantForm/>
+			<AuxiliaryVariantForm/>
+			<VariantsStorage/>
+			<SettingsStorage/>
+			<IncludeHelpInContents>false</IncludeHelpInContents>
+			<ExtendedPresentation/>
+			<Explanation/>
+		</Properties>
+		<ChildObjects>
+			<Template>MainSchema</Template>
+		</ChildObjects>
+	</Report>
+</MetaDataObject>"#;
+        let path = root.join("Reports/Sales.xml");
+        fs::write(&path, report_xml).unwrap();
+        let context = DescriptorContext::new(root, "2.22").unwrap();
+        let row = compile_descriptor("Report", &path, report_xml.as_bytes(), &context).unwrap();
+        let tree = super::super::brace::parse_row(&row).unwrap();
+        let owner = tree.at(&[1]).unwrap().as_list().unwrap();
+        assert_eq!(owner[0].as_atom(), Some("21"));
+        assert_eq!(owner.len(), 20);
+        assert_eq!(
+            owner[19].as_atom(),
+            Some("20000000-0000-4000-8000-000000000099")
+        );
+        let export_ctx = super::super::export::ExportContext {
+            names: super::super::export::NameIndex::from_config_index(&context.index),
+            version: "2.22".into(),
+            compat: super::parts::Compat(8, 5, 4),
+        };
+        let xml = super::super::export::export_descriptor("Report", &row, &export_ctx).unwrap();
+        assert!(xml.contains(
+            "<MainAnalyticsSystemSchema>Report.Sales.Template.MainSchema</MainAnalyticsSystemSchema>"
+        ));
+    }
+
+    #[test]
+    fn queue_v854_round_trips_descriptor_and_children() {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-objects-queue-854-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let root = root.as_path();
+        fs::create_dir_all(root.join("Queues")).unwrap();
+        fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject version="2.22"><Configuration uuid="10000000-0000-4000-8000-000000000001"><Properties><Name>Test</Name><CompatibilityMode>Version8_5_4</CompatibilityMode></Properties><ChildObjects><Queue>Orders</Queue></ChildObjects></Configuration></MetaDataObject>"#,
+        )
+        .unwrap();
+        let queue_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.22">
+	<Queue uuid="30000000-0000-4000-8000-000000000001">
+		<InternalInfo>
+			<xr:GeneratedType name="QueueMessage.Orders" category="Record">
+				<xr:TypeId>30000000-0000-4000-8000-000000000002</xr:TypeId>
+				<xr:ValueId>30000000-0000-4000-8000-000000000003</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="QueueManager.Orders" category="Manager">
+				<xr:TypeId>30000000-0000-4000-8000-000000000004</xr:TypeId>
+				<xr:ValueId>30000000-0000-4000-8000-000000000005</xr:ValueId>
+			</xr:GeneratedType>
+		</InternalInfo>
+		<Properties>
+			<Name>Orders</Name>
+			<Synonym/>
+			<Comment/>
+			<Transactioned>false</Transactioned>
+			<ProcessingPortionSize>250</ProcessingPortionSize>
+			<AutoProcessing>false</AutoProcessing>
+		</Properties>
+		<ChildObjects>
+			<Dimension uuid="30000000-0000-4000-8000-000000000010">
+				<Properties>
+					<Name>Channel</Name>
+					<Synonym/>
+					<Comment/>
+					<Type>
+						<v8:Type>xs:string</v8:Type>
+						<v8:StringQualifiers>
+							<v8:Length>20</v8:Length>
+							<v8:AllowedLength>Variable</v8:AllowedLength>
+						</v8:StringQualifiers>
+					</Type>
+				</Properties>
+			</Dimension>
+			<Attribute uuid="30000000-0000-4000-8000-000000000011">
+				<Properties>
+					<Name>Payload</Name>
+					<Synonym/>
+					<Comment/>
+					<Type>
+						<v8:Type>xs:decimal</v8:Type>
+						<v8:NumberQualifiers>
+							<v8:Digits>10</v8:Digits>
+							<v8:FractionDigits>0</v8:FractionDigits>
+							<v8:AllowedSign>Any</v8:AllowedSign>
+						</v8:NumberQualifiers>
+					</Type>
+				</Properties>
+			</Attribute>
+		</ChildObjects>
+	</Queue>
+</MetaDataObject>"#;
+        let path = root.join("Queues/Orders.xml");
+        fs::write(&path, queue_xml).unwrap();
+        let context = DescriptorContext::new(root, "2.22").unwrap();
+        let row = compile_descriptor("Queue", &path, queue_xml.as_bytes(), &context).unwrap();
+        let tree = super::super::brace::parse_row(&row).unwrap();
+        let owner = tree.at(&[1]).unwrap().as_list().unwrap();
+        assert_eq!(owner[0].as_atom(), Some("0"));
+        assert_eq!(owner.len(), 9);
+        assert_eq!(owner[6].as_atom(), Some("0"));
+        assert_eq!(owner[7].as_atom(), Some("250"));
+        assert_eq!(owner[8].as_atom(), Some("0"));
+
+        let names = super::super::export::object_names("Queue", &tree).unwrap();
+        assert_eq!(names.full_name, "Queue.Orders");
+        assert!(names.types.iter().any(|t| t.name == "QueueMessage.Orders"));
+        assert!(names.types.iter().any(|t| t.name == "QueueManager.Orders"));
+
+        let export_ctx = super::super::export::ExportContext {
+            names: super::super::export::NameIndex::from_config_index(&context.index),
+            version: "2.22".into(),
+            compat: super::parts::Compat(8, 5, 4),
+        };
+        let xml = super::super::export::export_descriptor("Queue", &row, &export_ctx).unwrap();
+        assert!(xml.contains("<Transactioned>false</Transactioned>"));
+        assert!(xml.contains("<ProcessingPortionSize>250</ProcessingPortionSize>"));
+        assert!(xml.contains("<AutoProcessing>false</AutoProcessing>"));
+        assert!(xml.contains("<Name>Channel</Name>"));
+        assert!(xml.contains("<Name>Payload</Name>"));
+        let dim_pos = xml.find("<Dimension ").unwrap();
+        let attr_pos = xml.find("<Attribute ").unwrap();
+        assert!(dim_pos < attr_pos);
+    }
+
     /// Drops the CRLF the serializer puts before nested lists and closing
     /// braces, keeping CRLF inside strings.
     fn strip_layout(row: &str) -> String {

@@ -51,6 +51,12 @@ pub const CONSTANT_DCS_EMPTY_PICTURE: &str = "platform.dcs.empty_picture";
 /// The palette-colours feature (since 8.5.1): every `PaletteColor` object a
 /// configuration holds reports it, and its `version` row lists it.
 pub const FEATURE_PALETTE_COLORS: &str = "palette-colors";
+/// Base 8.5.3/8.5.4 compatibility feature written into `CONFIG.version` by
+/// 8.5.4.2072 when `CompatibilityMode` is `Version8_5_4` (`80504`).
+pub const FEATURE_V853_BASE: &str = "v853-base";
+/// The queues feature (since 8.5.4): every `Queue` object reports it in
+/// `CONFIG.version`.
+pub const FEATURE_QUEUES: &str = "queues";
 
 // The stored layout of managed-form bodies is the `ibcmd-form-body` crate's,
 // with the 8.5 layout's conversion.

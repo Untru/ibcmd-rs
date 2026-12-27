@@ -12,13 +12,14 @@ use ibcmd_format_schema::{
 };
 use ibcmd_restructure::brace::Brace;
 
-/// Typed wire-value domain error emitted when a brace slot carries an out-of-range
-/// boolean or enum code (keeps invalid wire values distinct from structural errors).
+/// Invalid wire values must stay distinguishable from structural errors so a
+/// descriptor with a broken reference cannot fall back to another exporter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvalidWireValue {
     Boolean(String),
     Enumeration(i64),
     NonNumericEnumeration(String),
+    FieldReference { owner: String, target: String },
 }
 
 impl fmt::Display for InvalidWireValue {
@@ -28,6 +29,9 @@ impl fmt::Display for InvalidWireValue {
             Self::Enumeration(code) => write!(f, "code {code} is not mapped"),
             Self::NonNumericEnumeration(value) => {
                 write!(f, "expected an integer enum code, got {value}")
+            }
+            Self::FieldReference { owner, target } => {
+                write!(f, "field {target} does not belong to {owner}")
             }
         }
     }
@@ -113,7 +117,13 @@ pub enum TypedValueIr {
     Decimal(String),
     DateTime(String),
     DesignTimeRef(String),
+    /// A stored reference, including typed empty and nil/nil pairs.
+    StoredDesignTimeRef {
+        type_id: String,
+        value_id: String,
+    },
     MdObjectRef(String),
+    StoredMdObjectRef(String),
     TypeDescription(Brace),
     AccountType(String),
     FixedArray(Vec<TypedValueIr>),
@@ -127,16 +137,16 @@ impl TypedValueIr {
 
 /// Canonical `<LinkByType>` entry (`xr:DataPath` + `xr:LinkItem`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkByTypeIr {
-    pub data_path: String,
+pub struct LinkByTypeIr<Path = String> {
+    pub data_path: Path,
     pub link_item: String,
 }
 
 /// Canonical `<xr:Link>` entry inside `<ChoiceParameterLinks>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChoiceParameterLinkIr {
+pub struct ChoiceParameterLinkIr<Path = String> {
     pub name: String,
-    pub data_path: String,
+    pub data_path: Path,
     pub value_change: String,
 }
 
@@ -333,6 +343,7 @@ pub enum IrValue {
         method: String,
     },
     /// Physical identities. Text projections bind names on demand.
+    StoredList(crate::list_storage::StoredList),
     StoredPicture(crate::command_storage::StoredPicture),
     StoredCommandGroup(crate::command_storage::StoredCommandGroup),
     Color(ColorIr),
@@ -890,6 +901,11 @@ pub trait RefResolver {
         self.name_of(uuid)
     }
 
+    /// Keep list members as physical identities through the name pass.
+    fn retain_reference_lists(&self) -> bool {
+        false
+    }
+
     /// Prepare database descriptors for a later resolve_indexed_fields call.
     /// Direct codecs resolve each field immediately.
     fn defer_indexed_fields(&self) -> bool {
@@ -911,6 +927,12 @@ pub trait RefResolver {
     /// Generated type name for a type id.
     fn type_name_of(&self, _type_id: &str) -> Option<&str> {
         None
+    }
+
+    /// Names of both local identities in an explicit XML or EDT reference.
+    /// Missing base-configuration identities are resolved separately.
+    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
+        Some((self.type_name_of(type_id)?, self.name_of(value_id)?))
     }
 
     /// Explicit QName override for a type id (e.g. `cfg:AnyRef`).
@@ -944,6 +966,11 @@ pub trait RefResolver {
     /// Resolves a predefined item UUID to its short name (export direction).
     fn predefined_item_name(&self, _uuid: &str) -> Option<&str> {
         None
+    }
+
+    /// A predefined item belongs to one metadata owner.
+    fn predefined_item_in(&self, _owner: &str, uuid: &str) -> Option<&str> {
+        self.predefined_item_name(uuid)
     }
 
     /// Resolves a base-configuration design-time owner (`Enum.X`, `Catalog.Y`) for an adopted type id.
@@ -1036,6 +1063,16 @@ impl RefResolver for MapResolver {
 }
 
 fn check_palette_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    if matches!(
+        object.kind,
+        ObjectKind::Queue | ObjectKind::QueueAttribute | ObjectKind::QueueDimension
+    ) && target_profile < ProfileId::V8_5_4
+    {
+        bail!(
+            "{:?} requires profile V8_5_4+, cannot be represented in target profile {target_profile:?} (loss_policy=error)",
+            object.kind
+        );
+    }
     if target_profile >= ProfileId::V8_5_1 {
         return Ok(());
     }

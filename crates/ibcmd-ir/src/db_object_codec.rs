@@ -60,7 +60,7 @@ use crate::typed_value::{
     OwnerContext, decode_bool_wire, decode_characteristics_brace,
     decode_choice_parameter_links_brace, decode_choice_parameters_brace, decode_enum_wire,
     decode_field_ref_list_brace, decode_link_by_type_brace, decode_localized_brace,
-    decode_standard_attributes_brace, decode_typed_value_brace, encode_characteristics_brace,
+    decode_standard_attributes_brace, decode_stored_value, encode_characteristics_brace,
     encode_choice_parameter_links_brace, encode_choice_parameters_brace, encode_enum_wire,
     encode_field_ref_list_brace, encode_link_by_type_brace, encode_standard_attributes_brace,
     encode_typed_value_brace, line_number_marker, resolve_name_or_raw, resolve_uuid_or_explicit,
@@ -305,21 +305,30 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
             }
             DbCollectionKind::SimpleInline(kind) => {
                 let schema = ResolvedSchema::resolve_cached(kind, ProfileId::V8_3_27);
-                let header_slot = schema
+                let (header_slot, is_typed_header) = schema
                     .revision
                     .slots
                     .iter()
-                    .position(|slot| {
-                        matches!(slot, SlotAccounting::Header | SlotAccounting::WrappedHeader)
+                    .enumerate()
+                    .find_map(|(i, slot)| match slot {
+                        SlotAccounting::Header | SlotAccounting::WrappedHeader => Some((i, false)),
+                        SlotAccounting::TypedHeader(_) => Some((i, true)),
+                        _ => None,
                     })
                     .ok_or_else(|| anyhow!("missing child header"))?;
                 for stored in members {
                     let tuple = inline_tuple(stored)?;
-                    let head = MdObjectHeader::decode(item(
+                    let slot_node = item(
                         as_list(tuple, kind.xml_name())?,
                         header_slot,
                         kind.xml_name(),
-                    )?)?;
+                    )?;
+                    let header_node = if is_typed_header {
+                        item(as_list(slot_node, "typed header")?, 1, "typed header")?
+                    } else {
+                        slot_node
+                    };
+                    let head = MdObjectHeader::decode(header_node)?;
                     let mut child = IrObject::new(kind, &head.uuid);
                     child.set(F_NAME, IrValue::Str(head.name.clone()));
                     child.header = Some(head);
@@ -368,10 +377,16 @@ pub fn decode_db_object_row(
 
     // An 8.5 writer can store a newer report under 8.3.27 compatibility.
     // Decode its full row before projecting it to the requested dialect.
-    let owner_profile = if matches!(spec.kind, ObjectKind::Report | ObjectKind::ExternalReport)
-        && owner_tag == spec.modern_owner_tag
-    {
-        profile.max(ibcmd_format_schema::report::AUXILIARY_VARIANT_FORM_FIELD.min_profile)
+    let owner_profile = if matches!(spec.kind, ObjectKind::Report | ObjectKind::ExternalReport) {
+        if spec.kind == ObjectKind::Report && owner_tag == "21" {
+            profile.max(ibcmd_format_schema::report::MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD.min_profile)
+        } else if (spec.kind == ObjectKind::Report && owner_tag == "20")
+            || (spec.kind == ObjectKind::ExternalReport && owner_tag == spec.modern_owner_tag)
+        {
+            profile.max(ibcmd_format_schema::report::AUXILIARY_VARIANT_FORM_FIELD.min_profile)
+        } else {
+            profile
+        }
     } else {
         profile
     };
@@ -766,6 +781,7 @@ pub fn encode_db_object_row_with_builtins(
         .name_of(&object.uuid)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{kind_name}.{}", object.name()));
+    crate::typed_value::validate_link_owners(object, &full_name)?;
     let target_tag = if object.kind == ObjectKind::AccountingRegister
         && object
             .get(ibcmd_format_schema::accounting_register::F_PERIOD_ADJUSTMENT_LENGTH)
@@ -818,6 +834,36 @@ pub fn encode_db_object_row_with_builtins(
                 let field_spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                // A standard marker carries no owner on the wire. Check its
+                // qualified input before reducing it to that relative code.
+                if object.kind != ObjectKind::ExternalDataSourceTable
+                    && let Some(IrValue::FieldRefList(fields)) = object.get(*field_id)
+                {
+                    for field in fields {
+                        // ConfigIndex only has a forward map for inline children.
+                        // The descriptor already holds the declarations, even
+                        // when InputByString precedes them in the source.
+                        let text = field.trim();
+                        let id = text.strip_prefix("0:").unwrap_or(text);
+                        if is_uuid(id)
+                            && object.children.iter().any(|child| {
+                                let is_field = |member: &IrObject| {
+                                    member.uuid.eq_ignore_ascii_case(id)
+                                        && (basic_feature::attribute_wrapper_revisions(member.kind)
+                                            .is_some()
+                                            || member.kind == ObjectKind::DocumentJournalColumn)
+                                };
+                                is_field(child)
+                                    || (child.kind.xml_name()
+                                        == ibcmd_schema::metadata_kind::TABULAR_SECTION_KIND
+                                        && child.children.iter().any(is_field))
+                            })
+                        {
+                            continue;
+                        }
+                        crate::typed_value::validate_field_input(&full_name, field, resolver)?;
+                    }
+                }
                 let val = encode_db_field_value(
                     object.get(*field_id),
                     field_spec,
@@ -1097,7 +1143,7 @@ fn decode_db_field_value(
                 | ValueKind::Characteristics
         )
     {
-        return Ok(deferred::Source::Db(profile).retain(node));
+        return deferred::Source::Db(profile).retain_field(spec, node);
     }
     let label = spec.id.0;
     if matches!(
@@ -1130,9 +1176,7 @@ fn decode_db_field_value(
         ValueKind::Bool => Ok(IrValue::Bool(decode_bool_wire(node)?)),
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
         ValueKind::UInt => Ok(IrValue::UInt(as_atom(node, label)?.parse()?)),
-        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_typed_value_brace(
-            node, resolver,
-        )?)),
+        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_stored_value(node)?)),
         ValueKind::Str => Ok(IrValue::Str(as_str(node, label)?.replace("\r\n", "\n"))),
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_brace(node, label)?)),
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
@@ -1280,6 +1324,9 @@ fn encode_db_field_value(
         (None, ValueKind::DesignTimeRef { .. }) => Ok(Brace::nil_uuid()),
         (Some(IrValue::RefList(refs)), ValueKind::DesignTimeRefList { .. }) => reference_list(refs),
         (None, ValueKind::DesignTimeRefList { .. }) => reference_list(&[]),
+        (Some(IrValue::Pending(field)), ValueKind::FieldRefList) => {
+            field.write_paths(spec.value_kind)
+        }
         (Some(IrValue::FieldRefList(fields)), ValueKind::FieldRefList) => {
             encode_field_ref_list_brace(fields, resolver)
         }
@@ -1443,19 +1490,17 @@ pub(crate) fn decode_attribute_body(
         {
             object.set(
                 *field_id,
-                deferred::Source::Attribute(schema.profile).retain(&body[index]),
+                deferred::Source::Attribute(schema.profile)
+                    .retain_field(field_spec, &body[index])?,
             );
             continue;
         }
-        // Nested typed values and data paths need the completed index. A
-        // raw string cannot distinguish literal text from a stored identity.
+        // Paths and inherited field semantics need the completed index.
+        // Choice parameters already carry their stored identities.
         if matches!(kind, ObjectKind::Constant | ObjectKind::CommonAttribute)
             && matches!(
                 field_spec.value_kind,
-                ValueKind::TypedValue
-                    | ValueKind::LinkByType
-                    | ValueKind::ChoiceParameterLinks
-                    | ValueKind::ChoiceParameters
+                ValueKind::TypedValue | ValueKind::LinkByType | ValueKind::ChoiceParameterLinks
             )
             && resolver.defer_attribute_field(*field_id, &body[index])
         {
@@ -1572,11 +1617,13 @@ pub fn encode_attribute_body_to(
         _ => NIL_UUID.to_owned(),
     };
     let links = match object.get(F_CHOICE_PARAMETER_LINKS) {
+        Some(IrValue::Pending(field)) => field.write_paths(ValueKind::ChoiceParameterLinks)?,
         Some(IrValue::ChoiceParameterLinks(v)) => encode_choice_parameter_links_brace(v, resolver)?,
         None => encode_choice_parameter_links_brace(&[], resolver)?,
         other => bail!("ChoiceParameterLinks: unexpected {other:?}"),
     };
     let link_by_type = match object.get(F_LINK_BY_TYPE) {
+        Some(IrValue::Pending(field)) => field.write_paths(ValueKind::LinkByType)?,
         Some(IrValue::LinkByType(v)) => encode_link_by_type_brace(v.as_ref(), resolver)?,
         None => encode_link_by_type_brace(None, resolver)?,
         other => bail!("LinkByType: unexpected {other:?}"),
@@ -1629,9 +1676,7 @@ fn decode_fill_value_brace(
     if empty_string && resolver.type_excludes_string(type_pattern) == Some(true) {
         return Ok(IrValue::TypedValue(TypedValueIr::Undefined));
     }
-    Ok(IrValue::TypedValue(decode_typed_value_brace(
-        node, resolver,
-    )?))
+    Ok(IrValue::TypedValue(decode_stored_value(node)?))
 }
 
 /// Decode the structured fields retained by a names-first descriptor reader.
@@ -1680,9 +1725,7 @@ fn decode_attribute_field(
             as_atom(node, label)?,
             resolver,
         )?)),
-        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_typed_value_brace(
-            node, resolver,
-        )?)),
+        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_stored_value(node)?)),
         ValueKind::LinkByType => Ok(IrValue::LinkByType(decode_link_by_type_brace(
             node, owner, resolver,
         )?)),

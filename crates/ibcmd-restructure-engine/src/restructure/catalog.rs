@@ -205,11 +205,15 @@ impl OwnerRecord<'_> {
 /// of the given tag (`56` before compatibility 8.3.27, `57` from it).
 pub fn record_positions(kind: &str, tag: i64) -> Result<(HashMap<&'static str, usize>, usize)> {
     let layout = layout(kind).with_context(|| format!("no {kind} layout"))?;
-    let Some(Slot::Tag(old, new, latest)) = layout.slots.first().copied() else {
-        bail!("the {kind} layout does not start with its tag");
+    let (modern, since_8_5_1, since_8_5_4) = match layout.slots.first().copied() {
+        Some(Slot::Tag(old, new, latest)) => (tag != old, tag == latest && latest != new, false),
+        Some(Slot::Tag4(old, new, v851, v854)) => (
+            tag != old,
+            (tag == v851 && v851 != new) || (tag == v854 && v854 != new),
+            tag == v854 && v854 != v851,
+        ),
+        _ => bail!("the {kind} layout does not start with its tag"),
     };
-    let modern = tag != old;
-    let since_8_5_1 = tag == latest && latest != new;
     let mut positions = HashMap::new();
     let mut header = None;
     let mut position = 0usize;
@@ -218,6 +222,7 @@ pub fn record_positions(kind: &str, tag: i64) -> Result<(HashMap<&'static str, u
             slot,
             modern,
             since_8_5_1,
+            since_8_5_4,
             &mut position,
             &mut positions,
             &mut header,
@@ -233,6 +238,7 @@ fn walk(
     slot: &Slot,
     modern: bool,
     since_8_5_1: bool,
+    since_8_5_4: bool,
     position: &mut usize,
     positions: &mut HashMap<&'static str, usize>,
     header: &mut Option<usize>,
@@ -240,12 +246,41 @@ fn walk(
     match slot {
         Slot::Modern(inner) => {
             if modern {
-                walk(inner, modern, since_8_5_1, position, positions, header);
+                walk(
+                    inner,
+                    modern,
+                    since_8_5_1,
+                    since_8_5_4,
+                    position,
+                    positions,
+                    header,
+                );
             }
         }
         Slot::Since8_5_1(inner) => {
             if since_8_5_1 {
-                walk(inner, modern, since_8_5_1, position, positions, header);
+                walk(
+                    inner,
+                    modern,
+                    since_8_5_1,
+                    since_8_5_4,
+                    position,
+                    positions,
+                    header,
+                );
+            }
+        }
+        Slot::Since8_5_4(inner) => {
+            if since_8_5_4 {
+                walk(
+                    inner,
+                    modern,
+                    since_8_5_1,
+                    since_8_5_4,
+                    position,
+                    positions,
+                    header,
+                );
             }
         }
         Slot::Generated(_) => *position += 2,
