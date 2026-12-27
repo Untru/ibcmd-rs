@@ -166,6 +166,51 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(row["result"], "failed")
         self.assertEqual(row["reason"], "unavailable")
 
+    def test_postgres_marker_read_failure_before_first_snapshot_is_not_a_refusal(self):
+        import db_acceptance_sql as sql
+
+        def workspace(parent, token, ledger, peak):
+            ledger.update(status="removed")
+            return nullcontext(self.work)
+
+        # Case 15 reaches the marker read inside create(), before the driver
+        # can record its first state. Only the last SQL operation fails.
+        case = pilot.Case("full_file", "CheckUnique", "true", "false")
+        db = object.__new__(sql.SqlAdapter)
+        db.pg, db.backend, db.work = True, "postgres", self.work
+        db.client, db.client_args, db.env = "psql", [], {}
+        db.marker = "456bb2e482b34d34a8fc85ef5d705bb2"
+        db.name = "ibcmd_accept_" + db.marker
+        db.identity, db.removed = (db.name, "17"), False
+        db.check_input, db.allocate, db.guard = Mock(), Mock(), Mock()
+        db.remove = Mock(side_effect=lambda: setattr(db, "removed", True))
+        db.tables = Mock(side_effect=[[], ["_reference53"], ["_reference53"]])
+        db.run = Mock(return_value={
+            "create": dict(db_name=db.name, database_created=False, backend="postgres-infobase-create"),
+            "apply": dict(executed=True, nothing_to_apply=False, generation="b" * 32),
+        })
+        inputs = self.src, self.edited, "17af7d5b-d70f-5d41-b57b-9e0f4b0b05c4"
+        columns = b"_idrref\n_version\n_marked\n_predefinedid\n_code\n_description"
+        results = [Mock(returncode=0, stdout=data) for data in (columns, b"0", b"")]
+        results.append(Mock(returncode=1, stderr=b"private SQL diagnostic"))
+        with patch.object(driver, "uuid4", return_value=driver.UUID(db.marker)), \
+                patch.object(driver, "workspace", workspace), \
+                patch.object(driver, "prepare", return_value=inputs), \
+                patch.object(driver, "inventory", return_value={}), \
+                patch.object(sql, "SqlAdapter", return_value=db), \
+                patch.object(sql.subprocess, "run", side_effect=results) as client:
+            row = driver.measure("PostgreSQL", pilot.BUILDS[0], case, Mock(corpus_repo=None),
+                                 sql.open_adapter)
+        db.remove.assert_called_once_with()
+        self.assertIs(row["sql_removed"], True)
+        self.assertEqual(row["sql_name"], db.name)
+        self.assertEqual(row["result"], "failed")
+        self.assertEqual(row["reason"], "control record read failed")
+        self.assertIn("convert_to(_description::text", client.call_args.args[0][-1])
+        self.assertNotIn("refusal", row)
+        self.assertNotIn("private SQL diagnostic", str(row))
+        self.assertEqual((row["states"], row["exports"]), ({}, {}))
+
     def test_absent_pilot_does_not_claim_historical_totals(self):
         self.assertFalse(driver.p0_report(None, "binary", "fixtures")["passed"])
         with patch.object(Path, "read_bytes", return_value=b'{"binary_sha256":"other"}'):
@@ -185,6 +230,38 @@ class AcceptanceTests(unittest.TestCase):
                       dict(reverse=dict(result="exact", output_sha256="a"*64))):
             with self.subTest(delta=delta), self.assertRaises(ValueError):
                 driver.check_pilot_edit({**row, **delta})
+
+    def test_full_report_requires_both_clean_checkouts_on_the_pinned_revisions(self):
+        repo, commit, pin = Path("corpus"), "2" * 40, "3" * 40
+        with patch.object(driver, "fixture_revision", return_value=pin), patch.object(driver, "git") as git:
+            git.side_effect = [commit, pin, "", ""]
+            identity = driver.source_identity(commit, repo, True)
+            self.assertEqual(identity, dict(revision=commit, gitlink_head=pin, gitlink_index=pin,
+                                            corpus_head=pin, clean=True))
+            for answers in ([pin], [commit, commit], [commit, pin, " M script"],
+                            [commit, pin, "", "?? xml"]):
+                git.side_effect = answers
+                with self.subTest(answers=answers), self.assertRaises(ValueError):
+                    driver.source_identity(commit, repo, True)
+            git.side_effect = [commit]
+            replay = driver.source_identity(commit, repo, False)
+            self.assertNotIn("clean", replay)
+
+    def test_pilot_digest_covers_the_bytes_parsed_and_rejects_later_changes(self):
+        path = Path("p0.json")
+        payload = b'{"profiles":[],"fixtures":"pin","version":"tool","binary_sha256":"bin"}'
+        with patch.object(Path, "read_bytes", return_value=payload) as read,                 patch.object(pilot, "check_p0", return_value=dict(passed=False)):
+            evidence = driver.p0_report(path, "bin", "pin")
+        read.assert_called_once_with()
+        self.assertEqual(evidence["binary_sha256"], "bin")
+        self.assertEqual(evidence["fixtures"], "pin")
+        with patch.object(pilot, "digest", return_value=driver.sha256(payload).hexdigest()):
+            driver.verify_pilot(path, evidence, "tool")
+            with self.assertRaises(ValueError):
+                driver.verify_pilot(path, evidence, "different")
+        with patch.object(pilot, "digest", return_value="changed"):
+            with self.assertRaises(ValueError):
+                driver.verify_pilot(path, evidence, "tool")
 
     def test_archive_uses_project_gitlink_and_refuses_a_staged_change(self):
         commit = "a" * 40

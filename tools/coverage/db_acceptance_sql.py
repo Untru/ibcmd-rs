@@ -30,6 +30,34 @@ def digest(values):
     return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
+def check_archive_export(result):
+    # Ordinary database CF service rows have no XML counterpart. Reject all
+    # other opaque or failed records, even when cf export exits successfully.
+    try:
+        report = json.loads(result.stderr if result.returncode else result.stdout)
+    except (TypeError, ValueError):
+        raise SqlOperationError("active archive export: unreadable report") from None
+    require(isinstance(report, dict) and report.get("command") == "export",
+            "active archive export: wrong report")
+    if result.returncode or report.get("ok") is not True:
+        known = ("open_failed", "invalid_archive", "export_failed", "missing_root_descriptor",
+                 "opaque_export_refused", "entry_export_failed", "invalid_profile")
+        for error in report.get("errors", []):
+            if isinstance(error, dict) and error.get("code") in known:
+                raise SqlOperationError("active archive export: " + error["code"])
+        raise SqlOperationError("active archive export failed")
+    storage = report.get("export", {}).get("storage", {})
+    entries = storage.get("entries")
+    require(entries and storage.get("failed") == 0, "active archive export: failed or missing entries")
+    opaque = [entry["logical_name"] for entry in entries if entry["disposition"] == "opaque"]
+    supported = sum(entry["disposition"] == "supported" for entry in entries)
+    require(len(opaque) == storage.get("opaque") and supported == storage.get("supported")
+            and supported + len(opaque) == len(entries) and supported > 0,
+            "active archive export: inconsistent entry counts")
+    require(len(opaque) == len(set(opaque)) and set(opaque) <= {"root", "version", "versions"},
+            "active archive export: unexpected opaque entry")
+
+
 def refusal(report, expected_field=None):
     error = str(report.get("error", ""))
     if ("selected files have no changes" in error
@@ -229,7 +257,7 @@ class SqlAdapter:
         result = subprocess.run(cmd, cwd=self.work, env=self.env, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=300)
         if args[0] == "cf":
-            require(not result.returncode, "active archive export failed")
+            check_archive_export(result)
             return
         require(report.is_file() and not report.is_symlink(), "missing SQL receipt")
         data = json.loads(report.read_text(encoding="utf-8-sig"))
@@ -416,5 +444,5 @@ class SqlAdapter:
             require(report["backend"] == self.backend + "-config-rows"
                     and saved["configuration"] == "database" and saved["source"] == ("postgres-infobase" if self.pg else "Config")
                     and saved["elements"] > 0 and not saved["staged_elements"], "wrong active save")
-            self.run("cf", "export", archive, destination, "--platform", self.build, "--fail-on-opaque")
+            self.run("cf", "export", archive, destination, "--platform", self.build)
         require(self.snapshot() == before, "read changed SQL state")

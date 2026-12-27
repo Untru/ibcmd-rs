@@ -63,6 +63,22 @@ def fixture_revision(corpus_repo):
     return revision
 
 
+def source_identity(revision, corpus_repo, require_clean):
+    """A replay can use an archive. A complete candidate must have two clean checkouts."""
+    require(git(ROOT, "rev-parse", "HEAD") == revision, "different B6 revision")
+    pin = fixture_revision(corpus_repo)
+    identity = dict(revision=revision, gitlink_head=pin, gitlink_index=pin)
+    if require_clean:
+        corpus = corpus_repo or ROOT / SUBMODULE
+        head = git(corpus, "rev-parse", "HEAD")
+        require(head == pin, "checked out fixture revision differs from the gitlink")
+        for tree in (ROOT, corpus):
+            require(not git(tree, "status", "--porcelain=v1", "--untracked-files=all",
+                            "--ignore-submodules=none"), "B6 requires clean project and corpus checkouts")
+        identity.update(corpus_head=head, clean=True)
+    return identity
+
+
 def case_archive(repo, revision, build, destination, case):
     """Materialize only the pinned paths needed by this case, without a checkout."""
     prefix = f"coverage/{build}/"
@@ -533,7 +549,8 @@ def check_pilot_edit(row):
 def p0_report(path, binary_sha256, fixtures, repo=None):
     if path is None:
         return dict(passed=False, reason="no pilot evidence")
-    data = json.loads(path.read_bytes())
+    payload = path.read_bytes()
+    data = json.loads(payload)
     require(data["binary_sha256"] == binary_sha256 and data["fixtures"] == fixtures,
             "different pilot binary or fixtures")
     result = pilot.check_p0(data["profiles"])
@@ -549,7 +566,14 @@ def p0_report(path, binary_sha256, fixtures, repo=None):
                                       f"{fixtures}:coverage/{build}/combined/manifest.json"))
         require(profile["independent"]["saved_cf_sha256"] ==
                 manifest["configuration_cf"]["decoded_sha256"], "different P0 saved CF")
-    return dict(result, evidence_sha256=pilot.digest(path))
+    return dict(result, evidence_sha256=sha256(payload).hexdigest(), binary_sha256=data["binary_sha256"],
+                fixtures=data["fixtures"], version=data["version"])
+
+
+def verify_pilot(path, result, version):
+    if path is not None:
+        require(result["version"] == version and pilot.digest(path) == result["evidence_sha256"],
+                "pilot CLI version differs or pilot evidence changed")
 
 
 def main():
@@ -573,13 +597,16 @@ def main():
     args.binary = args.binary.resolve(strict=True)
     args.scratch = args.scratch.resolve(strict=True)
     require(args.scratch.is_dir() and args.peak_gib > 0, "invalid workspace or peak")
-    require(git(ROOT, "rev-parse", "HEAD") == args.revision, "different B6 revision")
+    candidate = args.p0 is not None and all(x is None for x in (args.case, args.engine, args.build))
+    initial = source_identity(args.revision, args.corpus_repo, candidate)
     require(pilot.digest(args.binary) == args.sha256, "unexpected binary")
-    args.fixtures = fixtures = fixture_revision(args.corpus_repo)
+    args.fixtures = fixtures = initial["gitlink_head"]
     version = subprocess.check_output([args.binary, "--telemetry", "--version"], text=True).strip()
     require(version.startswith("ibcmd-rs "), "unexpected version")
     pilot_result = p0_report(args.p0, args.sha256, fixtures, args.corpus_repo)
+    verify_pilot(args.p0, pilot_result, version)
     report = dict(revision=args.revision, fixtures=fixtures, binary_sha256=args.sha256,
+                  source=initial, end_verified=False,
                   version=version, p0=pilot_result, profiles=[], passed=False)
     with args.report.open("x", encoding="utf-8") as output:
         try:
@@ -604,10 +631,11 @@ def main():
                                 row.get("sql_removed") is not False,
                                 "work cleanup or reserve check failed")
             require(pilot.digest(args.binary) == args.sha256, "binary changed during run")
-            require(git(ROOT, "rev-parse", "HEAD") == args.revision and
-                    fixture_revision(args.corpus_repo) == fixtures,
+            require(source_identity(args.revision, args.corpus_repo, candidate) == initial,
                     "source identity changed during run")
-            report["passed"] = (pilot_result["passed"] and len(report["profiles"]) == 9
+            verify_pilot(args.p0, pilot_result, version)
+            report["end_verified"] = True
+            report["passed"] = (candidate and pilot_result["passed"] and len(report["profiles"]) == 9
                                 and all(len(p["rows"]) == len(matrix) and
                                         set(p["counts"]) <= {"exact", "refused"}
                                         for p in report["profiles"]))

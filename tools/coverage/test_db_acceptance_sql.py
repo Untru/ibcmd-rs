@@ -418,18 +418,43 @@ class SqlAcceptance(unittest.TestCase):
             db.export(destination, staged=True)
             calls = [c.args for c in db.run.call_args_list]
             self.assertEqual(calls[0][:4], ("infobase", "config", "save", "--db"))
-            self.assertEqual(calls[1][:3], ("cf", "export", calls[0][4]))
+            self.assertEqual(calls[1], ("cf", "export", calls[0][4], destination, "--platform", db.build))
             self.assertEqual(calls[2], ("infobase", "config", "export", destination))
             db.snapshot.side_effect = [{"marker": "m"}, {"marker": "lost"}]
             with self.assertRaisesRegex(sql.SqlOperationError, "read changed"):
                 db.export(destination, staged=True)
+
+    @staticmethod
+    def cf_export(*opaque, failed=0):
+        entries = [dict(logical_name="configuration", disposition="supported")]
+        entries.extend(dict(logical_name=name, disposition="opaque") for name in opaque)
+        storage = dict(supported=1, failed=failed, opaque=len(opaque), entries=entries)
+        report = dict(command="export", ok=True, export=dict(storage=storage))
+        return subprocess.CompletedProcess([], 0, sql.json.dumps(report).encode())
+
+    def test_cf_export_allows_only_ordinary_service_rows(self):
+        sql.check_archive_export(self.cf_export())
+        sql.check_archive_export(self.cf_export("root", "version", "versions"))
+        for result in (self.cf_export("root", "unknown"), self.cf_export("versions", "versions"),
+                       self.cf_export("root", failed=1), subprocess.CompletedProcess([], 0, b"")):
+            with self.assertRaises(sql.SqlOperationError):
+                sql.check_archive_export(result)
+
+    def test_cf_export_refusal_never_copies_private_diagnostics(self):
+        for code, reason in (("invalid_archive", "active archive export: invalid_archive"),
+                             ("private", "active archive export failed")):
+            failure = dict(command="export", ok=False, errors=[dict(code=code, message="private")])
+            result = subprocess.CompletedProcess([], 1, b"", sql.json.dumps(failure).encode())
+            with self.assertRaises(sql.SqlOperationError) as error:
+                sql.check_archive_export(result)
+            self.assertEqual(str(error.exception), reason)
 
     def test_cf_command_keeps_telemetry_and_database_guard(self):
         db = self.adapter()
         db.binary = Path("verified")
         db.env = {}
         self.run_process.side_effect = None
-        self.run_process.return_value = subprocess.CompletedProcess([], 0)
+        self.run_process.return_value = self.cf_export("root", "version", "versions")
         db.run("cf", "export", "a", "b")
         self.assertEqual(self.run_process.call_args.args[0], ["verified", "--telemetry", "cf", "export", "a", "b"])
         db.owner.return_value = ("different", "123")
