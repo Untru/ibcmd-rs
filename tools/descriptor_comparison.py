@@ -11,6 +11,7 @@ D1_MODEL = "83a14cf861571e17559d18bcb714ff731772d78495c404594ef337ef7fc1b476"
 CASES = (("8.3.27.2214", 1), ("8.5.1.1529", 1), ("8.5.1.1529", 8))
 WORKERS = (1, 4)
 INCREMENTAL = tuple("mssql_dump::model_export::tests::" + name for name in (
+    "incremental_catalog_reuses_the_tree_read_for_ownership",
     "incremental_interface_reuses_preflight_xml_before_selection",
     "incremental_publication_preserves_the_subsystem_child_count_error",
     "incremental_publication_rejects_a_sibling_claimed_as_a_nested_child",

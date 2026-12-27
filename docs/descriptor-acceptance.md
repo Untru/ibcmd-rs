@@ -53,6 +53,8 @@ cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed
 cargo test --locked -p ibcmd-metadata-model --test command_group_clean --test common_command_revisions --test style_references --test subsystems_integrations_clean
 cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_ adopted_constant_
 $dumpChecks = @(
+    'conflicting_descriptor_paths_preserve_previous_export_on_overwrite'
+    'adopted_form_validation_does_not_leave_a_module'
     'selected_service_references_fail_in_source_order_before_publication'
     'invalid_service_reference_preserves_previous_export_on_overwrite'
     'selected_projection_and_reference_errors_keep_source_positions_across_eds'
@@ -75,7 +77,7 @@ Remove-Item Env:IBCMD_RS_WORKERS
 - **Команды.** На 8.3.27 и 8.5.1 тест `command_identity_survives_rename_and_failed_projection` проверяет имена в XML и EDT после переименования и совпадение физической записи после повторного чтения. Сверьте ревизию, UUID, картинку и группу. В `command_group_clean` полный цикл XML, EDT и физической записи группы проверяется на 8.5.1.
 - **Проекция подсистемы.** На обоих профилях `stored_subsystem_projects_late_children_and_renamed_content` проверяет обратный порядок UUID в проекции `.si` и повторное кодирование исходной записи без разрешения имён.
 - **Побайтовая эквивалентность.** Тест `bootstrap` сверяет SHA-256 распакованных тел выбранных `.si`. Равенство полей проекции само по себе такой проверки не даёт.
-- **Ошибки.** Проверьте, что при каждой ширине пула прошли все девять тестов из `$dumpChecks`. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
+- **Ошибки.** Проверьте, что при каждой ширине пула прошли все одиннадцать тестов из `$dumpChecks`. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
 - **Выборочная выгрузка.** Для каждого числа потоков проверьте `changed_handler_during_read_file_refuses_then_retries` и `changed_versions_during_descriptor_conversion_refuse_then_retry_fresh` в корневой библиотеке. После отказа и повторного чтения задания публикуется только запрошенный файл. В отдельной программе `v010_scheme_and_mssql_scope` должен пройти ровно один выбранный тест. Для дочерней подсистемы он читает объявленного позже владельца без публикации зависимостей.
 - **Контекст основы.** В группе `design_time_enum_` на итоговом SHA подтвердите, что при смене основы принадлежность значения проверяется заново. В группе `adopted_constant_` отдельно проверьте `adopted_constant_choice_parameter_checks_base_owner_after_decode`. Пропущенная проверка остаётся открытой даже при успешном завершении других тестов.
 

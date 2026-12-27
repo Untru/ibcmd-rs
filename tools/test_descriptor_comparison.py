@@ -100,6 +100,16 @@ class ComparisonTests(TestCase):
         with self.assertRaisesRegex(ValueError, "incremental"):
             d1.compare(self.before, self.after)
 
+    def test_incremental_catalog_owner_tree_evidence_is_required_at_each_width(self):
+        name = "mssql_dump::model_export::tests::incremental_catalog_reuses_the_tree_read_for_ownership"
+        for width in ("1", "4"):
+            with self.subTest(width=width):
+                after = copy.deepcopy(self.after)
+                rows = after["incremental"][width]
+                rows[:] = [path for path in rows if path != name]
+                with self.assertRaisesRegex(ValueError, "incremental"):
+                    d1.compare(self.before, after)
+
     def test_incremental_evidence_includes_tuple_reuse_and_invalid_child_count(self):
         for name in ("incremental_tuple_descriptors_render_without_decoding_again",
                      "incremental_publication_preserves_the_subsystem_child_count_error"):
