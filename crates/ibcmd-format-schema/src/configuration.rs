@@ -57,6 +57,64 @@ pub const F_COMPATIBILITY_MODE: FieldId = FieldId("CompatibilityMode");
 // 8.5.1 (XML 2.21 / rev 76) delta fields:
 pub const F_CAPTION: FieldId = FieldId("Caption");
 pub const F_SHORT_CAPTION: FieldId = FieldId("ShortCaption");
+pub const F_WINDOWS_OPEN_VARIANT: FieldId = FieldId("ClientApplicationWindowsOpenVariant");
+pub const F_INTERFACE_MIGRATION: FieldId = FieldId("Version85InterfaceMigrationMode");
+
+/// The two physical coordinates have only been observed together. Keep the
+/// XML identifiers separate without assigning either one an unproven slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowMigration {
+    pub window: &'static str,
+    pub migration: &'static str,
+    pub code: i64,
+}
+
+impl WindowMigration {
+    pub const TABS: Self = Self {
+        window: "OpenDataInTabs",
+        migration: "Use",
+        code: 0,
+    };
+    pub const DIALOGS: Self = Self {
+        window: "OpenDataInDialogs",
+        migration: "DontUse",
+        code: 1,
+    };
+
+    /// Only V79 projects two missing properties as Dialogs. An explicit
+    /// empty element still takes the individual XML fallback on both profiles.
+    pub fn from_xml(
+        profile: ProfileId,
+        window: Option<&str>,
+        migration: Option<&str>,
+    ) -> Option<Self> {
+        match profile {
+            ProfileId::V8_3_27 => return None,
+            ProfileId::V8_5_4 if window.is_none() && migration.is_none() => {
+                return Some(Self::DIALOGS);
+            }
+            ProfileId::V8_5_1 | ProfileId::V8_5_4 => {}
+        }
+        let window = window
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::TABS.window);
+        let migration = migration
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::TABS.migration);
+        [Self::TABS, Self::DIALOGS]
+            .into_iter()
+            .find(|pair| pair.window == window && pair.migration == migration)
+    }
+
+    pub fn from_stored(first: &str, second: &str) -> Option<Self> {
+        match (first, second) {
+            ("0", "0") => Some(Self::TABS),
+            ("1", "1") => Some(Self::DIALOGS),
+            _ => None,
+        }
+    }
+}
+
 // 8.5.4 (XML 2.22 / rev 79) tail properties:
 pub const F_DEFAULT_EXTENSION_PROPERTY_CHECK_ACTION: FieldId =
     FieldId("DefaultExtensionPropertyCheckAction");
@@ -1392,3 +1450,32 @@ pub const DELTAS: &[ProfileDelta] = &[
         compatibility_rules: DELTA_V8_5_4_RULES,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_migration_distinguishes_absence_from_explicit_values() {
+        use ProfileId::{V8_3_27, V8_5_1, V8_5_4};
+        use WindowMigration as Pair;
+        assert_eq!(Pair::from_xml(V8_3_27, None, None), None);
+        assert_eq!(Pair::from_xml(V8_5_1, None, None), Some(Pair::TABS));
+        assert_eq!(Pair::from_xml(V8_5_4, None, None), Some(Pair::DIALOGS));
+        for profile in [V8_5_1, V8_5_4] {
+            assert_eq!(Pair::from_xml(profile, Some(""), None), Some(Pair::TABS));
+            assert_eq!(Pair::from_xml(profile, None, Some("DontUse")), None);
+            for (window, migration, code) in [
+                ("OpenDataInTabs", "Use", "0"),
+                ("OpenDataInDialogs", "DontUse", "1"),
+            ] {
+                let pair = Pair::from_xml(profile, Some(window), Some(migration)).unwrap();
+                assert_eq!(pair.code.to_string(), code);
+                assert_eq!(Pair::from_stored(code, code), Some(pair));
+            }
+        }
+        for (first, second) in [("0", "1"), ("1", "0"), ("2", "2")] {
+            assert_eq!(Pair::from_stored(first, second), None);
+        }
+    }
+}
