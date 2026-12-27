@@ -30,9 +30,12 @@ pub fn use_standard_commands(kind: &str, row: &Brace) -> Option<bool> {
     if kind != constant::KIND {
         return None;
     }
-    let object =
-        ibcmd_ir::brace_codec::decode_constant_row(row, ProfileId::V8_3_27, &RawUnresolvedResolver)
-            .ok()?;
+    let object = ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
+        row,
+        ProfileId::V8_3_27,
+        &RawUnresolvedResolver,
+    )
+    .ok()?;
     object
         .get(constant::F_USE_STANDARD_COMMANDS)
         .and_then(IrValue::as_bool)

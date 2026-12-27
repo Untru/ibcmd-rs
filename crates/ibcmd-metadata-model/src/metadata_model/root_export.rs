@@ -11,7 +11,8 @@ use anyhow::{Result, anyhow, bail};
 
 use super::{
     ConfigurationShape, FUNCTIONALITIES, SECTIONS, SHARE_REQUEST_TYPE_CLASS_ID, VERSION_8_1_PACKED,
-    Wrapper, permission_flags, permission_table, permissions_of,
+    Wrapper, legacy_permissions_of, legacy_writer_permission_flags, legacy_writer_permissions_of,
+    permission_flags, permission_table, permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize, serialize_row};
 use crate::metadata_model::export::values::{Header, header, localized_element};
@@ -96,9 +97,13 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     }
     let uuid = atom(item(list(item(items, 1)?)?, 0)?)?.to_ascii_lowercase();
     let count = number(item(items, 2)?)? as usize;
-    if count != SECTIONS.len() || items.len() != 3 + count + 1 {
+    let omitted = SECTIONS
+        .len()
+        .checked_sub(count)
+        .ok_or_else(|| anyhow!("the Configuration row holds {count} sections"))?;
+    if (!export && omitted != 0) || omitted > 1 || items.len() != 3 + count + 1 {
         bail!(
-            "the Configuration row holds {count} sections in {} members; every corpus has 7 in 11",
+            "the Configuration row holds {count} sections in {} members; every corpus has 7 in 11 or 6 in 10",
             items.len()
         );
     }
@@ -107,6 +112,13 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     let mut tuple = None;
     let mut properties_header = None;
     for (index, section) in SECTIONS.iter().enumerate() {
+        if index >= count {
+            contained.push((
+                section.class_id,
+                super::derived_contained_object_id(&uuid, section.class_id),
+            ));
+            continue;
+        }
         let node = list(item(items, 3 + index)?)?;
         let class_id = atom(item(node, 0)?)?;
         if class_id != section.class_id {
@@ -189,17 +201,6 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
                     uuids.len()
                 );
             }
-            if index == 0
-                && class_id == ibcmd_format_schema::configuration_root::V79_EMPTY_SLOT
-                && tuple.is_some_and(|t| {
-                    t.len() == ConfigurationRecordLayout::V79_MEMBERS
-                        && t.first().and_then(Brace::as_atom)
-                            == Some(ConfigurationRecordLayout::V79_TAG)
-                })
-                && uuids.is_empty()
-            {
-                continue;
-            }
             let known = section
                 .slots
                 .iter()
@@ -222,9 +223,12 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
         ("67", 60) => ConfigurationShape::V67,
         ("68", 61) => ConfigurationShape::V68,
         ("76", 77) => ConfigurationShape::V76,
-        // The shared layout is valid only for the measured four-member suffix.
+        // Validate the measured 8.5.4 four-member V79 suffix.
         (ConfigurationRecordLayout::V79_TAG, ConfigurationRecordLayout::V79_MEMBERS)
-            if tuple[ConfigurationRecordLayout::V79_TAIL_START..] == super::v79_tail() =>
+            if ibcmd_ir::v79_tail::parse_v79_tail(
+                &tuple[ConfigurationRecordLayout::V79_TAIL_START..],
+            )
+            .is_ok() =>
         {
             ConfigurationShape::V76
         }
@@ -294,11 +298,21 @@ pub fn fold_split_compatibility(row: &Brace) -> Option<(Brace, u32)> {
 /// (kind, uuid) of every object the configuration lists, in stored order.
 pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
     let row = read_row(row)?;
-    Ok(row
-        .objects
+    Ok(flatten_top_level_objects(row.objects))
+}
+
+/// (kind, uuid) of every object the export reader admits, including
+/// six-section historical roots whose omitted section identity is derived.
+pub fn export_top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
+    let row = read_descriptor(row, true)?;
+    Ok(flatten_top_level_objects(row.objects))
+}
+
+fn flatten_top_level_objects(objects: Vec<(&'static str, Vec<String>)>) -> Vec<(String, String)> {
+    objects
         .into_iter()
         .flat_map(|(kind, uuids)| uuids.into_iter().map(move |uuid| (kind.to_string(), uuid)))
-        .collect())
+        .collect()
 }
 
 /// Updates the roster of a supported stored Configuration descriptor while keeping
@@ -757,17 +771,13 @@ impl PreparedConfiguration {
 /// the values 8.5 gives a configuration without them, which it prints for a
 /// `{68,...}` tuple as `OpenDataInDialogs` and `DontUse` (ERP УХ under
 /// 8.5.1.1150). Which of the two fields holds which property is not known;
-/// any other pair is refused. `true` for the second pair.
-fn v76_defaults_of_8_3(tuple: &[Brace]) -> Result<bool> {
-    let pair = (
-        serialize(item(tuple, 67)?).replace("\r\n", ""),
-        serialize(item(tuple, 68)?).replace("\r\n", ""),
-    );
-    match (pair.0.as_str(), pair.1.as_str()) {
-        ("0", "0") => Ok(false),
-        ("1", "1") => Ok(true),
-        (a, b) => bail!("Configuration fields 67, 68 hold {a}, {b}; no known configuration does"),
-    }
+/// Any other pair is refused.
+fn v76_window_migration(tuple: &[Brace]) -> Result<cfg::WindowMigration> {
+    let first = serialize(item(tuple, 67)?).replace("\r\n", "");
+    let second = serialize(item(tuple, 68)?).replace("\r\n", "");
+    cfg::WindowMigration::from_stored(&first, &second).ok_or_else(|| {
+        anyhow!("Configuration fields 67, 68 hold {first}, {second}; no known configuration does")
+    })
 }
 
 /// A field the compiler writes as a constant: checked, not decoded.
@@ -904,7 +914,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         && own_shape == ConfigurationShape::V68
         && atom(item(t, 0)?)? == ConfigurationRecordLayout::V79_TAG
         && matches!(stored_compatibility(t)?, 80327 | VERSION_8_1_PACKED)
-        && v76_defaults_of_8_3(t)?
+        && v76_window_migration(t)? == cfg::WindowMigration::DIALOGS
         && ConfigurationRecordLayout::is_legacy_projection_854(
             atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
             atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
@@ -915,7 +925,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         || shape == ConfigurationShape::V76
             && own_shape == ConfigurationShape::V68
             && stored_compatibility(t)? == 80327
-            && v76_defaults_of_8_3(t)?
+            && v76_window_migration(t)? == cfg::WindowMigration::DIALOGS
             && ConfigurationRecordLayout::is_8327_projection(
                 &context.version,
                 atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
@@ -954,20 +964,19 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         (54, "{0}"),
         (55, nil),
         (56, "\"\""),
-        (57, "0"),
         (58, "1"),
     ] {
         expect(t, index, expected)?;
     }
     match shape {
         ConfigurationShape::V67 => {}
-        ConfigurationShape::V68 => expect(t, 60, "1")?,
+        ConfigurationShape::V68 => {}
         ConfigurationShape::V76 => {
-            for (index, expected) in [(60, "1"), (61, "0"), (63, "0"), (66, "0")] {
+            for (index, expected) in [(61, "0"), (63, "0"), (66, "0")] {
                 expect(t, index, expected)?;
             }
-            // 67 and 68 are read below (`v76_defaults_of_8_3`).
-            v76_defaults_of_8_3(t)?;
+            // 67 and 68 are read below (`v76_window_migration`).
+            v76_window_migration(t)?;
             for index in 69..77 {
                 expect(t, index, nil)?;
             }
@@ -1022,9 +1031,11 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         bail!("the mobile functionality table does not open with 2");
     }
     let pairs = number(item(table, 1)?)? as usize;
-    let expected_pairs = match shape {
-        ConfigurationShape::V67 => FUNCTIONALITIES.len() - 1,
-        _ => FUNCTIONALITIES.len(),
+    let legacy_short_table = shape == ConfigurationShape::V67 && pairs == FUNCTIONALITIES.len() - 1;
+    let expected_pairs = if legacy_short_table {
+        FUNCTIONALITIES.len() - 1
+    } else {
+        FUNCTIONALITIES.len()
     };
     if pairs != expected_pairs || table.len() < 2 + pairs + 1 {
         bail!(
@@ -1052,7 +1063,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         .get(tail_start..)
         .ok_or_else(|| anyhow!("missing mobile tail"))?;
     let mut messages = Vec::new();
-    if shape == ConfigurationShape::V67 {
+    if legacy_short_table {
         let [flag] = tail else {
             bail!("legacy mobile tail has extra members");
         };
@@ -1103,8 +1114,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         }
     }
     let permissions = permissions_of(&used);
-    let expected_40 = serialize(&permission_table(&permissions)).replace("\r\n", "");
-    expect(t, 40, &expected_40)?;
+    let legacy_permissions = legacy_permissions_of(&used);
     let descriptions = messages
         .iter()
         .map(|(id, _, description)| {
@@ -1113,12 +1123,28 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let expected_permissions = permission_flags(&permissions, &descriptions);
-    if item(
+    let expected_40 = serialize(&permission_table(
+        &permissions,
+        used.contains(&40),
+        &descriptions,
+    ))
+    .replace("\r\n", "");
+    let expected_permissions = permission_flags(&legacy_permissions, &descriptions);
+    let stored_40 = serialize(item(t, 40)?).replace("\r\n", "");
+    let stored_permissions = item(
         t,
         ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD,
-    )? != &expected_permissions
-    {
+    )?;
+    let current_matches = stored_40 == expected_40 && stored_permissions == &expected_permissions;
+
+    let old_permissions = legacy_writer_permissions_of(&used);
+    let old_expected_40 =
+        serialize(&permission_table(&old_permissions, false, &BTreeMap::new())).replace("\r\n", "");
+    let old_expected_permissions = legacy_writer_permission_flags(&old_permissions, &descriptions);
+    let old_writer_matches =
+        stored_40 == old_expected_40 && stored_permissions == &old_expected_permissions;
+    if !current_matches && !old_writer_matches {
+        expect(t, 40, &expected_40)?;
         bail!(
             "legacy mobile permission flags or descriptions disagree with the functionality table"
         );
@@ -1191,12 +1217,26 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     } else {
         &schema.revision
     };
-    let model = ibcmd_ir::brace_codec::decode_tuple_members(
+    let mut model = ibcmd_ir::brace_codec::decode_tuple_members(
         t,
         schema,
         revision,
         &RootResolver(&context.names),
     )?;
+    // The 60-field V67 tuple predates BinaryDataBlockStorageUseMode; use its
+    // schema-declared default when the revision did not populate it.
+    if model
+        .get(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
+        .is_none()
+    {
+        let (value_kind, default) =
+            cfg::field_default(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
+                .ok_or_else(|| anyhow!("BinaryDataBlockStorageUseMode has no declared default"))?;
+        model.set(
+            cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+            IrValue::parse_text(value_kind, Some(default))?,
+        );
+    }
     let refs = |id: FieldId| -> Result<&[String]> {
         model
             .get(id)
@@ -1344,8 +1384,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(share_types);
     // A tuple older than 8.5 read by 8.5 gets the defaults 8.5 gives such a
     // configuration (ERP УХ); the 8.5 tuple stores either БСП's set or those
-    // same defaults (`v76_defaults_of_8_3`), checked above.
-    let tuple_8_5_1 = shape == ConfigurationShape::V76 && !v76_defaults_of_8_3(t)?;
+    // same defaults (`v76_window_migration`), checked above.
+    let pair = if shape == ConfigurationShape::V76 {
+        v76_window_migration(t)?
+    } else {
+        cfg::WindowMigration::DIALOGS
+    };
     if xml_2_21 {
         push(leaf(
             "MainClientApplicationWindowInterfaceVariant",
@@ -1355,14 +1399,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(leaf("MainClientApplicationWindowMode", "Normal"));
     if xml_2_21 {
-        push(leaf(
-            "ClientApplicationWindowsOpenVariant",
-            if tuple_8_5_1 {
-                "OpenDataInTabs"
-            } else {
-                "OpenDataInDialogs"
-            },
-        ));
+        push(leaf(cfg::F_WINDOWS_OPEN_VARIANT.0, pair.window));
     }
     push(el("DefaultInterface"));
     if xml_2_21 {
@@ -1383,6 +1420,24 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         cfg::F_VENDOR_INFO_ADDRESS,
         cfg::F_CONFIG_INFO_ADDRESS,
         cfg::F_DATA_LOCK_CONTROL_MODE,
+    ] {
+        push(property(id)?);
+    }
+    for id in [
+        cfg::F_BINARY_DATA_STORAGE_MODE,
+        cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+    ] {
+        let spec = schema
+            .field(id)
+            .ok_or_else(|| anyhow!("missing field {}", id.0))?;
+        let value = model
+            .get(id)
+            .ok_or_else(|| anyhow!("missing Configuration {}", spec.xml.tag))?;
+        if value.as_str() != spec.xml.default_xml {
+            push(property(id)?);
+        }
+    }
+    for id in [
         cfg::F_OBJECT_AUTONUMERATION_MODE,
         cfg::F_MODALITY_USE_MODE,
         cfg::F_SYNC_CALL_USE_MODE,
@@ -1391,20 +1446,25 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(property(cfg::F_INTERFACE_COMPAT_MODE)?);
     if xml_2_21 {
-        push(leaf(
-            "Version85InterfaceMigrationMode",
-            if tuple_8_5_1 { "Use" } else { "DontUse" },
-        ));
+        push(leaf(cfg::F_INTERFACE_MIGRATION.0, pair.migration));
     }
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
+    if platform.xml_format() == ibcmd_platform::XmlFormat::V2_22
+        && t.len() == ConfigurationRecordLayout::V79_MEMBERS
+        && let Some(mode) =
+            ibcmd_ir::v79_tail::parse_v79_tail(&t[ConfigurationRecordLayout::V79_TAIL_START..])?
+                .dynamic_restructuring_xml()
+    {
+        push(leaf(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0, mode));
+    }
     push(property(cfg::F_COMPATIBILITY_MODE)?);
     push(el("DefaultConstantsForm"));
 
     // The enum also covers modes outside the supported root layouts.
     // The V79 projection to XML 2.20 already proved the legacy 0/0 pair
     // above. Its target edition cannot write that pair itself.
-    super::validate_interface_edition(&p, &context.version)?;
     if !legacy_projection {
+        super::validate_interface_edition(&p, &context.version, shape)?;
         super::validate_interface_layout(&p, shape, platform.xml_format())?;
     }
 
@@ -1645,9 +1705,14 @@ mod tests {
         let index = ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::FUNCTIONALITY_TABLE_SLOT;
         let used = std::collections::BTreeSet::from([0, 25]);
         let permissions = super::super::permissions_of(&used);
-        tuple[40] = super::super::permission_table(&permissions);
+        let legacy_permissions = super::super::legacy_permissions_of(&used);
+        tuple[40] = super::super::permission_table(
+            &permissions,
+            used.contains(&40),
+            &std::collections::BTreeMap::new(),
+        );
         tuple[51] =
-            super::super::permission_flags(&permissions, &std::collections::BTreeMap::new());
+            super::super::permission_flags(&legacy_permissions, &std::collections::BTreeMap::new());
         tuple[index] = super::super::functionality_table(&used, ConfigurationShape::V68, &[]);
         let functions = tuple[index].as_list_mut().unwrap();
         functions.truncate(35);
@@ -1765,6 +1830,123 @@ mod tests {
                 variant
             );
         }
+
+        // Six-section historical roots are accepted for export only; the
+        // seventh contained object id is derived and non-export readers keep
+        // rejecting the shorter row.
+        let mut six = parse_row(&row).unwrap();
+        let members = six.as_list_mut().unwrap();
+        members.remove(3 + SECTIONS.len() - 1);
+        members[2] = Brace::num((SECTIONS.len() - 1) as i64);
+        let six_bytes = crate::metadata_model::brace::serialize_row(&six);
+        let six_row = parse_row(&six_bytes).unwrap();
+        assert!(stored_shape(&six_row).is_err());
+        assert!(top_level_objects(&six_row).is_err());
+        let exported = export_descriptor("Configuration", &six_bytes, &context).unwrap();
+        let derived = super::super::derived_contained_object_id(
+            "11111111-1111-1111-1111-111111111111",
+            SECTIONS[SECTIONS.len() - 1].class_id,
+        );
+        assert!(
+            exported.contains(&format!("<xr:ObjectId>{derived}</xr:ObjectId>")),
+            "{exported}"
+        );
+
+        // Non-default binary-data storage modes are decoded from their typed
+        // slots and printed in canonical XML order.
+        let mut storage_row = parse_row(&row).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        let tuple = storage_row.as_list_mut().unwrap()[3 + index]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        for (field, value) in [
+            (
+                ibcmd_format_schema::configuration::F_BINARY_DATA_STORAGE_MODE,
+                Brace::num(1),
+            ),
+            (
+                ibcmd_format_schema::configuration::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+                Brace::num(0),
+            ),
+        ] {
+            let slot = ibcmd_format_schema::configuration::property_slot(field).unwrap();
+            tuple[slot] = value;
+        }
+        let storage_bytes = crate::metadata_model::brace::serialize_row(&storage_row);
+        let storage_xml = export_descriptor("Configuration", &storage_bytes, &context).unwrap();
+        assert!(
+            storage_xml.contains("<BinaryDataStorageMode>Use</BinaryDataStorageMode>"),
+            "{storage_xml}"
+        );
+        assert!(
+            storage_xml
+                .contains("<BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode>"),
+            "{storage_xml}"
+        );
+        let compiled_storage = compile_descriptor(
+            "Configuration",
+            &path,
+            storage_xml.as_bytes(),
+            &descriptor_context,
+        )
+        .unwrap();
+        assert_eq!(parse_row(&compiled_storage).unwrap(), storage_row);
+
+        // A row written by a pre-capability-table ibcmd-rs release keeps its
+        // old closed permission map on export while new writes stay current.
+        let mut legacy_row = parse_row(&row).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        let tuple = legacy_row.as_list_mut().unwrap()[3 + index]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        let table = tuple[53].as_list_mut().unwrap();
+        let location = FUNCTIONALITIES.iter().position(|(id, _)| *id == 1).unwrap();
+        let pair = table[2 + location].as_list_mut().unwrap();
+        pair[1] = Brace::num(1);
+        let old_used = std::collections::BTreeSet::from([0, 1, 18, 25]);
+        let old_permissions = super::super::legacy_writer_permissions_of(&old_used);
+        tuple[40] = super::super::permission_table(
+            &old_permissions,
+            false,
+            &std::collections::BTreeMap::new(),
+        );
+        tuple[51] = super::super::legacy_writer_permission_flags(
+            &old_permissions,
+            &std::collections::BTreeMap::new(),
+        );
+        let old_bytes = crate::metadata_model::brace::serialize_row(&legacy_row);
+        let old_xml = export_descriptor("Configuration", &old_bytes, &context).unwrap();
+        assert!(old_xml.contains(
+            "<app:functionality>Location</app:functionality>\r\n\t\t\t\t\t<app:use>true</app:use>"
+        ));
+        let mut mixed = legacy_row;
+        let mixed_tuple = mixed.as_list_mut().unwrap()[3 + index]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        mixed_tuple[51] = super::super::permission_flags(
+            &super::super::legacy_permissions_of(&old_used),
+            &std::collections::BTreeMap::new(),
+        );
+        let mixed_bytes = crate::metadata_model::brace::serialize_row(&mixed);
+        assert!(export_descriptor("Configuration", &mixed_bytes, &context).is_err());
     }
 
     #[test]
@@ -1802,6 +1984,224 @@ mod tests {
             let compiled = compile(&without_language);
             let grafted = replace_child_roster(&original, &compiled).unwrap();
             assert_eq!(grafted, with_cf_footer(compiled), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_permission_group_messages_keep_measured_legacy_tables() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase");
+        let message = |name: &str, content: &str| {
+            format!(
+                "\t\t\t\t<app:permissionMessage>\n\t\t\t\t\t<app:permission>{name}</app:permission>\n\t\t\t\t\t<app:description>\n\t\t\t\t\t\t<v8:item>\n\t\t\t\t\t\t\t<v8:lang>ru</v8:lang>\n\t\t\t\t\t\t\t<v8:content>{content}</v8:content>\n\t\t\t\t\t\t</v8:item>\n\t\t\t\t\t</app:description>\n\t\t\t\t</app:permissionMessage>\n"
+            )
+        };
+        let close = "\t\t\t</UsedMobileApplicationFunctionalities>";
+        for (dir, dialect) in [("empty-xml-8.3.27", "2.20"), ("empty-xml-8.5.1", "2.21")] {
+            let root = fixtures.join(dir);
+            let path = root.join("Configuration.xml");
+            let context = DescriptorContext::new(&root, dialect).unwrap();
+            let original = fs::read_to_string(&path).unwrap();
+            let cases = [
+                (
+                    "all groups",
+                    vec![
+                        ("PermissionGroupPhone", "msg Phone"),
+                        ("PermissionGroupCallLog", "msg CallLog"),
+                        ("PermissionGroupSMS", "msg SMS"),
+                    ],
+                    vec![13u32, 14, 15],
+                ),
+                (
+                    "phone only",
+                    vec![("PermissionGroupPhone", "msg Phone")],
+                    vec![13],
+                ),
+                (
+                    "SMS only",
+                    vec![("PermissionGroupSMS", "msg SMS")],
+                    vec![15],
+                ),
+            ];
+            for (label, messages, expected_optional) in cases {
+                let inserted = messages
+                    .iter()
+                    .map(|(name, content)| message(name, content))
+                    .collect::<String>();
+                let xml = original.replacen(close, &format!("{inserted}{close}"), 1);
+                assert_ne!(xml, original, "{dir}/{label}");
+                let bytes =
+                    compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+                let row = parse_row(&bytes).unwrap();
+                let index = SECTIONS
+                    .iter()
+                    .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+                    .unwrap();
+                let tuple = row.as_list().unwrap()[3 + index].as_list().unwrap()[1]
+                    .as_list()
+                    .unwrap()[1]
+                    .as_list()
+                    .unwrap();
+                let p40 = tuple[40].as_list().unwrap();
+                let mut keys = Vec::new();
+                let mut enabled = Vec::new();
+                for entry in &p40[1..] {
+                    let pair = entry.as_list().unwrap();
+                    let key = pair[0].as_list().unwrap();
+                    let id = if key.len() == 1 {
+                        None
+                    } else {
+                        Some(key[2].as_atom().unwrap().parse::<u32>().unwrap())
+                    };
+                    keys.push(id);
+                    let value = pair[1].as_list().unwrap();
+                    if value[1].as_atom() == Some("1")
+                        && let Some(id) = id
+                    {
+                        enabled.push(id);
+                    }
+                }
+                enabled.sort_unstable();
+                assert_eq!(enabled, vec![28, 29], "{dir}/{label}: enabled field 40");
+                let p51 = tuple[51].as_list().unwrap();
+                let entries = p51[2..]
+                    .iter()
+                    .map(|entry| {
+                        let fields = entry.as_list().unwrap();
+                        (
+                            fields[0].as_atom().unwrap().parse::<u32>().unwrap(),
+                            fields[1].as_atom() == Some("1"),
+                            fields[2].as_atom() == Some("1"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for id in [13u32, 14, 15] {
+                    let expected = expected_optional.contains(&id);
+                    assert_eq!(
+                        keys.contains(&Some(id)),
+                        expected,
+                        "{dir}/{label}: field 40 key {id}"
+                    );
+                    assert!(
+                        !enabled.contains(&id),
+                        "{dir}/{label}: disabled field 40 value {id}"
+                    );
+                    let entry = entries.iter().find(|(candidate, _, _)| *candidate == id);
+                    assert_eq!(entry.is_some(), expected, "{dir}/{label}: field 51 id {id}");
+                    if let Some((_, flag, described)) = entry {
+                        assert!(!flag, "{dir}/{label}: field 51 flag {id}");
+                        assert!(described, "{dir}/{label}: field 51 described {id}");
+                    }
+                }
+                let exported = export_descriptor(
+                    "Configuration",
+                    &bytes,
+                    &ExportContext {
+                        names: NameIndex::from_config_index(&context.index),
+                        version: dialect.to_owned(),
+                        compat: compatibility(&context),
+                    },
+                )
+                .unwrap();
+                for (name, _) in &messages {
+                    assert!(
+                        exported.contains(&format!("<app:permission>{name}</app:permission>")),
+                        "{dir}/{label}: re-export {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_v79_round_trips_dynamic_data_restructuring_use_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-root-v79-dyn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let root = root.as_path();
+        let template = include_str!(
+            "../../../../crates/ibcmd-dump/src/mssql_dump/empty_configuration/Configuration_8_5_4.xml"
+        );
+        let cfg_use = template
+            .replace("@CONFIGURATION@", "10000000-0000-4000-8000-000000000010")
+            .replace("@OBJECT1@", "10000000-0000-4000-8000-000000000001")
+            .replace("@OBJECT2@", "10000000-0000-4000-8000-000000000002")
+            .replace("@OBJECT3@", "10000000-0000-4000-8000-000000000003")
+            .replace("@OBJECT4@", "10000000-0000-4000-8000-000000000004")
+            .replace("@OBJECT5@", "10000000-0000-4000-8000-000000000005")
+            .replace("@OBJECT6@", "10000000-0000-4000-8000-000000000006")
+            .replace("@OBJECT7@", "10000000-0000-4000-8000-000000000007")
+            .replace("@NAME@", "DynUseTest")
+            .replace("@SCRIPT@", "Russian")
+            .replace("@LANGUAGE@", "Русский");
+        let lang_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+	<Language uuid="10000000-0000-4000-8000-000000000011">
+		<Properties>
+			<Name>Русский</Name>
+			<Synonym/>
+			<Comment/>
+			<LanguageCode>ru</LanguageCode>
+		</Properties>
+	</Language>
+</MetaDataObject>"#;
+        fs::create_dir_all(root.join("Languages")).unwrap();
+        fs::write(root.join("Languages/Русский.xml"), lang_xml).unwrap();
+
+        for (xml, expected_slot_80, expect_tag) in [
+            (cfg_use.clone(), "0", true),
+            (
+                cfg_use.replace(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>",
+                    "",
+                ),
+                "1",
+                false,
+            ),
+            (
+                cfg_use.replace(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>",
+                    "<DynamicDataRestructuringUseMode>DontUse</DynamicDataRestructuringUseMode>",
+                ),
+                "1",
+                false,
+            ),
+        ] {
+            let cfg_path = root.join("Configuration.xml");
+            fs::write(&cfg_path, &xml).unwrap();
+            let context = DescriptorContext::new(root, "2.22").unwrap();
+            let bytes =
+                compile_descriptor("Configuration", &cfg_path, xml.as_bytes(), &context).unwrap();
+            let row = parse_row(&bytes).unwrap();
+            let tuple = row.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+            assert_eq!(tuple[0].as_atom(), Some("79"));
+            assert_eq!(tuple.len(), 81);
+            assert_eq!(tuple[80].as_atom(), Some(expected_slot_80));
+            let exported = export_descriptor(
+                "Configuration",
+                &bytes,
+                &ExportContext {
+                    names: NameIndex::from_config_index(&context.index),
+                    version: "2.22".into(),
+                    compat: compatibility(&context),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                exported.contains(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>"
+                ),
+                expect_tag
+            );
+            assert!(!exported.contains(
+                "<DynamicDataRestructuringUseMode>DontUse</DynamicDataRestructuringUseMode>"
+            ));
         }
     }
 }

@@ -5,7 +5,7 @@
 //!   `DataProcessor.DefaultForm`, `Table.ExpressionInDataSource`,
 //!   `ChartOfAccounts.Predefined`)
 //! - #1312: CFE legacy record versions (`DataProcessor 16`, `CCT 33`,
-//!   `Catalog 54`, and fail-closed `Constant 14` with explicit diagnostic)
+//!   `Catalog 54`, and `Constant 14` with synthesized ValueKey ids)
 //! - #1313: `Catalog` v57 with tabular section wrapper v1 `{1,{11,...},0}`
 //!   (and fail-closed invalid modern precision)
 //! - #1314: adopted CCT `.7` empty predefined-data stream native omission
@@ -289,7 +289,7 @@ fn c01_adopted_chart_of_accounts_predefined_block_exports() {
 }
 
 #[test]
-fn issue_1312_legacy_dataprocessor_catalog_cct_export_and_constant_14_fails_closed() {
+fn issue_1312_legacy_dataprocessor_catalog_cct_export_and_constant_14_exports() {
     for (name, output_rel) in [
         ("DataProcessor", "DataProcessors/Item.xml"),
         ("Catalog", "Catalogs/Item.xml"),
@@ -317,34 +317,49 @@ fn issue_1312_legacy_dataprocessor_catalog_cct_export_and_constant_14_fails_clos
         );
     }
 
-    // Constant 16 (control) exports cleanly; Constant 14 (probe) stays fail-closed
-    // with an explicit diagnostic explaining the missing ConstantValueKey.
+    // Constant 16 (control) exports cleanly; Constant 14 (probe) synthesizes
+    // its missing ValueKey ids and matches the control outside that block.
     let const_ctrl_dir = TempDirectory::new("1312-const-ctrl");
     let const_ctrl = export_cfe("issue_1312/Constant/control.cfe", const_ctrl_dir.path());
     assert_all_supported(&const_ctrl, "1312-const-control");
-    assert!(const_ctrl_dir.path().join("Constants/Item.xml").exists());
+    let control_path = const_ctrl_dir.path().join("Constants/Item.xml");
+    assert!(control_path.exists());
+    let control_xml = fs::read_to_string(&control_path).unwrap();
 
     let const_probe_dir = TempDirectory::new("1312-const-probe");
     let const_probe = export_cfe("issue_1312/Constant/probe.cfe", const_probe_dir.path());
+    assert_all_supported(&const_probe, "1312-const-probe");
     assert!(const_probe_dir.path().join("Configuration.xml").exists());
+    let probe_path = const_probe_dir.path().join("Constants/Item.xml");
     assert!(
-        !const_probe_dir.path().join("Constants/Item.xml").exists(),
-        "Constant 14 must never be stubbed"
+        probe_path.exists(),
+        "Constant 14 must be exported, not stubbed"
     );
-    assert_eq!(const_probe.storage.opaque, 1);
-    let constant_entry = const_probe
-        .storage
-        .entries
-        .iter()
-        .find(|entry| entry.logical_name == "00000000-0000-4000-8000-00000000001e")
-        .expect("Constant 14 entry in report");
-    assert_eq!(constant_entry.disposition, StorageExportDisposition::Opaque);
-    let message = constant_entry.message.as_deref().unwrap_or("");
-    assert!(
-        message.contains("Constant record version 14 (12 fields)")
-            && message.contains("ConstantValueKey")
-            && message.contains("expected version 16, 17 fields"),
-        "expected explicit Constant 14 diagnostic, got: {message}"
+    let probe_xml = fs::read_to_string(&probe_path).unwrap();
+    assert!(probe_xml.contains("ConstantValueKey.Item"), "{probe_xml}");
+    let strip_value_key = |xml: &str| {
+        let mut out = String::new();
+        let mut skipping = false;
+        for line in xml.lines() {
+            if line.contains("<xr:GeneratedType name=\"ConstantValueKey.") {
+                skipping = true;
+                continue;
+            }
+            if skipping {
+                if line.contains("</xr:GeneratedType>") {
+                    skipping = false;
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    };
+    assert_eq!(
+        strip_value_key(&probe_xml),
+        strip_value_key(&control_xml),
+        "Constant 14 must match Constant 16 outside the synthesized ValueKey block"
     );
 }
 

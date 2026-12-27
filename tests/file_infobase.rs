@@ -522,6 +522,7 @@ fn exercise_postgres_selected(
         let mut base = std::ffi::OsString::from("--base-dir=");
         base.push(sparse);
         let mut args = vec![
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "import".into(),
@@ -745,6 +746,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
         let create = |db: &Path| {
             ok(&run_without_platform(&[
+                "--telemetry".into(),
                 "infobase".into(),
                 "create".into(),
                 db_path(db),
@@ -755,6 +757,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         };
         let import = |db: &Path, source: &Path| {
             run_without_platform(&[
+                "--telemetry".into(),
                 "infobase".into(),
                 "config".into(),
                 "import".into(),
@@ -765,6 +768,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         };
         let export = |db: &Path, output: &Path| {
             ok(&run_without_platform(&[
+                "--telemetry".into(),
                 "infobase".into(),
                 "config".into(),
                 "export".into(),
@@ -775,6 +779,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         };
         let args = |db: &Path| {
             [
+                "--telemetry".into(),
                 "infobase".into(),
                 "config".into(),
                 "apply".into(),
@@ -889,6 +894,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         assert_same_tree(&stage, &active, &["ConfigDumpInfo.xml"]);
         let cf = dir.join("commands.cf");
         ok(&run_without_platform(&[
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "save".into(),
@@ -900,6 +906,7 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         let cfdb = dir.join("cf-db");
         create(&cfdb);
         ok(&run_without_platform(&[
+            "--telemetry".into(),
             "infobase".into(),
             "config".into(),
             "load".into(),
@@ -921,9 +928,36 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         fs::write(command_path, bad_xml).unwrap();
         let bad = dir.join("bad");
         create(&bad);
-        ok(&import(&bad, &source));
-        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
         let backup = ibcmd_filedb::backup_file(&bad);
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
+        let prior = fs::read(&backup).ok();
+        let rejected = import(&bad, &source);
+        assert!(!rejected.status.success());
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains(concat!(
+                "owner 00000000-0000-0000-0000-000000901201 BasicCommand.Group: ",
+                "MissingTarget 00000000-0000-0000-0000-000000a90103 (expected CommandGroup)"
+            )),
+            "{diagnostic}"
+        );
+        assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(&backup).ok(), prior);
+
+        // Verified import now rejects this command before ConfigSave is written.
+        // Stage the malformed source only in this disposable database to exercise
+        // the independent apply guard against already stored input.
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&bad),
+            platform_arg.clone(),
+            "--no-verify".into(),
+            source.as_os_str().to_owned(),
+        ]));
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
         let prior = fs::read(&backup).ok();
         let result = run_without_platform(&args(&bad));
         assert!(!result.status.success());
@@ -1579,7 +1613,16 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
 fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
     use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
     use std::{collections::BTreeSet, sync::Arc};
-    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+    let run_selected = |request: &[std::ffi::OsString]| {
+        let mut command = vec!["--telemetry".into()];
+        command.extend_from_slice(request);
+        run_without_platform(&command)
+    };
+    for (platform, modern) in [
+        ("8.5.1.1150", true),
+        ("8.3.27.2214", false),
+        ("8.5.1.1529", true),
+    ] {
         let dir = scratch("selected-templates");
         let source = ordinary_first_source(&dir, modern);
         let root = source.join("Configuration.xml");
@@ -1619,7 +1662,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
         let db = dir.join("base");
         let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
         let dbarg = db_path(&db);
-        ok(&run_without_platform(&[
+        ok(&run_selected(&[
             "infobase".into(),
             "create".into(),
             dbarg.clone(),
@@ -1627,7 +1670,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             "--locale=en_US".into(),
             "--create-database".into(),
         ]));
-        ok(&run_without_platform(&[
+        ok(&run_selected(&[
             "infobase".into(),
             "config".into(),
             "import".into(),
@@ -1643,7 +1686,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             platform_arg.clone(),
             "--dynamic=disable".into(),
         ];
-        ok(&run_without_platform(&apply));
+        ok(&run_selected(&apply));
         // Preserve an unrelated physical row under the existing-change
         // context's complete application-table proof.
         let control = ibcmd_filedb::TableDefinition {
@@ -1687,7 +1730,9 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             base,
             "--partial".into(),
         ];
+        let import_prefix = args.len();
         args.extend(selected_paths.iter().map(std::ffi::OsString::from));
+        let text_only = platform == "8.5.1.1150";
         let previous_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
         let text_owner = sparse.join("CommonTemplates/SelectedText.xml");
         let correct = fs::read_to_string(&text_owner).unwrap();
@@ -1705,7 +1750,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             fs::write(&text_owner, invalid).unwrap();
             let mut unchecked = args.clone();
             unchecked.insert(8, "--no-check".into());
-            assert!(!run_without_platform(&unchecked).status.success());
+            assert!(!run_selected(&unchecked).status.success());
             assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), file_before);
             assert_eq!(
                 fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
@@ -1715,13 +1760,24 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
         fs::write(&text_owner, &correct).unwrap();
         let mut descriptor = args[..8].to_vec();
         descriptor.push("CommonTemplates/SelectedText.xml".into());
-        assert!(!run_without_platform(&descriptor).status.success());
+        assert!(!run_selected(&descriptor).status.success());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), file_before);
         assert_eq!(
             fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
             previous_backup
         );
-        ok(&run_without_platform(&args));
+        if text_only {
+            // A mixed request containing binary data must fail atomically.
+            assert!(!run_selected(&args).status.success());
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), file_before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+                previous_backup
+            );
+            args.truncate(import_prefix + 1);
+            selected_paths.truncate(1);
+        }
+        ok(&run_selected(&args));
         let staged = read_snapshot();
         assert_eq!(staged.active, before.active);
         assert_eq!(staged.params, before.params);
@@ -1732,7 +1788,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             "version".to_owned(),
             "versions".to_owned(),
         ]);
-        for (_, _, _, id) in TEMPLATES {
+        for (_, _, _, id) in TEMPLATES.into_iter().take(selected_paths.len()) {
             let uuid = uuid::Uuid::from_u128(id).to_string();
             expected.insert(uuid.clone());
             expected.insert(format!("{uuid}.0"));
@@ -1757,18 +1813,20 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             .unwrap()
             .config_rows("CONFIGSAVE")
             .unwrap();
-        exercise_postgres_selected(
-            platform,
-            &sparse,
-            &selected_paths
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            before.clone(),
-            &file_stage,
-        );
+        if !text_only {
+            exercise_postgres_selected(
+                platform,
+                &sparse,
+                &selected_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                before.clone(),
+                &file_stage,
+            );
+        }
         let staged_file = fs::read(db.join("1Cv8.1CD")).unwrap();
-        assert!(!run_without_platform(&args).status.success());
+        assert!(!run_selected(&args).status.success());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), staged_file);
         // A complete source-stage receipt cannot authorize a substituted
         // physical body or absent owner in a later independent apply.
@@ -1797,11 +1855,11 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             let backup = fs::read(ibcmd_filedb::backup_file(&bad)).unwrap();
             let mut arguments = apply.clone();
             arguments[3] = db_path(&bad);
-            assert!(!run_without_platform(&arguments).status.success());
+            assert!(!run_selected(&arguments).status.success());
             assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), raw);
             assert_eq!(fs::read(ibcmd_filedb::backup_file(&bad)).unwrap(), backup);
         }
-        ok(&run_without_platform(&apply));
+        ok(&run_selected(&apply));
         let after = read_snapshot();
         assert!(after.staged.is_empty());
         assert_eq!(after.params, before.params);
@@ -1826,7 +1884,7 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             staged_file
         );
         let export = dir.join("export");
-        ok(&run_without_platform(&[
+        ok(&run_selected(&[
             "infobase".into(),
             "config".into(),
             "export".into(),
@@ -1834,10 +1892,15 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             platform_arg.clone(),
             export.clone().into_os_string(),
         ]));
-        for (i, (name, _, _, _)) in TEMPLATES.iter().enumerate() {
+        for (i, (name, _, extension, _)) in TEMPLATES.iter().enumerate() {
             assert_eq!(
-                fs::read(export.join(&selected_paths[i])).unwrap(),
-                CHANGED[i]
+                fs::read(export.join(format!("CommonTemplates/{name}/Ext/Template.{extension}")))
+                    .unwrap(),
+                if i < selected_paths.len() {
+                    CHANGED[i]
+                } else {
+                    INITIAL[i]
+                }
             );
             assert!(
                 !fs::read_to_string(export.join(format!("CommonTemplates/{name}.xml")))
@@ -1846,12 +1909,64 @@ fn own_selected_scalar_templates_stage_and_apply_on_both_profiles() {
             );
         }
         let committed = fs::read(db.join("1Cv8.1CD")).unwrap();
-        ok(&run_without_platform(&apply));
+        ok(&run_selected(&apply));
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), committed);
         assert_eq!(
             fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
             staged_file
         );
+
+        // Reimport only the already published text. Check before apply as well:
+        // a spurious CONFIGSAVE would otherwise be hidden by a consuming apply.
+        let text_only = &args[..import_prefix + 1];
+        for request in [text_only, apply.as_slice()] {
+            ok(&run_selected(request));
+            assert!(read_snapshot().staged.is_empty());
+            assert!(fs::read(db.join("1Cv8.1CD")).unwrap() == committed);
+            assert!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap() == staged_file);
+        }
+
+        // Where binary selection is supported, one actual change alongside
+        // unchanged text must publish only the binary owner and body.
+        if let Some(binary) = selected_paths.get(1) {
+            fs::write(sparse.join(binary), INITIAL[1]).unwrap();
+            ok(&run_selected(&args[..import_prefix + 2]));
+            let id = uuid::Uuid::from_u128(TEMPLATES[1].3).to_string();
+            assert_eq!(
+                read_snapshot()
+                    .staged
+                    .into_iter()
+                    .map(|row| row.name)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    "root".into(),
+                    "version".into(),
+                    "versions".into(),
+                    format!("{id}.0"),
+                    id,
+                ])
+            );
+            ok(&run_selected(&apply));
+            assert!(read_snapshot().staged.is_empty());
+        }
+
+        // The reverse text edit must still be admitted after the no-op.
+        fs::write(sparse.join(&selected_paths[0]), INITIAL[0]).unwrap();
+        ok(&run_selected(text_only));
+        ok(&run_selected(&apply));
+        assert!(read_snapshot().staged.is_empty());
+        let restored = dir.join("restored");
+        ok(&run_selected(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg,
+            platform_arg,
+            restored.clone().into_os_string(),
+        ]));
+        for (i, path) in selected_paths.iter().take(2).enumerate() {
+            assert_eq!(fs::read(restored.join(path)).unwrap(), INITIAL[i]);
+        }
     }
 }
 
@@ -6852,4 +6967,480 @@ fn a_cf_with_an_archived_deleted_row_loads_with_its_own_list() {
     let out = dir.join("xml");
     ok(&export(&db, &out));
     assert_same_tree(&fixtures().join("tiny-xml"), &out, &["ConfigDumpInfo.xml"]);
+}
+
+#[test]
+fn refused_catalog_creation_publishes_neither_active_nor_staged_configuration() {
+    let dir = scratch("catalog-missing");
+    let source = ordinary_first_source(&dir, true);
+    let descriptor = source.join("Catalogs/CovTemplate.xml");
+    let original = fs::read_to_string(&descriptor).unwrap();
+    for (field, old) in [
+        ("CodeLength", "9"),
+        ("LevelCount", "2"),
+        ("CheckUnique", "true"),
+        ("Autonumbering", "true"),
+    ] {
+        let tag = format!("<{field}>{old}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [String::new(), format!("<{field}/>")] {
+            let db = dir.join(format!("{field}-{}", replacement.len()));
+            fs::write(&descriptor, original.replace(&tag, &replacement)).unwrap();
+            let refused = run_without_platform(&[
+                "--telemetry".into(),
+                "infobase".into(),
+                "create".into(),
+                db_path(&db),
+                "--platform=8.5.1.1529".into(),
+                "--locale=ru_RU".into(),
+                "--apply".into(),
+                format!("--import={}", source.display()).into(),
+            ]);
+            assert!(!refused.status.success());
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert!(diagnostic.contains(field), "{diagnostic}");
+            // File creation precedes import. An empty shell must not hold
+            // any part of the refused configuration, even as a pending stage.
+            if db.join("1Cv8.1CD").exists() {
+                let mut file = ibcmd_filedb::FileDb::open(&db).unwrap();
+                for table in ["CONFIG", "CONFIGSAVE"] {
+                    assert!(
+                        file.config_rows(table).unwrap().is_empty(),
+                        "{field} {table}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_catalog_edit_survives_reload() {
+    let dir = scratch("catalog-property");
+    let source = ordinary_first_source(&dir, true);
+    let db = dir.join("db");
+    let run_file = |args: &[&str], path: &Path| {
+        let mut command = vec!["--telemetry".into(), "infobase".into()];
+        command.extend(args.iter().map(std::ffi::OsString::from));
+        command.extend([db_path(&db), "--platform=8.5.1.1529".into()]);
+        if args == ["create"] {
+            command.extend([
+                "--locale=ru_RU".into(),
+                "--apply".into(),
+                format!("--import={}", path.display()).into(),
+            ]);
+        } else {
+            command.push(path.into());
+        }
+        run_without_platform(&command)
+    };
+    ok(&run_file(&["create"], &source));
+    let tree = dir.join("before");
+    ok(&run_file(&["config", "export"], &tree));
+    let path = tree.join("Catalogs/CovTemplate.xml");
+    let original = fs::read_to_string(&path).unwrap();
+    let data = db.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let select = || {
+        run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            db_path(&db),
+            "--platform=8.5.1.1529".into(),
+            format!("--base-dir={}", tree.display()).into(),
+            "--partial".into(),
+            "Catalogs/CovTemplate.xml".into(),
+        ])
+    };
+    for (field, old, new) in [
+        ("CodeLength", "9", "11"),
+        ("LevelCount", "2", "3"),
+        ("CheckUnique", "true", "false"),
+        ("Autonumbering", "true", "false"),
+    ] {
+        let tag = format!("<{field}>{old}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [None, Some(""), Some(new)] {
+            let tag_value = replacement
+                .map(|v| format!("<{field}>{v}</{field}>"))
+                .unwrap_or_default();
+            fs::write(&path, original.replace(&tag, &tag_value)).unwrap();
+            let selected = select();
+            assert!(!selected.status.success());
+            assert!(
+                String::from_utf8_lossy(&selected.stderr).contains("Catalog"),
+                "{}",
+                String::from_utf8_lossy(&selected.stderr)
+            );
+            assert!(fs::read(&data).unwrap() == before);
+            if replacement != Some(new) {
+                let refused = run_file(&["config", "import"], &tree);
+                assert!(!refused.status.success());
+                assert!(fs::read(&data).unwrap() == before);
+            }
+        }
+    }
+    let invalid = original.replace(
+        "<LevelCount>2</LevelCount>",
+        "<LevelCount>4294967296</LevelCount>",
+    );
+    assert_ne!(original, invalid);
+    fs::write(&path, invalid).unwrap();
+    let rejected = run_file(&["config", "import"], &tree);
+    assert!(
+        !rejected.status.success(),
+        "accepted overflowing LevelCount"
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("LevelCount"));
+    fs::write(&path, &original).unwrap();
+    let unchanged = dir.join("unchanged");
+    ok(&run_file(&["config", "export"], &unchanged));
+    assert_same_tree(&tree, &unchanged, &["ConfigDumpInfo.xml"]);
+    let edited = original.replace(
+        "<CheckUnique>true</CheckUnique>",
+        "<CheckUnique>false</CheckUnique>",
+    );
+    assert_ne!(original, edited);
+    fs::write(path, edited).unwrap();
+    ok(&run_file(&["config", "import"], &tree));
+    let back = dir.join("after");
+    ok(&run_file(&["config", "export"], &back));
+    assert_same_tree(&tree, &back, &["ConfigDumpInfo.xml"]);
+}
+
+#[test]
+fn selected_module_flag_requires_explicit_value_and_preserves_body() {
+    const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
+    const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
+    const FLAG: &str = "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>";
+    let dir = scratch("selected-ordinary-flag");
+    let source = ordinary_first_source(&dir, true);
+    let descriptor = source.join(OWNER);
+    let xml = fs::read_to_string(&descriptor).unwrap();
+    assert!(xml.contains(FLAG));
+    let body = fs::read(source.join(BODY)).unwrap();
+    assert!(!body.is_empty());
+    let platform = "--platform=8.5.1.1529";
+    for old in [true, false] {
+        let db = dir.join(format!("base-{old}"));
+        let owner = |flag: bool| {
+            xml.replace(
+                FLAG,
+                &format!("<ClientOrdinaryApplication>{flag}</ClientOrdinaryApplication>"),
+            )
+        };
+        fs::write(&descriptor, owner(old)).unwrap();
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.into(),
+            "--locale=ru_RU".into(),
+            "--apply".into(),
+            format!("--import={}", source.display()).into(),
+        ]));
+        let select = || {
+            run_without_platform(&[
+                "--telemetry".into(),
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                "files".into(),
+                db_path(&db),
+                platform.into(),
+                format!("--base-dir={}", source.display()).into(),
+                "--partial".into(),
+                OWNER.into(),
+            ])
+        };
+        let data = db.join("1Cv8.1CD");
+        let before = fs::read(&data).unwrap();
+        fs::write(&descriptor, xml.replace(FLAG, "")).unwrap();
+        let refused = select();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("ClientOrdinaryApplication"));
+        assert!(fs::read(data).unwrap() == before);
+
+        fs::write(&descriptor, owner(!old)).unwrap();
+        ok(&select());
+        let after = dir.join(format!("after-{old}"));
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            platform.into(),
+            after.clone().into_os_string(),
+        ]));
+        assert_eq!(fs::read_to_string(after.join(OWNER)).unwrap(), owner(!old));
+        assert_eq!(fs::read(after.join(BODY)).unwrap(), body);
+    }
+}
+
+#[test]
+fn editor_scalar_template_advances_owner_and_body_on_1150() {
+    use ibcmd_rs::{
+        file_import::{self, Selection},
+        platform,
+    };
+    use selected_scalar_templates::{CHANGED, INITIAL, TEMPLATES};
+    use std::sync::Arc;
+
+    let dir = scratch("editor-template-owner");
+    let source = ordinary_first_source(&dir, true);
+    let root = source.join("Configuration.xml");
+    let mut configuration = fs::read(&root).unwrap();
+    let mut descriptors = vec![(root, Arc::new(configuration.clone()))];
+    selected_scalar_templates::append(
+        &fixtures(),
+        &source,
+        true,
+        &mut configuration,
+        &mut descriptors,
+    );
+    for (path, bytes) in descriptors {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes.as_slice()).unwrap();
+    }
+    for (i, (name, _, ext, _)) in TEMPLATES.iter().enumerate() {
+        let path = source.join(format!("CommonTemplates/{name}/Ext/Template.{ext}"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, INITIAL[i]).unwrap();
+    }
+    let db = dir.join("db");
+    let profile = "--platform=8.5.1.1150";
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "create".into(),
+        db_path(&db),
+        profile.into(),
+        "--locale=en_US".into(),
+        format!("--import={}", source.display()).into(),
+        "--apply".into(),
+    ]));
+    let baseline = dir.join("before");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        "export".into(),
+        db_path(&db),
+        profile.into(),
+        baseline.clone().into_os_string(),
+    ]));
+    let i = TEMPLATES.iter().position(|t| t.2 == "txt").unwrap();
+    let body = format!("CommonTemplates/{}/Ext/Template.txt", TEMPLATES[i].0);
+    fs::write(source.join(&body), CHANGED[i]).unwrap();
+    let prepare = || {
+        file_import::prepare(
+            &db,
+            &source,
+            &Selection {
+                files: vec![body.clone()],
+                ..Default::default()
+            },
+            platform::parse_flag("8.5.1.1150").unwrap(),
+        )
+        .unwrap()
+    };
+    let file = db.join("1Cv8.1CD");
+    let original = fs::read(&file).unwrap();
+    // Reject a stale preview, then prepare the new bytes in the same server.
+    let preview = prepare();
+    assert!(preview.summary().ready);
+    let replacement = b"\xef\xbb\xbfsecond edit\r\n";
+    fs::write(source.join(&body), replacement).unwrap();
+    assert!(preview.publish(&db).is_err());
+    let plan = prepare();
+    assert!(plan.summary().ready);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    plan.publish(&db).unwrap();
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        "apply".into(),
+        db_path(&db),
+        profile.into(),
+        "--dynamic=disable".into(),
+    ]));
+    let out = dir.join("after");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "config".into(),
+        "export".into(),
+        db_path(&db),
+        profile.into(),
+        out.clone().into_os_string(),
+    ]));
+    assert_eq!(fs::read(out.join(&body)).unwrap(), replacement);
+    fs::write(baseline.join(&body), replacement).unwrap();
+    assert_same_tree(&baseline, &out, &["ConfigDumpInfo.xml"]);
+}
+
+#[path = "common/catalog_source.rs"]
+mod catalog_source;
+
+#[test]
+fn editor_selected_catalog_preserves_unselected_files() {
+    // The offline compiler permits one compilation per process. Children
+    // receive only a case number and create their own isolated File bases.
+    const CASE: &str = "IBCMD_CATALOG_SELECTION_CASE";
+    let mut cases = Vec::new();
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        for (field, a, b) in [
+            ("CheckUnique", "true", "false"),
+            ("Autonumbering", "true", "false"),
+            ("CodeLength", "9", "11"),
+            ("LevelCount", "2", "3"),
+        ] {
+            for (old, new) in [(a, b), (b, a)] {
+                for input in [Some(new), None, Some("")] {
+                    cases.push((build, "CovTemplate", field, a, old, input));
+                }
+            }
+        }
+        cases.push((
+            build,
+            "CovCodeLength_0__InputByStringDescription",
+            "CodeLength",
+            "0",
+            "9",
+            Some("0"),
+        ));
+    }
+    if let Ok(index) = std::env::var(CASE) {
+        let (build, name, field, initial, old, input) = cases[index.parse::<usize>().unwrap()];
+        editor_catalog_change(build, name, field, initial, old, input);
+        println!("verified Catalog case {index}");
+        return;
+    }
+    for (index, case) in cases.iter().enumerate() {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file_infobase::editor_selected_catalog_preserves_unselected_files",
+                "--nocapture",
+            ])
+            .env(CASE, index.to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains(&format!("verified Catalog case {index}")),
+            "{case:?}: {stdout} {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+fn editor_catalog_change(
+    build: &str,
+    name: &str,
+    field: &str,
+    initial: &str,
+    old: &str,
+    input: Option<&str>,
+) {
+    use ibcmd_rs::{
+        file_import::{self, Selection},
+        platform,
+    };
+
+    let dir = scratch("editor-catalog");
+    let source = dir.join("source");
+    let db = dir.join("db");
+    let owner = format!("Catalogs/{name}.xml");
+    let path = source.join(&owner);
+    let original = catalog_source::write(&source, build, name);
+    let tag = format!("<{field}>{initial}</{field}>");
+    assert_eq!(original.matches(&tag).count(), 1);
+    let scalar = |value: &str| original.replace(&tag, &format!("<{field}>{value}</{field}>"));
+    fs::write(&path, scalar(old)).unwrap();
+    let profile = format!("--platform={build}");
+    ok(&run_without_platform(&[
+        "--telemetry".into(),
+        "infobase".into(),
+        "create".into(),
+        db_path(&db),
+        profile.clone().into(),
+        "--locale=ru_RU".into(),
+        "--apply".into(),
+        format!("--import={}", source.display()).into(),
+    ]));
+    let export = |target: &Path| {
+        ok(&run_without_platform(&[
+            "--telemetry".into(),
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            profile.clone().into(),
+            target.into(),
+        ]));
+        assert_same_tree(&source, target, &["ConfigDumpInfo.xml"]);
+    };
+    export(&dir.join("before"));
+    let data = db.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let backup = ibcmd_filedb::backup_file(&db);
+    let read_backup = || match fs::read(&backup) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("read backup: {e}"),
+    };
+    let previous_backup = read_backup();
+    let language = source.join("Languages/English.xml");
+    let expected = fs::read_to_string(&language).unwrap();
+    let stale = expected.replace("<Comment/>", "<Comment>not selected</Comment>");
+    assert_ne!(expected, stale);
+    fs::write(&language, stale).unwrap();
+    let selection = Selection {
+        files: vec![owner.clone()],
+        ..Selection::default()
+    };
+    let prepare = || {
+        file_import::prepare(
+            &db,
+            &source,
+            &selection,
+            platform::parse_flag(build).unwrap(),
+        )
+    };
+    fs::write(
+        &path,
+        input
+            .map(scalar)
+            .unwrap_or_else(|| original.replace(&tag, "")),
+    )
+    .unwrap();
+    if input.is_none_or(str::is_empty) {
+        let err = prepare().err().unwrap_or_else(|| {
+            panic!("{build} {field} from {old}: accepted incomplete descriptor")
+        });
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(field) || message.contains(&owner),
+            "{build} {field} from {old}: {message}"
+        );
+        assert!(fs::read(&data).unwrap() == before);
+        assert!(read_backup() == previous_backup);
+        return;
+    }
+    let plan = prepare().unwrap_or_else(|e| panic!("{build} {field} {old} -> {input:?}: {e:#}"));
+    assert!(plan.summary().ready);
+    assert_eq!(plan.summary().files, vec![owner]);
+    assert!(fs::read(&data).unwrap() == before);
+    assert!(read_backup() == previous_backup);
+    plan.publish(&db).unwrap();
+    assert!(fs::read(&backup).unwrap() == before);
+    fs::write(language, expected).unwrap();
+    export(&dir.join("after"));
 }

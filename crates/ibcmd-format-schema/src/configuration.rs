@@ -46,6 +46,8 @@ pub const F_COPYRIGHT: FieldId = FieldId("Copyright");
 pub const F_VENDOR_INFO_ADDRESS: FieldId = FieldId("VendorInformationAddress");
 pub const F_CONFIG_INFO_ADDRESS: FieldId = FieldId("ConfigurationInformationAddress");
 pub const F_DATA_LOCK_CONTROL_MODE: FieldId = FieldId("DataLockControlMode");
+pub const F_BINARY_DATA_STORAGE_MODE: FieldId = FieldId("BinaryDataStorageMode");
+pub const F_BINARY_DATA_BLOCK_STORAGE_USE_MODE: FieldId = FieldId("BinaryDataBlockStorageUseMode");
 pub const F_OBJECT_AUTONUMERATION_MODE: FieldId = FieldId("ObjectAutonumerationMode");
 pub const F_MODALITY_USE_MODE: FieldId = FieldId("ModalityUseMode");
 pub const F_SYNC_CALL_USE_MODE: FieldId =
@@ -55,6 +57,73 @@ pub const F_COMPATIBILITY_MODE: FieldId = FieldId("CompatibilityMode");
 // 8.5.1 (XML 2.21 / rev 76) delta fields:
 pub const F_CAPTION: FieldId = FieldId("Caption");
 pub const F_SHORT_CAPTION: FieldId = FieldId("ShortCaption");
+pub const F_WINDOWS_OPEN_VARIANT: FieldId = FieldId("ClientApplicationWindowsOpenVariant");
+pub const F_INTERFACE_MIGRATION: FieldId = FieldId("Version85InterfaceMigrationMode");
+
+/// The two physical coordinates have only been observed together. Keep the
+/// XML identifiers separate without assigning either one an unproven slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowMigration {
+    pub window: &'static str,
+    pub migration: &'static str,
+    pub code: i64,
+}
+
+impl WindowMigration {
+    pub const TABS: Self = Self {
+        window: "OpenDataInTabs",
+        migration: "Use",
+        code: 0,
+    };
+    pub const DIALOGS: Self = Self {
+        window: "OpenDataInDialogs",
+        migration: "DontUse",
+        code: 1,
+    };
+
+    /// Only V79 projects two missing properties as Dialogs. An explicit
+    /// empty element still takes the individual XML fallback on both profiles.
+    pub fn from_xml(
+        profile: ProfileId,
+        window: Option<&str>,
+        migration: Option<&str>,
+    ) -> Option<Self> {
+        match profile {
+            ProfileId::V8_3_27 => return None,
+            ProfileId::V8_5_4 if window.is_none() && migration.is_none() => {
+                return Some(Self::DIALOGS);
+            }
+            ProfileId::V8_5_1 | ProfileId::V8_5_4 => {}
+        }
+        let window = window
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::TABS.window);
+        let migration = migration
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::TABS.migration);
+        [Self::TABS, Self::DIALOGS]
+            .into_iter()
+            .find(|pair| pair.window == window && pair.migration == migration)
+    }
+
+    pub fn from_stored(first: &str, second: &str) -> Option<Self> {
+        match (first, second) {
+            ("0", "0") => Some(Self::TABS),
+            ("1", "1") => Some(Self::DIALOGS),
+            _ => None,
+        }
+    }
+}
+
+// 8.5.4 (XML 2.22 / rev 79) tail properties:
+pub const F_DEFAULT_EXTENSION_PROPERTY_CHECK_ACTION: FieldId =
+    FieldId("DefaultExtensionPropertyCheckAction");
+pub const F_ACTION_ON_EXTENDED_OBJECTS_MISSING: FieldId =
+    FieldId("ActionOnExtendedConfigurationObjectsMissing");
+pub const F_TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE: FieldId =
+    FieldId("TypeReductionByConfigurationExtensionMode");
+pub const F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE: FieldId =
+    FieldId("DynamicDataRestructuringUseMode");
 
 /// Extension-root borrowed property flags that EDT marks `Checked` under
 /// `Customization` / `AddOn` extensions (synthesized on Designer -> EDT because
@@ -85,6 +154,81 @@ pub static DATA_LOCK_CONTROL_MODE_VALUES: ValueMap = ValueMap::new(&[
         edt: Some("AutomaticAndManaged"),
     },
 ]);
+
+pub static BINARY_DATA_STORAGE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+]);
+
+pub static BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
+    },
+]);
+
+pub static DYNAMIC_DATA_RESTRUCTURING_USE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
+    },
+]);
+
+pub static TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("TransformValues"),
+        edt: Some("TransformValues"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DeleteData"),
+        edt: Some("DeleteData"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Deny"),
+        edt: Some("Deny"),
+    },
+]);
+
+/// Wire keys in `Configuration` V79 slot 78 (`ActionOnExtendedConfigurationObjectsMissing`),
+/// ordered as stored in the brace map (`103..=100`), with their Designer XML element names
+/// and measured 8.5.4 default wire codes (`Error=0`, `Warning=1`, `Ignore=2`, `Auto=3`).
+pub const EXTENDED_OBJECTS_MISSING_WIRE_SLOTS: &[(i64, &str, i64)] = &[
+    (103, "ExtendedObject", 0),
+    (102, "CheckedObject", 0),
+    (101, "NotifiedObject", 1),
+    (100, "AdoptedObject", 1),
+];
+
+/// XML child order inside `<ActionOnExtendedConfigurationObjectsMissing>` (`100..=103`).
+pub const EXTENDED_OBJECTS_MISSING_XML_ORDER: &[(i64, &str)] = &[
+    (100, "AdoptedObject"),
+    (101, "NotifiedObject"),
+    (102, "CheckedObject"),
+    (103, "ExtendedObject"),
+];
 
 pub static OBJECT_AUTONUMERATION_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
@@ -186,6 +330,11 @@ pub static INTERFACE_COMPAT_MODE_VALUES_V8_5_1: ValueMap = ValueMap::new(&[
         edt: Some("TaxiEnableVersion8_5"),
     },
     EnumEntry {
+        brace: "3,5",
+        xml: Some("Version8_5"),
+        edt: Some("Version8_5"),
+    },
+    EnumEntry {
         brace: "3,6",
         xml: Some("Version8_5EnableTaxi"),
         edt: Some("Version8_5EnableTaxi"),
@@ -255,67 +404,67 @@ const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Complete 61-slot accounting for `Configuration` rev `68` (`8.3.27`).
 const SLOTS_V68: &[SlotAccounting] = &[
-    SlotAccounting::RevisionTag,                            // 0: 68
-    SlotAccounting::WrappedHeader,                          // 1: header
-    SlotAccounting::Field(F_NAME_PREFIX),                   // 2
-    SlotAccounting::Field(F_SCRIPT_VARIANT),                // 3
-    SlotAccounting::Field(F_DETAILED_INFORMATION),          // 4
-    SlotAccounting::Field(F_BRIEF_INFORMATION),             // 5
-    SlotAccounting::Field(F_COPYRIGHT),                     // 6
-    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),           // 7
-    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),           // 8
-    SlotAccounting::Field(F_DEFAULT_STYLE),                 // 9
-    SlotAccounting::Field(F_DEFAULT_LANGUAGE),              // 10
-    SlotAccounting::IgnoredWithDefault(NIL),                // 11
-    SlotAccounting::DeferredUnmodeled,                      // 12: first default role mirror
-    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),      // 13
-    SlotAccounting::Field(F_VENDOR),                        // 14
-    SlotAccounting::Field(F_VERSION),                       // 15
-    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),        // 16
-    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),        // 17
-    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 18
-    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),    // 19
-    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 20
-    SlotAccounting::Field(F_DEFAULT_RUN_MODE),              // 21
-    SlotAccounting::Field(F_COMMON_SETTINGS_STORAGE),       // 22
-    SlotAccounting::Field(F_REPORTS_USER_SETTINGS_STORAGE), // 23
-    SlotAccounting::Field(F_REPORTS_VARIANTS_STORAGE),      // 24
-    SlotAccounting::Field(F_FORM_DATA_SETTINGS_STORAGE),    // 25
-    SlotAccounting::Field(F_COMPATIBILITY_MODE),            // 26
-    SlotAccounting::Field(F_CONTENT),                       // 27
-    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),       // 28
-    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),       // 29
-    SlotAccounting::Field(F_DEFAULT_REPORT_FORM),           // 30
-    SlotAccounting::Field(F_DEFAULT_REPORT_VARIANT_FORM),   // 31
-    SlotAccounting::Field(F_DEFAULT_REPORT_SETTINGS_FORM),  // 32
-    SlotAccounting::Field(F_USE_PURPOSES),                  // 33
-    SlotAccounting::IgnoredWithDefault(NIL),                // 34
-    SlotAccounting::IgnoredWithDefault(NIL),                // 35
-    SlotAccounting::Field(F_MODALITY_USE_MODE),             // 36
-    SlotAccounting::Field(F_DEFAULT_SEARCH_FORM),           // 37
-    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),         // 38
-    SlotAccounting::Field(F_DEFAULT_ROLES),                 // 39
-    SlotAccounting::DeferredUnmodeled,                      // 40
-    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),            // 41
-    SlotAccounting::DeferredUnmodeled,                      // 42
-    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),        // 43
-    SlotAccounting::Field(F_EXTENSION_PURPOSE),             // 44
-    SlotAccounting::IgnoredWithDefault("0"),                // 45
-    SlotAccounting::IgnoredWithDefault(NIL),                // 46
-    SlotAccounting::IgnoredWithDefault(NIL),                // 47
-    SlotAccounting::IgnoredWithDefault(NIL),                // 48
-    SlotAccounting::Field(F_KEEP_MAPPING),                  // 49
-    SlotAccounting::IgnoredWithDefault(NIL),                // 50
-    SlotAccounting::DeferredUnmodeled,                      // 51
-    SlotAccounting::IgnoredWithDefault("{0,0}"),            // 52
+    SlotAccounting::RevisionTag,                                 // 0: 68
+    SlotAccounting::WrappedHeader,                               // 1: header
+    SlotAccounting::Field(F_NAME_PREFIX),                        // 2
+    SlotAccounting::Field(F_SCRIPT_VARIANT),                     // 3
+    SlotAccounting::Field(F_DETAILED_INFORMATION),               // 4
+    SlotAccounting::Field(F_BRIEF_INFORMATION),                  // 5
+    SlotAccounting::Field(F_COPYRIGHT),                          // 6
+    SlotAccounting::Field(F_VENDOR_INFO_ADDRESS),                // 7
+    SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),                // 8
+    SlotAccounting::Field(F_DEFAULT_STYLE),                      // 9
+    SlotAccounting::Field(F_DEFAULT_LANGUAGE),                   // 10
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 11
+    SlotAccounting::DeferredUnmodeled,                           // 12: first default role mirror
+    SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),           // 13
+    SlotAccounting::Field(F_VENDOR),                             // 14
+    SlotAccounting::Field(F_VERSION),                            // 15
+    SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),             // 16
+    SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),             // 17
+    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 18
+    SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),         // 19
+    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 20
+    SlotAccounting::Field(F_DEFAULT_RUN_MODE),                   // 21
+    SlotAccounting::Field(F_COMMON_SETTINGS_STORAGE),            // 22
+    SlotAccounting::Field(F_REPORTS_USER_SETTINGS_STORAGE),      // 23
+    SlotAccounting::Field(F_REPORTS_VARIANTS_STORAGE),           // 24
+    SlotAccounting::Field(F_FORM_DATA_SETTINGS_STORAGE),         // 25
+    SlotAccounting::Field(F_COMPATIBILITY_MODE),                 // 26
+    SlotAccounting::Field(F_CONTENT),                            // 27
+    SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),            // 28
+    SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),            // 29
+    SlotAccounting::Field(F_DEFAULT_REPORT_FORM),                // 30
+    SlotAccounting::Field(F_DEFAULT_REPORT_VARIANT_FORM),        // 31
+    SlotAccounting::Field(F_DEFAULT_REPORT_SETTINGS_FORM),       // 32
+    SlotAccounting::Field(F_USE_PURPOSES),                       // 33
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 34
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 35
+    SlotAccounting::Field(F_MODALITY_USE_MODE),                  // 36
+    SlotAccounting::Field(F_DEFAULT_SEARCH_FORM),                // 37
+    SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),              // 38
+    SlotAccounting::Field(F_DEFAULT_ROLES),                      // 39
+    SlotAccounting::DeferredUnmodeled,                           // 40
+    SlotAccounting::Field(F_SYNC_CALL_USE_MODE),                 // 41
+    SlotAccounting::DeferredUnmodeled,                           // 42
+    SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),             // 43
+    SlotAccounting::Field(F_EXTENSION_PURPOSE),                  // 44
+    SlotAccounting::IgnoredWithDefault("0"),                     // 45
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 46
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 47
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 48
+    SlotAccounting::Field(F_KEEP_MAPPING),                       // 49
+    SlotAccounting::IgnoredWithDefault(NIL),                     // 50
+    SlotAccounting::DeferredUnmodeled,                           // 51
+    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 52
     SlotAccounting::DeferredUnmodeled, // 53: UsedMobileApplicationFunctionalities
     SlotAccounting::IgnoredWithDefault("{0}"), // 54
     SlotAccounting::IgnoredWithDefault(NIL), // 55
     SlotAccounting::IgnoredWithDefault("\"\""), // 56
-    SlotAccounting::IgnoredWithDefault("0"), // 57
+    SlotAccounting::Field(F_BINARY_DATA_STORAGE_MODE), // 57
     SlotAccounting::IgnoredWithDefault("1"), // 58
     SlotAccounting::DeferredUnmodeled, // 59: AllowedIncomingShareRequestTypes
-    SlotAccounting::IgnoredWithDefault("1"), // 60
+    SlotAccounting::Field(F_BINARY_DATA_BLOCK_STORAGE_USE_MODE), // 60
 ];
 
 /// Older compatibility on 8.3.27 omits the terminal V68 flag.
@@ -369,6 +518,93 @@ pub const V79: RevisionSpec = RevisionSpec {
     arity: SLOTS_V79.len(),
     slots: SLOTS_V79,
 };
+
+/// Declared Designer default of a Configuration field: its value kind and XML
+/// text, or `None` when the schema declares none.
+pub fn field_default(id: FieldId) -> Option<(ValueKind, &'static str)> {
+    let spec = FIELDS_V8_3_27.iter().find(|spec| spec.id == id)?;
+    Some((spec.value_kind, spec.xml.default_xml?))
+}
+
+/// Default brace text of a Configuration field's declared Designer default.
+pub fn field_default_brace(id: FieldId) -> Option<&'static str> {
+    let spec = FIELDS_V8_3_27.iter().find(|spec| spec.id == id)?;
+    match spec.value_kind {
+        ValueKind::Bool => match spec.xml.default_xml? {
+            "true" => Some("1"),
+            "false" => Some("0"),
+            _ => None,
+        },
+        ValueKind::Int | ValueKind::UInt | ValueKind::Str => spec.xml.default_xml,
+        ValueKind::Enum(map) => map.from_xml(spec.xml.default_xml).map(|entry| entry.brace),
+        _ => None,
+    }
+}
+
+/// How a slot appended by a historical Configuration prefix is projected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoricalPrefixTailValue {
+    /// Copy the configuration compatibility field into the extension mode.
+    CopyCompatibility,
+    /// Literal brace field.
+    Literal(&'static str),
+    /// Declared default of a schema field.
+    FieldDefault(FieldId),
+    /// Canonical permission flags computed from the projected permissions.
+    PermissionFlags,
+    /// Canonical functionality table computed from the projected used set.
+    FunctionalityTable,
+}
+
+/// Tail slots missing from a measured pre-V68 Configuration prefix, in slot
+/// order, derived from the V68 schema slots and schema-owned defaults.
+pub fn historical_prefix_tail(tag: &str, arity: usize) -> Option<Vec<HistoricalPrefixTailValue>> {
+    if !matches!(
+        (tag, arity),
+        ("49", 43)
+            | ("50", 44)
+            | ("52", 46)
+            | ("53", 49)
+            | ("56", 52)
+            | ("59", 53)
+            | ("62", 55)
+            | ("63", 56)
+            | ("64", 57)
+            | ("66", 59)
+    ) || arity > SLOTS_V68.len()
+    {
+        return None;
+    }
+    let mut tail = Vec::with_capacity(SLOTS_V68.len() - arity);
+    for (index, slot) in SLOTS_V68.iter().enumerate().skip(arity) {
+        let value = match (index, slot) {
+            (_, SlotAccounting::IgnoredWithDefault(raw)) => HistoricalPrefixTailValue::Literal(raw),
+            (_, SlotAccounting::Field(id)) if *id == F_CONFIG_EXT_COMPAT_MODE => {
+                HistoricalPrefixTailValue::CopyCompatibility
+            }
+            (_, SlotAccounting::Field(id)) if *id == F_EXTENSION_PURPOSE => {
+                HistoricalPrefixTailValue::Literal("1")
+            }
+            (_, SlotAccounting::Field(id)) if *id == F_KEEP_MAPPING => {
+                HistoricalPrefixTailValue::Literal("1")
+            }
+            (_, SlotAccounting::Field(id))
+                if *id == F_BINARY_DATA_STORAGE_MODE
+                    || *id == F_BINARY_DATA_BLOCK_STORAGE_USE_MODE =>
+            {
+                HistoricalPrefixTailValue::FieldDefault(*id)
+            }
+            (51, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::PermissionFlags,
+            (53, SlotAccounting::DeferredUnmodeled) => {
+                HistoricalPrefixTailValue::FunctionalityTable
+            }
+            (59, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::Literal("{0}"),
+            _ => return None,
+        };
+        tail.push(value);
+    }
+    Some(tail)
+}
 
 /// The primary prefix lives in slot 2. Extension descriptors also store
 /// the effective prefix in the dedicated extension portion of the tuple.
@@ -965,6 +1201,46 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         si: None,
     },
     FieldSpec {
+        id: F_BINARY_DATA_STORAGE_MODE,
+        property_id: Some("e20689a6-b18e-43af-8490-49476b8f216e"),
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&BINARY_DATA_STORAGE_MODE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "BinaryDataStorageMode",
+            namespace: None,
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("DontUse"),
+        },
+        edt: Some(EdtBinding {
+            tag: "binaryDataStorageMode",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_BINARY_DATA_BLOCK_STORAGE_USE_MODE,
+        property_id: Some("26af5caf-772e-478e-9fe5-156642df6d53"),
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: "BinaryDataBlockStorageUseMode",
+            namespace: None,
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("DontUse"),
+        },
+        edt: Some(EdtBinding {
+            tag: "binaryDataBlockStorageUseMode",
+            implicit_default: Some("DontUse"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
         id: F_OBJECT_AUTONUMERATION_MODE,
         property_id: Some("74fc3305-e7f0-4389-918e-f74a105d316c"),
         since: crate::SchemaRevision::V3,
@@ -1174,3 +1450,32 @@ pub const DELTAS: &[ProfileDelta] = &[
         compatibility_rules: DELTA_V8_5_4_RULES,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_migration_distinguishes_absence_from_explicit_values() {
+        use ProfileId::{V8_3_27, V8_5_1, V8_5_4};
+        use WindowMigration as Pair;
+        assert_eq!(Pair::from_xml(V8_3_27, None, None), None);
+        assert_eq!(Pair::from_xml(V8_5_1, None, None), Some(Pair::TABS));
+        assert_eq!(Pair::from_xml(V8_5_4, None, None), Some(Pair::DIALOGS));
+        for profile in [V8_5_1, V8_5_4] {
+            assert_eq!(Pair::from_xml(profile, Some(""), None), Some(Pair::TABS));
+            assert_eq!(Pair::from_xml(profile, None, Some("DontUse")), None);
+            for (window, migration, code) in [
+                ("OpenDataInTabs", "Use", "0"),
+                ("OpenDataInDialogs", "DontUse", "1"),
+            ] {
+                let pair = Pair::from_xml(profile, Some(window), Some(migration)).unwrap();
+                assert_eq!(pair.code.to_string(), code);
+                assert_eq!(Pair::from_stored(code, code), Some(pair));
+            }
+        }
+        for (first, second) in [("0", "1"), ("1", "0"), ("2", "2")] {
+            assert_eq!(Pair::from_stored(first, second), None);
+        }
+    }
+}

@@ -256,7 +256,7 @@ pub fn owner_kind_and_folder(
     }
     if matches!(
         (code, arity, header_index),
-        (20, 29, Some(15)) | (21, 30, Some(15)) | (22, 31, Some(16))
+        (20, 29, Some(15)) | (21, 29, Some(15)) | (21, 30, Some(15)) | (22, 31, Some(16))
     ) && crate::accounting_register::is_known_owner_revision(&tag, arity)
     {
         return Some(("AccountingRegister", "AccountingRegisters"));

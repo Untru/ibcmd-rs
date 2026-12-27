@@ -15,7 +15,14 @@ pub(super) fn descriptor_tree(
 
     input
         .and_then(|input| input.normalized_tree(text))
-        .unwrap_or_else(|| parse_row(text.as_bytes()).map(std::sync::Arc::new))
+        .unwrap_or_else(|| {
+            // With a retained input, only a rewritten audit copy reaches this parser.
+            #[cfg(test)]
+            if let Some(input) = input {
+                input.count_normalized_parse();
+            }
+            parse_row(text.as_bytes()).map(std::sync::Arc::new)
+        })
 }
 
 pub(super) fn validate_interfaces_with_inputs(
@@ -24,7 +31,7 @@ pub(super) fn validate_interfaces_with_inputs(
     version: &str,
 ) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::{
-        export::configuration_objects, interface::Interface,
+        export::configuration_objects_for_export, interface::Interface,
     };
     use ibcmd_schema::interface::InterfaceLayout as Layout;
     let parsed = |row: &MetadataTextRow, inputs: &model_export::DescriptorInputs| {
@@ -35,22 +42,23 @@ pub(super) fn validate_interfaces_with_inputs(
         parse_configuration_reference_text_for_row(&row.text, &row.file_name).is_some()
     }) {
         if let Ok(tree) = parsed(row, inputs)
-            && let Ok(objects) = configuration_objects(&tree)
+            && let Ok(objects) = configuration_objects_for_export(&tree)
         {
-            declared.extend(
-                objects
-                    .into_iter()
-                    .filter_map(|(kind, id)| (kind == Layout::KIND).then_some(id)),
-            );
+            declared.extend(objects.into_iter().filter_map(|(kind, id)| {
+                (kind == Layout::KIND).then_some(id.to_ascii_lowercase())
+            }));
         }
     }
     for id in &declared {
-        if !rows.iter().any(|row| &row.file_name == id) {
+        if !rows
+            .iter()
+            .any(|row| row.file_name.eq_ignore_ascii_case(id))
+        {
             bail!("missing Interface descriptor {id}");
         }
     }
     for row in rows {
-        let declared_interface = declared.contains(&row.file_name);
+        let declared_interface = declared.contains(&row.file_name.to_ascii_lowercase());
         if !declared_interface
             && (row.file_name.contains('.') || row.object_code != Some(Layout::RECORD_CODE))
         {
@@ -589,12 +597,23 @@ fn classify_object_fields(
 
     let header_index = metadata_header_field_index(fields, uuid);
 
+    // A palette has one color tuple after the header. Its audit text may
+    // use an older spelling. Check EDS exclusion on the retained tree so
+    // the style codec can consume the original tuple without a second parse.
+    let palette = code == 0
+        && header_index == Some(1)
+        && fields.len() == 3
+        && (field_starts_with(fields.get(2), "{3,")
+            || super::form::layout_8_5_1::palette_color_8_5_1(fields[2].trim()).is_some());
     // ExternalDataSource children share code 0 with IntegrationService and a
     // form descriptor, and code 11 is otherwise unused. Their measured body
     // layouts decide before the IntegrationService fallback; a measured shape
     // that fails to parse is refused instead of being rewritten as a service.
     if matches!(code, 0 | 11)
-        && let Ok(tree) = descriptor_tree(text, input)
+        && let Ok(tree) = (match input {
+            Some(retained) if palette => retained.tree(),
+            _ => descriptor_tree(text, input),
+        })
     {
         if let Some(family) = eds::family_from_row(&tree, uuid) {
             return Some(family);
@@ -639,21 +658,8 @@ fn classify_object_fields(
         0 if header_index == Some(1) && field_is_quoted_string(fields.get(2)) => {
             Some(("Language", "Languages"))
         }
-        // A platform 8.5 palette colour: the header and one colour tuple,
-        // `{0,<header>,{3,<space>,{<payload>}}}` once the 8.5 colour is read
-        // in its 8.3.27 spelling (8.5.1.1150 BSP `PaletteColors/*`, 2 of 2).
-        // The integration service below shares the code and the header slot
-        // but carries identifiers after it, never a single colour.
-        0 if header_index == Some(1)
-            && fields.len() == 3
-            && fields.get(2).is_some_and(|field| {
-                let field = field.trim();
-                field.starts_with("{3,")
-                    || super::form::layout_8_5_1::palette_color_8_5_1(field).is_some()
-            }) =>
-        {
-            Some(("PaletteColor", "PaletteColors"))
-        }
+        0 if palette => Some(("PaletteColor", "PaletteColors")),
+        0 if header_index == Some(5) && fields.len() == 9 => Some(("Queue", "Queues")),
         0 if header_index == Some(1) => Some(("IntegrationService", "IntegrationServices")),
         1 if header_index == Some(1) && field_starts_with(fields.get(2), r#"{"Pattern""#) => {
             Some(("EventSubscription", "EventSubscriptions"))
