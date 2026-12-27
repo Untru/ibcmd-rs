@@ -93,19 +93,36 @@ Remove-Item Env:IBCMD_RS_WORKERS
 ## Корпус и расширения
 
 ```powershell
-cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: export_base_sync::a_changed_row_writes_its_own_files_and_no_other export_base_sync::nothing_changed_writes_config_dump_info_alone export_base_sync::sync_removes_what_the_configuration_no_longer_has export_base_sync::sync_rejects_a_removed_content_target_of_an_unchanged_functional_option --nocapture
+cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: --nocapture
+$syncChecks = @(
+    'export_base_sync::a_changed_row_writes_its_own_files_and_no_other'
+    'export_base_sync::nothing_changed_writes_config_dump_info_alone'
+    'export_base_sync::sync_removes_what_the_configuration_no_longer_has'
+    'export_base_sync::sync_rejects_a_removed_content_target_of_an_unchanged_functional_option'
+    'export_base_sync::sync_rejects_a_removed_catalog_attribute_of_an_unchanged_functional_option'
+)
+$syncOutput = cargo test --locked -p ibcmd-rs --no-default-features --test integration -- --exact @syncChecks --test-threads=1 --color never
+$syncOutput
+foreach ($name in $syncChecks) {
+    if ($syncOutput -cnotcontains "test $name ... ok") { throw "Нет успешного результата $name" }
+}
 cargo test --locked -p ibcmd-dump --test v010_cfe_export
 $env:IBCMD_ROUND_TRIP_ALL = '1'
 cargo test --locked -p ibcmd-rs --no-default-features --test coverage_round_trip -- --nocapture
 if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изменились входы проверки' }
 ```
 
-Для инкрементальной выгрузки проверьте четыре результата `export_base_sync` по имени. В `a_changed_row_writes_its_own_files_and_no_other` на 8.3.27.2214 сверяются байты с полной выгрузкой и принадлежность XML справочника `CorpusList` и его формы `ListForm` разным строкам. В `nothing_changed_writes_config_dump_info_alone` при отсутствии изменений из файлов дерева выгрузки записывается только `ConfigDumpInfo.xml`, а `--sync` сохраняет дерево. В первых трёх проверках `manifest.json` в сравнение не входит.
+Для инкрементальной выгрузки нужны пять успешных результатов `export_base_sync` по точным именам. В первых трёх проверках `manifest.json` в сравнение не входит.
 
+- В `a_changed_row_writes_its_own_files_and_no_other` байты каждого файла сверяются с полной выгрузкой. У каждого файла, кроме `ConfigDumpInfo.xml`, должна быть ровно одна строка-владелец. В итоговой ревизии с #1486 на 8.3.27.2214 дополнительно проверьте, что тест требует отдельных владельцев для `Catalogs/CorpusList.xml` и `Catalogs/CorpusList/Forms/ListForm.xml`. Одна проверка отсутствия дублей этого не доказывает.
+- В `nothing_changed_writes_config_dump_info_alone` при отсутствии изменений из файлов дерева выгрузки записывается только `ConfigDumpInfo.xml`, а `--sync` сохраняет дерево.
 - В `sync_removes_what_the_configuration_no_longer_has` один `--base` оставляет прежние файлы. С `--sync` удаляются три устаревших файла выгрузки. Байты `README.md` и `.git/HEAD` должны сохраниться.
-- В `sync_rejects_a_removed_content_target_of_an_unchanged_functional_option` на 8.3.27.2342 неизменённая функциональная опция ссылается на удалённый справочник. При полной выгрузке в отдельный каталог и при `--base --sync` ожидается отказ с UUID цели в stderr. После каждой попытки набор файлов и байты прежней выгрузки, включая `ConfigDumpInfo.xml` и `manifest.json`, должны остаться прежними.
+- В `sync_rejects_a_removed_content_target_of_an_unchanged_functional_option` удаляется справочник, на который ссылается неизменённая функциональная опция.
+- В `sync_rejects_a_removed_catalog_attribute_of_an_unchanged_functional_option` справочник остаётся в корне, но теряет реквизит `OptionFlag`. В исходном `ConfigDumpInfo.xml` сверьте пару UUID владельца и реквизита с путём из `Content`. Строка и версия функциональной опции не меняются.
 
-Эти четыре проверки не измеряют число разборов дескриптора.
+В последних двух сценариях на 8.3.27.2342 полная выгрузка и `--base --sync` должны завершиться отказом с UUID удалённой цели в stderr. Сравните файлы каждого каталога назначения до и после попытки. Полная выгрузка не должна создать ни одного файла, а синхронизация должна сохранить все пути и байты прежней выгрузки, включая `ConfigDumpInfo.xml` и `manifest.json`.
+
+Эти пять проверок не измеряют число разборов дескриптора.
 
 `coverage_sets_hold_their_baseline` проверяет сохранённые CF относительно baseline. Для обратного пути `coverage_sets_round_trip_through_ibcmd_rs_writers` начинает с XML и сравнивает пути и байты после записи и чтения. Файловая ИБ применяется только к конфигурациям. Совпадение распакованных записей CF и детерминированность повторной упаковки учитывайте отдельно от совпадения всего контейнера с исходным файлом.
 
