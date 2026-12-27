@@ -487,9 +487,11 @@ def workspace(parent, token, ledger, peak):
                 raise
 
 
-def measure(engine, build, case, args, open_adapter):
+def measure(engine, build, case, args, open_adapter, row=None):
     token = uuid4().hex
-    row = dict(engine=engine, build=build, case=asdict(case) if case else EXTENSION,
+    if row is None:
+        row = {}
+    row.update(engine=engine, build=build, case=asdict(case) if case else EXTENSION,
                cleanup={}, states={}, exports={}, result="failed")
     db = None
     if engine != "File":
@@ -622,11 +624,18 @@ def main():
                     for i, case in enumerate(matrix):
                         if args.case is not None and i != args.case:
                             continue
-                        row = measure(engine, build, case, args, open_adapter)
-                        row["replay"] = ["--build", build, "--engine", engine, "--case", str(i)]
-                        group["rows"].append(row)
-                        counts[row["result"]] += 1
-                        group["counts"] = dict(counts)
+                        # Keep cleanup evidence in the report even when the operator cancels.
+                        row = dict(replay=["--build", build, "--engine", engine, "--case", str(i)])
+                        try:
+                            measure(engine, build, case, args, open_adapter, row)
+                        except KeyboardInterrupt:
+                            row.update(result="failed", reason="interrupted")
+                            raise
+                        finally:
+                            if "case" in row:
+                                group["rows"].append(row)
+                                counts[row["result"]] += 1
+                                group["counts"] = dict(counts)
                         require(row["cleanup"].get("status") == "removed" and
                                 row.get("sql_removed") is not False,
                                 "work cleanup or reserve check failed")

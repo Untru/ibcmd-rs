@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 import io
+import json
 import tarfile
 import unittest
 from unittest.mock import Mock, call, mock_open, patch
@@ -242,6 +243,57 @@ class AcceptanceTests(unittest.TestCase):
         self.assertNotIn("refusal", row)
         self.assertNotIn("private SQL diagnostic", str(row))
         self.assertEqual((row["states"], row["exports"]), ({}, {}))
+
+    def test_interrupt_after_create_records_failed_row_and_reraises(self):
+        token = driver.UUID("00000000-0000-4000-8000-000000000001")
+        filters = ["--build", pilot.BUILDS[0], "--engine", "PostgreSQL", "--case", "15"]
+        argv = ["driver", "binary", "report", "--sha256", "hash", "--revision", "commit",
+                "--scratch", "virtual", "--peak-gib", "1", *filters]
+        output = io.StringIO()
+        interrupt = KeyboardInterrupt()
+        self.db.snapshot.side_effect = interrupt
+        self.db.removed, self.db.identity, self.db.size_bytes = False, "oid", 512
+        self.db.remove.side_effect = lambda: setattr(self.db, "removed", True)
+
+        with (
+            patch("sys.argv", argv),
+            patch.object(Path, "resolve", return_value=self.work),
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "open", return_value=nullcontext(output)),
+            patch.object(driver, "source_identity", return_value={"gitlink_head": "pin"}),
+            patch.object(pilot, "digest", return_value="hash"),
+            patch.object(driver.subprocess, "check_output", return_value="ibcmd-rs test"),
+            patch.object(driver, "uuid4", return_value=token),
+            patch.dict("sys.modules", psutil=Mock()),
+            patch.object(driver, "free_space", return_value=({"v": 2**34}, {"v": 0})),
+            patch.object(Path, "mkdir"), patch.object(Path, "lstat"),
+            patch.object(driver, "remove_work") as remove,
+            patch("db_acceptance_sql.SqlAdapter", return_value=self.db),
+            patch.object(driver, "prepare", return_value=(self.src, self.edited, "uuid")),
+            patch.object(driver, "inventory", return_value={}),
+            self.assertRaises(KeyboardInterrupt) as caught,
+        ):
+            driver.main()
+
+        self.assertIs(caught.exception, interrupt)
+        self.db.create.assert_called_once_with(self.src)
+        self.db.remove.assert_called_once_with()
+        remove.assert_called_once()
+        report = json.loads(output.getvalue())
+        self.assertIs(report["end_verified"], False)
+        self.assertIs(report["passed"], False)
+        group, = report["profiles"]
+        self.assertEqual(group["counts"], {"failed": 1})
+        row, = group["rows"]
+        self.assertEqual(row["replay"], filters)
+        self.assertEqual(row["result"], "failed")
+        self.assertEqual(row["reason"], "interrupted")
+        self.assertEqual(row["sql_name"], "ibcmd_accept_" + token.hex)
+        self.assertIs(row["sql_removed"], True)
+        self.assertEqual(row["sql_bytes"], 512)
+        self.assertEqual(row["cleanup"]["path"], str(self.work / ("db-acceptance-" + token.hex)))
+        self.assertEqual(row["cleanup"]["status"], "removed")
+        self.assertIn("after", row["cleanup"])
 
     def test_absent_pilot_does_not_claim_historical_totals(self):
         self.assertFalse(driver.p0_report(None, "binary", "fixtures")["passed"])
